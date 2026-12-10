@@ -1209,13 +1209,14 @@ for adapter in adapters:
 for mod_name in modules:
     importlib.import_module(mod_name)
 
+import vertebra.extensions.sqlspec as sqlspec_ext
 import vertebra.extensions.sqlspec.plugin as plugin_mod
 from vertebra.extensions.sqlspec.adapters.oracle.config import OracleSyncConfig
 from vertebra.extensions.sqlspec.adapters.oracle.events import OracleEventQueueStore
 from vertebra.extensions.sqlspec.adapters.postgres.config import PostgresSyncConfig
 from vertebra.extensions.sqlspec.adapters.postgres.events import PostgresEventQueueStore
 from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteSyncConfig
-from vertebra.typing import MissingDependencyError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
 oracle_idx = OracleEventQueueStore(
     OracleSyncConfig(dsn="oracle://scott:tiger@localhost:1521/FREEPDB1", share_pool=False)
@@ -1227,6 +1228,27 @@ pg_idx = PostgresEventQueueStore(
 ).get_companion_indexes()
 assert len(pg_idx) == 1 and pg_idx[0].table and pg_idx[0].ddl
 
+assert sqlspec_ext.SQLSpecPlugin is plugin_mod.SQLSpecPlugin
+native_plugin = plugin_mod.create_sqlspec_plugin(
+    SQLiteSyncConfig(path=":memory:", share_pool=False),
+    framework="vertebra",
+)
+assert isinstance(native_plugin, sqlspec_ext.SQLSpecPlugin)
+
+try:
+    plugin_mod.create_sqlspec_plugin(framework="vertebra")
+except ImproperConfigurationError:
+    pass
+else:
+    raise AssertionError("Expected ImproperConfigurationError for empty framework='vertebra'")
+
+try:
+    plugin_mod.create_sqlspec_plugin(framework="flask")
+except ValueError as exc:
+    assert "Unsupported framework host" in str(exc), str(exc)
+else:
+    raise AssertionError("Expected ValueError for unsupported framework='flask'")
+
 probes = (
     (lambda: SQLiteSyncConfig.adk_store_class, "google-adk", "google-adk"),
     (lambda: OracleSyncConfig.adk_store_class, "google-adk", "google-adk"),
@@ -1234,8 +1256,8 @@ probes = (
     (lambda: SQLiteSyncConfig.litestar_store_class, "litestar", "litestar"),
     (lambda: OracleSyncConfig.litestar_store_class, "litestar", "litestar"),
     (lambda: PostgresSyncConfig.litestar_store_class, "litestar", "litestar"),
-    (lambda: plugin_mod.SQLSpecPlugin, "litestar", "litestar"),
     (lambda: plugin_mod.create_sqlspec_plugin(), "litestar", "litestar"),
+    (lambda: plugin_mod.create_sqlspec_plugin(framework="litestar"), "litestar", "litestar"),
 )
 for probe, expected_install, expected_pkg in probes:
     try:
@@ -1935,3 +1957,48 @@ async def test_sqlspec_bases_reuse_one_exception_handler() -> None:
     finally:
         sync_native.close()
         await async_native.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("override_style", [None, ParameterStyle.NUMERIC])
+async def test_base_drivers_resolve_direct_statement_config_and_folded_helpers(
+    mode: Literal["sync", "async"],
+    override_style: ParameterStyle | None,
+) -> None:
+    """Sync and async base drivers resolve direct statement_config for default and explicit overrides."""
+    default_cfg = BaseSyncDriver._build_statement_config("sqlite", ParameterStyle.QMARK)
+    explicit_cfg = (
+        BaseSyncDriver._build_statement_config("postgres", override_style) if override_style is not None else None
+    )
+    expected_sql = "SELECT $1" if override_style is ParameterStyle.NUMERIC else "SELECT ?"
+    expected_cfg = explicit_cfg if explicit_cfg is not None else default_cfg
+
+    native: Any = (
+        RecordingSyncNativeDriver(rows=[{"v": 7}], columns=["v"])
+        if mode == "sync"
+        else RecordingAsyncNativeDriver(rows=[{"v": 7}], columns=["v"])
+    )
+    driver: Any = (
+        BaseSyncDriver(native, statement_config=default_cfg)
+        if mode == "sync"
+        else BaseAsyncDriver(native, statement_config=default_cfg)
+    )
+    prepared = driver.prepare_statement(
+        "SELECT :val",
+        ({"val": 7},),
+        statement_config=explicit_cfg or driver.statement_config,
+    )
+    assert prepared.statement_config == expected_cfg
+    await settle(mode, driver.execute("SELECT :val", {"val": 7}, statement_config=explicit_cfg))
+    assert native.calls[-1][1:] == (expected_sql, (7,))
+
+    def _with_batch(sql: str, params: Any = None, *, batch_size: int = 10) -> Any:
+        return (sql, params, batch_size)
+
+    def _without_batch(sql: str, params: Any = None) -> Any:
+        return (sql, params)
+
+    assert BaseSyncDriver._arrow_call_options(_with_batch, 64) == {"batch_size": 64}
+    assert BaseSyncDriver._arrow_call_options(_without_batch, 64) == {}
+    assert BaseSyncDriver._arrow_call_options(_with_batch, None) == {}

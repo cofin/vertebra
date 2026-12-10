@@ -23,7 +23,7 @@ if TYPE_CHECKING:
         SyncRESPStreamClient,
     )
     from vertebra.framework.queues.backends import (
-        SHMQueueBackend,
+        SharedQueueBackend,
     )
     from vertebra.framework.queues.background import (
         BackgroundResponse,
@@ -144,9 +144,9 @@ __all__ = (
     "QueueStatistics",
     "QueuedBackgroundTask",
     "RedisQueueBackend",
-    "SHMQueueBackend",
     "SQLiteQueueBackend",
     "ScheduleConfig",
+    "SharedQueueBackend",
     "SpannerQueueBackend",
     "SyncRESPStreamClient",
     "Task",
@@ -228,9 +228,9 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "QueueStatistics": ("vertebra.framework.queues.base", "QueueStatistics"),
     "QueuedBackgroundTask": ("vertebra.framework.queues.background", "QueuedBackgroundTask"),
     "RedisQueueBackend": ("vertebra.framework.queues.redis", "RedisQueueBackend"),
-    "SHMQueueBackend": ("vertebra.framework.queues.backends", "SHMQueueBackend"),
     "SQLiteQueueBackend": ("vertebra.framework.queues.sqlite", "SQLiteQueueBackend"),
     "ScheduleConfig": ("vertebra.framework.queues.task", "ScheduleConfig"),
+    "SharedQueueBackend": ("vertebra.framework.queues.backends", "SharedQueueBackend"),
     "SpannerQueueBackend": ("vertebra.framework.queues.spanner", "SpannerQueueBackend"),
     "SyncRESPStreamClient": ("vertebra.framework.queues._resp", "SyncRESPStreamClient"),
     "Task": ("vertebra.framework.queues.task", "Task"),

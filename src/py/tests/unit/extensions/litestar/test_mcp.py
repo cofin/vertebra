@@ -20,7 +20,7 @@ from litestar_queues import QueuePlugin, WorkerConfig
 from vertebra.agent.mcp import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.extensions.litestar.mcp import (
-    JSONRPCFrameAccelerator,
+    JSONRPCFrameClassifier,
     ObjectStoreSkillSource,
     WellKnownAgentCardOffload,
     create_mcp_plugin,
@@ -56,8 +56,8 @@ def test_agent_card_offload_etag_and_304_matching() -> None:
 
 
 def test_jsonrpc_frame_accelerator() -> None:
-    """Verify JSONRPCFrameAccelerator classifies incoming JSON-RPC payloads."""
-    accel = JSONRPCFrameAccelerator()
+    """Verify JSONRPCFrameClassifier classifies incoming JSON-RPC payloads."""
+    accel = JSONRPCFrameClassifier()
 
     call_payload = b'{"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "test"}, "id": 1}'
     kind, method, req_id = accel.classify(call_payload)
@@ -79,7 +79,7 @@ def test_jsonrpc_frame_accelerator() -> None:
 )
 def test_jsonrpc_frame_accelerator_non_string_method_keeps_id(payload: bytes) -> None:
     """A non-string method classifies with method None so the caller can answer Invalid Request with the id."""
-    assert JSONRPCFrameAccelerator.classify(payload) == (1, None, "7")
+    assert JSONRPCFrameClassifier.classify(payload) == (1, None, "7")
 
 
 @pytest.mark.parametrize(
@@ -97,7 +97,7 @@ def test_jsonrpc_frame_accelerator_predicates(
     payload: bytes, is_call: bool, is_notification: bool, is_batch: bool
 ) -> None:
     """Verify the accelerator predicates for valid JSON-RPC frames."""
-    accel = JSONRPCFrameAccelerator()
+    accel = JSONRPCFrameClassifier()
     assert accel.is_call(payload) is is_call
     assert accel.is_notification(payload) is is_notification
     assert accel.is_batch(payload) is is_batch
@@ -106,7 +106,7 @@ def test_jsonrpc_frame_accelerator_predicates(
 def test_jsonrpc_frame_accelerator_rejects_composite_id() -> None:
     """Verify a frame whose id is an array raises ValueError."""
     with pytest.raises(ValueError, match="JSON-RPC"):
-        JSONRPCFrameAccelerator.classify(b'{"jsonrpc":"2.0","method":"ping","id":[1]}')
+        JSONRPCFrameClassifier.classify(b'{"jsonrpc":"2.0","method":"ping","id":[1]}')
 
 
 @pytest.mark.anyio

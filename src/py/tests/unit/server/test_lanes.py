@@ -12,7 +12,6 @@ import pytest
 from click.testing import CliRunner
 
 from vertebra.cli.run import run
-from vertebra.cli.workers import workers
 from vertebra.framework import Vertebra
 from vertebra.framework.di import Provider
 from vertebra.framework.queues import (
@@ -163,16 +162,16 @@ async def test_run_oneshot_job_executes_inside_app_lifespan() -> None:
     assert missing_code == 1
 
 
-def test_vtb_workers_run_and_vtb_run_oneshot_cli(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify vtb workers run and vtb run --oneshot-job CLI commands dispatch cleanly."""
+def test_vtb_run_worker_only_and_oneshot_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify vtb run --worker-only and vtb run --oneshot-job --payload dispatch cleanly."""
     recorded: dict[str, Any] = {}
 
     def fake_execute_worker_cli(
         app_path: str,
         *,
-        queues: str,
-        concurrency: str,
-        drain_timeout_s: float,
+        queues: str = "default",
+        concurrency: str = "10",
+        drain_timeout_s: float = 30.0,
         oneshot_job: str | None = None,
         payload: Any = None,
         run_until_stopped: bool = False,
@@ -191,19 +190,20 @@ def test_vtb_workers_run_and_vtb_run_oneshot_cli(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr("vertebra.cli.workers.execute_worker_cli", fake_execute_worker_cli)
     cli_runner = CliRunner()
     res = cli_runner.invoke(
-        workers,
+        run,
         [
-            "run",
             "example.app:app",
+            "--worker-only",
             "--queues",
             "default,etl",
-            "--concurrency",
-            "10,2",
+            "--lane-concurrency",
+            "default=10,etl=2",
             "--drain-timeout",
-            "20",
+            "20000",
+            "--no-banner",
         ],
     )
-    assert res.exit_code == 0
+    assert res.exit_code == 0, res.output
     assert recorded == {
         "app_path": "example.app:app",
         "queues": "default,etl",
@@ -212,21 +212,31 @@ def test_vtb_workers_run_and_vtb_run_oneshot_cli(monkeypatch: pytest.MonkeyPatch
         "oneshot_job": None,
         "payload": None,
         "run_until_stopped": True,
-        "health_probe": None,
+        "health_probe": ("127.0.0.1", 8000),
     }
 
-    oneshot_recorded: dict[str, str] = {}
+    oneshot_recorded: dict[str, Any] = {}
 
-    def fake_oneshot_worker_cli(app_path: str, *, oneshot_job: str | None = None, **_kwargs: object) -> int:
+    def fake_oneshot_worker_cli(
+        app_path: str,
+        *,
+        oneshot_job: str | None = None,
+        payload: Any = None,
+        **_kwargs: object,
+    ) -> int:
         assert oneshot_job is not None
         oneshot_recorded["app_path"] = app_path
         oneshot_recorded["job_name"] = oneshot_job
+        oneshot_recorded["payload"] = payload
         return 0
 
     monkeypatch.setattr("vertebra.cli.workers.execute_worker_cli", fake_oneshot_worker_cli)
-    run_res = cli_runner.invoke(run, ["example.app:app", "--oneshot-job", "sync_catalog", "--no-banner"])
-    assert run_res.exit_code == 0
-    assert oneshot_recorded == {"app_path": "example.app:app", "job_name": "sync_catalog"}
+    run_res = cli_runner.invoke(
+        run,
+        ["example.app:app", "--oneshot-job", "sync_catalog", "--payload", '{"full":true}', "--no-banner"],
+    )
+    assert run_res.exit_code == 0, run_res.output
+    assert oneshot_recorded == {"app_path": "example.app:app", "job_name": "sync_catalog", "payload": {"full": True}}
 
 
 @pytest.mark.parametrize(

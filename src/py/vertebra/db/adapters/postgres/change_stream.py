@@ -23,14 +23,14 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.postgres.events import PostgresReplicationDriver
 
 __all__ = (
+    "AsyncPostgresChangeStreamSource",
     "MemoryPostgresCheckpointStore",
     "PostgresChangeConfig",
-    "PostgresChangeSource",
     "PostgresCheckpoint",
     "PostgresCheckpointConflictError",
     "PostgresCheckpointStore",
     "PostgresReplicationGapError",
-    "SqlPostgresCheckpointStore",
+    "SQLPostgresCheckpointStore",
 )
 
 type IdentityKey = tuple[str, str, str, str]
@@ -270,7 +270,7 @@ class MemoryPostgresCheckpointStore:
             return checkpoint
 
 
-class SqlPostgresCheckpointStore:
+class SQLPostgresCheckpointStore:
     """SQL-backed PostgreSQL optimistic CAS checkpoint store."""
 
     __slots__ = ("_driver", "_initialized", "_lock", "_table_name")
@@ -453,7 +453,7 @@ class SqlPostgresCheckpointStore:
         return int(row[0])
 
 
-class PostgresChangeSource(AsyncChangeSource):
+class AsyncPostgresChangeStreamSource(AsyncChangeSource):
     """Durable PostgreSQL logical replication change source backed by ChangeFeed.
 
     Guarantees save-before-wire-ack semantics using single-flight shielded
@@ -672,7 +672,7 @@ class PostgresChangeSource(AsyncChangeSource):
             self._yield_gate.set()
             await self._close_active_stream(suppress_error=primary_error is not None)
 
-    async def __aenter__(self) -> PostgresChangeSource:
+    async def __aenter__(self) -> AsyncPostgresChangeStreamSource:
         """Enter async context manager returning the change source."""
         return self
 

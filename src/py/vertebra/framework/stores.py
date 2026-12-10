@@ -4,31 +4,29 @@ from __future__ import annotations
 
 import inspect
 import math
+import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
-from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
-from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
 from vertebra.framework._plugins import InitPlugin
+from vertebra.framework._store_utils import register_with_litestar_store
 from vertebra.framework.di import Provider
-from vertebra.utils.module_loader import import_optional, lazy_exports
+from vertebra.utils.module_loader import ensure_module, lazy_exports
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from litestar.stores.base import Store as _StoreBase
-
+    from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
+    from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
     from vertebra.extensions.sqlalchemy.store import SQLAlchemyStore
     from vertebra.extensions.sqlspec.store import SQLSpecStore
     from vertebra.framework._config import AppConfig
-else:
-    _base_store_mod = import_optional("litestar.stores.base")
-    _StoreBase = _base_store_mod.Store if _base_store_mod is not None else object
 
 __all__ = (
+    "AtomicKeyValueStoreProtocol",
     "BaseKeyValueStore",
     "ExpirableStoreProtocol",
     "KeyValueStore",
@@ -73,6 +71,20 @@ class KeyValueStoreProtocol(Protocol):
 
 
 @runtime_checkable
+class AtomicKeyValueStoreProtocol(KeyValueStoreProtocol, Protocol):
+    """Structural protocol for key-value stores supporting atomic conditional insertion."""
+
+    async def set_if_absent(
+        self,
+        key: str,
+        value: str | bytes,
+        expires_in: int | timedelta | None = None,
+    ) -> bool:
+        """Atomically store value under key only when absent or expired, returning True if claimed."""
+        ...
+
+
+@runtime_checkable
 class ExpirableStoreProtocol(KeyValueStoreProtocol, Protocol):
     """Structural protocol for key-value stores supporting explicit expired-entry cleanup."""
 
@@ -81,7 +93,10 @@ class ExpirableStoreProtocol(KeyValueStoreProtocol, Protocol):
         ...
 
 
-class BaseKeyValueStore(_StoreBase):
+_LITESTAR_STORES_REGISTERED: bool = False
+
+
+class BaseKeyValueStore:
     """Thread-safe monotonic TTL store foundation with driver backing and RESP3 invalidation."""
 
     __slots__ = ("_client_tracking", "_driver", "_key_prefix", "_l1_cache", "_lock", "_max_l1_entries")
@@ -94,6 +109,8 @@ class BaseKeyValueStore(_StoreBase):
         client_tracking: bool = True,
         max_l1_entries: int = 4096,
     ) -> None:
+        if not _LITESTAR_STORES_REGISTERED and "litestar" in sys.modules:
+            _register_stores()
         if max_l1_entries < 0:
             msg = f"max_l1_entries must be >= 0, got {max_l1_entries}"
             raise ValueError(msg)
@@ -131,9 +148,10 @@ class BaseKeyValueStore(_StoreBase):
         max_l1_entries: int = 4096,
     ) -> Self:
         """Create a store backed by Valkey with client-side caching."""
-        cfg = ValkeyConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
+        valkey_mod = ensure_module("vertebra.db.adapters.valkey")
+        cfg = valkey_mod.ValkeyConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
         return cls(
-            driver=AsyncValkeyDriver(cfg),
+            driver=valkey_mod.AsyncValkeyDriver(cfg),
             key_prefix=key_prefix,
             client_tracking=client_tracking,
             max_l1_entries=max_l1_entries,
@@ -149,9 +167,10 @@ class BaseKeyValueStore(_StoreBase):
         max_l1_entries: int = 4096,
     ) -> Self:
         """Create a store backed by Redis."""
-        cfg = RedisConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
+        redis_mod = ensure_module("vertebra.db.adapters.redis")
+        cfg = redis_mod.RedisConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
         return cls(
-            driver=AsyncRedisDriver(cfg),
+            driver=redis_mod.AsyncRedisDriver(cfg),
             key_prefix=key_prefix,
             client_tracking=client_tracking,
             max_l1_entries=max_l1_entries,
@@ -229,6 +248,56 @@ class BaseKeyValueStore(_StoreBase):
         self._l1_put(full_key, raw, expires_at)
         if self._driver is not None:
             await self._driver.set(full_key, raw, px=ttl_ms)
+
+    async def set_if_absent(
+        self,
+        key: str,
+        value: str | bytes,
+        expires_in: int | timedelta | None = None,
+    ) -> bool:
+        """Atomically store ``value`` under ``key`` only when absent or expired.
+
+        Args:
+            key: Logical key within this store's keyspace.
+            value: String or byte payload to store.
+            expires_in: Optional positive expiration duration in seconds or as a ``timedelta``.
+
+        Returns:
+            True if the key was absent or expired and the entry was stored, False otherwise.
+        """
+        raw = value.encode("utf-8") if isinstance(value, str) else bytes(value)
+        full_key = self._make_key(key)
+        ttl_ms = self._ttl_milliseconds(expires_in)
+        now = time.monotonic()
+        expires_at = None if ttl_ms is None else now + ttl_ms / 1000.0
+        if self._driver is not None:
+            execute_cmd: Callable[..., Any] | None = getattr(self._driver, "execute_command", None)
+            if execute_cmd is not None:
+                if ttl_ms is not None:
+                    res = await execute_cmd("SET", full_key, raw, "PX", ttl_ms, "NX")
+                else:
+                    res = await execute_cmd("SET", full_key, raw, "NX")
+            else:
+                set_fn: Any = self._driver.set
+                res = await set_fn(full_key, raw, px=ttl_ms, nx=True)
+            acquired = res is not None and res is not False
+            if acquired:
+                self._l1_put(full_key, raw, expires_at)
+            return acquired
+        with self._lock:
+            existing = self._l1_cache.get(full_key)
+            if existing is not None:
+                _existing_val, existing_expires_at = existing
+                if existing_expires_at is None or now < existing_expires_at:
+                    return False
+                self._l1_cache.pop(full_key, None)
+            if self._max_l1_entries == 0:
+                return True
+            self._l1_cache[full_key] = (raw, expires_at)
+            self._l1_cache.move_to_end(full_key)
+            while len(self._l1_cache) > self._max_l1_entries:
+                self._l1_cache.popitem(last=False)
+            return True
 
     async def delete(self, key: str) -> None:
         """Delete key from the store if present."""
@@ -374,11 +443,13 @@ class ValkeyStore(BaseKeyValueStore):
     ) -> None:
         if driver is not None:
             resolved_driver = driver
-        elif config_or_url is not None:
-            cfg = ValkeyConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
-            resolved_driver = AsyncValkeyDriver(cfg)
         else:
-            resolved_driver = AsyncValkeyDriver(ValkeyConfig())
+            valkey_mod = ensure_module("vertebra.db.adapters.valkey")
+            if config_or_url is not None:
+                cfg = valkey_mod.ValkeyConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
+            else:
+                cfg = valkey_mod.ValkeyConfig()
+            resolved_driver = valkey_mod.AsyncValkeyDriver(cfg)
         super().__init__(
             driver=resolved_driver,
             key_prefix=key_prefix,
@@ -420,11 +491,13 @@ class RedisStore(BaseKeyValueStore):
     ) -> None:
         if driver is not None:
             resolved_driver = driver
-        elif config_or_url is not None:
-            cfg = RedisConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
-            resolved_driver = AsyncRedisDriver(cfg)
         else:
-            resolved_driver = AsyncRedisDriver(RedisConfig())
+            redis_mod = ensure_module("vertebra.db.adapters.redis")
+            if config_or_url is not None:
+                cfg = redis_mod.RedisConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
+            else:
+                cfg = redis_mod.RedisConfig()
+            resolved_driver = redis_mod.AsyncRedisDriver(cfg)
         super().__init__(
             driver=resolved_driver,
             key_prefix=key_prefix,
@@ -498,6 +571,8 @@ class NamespacedStore:
     __slots__ = ("_namespace", "_store")
 
     def __init__(self, store: KeyValueStoreProtocol, namespace: str) -> None:
+        if not _LITESTAR_STORES_REGISTERED and "litestar" in sys.modules:
+            _register_stores()
         self._store = store
         self._namespace = namespace.strip(":")
 
@@ -505,6 +580,11 @@ class NamespacedStore:
     def namespace(self) -> str:
         """Configured keyspace prefix with leading/trailing colons stripped."""
         return self._namespace
+
+    @property
+    def store(self) -> KeyValueStoreProtocol:
+        """Underlying key-value store wrapped by this namespace view."""
+        return self._store
 
     async def __aenter__(self) -> Self:
         """Enter the async context manager and return the namespaced store view."""
@@ -527,6 +607,22 @@ class NamespacedStore:
     async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
         """Store a value under the namespaced key."""
         await self._store.set(self._qualify(key), value, expires_in=expires_in)
+
+    async def set_if_absent(
+        self,
+        key: str,
+        value: str | bytes,
+        expires_in: int | timedelta | None = None,
+    ) -> bool:
+        """Atomically store ``value`` under the namespaced key only when absent or expired.
+
+        Raises:
+            NotImplementedError: When the wrapped store does not implement ``AtomicKeyValueStoreProtocol``.
+        """
+        if isinstance(self._store, AtomicKeyValueStoreProtocol):
+            return await self._store.set_if_absent(self._qualify(key), value, expires_in=expires_in)
+        msg = f"{type(self._store).__name__} does not support atomic set_if_absent"
+        raise NotImplementedError(msg)
 
     async def delete(self, key: str) -> None:
         """Delete the namespaced key."""
@@ -629,6 +725,11 @@ class StoresPlugin(InitPlugin):
                 KeyValueStoreProtocol,
                 Provider.value(default_store, key=KeyValueStoreProtocol, scope="app"),
             )
+            if isinstance(default_store, AtomicKeyValueStoreProtocol):
+                app_config.dependencies.setdefault(
+                    AtomicKeyValueStoreProtocol,
+                    Provider.value(default_store, key=AtomicKeyValueStoreProtocol, scope="app"),
+                )
             if isinstance(default_store, ExpirableStoreProtocol):
                 app_config.dependencies.setdefault(
                     ExpirableStoreProtocol,
@@ -653,17 +754,24 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 
 
 def _register_stores() -> None:
-    """Register stores with Litestar Store ABC if litestar is available."""
-    base_mod = import_optional("litestar.stores.base")
-    if base_mod is not None:
-        register_fn = getattr(base_mod.Store, "register", None)
-        if callable(register_fn):
-            register_fn(BaseKeyValueStore)
-            register_fn(MemoryStore)
-            register_fn(ValkeyStore)
-            register_fn(RedisStore)
-            register_fn(KeyValueStore)
-            register_fn(NamespacedStore)
+    """Register stores with Litestar Store ABC when Litestar is already loaded."""
+    global _LITESTAR_STORES_REGISTERED
+    if _LITESTAR_STORES_REGISTERED or "litestar" not in sys.modules:
+        return
+    for store_cls in (
+        BaseKeyValueStore,
+        MemoryStore,
+        ValkeyStore,
+        RedisStore,
+        KeyValueStore,
+        NamespacedStore,
+    ):
+        register_with_litestar_store(store_cls)
+    sqlspec_mod = sys.modules.get("vertebra.extensions.sqlspec.store")
+    sqlspec_cls = getattr(sqlspec_mod, "SQLSpecStore", None) if sqlspec_mod is not None else None
+    if isinstance(sqlspec_cls, type):
+        register_with_litestar_store(sqlspec_cls)
+    _LITESTAR_STORES_REGISTERED = True
 
 
 _register_stores()

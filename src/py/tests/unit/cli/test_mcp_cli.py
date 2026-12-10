@@ -1,6 +1,7 @@
 """Unit tests for the vtb ai mcp bridge CLI and MCP JSON-RPC observability extraction."""
 
 import contextlib
+import importlib
 import io
 import json
 import sys
@@ -34,12 +35,9 @@ from vertebra.agent.mcp.stdio_bridge import (
     run_stdio_http_bridge,
 )
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-from vertebra.cli.ai import (
-    extract_mcp_headers_from_jsonrpc,
-    mcp,
-    resolve_app_mcp_core,
-    run_mcp_stdio_bridge,
-)
+from vertebra.agent.services import AgentServices
+from vertebra.cli import cli
+from vertebra.cli.ai import ai, mcp
 from vertebra.framework._app import Vertebra
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -48,14 +46,14 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 def test_extract_mcp_headers_from_jsonrpc() -> None:
     """Verify JSON-RPC 2.0 method and params.name are extracted into Mcp-Method and Mcp-Name."""
     line = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_clusters"}}'
-    headers = extract_mcp_headers_from_jsonrpc(line.encode("utf-8"))
+    headers = mcp_request_headers(line.encode("utf-8"))
     assert headers["Mcp-Method"] == "tools/call"
     assert headers["Mcp-Name"] == "list_clusters"
     assert headers["MCP-Protocol-Version"] == "2026-07-28"
 
 
 def test_run_mcp_stdio_bridge_forwards_stdin_to_transport() -> None:
-    """Verify run_mcp_stdio_bridge reads JSON-RPC lines from stdin and writes responses to stdout."""
+    """Verify run_stdio_http_bridge reads JSON-RPC lines from stdin and writes responses to stdout."""
     stdin_buf = io.StringIO('{"jsonrpc":"2.0","id":42,"method":"prompts/get","params":{"name":"review"}}\n')
     stdout_buf = io.StringIO()
     captured_calls: list[tuple[str, dict[str, str], bytes]] = []
@@ -64,7 +62,7 @@ def test_run_mcp_stdio_bridge_forwards_stdin_to_transport() -> None:
         captured_calls.append((url, headers, body))
         return b'{"jsonrpc":"2.0","id":42,"result":{"messages":[]}}'
 
-    exit_code = run_mcp_stdio_bridge(
+    exit_code = run_stdio_http_bridge(
         url="https://agent.example.com/mcp",
         bearer_token="secret-token",
         stdin=stdin_buf,
@@ -81,23 +79,29 @@ def test_run_mcp_stdio_bridge_forwards_stdin_to_transport() -> None:
     assert stdout_buf.getvalue().strip() == '{"jsonrpc":"2.0","id":42,"result":{"messages":[]}}'
 
 
-def test_vtb_mcp_bridge_cli_command(monkeypatch: Any) -> None:
-    """Verify vtb mcp bridge CLI parses --url and --token and invokes the stdio bridge."""
+def test_vtb_ai_bridge_cli_command(monkeypatch: Any) -> None:
+    """Verify vtb ai bridge CLI parses URL and --token and invokes the stdio bridge."""
     invoked: dict[str, Any] = {}
 
-    def fake_bridge(*, url: str, bearer_token: str | None, timeout_s: float = 30.0) -> int:
+    def fake_bridge(
+        *,
+        url: str,
+        bearer_token: str | None,
+        audience: str | None = None,
+        timeout_s: float = 30.0,
+    ) -> int:
         invoked["url"] = url
         invoked["bearer_token"] = bearer_token
+        invoked["audience"] = audience
         invoked["timeout_s"] = timeout_s
         return 0
 
-    monkeypatch.setattr("vertebra.cli.ai.run_mcp_stdio_bridge", fake_bridge)
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.bridge"), "run_stdio_bridge", fake_bridge)
     runner = CliRunner()
     result = runner.invoke(
-        mcp,
+        ai,
         [
             "bridge",
-            "--url",
             "https://agent.example.com/mcp",
             "--token",
             "my-jwt",
@@ -105,10 +109,11 @@ def test_vtb_mcp_bridge_cli_command(monkeypatch: Any) -> None:
             "15",
         ],
     )
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert invoked == {
         "url": "https://agent.example.com/mcp",
         "bearer_token": "my-jwt",
+        "audience": None,
         "timeout_s": 15.0,
     }
 
@@ -116,12 +121,12 @@ def test_vtb_mcp_bridge_cli_command(monkeypatch: Any) -> None:
 def test_extract_mcp_headers_resources_and_tasks() -> None:
     """Verify resources/read extracts uri and tasks/get extracts taskId into Mcp-Name."""
     res_line = b'{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"file:///data.txt"}}'
-    res_headers = extract_mcp_headers_from_jsonrpc(res_line)
+    res_headers = mcp_request_headers(res_line)
     assert res_headers["Mcp-Method"] == "resources/read"
     assert res_headers["Mcp-Name"] == "file:///data.txt"
 
     task_line = b'{"jsonrpc":"2.0","id":3,"method":"tasks/get","params":{"taskId":"task_12345"}}'
-    task_headers = extract_mcp_headers_from_jsonrpc(task_line)
+    task_headers = mcp_request_headers(task_line)
     assert task_headers["Mcp-Method"] == "tasks/get"
     assert task_headers["Mcp-Name"] == "task_12345"
 
@@ -129,7 +134,7 @@ def test_extract_mcp_headers_resources_and_tasks() -> None:
 def test_extract_mcp_headers_base64_non_ascii() -> None:
     """Verify non-ASCII parameter names use the MCP UTF-8 Base64 sentinel."""
     line = '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"тест_инструмент"}}'.encode()
-    headers = extract_mcp_headers_from_jsonrpc(line)
+    headers = mcp_request_headers(line)
     assert headers["Mcp-Method"] == "tools/call"
     assert headers["Mcp-Name"].startswith("=?base64?")
     assert headers["Mcp-Name"].endswith("?=")
@@ -144,7 +149,7 @@ def test_run_mcp_stdio_bridge_sse_unwrapping() -> None:
         sse_payload = b'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":"hello"}\n\n'
         return 200, {"Content-Type": "text/event-stream"}, sse_payload
 
-    exit_code = run_mcp_stdio_bridge(
+    exit_code = run_stdio_http_bridge(
         url="https://agent.example.com/mcp",
         stdin=stdin_buf,
         stdout=stdout_buf,
@@ -166,7 +171,7 @@ def test_run_mcp_stdio_bridge_ignores_unsolicited_stateless_session_id() -> None
         received_headers.append(dict(headers))
         return 200, {"Mcp-Session-Id": "sess-xyz-987"}, b'{"jsonrpc":"2.0","id":1,"result":{}}'
 
-    exit_code = run_mcp_stdio_bridge(
+    exit_code = run_stdio_http_bridge(
         url="https://agent.example.com/mcp",
         stdin=stdin_buf,
         stdout=stdout_buf,
@@ -239,7 +244,7 @@ def test_run_mcp_stdio_bridge_max_message_bytes_enforcement() -> None:
         transport_called = True
         return b"{}"
 
-    exit_code = run_mcp_stdio_bridge(
+    exit_code = run_stdio_http_bridge(
         url="https://agent.example.com/mcp",
         max_message_bytes=500,
         stdin=stdin_buf,
@@ -294,15 +299,15 @@ async def test_mcp_stdio_context_session(explicit: bool) -> None:
     assert values[0] == "cli" if explicit else values[0].startswith("stdio-")
 
 
-def test_vtb_mcp_serve_cli_discovers_app_and_rejects_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify vtb ai mcp serve discovers app MCPCore, removes --name, and fails loud when absent."""
+def test_vtb_run_stdio_discovers_app_and_fails_loud_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify vtb run --stdio discovers app MCPCore via AgentServices and fails loud when absent."""
     captured: dict[str, Any] = {}
     app_core = MCPCore(config=MCPConfig(server_name="discovered-app-mcp"))
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="discovered-app-mcp")))
     plugin.mcp_service = app_core
     app = Vertebra(plugins=[plugin])
 
-    async def fake_stdio_runner(service: MCPCore) -> int:
+    async def fake_stdio_runner(service: MCPCore, **_kwargs: Any) -> int:
         captured["service"] = service
         return 0
 
@@ -311,35 +316,43 @@ def test_vtb_mcp_serve_cli_discovers_app_and_rejects_name(monkeypatch: pytest.Mo
     fake_mod.__dict__["app"] = app
     fake_mod.__dict__["plain_app"] = Vertebra()
     monkeypatch.setitem(sys.modules, mod_name, fake_mod)
-    monkeypatch.setattr("vertebra.cli.ai.run_stdio_server", fake_stdio_runner)
+    monkeypatch.setattr("vertebra.agent.stdio.run_stdio_server", fake_stdio_runner)
 
     runner = CliRunner()
-    name_rejected = runner.invoke(mcp, ["serve", "--name", "custom-mcp"])
-    assert name_rejected.exit_code == 2
-
-    res_ok = runner.invoke(mcp, ["serve", "--app", f"{mod_name}:app"])
-    assert res_ok.exit_code == 0
+    res_ok = runner.invoke(
+        cli,
+        ["run", f"{mod_name}:app", "--stdio"],
+        input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
+    )
+    assert res_ok.exit_code == 0, res_ok.output
     assert captured["service"] is app_core
 
-    res_missing = runner.invoke(mcp, ["serve", "--app", f"{mod_name}:plain_app"])
-    assert res_missing.exit_code == 1
-    assert "does not expose an MCP service" in res_missing.output
+    res_missing = runner.invoke(
+        cli,
+        ["run", f"{mod_name}:plain_app", "--stdio"],
+        input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
+    )
+    assert res_missing.exit_code == 2
+    assert "AgentPluginConfig" in res_missing.output
 
 
-def test_resolve_app_mcp_core_variants() -> None:
-    """Verify resolve_app_mcp_core discovers MCPCore across carriers and returns None when missing."""
+def test_agent_services_from_app_variants() -> None:
+    """Verify AgentServices.register and from_app resolve MCPCore across state and Flask extensions."""
     core = MCPCore(config=MCPConfig(server_name="carrier-mcp"))
-    starlette_like = SimpleNamespace(state=SimpleNamespace(mcp_core=core))
-    flask_like = SimpleNamespace(extensions={"vertebra_mcp_app": SimpleNamespace(core=core)})
-    assert resolve_app_mcp_core(core) is core
-    assert resolve_app_mcp_core(SimpleNamespace(core=core)) is core
-    assert resolve_app_mcp_core(starlette_like) is core
-    assert resolve_app_mcp_core(flask_like) is core
-    assert resolve_app_mcp_core(Vertebra()) is None
+    starlette_like = SimpleNamespace(state=SimpleNamespace())
+    AgentServices.register(starlette_like, mcp=core)
+    flask_like = SimpleNamespace(extensions={})
+    AgentServices.register(flask_like, mcp=core)
+
+    starlette_services = AgentServices.from_app(starlette_like)
+    flask_services = AgentServices.from_app(flask_like)
+    assert starlette_services is not None and starlette_services.mcp is core
+    assert flask_services is not None and flask_services.mcp is core
+    assert AgentServices.from_app(Vertebra()) is None
 
 
-def test_vtb_mcp_serve_litestar_delegation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify vtb ai mcp serve delegates Litestar apps with LitestarMCP plugin to litestar_mcp stdio."""
+def test_vtb_run_stdio_litestar_delegation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify vtb run --stdio delegates Litestar apps with LitestarMCP plugin to litestar_mcp stdio."""
     called: list[Any] = []
     litestar_plugin = type("LitestarMCP", (), {})()
     type(litestar_plugin).__module__ = "litestar_mcp.plugin"
@@ -356,13 +369,17 @@ def test_vtb_mcp_serve_litestar_delegation(monkeypatch: pytest.MonkeyPatch) -> N
     fake_lmcp_stdio.__dict__["run_stdio"] = fake_litestar_run_stdio
     monkeypatch.setitem(sys.modules, mod_name, fake_mod)
     monkeypatch.setattr(
-        "vertebra.cli.ai.ensure_module",
+        "vertebra.agent.stdio.ensure_module",
         lambda name, **_kw: fake_lmcp_stdio if name == "litestar_mcp.mcp.stdio" else None,
     )
 
     runner = CliRunner()
-    result = runner.invoke(mcp, ["serve", "--app", f"{mod_name}:app"])
-    assert result.exit_code == 0
+    result = runner.invoke(
+        cli,
+        ["run", f"{mod_name}:app", "--stdio"],
+        input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
+    )
+    assert result.exit_code == 0, result.output
     assert called == [fake_litestar_app]
 
 
@@ -631,7 +648,7 @@ def test_bridge_oidc_token_source_401_retry_and_exhaustion(double_401: bool) -> 
         assert out_obj["result"] == {"ok": True}
 
 
-def test_vtb_mcp_bridge_audience_and_mutual_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vtb_ai_bridge_audience_and_mutual_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify --audience forwards to bridge and rejects --token + --audience with exit code 2."""
     captured: dict[str, Any] = {}
 
@@ -639,14 +656,13 @@ def test_vtb_mcp_bridge_audience_and_mutual_exclusion(monkeypatch: pytest.Monkey
         captured.update(kwargs)
         return 0
 
-    monkeypatch.setattr("vertebra.cli.ai.run_mcp_stdio_bridge", fake_bridge)
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.bridge"), "run_stdio_bridge", fake_bridge)
     runner = CliRunner()
 
     conflict_res = runner.invoke(
-        mcp,
+        ai,
         [
             "bridge",
-            "--url",
             "https://agent.example.com/mcp",
             "--token",
             "t1",
@@ -658,8 +674,8 @@ def test_vtb_mcp_bridge_audience_and_mutual_exclusion(monkeypatch: pytest.Monkey
     assert "mutually exclusive" in conflict_res.output
 
     aud_res = runner.invoke(
-        mcp,
-        ["bridge", "--url", "https://agent.example.com/mcp", "--audience", "https://agent.example.com"],
+        ai,
+        ["bridge", "https://agent.example.com/mcp", "--audience", "https://agent.example.com"],
     )
     assert aud_res.exit_code == 0
     assert captured["audience"] == "https://agent.example.com"
@@ -1149,7 +1165,11 @@ def test_vtb_mcp_serve_litestar_install_hint_version(monkeypatch: pytest.MonkeyP
         captured_kwargs.update(kwargs)
         return fake_stdio
 
-    monkeypatch.setattr("vertebra.cli.ai.ensure_module", fake_ensure)
-    result = CliRunner().invoke(mcp, ["serve", "--app", f"{mod_name}:app"])
+    monkeypatch.setattr("vertebra.agent.stdio.ensure_module", fake_ensure)
+    result = CliRunner().invoke(
+        cli,
+        ["run", f"{mod_name}:app", "--stdio"],
+        input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
+    )
     assert result.exit_code == 0, result.output
     assert captured_kwargs["install_package"] == "litestar-mcp>=0.22.0"

@@ -2,19 +2,31 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import hmac
+from datetime import timedelta
+from typing import Any
 
+import msgspec
 import pytest
 
 from vertebra.framework import security as security_mod
 from vertebra.framework.security import (
+    AssuranceRequirement,
+    AssuranceTrait,
+    AuthenticatedPrincipal,
+    AuthenticationEvidence,
+    AuthorizationDecision,
+    AuthorizationSnapshot,
+    CredentialRestrictions,
     CsrfConfig,
     CsrfMiddleware,
     Guard,
     PermissionDeniedError,
     Principal,
     RateLimitGuard,
+    ResourcePermission,
     SecurityContext,
     requires_capability,
     requires_role,
@@ -147,6 +159,8 @@ _EXPECTED_SECURITY_EXPORTS: tuple[str, ...] = (
     "JWKSVerifier",
     "JWTAuthGuard",
     "KVAccessTokenRevocationStore",
+    "KVRateLimitStore",
+    "KVRefreshTokenStore",
     "KVSessionStore",
     "KeyRing",
     "MCPSurfaceMiddleware",
@@ -154,6 +168,7 @@ _EXPECTED_SECURITY_EXPORTS: tuple[str, ...] = (
     "MechanismRequirement",
     "MemoryAccessTokenRevocationStore",
     "MemoryRateLimitStore",
+    "MemoryRefreshTokenStore",
     "MemorySecurityEpochStore",
     "MemorySecurityEventSink",
     "MemorySessionStore",
@@ -180,12 +195,19 @@ _EXPECTED_SECURITY_EXPORTS: tuple[str, ...] = (
     "RateLimitUnavailable",
     "RateLimited",
     "RedisRateLimitStore",
+    "RefreshRotationOutcome",
+    "RefreshRotationResult",
+    "RefreshTokenConfig",
+    "RefreshTokenRecord",
+    "RefreshTokenService",
+    "RefreshTokenStore",
     "RequestPathAudience",
     "ResourcePermission",
     "RevocationUnavailable",
     "RevocationUnavailableError",
     "SQLSpecAccessTokenRevocationStore",
     "SQLSpecRateLimitStore",
+    "SQLSpecRefreshTokenStore",
     "SQLSpecSessionStore",
     "SecretProtector",
     "SecretProtectorKey",
@@ -206,7 +228,9 @@ _EXPECTED_SECURITY_EXPORTS: tuple[str, ...] = (
     "StepUpGrantState",
     "StepUpService",
     "StepUpStore",
-    "StoreRateLimiter",
+    "TokenCookieConfig",
+    "TokenPair",
+    "TokenPairService",
     "UnlimitedRateLimiter",
     "ValkeyRateLimitStore",
     "VerificationUnavailable",
@@ -258,3 +282,128 @@ def test_security_package_exports_public_surface(name: str) -> None:
     assert not hasattr(security_mod, "_normalize_request_path")
     assert not hasattr(security_mod, "_principal_from_claims")
     assert not hasattr(security_mod, "_extract_bearer_token")
+
+
+@pytest.mark.parametrize(
+    ("instance", "expected_tracked"),
+    [
+        pytest.param(
+            ResourcePermission(resource="doc:1", scopes=frozenset({"read", "write"})),
+            False,
+            id="resource-permission",
+        ),
+        pytest.param(
+            AuthenticationEvidence(
+                mechanism="session",
+                methods=frozenset({"passkey"}),
+                traits=frozenset({AssuranceTrait.PHISHING_RESISTANT}),
+                amr=("hwk",),
+            ),
+            False,
+            id="authentication-evidence",
+        ),
+        pytest.param(
+            CredentialRestrictions(
+                scopes=frozenset({"items:read"}),
+                roles=frozenset({"viewer"}),
+                tenant_roles={"tenant-1": frozenset({"member"})},
+                resources=(ResourcePermission(resource="doc:1", scopes=frozenset({"read"})),),
+            ),
+            False,
+            id="credential-restrictions",
+        ),
+        pytest.param(
+            AssuranceRequirement(
+                methods=frozenset({"totp"}),
+                traits=frozenset({AssuranceTrait.USER_VERIFIED}),
+                max_age=timedelta(minutes=5),
+                purpose="billing",
+            ),
+            False,
+            id="assurance-requirement",
+        ),
+        pytest.param(
+            AuthorizationDecision(granted=True),
+            False,
+            id="authorization-decision",
+        ),
+        pytest.param(
+            Principal(subject="user-1", claims={"role": "admin"}),
+            True,
+            id="principal",
+        ),
+        pytest.param(
+            AuthenticatedPrincipal(sub="user-1", claims={"scope": "read"}),
+            True,
+            id="authenticated-principal",
+        ),
+        pytest.param(
+            SecurityContext(principal=Principal(subject="user-1")),
+            True,
+            id="security-context",
+        ),
+        pytest.param(
+            AuthorizationSnapshot(attributes={"org": {"nested": True}}),
+            True,
+            id="authorization-snapshot",
+        ),
+    ],
+)
+def test_security_struct_gc_tracking(instance: msgspec.Struct, expected_tracked: bool) -> None:
+    """Verify acyclic frozen security structs opt out of cyclic GC while cyclic-capable structs remain tracked."""
+    assert gc.is_tracked(instance) is expected_tracked
+
+
+def test_acyclic_security_structs_normalization_replace_and_serialization() -> None:
+    """Verify __post_init__ normalization, msgspec.structs.replace, and serialization with gc=False."""
+    raw_perm: dict[str, Any] = {"resource": "project:42", "scopes": ["read", "write"]}
+    perm = ResourcePermission(**raw_perm)
+    assert perm.scopes == frozenset({"read", "write"})
+    assert gc.is_tracked(perm) is False
+    perm_replaced = msgspec.structs.replace(perm, scopes=frozenset({"read"}))
+    assert perm_replaced == ResourcePermission(resource="project:42", scopes=frozenset({"read"}))
+    assert msgspec.to_builtins(perm_replaced) == {"resource": "project:42", "scopes": ["read"]}
+    assert msgspec.json.decode(msgspec.json.encode(perm_replaced), type=ResourcePermission) == perm_replaced
+
+    raw_evidence: dict[str, Any] = {
+        "mechanism": "oidc",
+        "methods": ["pwd", "mfa"],
+        "traits": ["phishing_resistant"],
+        "amr": ["pwd", "hwk"],
+    }
+    evidence = AuthenticationEvidence(**raw_evidence)
+    assert evidence.methods == frozenset({"pwd", "mfa"})
+    assert evidence.traits == frozenset({AssuranceTrait.PHISHING_RESISTANT})
+    assert evidence.amr == ("pwd", "hwk")
+    assert gc.is_tracked(evidence) is False
+    evidence_replaced = msgspec.structs.replace(evidence, slot="primary")
+    assert evidence_replaced.slot == "primary"
+    assert msgspec.json.decode(msgspec.json.encode(evidence_replaced), type=AuthenticationEvidence) == evidence_replaced
+
+    raw_restrictions: dict[str, Any] = {
+        "scopes": ["items:read"],
+        "tenant_roles": {"org-1": ["admin"]},
+        "resources": [perm],
+    }
+    restrictions = CredentialRestrictions(**raw_restrictions)
+    assert restrictions.scopes == frozenset({"items:read"})
+    assert restrictions.tenant_roles is not None
+    assert restrictions.tenant_roles["org-1"] == frozenset({"admin"})
+    assert restrictions.resources == (perm,)
+    assert gc.is_tracked(restrictions) is False
+    assert msgspec.to_builtins(restrictions)["tenant_roles"] == {"org-1": ["admin"]}
+    assert msgspec.json.decode(msgspec.json.encode(restrictions))["tenant_roles"] == {"org-1": ["admin"]}
+
+    raw_req: dict[str, Any] = {
+        "methods": ["passkey"],
+        "traits": ["user_verified"],
+        "max_age": 300,
+        "purpose": "transfer",
+    }
+    req = AssuranceRequirement(**raw_req)
+    assert req.methods == frozenset({"passkey"})
+    assert req.traits == frozenset({AssuranceTrait.USER_VERIFIED})
+    assert gc.is_tracked(req) is False
+    req_replaced = msgspec.structs.replace(req, max_age=60)
+    assert req_replaced.max_age == 60
+    assert msgspec.json.decode(msgspec.json.encode(req_replaced), type=AssuranceRequirement) == req_replaced

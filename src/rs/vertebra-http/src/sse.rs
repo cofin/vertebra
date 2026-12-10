@@ -79,6 +79,11 @@ impl SseEvent {
 
     /// Encode this event into `dst` according to RFC 8895 / WHATWG EventSource.
     pub fn encode_into(&self, dst: &mut BytesMut) {
+        self.encode_into_with_id(dst, None);
+    }
+
+    /// Encode this event into `dst`, substituting `override_id` when provided.
+    fn encode_into_with_id(&self, dst: &mut BytesMut, override_id: Option<&str>) {
         if let Some(ref comment) = self.comment {
             for_each_whatwg_line(comment, |line| {
                 dst.extend_from_slice(b": ");
@@ -87,7 +92,7 @@ impl SseEvent {
             });
         }
 
-        if let Some(ref id) = self.id {
+        if let Some(id) = override_id.or(self.id.as_deref()) {
             let clean_id = sanitize_header_field(id);
             if !clean_id.is_empty() {
                 dst.extend_from_slice(b"id: ");
@@ -121,11 +126,16 @@ impl SseEvent {
         dst.extend_from_slice(b"\r\n");
     }
 
+    /// Encode this event into an immutable `Bytes` frame, substituting `override_id` when provided.
+    fn encode_with_id(&self, override_id: Option<&str>) -> Bytes {
+        let mut buf = BytesMut::with_capacity(self.data.len() + 64);
+        self.encode_into_with_id(&mut buf, override_id);
+        buf.freeze()
+    }
+
     /// Encode this event into an immutable `Bytes` frame.
     pub fn encode(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(self.data.len() + 64);
-        self.encode_into(&mut buf);
-        buf.freeze()
+        self.encode_with_id(None)
     }
 }
 
@@ -171,11 +181,27 @@ fn for_each_whatwg_line(input: &str, mut f: impl FnMut(&str)) {
     f(&input[start..]);
 }
 
+/// Event identifier stored in [`SseTopicBuffer`] without heap allocation for auto-sequenced IDs.
+#[derive(Debug)]
+enum EventId {
+    Seq(SeqId),
+    Custom(String),
+}
+
+impl EventId {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Seq(seq) => seq.as_str(),
+            Self::Custom(id) => id.as_str(),
+        }
+    }
+}
+
 /// Bounded ring buffer storing encoded SSE frames per topic for `Last-Event-ID` catch-up replay.
 #[derive(Debug)]
 struct SseTopicBuffer {
     capacity: usize,
-    entries: VecDeque<(String, Bytes)>,
+    entries: VecDeque<(EventId, Bytes)>,
 }
 
 impl SseTopicBuffer {
@@ -206,19 +232,23 @@ impl SseTopicBuffer {
             if self.entries.len() >= self.capacity {
                 self.entries.pop_front();
             }
-            self.entries.push_back((clean_id, encoded.clone()));
+            self.entries
+                .push_back((EventId::Custom(clean_id), encoded.clone()));
         }
         encoded
     }
 
     /// Push a pre-encoded event with an explicit ID into the ring buffer.
-    fn push_encoded(&mut self, id: String, encoded: Bytes) {
+    fn push_encoded(&mut self, id: EventId, encoded: Bytes) {
         if self.entries.len() >= self.capacity {
             self.entries.pop_front();
         }
-        let clean_id = match sanitize_header_field(&id) {
-            Cow::Borrowed(_) => id,
-            Cow::Owned(sanitized) => sanitized,
+        let clean_id = match id {
+            EventId::Seq(seq) => EventId::Seq(seq),
+            EventId::Custom(raw) => match sanitize_header_field(&raw) {
+                Cow::Borrowed(_) => EventId::Custom(raw),
+                Cow::Owned(sanitized) => EventId::Custom(sanitized),
+            },
         };
         self.entries.push_back((clean_id, encoded));
     }
@@ -349,20 +379,25 @@ impl SseHub {
 
     /// Publish an `SseEvent` to `topic`, assigning a monotonic ID if none is set,
     /// recording it in the topic's replay ring, and broadcasting to active subscribers.
-    pub fn publish(&self, topic: &str, mut event: SseEvent) -> Bytes {
+    pub fn publish(&self, topic: &str, event: SseEvent) -> Bytes {
         let Some(channel) = self.get_or_create_topic(topic) else {
             return event.encode();
         };
-        let assigned_id = match event.id {
-            Some(ref id) => sanitize_header_field(id).into_owned(),
+        let (assigned_id, encoded) = match event.id {
+            Some(ref id) => {
+                let encoded = event.encode();
+                (
+                    EventId::Custom(sanitize_header_field(id).into_owned()),
+                    encoded,
+                )
+            }
             None => {
                 let seq = channel.next_seq.fetch_add(1, Ordering::Relaxed);
-                let id_str = seq.to_string();
-                event.id = Some(id_str.clone());
-                id_str
+                let seq_id = itoa_buf(seq);
+                let encoded = event.encode_with_id(Some(seq_id.as_str()));
+                (EventId::Seq(seq_id), encoded)
             }
         };
-        let encoded = event.encode();
         {
             let mut guard = channel
                 .buffer
@@ -1377,6 +1412,7 @@ impl SseHub {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 struct SeqId {
     buf: [u8; 20],
     start: usize,
@@ -1582,5 +1618,72 @@ mod tests {
             .map(|id| Bytes::from(format!("id: {id}\ndata: x\n\n")))
             .collect();
         assert_eq!(frames, expected);
+    }
+
+    #[test]
+    fn publish_auto_seq_uses_stack_seq_id_and_replays_large_u64_values() {
+        let hub = SseHub::new(8, Duration::from_secs(60));
+        let first = hub.publish("updates", SseEvent::new("one"));
+        let second = hub.publish("updates", SseEvent::new("two").with_event("tick"));
+        assert_eq!(&first[..], b"id: 1\r\ndata: one\r\n\r\n");
+        assert_eq!(&second[..], b"id: 2\r\nevent: tick\r\ndata: two\r\n\r\n");
+
+        let channel = hub.topics.get("updates").expect("topic created");
+        {
+            let buffer = channel.buffer.read().unwrap();
+            assert!(matches!(buffer.entries[0].0, EventId::Seq(_)));
+            assert!(matches!(buffer.entries[1].0, EventId::Seq(_)));
+            let replayed = buffer.replay_since("1");
+            assert_eq!(replayed, vec![second]);
+        }
+
+        channel.next_seq.store(u64::MAX - 1, Ordering::Relaxed);
+        drop(channel);
+
+        let penult = hub.publish("updates", SseEvent::new("near-max"));
+        let max_frame = hub.publish("updates", SseEvent::new("max"));
+        let penult_id = (u64::MAX - 1).to_string();
+        let max_id = u64::MAX.to_string();
+        assert_eq!(
+            std::str::from_utf8(&penult).unwrap(),
+            format!("id: {penult_id}\r\ndata: near-max\r\n\r\n")
+        );
+        assert_eq!(
+            std::str::from_utf8(&max_frame).unwrap(),
+            format!("id: {max_id}\r\ndata: max\r\n\r\n")
+        );
+
+        let channel = hub.topics.get("updates").expect("topic retained");
+        let buffer = channel.buffer.read().unwrap();
+        let replayed = buffer.replay_since(&penult_id);
+        assert_eq!(replayed, vec![max_frame]);
+    }
+
+    #[test]
+    fn publish_custom_id_sanitizes_crlf_and_nul_on_wire_and_replay() {
+        let hub = SseHub::new(8, Duration::from_secs(60));
+        let first = hub.publish("sanitized", SseEvent::new("a").with_id("evt\r\n1\0x"));
+        let second = hub.publish("sanitized", SseEvent::new("b").with_id("evt2"));
+        assert_eq!(&first[..], b"id: evt1x\r\ndata: a\r\n\r\n");
+        assert_eq!(&second[..], b"id: evt2\r\ndata: b\r\n\r\n");
+
+        let channel = hub.topics.get("sanitized").expect("topic created");
+        let buffer = channel.buffer.read().unwrap();
+        assert!(matches!(buffer.entries[0].0, EventId::Custom(ref id) if id == "evt1x"));
+        assert_eq!(buffer.replay_since("evt1x"), vec![second.clone()]);
+        assert_eq!(buffer.replay_since("evt\r\n1\0x"), vec![second]);
+    }
+
+    #[tokio::test]
+    async fn publish_returns_encoded_event_when_topic_map_is_full() {
+        let hub = SseHub::with_config(SseHubConfig {
+            max_topics: 1,
+            heartbeat_interval: Duration::from_secs(60),
+            ..SseHubConfig::default()
+        });
+        let _active = hub.subscribe_response("occupied", None);
+        let fallback = hub.publish("overflow", SseEvent::new("payload").with_id("custom"));
+        assert_eq!(&fallback[..], b"id: custom\r\ndata: payload\r\n\r\n");
+        assert!(!hub.topics.contains_key("overflow"));
     }
 }

@@ -1,4 +1,4 @@
-"""Mode-parametrized unit tests for ``SyncDb2Driver``, ``AsyncDb2Driver``, and Db2 pools."""
+"""Mode-parametrized unit tests for ``SyncDB2Driver``, ``AsyncDB2Driver``, and Db2 pools."""
 
 from __future__ import annotations
 
@@ -14,10 +14,10 @@ import pytest
 from anyio import Event, create_task_group
 
 from vertebra._vertebra import InterfaceError, LeaseBroker, NotSupportedError
-from vertebra.db.adapters.db2._async import AsyncDb2Driver, AsyncDb2Pool
-from vertebra.db.adapters.db2._base import _Db2DriverBase
-from vertebra.db.adapters.db2._sync import SyncDb2Driver, SyncDb2Pool
-from vertebra.db.adapters.db2.config import Db2Config
+from vertebra.db.adapters.db2._async import AsyncDB2Driver, AsyncDB2Pool
+from vertebra.db.adapters.db2._base import _DB2DriverBase
+from vertebra.db.adapters.db2._sync import SyncDB2Driver, SyncDB2Pool
+from vertebra.db.adapters.db2.config import DB2Config
 from vertebra.db.arrow import ArrowCursor
 
 type _Mode = Literal["sync", "async"]
@@ -31,7 +31,7 @@ class _ItemRow(msgspec.Struct, frozen=True):
 
 
 class _FakeSyncLobReader:
-    """Fake native ``SyncDb2LobReader`` tracking chunk reads, close, and optional pool return."""
+    """Fake native ``SyncDB2LobReader`` tracking chunk reads, close, and optional pool return."""
 
     __slots__ = ("_chunks", "_on_close", "_pos", "closed", "is_binary", "total_length")
 
@@ -84,7 +84,7 @@ class _FakeSyncLobReader:
 
 
 class _FakeAsyncLobReader:
-    """Fake native ``AsyncDb2LobReader`` tracking chunk reads, close, and optional pool return."""
+    """Fake native ``AsyncDB2LobReader`` tracking chunk reads, close, and optional pool return."""
 
     __slots__ = ("_chunks", "_on_close", "_pos", "closed", "is_binary", "total_length")
 
@@ -137,7 +137,7 @@ class _FakeAsyncLobReader:
 
 
 class _FakeSyncArrowStream:
-    """Fake native ``SyncDb2ArrowStream`` yielding batches lazily and tracking close."""
+    """Fake native ``SyncDB2ArrowStream`` yielding batches lazily and tracking close."""
 
     __slots__ = ("_batches", "_on_close", "_pos", "closed")
 
@@ -172,7 +172,7 @@ class _FakeSyncArrowStream:
 
 
 class _FakeAsyncArrowStream:
-    """Fake native ``AsyncDb2ArrowStream`` yielding batches lazily and tracking close."""
+    """Fake native ``AsyncDB2ArrowStream`` yielding batches lazily and tracking close."""
 
     __slots__ = ("_batches", "_on_close", "_pos", "closed")
 
@@ -473,9 +473,9 @@ def _build_driver(
     fail_connect: bool = False,
     cancel_supported: bool = True,
     rollback_hook: Callable[[], Any] | None = None,
-) -> tuple[SyncDb2Driver | AsyncDb2Driver, _FakeNativeClient]:
+) -> tuple[SyncDB2Driver | AsyncDB2Driver, _FakeNativeClient]:
     """Construct a sync or async Db2 driver backed by a fake native client."""
-    cfg = Db2Config(host="127.0.0.1", port=50_000, database="testdb")
+    cfg = DB2Config(host="127.0.0.1", port=50_000, database="testdb")
     fake = _FakeNativeClient(
         async_mode=(mode == "async"),
         fail_connect=fail_connect,
@@ -483,8 +483,8 @@ def _build_driver(
         rollback_hook=rollback_hook,
     )
     if mode == "sync":
-        return SyncDb2Driver(cfg, broker=broker, client=cast("Any", fake)), fake
-    return AsyncDb2Driver(cfg, broker=broker, client=cast("Any", fake)), fake
+        return SyncDB2Driver(cfg, broker=broker, client=cast("Any", fake)), fake
+    return AsyncDB2Driver(cfg, broker=broker, client=cast("Any", fake)), fake
 
 
 @pytest.mark.anyio
@@ -524,10 +524,10 @@ async def test_driver_single_call_methods_delegate_and_hydrate(mode: _Mode) -> N
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_cursor_and_arrow_stream_forward_parameters(mode: _Mode) -> None:
     """Cursor, ``select_to_arrow``, and ``stream_arrow_batches`` forward args and close native streams on early break."""
-    cfg = Db2Config(host="127.0.0.1", port=50_000, database="testdb")
+    cfg = DB2Config(host="127.0.0.1", port=50_000, database="testdb")
     native_pool = _FakeNativePool(async_mode=(mode == "async"))
     if mode == "sync":
-        pool = SyncDb2Pool(cfg, native_pool=cast("Any", native_pool))
+        pool = SyncDB2Pool(cfg, native_pool=cast("Any", native_pool))
         driver = pool.acquire()
         fake = cast("_FakeNativeClient", driver._client)
         cur = cast("_FakeCursor", driver.cursor(lazy_begin=True))
@@ -549,7 +549,7 @@ async def test_driver_cursor_and_arrow_stream_forward_parameters(mode: _Mode) ->
         driver.close()
         pool.close()
     else:
-        pool_async = AsyncDb2Pool(cfg, native_pool=cast("Any", native_pool))
+        pool_async = AsyncDB2Pool(cfg, native_pool=cast("Any", native_pool))
         driver_async = await pool_async.acquire()
         fake = cast("_FakeNativeClient", driver_async._client)
         cur = cast("_FakeCursor", driver_async.cursor(lazy_begin=True))
@@ -578,10 +578,10 @@ async def test_driver_cursor_and_arrow_stream_forward_parameters(mode: _Mode) ->
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_stream_lob_iterates_chunks_and_early_drop_returns_pool_slot(mode: _Mode) -> None:
     """``stream_lob`` iterates chunks and early close returns the borrowed pool slot."""
-    cfg = Db2Config(host="127.0.0.1", port=50_000, database="testdb")
+    cfg = DB2Config(host="127.0.0.1", port=50_000, database="testdb")
     native_pool = _FakeNativePool(async_mode=(mode == "async"))
     if mode == "sync":
-        pool = SyncDb2Pool(cfg, native_pool=cast("Any", native_pool))
+        pool = SyncDB2Pool(cfg, native_pool=cast("Any", native_pool))
         driver = pool.acquire()
         with driver.stream_lob("SELECT payload FROM docs WHERE id = ?", (1,), column_index=0) as reader:
             assert reader.is_binary is True
@@ -593,7 +593,7 @@ async def test_driver_stream_lob_iterates_chunks_and_early_drop_returns_pool_slo
         driver.close()
         pool.close()
     else:
-        pool_async = AsyncDb2Pool(cfg, native_pool=cast("Any", native_pool))
+        pool_async = AsyncDB2Pool(cfg, native_pool=cast("Any", native_pool))
         driver_async = await pool_async.acquire()
         reader_async = await driver_async.stream_lob("SELECT payload FROM docs WHERE id = ?", (1,), column_index=0)
         async with reader_async:
@@ -613,7 +613,7 @@ async def test_driver_transaction_rolls_back_on_base_exception(mode: _Mode) -> N
     """``transaction()`` rolls back on ``BaseException`` and resets ``in_transaction``."""
     driver, fake = _build_driver(mode)
     if mode == "sync":
-        sync_drv = cast("SyncDb2Driver", driver)
+        sync_drv = cast("SyncDB2Driver", driver)
         with pytest.raises(KeyboardInterrupt), sync_drv.transaction():
             assert sync_drv.in_transaction is True
             sync_drv.savepoint("sp_one")
@@ -621,7 +621,7 @@ async def test_driver_transaction_rolls_back_on_base_exception(mode: _Mode) -> N
             sync_drv.release_savepoint("sp_one")
             raise KeyboardInterrupt
     else:
-        async_drv = cast("AsyncDb2Driver", driver)
+        async_drv = cast("AsyncDB2Driver", driver)
         with pytest.raises(KeyboardInterrupt):
             async with async_drv.transaction():
                 assert async_drv.in_transaction is True
@@ -649,7 +649,7 @@ async def test_async_driver_transaction_rollback_shielded_on_cancellation() -> N
         rollback_completed = True
 
     driver_raw, _ = _build_driver("async", rollback_hook=_slow_rollback)
-    driver = cast("AsyncDb2Driver", driver_raw)
+    driver = cast("AsyncDB2Driver", driver_raw)
 
     async def _worker() -> None:
         async with driver.transaction():
@@ -715,10 +715,10 @@ async def test_driver_closed_raises_interface_error(mode: _Mode) -> None:
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_pool_acquire_release_and_metrics(mode: _Mode) -> None:
     """Pool acquire/release updates metrics and closing a pooled driver returns its slot without closing the pool."""
-    cfg = Db2Config(host="127.0.0.1", port=50_000, database="testdb", pool_min_size=1, pool_max_size=4)
+    cfg = DB2Config(host="127.0.0.1", port=50_000, database="testdb", pool_min_size=1, pool_max_size=4)
     native_pool = _FakeNativePool(async_mode=(mode == "async"), min_size=1, max_size=4)
     if mode == "sync":
-        with SyncDb2Pool(cfg, native_pool=cast("Any", native_pool)) as pool:
+        with SyncDB2Pool(cfg, native_pool=cast("Any", native_pool)) as pool:
             assert pool.config == cfg
             assert cast("object", pool.native_pool) is native_pool
             assert pool.min_size == 1
@@ -742,10 +742,10 @@ async def test_pool_acquire_release_and_metrics(mode: _Mode) -> None:
             assert pool.borrowed_size == 0
             assert pool.idle_size == 1
         assert _is_closed(pool)
-        with pytest.raises(InterfaceError):
+        with pytest.raises(InterfaceError, match="SyncDB2Pool is closed"):
             pool.acquire()
     else:
-        async with AsyncDb2Pool(cfg, native_pool=cast("Any", native_pool)) as pool_async:
+        async with AsyncDB2Pool(cfg, native_pool=cast("Any", native_pool)) as pool_async:
             assert pool_async.config == cfg
             assert cast("object", pool_async.native_pool) is native_pool
             assert pool_async.min_size == 1
@@ -775,7 +775,7 @@ async def test_pool_acquire_release_and_metrics(mode: _Mode) -> None:
             assert pool_async.borrowed_size == 0
             assert pool_async.idle_size == 1
         assert _is_closed(pool_async)
-        with pytest.raises(InterfaceError):
+        with pytest.raises(InterfaceError, match="AsyncDB2Pool is closed"):
             await pool_async.acquire()
 
 
@@ -792,14 +792,14 @@ async def test_driver_cancel_without_interrupt_token_raises_not_supported(mode: 
 @pytest.mark.parametrize(
     ("driver_cls", "mode"),
     [
-        (SyncDb2Driver, "sync"),
-        (AsyncDb2Driver, "async"),
+        (SyncDB2Driver, "sync"),
+        (AsyncDB2Driver, "async"),
     ],
 )
 def test_driver_mro_places_base_first(driver_cls: type[Any], mode: _Mode) -> None:
-    """Both sync and async Db2 drivers place ``_Db2DriverBase`` first in their MRO."""
+    """Both sync and async Db2 drivers place ``_DB2DriverBase`` first in their MRO."""
     _ = mode
-    assert driver_cls.__mro__[1] is _Db2DriverBase
+    assert driver_cls.__mro__[1] is _DB2DriverBase
     assert driver_cls.dialect == "db2"
     assert driver_cls.dialect_tag == 15
 
@@ -814,7 +814,8 @@ def test_db2_adapter_package_exports_stay_lazy() -> None:
     try:
         mod = importlib.import_module("vertebra.db.adapters.db2")
         assert "vertebra._db2" not in sys.modules
-        assert "Db2Config" in dir(mod)
+        exported = set(dir(mod))
+        assert {"DB2Config", "DB2Core", "SyncDB2Driver", "AsyncDB2Driver", "SyncDB2Pool", "AsyncDB2Pool"} <= exported
         assert mod.DB2_DIALECT_TAG == 15
         assert "vertebra._db2" not in sys.modules
     finally:
@@ -839,7 +840,7 @@ def test_sync_extension_gil_used_false_across_threads() -> None:
 
     def _worker() -> None:
         barrier.wait()
-        client = db2_mod.SyncDb2Client("db2://db2inst1:secret@127.0.0.1:50000/testdb")
+        client = db2_mod.SyncDB2Client("db2://db2inst1:secret@127.0.0.1:50000/testdb")
         with lock:
             results.append((bool(db2_mod.GIL_USED), int(client.port)))
 

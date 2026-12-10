@@ -7,10 +7,9 @@ import multiprocessing
 import subprocess
 import sys
 import time
-from collections.abc import AsyncGenerator, Generator, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, cast
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any, ClassVar, Literal, cast
 from uuid import UUID, uuid4
 
 import msgspec
@@ -19,16 +18,17 @@ from litestar_queues import QueueConfig, QueueService, TaskListPage, Worker, Wor
 from litestar_queues.backends.sqlspec import SQLSpecBackendConfig
 from litestar_queues.events import EventHistoryExtraColumn
 from litestar_queues.exceptions import QueueConfigurationError
-from litestar_queues.models import HeartbeatTouch, TaskRequest, TaskReservation
+from litestar_queues.models import HeartbeatTouch, QueuedTaskRecord, TaskRequest, TaskReservation
+from sqlspec import SQLSpec
 
 from tests.unit.framework._queue_doubles import StatefulAsyncQueueStore
-from vertebra._vertebra import ShmQueueRing
+from vertebra._vertebra import SharedQueue
 from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation
 from vertebra.extensions.litestar.queues import (
     DITaskDependencyProvider,
-    SHMExecutionBackend,
-    SHMQueueBackend,
-    SHMQueueBackendConfig,
+    SharedExecutionBackend,
+    SharedQueueBackend,
+    SharedQueueBackendConfig,
     StoreQueueBackend,
     StoreQueueBackendConfig,
     create_shm_queue_config,
@@ -44,7 +44,7 @@ from vertebra.framework.di import (
     Provider,
     TypeDependency,
 )
-from vertebra.framework.queues.backends import SHMQueueBackend as FrameworkSHMQueueBackend
+from vertebra.framework.queues.backends import SharedQueueBackend as FrameworkSharedQueueBackend
 from vertebra.framework.queues.base import QueueConfig as FrameworkQueueConfig
 from vertebra.framework.queues.base import TaskEnvelope
 from vertebra.typing import MissingDependencyError
@@ -58,7 +58,7 @@ def _cross_process_sum(a: int, b: int) -> int:
 
 def _spawn_producer_enqueue(ring_name: str, result_queue: Any) -> None:
     async def _run() -> str:
-        backend = SHMQueueBackend(ring_name=ring_name)
+        backend = SharedQueueBackend(ring_name=ring_name)
         record = await backend.enqueue("vertebra_test_cross_process_sum", args=(19, 23))
         await backend.close()
         return str(record.id)
@@ -69,7 +69,7 @@ def _spawn_producer_enqueue(ring_name: str, result_queue: Any) -> None:
 
 def _spawn_consumer_worker(ring_name: str, task_id_str: str, result_queue: Any) -> None:
     async def _run() -> tuple[int, str, Any]:
-        backend = SHMQueueBackend(ring_name=ring_name)
+        backend = SharedQueueBackend(ring_name=ring_name)
         service = QueueService(QueueConfig(), queue_backend=backend)
         worker = Worker(service)
         processed = await worker.run_once()
@@ -84,7 +84,7 @@ def _spawn_consumer_worker(ring_name: str, task_id_str: str, result_queue: Any) 
 
 def _spawn_concurrent_claimer(ring_name: str, worker_tag: str, result_queue: Any) -> None:
     async def _run() -> list[str]:
-        backend = SHMQueueBackend(ring_name=ring_name)
+        backend = SharedQueueBackend(ring_name=ring_name)
         claimed_ids: list[str] = []
         while True:
             batch = await backend.claim_many(limit=2)
@@ -472,7 +472,7 @@ class InMemoryAsyncQueueStore(AsyncQueueStore):
 
 def test_shm_queue_backend_adaptive_clamping_bounds() -> None:
     """Verify adaptive clamping bounds clamping behavior."""
-    backend = SHMQueueBackend(min_wakeup_timeout=0.01, max_wakeup_timeout=1.0)
+    backend = SharedQueueBackend(min_wakeup_timeout=0.01, max_wakeup_timeout=1.0)
     assert backend.min_wakeup_timeout == 0.01
     assert backend.max_wakeup_timeout == 1.0
 
@@ -480,7 +480,7 @@ def test_shm_queue_backend_adaptive_clamping_bounds() -> None:
 @pytest.mark.anyio
 async def test_shm_queue_backend_wait_for_wakeups_timeout() -> None:
     """Verify wait_for_wakeups returns False on timeout."""
-    backend = SHMQueueBackend(min_wakeup_timeout=0.001, max_wakeup_timeout=0.005)
+    backend = SharedQueueBackend(min_wakeup_timeout=0.001, max_wakeup_timeout=0.005)
     result = await backend.wait_for_wakeups(timeout=0.002)
     assert result is False
 
@@ -488,7 +488,7 @@ async def test_shm_queue_backend_wait_for_wakeups_timeout() -> None:
 @pytest.mark.anyio
 async def test_shm_queue_backend_wait_for_wakeups_notification() -> None:
     """Verify wait_for_wakeups returns True when notified."""
-    backend = SHMQueueBackend(min_wakeup_timeout=0.001, max_wakeup_timeout=1.0)
+    backend = SharedQueueBackend(min_wakeup_timeout=0.001, max_wakeup_timeout=1.0)
     waiting = asyncio.Event()
 
     class _TrackedEvent(asyncio.Event):
@@ -508,38 +508,81 @@ async def test_shm_queue_backend_wait_for_wakeups_notification() -> None:
     assert result is True
 
 
+class _RecordingQueueService:
+    """Concrete queue service double recording execute_record invocations."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[QueuedTaskRecord, str | None]] = []
+
+    async def execute_record(
+        self,
+        record: QueuedTaskRecord,
+        *,
+        worker_id: str | None = None,
+    ) -> QueuedTaskRecord:
+        self.calls.append((record, worker_id))
+        return record
+
+
+class _TaskStub(msgspec.Struct, frozen=True):
+    """Concrete task descriptor double for DITaskDependencyProvider tests."""
+
+    fn: Callable[..., Any]
+    name: str = "demo"
+
+
+class _StubSQLSpecConfig:
+    """Concrete SQLSpec configuration double for create_sqlspec_queue_config tests."""
+
+    is_async: ClassVar[bool] = False
+    is_replica: bool = False
+    _is_replica: bool = False
+
+    def __init__(self) -> None:
+        self.statement_config: Any = None
+        self.extension_config: dict[str, Any] = {}
+        self.driver_features: dict[str, Any] = {}
+
+
+class _StubQueueStore:
+    """Concrete queue store class placeholder for SQLSpec config tests."""
+
+
+class _StubEventsStore:
+    """Concrete events store class placeholder for SQLSpec config tests."""
+
+
 @pytest.mark.anyio
 async def test_shm_execution_backend_execute() -> None:
-    """Verify SHMExecutionBackend executes records directly via the queue service."""
-    backend = SHMExecutionBackend()
-    service_mock = MagicMock()
-    record_mock = MagicMock()
-    service_mock.execute_record = AsyncMock(return_value=record_mock)
+    """Verify SharedExecutionBackend executes records directly via the queue service."""
+    backend = SharedExecutionBackend()
+    service = _RecordingQueueService()
+    record = QueuedTaskRecord(task_name="demo")
 
-    executed = await backend.execute(service_mock, record_mock, worker_id="test-worker")
-    assert executed is record_mock
-    service_mock.execute_record.assert_awaited_once_with(record_mock, worker_id="test-worker")
+    executed = await backend.execute(cast("QueueService", service), record, worker_id="test-worker")
+    assert executed is record
+    assert service.calls == [(record, "test-worker")]
 
 
 def test_create_shm_queue_config() -> None:
     """Verify create_shm_queue_config produces a valid QueueConfig."""
     cfg = create_shm_queue_config()
-    assert isinstance(cfg.queue_backend, SHMQueueBackendConfig)
-    assert cfg.execution_backend == "vertebra.extensions.litestar.queues.backend.SHMExecutionBackend"
+    assert isinstance(cfg.queue_backend, SharedQueueBackendConfig)
+    assert cfg.execution_backend == "vertebra.extensions.litestar.queues.backend.SharedExecutionBackend"
 
     resolved_queue = cfg.get_queue_backend()
-    assert isinstance(resolved_queue, SHMQueueBackend)
+    assert isinstance(resolved_queue, SharedQueueBackend)
     resolved_exec = cfg.get_execution_backend()
-    assert isinstance(resolved_exec, SHMExecutionBackend)
+    assert isinstance(resolved_exec, SharedExecutionBackend)
 
 
 def test_create_sqlspec_queue_config() -> None:
     """Verify create_sqlspec_queue_config constructs SQLSpecBackendConfig and channels events."""
-    sqlspec_cfg_mock = MagicMock()
+    sqlspec_cfg = _StubSQLSpecConfig()
     cfg = create_sqlspec_queue_config(
-        sqlspec_config=sqlspec_cfg_mock,
-        queue_store_class=MagicMock,
-        events_store_class=MagicMock,
+        sqlspec_config=sqlspec_cfg,
+        queue_store_class=_StubQueueStore,
+        events_store_class=_StubEventsStore,
     )
     assert cfg.events is not None
     assert cfg.worker is not None
@@ -649,38 +692,36 @@ async def test_di_task_dependency_provider_resolution(use_external_app_context: 
     ) -> str:
         return f"{payload}:{config.app_name}:{typed_cfg.app_name}:{task_id}:{task}:{record}:{context}"
 
-    task_mock = MagicMock()
-    task_mock.fn = sample_task
-    record_mock = MagicMock()
-    record_mock.id = uuid4()
+    task_stub = _TaskStub(fn=sample_task, name="sample_task")
+    record = QueuedTaskRecord(task_name="sample_task")
     exec_context = {"trace": "test-token-placeholder"}
 
     if use_external_app_context:
         registry.freeze()
         async with DIContext(registry, "app") as app_ctx:
             provider = DITaskDependencyProvider(registry, app_di_context=app_ctx)
-            async with provider(task_mock, record_mock, context=exec_context) as resolved_deps:
+            async with provider(task_stub, record, context=exec_context) as resolved_deps:
                 assert "payload" not in resolved_deps
                 assert resolved_deps["config"] is cfg
                 assert resolved_deps["typed_cfg"] is cfg
-                assert resolved_deps["task"] is task_mock
-                assert resolved_deps["record"] is record_mock
+                assert resolved_deps["task"] is task_stub
+                assert resolved_deps["record"] is record
                 assert resolved_deps["context"] is exec_context
-                assert resolved_deps["task_id"] == str(record_mock.id)
+                assert resolved_deps["task_id"] == str(record.id)
             await provider.close()
             assert await app_ctx.solve("config") is cfg
     else:
         async with (
             DITaskDependencyProvider(registry) as provider,
-            provider(task_mock, record_mock, context=exec_context) as resolved_deps,
+            provider(task_stub, record, context=exec_context) as resolved_deps,
         ):
             assert "payload" not in resolved_deps
             assert resolved_deps["config"] is cfg
             assert resolved_deps["typed_cfg"] is cfg
-            assert resolved_deps["task"] is task_mock
-            assert resolved_deps["record"] is record_mock
+            assert resolved_deps["task"] is task_stub
+            assert resolved_deps["record"] is record
             assert resolved_deps["context"] is exec_context
-            assert resolved_deps["task_id"] == str(record_mock.id)
+            assert resolved_deps["task_id"] == str(record.id)
 
 
 @pytest.mark.anyio
@@ -732,19 +773,17 @@ async def test_di_task_dependency_provider_generator_lifo_teardown(raise_in_body
     ) -> str:
         return f"{app_res}:{handler_res}"
 
-    task_mock = MagicMock()
-    task_mock.fn = sample_task
-    record_mock = MagicMock()
-    record_mock.id = uuid4()
+    task_stub = _TaskStub(fn=sample_task, name="sample_task")
+    record = QueuedTaskRecord(task_name="sample_task")
 
     provider = DITaskDependencyProvider(registry)
     if raise_in_body:
         with pytest.raises(RuntimeError, match="boom"):
-            async with provider(task_mock, record_mock, context=None) as resolved_deps:
+            async with provider(task_stub, record, context=None) as resolved_deps:
                 assert resolved_deps == {"app_res": "app-conn", "handler_res": "req-1+req-2+handler"}
                 raise RuntimeError("boom")
     else:
-        async with provider(task_mock, record_mock, context=None) as resolved_deps:
+        async with provider(task_stub, record, context=None) as resolved_deps:
             assert resolved_deps == {"app_res": "app-conn", "handler_res": "req-1+req-2+handler"}
 
     assert events == [
@@ -757,7 +796,7 @@ async def test_di_task_dependency_provider_generator_lifo_teardown(raise_in_body
         "exit:req1",
     ]
 
-    async with provider(task_mock, record_mock, context=None) as second_deps:
+    async with provider(task_stub, record, context=None) as second_deps:
         assert second_deps == {"app_res": "app-conn", "handler_res": "req-1+req-2+handler"}
 
     assert events.count("enter:app") == 1
@@ -780,18 +819,15 @@ async def test_di_task_dependency_provider_missing_and_default_dependency() -> N
     def defaulted_task(optional: NamedDependency[str] = "fallback") -> str:
         return optional
 
-    record_mock = MagicMock()
-    record_mock.id = uuid4()
+    record = QueuedTaskRecord(task_name="demo")
 
-    missing_mock = MagicMock()
-    missing_mock.fn = missing_task
+    missing_stub = _TaskStub(fn=missing_task, name="missing_task")
     with pytest.raises(MissingProviderError):
-        async with provider(missing_mock, record_mock, context=None):
+        async with provider(missing_stub, record, context=None):
             pass
 
-    default_mock = MagicMock()
-    default_mock.fn = defaulted_task
-    async with provider(default_mock, record_mock, context=None) as resolved:
+    default_stub = _TaskStub(fn=defaulted_task, name="defaulted_task")
+    async with provider(default_stub, record, context=None) as resolved:
         assert resolved == {}
 
     await provider.close()
@@ -810,15 +846,15 @@ def test_missing_dependency_error_on_missing_queues(monkeypatch: pytest.MonkeyPa
     assert shm_cfg_exc.value.install_package == "litestar-queues"
 
     with pytest.raises(MissingDependencyError) as shm_exec_exc:
-        SHMExecutionBackend()
+        SharedExecutionBackend()
     assert shm_exec_exc.value.package == "litestar-queues"
     assert shm_exec_exc.value.install_package == "litestar-queues"
 
 
 def test_shm_queue_ring_bounds_and_futex_wait_wake() -> None:
-    """Verify ShmQueueRing payload/capacity errors, idle wait timeout, and prompt push wakeup."""
+    """Verify SharedQueue payload/capacity errors, idle wait timeout, and prompt push wakeup."""
     ring_name = f"vertebra-ring-bounds-{uuid4().hex}-{'x' * 36}"
-    ring = ShmQueueRing(ring_name, capacity=2, slot_bytes=16)
+    ring = SharedQueue(ring_name, capacity=2, slot_bytes=16)
     try:
         assert ring.name == ring_name
         assert ring.wait(timeout_ms=20) is False
@@ -842,7 +878,7 @@ def test_shm_queue_ring_bounds_and_futex_wait_wake() -> None:
         assert ring.pop() == b"awake"
     finally:
         ring.close()
-        ShmQueueRing.unlink(ring_name)
+        SharedQueue.unlink(ring_name)
 
 
 def test_shm_queue_backend_multiprocess_producer_exit_and_worker_execution() -> None:
@@ -867,7 +903,7 @@ def test_shm_queue_backend_multiprocess_producer_exit_and_worker_execution() -> 
         assert status == "completed"
         assert result == 42
     finally:
-        ShmQueueRing.unlink(ring_name)
+        SharedQueue.unlink(ring_name)
 
 
 @pytest.mark.anyio
@@ -875,7 +911,7 @@ async def test_shm_queue_backend_multiprocess_concurrent_claims_no_double_claim(
     """Verify two spawned worker processes racing claim_many never double-claim a task."""
     ring_name = f"vertebra-race-claim-ring-{uuid4().hex}-{'r' * 24}"
     ctx = multiprocessing.get_context("spawn")
-    backend = SHMQueueBackend(ring_name=ring_name)
+    backend = SharedQueueBackend(ring_name=ring_name)
     try:
         expected_ids: set[str] = set()
         for idx in range(12):
@@ -900,14 +936,14 @@ async def test_shm_queue_backend_multiprocess_concurrent_claims_no_double_claim(
         assert set(claimed_1) | set(claimed_2) == expected_ids
     finally:
         await backend.close()
-        ShmQueueRing.unlink(ring_name)
+        SharedQueue.unlink(ring_name)
 
 
 @pytest.mark.anyio
 async def test_shm_queue_backend_full_base_contract_surface() -> None:
-    """Exercise the complete BaseQueueBackend method surface on SHMQueueBackend."""
+    """Exercise the complete BaseQueueBackend method surface on SharedQueueBackend."""
     ring_name = f"vertebra-full-surface-ring-{uuid4().hex}-{'s' * 20}"
-    backend = SHMQueueBackend(ring_name=ring_name)
+    backend = SharedQueueBackend(ring_name=ring_name)
     try:
         assert await backend.open() is True
         assert backend.capabilities.supports_worker_wakeups is True
@@ -1013,16 +1049,16 @@ async def test_shm_queue_backend_full_base_contract_surface() -> None:
         assert cleaned >= 3
     finally:
         await backend.close()
-        ShmQueueRing.unlink(ring_name)
+        SharedQueue.unlink(ring_name)
 
 
 @pytest.mark.anyio
 async def test_framework_shm_queue_backend_cross_handle_persistence() -> None:
-    """Verify framework SHMQueueBackend persists tasks, leases, and identities in ShmQueueRing."""
+    """Verify framework SharedQueueBackend persists tasks, leases, and identities in SharedQueue."""
     ring_name = f"vertebra-fw-shm-{uuid4().hex}-{'f' * 20}"
     cfg = FrameworkQueueConfig(backend_url=f"shm://{ring_name}", visibility_timeout_seconds=0.05)
-    producer = FrameworkSHMQueueBackend(cfg)
-    consumer = FrameworkSHMQueueBackend(cfg)
+    producer = FrameworkSharedQueueBackend(cfg)
+    consumer = FrameworkSharedQueueBackend(cfg)
     try:
         env = TaskEnvelope(task_id="fw-task-1", task_name="compute", lane="cpu", args=(1,))
         await producer.enqueue(env)
@@ -1046,7 +1082,7 @@ async def test_framework_shm_queue_backend_cross_handle_persistence() -> None:
         assert renewed is not None
     finally:
         await consumer.close()
-        ShmQueueRing.unlink(ring_name)
+        SharedQueue.unlink(ring_name)
 
 
 @task("vertebra_test_store_worker_record")
@@ -1400,7 +1436,7 @@ async def test_store_queue_backend_claim_task_fallback_releases_other_entries_wi
 
 
 def test_shm_backend_imports_cleanly_without_litestar_queues_and_fails_on_backend_access() -> None:
-    """Verify shm_backend imports and constructs SHMQueueBackendConfig when litestar_queues is blocked."""
+    """Verify shm_backend imports and constructs SharedQueueBackendConfig when litestar_queues is blocked."""
     script = (
         "import importlib, sys\n"
         "from vertebra.typing import MissingDependencyError\n"
@@ -1415,15 +1451,15 @@ def test_shm_backend_imports_cleanly_without_litestar_queues_and_fails_on_backen
         "):\n"
         "    sys.modules[mod] = None\n"
         "shm_mod = importlib.import_module('vertebra.extensions.litestar.queues.shm_backend')\n"
-        "cfg = shm_mod.SHMQueueBackendConfig(segment_name='isolated_ring')\n"
+        "cfg = shm_mod.SharedQueueBackendConfig(segment_name='isolated_ring')\n"
         "assert cfg.segment_name == 'isolated_ring'\n"
         "assert 'vertebra.extensions.litestar.queues.backend' not in sys.modules\n"
         "try:\n"
-        "    getattr(shm_mod, 'SHMQueueBackend')\n"
+        "    getattr(shm_mod, 'SharedQueueBackend')\n"
         "except MissingDependencyError as exc:\n"
         "    assert exc.install_package == 'litestar-queues'\n"
         "else:\n"
-        "    raise AssertionError('Expected MissingDependencyError when accessing SHMQueueBackend')\n"
+        "    raise AssertionError('Expected MissingDependencyError when accessing SharedQueueBackend')\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", script],
@@ -1558,24 +1594,19 @@ async def test_di_task_dependency_provider_rejects_positional_only_dependency() 
     ) -> str:
         return f"{order_id}:{config.app_name}"
 
-    bad_task = MagicMock()
-    bad_task.name = "positional_dep_task"
-    bad_task.fn = positional_dep_task
-    record_mock = MagicMock()
-    record_mock.id = uuid4()
+    bad_task = _TaskStub(fn=positional_dep_task, name="positional_dep_task")
+    record = QueuedTaskRecord(task_name="positional_dep_task")
 
     with pytest.raises(DIRegistrationError, match="positional-only"):
         provider.dependency_parameter_names(bad_task)
 
     with pytest.raises(DIRegistrationError, match="positional-only"):
-        async with provider(bad_task, record_mock, context=None):
+        async with provider(bad_task, record, context=None):
             pass
 
-    ok_task = MagicMock()
-    ok_task.name = "positional_arg_with_kw_dep_task"
-    ok_task.fn = positional_arg_with_kw_dep_task
+    ok_task = _TaskStub(fn=positional_arg_with_kw_dep_task, name="positional_arg_with_kw_dep_task")
     assert provider.dependency_parameter_names(ok_task) == frozenset({"config"})
-    async with provider(ok_task, record_mock, context=None) as resolved:
+    async with provider(ok_task, record, context=None) as resolved:
         assert resolved == {"config": cfg}
     await provider.close()
 
@@ -1725,10 +1756,10 @@ async def test_store_queue_backend_list_tasks_handles_over_1000_entries_in_singl
 
 @pytest.mark.anyio
 async def test_shm_queue_backend_list_tasks_filters_and_pagination(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify SHMQueueBackend.list_tasks filters by status, queue, task_name, key, and paginates newest first."""
+    """Verify SharedQueueBackend.list_tasks filters by status, queue, task_name, key, and paginates newest first."""
     _install_monotonic_shm_clock(monkeypatch)
     ring_name = f"vertebra-list-tasks-ring-{uuid4().hex}"
-    backend = SHMQueueBackend(ring_name=ring_name)
+    backend = SharedQueueBackend(ring_name=ring_name)
     try:
         rec_pending = await backend.enqueue("task.alpha", queue="q-a", key="shm-pending")
         rec_scheduled = await backend.enqueue(
@@ -1788,22 +1819,16 @@ async def test_shm_queue_backend_list_tasks_filters_and_pagination(monkeypatch: 
             await backend.list_tasks(offset=-1)
     finally:
         await backend.close()
-        ShmQueueRing.unlink(ring_name)
+        SharedQueue.unlink(ring_name)
 
 
 def test_create_sqlspec_queue_config_forwards_016_options() -> None:
     """Verify create_sqlspec_queue_config forwards 0.16.0 SQLSpecBackendConfig and QueueConfig options."""
-    primary_cfg = MagicMock()
-    primary_cfg.is_replica = False
-    primary_cfg._is_replica = False
-    primary_cfg.driver_features = {}
-    heartbeat_cfg = MagicMock()
-    heartbeat_cfg.is_replica = False
-    heartbeat_cfg._is_replica = False
-    heartbeat_cfg.driver_features = {}
+    primary_cfg = _StubSQLSpecConfig()
+    heartbeat_cfg = _StubSQLSpecConfig()
 
     extra_col = EventHistoryExtraColumn(name="tenant_id", source="tenant_id", indexed=True)
-    sqlspec_instance = MagicMock()
+    sqlspec_instance = SQLSpec()
     cfg = create_sqlspec_queue_config(
         sqlspec_config=primary_cfg,
         sqlspec=sqlspec_instance,

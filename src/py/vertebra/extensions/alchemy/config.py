@@ -33,13 +33,13 @@ if TYPE_CHECKING:
     from vertebra.storage import AsyncObjectStore, SyncObjectStore
 
 type CommitMode = Literal["manual", "autocommit", "autocommit_include_redirect"]
-type AlchemyConfig = AlchemyAsyncConfig | AlchemySyncConfig
+type AlchemyConfig = AsyncAlchemyConfig | SyncAlchemyConfig
 
 __all__ = (
-    "AlchemyAsyncConfig",
     "AlchemyConfig",
-    "AlchemySyncConfig",
+    "AsyncAlchemyConfig",
     "CommitMode",
+    "SyncAlchemyConfig",
     "normalize_alchemy_url",
 )
 
@@ -62,7 +62,7 @@ def normalize_alchemy_url(connection_string: str, *, is_async: bool = True) -> s
 
 
 @dataclass(repr=False)
-class AlchemyAsyncConfig(SQLAlchemyAsyncConfig):
+class AsyncAlchemyConfig(SQLAlchemyAsyncConfig):
     """Vertebra-native asynchronous Advanced Alchemy configuration."""
 
     session_dependency_key: str = "db_session"
@@ -154,7 +154,7 @@ class AlchemyAsyncConfig(SQLAlchemyAsyncConfig):
 
 
 @dataclass(repr=False)
-class AlchemySyncConfig(SQLAlchemySyncConfig):
+class SyncAlchemyConfig(SQLAlchemySyncConfig):
     """Vertebra-native synchronous Advanced Alchemy configuration."""
 
     session_dependency_key: str = "db_session"

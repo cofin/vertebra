@@ -16,7 +16,7 @@ from vertebra.framework.queues._resp import (
     RESPQueueDialect,
     RESPStreamQueueBackend,
     SyncRESPStreamClient,
-    _BaseRESPStreamAdapter,
+    _BaseAsyncRESPStreamAdapter,
     _BaseSyncRESPStreamAdapter,
     _decode_str,
     _decode_stream_entries,
@@ -65,14 +65,14 @@ class RedisQueueBackend(RESPStreamQueueBackend):
 
     @classmethod
     def _wrap_async_client(cls, client: Any) -> AsyncRESPStreamClient:
-        return _RedisStreamAdapter(client)
+        return _AsyncRedisStreamAdapter(client)
 
     @classmethod
     def _wrap_sync_client(cls, client: Any) -> SyncRESPStreamClient:
         return _SyncRedisStreamAdapter(client)
 
 
-class _RedisStreamAdapter(_BaseRESPStreamAdapter):
+class _AsyncRedisStreamAdapter(_BaseAsyncRESPStreamAdapter):
     """Adapter bridging AsyncRedisClient to the AsyncRESPStreamClient protocol."""
 
     __slots__ = ()

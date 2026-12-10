@@ -81,9 +81,9 @@ sources:
 
 | Symbol | Behavior |
 | :--- | :--- |
-| `OrdsEndpointSpec`, `DualityViewSpec` | Frozen structs describing an ORDS operation or an Oracle 26ai JSON Relational Duality View (`view_name`, `root_table`, `etag_checked=True`, `json_schema`). |
+| `ORDSEndpointSpec`, `DualityViewSpec` | Frozen structs describing an ORDS operation or an Oracle 26ai JSON Relational Duality View (`view_name`, `root_table`, `etag_checked=True`, `json_schema`). |
 | `ApexToolSpec`, `ApexSkillSpec` | Frozen structs for generated MCP tool and A2A skill descriptors. |
-| [`ApexOpenAPIGenerator`](../../../../../src/py/vertebra/extensions/apex/openapi.py)[^src-extensions-apex-openapi-py] | `load_ords_openapi(module_name, openapi_doc)` walks `paths[path][method]` and extracts path/query `parameters[]` and `requestBody` into `OrdsEndpointSpec` entries. `register_duality_view(spec)` adds a `DualityViewSpec`. `to_mcp_tools()` and `to_a2a_skills()` emit `ApexToolSpec` and `ApexSkillSpec` lists. |
+| [`ApexOpenAPIGenerator`](../../../../../src/py/vertebra/extensions/apex/openapi.py)[^src-extensions-apex-openapi-py] | `load_ords_openapi(module_name, openapi_doc)` walks `paths[path][method]` and extracts path/query `parameters[]` and `requestBody` into `ORDSEndpointSpec` entries. `register_duality_view(spec)` adds a `DualityViewSpec`. `to_mcp_tools()` and `to_a2a_skills()` emit `ApexToolSpec` and `ApexSkillSpec` lists. |
 
 ## 4. Policy-Gated APEX & ORDS Agent Gateway (`gateway.py`)
 

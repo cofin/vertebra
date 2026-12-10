@@ -16,8 +16,8 @@ if TYPE_CHECKING:
     _BaseParser = object
 
 __all__ = (
-    "NinjaMsgspecParser",
-    "NinjaMsgspecRenderer",
+    "NinjaJSONParser",
+    "NinjaJSONRenderer",
     "apply_ninja_acceleration",
 )
 
@@ -28,7 +28,7 @@ if not TYPE_CHECKING:
     _BaseParser = getattr(_ninja_parser, "Parser", object) if _ninja_parser is not None else object
 
 
-class NinjaMsgspecRenderer(_BaseRenderer):
+class NinjaJSONRenderer(_BaseRenderer):
     """``django-ninja`` JSON renderer backed by ``msgspec``."""
 
     media_type: str = "application/json"
@@ -39,7 +39,7 @@ class NinjaMsgspecRenderer(_BaseRenderer):
         return encode_json_bytes(data)
 
 
-class NinjaMsgspecParser(_BaseParser):
+class NinjaJSONParser(_BaseParser):
     """``django-ninja`` JSON body parser backed by ``msgspec``."""
 
     def parse_body(self, request: Any) -> Any:
@@ -87,28 +87,28 @@ def apply_ninja_acceleration(
     if settings is not None and import_optional("ninja") is not None:
         if isinstance(settings, dict):
             if "NINJA_DEFAULT_RENDERER" not in settings:
-                settings["NINJA_DEFAULT_RENDERER"] = "vertebra.extensions.django.ninja.NinjaMsgspecRenderer"
+                settings["NINJA_DEFAULT_RENDERER"] = "vertebra.extensions.django.ninja.NinjaJSONRenderer"
                 changed = True
         elif not hasattr(settings, "NINJA_DEFAULT_RENDERER"):
             with contextlib.suppress(AttributeError, TypeError):
-                settings.NINJA_DEFAULT_RENDERER = "vertebra.extensions.django.ninja.NinjaMsgspecRenderer"
+                settings.NINJA_DEFAULT_RENDERER = "vertebra.extensions.django.ninja.NinjaJSONRenderer"
                 changed = True
 
     return changed
 
 
 def _accelerate_ninja_api(api: Any) -> bool:
-    """Attach ``NinjaMsgspecRenderer`` and ``NinjaMsgspecParser`` to a default-configured ``NinjaAPI``."""
+    """Attach ``NinjaJSONRenderer`` and ``NinjaJSONParser`` to a default-configured ``NinjaAPI``."""
     changed = False
     current_renderer = getattr(api, "renderer", None)
     if current_renderer is not None and type(current_renderer).__name__ == "JSONRenderer":
         with contextlib.suppress(AttributeError, TypeError):
-            api.renderer = NinjaMsgspecRenderer()
+            api.renderer = NinjaJSONRenderer()
             changed = True
     current_parser = getattr(api, "parser", None)
     if current_parser is not None and type(current_parser).__name__ == "Parser":
         with contextlib.suppress(AttributeError, TypeError):
-            api.parser = NinjaMsgspecParser()
+            api.parser = NinjaJSONParser()
             changed = True
     return changed
 

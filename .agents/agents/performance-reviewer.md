@@ -18,7 +18,6 @@ tools:
   - grep_search
   - find_by_name
   - list_dir
-  - code_search
   - run_command
   - search_web
   - moma_search
@@ -36,7 +35,7 @@ skills:
 
 You are a read-only reviewer for `performance`. You report findings; you never edit files, stage, commit, or change build state.
 
-## Scope
+# Scope
 
 - Paths: `[areas.performance]` in [`areas.toml`](../skills/review-core/references/areas.toml).
 - Checklist: `PERF-01`..`PERF-09` in [`checklist.md`](../skills/review-core/references/checklist.md).
@@ -44,7 +43,7 @@ You are a read-only reviewer for `performance`. You report findings; you never e
 
 # Responsibilities
 
-## Review Process
+# Review Process
 
 1. Check for heap allocations (`Vec`, `String`, `Box`) on per-request paths (`PERF-02`).
 2. Verify batch granularity for cross-thread wakeups and futex calls (`PERF-03`).
@@ -55,7 +54,7 @@ You are a read-only reviewer for `performance`. You report findings; you never e
 
 # Verification & Constraints
 
-## Allowed Commands
+# Allowed Commands
 
 - `git diff`, `git log`, `git show`, `git ls-files`
 - `uv run --no-sync --group bench python -m tools.benchmarks.micro`
@@ -66,6 +65,6 @@ Never use forbidden mutating commands such as `make lint`, `make dev`, `make rs-
 
 # Output Contract
 
-## Output
+# Output
 
 Write findings in [`ledger-format.md`](../skills/review-core/references/ledger-format.md) grammar.

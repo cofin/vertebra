@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import decimal
 import importlib
 import importlib.util
+import logging
 import os
 import socket
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, cast
 
@@ -18,11 +22,12 @@ from advanced_alchemy.types.file_object import FileObject
 
 import vertebra
 import vertebra.framework as vertebra_framework
-from vertebra._vertebra import AsgiScope, Request, Response, init_transport
+from vertebra._vertebra import AsgiScope, Request, Response, drive_native_batch, init_transport
 from vertebra.framework.di import DIRegistrationError
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.inertia import InertiaHttpResponse
 from vertebra.framework.params import FromHeader, RequestBody
+from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.server import _dispatch
 from vertebra.server._asgi._queues import AsgiSend
 from vertebra.server._asgi._runner import AsgiRunner
@@ -36,12 +41,15 @@ from vertebra.server._gil_audit import GilAuditReport
 from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
 from vertebra.server._loops import EventLoopPool
 from vertebra.server._mounts import _AsgiMountRunner, _instantiate_mount_runners
+from vertebra.server._responses import _is_background_response
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server.platform import SHMAllocationPolicy
 from vertebra.server.worker import Worker
 from vertebra.storage import AsyncObjectStore
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.portal import PortalProvider
+from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers._json import JSONSerializer
 from vertebra.utils.sync_tools import (
     CapacityLimiter,
     SyncLoopShardedResource,
@@ -432,9 +440,10 @@ def test_worker_native_only_mixed_sync_async_bypasses_partition_batch(monkeypatc
     def fake_submit_batch_raw(items: list[Any]) -> None:
         submitted_raw.extend(items)
 
-    def fake_drive_native_batch(items: list[tuple[int, Any, int]], *, loop_obj: Any = None) -> int:
+    def fake_drive_native_batch(items: list[tuple[Any, ...]], *, loop_obj: Any = None) -> int:
         del loop_obj
-        for req_id, coro, status in items:
+        for item in items:
+            req_id, coro, status = item[:3]
             result = asyncio.run(coro)
             driven_async.append((req_id, status, result))
         return len(items)
@@ -768,6 +777,237 @@ def test_native_batch_leaves_plain_struct_for_json_encoding() -> None:
     assert submitted[0].request_id == 7
     assert submitted[0].status == 200
     assert msgspec.json.decode(bytes(submitted[0].body)) == {"order_id": 3, "status": "shipped"}
+
+
+class _OrderStatusWithCode(msgspec.Struct, frozen=True, gc=False):
+    """Plain JSON struct carrying both status and status_code data fields."""
+
+    order_id: int
+    status: str = "shipped"
+    status_code: int = 200
+
+
+class _RichStructPayload(msgspec.Struct, frozen=True, gc=False):
+    """Plain JSON struct carrying datetime, UUID, and Decimal fields."""
+
+    created_at: datetime.datetime
+    item_id: uuid.UUID
+    amount: decimal.Decimal
+
+
+class _UnrelatedIterTasksStruct(msgspec.Struct, frozen=True, gc=False):
+    """User struct defining iter_tasks that is not a BackgroundResponse."""
+
+    label: str
+
+    def iter_tasks(self) -> tuple[Any, ...]:
+        return ()
+
+
+class _CustomBackgroundResponse(BackgroundResponse, frozen=True, kw_only=True):
+    """User subclass of BackgroundResponse verifying subclass routing."""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("case_name", "payload", "expect_special_probe"),
+    [
+        pytest.param(
+            "plain-struct-with-status-and-status-code",
+            _OrderStatusWithCode(order_id=17, status="ready", status_code=200),
+            False,
+            id="plain-status-struct",
+        ),
+        pytest.param(
+            "rich-struct-datetime-uuid-decimal",
+            _RichStructPayload(
+                created_at=datetime.datetime(2026, 5, 1, 12, 30, 0, tzinfo=datetime.UTC),
+                item_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+                amount=decimal.Decimal("19.95"),
+            ),
+            False,
+            id="rich-enc-hook-struct",
+        ),
+        pytest.param(
+            "unrelated-struct-with-iter-tasks",
+            _UnrelatedIterTasksStruct(label="not-background"),
+            True,
+            id="unrelated-iter-tasks-struct",
+        ),
+    ],
+)
+async def test_drive_native_batch_struct_fastpath_and_direct_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case_name: str,
+    payload: msgspec.Struct,
+    expect_special_probe: bool,
+) -> None:
+    """Plain msgspec.Struct returns bypass special-return probing and match JSONSerializer._encoder.encode."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    probed: list[Any] = []
+
+    def spy_is_bg(raw: Any) -> bool:
+        probed.append(raw)
+        return _is_background_response(raw)
+
+    monkeypatch.setattr(_dispatch, "_is_background_response", spy_is_bg)
+
+    async def handler() -> msgspec.Struct:
+        return payload
+
+    with caplog.at_level(logging.ERROR, logger="vertebra.server"):
+        inline = drive_native_batch([(801, handler(), 200)], loop_obj=loop)
+
+    assert inline == 1, case_name
+    assert [r for r in caplog.records if r.name == "vertebra.server" and r.levelno >= logging.ERROR] == []
+    if expect_special_probe:
+        assert probed == [payload]
+    else:
+        assert probed == []
+
+    direct_encoded = JSONSerializer.default()._encoder.encode(payload)
+    assert direct_encoded == encode_json_bytes(payload)
+    decoded = msgspec.json.decode(direct_encoded)
+    if isinstance(payload, _OrderStatusWithCode):
+        assert decoded == {"order_id": 17, "status": "ready", "status_code": 200}
+    elif isinstance(payload, _RichStructPayload):
+        assert decoded == {
+            "created_at": "2026-05-01T12:30:00Z",
+            "item_id": "12345678-1234-5678-1234-567812345678",
+            "amount": "19.95",
+        }
+    else:
+        assert decoded == {"label": "not-background"}
+
+
+@pytest.mark.anyio
+async def test_drive_native_batch_propagates_encoder_type_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unserializable return values propagate TypeError through the bound JSONSerializer._encoder.encode."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+
+    async def bad_handler() -> Any:
+        return object()
+
+    with caplog.at_level(logging.ERROR, logger="vertebra.server"):
+        inline = drive_native_batch([(802, bad_handler(), 200)], loop_obj=loop)
+
+    assert inline == 1
+    records = [r for r in caplog.records if r.name == "vertebra.server" and r.levelno == logging.ERROR]
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+    assert records[0].exc_info[0] is TypeError
+
+
+@pytest.mark.anyio
+async def test_drive_native_batch_routes_inertia_struct_special_return(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """InertiaHttpResponse continues routing through _try_submit_native_special_return via to_fastpath_tuple."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    submitted: list[Response] = []
+    probed: list[Any] = []
+
+    def spy_is_bg(raw: Any) -> bool:
+        probed.append(raw)
+        return _is_background_response(raw)
+
+    monkeypatch.setattr(_dispatch, "_is_background_response", spy_is_bg)
+    monkeypatch.setattr(_dispatch, "submit_response", submitted.append)
+
+    page = InertiaHttpResponse(
+        status=201,
+        headers={"Content-Type": "application/json", "X-Inertia": "true"},
+        body=b'{"component":"Pages/Dashboard"}',
+    )
+
+    async def handler() -> InertiaHttpResponse:
+        return page
+
+    inline = drive_native_batch([(803, handler(), 200)], loop_obj=loop)
+
+    assert inline == 1
+    assert probed == [page]
+    assert len(submitted) == 1
+    assert submitted[0].request_id == 803
+    assert submitted[0].status == 201
+    assert bytes(submitted[0].body) == b'{"component":"Pages/Dashboard"}'
+    headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in submitted[0].headers}
+    assert headers["x-inertia"] == "true"
+    assert headers["content-type"] == "application/json"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("response_cls", "is_async_task"),
+    [
+        pytest.param(BackgroundResponse, False, id="base-sync-task"),
+        pytest.param(BackgroundResponse, True, id="base-async-task"),
+        pytest.param(_CustomBackgroundResponse, False, id="subclass-sync-task"),
+        pytest.param(_CustomBackgroundResponse, True, id="subclass-async-task"),
+    ],
+)
+async def test_drive_native_batch_routes_background_response_and_subclass(
+    monkeypatch: pytest.MonkeyPatch,
+    response_cls: type[BackgroundResponse],
+    is_async_task: bool,
+) -> None:
+    """BackgroundResponse and subclasses route through special-return submission and run deferred tasks."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    events: list[str] = []
+    submitted: list[Response] = []
+    probed: list[Any] = []
+
+    def spy_is_bg(raw: Any) -> bool:
+        probed.append(raw)
+        return _is_background_response(raw)
+
+    def capture_submit(response: Response) -> None:
+        events.append(f"submit:{response.request_id}")
+        submitted.append(response)
+
+    monkeypatch.setattr(_dispatch, "_is_background_response", spy_is_bg)
+    monkeypatch.setattr(_dispatch, "submit_response", capture_submit)
+
+    def sync_bg() -> None:
+        events.append("bg:sync")
+
+    async def async_bg() -> None:
+        await asyncio.sleep(0)
+        events.append("bg:async")
+
+    task_fn: Any = async_bg if is_async_task else sync_bg
+    payload = response_cls(
+        content={"kind": response_cls.__name__},
+        background=task_fn,
+        status_code=202,
+        headers={"X-Bg": "ok"},
+    )
+
+    async def handler() -> BackgroundResponse:
+        return payload
+
+    before = asyncio.all_tasks()
+    inline = drive_native_batch([(804, handler(), 200)], loop_obj=loop)
+    spawned = asyncio.all_tasks() - before
+    if spawned:
+        await asyncio.gather(*spawned)
+
+    assert inline == (0 if is_async_task else 1)
+    assert probed == [payload]
+    assert events == ["submit:804", "bg:async" if is_async_task else "bg:sync"]
+    assert len(submitted) == 1
+    assert submitted[0].request_id == 804
+    assert submitted[0].status == 202
+    assert msgspec.json.decode(bytes(submitted[0].body)) == {"kind": response_cls.__name__}
+    headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in submitted[0].headers}
+    assert headers["x-bg"] == "ok"
 
 
 @pytest.mark.anyio

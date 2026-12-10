@@ -10,11 +10,12 @@ import pytest
 from vertebra.agent import (
     AgentMessage,
     AlchemySessionStore,
-    CacheSessionStore,
+    KVSessionStore,
     MemorySessionStore,
     ObjectStoreSessionStore,
     SQLSpecSessionStore,
 )
+from vertebra.framework.security import KVSessionStore as SecurityKVSessionStore
 from vertebra.framework.stores import KeyValueStore
 
 
@@ -36,7 +37,7 @@ async def test_all_five_session_stores() -> None:
     assert await mem_store.load("alice", "s1") is None
 
     backing_mem = KeyValueStore()
-    cache_store = CacheSessionStore(backing_mem, ttl_seconds=60)
+    cache_store = KVSessionStore(backing_mem, ttl_seconds=60)
     await cache_store.save("charlie", "s2", msgs)
     loaded_cache = await cache_store.load("charlie", "s2")
     assert loaded_cache is not None
@@ -197,8 +198,8 @@ async def test_sqlspec_session_store_lock_manager_serializes_and_evicts() -> Non
 
 
 def test_session_store_keys_percent_encode_owner_and_session() -> None:
-    """CacheSessionStore and ObjectStoreSessionStore percent-encode delimiters in keys and paths."""
-    cache_store = CacheSessionStore(object())
+    """KVSessionStore and ObjectStoreSessionStore percent-encode delimiters in keys and paths."""
+    cache_store = KVSessionStore(object())
     assert cache_store._format_key("a:b", "c:d") == "vertebra:agent:session:a%3Ab:c%3Ad"
     obj_store = ObjectStoreSessionStore(cast("Any", object()))
     assert obj_store._format_path("a/b", "../escape") == "agent-sessions/a%2Fb/..%2Fescape.json"
@@ -235,3 +236,12 @@ async def test_object_store_session_store_missing_returns_none_and_errors_propag
     denied_store = ObjectStoreSessionStore(cast("Any", _ErroringObjectStore(PermissionError("access denied"))))
     with pytest.raises(PermissionError, match="access denied"):
         await denied_store.load("alice", "s1")
+
+
+def test_agent_and_security_kv_session_stores_coexist() -> None:
+    """Agent and security KVSessionStore exports resolve to distinct classes without collision."""
+    agent_store: type[Any] = KVSessionStore
+    security_store: type[Any] = SecurityKVSessionStore
+    assert agent_store is not security_store
+    assert agent_store.__module__ == "vertebra.agent.sessions"
+    assert security_store.__module__ == "vertebra.framework.security.sessions"

@@ -596,3 +596,49 @@ async def test_run_next_retries_and_acks_with_fencing_across_backends(config: Qu
     assert "failed" in event_types
     assert event_types[-1] == "completed"
     await service.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "config",
+    [
+        QueueConfig(backend_url="memory://"),
+        QueueConfig(backend=QueueBackendSettings(kind="sqlite", dsn="sqlite:///:memory:")),
+    ],
+    ids=["memory", "sqlite"],
+)
+async def test_protocol_backed_identity_and_control_dispatch(config: QueueConfig) -> None:
+    """Verify uniqueness reservation, terminal reset, cancel_task, and retry_task dispatch via protocols."""
+    service = QueueService(config)
+    assert isinstance(service.backend, QueueIdentityCapable)
+    assert isinstance(service.backend, QueueControlCapable)
+
+    @task(lane="io", unique_by="arguments", unique_until="terminal")
+    async def process_unique(item: str) -> str:
+        return f"processed:{item}"
+
+    service.register(process_unique)
+
+    first = await service.enqueue("process_unique", "order-1")
+    duplicate = await service.enqueue("process_unique", "order-1")
+    assert duplicate.task_id == first.task_id
+    assert duplicate.idempotency_key == first.idempotency_key
+
+    assert await service.run_next() == "processed:order-1"
+
+    second = await service.enqueue("process_unique", "order-1")
+    assert second.task_id != first.task_id
+
+    assert await service.cancel_task(second.task_id) is True
+    cancelled_rec = await service.get_task(second.task_id)
+    assert cancelled_rec is not None
+    assert cancelled_rec.status == "cancelled"
+
+    third = await service.enqueue("process_unique", "order-1")
+    assert third.task_id != second.task_id
+    assert await service.run_next() == "processed:order-1"
+
+    retried = await service.retry_task(second.task_id)
+    assert retried is not None
+    assert await service.run_next() == "processed:order-1"
+    await service.close()

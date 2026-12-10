@@ -6,6 +6,8 @@ from typing import Any
 
 import pytest
 
+from vertebra.framework import live as live_mod
+from vertebra.framework._app import State
 from vertebra.framework.live import (
     HybridLogicalClock,
     LiveState,
@@ -14,6 +16,7 @@ from vertebra.framework.live import (
     StateOpcode,
     live_action,
 )
+from vertebra.framework.security import Principal
 from vertebra.utils.serializers import encode_msgpack_bytes
 
 
@@ -214,3 +217,652 @@ async def test_live_state_subclass_inherits_mro_annotations_and_actions() -> Non
     responses = await room.handle_client_frame(call_frame)
     assert len(responses) == 2
     assert state.count == 8
+
+
+class SecretDocState(LiveState):
+    """Test LiveState holding both public and sensitive fields for projection tests."""
+
+    title: str = "draft"
+    secret_note: str = "classified"
+
+    @live_action
+    async def update_secret(self, title: str, secret_note: str) -> str:
+        self.title = title
+        self.secret_note = secret_note
+        return "ok"
+
+
+def _role_viewer_key(principal: Principal | None) -> str:
+    if principal is None:
+        return "guest"
+    if "admin" in principal.roles:
+        return "admin"
+    if "member" in principal.roles:
+        return "member"
+    return "guest"
+
+
+def _project_doc_snapshot(snapshot: dict[str, Any], principal: Principal | None) -> dict[str, Any]:
+    if principal is not None and "admin" in principal.roles:
+        return dict(snapshot)
+    if principal is not None and "member" in principal.roles:
+        redacted = dict(snapshot)
+        if "secret_note" in redacted:
+            redacted["secret_note"] = "***"
+        return redacted
+    return {k: v for k, v in snapshot.items() if k != "secret_note"}
+
+
+def _project_doc_delta(
+    state: SecretDocState,
+    frame: StateDeltaFrame,
+    principal: Principal | None,
+) -> StateDeltaFrame | None:
+    if principal is None or ("admin" not in principal.roles and "member" not in principal.roles):
+        return None
+    if "admin" in principal.roles:
+        return frame
+    if frame.opcode == StateOpcode.BATCH_PATCH and isinstance(frame.value, dict):
+        redacted_patch = {k: ("***" if k == "secret_note" else v) for k, v in frame.value.items()}
+        return StateDeltaFrame(
+            opcode=frame.opcode,
+            state_id=frame.state_id,
+            field_id=frame.field_id,
+            timestamp_ns=frame.timestamp_ns,
+            value=redacted_patch,
+        )
+    if state.field_name(frame.field_id) == "secret_note":
+        if frame.opcode == StateOpcode.FIELD_DELETE:
+            return StateDeltaFrame(
+                opcode=StateOpcode.FIELD_SET,
+                state_id=frame.state_id,
+                field_id=frame.field_id,
+                timestamp_ns=frame.timestamp_ns,
+                value="***",
+            )
+        return StateDeltaFrame(
+            opcode=frame.opcode,
+            state_id=frame.state_id,
+            field_id=frame.field_id,
+            timestamp_ns=frame.timestamp_ns,
+            value="***",
+        )
+    return frame
+
+
+@pytest.mark.anyio
+async def test_unprojected_room_preserves_single_channel_fast_path() -> None:
+    """Verify unprojected LiveStateRoom allocates no viewer tracking and publishes once to room.channel."""
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    state = GameState(score=1)
+    room = LiveStateRoom("room:fast", state, publish_fn=publish_fn)
+    principal = Principal(subject="alice", roles=frozenset({"admin"}))
+
+    assert room.is_projected is False
+    assert room._viewers is None
+    assert room._viewer_lock is None
+    assert room.active_viewer_channels == ()
+    assert room.viewer_channel(principal) == "room:fast"
+    assert room.attach_viewer(principal) == "room:fast"
+    room.detach_viewer("room:fast")
+
+    state.score = 7
+    sent = await room.broadcast_pending()
+    assert len(sent) == 1
+    assert len(published) == 1
+    assert published[0][0] == "room:fast"
+    assert published[0][1] == sent[0]
+    assert room.published_frames == sent
+
+
+@pytest.mark.parametrize(
+    ("principal", "expected_key"),
+    [
+        (None, "anonymous"),
+        (Principal(subject=""), "anonymous"),
+        (Principal(subject="alice"), "alice"),
+        (Principal(subject="alice", tenant_id="acme"), "acme:alice"),
+    ],
+    ids=["none", "empty-subject", "subject-only", "tenant-and-subject"],
+)
+def test_resolve_viewer_key_default_behavior(principal: Principal | None, expected_key: str) -> None:
+    """Verify default viewer key resolution for anonymous, subject-only, and tenant principals."""
+    room = LiveStateRoom("room:keys", SecretDocState(), project_snapshot=_project_doc_snapshot)
+    assert room.resolve_viewer_key(principal) == expected_key
+    assert room.viewer_channel(principal) == f"room:keys#{expected_key}"
+
+
+@pytest.mark.anyio
+async def test_snapshot_projection_for_sync_response_and_sync_request() -> None:
+    """Verify encode_sync_response and SYNC_REQUEST project snapshots per principal."""
+    state = SecretDocState(title="plan", secret_note="top-secret")
+    room = LiveStateRoom(
+        "doc:1",
+        state,
+        project_snapshot=_project_doc_snapshot,
+        viewer_key=_role_viewer_key,
+    )
+    admin = Principal(subject="adm-1", roles=frozenset({"admin"}))
+    member = Principal(subject="mem-1", roles=frozenset({"member"}))
+    guest = Principal(subject="gst-1", roles=frozenset())
+
+    admin_snap = StateDeltaFrame.decode(room.encode_sync_response(principal=admin))
+    member_snap = StateDeltaFrame.decode(room.encode_sync_response(principal=member))
+    guest_snap = StateDeltaFrame.decode(room.encode_sync_response(principal=guest))
+
+    assert admin_snap.value == {"title": "plan", "secret_note": "top-secret"}
+    assert member_snap.value == {"title": "plan", "secret_note": "***"}
+    assert guest_snap.value == {"title": "plan"}
+
+    sync_req = StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id).encode()
+    admin_resp = await room.handle_client_frame(sync_req, principal=admin)
+    guest_resp = await room.handle_client_frame(sync_req, principal=guest)
+
+    assert len(admin_resp) == 1
+    assert len(guest_resp) == 1
+    assert StateDeltaFrame.decode(admin_resp[0]).value == {"title": "plan", "secret_note": "top-secret"}
+    assert StateDeltaFrame.decode(guest_resp[0]).value == {"title": "plan"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("opcode", "value", "expected_member_opcode", "expected_member_value"),
+    [
+        (StateOpcode.FIELD_SET, "secret-v2", StateOpcode.FIELD_SET, "***"),
+        (StateOpcode.OBJECT_REPLACE, {"nested": "secret-obj"}, StateOpcode.OBJECT_REPLACE, "***"),
+        (StateOpcode.FIELD_DELETE, None, StateOpcode.FIELD_SET, "***"),
+        (
+            StateOpcode.BATCH_PATCH,
+            {"title": "public-v2", "secret_note": "secret-batch"},
+            StateOpcode.BATCH_PATCH,
+            {"title": "public-v2", "secret_note": "***"},
+        ),
+    ],
+    ids=["field-set", "object-replace", "field-delete", "batch-patch"],
+)
+async def test_delta_projection_across_all_four_opcodes(
+    opcode: StateOpcode,
+    value: Any,
+    expected_member_opcode: StateOpcode,
+    expected_member_value: Any,
+) -> None:
+    """Verify per-viewer projection, redaction, suppression, and canonical history across all delta opcodes."""
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    state = SecretDocState(title="init", secret_note="initial-secret")
+    room = LiveStateRoom(
+        "doc:2",
+        state,
+        publish_fn=publish_fn,
+        project_snapshot=_project_doc_snapshot,
+        project_delta=lambda f, p: _project_doc_delta(state, f, p),
+        viewer_key=_role_viewer_key,
+    )
+    admin = Principal(subject="adm", roles=frozenset({"admin"}))
+    member = Principal(subject="mem", roles=frozenset({"member"}))
+    guest = Principal(subject="gst", roles=frozenset())
+
+    assert room.attach_viewer(admin) == "doc:2#admin"
+    assert room.attach_viewer(member) == "doc:2#member"
+    assert room.attach_viewer(guest) == "doc:2#guest"
+
+    secret_fid = LiveState.compute_field_id("secret_note")
+    ts = state._hlc.tick() + 100
+    incoming = StateDeltaFrame(
+        opcode=opcode,
+        state_id=state.state_id,
+        field_id=0 if opcode == StateOpcode.BATCH_PATCH else secret_fid,
+        timestamp_ns=ts,
+        value=value,
+    )
+    raw = incoming.encode()
+
+    caller_frames = await room.handle_client_frame(raw, principal=member)
+    assert len(caller_frames) == 1
+    caller_decoded = StateDeltaFrame.decode(caller_frames[0])
+    assert caller_decoded.opcode == expected_member_opcode
+    assert caller_decoded.value == expected_member_value
+
+    by_channel = {channel: StateDeltaFrame.decode(payload) for channel, payload in published}
+    assert set(by_channel) == {"doc:2#admin", "doc:2#member"}
+    assert by_channel["doc:2#admin"].opcode == opcode
+    assert by_channel["doc:2#admin"].value == value
+    assert by_channel["doc:2#member"].opcode == expected_member_opcode
+    assert by_channel["doc:2#member"].value == expected_member_value
+
+    assert len(room.published_frames) == 1
+    canonical = StateDeltaFrame.decode(room.published_frames[0])
+    assert canonical.opcode == opcode
+    assert canonical.value == value
+
+    guest_ts = ts + 100
+    guest_incoming = StateDeltaFrame(
+        opcode=opcode,
+        state_id=state.state_id,
+        field_id=0 if opcode == StateOpcode.BATCH_PATCH else secret_fid,
+        timestamp_ns=guest_ts,
+        value=value,
+    )
+    guest_caller_frames = await room.handle_client_frame(guest_incoming.encode(), principal=guest)
+    assert guest_caller_frames == []
+    assert len(room.published_frames) == 2
+
+
+@pytest.mark.anyio
+async def test_action_call_projects_deltas_per_viewer_and_for_caller() -> None:
+    """Verify ACTION_CALL broadcasts projected deltas to viewers and returns caller-projected deltas plus ACTION_RESULT."""
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom(
+        "doc:action",
+        state,
+        publish_fn=publish_fn,
+        project_delta=lambda f, p: _project_doc_delta(state, f, p),
+        viewer_key=_role_viewer_key,
+    )
+    admin = Principal(subject="adm", roles=frozenset({"admin"}))
+    member = Principal(subject="mem", roles=frozenset({"member"}))
+    guest = Principal(subject="gst", roles=frozenset())
+
+    room.attach_viewer(admin)
+    room.attach_viewer(member)
+    room.attach_viewer(guest)
+
+    call_bytes = StateDeltaFrame(
+        opcode=StateOpcode.ACTION_CALL,
+        state_id=state.state_id,
+        field_id=LiveState.compute_field_id("update_secret"),
+        call_id=9,
+        value={"title": "v2", "secret_note": "s2"},
+    ).encode()
+
+    member_out = await room.handle_client_frame(call_bytes, principal=member)
+    decoded_out = [StateDeltaFrame.decode(raw) for raw in member_out]
+    assert decoded_out[-1].opcode == StateOpcode.ACTION_RESULT
+    assert decoded_out[-1].call_id == 9
+    assert decoded_out[-1].value == "ok"
+
+    member_values = {state.field_name(f.field_id): f.value for f in decoded_out[:-1]}
+    assert member_values == {"title": "v2", "secret_note": "***"}
+
+    admin_published = [StateDeltaFrame.decode(p) for ch, p in published if ch == "doc:action#admin"]
+    member_published = [StateDeltaFrame.decode(p) for ch, p in published if ch == "doc:action#member"]
+    guest_published = [StateDeltaFrame.decode(p) for ch, p in published if ch == "doc:action#guest"]
+    assert {state.field_name(f.field_id): f.value for f in admin_published} == {"title": "v2", "secret_note": "s2"}
+    assert {state.field_name(f.field_id): f.value for f in member_published} == {"title": "v2", "secret_note": "***"}
+    assert guest_published == []
+
+    assert len(room.published_frames) == 2
+    canonical_values = {
+        state.field_name(StateDeltaFrame.decode(raw).field_id): StateDeltaFrame.decode(raw).value
+        for raw in room.published_frames
+    }
+    assert canonical_values == {"title": "v2", "secret_note": "s2"}
+
+    guest_call = StateDeltaFrame(
+        opcode=StateOpcode.ACTION_CALL,
+        state_id=state.state_id,
+        field_id=LiveState.compute_field_id("update_secret"),
+        call_id=10,
+        value={"title": "v3", "secret_note": "s3"},
+    ).encode()
+    guest_out = await room.handle_client_frame(guest_call, principal=guest)
+    assert len(guest_out) == 1
+    assert StateDeltaFrame.decode(guest_out[0]).opcode == StateOpcode.ACTION_RESULT
+    assert StateDeltaFrame.decode(guest_out[0]).call_id == 10
+
+
+@pytest.mark.anyio
+async def test_visibility_group_refcounting_role_downgrade_and_concurrent_mutation() -> None:
+    """Verify visibility-group deduplication, role-downgrade safe detach, and safe await-time attach/detach."""
+    published: list[tuple[str, bytes]] = []
+    project_calls = 0
+    mutate_during_publish = False
+
+    state = SecretDocState(title="open", secret_note="hidden")
+    staff_a = Principal(subject="staff-a", roles=frozenset({"staff"}))
+    staff_b = Principal(subject="staff-b", roles=frozenset({"staff"}))
+    public_u = Principal(subject="pub-1", roles=frozenset())
+    late_joiner = Principal(subject="late-1", roles=frozenset({"staff"}))
+
+    def group_key(principal: Principal | None) -> str:
+        return "staff" if principal is not None and "staff" in principal.roles else "public"
+
+    def projector(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        nonlocal project_calls
+        project_calls += 1
+        if principal is not None and "staff" in principal.roles:
+            return frame
+        if state.field_name(frame.field_id) == "secret_note":
+            return None
+        return frame
+
+    room: LiveStateRoom
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        nonlocal mutate_during_publish
+        published.append((channel, payload))
+        if mutate_during_publish:
+            mutate_during_publish = False
+            room.detach_viewer(public_channel)
+            room.attach_viewer(late_joiner)
+
+    room = LiveStateRoom(
+        "team:room",
+        state,
+        publish_fn=publish_fn,
+        project_delta=projector,
+        viewer_key=group_key,
+    )
+
+    staff_ch_a = room.attach_viewer(staff_a)
+    staff_ch_b = room.attach_viewer(staff_b)
+    public_channel = room.attach_viewer(public_u)
+    assert staff_ch_a == "team:room#staff"
+    assert staff_ch_b == "team:room#staff"
+    assert public_channel == "team:room#public"
+    assert set(room.active_viewer_channels) == {"team:room#staff", "team:room#public"}
+
+    state.title = "hello"
+    await room.broadcast_pending()
+    assert [ch for ch, _ in published] == ["team:room#staff", "team:room#public"]
+    assert project_calls == 2
+
+    published.clear()
+    room.detach_viewer(staff_ch_a)
+    assert set(room.active_viewer_channels) == {"team:room#staff", "team:room#public"}
+
+    state.title = "still-one-staff"
+    await room.broadcast_pending()
+    assert [ch for ch, _ in published] == ["team:room#staff", "team:room#public"]
+
+    published.clear()
+    downgraded_staff_b = Principal(subject="staff-b", roles=frozenset())
+    assert room.viewer_channel(downgraded_staff_b) == "team:room#public"
+    room.detach_viewer(staff_ch_b)
+    assert room.active_viewer_channels == ("team:room#public",)
+
+    state.title = "public-only"
+    await room.broadcast_pending()
+    assert [ch for ch, _ in published] == ["team:room#public"]
+
+    published.clear()
+    mutate_during_publish = True
+    state.title = "during-await"
+    await room.broadcast_pending()
+    assert [ch for ch, _ in published] == ["team:room#public"]
+    assert room.active_viewer_channels == ("team:room#staff",)
+
+    room.detach_viewer("staff")
+    room.detach_viewer("staff")
+    assert not room.active_viewer_channels
+
+
+def test_live_state_field_name_and_batch_patch_lww() -> None:
+    """Verify LiveState.field_name resolves field IDs and apply_delta handles BATCH_PATCH with LWW."""
+    state = SecretDocState(title="start", secret_note="s0")
+    title_fid = LiveState.compute_field_id("title")
+    secret_fid = LiveState.compute_field_id("secret_note")
+
+    assert state.field_name(title_fid) == "title"
+    assert state.field_name(secret_fid) == "secret_note"
+    assert state.field_name(0xDEADBEEF) is None
+
+    state.title = "newer-local"
+    local_deltas = state.drain_deltas()
+    title_ts = local_deltas[0].timestamp_ns
+
+    stale_and_fresh_patch = StateDeltaFrame(
+        opcode=StateOpcode.BATCH_PATCH,
+        state_id=state.state_id,
+        timestamp_ns=title_ts - 1,
+        value={"title": "stale-title", "secret_note": "fresh-secret", "extra": 42, "_internal": "ignored"},
+    )
+    assert state.apply_delta(stale_and_fresh_patch) is True
+    assert state.title == "newer-local"
+    assert state.secret_note == "fresh-secret"
+    assert state.snapshot()["extra"] == 42
+    assert not hasattr(state, "_internal")
+    assert state.field_name(LiveState.compute_field_id("extra")) == "extra"
+
+    all_stale_patch = StateDeltaFrame(
+        opcode=StateOpcode.BATCH_PATCH,
+        state_id=state.state_id,
+        timestamp_ns=title_ts - 10,
+        value={"title": "older", "secret_note": "older"},
+    )
+    assert state.apply_delta(all_stale_patch) is False
+
+    bad_payload_patch = StateDeltaFrame(
+        opcode=StateOpcode.BATCH_PATCH,
+        state_id=state.state_id,
+        timestamp_ns=title_ts + 50,
+        value=["not-a-dict"],
+    )
+    assert state.apply_delta(bad_payload_patch) is False
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    ["", "\x00", "group\x00bad"],
+    ids=["empty", "null-only", "embedded-null"],
+)
+def test_invalid_viewer_key_raises_value_error(bad_key: str) -> None:
+    """Verify empty or null-containing viewer_key outputs raise ValueError."""
+    room = LiveStateRoom(
+        "doc:bad",
+        SecretDocState(),
+        project_snapshot=_project_doc_snapshot,
+        viewer_key=lambda _p: bad_key,
+    )
+    with pytest.raises(ValueError):
+        room.resolve_viewer_key(None)
+    with pytest.raises(ValueError):
+        room.attach_viewer(None)
+
+
+def test_project_frame_passes_through_non_delta_opcodes() -> None:
+    """Verify project_frame does not invoke project_delta for control opcodes."""
+    called = False
+
+    def projector(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        nonlocal called
+        called = True
+        return None
+
+    state = SecretDocState()
+    room = LiveStateRoom("doc:ctrl", state, project_delta=projector)
+    sync_frame = StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id)
+    assert room.project_frame(sync_frame) is sync_frame
+    assert called is False
+
+
+def test_live_module_does_not_eagerly_import_security_principal() -> None:
+    """Verify vertebra.framework.live keeps Principal strictly under TYPE_CHECKING."""
+    assert "Principal" not in vars(live_mod)
+
+
+@pytest.mark.parametrize(
+    ("factory", "expected_snapshot"),
+    [
+        (lambda: LiveState(ready=True), {"ready": True}),
+        (lambda: GameState(score=7, player="alice"), {"score": 7, "player": "alice"}),
+    ],
+    ids=["direct-live-state", "reactive-subclass"],
+)
+def test_live_state_slots_keep_internal_attrs_out_of_instance_dict(
+    factory: Any,
+    expected_snapshot: dict[str, Any],
+) -> None:
+    """Verify LiveState stores internal attributes in __slots__ while direct instances and subclasses retain full behavior."""
+    internal_attrs = ("_hlc", "_field_timestamps", "_pending_deltas", "_field_names")
+    for attr in internal_attrs:
+        assert attr in LiveState.__slots__
+    assert "__dict__" in LiveState.__slots__
+
+    instance: LiveState = factory()
+    for attr in internal_attrs:
+        assert attr not in instance.__dict__
+
+    assert instance.snapshot() == expected_snapshot
+    instance.extra_flag = "active"
+    deltas = instance.drain_deltas()
+    assert len(deltas) == 1
+    assert deltas[0].value == "active"
+    assert instance.field_name(deltas[0].field_id) == "extra_flag"
+
+
+def test_state_declares_empty_slots_and_preserves_dict_behavior() -> None:
+    """Verify State declares __slots__ = () with no instance __dict__ while supporting dict operations."""
+    assert State.__slots__ == ()
+    empty_state = State()
+    assert not hasattr(empty_state, "__dict__")
+
+    state = State({"a": 1})
+    assert state["a"] == 1
+    state["b"] = 2
+    state.update({"c": 3})
+    assert state == {"a": 1, "b": 2, "c": 3}
+    assert state.pop("b") == 2
+    assert list(state.keys()) == ["a", "c"]
+    state_obj: Any = state
+    with pytest.raises(AttributeError):
+        state_obj.dynamic_attr = True
+
+
+@pytest.mark.parametrize(
+    ("principal_a", "principal_b"),
+    [
+        (Principal(subject="alice", tenant_id="t1"), Principal(subject="t1:alice")),
+        (Principal(subject="sub:alice", tenant_id="t1"), Principal(subject="alice", tenant_id="t1:sub")),
+        (Principal(subject="alice", tenant_id="~t1"), Principal(subject="t1:alice")),
+        (
+            Principal(subject="alice", roles=frozenset({"admin"})),
+            Principal(subject="alice", roles=frozenset({"member"})),
+        ),
+        (
+            Principal(subject="alice", scopes=frozenset({"read"})),
+            Principal(subject="alice", scopes=frozenset({"read", "write"})),
+        ),
+        (
+            Principal(subject="alice"),
+            Principal(subject="alice", roles=frozenset({"member"})),
+        ),
+    ],
+    ids=[
+        "tenant-vs-colon-subject",
+        "colon-in-tenant-vs-colon-in-subject",
+        "tilde-in-tenant-vs-colon-subject",
+        "same-user-different-roles",
+        "same-user-different-scopes",
+        "same-user-no-roles-vs-role",
+    ],
+)
+def test_resolve_viewer_key_disambiguates_tenants_and_grants(
+    principal_a: Principal,
+    principal_b: Principal,
+) -> None:
+    """Verify default viewer keys disambiguate tenant/subject colons and distinct role/scope grants."""
+    room = LiveStateRoom("room:disambig", SecretDocState(), project_snapshot=_project_doc_snapshot)
+    key_a = room.resolve_viewer_key(principal_a)
+    key_b = room.resolve_viewer_key(principal_b)
+    assert key_a != key_b
+    assert room.resolve_viewer_key(principal_a) == key_a
+
+
+@pytest.mark.anyio
+async def test_default_viewer_key_isolates_same_user_sessions_with_different_roles() -> None:
+    """Verify two sessions for the same subject with different roles receive distinct projected deltas."""
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom(
+        "doc:same-user",
+        state,
+        publish_fn=publish_fn,
+        project_snapshot=_project_doc_snapshot,
+        project_delta=lambda f, p: _project_doc_delta(state, f, p),
+    )
+    admin_session = Principal(subject="alice", tenant_id="acme", roles=frozenset({"admin"}))
+    member_session = Principal(subject="alice", tenant_id="acme", roles=frozenset({"member"}))
+
+    admin_channel = room.attach_viewer(admin_session)
+    member_channel = room.attach_viewer(member_session)
+    assert admin_channel != member_channel
+    assert set(room.active_viewer_channels) == {admin_channel, member_channel}
+
+    state.secret_note = "top-secret-update"
+    await room.broadcast_pending()
+
+    by_channel = {ch: StateDeltaFrame.decode(raw) for ch, raw in published}
+    assert set(by_channel) == {admin_channel, member_channel}
+    assert by_channel[admin_channel].value == "top-secret-update"
+    assert by_channel[member_channel].value == "***"
+
+
+@pytest.mark.anyio
+async def test_projected_publish_isolates_publish_failures_and_preprojects_before_send() -> None:
+    """Verify a failing publish callback still delivers to remaining viewers and projector errors send no partial frames."""
+    delivered: list[tuple[str, bytes]] = []
+
+    async def flaky_publish(channel: str, payload: bytes) -> None:
+        if channel.endswith("#admin"):
+            msg = "broker publish failed for admin"
+            raise RuntimeError(msg)
+        delivered.append((channel, payload))
+
+    state = SecretDocState(title="init", secret_note="s0")
+    room = LiveStateRoom(
+        "doc:isolation",
+        state,
+        publish_fn=flaky_publish,
+        project_delta=lambda f, p: _project_doc_delta(state, f, p),
+        viewer_key=_role_viewer_key,
+    )
+    room.attach_viewer(Principal(subject="adm", roles=frozenset({"admin"})))
+    room.attach_viewer(Principal(subject="mem", roles=frozenset({"member"})))
+
+    state.secret_note = "next-secret"
+    with pytest.raises(RuntimeError, match="broker publish failed for admin"):
+        await room.broadcast_pending()
+
+    assert [ch for ch, _ in delivered] == ["doc:isolation#member"]
+    assert StateDeltaFrame.decode(delivered[0][1]).value == "***"
+
+    delivered.clear()
+
+    def failing_projector(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        if principal is not None and "member" in principal.roles:
+            msg = "projector crashed on member"
+            raise ValueError(msg)
+        return frame
+
+    strict_state = SecretDocState(title="init", secret_note="s0")
+    strict_room = LiveStateRoom(
+        "doc:atomic",
+        strict_state,
+        publish_fn=flaky_publish,
+        project_delta=failing_projector,
+        viewer_key=_role_viewer_key,
+    )
+    strict_room.attach_viewer(Principal(subject="ok", roles=frozenset({"admin"})))
+    strict_room.attach_viewer(Principal(subject="bad", roles=frozenset({"member"})))
+
+    strict_state.title = "changed"
+    with pytest.raises(ValueError, match="projector crashed on member"):
+        await strict_room.broadcast_pending()
+    assert delivered == []

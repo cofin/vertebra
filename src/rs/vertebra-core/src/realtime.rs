@@ -2,9 +2,9 @@
 //!
 //! A worker inserts a [`GrantRecord`] when it mints a ticket. The ingress consumes it exactly
 //! once during the WebSocket upgrade. [`SharedGrantTable`] carries grants across processes in a
-//! named [`ShmCache`] region.
+//! named [`SharedCache`] region.
 
-use crate::broker::{BrokerError, SHM_CACHE_MAX_VALUE_BYTES, ShmCache};
+use crate::broker::{BrokerError, SHM_CACHE_MAX_VALUE_BYTES, SharedCache};
 
 /// Length of the SHA-256 ticket digest that keys a grant.
 pub const GRANT_DIGEST_BYTES: usize = 32;
@@ -175,12 +175,12 @@ fn continuation_key(digest: &[u8; GRANT_DIGEST_BYTES], index: u8) -> [u8; GRANT_
     key
 }
 
-/// Cross-process one-shot grant table over a named [`ShmCache`] region.
+/// Cross-process one-shot grant table over a named [`SharedCache`] region.
 ///
 /// The head entry lives under the digest and session overflow under `digest || index`. Inserts
-/// never evict a live grant, and [`ShmCache::delete`] picks the single winner of a consume.
+/// never evict a live grant, and [`SharedCache::delete`] picks the single winner of a consume.
 pub struct SharedGrantTable {
-    cache: ShmCache,
+    cache: SharedCache,
     name: String,
 }
 
@@ -194,7 +194,7 @@ impl SharedGrantTable {
             .and_then(u32::checked_next_power_of_two)
             .ok_or(BrokerError::InvalidCapacity)?;
         let (cache, created) =
-            ShmCache::open_or_create_named(name, 0, slots, SHM_CACHE_MAX_VALUE_BYTES, 0)?;
+            SharedCache::open_or_create_named(name, 0, slots, SHM_CACHE_MAX_VALUE_BYTES, 0)?;
         if !created {
             let posix_name = if name.starts_with('/') {
                 name.to_owned()
@@ -230,7 +230,7 @@ impl SharedGrantTable {
             .ok_or(BrokerError::InvalidCapacity)?;
         let slots: u32 = slots.parse().map_err(|_| BrokerError::InvalidCapacity)?;
         let (cache, created) =
-            ShmCache::open_or_create_named(name, 0, slots, SHM_CACHE_MAX_VALUE_BYTES, 0)?;
+            SharedCache::open_or_create_named(name, 0, slots, SHM_CACHE_MAX_VALUE_BYTES, 0)?;
         if created {
             cache.unlink();
             return Err(BrokerError::NotFound);

@@ -40,7 +40,7 @@ __all__ = [
     "SkillCatalog",
     "SkillFile",
     "SkillIntegrityError",
-    "SkillSource",
+    "SyncSkillSource",
     "parse_skill_frontmatter",
 ]
 
@@ -257,7 +257,7 @@ class Skill(msgspec.Struct, frozen=True, kw_only=True):
         )
 
 
-class SkillSource(Protocol):
+class SyncSkillSource(Protocol):
     """Protocol for synchronous sources providing skill packages."""
 
     def load_skills(self) -> Sequence[Skill]:
@@ -495,7 +495,7 @@ class MCPSkillsConfig(msgspec.Struct, frozen=True, kw_only=True):
     paths: tuple[str | Path, ...] = (".agents/skills",)
     """Filesystem directories scanned for `<skill>/SKILL.md` packages."""
     sources: tuple[Any, ...] = ()
-    """Additional `SkillSource` providers supplying programmatic skills."""
+    """Additional `SyncSkillSource` or `AsyncSkillSource` providers supplying programmatic skills."""
     directory_read: bool = True
     """Allow clients to list relative file paths inside `skill://<name>/` directories."""
     expose_as_prompts: bool = False
@@ -527,7 +527,7 @@ class SkillCatalog:
         skills: Sequence[Skill] = (),
         telemetry: AgentTelemetryRecorder | None = None,
         *,
-        sources: Sequence[SkillSource | AsyncSkillSource] = (),
+        sources: Sequence[SyncSkillSource | AsyncSkillSource] = (),
         config: MCPSkillsConfig | None = None,
         directory_read: bool | None = None,
         expose_as_prompts: bool | None = None,
@@ -535,7 +535,7 @@ class SkillCatalog:
     ) -> None:
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
         self.config = config
-        self._sources: list[SkillSource | AsyncSkillSource] = list(sources)
+        self._sources: list[SyncSkillSource | AsyncSkillSource] = list(sources)
         self.directory_read: bool = (
             directory_read if directory_read is not None else (config.directory_read if config is not None else True)
         )
@@ -563,7 +563,7 @@ class SkillCatalog:
         return self._generation
 
     @property
-    def sources(self) -> tuple[SkillSource | AsyncSkillSource, ...]:
+    def sources(self) -> tuple[SyncSkillSource | AsyncSkillSource, ...]:
         """Return configured skill sources in priority order."""
         return tuple(self._sources)
 
@@ -595,7 +595,7 @@ class SkillCatalog:
         telemetry: AgentTelemetryRecorder | None = None,
     ) -> "SkillCatalog":
         """Instantiate a SkillCatalog from an MCPSkillsConfig."""
-        sources: list[SkillSource | AsyncSkillSource] = [
+        sources: list[SyncSkillSource | AsyncSkillSource] = [
             FilesystemSkillSource(
                 base_paths=config.resolved_paths(),
                 max_files_per_skill=config.max_files_per_skill,
@@ -909,7 +909,7 @@ class SkillCatalog:
                 seen_in_source: set[str] = set()
                 for skill in source_skills:
                     if skill.name in seen_in_source:
-                        msg = f"SkillSource {src!r} returned duplicate skill name {skill.name!r}"
+                        msg = f"AsyncSkillSource {src!r} returned duplicate skill name {skill.name!r}"
                         raise ImproperConfigurationError(msg)
                     seen_in_source.add(skill.name)
                     if skill.name in by_name:
@@ -965,7 +965,7 @@ class SkillCatalog:
                 if skill is None:
                     continue
                 if skill.name != skill_name:
-                    msg = f"SkillSource {src!r} returned skill {skill.name!r} for requested name {skill_name!r}"
+                    msg = f"AsyncSkillSource {src!r} returned skill {skill.name!r} for requested name {skill_name!r}"
                     raise ImproperConfigurationError(msg)
                 return skill, async_src
             for skill in self._per_source_static.get(id(src), ()):
@@ -980,14 +980,14 @@ class SkillCatalog:
         for src in self._sources:
             if _is_dynamic_async_source(src):
                 continue
-            sync_src = cast("SkillSource", src)
+            sync_src = cast("SyncSkillSource", src)
             src_skills = list(sync_src.load_skills())
             per_source[id(src)] = src_skills
             seen_identities: set[tuple[str, str]] = set()
             for skill in src_skills:
                 identity = (skill.name, skill.resource_path or skill.name)
                 if identity in seen_identities:
-                    msg = f"SkillSource {src!r} returned duplicate skill name {skill.name!r}"
+                    msg = f"SyncSkillSource {src!r} returned duplicate skill name {skill.name!r}"
                     raise ImproperConfigurationError(msg)
                 seen_identities.add(identity)
                 if skill.resource_path == skill.name or skill.name not in loaded:

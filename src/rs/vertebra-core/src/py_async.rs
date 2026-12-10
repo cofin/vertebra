@@ -79,7 +79,7 @@ fn is_future_cancelled(py: Python<'_>, fut: &Bound<'_, PyAny>) -> bool {
 }
 
 #[pyclass(
-    name = "_RustTaskCanceller",
+    name = "_TaskCanceller",
     module = "vertebra._vertebra",
     frozen,
     immutable_type
@@ -112,7 +112,7 @@ impl TaskCanceller {
 type BoxedCancelCallback = Box<dyn FnOnce() + Send + 'static>;
 
 #[pyclass(
-    name = "_RustCustomTaskCanceller",
+    name = "_CustomTaskCanceller",
     module = "vertebra._vertebra",
     frozen,
     immutable_type
@@ -230,7 +230,7 @@ impl CompletionRing {
 }
 
 #[pyclass(
-    name = "_RustCompletionDrainer",
+    name = "_CompletionDrainer",
     module = "vertebra._vertebra",
     frozen,
     immutable_type

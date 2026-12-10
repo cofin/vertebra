@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { A2aClient } from "../../src/agent/index";
+import { A2AClient } from "../../src/agent/index";
 import { eventStreamResponse, utf8 } from "./helpers";
 
-describe("A2aClient", () => {
-  it("A2aClient caches AgentCard with ETag and handles 304 Not Modified", async () => {
+describe("A2AClient", () => {
+  it("A2AClient caches AgentCard with ETag and handles 304 Not Modified", async () => {
     let callCount = 0;
     const cardData = { name: "OrderAgent", version: "1.0" };
 
@@ -22,7 +22,7 @@ describe("A2aClient", () => {
       });
     };
 
-    const client = new A2aClient({
+    const client = new A2AClient({
       baseUrl: "https://agent.example.com",
       transport: mockTransport,
     });
@@ -36,10 +36,10 @@ describe("A2aClient", () => {
     expect(callCount).toBe(2);
   });
 
-  it("A2aClient sends official messages and task requests to the discovered JSON-RPC endpoint", async () => {
+  it("A2AClient sends official messages and task requests to the discovered JSON-RPC endpoint", async () => {
     const methods: string[] = [];
     const task = { id: "task-123", contextId: "ctx", status: { state: "TASK_STATE_COMPLETED" } };
-    const client = new A2aClient({
+    const client = new A2AClient({
       baseUrl: "https://agent.example.com",
       transport: async (req) => {
         if (req.method === "GET") {
@@ -81,12 +81,12 @@ describe("A2aClient", () => {
     expect(methods).toEqual(["SendMessage", "GetTask", "CancelTask"]);
   });
 
-  it("A2aClient decodes message results, official streaming events, and streaming errors", async () => {
+  it("A2AClient decodes message results, official streaming events, and streaming errors", async () => {
     // Fixtures generated with the upstream SendMessageResponse and StreamResponse messages.
     const message = { role: "ROLE_AGENT", messageId: "reply", parts: [{ text: "Done" }] };
     const task = { id: "task-123", contextId: "ctx", status: { state: "TASK_STATE_WORKING" } };
     const statusUpdate = { taskId: "task-123", contextId: "ctx", status: { state: "TASK_STATE_COMPLETED" } };
-    const client = new A2aClient({
+    const client = new A2AClient({
       endpoint: "https://agent.example.com/custom/rpc",
       transport: async (req) => {
         expect(req.url).toBe("https://agent.example.com/custom/rpc");
@@ -148,8 +148,8 @@ describe("A2aClient", () => {
     expect(events).toEqual([{ task }, { statusUpdate }]);
   });
 
-  it("A2aClient keeps slash methods and payloads under explicit 0.3 selection", async () => {
-    const client = new A2aClient({
+  it("A2AClient keeps slash methods and payloads under explicit 0.3 selection", async () => {
+    const client = new A2AClient({
       endpoint: "https://agent.example.com/v03",
       dialect: "0.3",
       transport: async (req) => {
@@ -163,9 +163,9 @@ describe("A2aClient", () => {
     expect(await client.sendMessage({ role: "user", content: "v0.3" })).toEqual({ status: { state: "completed" } });
   });
 
-  it("A2aClient receives the event name from a CR-terminated stream", async () => {
+  it("A2AClient receives the event name from a CR-terminated stream", async () => {
     const onEvent = vi.fn();
-    const client = new A2aClient({
+    const client = new A2AClient({
       baseUrl: "https://agent.example.com",
       dialect: "0.3",
       transport: async () =>

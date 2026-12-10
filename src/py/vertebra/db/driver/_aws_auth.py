@@ -42,14 +42,14 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json
 
 __all__ = (
-    "AwsAuroraDsqlIamTokenProvider",
-    "AwsRdsIamTokenProvider",
+    "AWSAuroraDSQLIAMTokenProvider",
+    "AWSRDSIAMTokenProvider",
 )
 
 _MAX_RDS_IAM_TTL_SECONDS: Final[int] = 900
 
 
-class _BaseAwsSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=True):
+class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=True):
     """Shared AWS SigV4 presigned IAM token caching and acquisition behavior."""
 
     region: str | None = None
@@ -176,7 +176,7 @@ class _BaseAwsSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
         return await anyio.to_thread.run_sync(self._mint_sigv4_snapshot, now_ts)
 
 
-class AwsRdsIamTokenProvider(_BaseAwsSigV4TokenProvider, frozen=True, kw_only=True, dict=True):
+class AWSRDSIAMTokenProvider(_BaseAWSSigV4TokenProvider, frozen=True, kw_only=True, dict=True):
     """AWS RDS IAM database authentication token provider using SigV4 `rds-db` presigned URLs."""
 
     endpoint_host: str
@@ -203,7 +203,7 @@ class AwsRdsIamTokenProvider(_BaseAwsSigV4TokenProvider, frozen=True, kw_only=Tr
     def __repr__(self) -> str:
         """Return a redacted representation that omits AWS keys and session tokens."""
         return (
-            f"AwsRdsIamTokenProvider(endpoint_host={self.endpoint_host!r}, port={self.port!r}, "
+            f"AWSRDSIAMTokenProvider(endpoint_host={self.endpoint_host!r}, port={self.port!r}, "
             f"region={self.region!r}, username={self.username!r}, {self._redacted_secret_suffix()}"
         )
 
@@ -225,7 +225,7 @@ class AwsRdsIamTokenProvider(_BaseAwsSigV4TokenProvider, frozen=True, kw_only=Tr
         return f"{self.endpoint_host}:{self.port}", "rds-db", "connect", self.username
 
 
-class AwsAuroraDsqlIamTokenProvider(_BaseAwsSigV4TokenProvider, frozen=True, kw_only=True, dict=True):
+class AWSAuroraDSQLIAMTokenProvider(_BaseAWSSigV4TokenProvider, frozen=True, kw_only=True, dict=True):
     """AWS Aurora DSQL IAM authentication token provider using SigV4 `dsql` presigned URLs."""
 
     hostname: str
@@ -241,7 +241,7 @@ class AwsAuroraDsqlIamTokenProvider(_BaseAwsSigV4TokenProvider, frozen=True, kw_
     def __repr__(self) -> str:
         """Return a redacted representation that omits AWS keys and session tokens."""
         return (
-            f"AwsAuroraDsqlIamTokenProvider(hostname={self.hostname!r}, region={self.region!r}, "
+            f"AWSAuroraDSQLIAMTokenProvider(hostname={self.hostname!r}, region={self.region!r}, "
             f"admin={self.admin!r}, {self._redacted_secret_suffix()}"
         )
 
@@ -271,7 +271,7 @@ _DEFAULT_AWS_IMDS_IPV4_ENDPOINT: Final[str] = "http://169.254.169.254"
 _DEFAULT_AWS_IMDS_IPV6_ENDPOINT: Final[str] = "http://[fd00:ec2::254]"
 
 
-class _ResolvedAwsCredentials(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class _ResolvedAWSCredentials(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Resolved AWS IAM signing credentials and optional temporary credential expiry epoch."""
 
     access_key_id: str
@@ -306,7 +306,7 @@ def _open_aws_http_bytes(
         raise ImproperConfigurationError(msg) from exc
 
 
-def _parse_aws_credentials_json_bytes(raw_bytes: bytes, *, source_label: str) -> _ResolvedAwsCredentials:
+def _parse_aws_credentials_json_bytes(raw_bytes: bytes, *, source_label: str) -> _ResolvedAWSCredentials:
     """Decode an ECS or EC2 IMDSv2 JSON credential payload via centralized `decode_json`."""
     try:
         decoded = decode_json(raw_bytes)
@@ -336,7 +336,7 @@ def _parse_aws_credentials_json_bytes(raw_bytes: bytes, *, source_label: str) ->
         session_token = raw_token.strip() or None
     raw_exp = decoded.get("Expiration")
     expires_at = _parse_iso8601_timestamp(raw_exp, field_name="Expiration") if raw_exp is not None else None
-    return _ResolvedAwsCredentials(
+    return _ResolvedAWSCredentials(
         access_key_id=raw_ak.strip(),
         secret_access_key=raw_sk.strip(),
         session_token=session_token,
@@ -344,7 +344,7 @@ def _parse_aws_credentials_json_bytes(raw_bytes: bytes, *, source_label: str) ->
     )
 
 
-def _parse_sts_web_identity_xml(raw_xml: bytes) -> _ResolvedAwsCredentials:
+def _parse_sts_web_identity_xml(raw_xml: bytes) -> _ResolvedAWSCredentials:
     """Parse an AWS STS `AssumeRoleWithWebIdentityResponse` XML document while rejecting DTD declarations."""
     upper_head = raw_xml.upper()
     if b"<!DOCTYPE" in upper_head or b"<!ENTITY" in upper_head:
@@ -380,7 +380,7 @@ def _parse_sts_web_identity_xml(raw_xml: bytes) -> _ResolvedAwsCredentials:
     st = fields.get("SessionToken") or None
     raw_exp = fields.get("Expiration")
     expires_at = _parse_iso8601_timestamp(raw_exp, field_name="Expiration") if raw_exp is not None else None
-    return _ResolvedAwsCredentials(
+    return _ResolvedAWSCredentials(
         access_key_id=ak,
         secret_access_key=sk,
         session_token=st,
@@ -395,7 +395,7 @@ def _fetch_sts_web_identity_credentials(
     session_name: str,
     region: str,
     sts_endpoint: str | None,
-) -> _ResolvedAwsCredentials:
+) -> _ResolvedAWSCredentials:
     """Re-read the Web Identity JWT token file and exchange it via AWS STS `AssumeRoleWithWebIdentity`."""
     web_identity_token = _read_secret_token_file(token_file, label="AWS Web Identity token file")
     raw_url = (
@@ -435,7 +435,7 @@ def _fetch_sts_web_identity_credentials(
 
 def _fetch_ecs_container_credentials(
     *, rel_uri: str, full_uri: str, ecs_endpoint: str | None
-) -> _ResolvedAwsCredentials:
+) -> _ResolvedAWSCredentials:
     """Fetch temporary IAM credentials from an allowlisted ECS or EKS Pod Identity container endpoint."""
     if rel_uri:
         if not rel_uri.startswith("/") or rel_uri.startswith("//"):
@@ -475,7 +475,7 @@ def _fetch_ecs_container_credentials(
     return _parse_aws_credentials_json_bytes(raw_bytes, source_label="AWS ECS container credentials")
 
 
-def _fetch_ec2_imdsv2_credentials(*, imds_endpoint: str | None) -> _ResolvedAwsCredentials:
+def _fetch_ec2_imdsv2_credentials(*, imds_endpoint: str | None) -> _ResolvedAWSCredentials:
     """Acquire temporary IAM role credentials from EC2 IMDSv2 using a 2-step PUT token exchange."""
     if (os.environ.get("AWS_EC2_METADATA_DISABLED") or "").strip().lower() == "true":
         msg = "AWS IAM database token signing requires AWS credentials or a custom signer"
@@ -560,7 +560,7 @@ def _resolve_aws_credentials(
     sts_endpoint: str | None = None,
     ecs_endpoint: str | None = None,
     imds_endpoint: str | None = None,
-) -> _ResolvedAwsCredentials:
+) -> _ResolvedAWSCredentials:
     """Resolve AWS IAM signing credentials through explicit, env, `~/.aws`, STS, ECS, and IMDSv2 chains.
 
     A profile that pairs `role_arn` with `source_profile` or `credential_source` is an assume-role chain,
@@ -573,7 +573,7 @@ def _resolve_aws_credentials(
             msg = "AWS IAM database token signing requires both access_key_id and secret_access_key"
             raise ImproperConfigurationError(msg)
         resolved_st = session_token.strip() if session_token and session_token.strip() else None
-        return _ResolvedAwsCredentials(
+        return _ResolvedAWSCredentials(
             access_key_id=resolved_ak,
             secret_access_key=resolved_sk,
             session_token=resolved_st,
@@ -589,7 +589,7 @@ def _resolve_aws_credentials(
             raise ImproperConfigurationError(msg)
         raw_st = session_token if session_token is not None else os.environ.get("AWS_SESSION_TOKEN")
         resolved_st = raw_st.strip() if raw_st and raw_st.strip() else None
-        return _ResolvedAwsCredentials(
+        return _ResolvedAWSCredentials(
             access_key_id=env_ak,
             secret_access_key=env_sk,
             session_token=resolved_st,
@@ -607,7 +607,7 @@ def _resolve_aws_credentials(
             msg = f"Incomplete AWS profile {profile_name!r}: both aws_access_key_id and aws_secret_access_key are required"
             raise ImproperConfigurationError(msg)
         prof_st = profile_vals.get("aws_session_token") or None
-        return _ResolvedAwsCredentials(
+        return _ResolvedAWSCredentials(
             access_key_id=prof_ak,
             secret_access_key=prof_sk,
             session_token=prof_st,

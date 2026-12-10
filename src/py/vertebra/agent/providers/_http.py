@@ -10,14 +10,14 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
-from vertebra._vertebra import AsyncHttpClient, AwsSigV4, ProviderHTTPError, ProviderStream, ProviderStreamSummary
+from vertebra._vertebra import AsyncHttpClient, AWSSigV4, ProviderHttpError, ProviderStream, ProviderStreamSummary
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.agent.runtime import ModelDelta
 
-__all__ = ("ProviderDialect", "ProviderHTTPError", "ProviderTransport", "stream_batches")
+__all__ = ("ProviderDialect", "ProviderHttpError", "ProviderTransport", "stream_batches")
 
 type ProviderDialect = Literal[
     "openai_chat",
@@ -45,7 +45,7 @@ class ProviderTransport:
         payload: Mapping[str, Any],
         dialect: ProviderDialect,
         variant: str | None = None,
-        aws_sigv4: AwsSigV4 | None = None,
+        aws_sigv4: AWSSigV4 | None = None,
     ) -> ProviderStream:
         """POST a JSON model request and return its native stream."""
         if self._client is None:

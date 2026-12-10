@@ -38,7 +38,6 @@ from vertebra.agent.a2a.sdk import (
     A2ABindingsConfig,
     A2ACall,
     A2ARequestHandler,
-    _validate_a2a_version_headers,
     build_agent_card,
     serialize_push_event,
 )
@@ -326,13 +325,13 @@ def test_a2a_version_header_validation_checks_all_values_and_truncates() -> None
     """Duplicate or comma-separated invalid A2A-Version values fail with reflected value capped at 64 chars."""
     long_ver = "9" * 120
     with pytest.raises(a2a_errors.VersionNotSupportedError) as exc_info:
-        _validate_a2a_version_headers({"A2A-Version": f"1.0, {long_ver}"})
+        A2ARequestHandler._validate_a2a_version_headers({"A2A-Version": f"1.0, {long_ver}"})
     assert "9" * 64 in str(exc_info.value)
     assert "9" * 65 not in str(exc_info.value)
 
     dup = LoweredHeaders.from_pairs([("A2A-Version", "1.0"), ("A2A-Version", "2.0")])
     with pytest.raises(a2a_errors.VersionNotSupportedError):
-        _validate_a2a_version_headers(dup)
+        A2ARequestHandler._validate_a2a_version_headers(dup)
 
 
 @pytest.mark.anyio

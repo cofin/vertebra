@@ -111,8 +111,8 @@ from vertebra.cli.plugin_registry import (
 )
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.extensions.alchemy import (
-    AsyncSHMBrokerTransport,
-    AsyncSHMSessionBroker,
+    AsyncBrokerTransport,
+    AsyncSessionBroker,
     BrokerConfig,
     ChannelMessage,
     FilterSet,
@@ -120,8 +120,8 @@ from vertebra.extensions.alchemy import (
     RelationshipFilter,
     SchemaDumpConfig,
     ServiceGroup,
-    SyncSHMBrokerTransport,
-    SyncSHMSessionBroker,
+    SyncBrokerTransport,
+    SyncSessionBroker,
     create_alchemy_plugin,
     create_async_alchemy_config,
     create_sync_alchemy_config,
@@ -129,7 +129,7 @@ from vertebra.extensions.alchemy import (
 from vertebra.extensions.alchemy.storage import register_storage_backend
 from vertebra.extensions.litestar import (
     ChannelsBackend,
-    FastPath,
+    DirectRouteDispatcher,
     MemoryStore,
     OffloadPlan,
     RouteCompiler,
@@ -149,14 +149,22 @@ def test_canonical_extension_exports() -> None:
     """Verify canonical domain classes are exported."""
     assert hasattr(litestar_ext, "VertebraConfig")
     assert hasattr(litestar_ext, "VertebraPlugin")
+    assert hasattr(litestar_ext, "DirectRouteDispatcher")
     assert hasattr(starlette_ext, "VertebraConfig")
     assert hasattr(starlette_ext, "VertebraPlugin")
+    assert hasattr(starlette_ext, "DirectRouteDispatcher")
+    assert hasattr(starlette_ext, "JSONResponse")
     assert hasattr(fastapi_ext, "VertebraConfig")
     assert hasattr(fastapi_ext, "VertebraPlugin")
+    assert hasattr(fastapi_ext, "DirectRouteDispatcher")
+    assert hasattr(fastapi_ext, "JSONResponse")
     assert hasattr(flask_ext, "VertebraConfig")
     assert hasattr(flask_ext, "VertebraPlugin")
+    assert hasattr(flask_ext, "DirectRouteDispatcher")
+    assert hasattr(flask_ext, "JSONProvider")
     assert hasattr(django_ext, "VertebraConfig")
     assert hasattr(django_ext, "VertebraPlugin")
+    assert hasattr(django_ext, "DirectRouteDispatcher")
     assert hasattr(django_ext, "VertebraAppConfig")
     assert hasattr(alchemy_ext, "create_alchemy_plugin")
     assert hasattr(sqlspec_ext, "create_sqlspec_plugin")
@@ -192,7 +200,7 @@ def test_canonical_extension_exports() -> None:
     assert isinstance(CodegenPlugin(CodegenConfig()), CodegenPlugin)
     assert RouteCompiler is not None
     assert RouterTable is not None
-    assert FastPath is not None
+    assert DirectRouteDispatcher is not None
     assert OffloadPlan is not None
     assert ObjectStoreBackend is not None
     assert set(ALL_DIALECT_SCHEMES) == set(DIALECT_DESCRIPTORS)
@@ -235,13 +243,13 @@ def test_alchemy_generic_configs_and_attachment_storage() -> None:
 
 
 def test_broker_transport_leasing_and_channel_message() -> None:
-    """Verify SyncSHMBrokerTransport, AsyncSHMBrokerTransport, and ChannelMessage."""
+    """Verify SyncBrokerTransport, AsyncBrokerTransport, and ChannelMessage."""
     msg = ChannelMessage(channel="events", payload=b"123", timestamp_ns=42)
     encoded = msgspec.msgpack.encode(msg)
     decoded = msgspec.msgpack.decode(encoded, type=ChannelMessage)
     assert decoded == msg
 
-    transport = SyncSHMBrokerTransport(
+    transport = SyncBrokerTransport(
         BrokerConfig(pool_size=1, max_overflow=1, acquire_timeout_ms=50, lease_ttl_ms=5_000)
     )
     with transport.acquire() as lease1:
@@ -259,7 +267,7 @@ def test_broker_transport_leasing_and_channel_message() -> None:
     assert metrics.total_timeouts == 1
 
     async def _run_async_broker() -> None:
-        shm_broker = AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+        shm_broker = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
         async with await shm_broker.acquire() as async_lease:
             released_in_ctx = async_lease.is_released
             assert not released_in_ctx
@@ -324,8 +332,8 @@ def test_pluggable_cli_discovery_and_app_plugin_hooks(monkeypatch: pytest.Monkey
 
 @pytest.mark.anyio
 async def test_shm_session_broker_concurrency_and_lock_safety() -> None:
-    """Verify SyncSHMSessionBroker and AsyncSHMSessionBroker lock safety, non-underflowing in_use, and O(1) cancelled waiter skip."""
-    sync_broker = SyncSHMSessionBroker(capacity=2)
+    """Verify SyncSessionBroker and AsyncSessionBroker lock safety, non-underflowing in_use, and O(1) cancelled waiter skip."""
+    sync_broker = SyncSessionBroker(capacity=2)
     assert sync_broker.capacity == 2
     assert sync_broker.in_use == 0
 
@@ -347,7 +355,7 @@ async def test_shm_session_broker_concurrency_and_lock_safety() -> None:
     sync_broker.release()
     assert sync_broker.in_use == 0
 
-    async_broker = AsyncSHMSessionBroker(capacity=2)
+    async_broker = AsyncSessionBroker(capacity=2)
     assert async_broker.capacity == 2
     assert async_broker.in_use == 0
 
@@ -668,10 +676,10 @@ def test_alchemy_lazy_exports_dir_and_resolution() -> None:
     """Verify alchemy.__all__, dir(), _EXPORT_MAP, and submodule attributes resolve consistently."""
     exported = set(alchemy_ext.__all__)
     expected_subset = {
+        "AsyncBrokerTransport",
         "AsyncCacheRegion",
         "AsyncConnectionLease",
-        "AsyncSHMBrokerTransport",
-        "AsyncSHMSessionBroker",
+        "AsyncSessionBroker",
         "BrokerConfig",
         "BrokerMetrics",
         "BrokerPlugin",
@@ -681,13 +689,13 @@ def test_alchemy_lazy_exports_dir_and_resolution() -> None:
         "ObjectStoreBackend",
         "RelationshipFilter",
         "SchemaDumpConfig",
+        "SchemaServiceMixin",
         "ServiceGroup",
         "StatementPlan",
+        "SyncBrokerTransport",
         "SyncCacheRegion",
         "SyncConnectionLease",
-        "SyncSHMBrokerTransport",
-        "SyncSHMSessionBroker",
-        "ZeroCopyServiceMixin",
+        "SyncSessionBroker",
         "create_alchemy_plugin",
         "create_async_alchemy_config",
         "create_cache_config",
@@ -711,8 +719,8 @@ def test_alchemy_lazy_exports_dir_and_resolution() -> None:
         assert resolved is getattr(mod, attr_name)
 
     broker_mod = importlib.import_module("vertebra.extensions.alchemy.broker")
-    assert alchemy_ext.SyncSHMSessionBroker is broker_mod.SyncSHMSessionBroker
-    assert alchemy_ext.AsyncSHMSessionBroker is broker_mod.AsyncSHMSessionBroker
+    assert alchemy_ext.SyncSessionBroker is broker_mod.SyncSessionBroker
+    assert alchemy_ext.AsyncSessionBroker is broker_mod.AsyncSessionBroker
 
 
 def test_alchemy_broker_import_isolated_from_cache_and_orm() -> None:
@@ -734,17 +742,17 @@ import vertebra.extensions.alchemy.broker as broker_mod
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.extensions.alchemy import (
     AsyncConnectionLease,
-    AsyncSHMSessionBroker,
+    AsyncSessionBroker,
     BrokerConfig,
     BrokerMetrics,
     BrokerPlugin,
     StatementPlan,
     SyncConnectionLease,
-    SyncSHMSessionBroker,
+    SyncSessionBroker,
 )
 
-assert SyncSHMSessionBroker is broker_mod.SyncSHMSessionBroker
-assert AsyncSHMSessionBroker is broker_mod.AsyncSHMSessionBroker
+assert SyncSessionBroker is broker_mod.SyncSessionBroker
+assert AsyncSessionBroker is broker_mod.AsyncSessionBroker
 assert BrokerConfig is broker_mod.BrokerConfig
 assert BrokerMetrics is broker_mod.BrokerMetrics
 assert BrokerPlugin is broker_mod.BrokerPlugin
@@ -752,8 +760,8 @@ assert StatementPlan is broker_mod.StatementPlan
 assert SyncConnectionLease is broker_mod.SyncConnectionLease
 assert AsyncConnectionLease is broker_mod.AsyncConnectionLease
 
-sync_broker = SyncSHMSessionBroker(capacity=1)
-async_broker = AsyncSHMSessionBroker(capacity=1)
+sync_broker = SyncSessionBroker(capacity=1)
+async_broker = AsyncSessionBroker(capacity=1)
 assert sync_broker.acquire() is True
 assert sync_broker.in_use == 1
 sync_broker.release()
@@ -767,7 +775,7 @@ for forbidden in (
 ):
     assert forbidden not in sys.modules, f"Unexpectedly imported {forbidden}"
 assert "vertebra.extensions.alchemy.broker" in sys.modules
-assert hasattr(alchemy_pkg, "SyncSHMSessionBroker")
+assert hasattr(alchemy_pkg, "SyncSessionBroker")
 """
     proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
@@ -925,7 +933,7 @@ def test_alchemy_cursor_filter_encryption_and_validation() -> None:
     [
         (
             "vertebra.extensions.starlette.responses",
-            "MsgspecJSONResponse",
+            "JSONResponse",
             "starlette.responses",
             "JSONResponse",
         ),
@@ -937,7 +945,7 @@ def test_alchemy_cursor_filter_encryption_and_validation() -> None:
         ),
         (
             "vertebra.extensions.fastapi.responses",
-            "MsgspecJSONResponse",
+            "JSONResponse",
             "fastapi.responses",
             "JSONResponse",
         ),
@@ -949,7 +957,7 @@ def test_alchemy_cursor_filter_encryption_and_validation() -> None:
         ),
         (
             "vertebra.extensions.flask.json_provider",
-            "MsgspecJSONProvider",
+            "JSONProvider",
             "flask.json.provider",
             "JSONProvider",
         ),
@@ -1079,6 +1087,96 @@ def test_make_host_binder_chained_base_slots_post_bind_and_missing_dep(
     )
     with pytest.raises(RuntimeError, match="Cyclic host binding"):
         cycle_getattr("A")
+
+
+@pytest.mark.parametrize(
+    ("positional_args", "keyword_args", "expected_fields"),
+    [
+        pytest.param(
+            (object, "pkg.mod", "Base", "pkg-dist", None, ("a",), "Custom doc"),
+            {
+                "impl_cls": object,
+                "host_module": "pkg.mod",
+                "host_attr": "Base",
+                "package": "pkg-dist",
+                "base_name": None,
+                "slots": ("a",),
+                "doc": "Custom doc",
+            },
+            {
+                "impl_cls": object,
+                "host_module": "pkg.mod",
+                "host_attr": "Base",
+                "package": "pkg-dist",
+                "base_name": None,
+                "slots": ("a",),
+                "doc": "Custom doc",
+                "post_bind": None,
+            },
+            id="host-module-and-attr",
+        ),
+        pytest.param(
+            (object, None, None, None, "Primary"),
+            {
+                "impl_cls": object,
+                "base_name": "Primary",
+            },
+            {
+                "impl_cls": object,
+                "host_module": None,
+                "host_attr": None,
+                "package": None,
+                "base_name": "Primary",
+                "slots": None,
+                "doc": None,
+                "post_bind": None,
+            },
+            id="base-name-only",
+        ),
+    ],
+)
+def test_host_binding_spec_is_frozen_msgspec_struct(
+    positional_args: tuple[Any, ...],
+    keyword_args: dict[str, Any],
+    expected_fields: dict[str, Any],
+) -> None:
+    """Verify HostBindingSpec is a frozen msgspec.Struct preserving positional and keyword fields."""
+    positional = HostBindingSpec(*positional_args)
+    keyword = HostBindingSpec(**keyword_args)
+
+    assert isinstance(positional, msgspec.Struct)
+    assert positional == keyword
+    for attr_name, expected_value in expected_fields.items():
+        assert getattr(positional, attr_name) == expected_value
+
+    with pytest.raises(AttributeError):
+        cast("Any", positional).host_module = "mutated.mod"
+
+
+@pytest.mark.parametrize(
+    ("host_module", "host_attr", "base_name", "match"),
+    [
+        pytest.param("pkg.mod", None, None, "both be set or both be None", id="only-host-module"),
+        pytest.param(None, "Base", None, "both be set or both be None", id="only-host-attr"),
+        pytest.param("pkg.mod", None, "Primary", "both be set or both be None", id="half-host-with-base-name"),
+        pytest.param(None, None, None, "Specify exactly one", id="no-source"),
+        pytest.param("pkg.mod", "Base", "Primary", "Specify exactly one", id="both-sources"),
+    ],
+)
+def test_host_binding_spec_rejects_invalid_source_combinations(
+    host_module: str | None,
+    host_attr: str | None,
+    base_name: str | None,
+    match: str,
+) -> None:
+    """Verify HostBindingSpec __post_init__ rejects half-populated or ambiguous base sources."""
+    with pytest.raises(ValueError, match=match):
+        HostBindingSpec(
+            impl_cls=object,
+            host_module=host_module,
+            host_attr=host_attr,
+            base_name=base_name,
+        )
 
 
 class _IndexedAuditBase(DeclarativeBase):

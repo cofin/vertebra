@@ -5,16 +5,16 @@ from __future__ import annotations
 from vertebra._vertebra import classify_jsonrpc_frame
 from vertebra.utils.module_loader import ensure_module
 
-__all__ = ["JSONRPCFrameAccelerator"]
+__all__ = ["JSONRPCFrameClassifier"]
 
 
-class JSONRPCFrameAccelerator:
+class JSONRPCFrameClassifier:
     """Classifies incoming JSON-RPC frames with the Rust runtime, reading only the envelope fields."""
 
     __slots__ = ()
 
     def __init__(self) -> None:
-        """Initialize the JSON-RPC frame accelerator."""
+        """Initialize the JSON-RPC frame classifier."""
         ensure_module("litestar_mcp", package="litestar-mcp")
 
     @staticmethod

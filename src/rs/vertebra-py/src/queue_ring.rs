@@ -140,7 +140,7 @@ fn os_page_size() -> usize {
 pub(crate) fn derive_shm_path(name: &str) -> PyResult<String> {
     if name.is_empty() || name.contains('\0') {
         return Err(PyValueError::new_err(
-            "ShmQueueRing name must be non-empty and contain no NUL bytes",
+            "SharedQueue name must be non-empty and contain no NUL bytes",
         ));
     }
     let digest = vertebra_core::broker::stable_hash64(name.as_bytes());
@@ -420,7 +420,7 @@ fn open_or_create_ring(shm_path: &str, capacity: usize, slot_bytes: usize) -> Py
             if err.raw_os_error() == Some(libc::ENOENT) {
                 if start.elapsed() >= deadline {
                     return Err(PyRuntimeError::new_err(
-                        "Timed out attaching to ShmQueueRing",
+                        "Timed out attaching to SharedQueue",
                     ));
                 }
                 continue;
@@ -447,7 +447,7 @@ fn open_or_create_ring(shm_path: &str, capacity: usize, slot_bytes: usize) -> Py
             }
             if start.elapsed() >= deadline {
                 return Err(PyRuntimeError::new_err(
-                    "Timed out waiting for ShmQueueRing initialization",
+                    "Timed out waiting for SharedQueue initialization",
                 ));
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -492,7 +492,7 @@ fn open_or_create_ring(shm_path: &str, capacity: usize, slot_bytes: usize) -> Py
                         libc::munmap(ptr.as_ptr().cast(), file_len);
                     }
                     return Err(PyValueError::new_err(
-                        "Existing ShmQueueRing segment is smaller than header layout",
+                        "Existing SharedQueue segment is smaller than header layout",
                     ));
                 }
                 return Ok(MappedRing {
@@ -507,7 +507,7 @@ fn open_or_create_ring(shm_path: &str, capacity: usize, slot_bytes: usize) -> Py
                     libc::munmap(ptr.as_ptr().cast(), file_len);
                 }
                 return Err(PyRuntimeError::new_err(
-                    "Timed out waiting for ShmQueueRing header readiness",
+                    "Timed out waiting for SharedQueue header readiness",
                 ));
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -517,7 +517,7 @@ fn open_or_create_ring(shm_path: &str, capacity: usize, slot_bytes: usize) -> Py
 
 /// Cross-process named shared-memory queue ring and record table with futex wakeups.
 #[pyclass(module = "vertebra._vertebra")]
-pub struct ShmQueueRing {
+pub struct SharedQueue {
     name: String,
     capacity: usize,
     slot_bytes: usize,
@@ -525,12 +525,12 @@ pub struct ShmQueueRing {
     mapping: Option<MappedRing>,
 }
 
-impl ShmQueueRing {
+impl SharedQueue {
     #[cfg(unix)]
     fn ring(&self) -> PyResult<&MappedRing> {
         self.mapping
             .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("ShmQueueRing is closed"))
+            .ok_or_else(|| PyRuntimeError::new_err("SharedQueue is closed"))
     }
 
     #[cfg(unix)]
@@ -566,7 +566,7 @@ impl ShmQueueRing {
 }
 
 #[pymethods]
-impl ShmQueueRing {
+impl SharedQueue {
     #[new]
     #[pyo3(signature = (name, capacity = 4096, slot_bytes = 4096))]
     fn new(name: &str, capacity: usize, slot_bytes: usize) -> PyResult<Self> {
@@ -587,7 +587,7 @@ impl ShmQueueRing {
         {
             let _ = (capacity, slot_bytes, shm_path);
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "ShmQueueRing is only supported on Unix platforms",
+                "SharedQueue is only supported on Unix platforms",
             ))
         }
     }
@@ -624,7 +624,7 @@ impl ShmQueueRing {
                 let head = hdr.head.load(Ordering::Acquire);
                 let tail = hdr.tail.load(Ordering::Acquire);
                 if tail.saturating_sub(head) as usize >= ring.layout.capacity {
-                    return Err(PyOverflowError::new_err("ShmQueueRing is full"));
+                    return Err(PyOverflowError::new_err("SharedQueue is full"));
                 }
                 let idx = (tail as usize) % ring.layout.capacity;
                 ring.ring_meta_mut(idx).len = payload.len() as u32;
@@ -641,7 +641,7 @@ impl ShmQueueRing {
         {
             let _ = payload;
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "ShmQueueRing is only supported on Unix platforms",
+                "SharedQueue is only supported on Unix platforms",
             ))
         }
     }
@@ -667,7 +667,7 @@ impl ShmQueueRing {
         #[cfg(not(unix))]
         {
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "ShmQueueRing is only supported on Unix platforms",
+                "SharedQueue is only supported on Unix platforms",
             ))
         }
     }
@@ -696,9 +696,7 @@ impl ShmQueueRing {
                 }
                 free
             } else {
-                return Err(PyOverflowError::new_err(
-                    "ShmQueueRing record table is full",
-                ));
+                return Err(PyOverflowError::new_err("SharedQueue record table is full"));
             };
             ring.write_record_slot(slot_idx, key_bytes, key_hash, data);
             Ok(true)
@@ -707,7 +705,7 @@ impl ShmQueueRing {
         {
             let _ = (task_id, data);
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "ShmQueueRing is only supported on Unix platforms",
+                "SharedQueue is only supported on Unix platforms",
             ))
         }
     }
@@ -743,9 +741,7 @@ impl ShmQueueRing {
                 (None, None, None) => Ok(false),
                 (None, None, Some(new_data)) => {
                     let Some(free) = ring.find_free_record_slot() else {
-                        return Err(PyOverflowError::new_err(
-                            "ShmQueueRing record table is full",
-                        ));
+                        return Err(PyOverflowError::new_err("SharedQueue record table is full"));
                     };
                     if free + 1 > hwm {
                         hdr.record_hwm.store((free + 1) as u64, Ordering::Release);
@@ -782,7 +778,7 @@ impl ShmQueueRing {
         {
             let _ = (task_id, expected, data);
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "ShmQueueRing is only supported on Unix platforms",
+                "SharedQueue is only supported on Unix platforms",
             ))
         }
     }
@@ -809,7 +805,7 @@ impl ShmQueueRing {
         {
             let _ = task_id;
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "ShmQueueRing is only supported on Unix platforms",
+                "SharedQueue is only supported on Unix platforms",
             ))
         }
     }
@@ -836,7 +832,7 @@ impl ShmQueueRing {
         {
             let _ = task_id;
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "ShmQueueRing is only supported on Unix platforms",
+                "SharedQueue is only supported on Unix platforms",
             ))
         }
     }
@@ -876,7 +872,7 @@ impl ShmQueueRing {
         {
             let _ = prefix;
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "ShmQueueRing is only supported on Unix platforms",
+                "SharedQueue is only supported on Unix platforms",
             ))
         }
     }
@@ -892,7 +888,7 @@ impl ShmQueueRing {
         {
             let _ = (py, timeout_ms);
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "ShmQueueRing is only supported on Unix platforms",
+                "SharedQueue is only supported on Unix platforms",
             ))
         }
     }
@@ -915,7 +911,7 @@ impl ShmQueueRing {
         {
             let _ = wake_all_waiters;
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "ShmQueueRing is only supported on Unix platforms",
+                "SharedQueue is only supported on Unix platforms",
             ))
         }
     }
@@ -932,7 +928,7 @@ impl ShmQueueRing {
         #[cfg(not(unix))]
         {
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "ShmQueueRing is only supported on Unix platforms",
+                "SharedQueue is only supported on Unix platforms",
             ))
         }
     }
@@ -1010,7 +1006,7 @@ mod tests {
     fn ring_persists_across_drop_and_supports_push_pop_records_and_wait_wake() {
         let name = unique_name("persist");
         {
-            let mut ring = ShmQueueRing::new(&name, 8, 64).expect("create");
+            let mut ring = SharedQueue::new(&name, 8, 64).expect("create");
             assert_eq!(ring.name(), name);
             assert_eq!(ring.pending_len().expect("len"), 0);
             assert!(ring.push(b"msg-1").expect("push") == 1);
@@ -1021,7 +1017,7 @@ mod tests {
         }
 
         {
-            let ring = Arc::new(ShmQueueRing::new(&name, 8, 64).expect("reattach"));
+            let ring = Arc::new(SharedQueue::new(&name, 8, 64).expect("reattach"));
             assert_eq!(ring.pending_len().expect("len"), 1);
             assert_eq!(
                 ring.pop().expect("pop").as_deref(),
@@ -1042,14 +1038,14 @@ mod tests {
             assert!(ring.delete_record("task:1").expect("delete"));
             assert_eq!(ring.get_record("task:1").expect("get"), None);
         }
-        ShmQueueRing::unlink(&name).expect("unlink");
+        SharedQueue::unlink(&name).expect("unlink");
     }
 
     #[cfg(unix)]
     #[test]
     fn ring_cas_overflow_and_futex_wait_wake() {
         let name = unique_name("futex");
-        let ring = Arc::new(ShmQueueRing::new(&name, 2, 16).expect("create"));
+        let ring = Arc::new(SharedQueue::new(&name, 2, 16).expect("create"));
         assert!(ring.cas_record("k1", None, Some(b"v1")).expect("insert"));
         assert!(!ring.cas_record("k1", None, Some(b"v2")).expect("dup"));
         assert!(
@@ -1087,6 +1083,6 @@ mod tests {
         ring.push(b"wake").expect("push wake");
         assert!(handle.join().expect("join"));
 
-        ShmQueueRing::unlink(&name).expect("unlink");
+        SharedQueue::unlink(&name).expect("unlink");
     }
 }

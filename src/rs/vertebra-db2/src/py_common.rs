@@ -596,7 +596,7 @@ pub(crate) fn arrow_part_to_py_cursor(
     construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
 }
 
-/// Shared client state backing both `SyncDb2Client` and `AsyncDb2Client`.
+/// Shared client state backing both `SyncDB2Client` and `AsyncDB2Client`.
 pub(crate) struct Db2ClientCore {
     pub(crate) config: Arc<Db2ClientConfig>,
     pub(crate) secrets: Arc<Db2StagedSecrets>,
@@ -1214,7 +1214,8 @@ mod tests {
                 None,
             )
             .expect("pwd cfg");
-            let r1 = redacted_repr("SyncDb2Client", &pwd_cfg);
+            let r1 = redacted_repr("SyncDB2Client", &pwd_cfg);
+            assert!(r1.starts_with("SyncDB2Client("));
             assert!(!r1.contains("s3cr3t_pw"));
             assert!(r1.contains("db2.local"));
             assert!(r1.contains("SAMPLE"));
@@ -1226,7 +1227,8 @@ mod tests {
             let tok_cfg =
                 build_config_from_kwargs(Some("db2://db2.local:50000/SAMPLE"), Some(&kwargs))
                     .expect("tok cfg");
-            let r2 = redacted_repr("SyncDb2Client", &tok_cfg);
+            let r2 = redacted_repr("SyncDB2Client", &tok_cfg);
+            assert!(r2.starts_with("SyncDB2Client("));
             assert!(!r2.contains("top_secret_krb_token"));
             assert!(r2.contains("kerberos"));
         });

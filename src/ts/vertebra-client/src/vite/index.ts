@@ -16,6 +16,11 @@ export interface VitePluginOptions {
    * @default "virtual:vertebra-types"
    */
   virtualModuleName?: string;
+  /**
+   * Enable verbose debug console logging.
+   * @default false
+   */
+  debug?: boolean;
 }
 
 /**
@@ -64,7 +69,12 @@ function buildManifestModule(manifest: ManifestPayload): string {
 }
 
 export function vitePlugin(options: VitePluginOptions = {}): Plugin {
-  const { serverUrl = "http://localhost:8000", hmr = true, virtualModuleName = "virtual:vertebra-types" } = options;
+  const {
+    serverUrl = "http://localhost:8000",
+    hmr = true,
+    virtualModuleName = "virtual:vertebra-types",
+    debug = false,
+  } = options;
   const cleanServerUrl = serverUrl.replace(/\/+$/, "");
 
   const resolvedVirtualModuleId = `\0${virtualModuleName}`;
@@ -79,7 +89,9 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
       const version = await response.text();
 
       if (lastVersion && version !== lastVersion) {
-        console.log("[vertebra] Types updated, triggering HMR");
+        if (debug) {
+          console.log("[vertebra] Types updated, triggering HMR");
+        }
 
         // Invalidate virtual module
         const mod = devServer.moduleGraph.getModuleById(resolvedVirtualModuleId);

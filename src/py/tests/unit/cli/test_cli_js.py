@@ -476,6 +476,87 @@ def test_js_exec_delegates_to_build_exec_argv(
     assert captured_argv == [["/usr/bin/deno", "run", "-A", "vite", "--version"]]
 
 
+def test_js_exec_runs_in_configured_frontend_root(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb js exec`` resolves binaries and runs subprocesses inside ``frontend_root``."""
+    frontend_dir = tmp_path / "frontend"
+    frontend_dir.mkdir()
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "fe-exec"\n\n[tool.vertebra]\nfrontend_root = "frontend"\n',
+        encoding="utf-8",
+    )
+    captured_project_dirs: list[Path] = []
+    captured_cwds: list[Path] = []
+
+    def fake_build_exec(cmd: tuple[str, ...], *, project_dir: Path) -> list[str]:
+        captured_project_dirs.append(project_dir)
+        return ["/usr/bin/bun", "x", *cmd]
+
+    def fake_run(argv: list[str], *, cwd: Path, check: bool) -> object:
+        captured_cwds.append(cwd)
+        assert argv == ["/usr/bin/bun", "x", "vite", "--version"]
+        assert check is False
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("vertebra.cli.js.build_exec_argv", fake_build_exec)
+    monkeypatch.setattr("vertebra.cli.js.subprocess.run", fake_run)
+    monkeypatch.chdir(tmp_path)
+
+    res = runner.invoke(cli, ["js", "exec", "vite", "--version"])
+    assert res.exit_code == 0, res.output
+    assert captured_project_dirs == [frontend_dir.resolve()]
+    assert captured_cwds == [frontend_dir.resolve()]
+
+
+@pytest.mark.parametrize(
+    ("frontend_root_value", "create_symlink", "expected_message"),
+    [
+        ("frontend", False, "Frontend root directory does not exist"),
+        ("../outside", False, "frontend_root"),
+        ("frontend", True, "symbolic links"),
+    ],
+    ids=["missing_dir", "escaping_path", "symlink_dir"],
+)
+def test_js_exec_rejects_missing_or_invalid_frontend_root(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    frontend_root_value: str,
+    create_symlink: bool,
+    expected_message: str,
+) -> None:
+    """Verify ``vtb js exec`` fails cleanly before running tools when ``frontend_root`` is missing or invalid."""
+    if create_symlink:
+        target = tmp_path / "real-frontend"
+        target.mkdir()
+        (tmp_path / "frontend").symlink_to(target)
+
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "fe-exec-err"\n\n[tool.vertebra]\nfrontend_root = "{frontend_root_value}"\n',
+        encoding="utf-8",
+    )
+
+    def fail_build_exec(_cmd: tuple[str, ...], *, project_dir: Path) -> list[str]:
+        raise AssertionError(f"build_exec_argv must not be called (got {project_dir})")
+
+    def fail_run(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("subprocess.run must not be called")
+
+    monkeypatch.setattr("vertebra.cli.js.build_exec_argv", fail_build_exec)
+    monkeypatch.setattr("vertebra.cli.js.subprocess.run", fail_run)
+    monkeypatch.chdir(tmp_path)
+
+    res = runner.invoke(cli, ["js", "exec", "vite", "--version"])
+    assert res.exit_code != 0
+    assert "Command not found" not in res.output
+    assert expected_message.lower() in res.output.lower()
+    if frontend_root_value == "frontend" and not create_symlink:
+        assert str((tmp_path / "frontend").resolve()) in res.output.replace("\n", "")
+
+
 def test_js_generate_types_emits_inertia_and_asyncapi_targets_end_to_end(
     runner: CliRunner,
     tmp_path: Path,

@@ -9,7 +9,7 @@ description: Use when reviewing HTTP/1.1, HTTP/2, HTTP/3, or gRPC ingress pipeli
 - **Protocols**: Exact connection preface matching for h2c and gRPC 5-byte framing (`HTTP-04`, `HTTP-05`).
 - **Security**: Inbound client identity headers stripped before mTLS injection (`HTTP-06`, `HTTP-07`).
 - **Router**: Normalization and FNV-1a handler IDs match Python router (`HTTP-10`).
-- **Suppressions**: Respect `FP-HTTP-01` in the shared catalog.
+- **Suppressions**: Respect `FP-HTTP-04` in the shared catalog.
 <!-- truth: end -->
 
 # HTTP Ingress Review (`review-http-ingress`)
@@ -41,7 +41,7 @@ description: Use when reviewing HTTP/1.1, HTTP/2, HTTP/3, or gRPC ingress pipeli
 
 Shared catalog: [`false-positive-suppressions.md`](../review-core/references/false-positive-suppressions.md).
 
-- `FP-HTTP-01`: Matchit route path syntax
+- `FP-HTTP-04`: Matchit route path syntax
 
 ## Focused Commands
 

@@ -121,6 +121,7 @@ app = Litestar(
     poetry add sqlspec google-adk
     ```
 
+- **Native Vertebra plugin**: `SQLSpecPlugin(config)` wires SQLSpec directly into `Vertebra` with zero `litestar` import. It manages pool creation on startup and shutdown teardown, reads per-config options from `extension_config["vertebra"]` (falling back to `extension_config["litestar"]` for shared configs), commits or rolls back request-scoped transactions (`manual`, `autocommit`, or `autocommit_include_redirect`), injects `SQLSpec`, driver, connection, and pool dependencies, and mounts the `vtb sqlspec` CLI group (and `vtb db` alias when unused) for migrations and ADK commands.
 - **Per-engine adapters**: Dedicated subpackages cover PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, and Spangres, each paired with sync and async data dictionaries for schema introspection.
 - **ADK, Events, and Litestar stores**: Every engine config wires session, memory, artifact, event-queue, and Litestar stores. Binary ADK artifacts are stored in object storage via `ArtifactReference` instead of database columns.
 - **Shared-memory proxy**: `ProxySyncConfig` and `ProxyAsyncConfig` lease pooled connections from the parent process over shared memory so multi-worker deployments keep a bounded connection count.
@@ -130,19 +131,50 @@ app = Litestar(
 - **Standalone key-value store**: `SQLSpecStore(config, table_name="vertebra_kv_store")` implements `KeyValueStoreProtocol` and `ExpirableStoreProtocol` over any sync or async SQLSpec config with dialect-aware DDL and upserts and zero `litestar` import. Wire it directly into `StoresPlugin` or `SessionPlugin`.
 
 ```python
+from typing import Any
+
+from vertebra import TypeDependency, Vertebra, get
 from vertebra.extensions.sqlspec import (
     PostgresAsyncConfig,
+    PostgresAsyncDriver,
+    SQLSpecPlugin,
     SQLSpecStore,
     SQLiteSyncConfig,
     create_sqlspec_plugin,
 )
 
-sqlite_cfg = SQLiteSyncConfig(path=":memory:")
+sqlite_cfg = SQLiteSyncConfig(
+    path=":memory:",
+    bind_key="cache",
+    extension_config={"vertebra": {"commit_mode": "autocommit"}},
+)
 pg_cfg = PostgresAsyncConfig(
     dsn="postgresql://app_user:secret@localhost:5432/app",
 )
-sqlspec_plugin = create_sqlspec_plugin(sqlite_cfg, pg_cfg)
+
+
+@get("/health/db")
+async def db_health(
+    db_session: TypeDependency[PostgresAsyncDriver],
+) -> dict[str, Any]:
+    row = await db_session.select_one("SELECT 1 AS ok")
+    return dict(row)
+
+
+app = Vertebra(
+    route_handlers=[db_health],
+    plugins=[SQLSpecPlugin([pg_cfg, sqlite_cfg])],
+)
 kv_store = SQLSpecStore(sqlite_cfg, table_name="app_kv_store")
+
+litestar_plugin = create_sqlspec_plugin(sqlite_cfg, pg_cfg, framework="litestar")
+```
+
+Run migrations against the registered `SQLSpecPlugin` (or pass `--config` / `SQLSPEC_CONFIG` standalone) through `vtb sqlspec`:
+
+```bash
+vtb --app app:app sqlspec show-current-revision
+vtb --app app:app sqlspec upgrade
 ```
 
 ## SQLAlchemy and Advanced Alchemy
@@ -179,7 +211,7 @@ For DuckDB or GCP SQLAlchemy dialects, add the upstream dialect packages:
   - Relational file and TCP URLs default to queue pooling; in-memory SQLite uses static pooling; BigQuery, Spanner, and Spangres default to null pooling.
   - Append `?broker=true` to use the default registered shared-memory broker (raises `ImproperConfigurationError` if unregistered), or `?shm_broker=true` for null pooling.
 - **Caching**: `create_cache_config` wires Advanced Alchemy and SQLAlchemy compiled/result caches over shared memory, Valkey, Redis, cloud or local object storage, or in-memory backends with no extra dependencies. Pass `use_dogpile=True` (with the `dogpile` extra) if you need dogpile cache plugins.
-- **Column types**: `Vector` columns (with engine-specific variants for PostgreSQL, Oracle, and Spanner) support cosine, L2, L1, and inner-product distance queries. `MsgspecJSON` maps to JSONB on PostgreSQL, CockroachDB, Spangres, and SQLite, NVARCHAR(MAX) on SQL Server, and JSON on Oracle.
+- **Column types**: `Vector` columns (with engine-specific variants for PostgreSQL, Oracle, and Spanner) support cosine, L2, L1, and inner-product distance queries. `StructuredJSON` maps to JSONB on PostgreSQL, CockroachDB, Spangres, and SQLite, NVARCHAR(MAX) on SQL Server, and JSON on Oracle.
 - **File attachments**: `ObjectStoreBackend` integrates with Advanced Alchemy file attachment model fields.
 - **Alembic migrations**: Registers DuckDB, BigQuery, Spanner, and Spangres migration implementations, batches online Spanner and Spangres DDL via update-DDL calls (emitting per-statement SQL in offline mode), supports autogenerate for vector and JSON columns, and adds vector index and view operations.
 
@@ -207,7 +239,7 @@ backend = ObjectStoreBackend(store=store, prefix="uploads")
 
 ### Native `AlchemyPlugin`, DI Providers & RFC 9457 Errors
 
-For native `Vertebra` applications (with zero `litestar` import), register `AlchemyPlugin` directly on `Vertebra(plugins=[...])` with one or more `AlchemyAsyncConfig` or `AlchemySyncConfig` instances (or upstream `SQLAlchemyAsyncConfig` / `SQLAlchemySyncConfig` configs). `AlchemyPlugin` implements `InitPlugin`, `CLIPlugin`, and `OpenAPISchemaPlugin`:
+For native `Vertebra` applications (with zero `litestar` import), register `AlchemyPlugin` directly on `Vertebra(plugins=[...])` with one or more `AsyncAlchemyConfig` or `SyncAlchemyConfig` instances (or upstream `SQLAlchemyAsyncConfig` / `SQLAlchemySyncConfig` configs). `AlchemyPlugin` implements `InitPlugin`, `CLIPlugin`, and `OpenAPISchemaPlugin`:
 
 - **Dual session lifecycle**: HTTP requests create a request-scoped session and finalize it via `before_send` and `after_exception` hooks (honoring `commit_mode` such as `"autocommit"` or `"manual"`). Non-HTTP callers (queue tasks and procedures) resolve sessions through generator-backed DI scopes.
 - **Service and filter providers**: Use `create_service_provider`, `create_service_dependencies`, and `create_filter_dependencies(FilterConfig(...))` (or a `FilterSet` subclass) to wire Advanced Alchemy services, repositories, and typed query/pagination/search filters into Vertebra's DI container. `OpenAPISpecBuilder` emits transitive DI query parameters and parameterized generic pagination schemas (`OffsetPagination[T]`, `CursorPagination[T]`).
@@ -221,8 +253,8 @@ from advanced_alchemy.filters import FilterTypes
 from advanced_alchemy.service import SQLAlchemyAsyncRepositoryService
 from vertebra import NamedDependency, Vertebra, get
 from vertebra.extensions.alchemy import (
-    AlchemyAsyncConfig,
     AlchemyPlugin,
+    AsyncAlchemyConfig,
     FilterConfig,
     create_filter_dependencies,
     create_service_dependencies,
@@ -255,7 +287,7 @@ app = Vertebra(
     route_handlers=[list_items],
     plugins=[
         AlchemyPlugin(
-            AlchemyAsyncConfig(
+            AsyncAlchemyConfig(
                 connection_string="sqlite+vtb_async:///:memory:",
                 create_all=True,
             )
@@ -461,7 +493,7 @@ from sqlalchemy import create_engine, text
 from vertebra.extensions.broker import (
     BrokerConfig,
     BrokerHost,
-    SyncSHMBrokerTransport,
+    SyncBrokerTransport,
 )
 from vertebra.extensions.sqlalchemy import SyncBrokerPool, broker_creator
 
@@ -472,7 +504,7 @@ with BrokerHost(config) as host:
         shm_name="/vtb-app-broker",
         role="worker",
     )
-    transport = SyncSHMBrokerTransport(worker_cfg)
+    transport = SyncBrokerTransport(worker_cfg)
     pool_cls = SyncBrokerPool.bind_class(
         broker=transport,
         url="sqlite+vtb:///app.db",

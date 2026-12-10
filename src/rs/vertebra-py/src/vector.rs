@@ -1,5 +1,5 @@
 //! PyO3 bindings for `vertebra-core::vector` (`VectorView`, `VectorBatchView`, `SimilarityMatch`,
-//! `VectorCache`, `StaticEmbedderCore`, Gemma prompt splicer, and gRPC packed-float wire helpers).
+//! `VectorCache`, `StaticTextEmbedder`, Gemma prompt splicer, and gRPC packed-float wire helpers).
 
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -12,7 +12,7 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use vertebra_core::vector::{
-    EmbeddingTask, GeminiContentPart, SimilarityMetric, StaticEmbedderCore as RsStaticEmbedderCore,
+    EmbeddingTask, GeminiContentPart, SimilarityMetric, StaticTextEmbedder as RsStaticTextEmbedder,
     VectorCache as RsVectorCache, VectorDtype, VectorSlab, compute_vector_cache_key,
     cosine_similarity_f32, decode_batch_embed_grpc_response_into_slab, dot_product_f32,
     dot_product_i8, encode_batch_embed_contents_grpc_request, encode_batch_embed_grpc_request,
@@ -971,12 +971,12 @@ impl VectorCache {
 
 /// Pure-Rust static token embedder (`< 10 us` mean pooling + MRL truncation + L2 normalization).
 #[pyclass(module = "vertebra._vertebra", frozen, immutable_type)]
-pub struct StaticEmbedderCore {
-    inner: Arc<RsStaticEmbedderCore>,
+pub struct StaticTextEmbedder {
+    inner: Arc<RsStaticTextEmbedder>,
 }
 
 #[pymethods]
-impl StaticEmbedderCore {
+impl StaticTextEmbedder {
     #[new]
     #[pyo3(signature = (vocab=None, weights=None, vocab_size=8192, dimensions=256, seed=42))]
     pub fn new(
@@ -987,9 +987,9 @@ impl StaticEmbedderCore {
         seed: u64,
     ) -> PyResult<Self> {
         let inner = match (vocab, weights) {
-            (Some(v), Some(w)) => RsStaticEmbedderCore::from_vocab_and_weights(v, &w),
-            (None, Some(w)) => RsStaticEmbedderCore::from_vocab_and_weights(HashMap::new(), &w),
-            _ => RsStaticEmbedderCore::new(vocab_size, dimensions, seed),
+            (Some(v), Some(w)) => RsStaticTextEmbedder::from_vocab_and_weights(v, &w),
+            (None, Some(w)) => RsStaticTextEmbedder::from_vocab_and_weights(HashMap::new(), &w),
+            _ => RsStaticTextEmbedder::new(vocab_size, dimensions, seed),
         }
         .map_err(PyValueError::new_err)?;
         Ok(Self {
@@ -1227,7 +1227,7 @@ pub fn register_vector_bindings(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<VectorView>()?;
     m.add_class::<VectorBatchView>()?;
     m.add_class::<VectorCache>()?;
-    m.add_class::<StaticEmbedderCore>()?;
+    m.add_class::<StaticTextEmbedder>()?;
     m.add_function(wrap_pyfunction!(format_gemma_prompt, m)?)?;
     m.add_function(wrap_pyfunction!(splice_prefix_tokens, m)?)?;
     m.add_function(wrap_pyfunction!(encode_gemini_embed_grpc_frame, m)?)?;

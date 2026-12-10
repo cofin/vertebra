@@ -316,20 +316,43 @@ impl AsgiScope {
         (self.deleted_known & (1u32 << idx)) != 0
     }
 
-    fn collect_keys(&self) -> Vec<String> {
-        let extra_len = self.extras.as_ref().map_or(0, HashMap::len);
-        let mut keys = Vec::with_capacity(KNOWN_KEYS.len() + extra_len);
-        for (idx, name) in KNOWN_KEYS.iter().enumerate() {
-            if !self.is_known_deleted(idx) {
-                keys.push((*name).to_string());
+    fn get_known_value(&mut self, py: Python<'_>, idx: usize) -> PyResult<Py<PyAny>> {
+        if idx == IDX_STATE {
+            if let Some(ref d) = self.state_cache {
+                return Ok(d.clone_ref(py).into_any());
             }
-        }
-        if let Some(ref extras) = self.extras {
-            for k in extras.keys() {
-                keys.push(k.clone());
+            if let Some(c) = self.get_cached(idx) {
+                return Ok(c.clone_ref(py));
             }
+            let val = self.build_known(py, idx)?;
+            self.lifespan_state = None;
+            if let Ok(d) = val.bind(py).clone().cast_into::<PyDict>() {
+                self.state_cache = Some(d.unbind());
+            }
+            self.set_cached(idx, val.clone_ref(py));
+            return Ok(val);
         }
-        keys
+        if let Some(c) = self.get_cached(idx) {
+            return Ok(c.clone_ref(py));
+        }
+        let val = self.build_known(py, idx)?;
+        self.set_cached(idx, val.clone_ref(py));
+        Ok(val)
+    }
+
+    fn get_item_opt(&mut self, py: Python<'_>, key: &str) -> PyResult<Option<Py<PyAny>>> {
+        if let Some(idx) = known_key_index(key) {
+            if self.is_known_deleted(idx) {
+                return Ok(None);
+            }
+            return self.get_known_value(py, idx).map(Some);
+        }
+        if let Some(ref extras) = self.extras
+            && let Some(val) = extras.get(key)
+        {
+            return Ok(Some(val.clone_ref(py)));
+        }
+        Ok(None)
     }
 
     fn build_known(&self, py: Python<'_>, idx: usize) -> PyResult<Py<PyAny>> {
@@ -521,38 +544,10 @@ impl AsgiScope {
     }
 
     fn __getitem__(&mut self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
-        if let Some(idx) = known_key_index(key) {
-            if self.is_known_deleted(idx) {
-                return Err(PyKeyError::new_err(key.to_string()));
-            }
-            if idx == IDX_STATE {
-                if let Some(ref d) = self.state_cache {
-                    return Ok(d.clone_ref(py).into_any());
-                }
-                if let Some(c) = self.get_cached(idx) {
-                    return Ok(c.clone_ref(py));
-                }
-                let val = self.build_known(py, idx)?;
-                self.lifespan_state = None;
-                if let Ok(d) = val.bind(py).clone().cast_into::<PyDict>() {
-                    self.state_cache = Some(d.unbind());
-                }
-                self.set_cached(idx, val.clone_ref(py));
-                return Ok(val);
-            }
-            if let Some(c) = self.get_cached(idx) {
-                return Ok(c.clone_ref(py));
-            }
-            let val = self.build_known(py, idx)?;
-            self.set_cached(idx, val.clone_ref(py));
-            return Ok(val);
+        match self.get_item_opt(py, key)? {
+            Some(v) => Ok(v),
+            None => Err(PyKeyError::new_err(key.to_string())),
         }
-        if let Some(ref extras) = self.extras
-            && let Some(val) = extras.get(key)
-        {
-            return Ok(val.clone_ref(py));
-        }
-        Err(PyKeyError::new_err(key.to_string()))
     }
 
     fn __setitem__(&mut self, py: Python<'_>, key: String, value: Py<PyAny>) {
@@ -605,14 +600,9 @@ impl AsgiScope {
     }
 
     fn __len__(&self) -> usize {
-        let mut live_known = 0usize;
-        for idx in 0..KNOWN_KEYS.len() {
-            if !self.is_known_deleted(idx) {
-                live_known += 1;
-            }
-        }
+        let deleted = (self.deleted_known & ((1u32 << KNOWN_KEYS.len()) - 1)).count_ones() as usize;
         let extra_len = self.extras.as_ref().map_or(0, HashMap::len);
-        live_known + extra_len
+        KNOWN_KEYS.len() - deleted + extra_len
     }
 
     fn __iter__(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<Py<AsgiScopeIterator>> {
@@ -639,12 +629,9 @@ impl AsgiScope {
         key: &str,
         default: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        match self.__getitem__(py, key) {
-            Ok(v) => Ok(v),
-            Err(err) if err.is_instance_of::<PyKeyError>(py) => {
-                Ok(default.unwrap_or_else(|| py.None()))
-            }
-            Err(err) => Err(err),
+        match self.get_item_opt(py, key)? {
+            Some(v) => Ok(v),
+            None => Ok(default.unwrap_or_else(|| py.None())),
         }
     }
 
@@ -656,16 +643,15 @@ impl AsgiScope {
         key: &str,
         default: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        match self.__getitem__(py, key) {
-            Ok(v) => {
+        match self.get_item_opt(py, key)? {
+            Some(v) => {
                 self.__delitem__(py, key)?;
                 Ok(v)
             }
-            Err(err) if err.is_instance_of::<PyKeyError>(py) => match default {
+            None => match default {
                 Some(d) => Ok(d),
-                None => Err(err),
+                None => Err(PyKeyError::new_err(key.to_string())),
             },
-            Err(err) => Err(err),
         }
     }
 
@@ -685,7 +671,7 @@ impl AsgiScope {
                     return Ok(existing.clone_ref(py));
                 }
                 if self.lifespan_state.is_some() {
-                    return self.__getitem__(py, "state");
+                    return self.get_known_value(py, IDX_STATE);
                 }
             }
             if let Some(def_val) = default {
@@ -705,15 +691,14 @@ impl AsgiScope {
                 return Ok(clone);
             }
         }
-        match self.__getitem__(py, &key) {
-            Ok(v) => Ok(v),
-            Err(err) if err.is_instance_of::<PyKeyError>(py) => {
+        match self.get_item_opt(py, &key)? {
+            Some(v) => Ok(v),
+            None => {
                 let val = default.unwrap_or_else(|| py.None());
                 let clone = val.clone_ref(py);
                 self.__setitem__(py, key, val);
                 Ok(clone)
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -734,27 +719,37 @@ impl AsgiScope {
     }
 
     fn values<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let keys = self.collect_keys();
-        let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(keys.len());
-        for k in &keys {
-            let v = self.__getitem__(py, k)?;
-            items.push(v.into_bound(py));
+        let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(self.__len__());
+        for idx in 0..KNOWN_KEYS.len() {
+            if !self.is_known_deleted(idx) {
+                let v = self.get_known_value(py, idx)?;
+                items.push(v.into_bound(py));
+            }
+        }
+        if let Some(ref extras) = self.extras {
+            for v in extras.values() {
+                items.push(v.clone_ref(py).into_bound(py));
+            }
         }
         PyList::new(py, &items)
     }
 
     fn items<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let keys = self.collect_keys();
-        let mut tuples: Vec<Bound<'py, PyAny>> = Vec::with_capacity(keys.len());
-        for k in &keys {
-            let v = self.__getitem__(py, k)?;
-            let key_obj = if let Some(idx) = known_key_index(k) {
-                intern_known_key(py, idx).clone().into_any()
-            } else {
-                PyString::new(py, k).into_any()
-            };
-            let t = PyTuple::new(py, [key_obj, v.into_bound(py)])?;
-            tuples.push(t.into_any());
+        let mut tuples: Vec<Bound<'py, PyAny>> = Vec::with_capacity(self.__len__());
+        for idx in 0..KNOWN_KEYS.len() {
+            if !self.is_known_deleted(idx) {
+                let v = self.get_known_value(py, idx)?;
+                let key_obj = intern_known_key(py, idx).clone().into_any();
+                let t = PyTuple::new(py, [key_obj, v.into_bound(py)])?;
+                tuples.push(t.into_any());
+            }
+        }
+        if let Some(ref extras) = self.extras {
+            for (k, v) in extras {
+                let key_obj = PyString::new(py, k).into_any();
+                let t = PyTuple::new(py, [key_obj, v.clone_ref(py).into_bound(py)])?;
+                tuples.push(t.into_any());
+            }
         }
         PyList::new(py, &tuples)
     }
@@ -804,13 +799,15 @@ impl AsgiScope {
 
     fn copy<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        let keys = self.collect_keys();
-        for k in &keys {
-            let v = self.__getitem__(py, k)?;
-            if let Some(idx) = known_key_index(k) {
+        for idx in 0..KNOWN_KEYS.len() {
+            if !self.is_known_deleted(idx) {
+                let v = self.get_known_value(py, idx)?;
                 d.set_item(intern_known_key(py, idx), v)?;
-            } else {
-                d.set_item(k, v)?;
+            }
+        }
+        if let Some(ref extras) = self.extras {
+            for (k, v) in extras {
+                d.set_item(PyString::new(py, k), v.clone_ref(py))?;
             }
         }
         Ok(d)

@@ -158,3 +158,107 @@ def test_doctor_out_of_tree_tauri_public_dir_reports_diagnostic_without_crashing
         and "outside the project root" in item["message"]
         for item in payload["issues"]
     )
+
+
+def test_doctor_scans_frontend_root_lockfiles_and_public_while_anchoring_outdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``FrontendDoctor`` scans ``frontend_root`` for lockfiles and ``public/`` while keeping ``outdir`` at project root."""
+    frontend_dir = tmp_path / "frontend"
+    frontend_public = frontend_dir / "public"
+    frontend_public.mkdir(parents=True)
+    (frontend_dir / "bun.lock").write_text("", encoding="utf-8")
+    (frontend_dir / "package-lock.json").write_text("{}", encoding="utf-8")
+    (frontend_public / ".litestar.json").write_text("{}", encoding="utf-8")
+    (frontend_public / "tauri.conf.json").write_text("{}", encoding="utf-8")
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "fe-doctor"\n\n[tool.vertebra]\nfrontend_root = "frontend"\noutdir = "dist"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "dist").mkdir()
+    monkeypatch.setattr("vertebra.cli.doctor.shutil.which", lambda _name: None)
+
+    report = FrontendDoctor(tmp_path).run()
+    checks = [(item.check, item.severity) for item in report.issues]
+    assert ("lockfile_runtime_alignment", "warning") in checks
+    assert ("lockfile_runtime_alignment", "error") in checks
+    assert ("manifest_presence", "warning") in checks
+
+    exposure_messages = [item.message for item in report.issues if item.check == "protected_metadata_exposure"]
+    assert len(exposure_messages) == 2
+    assert any("frontend/public/.litestar.json" in message for message in exposure_messages)
+    assert any("frontend/public/tauri.conf.json" in message for message in exposure_messages)
+
+    (tmp_path / "dist" / "manifest.json").write_text("{}", encoding="utf-8")
+    after_manifest = FrontendDoctor(tmp_path).run()
+    assert all(item.check != "manifest_presence" for item in after_manifest.issues)
+
+
+def test_doctor_deduplicates_public_dir_when_frontend_root_is_dot(tmp_path: Path) -> None:
+    """Verify ``public/`` metadata exposure is reported once per file when ``frontend_root`` is ``"."``."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "dot-root"\n\n[tool.vertebra]\nfrontend_root = "."\n',
+        encoding="utf-8",
+    )
+    public_dir = tmp_path / "public"
+    public_dir.mkdir()
+    (public_dir / ".litestar.json").write_text("{}", encoding="utf-8")
+
+    report = FrontendDoctor(tmp_path).run()
+    exposure_issues = [item for item in report.issues if item.check == "protected_metadata_exposure"]
+    assert len(exposure_issues) == 1
+    assert "public/.litestar.json" in exposure_issues[0].message
+
+
+@pytest.mark.parametrize(
+    ("frontend_root_value", "create_symlink"),
+    [
+        ("frontend", True),
+        ("../outside", False),
+    ],
+    ids=["symlink_frontend_root", "escaping_frontend_root"],
+)
+def test_doctor_invalid_frontend_root_in_tauri_project_reports_single_build_config_error(
+    runner: CliRunner,
+    tmp_path: Path,
+    frontend_root_value: str,
+    create_symlink: bool,
+) -> None:
+    """Verify invalid or symlinked ``frontend_root`` in a Tauri project reports one ``build_config`` error without duplicate ``tauri_target`` errors."""
+    project_dir = tmp_path / "app"
+    tauri_dir = project_dir / "src-tauri"
+    tauri_dir.mkdir(parents=True)
+    if create_symlink:
+        real_frontend = tmp_path / "external-frontend"
+        real_frontend.mkdir()
+        (project_dir / "frontend").symlink_to(real_frontend)
+
+    (tauri_dir / "tauri.conf.json").write_text(
+        encode_json({"build": {"frontendDist": "../native-dist", "devUrl": "http://127.0.0.1:5173"}}),
+        encoding="utf-8",
+    )
+    (project_dir / "pyproject.toml").write_text(
+        (
+            '[project]\nname = "tauri-bad-fe"\n\n'
+            "[tool.vertebra]\n"
+            f'frontend_root = "{frontend_root_value}"\n\n'
+            "[tool.vertebra.tauri]\n"
+            'frontend_dist = "native-dist"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    res = runner.invoke(cli, ["doctor", "--project-dir", str(project_dir), "--json"])
+    assert res.exit_code == 1
+    payload = decode_json(res.output.encode("utf-8"))
+    assert payload["ok"] is False
+    build_config_errors = [
+        item for item in payload["issues"] if item["check"] == "build_config" and item["severity"] == "error"
+    ]
+    tauri_errors = [
+        item for item in payload["issues"] if item["check"] == "tauri_target" and item["severity"] == "error"
+    ]
+    assert len(build_config_errors) == 1
+    assert tauri_errors == []

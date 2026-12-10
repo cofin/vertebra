@@ -17,15 +17,15 @@ from vertebra.extensions.sqlspec.provider.arrow import (
     _unlink_arrow_shm as _unlink_arrow_shm,
 )
 from vertebra.extensions.sqlspec.provider.rpc import (
-    BrokerRpcRequest,
-    BrokerRpcResponse,
+    BrokerRPCRequest,
+    BrokerRPCResponse,
 )
 
 __all__ = (
     "ArrowCursor",
     "AsyncBrokerLeaseSource",
-    "BrokerRpcRequest",
-    "BrokerRpcResponse",
+    "BrokerRPCRequest",
+    "BrokerRPCResponse",
     "SQLSpecAsyncProvider",
     "SQLSpecSyncProvider",
     "SyncBrokerLeaseSource",

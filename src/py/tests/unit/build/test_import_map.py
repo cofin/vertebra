@@ -9,6 +9,7 @@ from vertebra import __version__ as vertebra_version
 from vertebra.build import JsConfig
 from vertebra.build._import_map import (
     _CLIENT_SUBPATHS,
+    _FALLBACK_CLIENT_SUBPATHS,
     ImportMapGenerator,
     _resolve_client_version,
     load_client_subpaths,
@@ -177,3 +178,18 @@ def test_client_subpaths_derived_dynamically_from_package_json(tmp_path: Path) -
         (".", "./index.js", "./index.d.ts"),
         ("./custom", "./custom/index.js", "./custom/index.d.ts"),
     )
+
+
+def test_fallback_client_subpaths_match_package_json_and_sync_csrf(tmp_path: Path) -> None:
+    """_FALLBACK_CLIENT_SUBPATHS stays synchronized with package.json exports including ./csrf."""
+    ts_pkg = Path(__file__).resolve().parents[4] / "ts" / "vertebra-client" / "package.json"
+    expected_subpaths = load_client_subpaths(ts_pkg)
+    assert ("./csrf", "./csrf.js", "./csrf.d.ts") in _FALLBACK_CLIENT_SUBPATHS
+    assert expected_subpaths == _FALLBACK_CLIENT_SUBPATHS
+
+    client_dir = ImportMapGenerator.sync_wheel_client(tmp_path)
+    assert client_dir is not None
+    assert (client_dir / "csrf.js").is_file()
+    assert (client_dir / "csrf.d.ts").is_file()
+    pkg = decode_json((client_dir / "package.json").read_text(encoding="utf-8"))
+    assert pkg["exports"]["./csrf"] == {"types": "./csrf.d.ts", "import": "./csrf.js"}

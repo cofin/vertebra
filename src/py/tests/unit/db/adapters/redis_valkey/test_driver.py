@@ -43,8 +43,8 @@ from vertebra.db.adapters.redis.notify import (
 )
 from vertebra.db.adapters.valkey import (
     AsyncValkeyDriver,
-    Resp3Error,
-    Resp3Parser,
+    RESP3Error,
+    RESP3Parser,
     SyncValkeyDriver,
     ValkeyConfig,
 )
@@ -52,9 +52,9 @@ from vertebra.db.driver import (
     AZURE_REDIS_SCOPE,
     AzureEntraTokenProvider,
 )
-from vertebra.db.driver import Resp3Error as DriverResp3Error
+from vertebra.db.driver import RESP3Error as DriverRESP3Error
 from vertebra.db.driver._resp import ClusterRedirect as SharedClusterRedirect
-from vertebra.db.driver._resp import Resp3Error as SharedResp3Error
+from vertebra.db.driver._resp import RESP3Error as SharedRESP3Error
 from vertebra.extensions.litestar.store import MemoryStore
 from vertebra.extensions.starlette.store import CacheStore
 from vertebra.framework.stores import KeyValueStore
@@ -254,60 +254,60 @@ _ENGINE_DRIVER_CLASSES: dict[tuple[Literal["redis", "valkey"], Literal["sync", "
 
 
 def test_resp3_wire_parser_decodes_primitives_and_collections() -> None:
-    """Resp3Parser must decode simple strings, integers, doubles, booleans, nulls, arrays, and maps."""
-    val, offset = Resp3Parser.parse_frame(b"+OK\r\n")
+    """RESP3Parser must decode simple strings, integers, doubles, booleans, nulls, arrays, and maps."""
+    val, offset = RESP3Parser.parse_frame(b"+OK\r\n")
     assert val == "OK"
     assert offset == 5
 
-    val, offset = Resp3Parser.parse_frame(b":42\r\n")
+    val, offset = RESP3Parser.parse_frame(b":42\r\n")
     assert val == 42
     assert offset == 5
 
-    val, offset = Resp3Parser.parse_frame(b",3.14\r\n")
+    val, offset = RESP3Parser.parse_frame(b",3.14\r\n")
     assert abs(val - 3.14) < 1e-6
     assert offset == 7
 
-    val, offset = Resp3Parser.parse_frame(b"#t\r\n")
+    val, offset = RESP3Parser.parse_frame(b"#t\r\n")
     assert val is True
     assert offset == 4
 
-    val, offset = Resp3Parser.parse_frame(b"#f\r\n")
+    val, offset = RESP3Parser.parse_frame(b"#f\r\n")
     assert val is False
     assert offset == 4
 
-    val, offset = Resp3Parser.parse_frame(b"_\r\n")
+    val, offset = RESP3Parser.parse_frame(b"_\r\n")
     assert val is None
     assert offset == 3
 
-    val, offset = Resp3Parser.parse_frame(b"$5\r\nhello\r\n")
+    val, offset = RESP3Parser.parse_frame(b"$5\r\nhello\r\n")
     assert val == b"hello"
     assert offset == 11
 
-    val, offset = Resp3Parser.parse_frame(b"$-1\r\n")
+    val, offset = RESP3Parser.parse_frame(b"$-1\r\n")
     assert val is None
     assert offset == 5
 
-    val, offset = Resp3Parser.parse_frame(b"*2\r\n$4\r\necho\r\n$5\r\nworld\r\n")
+    val, offset = RESP3Parser.parse_frame(b"*2\r\n$4\r\necho\r\n$5\r\nworld\r\n")
     assert val == [b"echo", b"world"]
     assert offset == 25
 
-    val, offset = Resp3Parser.parse_frame(b"%1\r\n+status\r\n:200\r\n")
+    val, offset = RESP3Parser.parse_frame(b"%1\r\n+status\r\n:200\r\n")
     assert val == {"status": 200}
     assert offset == 19
 
 
 def test_resp3_wire_parser_decodes_push_and_raises_errors() -> None:
-    """Resp3Parser must decode push frames as ('push', items) and raise Resp3Error on error frames."""
+    """RESP3Parser must decode push frames as ('push', items) and raise RESP3Error on error frames."""
     raw_push = b">2\r\n$10\r\ninvalidate\r\n*1\r\n$6\r\nuser:1\r\n"
-    val, offset = Resp3Parser.parse_frame(raw_push)
+    val, offset = RESP3Parser.parse_frame(raw_push)
     assert val == ("push", [b"invalidate", [b"user:1"]])
     assert offset == len(raw_push)
 
-    with pytest.raises(Resp3Error, match="ERR unknown command"):
-        Resp3Parser.parse_frame(b"-ERR unknown command\r\n")
+    with pytest.raises(RESP3Error, match="ERR unknown command"):
+        RESP3Parser.parse_frame(b"-ERR unknown command\r\n")
 
-    with pytest.raises(Resp3Error, match="NOSCRIPT No matching script"):
-        Resp3Parser.parse_frame(b"-NOSCRIPT No matching script\r\n")
+    with pytest.raises(RESP3Error, match="NOSCRIPT No matching script"):
+        RESP3Parser.parse_frame(b"-NOSCRIPT No matching script\r\n")
 
 
 def test_encode_hello3_handshake_parameters() -> None:
@@ -382,7 +382,7 @@ async def test_resp3_wire_loopback_server_execution_and_invalidation() -> None:
             buf.extend(chunk)
             while True:
                 try:
-                    frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                    frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                 except ValueError:
                     break
                 del buf[:next_offset]
@@ -535,7 +535,7 @@ async def test_resp3_loopback_server_pipeline_evalsha_and_valkey_push_invalidati
             buf.extend(chunk)
             while True:
                 try:
-                    frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                    frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                 except ValueError:
                     break
                 del buf[:next_offset]
@@ -624,7 +624,7 @@ async def test_resp3_loopback_server_pipeline_evalsha_and_valkey_push_invalidati
     await driver.execute_command("CLIENT", "TRACKING", "ON")
     assert ["user:1"] in invalidated_keys
 
-    with pytest.raises((Resp3Error, ProgrammingError), match="ERR unknown command"):
+    with pytest.raises((RESP3Error, ProgrammingError), match="ERR unknown command"):
         await driver.execute_command("UNKNOWN")
 
     stream = driver.subscribe("events").__aiter__()
@@ -1095,20 +1095,20 @@ async def test_valkey_discover_sentinel_master_passes_valkey_client_config(
 
 
 def test_shared_resp3_error_subclass_and_offset() -> None:
-    """Shared Resp3Error subclasses DatabaseError and VertebraError while preserving next_offset."""
-    assert DriverResp3Error is SharedResp3Error
-    assert valkey_core_mod.Resp3Error is DriverResp3Error
+    """Shared RESP3Error subclasses DatabaseError and VertebraError while preserving next_offset."""
+    assert DriverRESP3Error is SharedRESP3Error
+    assert valkey_core_mod.RESP3Error is DriverRESP3Error
     assert valkey_core_mod.ClusterRedirect is SharedClusterRedirect
-    assert issubclass(SharedResp3Error, DatabaseError)
-    assert issubclass(SharedResp3Error, VertebraError)
-    assert issubclass(valkey_core_mod.Resp3Error, DatabaseError)
+    assert issubclass(SharedRESP3Error, DatabaseError)
+    assert issubclass(SharedRESP3Error, VertebraError)
+    assert issubclass(valkey_core_mod.RESP3Error, DatabaseError)
 
-    err = SharedResp3Error("ERR boom", next_offset=17)
+    err = SharedRESP3Error("ERR boom", next_offset=17)
     assert isinstance(err, DatabaseError)
     assert isinstance(err, VertebraError)
     assert str(err) == "ERR boom"
     assert err.next_offset == 17
-    assert SharedResp3Error("ERR default").next_offset == 0
+    assert SharedRESP3Error("ERR default").next_offset == 0
 
 
 @pytest.mark.parametrize(
@@ -1540,7 +1540,7 @@ async def test_redis_and_valkey_drivers_azure_entra_wire_auth_refresh_and_auth_r
                 buf.extend(chunk)
                 while buf:
                     try:
-                        frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                        frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                     except ValueError:
                         break
                     del buf[:next_offset]

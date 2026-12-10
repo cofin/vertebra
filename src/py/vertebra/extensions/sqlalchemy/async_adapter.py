@@ -51,16 +51,16 @@ from vertebra.db.dbapi._sync import (
 )
 
 __all__ = (
-    "AsyncAdapt_vertebra_connection",
-    "AsyncAdapt_vertebra_cursor",
-    "AsyncAdapt_vertebra_ss_cursor",
-    "SQLAlchemyAsyncDBAPI",
+    "AsyncSQLAlchemyDBAPI",
+    "SQLAlchemyAsyncConnection",
+    "SQLAlchemyAsyncCursor",
+    "SQLAlchemyAsyncStreamingCursor",
 )
 
 _logger = logging.getLogger(__name__)
 
 
-class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
+class SQLAlchemyAsyncCursor(AsyncAdapt_dbapi_cursor):
     """SQLAlchemy asyncio cursor adapting native async cursors with synchronous ``setinputsizes``."""
 
     __slots__ = ()
@@ -145,7 +145,7 @@ class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
             return result
 
 
-class AsyncAdapt_vertebra_ss_cursor(AsyncAdapt_dbapi_ss_cursor, AsyncAdapt_vertebra_cursor):
+class SQLAlchemyAsyncStreamingCursor(AsyncAdapt_dbapi_ss_cursor, SQLAlchemyAsyncCursor):
     """Server-side streaming cursor adapter backed by a native async cursor."""
 
     __slots__ = ()
@@ -162,13 +162,13 @@ class AsyncAdapt_vertebra_ss_cursor(AsyncAdapt_dbapi_ss_cursor, AsyncAdapt_verte
             yield row
 
 
-class AsyncAdapt_vertebra_connection(AsyncAdapt_terminate, AsyncAdapt_dbapi_connection):
+class SQLAlchemyAsyncConnection(AsyncAdapt_terminate, AsyncAdapt_dbapi_connection):
     """SQLAlchemy asyncio connection adapter supporting termination and autocommit forwarding."""
 
     __slots__ = ()
 
-    _cursor_cls = AsyncAdapt_vertebra_cursor
-    _ss_cursor_cls = AsyncAdapt_vertebra_ss_cursor
+    _cursor_cls = SQLAlchemyAsyncCursor
+    _ss_cursor_cls = SQLAlchemyAsyncStreamingCursor
 
     @property
     def autocommit(self) -> bool:
@@ -208,8 +208,8 @@ class AsyncAdapt_vertebra_connection(AsyncAdapt_terminate, AsyncAdapt_dbapi_conn
             self._connection.closed = True
 
 
-class SQLAlchemyAsyncDBAPI(AsyncAdapt_dbapi_module):
-    """SQLAlchemy asyncio DBAPI module adapting ``AsyncDBAPIModule`` via ``AsyncAdapt_vertebra_connection``."""
+class AsyncSQLAlchemyDBAPI(AsyncAdapt_dbapi_module):
+    """SQLAlchemy asyncio DBAPI module adapting ``AsyncDBAPIModule`` via ``SQLAlchemyAsyncConnection``."""
 
     apilevel: str = AsyncDBAPIModule.apilevel
     threadsafety: int = AsyncDBAPIModule.threadsafety
@@ -255,8 +255,8 @@ class SQLAlchemyAsyncDBAPI(AsyncAdapt_dbapi_module):
         self.dialect = dialect
         _apply_dialect_metadata(self, dialect)
 
-    def connect(self, *args: Any, **kwargs: Any) -> AsyncAdapt_vertebra_connection:
-        """Establish an asynchronous connection wrapped in ``AsyncAdapt_vertebra_connection``."""
+    def connect(self, *args: Any, **kwargs: Any) -> SQLAlchemyAsyncConnection:
+        """Establish an asynchronous connection wrapped in ``SQLAlchemyAsyncConnection``."""
         creator_fn = kwargs.pop("async_creator_fn", None)
         if creator_fn is not None:
             try:
@@ -264,7 +264,7 @@ class SQLAlchemyAsyncDBAPI(AsyncAdapt_dbapi_module):
                 async_conn = await_(created) if inspect.isawaitable(created) else created
             except Exception as error:
                 _logger.debug("SQLAlchemy async creator_fn failed", exc_info=True)
-                AsyncAdapt_vertebra_connection._handle_exception_no_connection(self, error)
-            return AsyncAdapt_vertebra_connection(self, async_conn)
+                SQLAlchemyAsyncConnection._handle_exception_no_connection(self, error)
+            return SQLAlchemyAsyncConnection(self, async_conn)
         async_conn = self._module.connect(*args, **kwargs)
-        return AsyncAdapt_vertebra_connection(self, cast("Any", async_conn))
+        return SQLAlchemyAsyncConnection(self, cast("Any", async_conn))

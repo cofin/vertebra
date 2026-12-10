@@ -56,8 +56,8 @@ sources:
     resource: src/py/vertebra/cli/js.py
     title: "Python implementation module (src/py/vertebra/cli/js.py)"
   - id: src-cli-ai-py
-    resource: src/py/vertebra/cli/ai.py
-    title: "Python implementation module (src/py/vertebra/cli/ai.py)"
+    resource: src/py/vertebra/cli/ai/__init__.py
+    title: "Python implementation package (src/py/vertebra/cli/ai/__init__.py)"
   - id: src-cli-workers-py
     resource: src/py/vertebra/cli/workers.py
     title: "Python implementation module (src/py/vertebra/cli/workers.py)"
@@ -99,8 +99,8 @@ sources:
 | `vtb info` | [`cli/inspect_cmd.py`](../../../../../src/py/vertebra/cli/inspect_cmd.py)[^src-cli-inspect-cmd-py] | Displays resolved application path, application type (`Vertebra` or host framework), Vertebra and Python versions, debug flag, route and mount counts, and registered plugins with their protocol tags (`init`, `cli`, `receive_route`, `serialization`, `di`, `openapi`); supports `--json`. |
 | `vtb routes` | [`cli/inspect_cmd.py`](../../../../../src/py/vertebra/cli/inspect_cmd.py) | Lists application routes sorted by path and method with case-insensitive `--method` and `--tag` filters plus `--json` output. |
 | `vtb schema` | [`cli/inspect_cmd.py`](../../../../../src/py/vertebra/cli/inspect_cmd.py) | Exports OpenAPI (`--type openapi`) or AsyncAPI (`--type asyncapi`) specifications as `--format json\|yaml` (YAML requires optional PyYAML) to stdout or `--output <path>`. |
-| `vtb ai models <subcmd>` | [`cli/ai.py`](../../../../../src/py/vertebra/cli/ai.py)[^src-cli-ai-py] | Embedding model lifecycle subcommands: `list` (`--provider`, `--json`), `pull` (`--quant`, `--cache-dir`, `--source`), `stage` (`--to`, `--quant`), and `warm` (`--from`, `--shm`) with SHA-256 manifest verification and `/dev/shm` `1x` RAM warming. |
-| `vtb ai mcp <subcmd>` | [`cli/ai.py`](../../../../../src/py/vertebra/cli/ai.py) | Model Context Protocol subcommands: `bridge` (`--url`, `--token`, `--audience`, `--timeout` with `OidcTokenSource` `AsyncGcpIdTokenCache` auth and dual-mode `GET` SSE relay) and `serve` (`--app`, `--app-dir`, discovering app `MCPCore` via `resolve_app_mcp_core` or delegating `is_litestar_mcp_app` to `litestar_mcp.mcp.stdio`). |
+| `vtb ai models <subcmd>` | [`cli/ai/models.py`](../../../../../src/py/vertebra/cli/ai/models.py)[^src-cli-ai-py] | Embedding model lifecycle subcommands: `list` (`--provider`, `--json`), `pull` (`--quant`, `--cache-dir`, `--source`), `stage` (`--to`, `--quant`), and `warm` (`--from`, `--shm`) with SHA-256 manifest verification and `/dev/shm` `1x` RAM warming. |
+| `vtb ai mcp/a2a/acp/bridge` | [`cli/ai/__init__.py`](../../../../../src/py/vertebra/cli/ai/__init__.py) | Agent protocol subcommands split across `cli/ai/{mcp,a2a,acp,bridge}.py` (`vtb ai bridge --url ...` with `OidcTokenSource` `AsyncGcpIdTokenCache` auth and dual-mode `GET` SSE relay; `vtb ai mcp list-skills`; `vtb ai a2a card`/`send`; `vtb ai acp`; while stdio serving runs via `vtb run APP --stdio`). |
 | `vtb workers run [APP]` | [`cli/workers.py`](../../../../../src/py/vertebra/cli/workers.py)[^src-cli-workers-py] | Launches admission-controlled [`WorkerRunner`](../server/worker-lanes.md) lanes (`--queues`, `--concurrency`, `--drain-timeout`) with `ZPagesRegistry` loop registration and optional `EventLoopRecorder` lag sampling (`VERTEBRA_LOOP_TELEMETRY`), or executes a single background job via `--oneshot <job> [--payload <json>]`. |
 
 ## 2. Pluggable CLI Extension System, TUI, Theme & Logging
@@ -117,7 +117,7 @@ sources:
 [^src-cli-init-py-2]: `src/py/vertebra/cli/init.py` — Python implementation module (src/py/vertebra/cli/init.py).
 [^src-cli-inspect-cmd-py]: `src/py/vertebra/cli/inspect_cmd.py` — Python implementation module (src/py/vertebra/cli/inspect_cmd.py).
 [^src-cli-js-py]: `src/py/vertebra/cli/js.py` — Python implementation module (src/py/vertebra/cli/js.py).
-[^src-cli-ai-py]: `src/py/vertebra/cli/ai.py` — Python implementation module (src/py/vertebra/cli/ai.py).
+[^src-cli-ai-py]: `src/py/vertebra/cli/ai/__init__.py` — Python implementation package (`src/py/vertebra/cli/ai/{__init__,models,mcp,a2a,bridge,acp}.py`).
 [^src-cli-workers-py]: `src/py/vertebra/cli/workers.py` — Python implementation module (src/py/vertebra/cli/workers.py).
 [^src-cli-plugin-registry-py]: `src/py/vertebra/cli/plugin_registry.py` — Python implementation module (src/py/vertebra/cli/plugin_registry.py).
 [^src-cli-theme-py]: `src/py/vertebra/cli/theme.py` — Python implementation module (src/py/vertebra/cli/theme.py).

@@ -12,6 +12,102 @@ import {
 import * as rootExports from "../src/index";
 import { jsonResponse } from "./helpers";
 
+function createSyntheticAbortController(): {
+  signal: AbortSignal;
+  abort: (reason?: unknown) => void;
+  activeListeners: () => number;
+} {
+  const target = new EventTarget();
+  let aborted = false;
+  let reason: unknown;
+  let listeners = 0;
+  const wrapped = new Map<EventListenerOrEventListenerObject, EventListener>();
+
+  const signal = {
+    get aborted() {
+      return aborted;
+    },
+    get reason() {
+      return reason;
+    },
+    addEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | AddEventListenerOptions,
+    ) {
+      if (!listener) return;
+      const once = typeof options === "object" && options !== null && options.once === true;
+      const fn: EventListener = (event) => {
+        if (once && wrapped.delete(listener)) {
+          listeners -= 1;
+        }
+        if (typeof listener === "function") {
+          listener(event);
+        } else {
+          listener.handleEvent(event);
+        }
+      };
+      wrapped.set(listener, fn);
+      listeners += 1;
+      target.addEventListener(type, fn, options);
+    },
+    removeEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | EventListenerOptions,
+    ) {
+      if (!listener) return;
+      const fn = wrapped.get(listener);
+      if (fn) {
+        wrapped.delete(listener);
+        listeners -= 1;
+        target.removeEventListener(type, fn, options);
+      }
+    },
+    dispatchEvent(event: Event) {
+      return target.dispatchEvent(event);
+    },
+  } as unknown as AbortSignal;
+
+  return {
+    signal,
+    abort(abortReason?: unknown) {
+      if (aborted) return;
+      aborted = true;
+      reason = abortReason;
+      target.dispatchEvent(new Event("abort"));
+    },
+    activeListeners: () => listeners,
+  };
+}
+
+function createForeignUrl(href: string): URL {
+  const parsed = new URL(href);
+  return {
+    href: parsed.href,
+    protocol: parsed.protocol,
+    origin: parsed.origin,
+    username: parsed.username,
+    password: parsed.password,
+    [Symbol.toStringTag]: "URL",
+  } as unknown as URL;
+}
+
+function createForeignHeaders(entries: Array<[string, string]>, mode: "forEach" | "entries" = "forEach"): Headers {
+  if (mode === "entries") {
+    return {
+      entries: () => entries[Symbol.iterator](),
+    } as unknown as Headers;
+  }
+  return {
+    forEach(cb: (value: string, key: string) => void) {
+      for (const [key, value] of entries) {
+        cb(value, key);
+      }
+    },
+  } as unknown as Headers;
+}
+
 function stubBrowserGlobals(options: { cookie?: string; meta?: Record<string, string>; origin?: string }): void {
   const metaMap = options.meta ?? {};
   vi.stubGlobal("document", {
@@ -313,6 +409,149 @@ describe("CSRF helpers (@vertebra/client/csrf)", () => {
       expect(isSafeMethod("OPTIONS")).toBe(true);
       expect(isSafeMethod("POST")).toBe(false);
       expect(isSafeMethod("post", ["post"])).toBe(true);
+    });
+
+    it("normalizes foreign Request-like objects against native fetch while preserving method, headers, body, and CSRF boundaries", async () => {
+      stubBrowserGlobals({ cookie: "vtb_csrf=foreign-tok", origin: "https://app.example" });
+      const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ ok: true }));
+      vi.stubGlobal("fetch", fetchMock);
+
+      const trustedReq = {
+        url: "https://app.example/api/items",
+        method: "POST",
+        headers: createForeignHeaders([
+          ["content-type", "application/json"],
+          ["x-trace", "t-1"],
+        ]),
+        body: '{"name":"widget"}',
+      } as unknown as Request;
+      expect(trustedReq instanceof Request).toBe(false);
+
+      await csrfFetch(trustedReq);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [firstInput, firstInit] = fetchMock.mock.calls[0] ?? [];
+      expect(firstInput).toBe("https://app.example/api/items");
+      expect(firstInit?.method).toBe("POST");
+      expect(firstInit?.body).toBe('{"name":"widget"}');
+      const firstHeaders = new Headers(firstInit?.headers);
+      expect(firstHeaders.get("x-csrf-token")).toBe("foreign-tok");
+      expect(firstHeaders.get("content-type")).toBe("application/json");
+      expect(firstHeaders.get("x-trace")).toBe("t-1");
+
+      const encodedPayload = new TextEncoder().encode("binary-body");
+      const arrayBufferReq = {
+        url: "https://app.example/api/upload",
+        method: "PUT",
+        headers: createForeignHeaders([["x-mode", "entries"]], "entries"),
+        arrayBuffer: async () => encodedPayload.buffer.slice(0),
+      } as unknown as Request;
+      await csrfFetch(arrayBufferReq);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const [secondInput, secondInit] = fetchMock.mock.calls[1] ?? [];
+      expect(secondInput).toBe("https://app.example/api/upload");
+      expect(secondInit?.method).toBe("PUT");
+      expect(new TextDecoder().decode(secondInit?.body as ArrayBuffer)).toBe("binary-body");
+      const secondHeaders = new Headers(secondInit?.headers);
+      expect(secondHeaders.get("x-csrf-token")).toBe("foreign-tok");
+      expect(secondHeaders.get("x-mode")).toBe("entries");
+
+      const untrustedReq = {
+        url: "https://evil.example/exfiltrate",
+        method: "POST",
+        headers: createForeignHeaders([["x-custom", "keep"]]),
+        body: "payload",
+      } as unknown as Request;
+      await csrfFetch(untrustedReq, { token: "explicit-secret" });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      const [thirdInput, thirdInit] = fetchMock.mock.calls[2] ?? [];
+      expect(thirdInput).toBe("https://evil.example/exfiltrate");
+      expect(thirdInit?.method).toBe("POST");
+      expect(thirdInit?.body).toBe("payload");
+      const thirdHeaders = new Headers(thirdInit?.headers);
+      expect(thirdHeaders.get("x-custom")).toBe("keep");
+      expect(thirdHeaders.has("x-csrf-token")).toBe(false);
+
+      const getForeignReq = {
+        url: "https://app.example/api/items",
+        method: "GET",
+        headers: createForeignHeaders([["accept", "application/json"]]),
+        body: "ignored-on-get",
+      } as unknown as Request;
+      await csrfFetch(getForeignReq);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      const [fourthInput, fourthInit] = fetchMock.mock.calls[3] ?? [];
+      expect(fourthInput).toBe("https://app.example/api/items");
+      expect(fourthInit?.method).toBe("GET");
+      expect(fourthInit?.body).toBeUndefined();
+      const fourthHeaders = new Headers(fourthInit?.headers);
+      expect(fourthHeaders.get("accept")).toBe("application/json");
+      expect(fourthHeaders.has("x-csrf-token")).toBe(false);
+    });
+
+    it("normalizes foreign URL-like objects for isTrustedOrigin and native csrfFetch without cross-origin leakage", async () => {
+      stubBrowserGlobals({ cookie: "vtb_csrf=url-tok", origin: "https://app.example" });
+      const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ ok: true }));
+      vi.stubGlobal("fetch", fetchMock);
+
+      const trustedUrl = createForeignUrl("https://app.example/api/orders");
+      const untrustedUrl = createForeignUrl("https://evil.example/api/orders");
+      expect(trustedUrl instanceof URL).toBe(false);
+      expect(isTrustedOrigin(trustedUrl)).toBe(true);
+      expect(isTrustedOrigin(untrustedUrl)).toBe(false);
+
+      await csrfFetch(trustedUrl, { method: "POST" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]?.[0]).toBe("https://app.example/api/orders");
+      expect(new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get("x-csrf-token")).toBe("url-tok");
+
+      await csrfFetch(untrustedUrl, { method: "POST", token: "explicit-secret" });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[1]?.[0]).toBe("https://evil.example/api/orders");
+      expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).has("x-csrf-token")).toBe(false);
+    });
+
+    it("handles synthetic non-instanceof AbortSignal in native csrfFetch and preserves init.signal on custom fetch", async () => {
+      stubBrowserGlobals({ cookie: "vtb_csrf=sig-tok", origin: "https://app.example" });
+      const nativeFetchMock = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ ok: true }));
+      vi.stubGlobal("fetch", nativeFetchMock);
+
+      const preAborted = createSyntheticAbortController();
+      preAborted.abort(new Error("already aborted"));
+      await expect(csrfFetch("/api/items", { method: "POST", signal: preAborted.signal })).rejects.toThrow(
+        "already aborted",
+      );
+      expect(nativeFetchMock).toHaveBeenCalledTimes(0);
+
+      const preAbortedDefault = createSyntheticAbortController();
+      preAbortedDefault.abort();
+      await expect(csrfFetch("/api/items", { method: "POST", signal: preAbortedDefault.signal })).rejects.toThrow(
+        "The operation was aborted",
+      );
+      expect(nativeFetchMock).toHaveBeenCalledTimes(0);
+
+      const okCtrl = createSyntheticAbortController();
+      await csrfFetch("/api/items", { method: "POST", signal: okCtrl.signal });
+      expect(nativeFetchMock).toHaveBeenCalledTimes(1);
+      expect(nativeFetchMock.mock.calls[0]?.[1]?.signal).toBeUndefined();
+      expect(okCtrl.activeListeners()).toBe(0);
+
+      const inFlightCtrl = createSyntheticAbortController();
+      nativeFetchMock.mockImplementationOnce(() => new Promise<Response>(() => undefined));
+      const pending = csrfFetch("/api/slow", { method: "POST", signal: inFlightCtrl.signal });
+      await vi.waitFor(() => expect(inFlightCtrl.activeListeners()).toBe(1));
+      inFlightCtrl.abort(new Error("aborted in flight"));
+      await expect(pending).rejects.toThrow("aborted in flight");
+      expect(inFlightCtrl.activeListeners()).toBe(0);
+
+      const customSignalCtrl = createSyntheticAbortController();
+      const customFetch = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ ok: true }));
+      await csrfFetch("/api/custom", {
+        method: "POST",
+        signal: customSignalCtrl.signal,
+        fetch: customFetch,
+      });
+      expect(customFetch).toHaveBeenCalledTimes(1);
+      expect(customFetch.mock.calls[0]?.[1]?.signal).toBe(customSignalCtrl.signal);
     });
   });
 });

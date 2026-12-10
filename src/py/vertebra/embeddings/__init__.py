@@ -39,7 +39,7 @@ if TYPE_CHECKING:
         get_model_spec,
         list_model_specs,
     )
-    from vertebra.embeddings._pushdown import PushdownEmbedder
+    from vertebra.embeddings._pushdown import DatabaseEmbedder
     from vertebra.embeddings._remote import (
         RemoteEmbedder,
         RemoteEmbedRequest,
@@ -51,6 +51,7 @@ __all__ = (
     "MODEL_CATALOG",
     "BackendFactory",
     "BackendInferenceCallable",
+    "DatabaseEmbedder",
     "Embedder",
     "EmbeddingBroker",
     "EmbeddingBrokerConfig",
@@ -62,7 +63,6 @@ __all__ = (
     "GrpcTransportCallable",
     "ModelSpec",
     "MultimodalPart",
-    "PushdownEmbedder",
     "RemoteEmbedRequest",
     "RemoteEmbedResponse",
     "RemoteEmbedder",
@@ -90,6 +90,7 @@ __lazy_modules__ = [
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "BackendFactory": ("vertebra.embeddings._broker", "BackendFactory"),
     "BackendInferenceCallable": ("vertebra.embeddings._broker", "BackendInferenceCallable"),
+    "DatabaseEmbedder": ("vertebra.embeddings._pushdown", "DatabaseEmbedder"),
     "Embedder": ("vertebra.embeddings._base", "Embedder"),
     "EmbeddingBroker": ("vertebra.embeddings._broker", "EmbeddingBroker"),
     "EmbeddingBrokerConfig": ("vertebra.embeddings._broker", "EmbeddingBrokerConfig"),
@@ -102,7 +103,6 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "MODEL_CATALOG": ("vertebra.embeddings._models", "MODEL_CATALOG"),
     "ModelSpec": ("vertebra.embeddings._models", "ModelSpec"),
     "MultimodalPart": ("vertebra.embeddings._base", "MultimodalPart"),
-    "PushdownEmbedder": ("vertebra.embeddings._pushdown", "PushdownEmbedder"),
     "RemoteEmbedRequest": ("vertebra.embeddings._remote", "RemoteEmbedRequest"),
     "RemoteEmbedResponse": ("vertebra.embeddings._remote", "RemoteEmbedResponse"),
     "RemoteEmbedder": ("vertebra.embeddings._remote", "RemoteEmbedder"),

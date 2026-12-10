@@ -7,25 +7,25 @@ from typing import TYPE_CHECKING
 from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.db2.config import Db2Config
-    from vertebra.db.adapters.db2.core import DB2_DIALECT_TAG, Db2Core
+    from vertebra.db.adapters.db2.config import DB2Config
+    from vertebra.db.adapters.db2.core import DB2_DIALECT_TAG, DB2Core
     from vertebra.db.adapters.db2.driver import (
-        AsyncDb2Driver,
-        AsyncDb2Pool,
-        SyncDb2Driver,
-        SyncDb2Pool,
+        AsyncDB2Driver,
+        AsyncDB2Pool,
+        SyncDB2Driver,
+        SyncDB2Pool,
     )
     from vertebra.db.arrow import ArrowCursor
 
 __all__ = (
     "DB2_DIALECT_TAG",
     "ArrowCursor",
-    "AsyncDb2Driver",
-    "AsyncDb2Pool",
-    "Db2Config",
-    "Db2Core",
-    "SyncDb2Driver",
-    "SyncDb2Pool",
+    "AsyncDB2Driver",
+    "AsyncDB2Pool",
+    "DB2Config",
+    "DB2Core",
+    "SyncDB2Driver",
+    "SyncDB2Pool",
 )
 
 __lazy_modules__ = [
@@ -38,12 +38,12 @@ __lazy_modules__ = [
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "DB2_DIALECT_TAG": ("vertebra.db.adapters.db2.core", "DB2_DIALECT_TAG"),
     "ArrowCursor": ("vertebra.db.arrow", "ArrowCursor"),
-    "AsyncDb2Driver": ("vertebra.db.adapters.db2.driver", "AsyncDb2Driver"),
-    "AsyncDb2Pool": ("vertebra.db.adapters.db2.driver", "AsyncDb2Pool"),
-    "Db2Config": ("vertebra.db.adapters.db2.config", "Db2Config"),
-    "Db2Core": ("vertebra.db.adapters.db2.core", "Db2Core"),
-    "SyncDb2Driver": ("vertebra.db.adapters.db2.driver", "SyncDb2Driver"),
-    "SyncDb2Pool": ("vertebra.db.adapters.db2.driver", "SyncDb2Pool"),
+    "AsyncDB2Driver": ("vertebra.db.adapters.db2.driver", "AsyncDB2Driver"),
+    "AsyncDB2Pool": ("vertebra.db.adapters.db2.driver", "AsyncDB2Pool"),
+    "DB2Config": ("vertebra.db.adapters.db2.config", "DB2Config"),
+    "DB2Core": ("vertebra.db.adapters.db2.core", "DB2Core"),
+    "SyncDB2Driver": ("vertebra.db.adapters.db2.driver", "SyncDB2Driver"),
+    "SyncDB2Pool": ("vertebra.db.adapters.db2.driver", "SyncDB2Pool"),
 }
 
 __getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

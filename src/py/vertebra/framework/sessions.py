@@ -402,11 +402,6 @@ class ServerSideSessionMiddleware:
         sig = self._key_ring.sign(session_id.encode("utf-8", "surrogatepass"))
         return f"{session_id}.{sig}"
 
-    def _verify_cookie(self, raw_cookie: str) -> str | None:
-        """Verify a signed ``<sid>.<hex-sig>`` cookie value in constant time, returning ``sid`` or None."""
-        sid, _needs_resign = self._verify_cookie_with_rotation(raw_cookie)
-        return sid
-
     def _verify_cookie_with_rotation(self, raw_cookie: str) -> tuple[str | None, bool]:
         """Verify a signed cookie across primary and fallback keys, reporting whether re-signing is needed."""
         sid, separator, signature = raw_cookie.rpartition(".")

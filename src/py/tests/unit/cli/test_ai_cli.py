@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -16,24 +17,29 @@ from click.testing import CliRunner
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import AgentCard, AgentSkill, Artifact, Message, TaskStatus, TextPart
 from vertebra.agent.a2a.service import A2AService
+from vertebra.agent.core.schema import tool as mcp_tool
+from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.mcp.service import MCPCore
+from vertebra.agent.mcp.stdio_bridge import run_stdio_http_bridge
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
+from vertebra.agent.services import AgentServices
 from vertebra.cli import cli
 from vertebra.cli.ai import (
     ModelBundleManifest,
+    a2a,
+    ai,
+    bridge,
+    mcp,
+    models,
+)
+from vertebra.cli.ai.a2a import (
     _fetch_remote_json,
     _http_json_request,
     _redact_url,
-    a2a,
-    ai,
-    extract_mcp_headers_from_jsonrpc,
-    mcp,
-    models,
-    resolve_app_a2a_service,
-    run_mcp_stdio_bridge,
 )
 from vertebra.framework._app import Vertebra
+from vertebra.framework.queues import QueueConfig, QueuePlugin
 from vertebra.utils.http_client import HttpClientError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -56,6 +62,8 @@ def test_vtb_ai_help_and_mcp_removed_from_root(runner: CliRunner) -> None:
     assert "models" in ai_help.output
     assert "mcp" in ai_help.output
     assert "a2a" in ai_help.output
+    assert "bridge" in ai_help.output
+    assert "workers" not in cli.commands
 
 
 @pytest.mark.parametrize(
@@ -65,8 +73,10 @@ def test_vtb_ai_help_and_mcp_removed_from_root(runner: CliRunner) -> None:
         (["ai", "models", "--help"], "pull"),
         (["ai", "models", "--help"], "stage"),
         (["ai", "models", "--help"], "warm"),
-        (["ai", "mcp", "--help"], "serve"),
-        (["ai", "mcp", "--help"], "bridge"),
+        (["ai", "mcp", "--help"], "list-tools"),
+        (["ai", "mcp", "--help"], "list-resources"),
+        (["ai", "mcp", "--help"], "list-skills"),
+        (["ai", "mcp", "--help"], "export-tool-spec"),
         (["ai", "a2a", "--help"], "card"),
         (["ai", "a2a", "--help"], "send"),
     ],
@@ -75,8 +85,10 @@ def test_vtb_ai_help_and_mcp_removed_from_root(runner: CliRunner) -> None:
         "models-pull",
         "models-stage",
         "models-warm",
-        "mcp-serve",
-        "mcp-bridge",
+        "mcp-list-tools",
+        "mcp-list-resources",
+        "mcp-list-skills",
+        "mcp-export-tool-spec",
         "a2a-card",
         "a2a-send",
     ],
@@ -271,37 +283,41 @@ def test_vtb_ai_models_warm_rejects_corrupted_sha256(
     assert "sha-256" in res.output.lower() or "digest" in res.output.lower()
 
 
-def test_vtb_ai_mcp_serve_and_bridge_commands(
+def test_vtb_ai_bridge_and_run_stdio_commands(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify vtb ai mcp serve and vtb ai mcp bridge invoke the MCP entrypoints."""
+    """Verify vtb ai bridge and vtb run --stdio invoke the unified stdio entrypoints."""
     assert ai.commands["models"] is models
     assert ai.commands["mcp"] is mcp
+    assert ai.commands["bridge"] is bridge
 
-    headers = extract_mcp_headers_from_jsonrpc(
-        b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}}'
-    )
+    headers = mcp_request_headers(b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}}')
     assert headers["Mcp-Method"] == "tools/call"
     assert headers["Mcp-Name"] == "search"
-    assert callable(run_mcp_stdio_bridge)
+    assert callable(run_stdio_http_bridge)
 
     bridge_calls: dict[str, Any] = {}
 
-    def fake_bridge(*, url: str, bearer_token: str | None, timeout_s: float = 30.0) -> int:
+    def fake_bridge(
+        *,
+        url: str,
+        bearer_token: str | None,
+        audience: str | None = None,
+        timeout_s: float = 30.0,
+    ) -> int:
         bridge_calls["url"] = url
         bridge_calls["bearer_token"] = bearer_token
+        bridge_calls["audience"] = audience
         bridge_calls["timeout_s"] = timeout_s
         return 0
 
-    monkeypatch.setattr("vertebra.cli.ai.run_mcp_stdio_bridge", fake_bridge)
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.bridge"), "run_stdio_bridge", fake_bridge)
     res_bridge = runner.invoke(
         cli,
         [
             "ai",
-            "mcp",
             "bridge",
-            "--url",
             "http://127.0.0.1:8000/mcp",
             "--token",
             "tok-123",
@@ -313,6 +329,7 @@ def test_vtb_ai_mcp_serve_and_bridge_commands(
     assert bridge_calls == {
         "url": "http://127.0.0.1:8000/mcp",
         "bearer_token": "tok-123",
+        "audience": None,
         "timeout_s": 12.0,
     }
 
@@ -325,12 +342,16 @@ def test_vtb_ai_mcp_serve_and_bridge_commands(
 
     serve_called: list[MCPCore] = []
 
-    async def fake_stdio_server(svc: MCPCore) -> int:
+    async def fake_stdio_server(svc: MCPCore, **_kwargs: Any) -> int:
         serve_called.append(svc)
         return 0
 
-    monkeypatch.setattr("vertebra.cli.ai.run_stdio_server", fake_stdio_server)
-    res_serve = runner.invoke(cli, ["ai", "mcp", "serve", "--app", f"{serve_mod.__name__}:app"])
+    monkeypatch.setattr("vertebra.agent.stdio.run_stdio_server", fake_stdio_server)
+    res_serve = runner.invoke(
+        cli,
+        ["run", f"{serve_mod.__name__}:app", "--stdio"],
+        input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
+    )
     assert res_serve.exit_code == 0, res_serve.output
     assert serve_called == [app_core]
 
@@ -365,10 +386,11 @@ def test_vtb_ai_a2a_local_card_and_send(
     plugin.a2a_service = service
     app = Vertebra(plugins=[plugin])
 
-    assert resolve_app_a2a_service(app) is service
-    assert resolve_app_a2a_service(service) is service
-    assert resolve_app_a2a_service(SimpleNamespace(state={"a2a_service": service})) is service
-    assert resolve_app_a2a_service(None) is None
+    services = AgentServices.from_app(app)
+    assert services is not None
+    assert services.a2a is service
+    assert AgentServices.from_app(services) is services
+    assert AgentServices.from_app(None) is None
 
     mod_name = "vertebra_test_ai_a2a_local_mod"
     a2a_mod = ModuleType(mod_name)
@@ -455,7 +477,7 @@ def test_vtb_ai_a2a_remote_card_and_send(
         def close(self) -> None:
             return None
 
-    monkeypatch.setattr("vertebra.cli.ai.AsyncHttpClient", FakeAsyncHttpClient)
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.a2a"), "AsyncHttpClient", FakeAsyncHttpClient)
 
     card_res = runner.invoke(cli, ["ai", "a2a", "card", "--url", "https://agent.example.com"])
     assert card_res.exit_code == 0, card_res.output
@@ -560,7 +582,7 @@ def test_a2a_http_errors_redact_url_userinfo_query_and_fragment(
         def close(self) -> None:
             return None
 
-    monkeypatch.setattr("vertebra.cli.ai.AsyncHttpClient", NonObjectClient)
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.a2a"), "AsyncHttpClient", NonObjectClient)
 
     async def _call_http() -> dict[str, Any]:
         return await _http_json_request("POST", sensitive_url, headers={})
@@ -582,7 +604,7 @@ def test_a2a_http_errors_redact_url_userinfo_query_and_fragment(
         def close(self) -> None:
             return None
 
-    monkeypatch.setattr("vertebra.cli.ai.AsyncHttpClient", FailingClient)
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.a2a"), "AsyncHttpClient", FailingClient)
 
     with pytest.raises(click.ClickException) as click_exc:
         _fetch_remote_json("POST", sensitive_url, headers={})
@@ -590,3 +612,93 @@ def test_a2a_http_errors_redact_url_userinfo_query_and_fragment(
     assert "https://host.test/a2a" in click_msg
     assert "secret" not in click_msg
     assert "token=xyz" not in click_msg
+
+
+@pytest.mark.parametrize(
+    "removed_args",
+    [
+        ["workers", "run"],
+        ["queues", "run"],
+        ["ai", "mcp", "serve"],
+        ["ai", "mcp", "bridge"],
+    ],
+    ids=["workers-run", "queues-run", "ai-mcp-serve", "ai-mcp-bridge"],
+)
+def test_removed_cli_commands_report_no_such_command(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    removed_args: list[str],
+) -> None:
+    """Removed legacy worker and MCP commands fail with Click 'No such command' and no aliases."""
+    monkeypatch.delenv("VERTEBRA_APP", raising=False)
+    monkeypatch.delenv("LITESTAR_APP", raising=False)
+    result = runner.invoke(cli, removed_args)
+    assert result.exit_code == 2
+    assert "No such command" in result.output
+
+
+def test_app_options_precedence_across_commands(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Command --app overrides root --app, VERTEBRA_APP, and [tool.vertebra].app across CLI groups."""
+
+    @mcp_tool(name="cmd_only_tool")
+    def cmd_only_tool() -> str:
+        return "cmd"
+
+    @mcp_tool(name="root_only_tool")
+    def root_only_tool() -> str:
+        return "root"
+
+    cmd_app = Vertebra(
+        plugins=[
+            AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="cmd-app")), tools=[cmd_only_tool]),
+            QueuePlugin(QueueConfig(backend_url="memory://"), auto_register_tasks=False),
+        ]
+    )
+    root_app = Vertebra(
+        plugins=[
+            AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="root-app")), tools=[root_only_tool]),
+            QueuePlugin(QueueConfig(backend_url="memory://"), auto_register_tasks=False),
+        ]
+    )
+    mod = ModuleType("vertebra_test_app_precedence_mod")
+    mod.__dict__["cmd_app"] = cmd_app
+    mod.__dict__["root_app"] = root_app
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.vertebra]\napp = "{mod.__name__}:root_app"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("VERTEBRA_APP", f"{mod.__name__}:root_app")
+
+    ai_res = runner.invoke(
+        cli,
+        ["--app", f"{mod.__name__}:root_app", "ai", "mcp", "list-tools", "--app", f"{mod.__name__}:cmd_app", "--json"],
+    )
+    assert ai_res.exit_code == 0, ai_res.output
+    tools = decode_json(ai_res.output.encode("utf-8"))
+    assert [item["name"] for item in tools] == ["cmd_only_tool"]
+
+    info_res = runner.invoke(
+        cli,
+        ["--app", f"{mod.__name__}:root_app", "info", "--app", f"{mod.__name__}:cmd_app", "--json"],
+    )
+    assert info_res.exit_code == 0, info_res.output
+    assert decode_json(info_res.output.encode("utf-8"))["app_path"] == f"{mod.__name__}:cmd_app"
+
+    queues_res = runner.invoke(
+        cli,
+        ["--app", f"{mod.__name__}:root_app", "queues", "status", "--app", f"{mod.__name__}:cmd_app", "--json"],
+    )
+    assert queues_res.exit_code == 0, queues_res.output
+
+    sec_res = runner.invoke(
+        cli,
+        ["--app", f"{mod.__name__}:root_app", "security", "routes", "--app", f"{mod.__name__}:cmd_app", "--json"],
+    )
+    assert sec_res.exit_code == 0, sec_res.output

@@ -15,8 +15,8 @@ from vertebra.extensions.alchemy.cache import (
     msgspec_model_serializer,
 )
 from vertebra.extensions.alchemy.config import (
-    AlchemyAsyncConfig,
-    AlchemySyncConfig,
+    AsyncAlchemyConfig,
+    SyncAlchemyConfig,
     _guard_and_attach_broker,
     _normalize_routing_config,
     _register_config_storage,
@@ -79,46 +79,46 @@ if TYPE_CHECKING:
     from starlette.applications import Starlette
 
     from vertebra.extensions.alchemy.broker import (
-        AsyncSHMSessionBroker,
-        SyncSHMSessionBroker,
+        AsyncSessionBroker,
+        SyncSessionBroker,
     )
     from vertebra.extensions.broker.transport import (
         AsyncBrokerLeaseSource,
-        AsyncSHMBrokerTransport,
+        AsyncBrokerTransport,
         SyncBrokerLeaseSource,
-        SyncSHMBrokerTransport,
+        SyncBrokerTransport,
     )
 
     class _FrameworkExtensionModule(Protocol):
         EngineConfig: type[BaseEngineConfig]
-        SQLAlchemyAsyncConfig: type[AsyncAlchemyConfig]
-        SQLAlchemySyncConfig: type[SyncAlchemyConfig]
+        SQLAlchemyAsyncConfig: type[AnyAsyncAlchemyConfig]
+        SQLAlchemySyncConfig: type[AnySyncAlchemyConfig]
         AdvancedAlchemy: Callable[..., object]
         SQLAlchemyPlugin: Callable[..., object]
 
 
 type FrameworkHost = Literal["vertebra", "litestar", "fastapi", "starlette", "flask"]
-type AsyncAlchemyConfig = (
-    AlchemyAsyncConfig
+type AnyAsyncAlchemyConfig = (
+    AsyncAlchemyConfig
     | SQLAlchemyAsyncConfig
     | FastAPISQLAlchemyAsyncConfig
     | StarletteSQLAlchemyAsyncConfig
     | FlaskSQLAlchemyAsyncConfig
 )
-type SyncAlchemyConfig = (
-    AlchemySyncConfig
+type AnySyncAlchemyConfig = (
+    SyncAlchemyConfig
     | SQLAlchemySyncConfig
     | FastAPISQLAlchemySyncConfig
     | StarletteSQLAlchemySyncConfig
     | FlaskSQLAlchemySyncConfig
 )
 type BrokerTransportInput = (
-    SyncSHMSessionBroker
-    | AsyncSHMSessionBroker
+    SyncSessionBroker
+    | AsyncSessionBroker
     | SyncBrokerLeaseSource
     | AsyncBrokerLeaseSource
-    | SyncSHMBrokerTransport
-    | AsyncSHMBrokerTransport
+    | SyncBrokerTransport
+    | AsyncBrokerTransport
 )
 
 __all__ = (
@@ -161,7 +161,7 @@ def create_async_alchemy_config(
     cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
     config_cls: None = None,
     **kwargs: object,
-) -> AlchemyAsyncConfig: ...
+) -> AsyncAlchemyConfig: ...
 
 
 @overload
@@ -241,7 +241,7 @@ def create_async_alchemy_config(
     cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
     config_cls: None = None,
     **kwargs: object,
-) -> AsyncAlchemyConfig: ...
+) -> AnyAsyncAlchemyConfig: ...
 
 
 def create_async_alchemy_config[ConfigT](
@@ -256,10 +256,10 @@ def create_async_alchemy_config[ConfigT](
     cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
     config_cls: type[ConfigT] | None = None,
     **kwargs: object,
-) -> ConfigT | AsyncAlchemyConfig:
+) -> ConfigT | AnyAsyncAlchemyConfig:
     """Create an Advanced Alchemy async config with optional broker, storage, and cache."""
     return cast(
-        "ConfigT | AsyncAlchemyConfig",
+        "ConfigT | AnyAsyncAlchemyConfig",
         _build_alchemy_config(
             fn_name="create_async_alchemy_config",
             is_async=True,
@@ -306,7 +306,7 @@ def create_sync_alchemy_config(
     cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
     config_cls: None = None,
     **kwargs: object,
-) -> AlchemySyncConfig: ...
+) -> SyncAlchemyConfig: ...
 
 
 @overload
@@ -386,7 +386,7 @@ def create_sync_alchemy_config(
     cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
     config_cls: None = None,
     **kwargs: object,
-) -> SyncAlchemyConfig: ...
+) -> AnySyncAlchemyConfig: ...
 
 
 def create_sync_alchemy_config[ConfigT](
@@ -401,10 +401,10 @@ def create_sync_alchemy_config[ConfigT](
     cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
     config_cls: type[ConfigT] | None = None,
     **kwargs: object,
-) -> ConfigT | SyncAlchemyConfig:
+) -> ConfigT | AnySyncAlchemyConfig:
     """Create an Advanced Alchemy sync config with optional broker, storage, and cache."""
     return cast(
-        "ConfigT | SyncAlchemyConfig",
+        "ConfigT | AnySyncAlchemyConfig",
         _build_alchemy_config(
             fn_name="create_sync_alchemy_config",
             is_async=False,
@@ -510,18 +510,18 @@ def _resolve_framework_types(
     framework: FrameworkHost,
     *,
     is_async: bool,
-) -> tuple[type[AsyncAlchemyConfig] | type[SyncAlchemyConfig], type[BaseEngineConfig]]:
+) -> tuple[type[AnyAsyncAlchemyConfig] | type[AnySyncAlchemyConfig], type[BaseEngineConfig]]:
     """Resolve the framework-specific SQLAlchemy config and EngineConfig classes."""
     if framework not in _SUPPORTED_FRAMEWORKS:
         msg = f"Unsupported framework host: {framework!r}. Expected one of {_SUPPORTED_FRAMEWORKS}"
         raise ValueError(msg)
     if framework == "vertebra":
-        native_cfg: type[AsyncAlchemyConfig] | type[SyncAlchemyConfig] = (
-            AlchemyAsyncConfig if is_async else AlchemySyncConfig
+        native_cfg: type[AnyAsyncAlchemyConfig] | type[AnySyncAlchemyConfig] = (
+            AsyncAlchemyConfig if is_async else SyncAlchemyConfig
         )
         return native_cfg, BaseEngineConfig
     mod = _import_framework_extension(framework)
-    resolved_cfg: type[AsyncAlchemyConfig] | type[SyncAlchemyConfig] = (
+    resolved_cfg: type[AnyAsyncAlchemyConfig] | type[AnySyncAlchemyConfig] = (
         mod.SQLAlchemyAsyncConfig if is_async else mod.SQLAlchemySyncConfig
     )
     return resolved_cfg, mod.EngineConfig
@@ -573,7 +573,7 @@ def _build_alchemy_config[ConfigT](
     cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None,
     config_cls: type[ConfigT] | None,
     kwargs: dict[str, object],
-) -> ConfigT | AsyncAlchemyConfig | SyncAlchemyConfig:
+) -> ConfigT | AnyAsyncAlchemyConfig | AnySyncAlchemyConfig:
     """Validate source cardinality, resolve host config types, and construct an Alchemy config."""
     explicit_empty_conn = connection_string is not None and not connection_string.strip()
     normalized_conn = connection_string if connection_string is not None and connection_string.strip() else None
@@ -624,8 +624,8 @@ def _build_alchemy_config[ConfigT](
         kwargs["engine_instance"] = engine_instance
 
     if external_loader is not None:
-        return cast("ConfigT | AsyncAlchemyConfig | SyncAlchemyConfig", external_loader(**kwargs))
-    return cast("ConfigT | AsyncAlchemyConfig | SyncAlchemyConfig", target_cls(**kwargs))
+        return cast("ConfigT | AnyAsyncAlchemyConfig | AnySyncAlchemyConfig", external_loader(**kwargs))
+    return cast("ConfigT | AnyAsyncAlchemyConfig | AnySyncAlchemyConfig", target_cls(**kwargs))
 
 
 def _prepare_engine_config(

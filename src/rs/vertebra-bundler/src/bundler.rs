@@ -583,6 +583,181 @@ mod tests {
     }
 
     #[test]
+    fn test_build_multi_entry_browser_service_worker_and_worker() {
+        let tmp = TempDir::new().unwrap();
+        let app_entry = tmp.path().join("app.ts");
+        let sw_entry = tmp.path().join("sw.ts");
+        let worker_entry = tmp.path().join("worker.ts");
+        let calc_worker_entry = tmp.path().join("calc.ts");
+        let default_worker_entry = tmp.path().join("background.ts");
+        let out_dir = tmp.path().join("dist");
+
+        fs::write(&app_entry, "export const appVersion: number = 1;\n").unwrap();
+        fs::write(
+            &sw_entry,
+            "self.addEventListener('install', (e: Event) => { console.log(e); });\n",
+        )
+        .unwrap();
+        fs::write(
+            &worker_entry,
+            "self.onmessage = (event: MessageEvent): void => { const value: number = event.data; self.postMessage(value); };\n",
+        )
+        .unwrap();
+        fs::write(
+            &calc_worker_entry,
+            "const factor: number = 2;\nself.onmessage = (event: MessageEvent): void => { self.postMessage(Number(event.data) * factor); };\n",
+        )
+        .unwrap();
+        fs::write(
+            &default_worker_entry,
+            "const label: string = 'bg';\nself.postMessage(label);\n",
+        )
+        .unwrap();
+
+        let config = BundleConfig::new(
+            String::new(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            true,
+            "es2022".to_string(),
+            vec![
+                BundleEntrySpec {
+                    entry: app_entry.to_string_lossy().to_string(),
+                    target: "browser".to_string(),
+                    output_name: Some("assets/app.js".to_string()),
+                    hash: true,
+                },
+                BundleEntrySpec {
+                    entry: sw_entry.to_string_lossy().to_string(),
+                    target: "service-worker".to_string(),
+                    output_name: Some("sw.js".to_string()),
+                    hash: true,
+                },
+                BundleEntrySpec {
+                    entry: worker_entry.to_string_lossy().to_string(),
+                    target: "worker".to_string(),
+                    output_name: Some("worker.js".to_string()),
+                    hash: false,
+                },
+                BundleEntrySpec {
+                    entry: calc_worker_entry.to_string_lossy().to_string(),
+                    target: "worker".to_string(),
+                    output_name: Some("workers/calc.js".to_string()),
+                    hash: true,
+                },
+                BundleEntrySpec {
+                    entry: default_worker_entry.to_string_lossy().to_string(),
+                    target: "worker".to_string(),
+                    output_name: None,
+                    hash: false,
+                },
+            ],
+        );
+
+        let bundler = Bundler::default();
+        let res = bundler.build_internal(&config).unwrap();
+        assert_eq!(res.outputs.len(), 10);
+
+        let app_out = res
+            .outputs
+            .iter()
+            .find(|o| o.is_entry && o.target == "browser")
+            .unwrap();
+        assert!(app_out.path.starts_with("assets/app."));
+        assert!(app_out.path.ends_with(".js"));
+        assert_ne!(app_out.path, "assets/app.js");
+
+        let sw_out = res
+            .outputs
+            .iter()
+            .find(|o| o.is_entry && o.target == "service-worker")
+            .unwrap();
+        assert_eq!(sw_out.path, "sw.js");
+        assert!(out_dir.join("sw.js").exists());
+        assert!(out_dir.join("sw.js.map").exists());
+
+        let worker_entries: Vec<&BundleOutput> = res
+            .outputs
+            .iter()
+            .filter(|o| o.is_entry && o.target == "worker")
+            .collect();
+        assert_eq!(worker_entries.len(), 3);
+
+        let worker_maps: Vec<&BundleOutput> = res
+            .outputs
+            .iter()
+            .filter(|o| !o.is_entry && o.target == "worker")
+            .collect();
+        assert_eq!(worker_maps.len(), 3);
+        assert!(worker_maps.iter().all(|o| o.path.ends_with(".map")));
+
+        let unhashed_worker = worker_entries
+            .iter()
+            .find(|o| o.path == "worker.js")
+            .expect("expected unhashed worker.js output");
+        assert_eq!(unhashed_worker.target, "worker");
+        assert!(out_dir.join("worker.js").exists());
+        assert!(out_dir.join("worker.js.map").exists());
+
+        let worker_content = fs::read_to_string(out_dir.join("worker.js")).unwrap();
+        assert!(!worker_content.contains("HMR"));
+        assert!(!worker_content.contains("import.meta.hot"));
+        assert!(!worker_content.contains(": MessageEvent"));
+        assert!(!worker_content.contains(": number"));
+        assert!(!worker_content.contains(": void"));
+        assert!(worker_content.contains("self.postMessage"));
+        assert!(worker_content.contains("//# sourceMappingURL=worker.js.map"));
+
+        let default_worker = worker_entries
+            .iter()
+            .find(|o| o.path == "background.js")
+            .expect("expected default-stemmed background.js worker output");
+        assert_eq!(default_worker.target, "worker");
+        assert!(out_dir.join("background.js").exists());
+        assert!(out_dir.join("background.js.map").exists());
+
+        let hashed_worker = worker_entries
+            .iter()
+            .find(|o| o.path.starts_with("workers/calc."))
+            .expect("expected hashed nested workers/calc.<hash>.js output");
+        assert_eq!(hashed_worker.target, "worker");
+        assert!(hashed_worker.path.ends_with(".js"));
+        assert_ne!(hashed_worker.path, "workers/calc.js");
+        let hash_segment = hashed_worker
+            .path
+            .strip_prefix("workers/calc.")
+            .and_then(|s| s.strip_suffix(".js"))
+            .expect("hashed worker path should match workers/calc.<8-hex>.js");
+        assert_eq!(hash_segment.len(), 8);
+        assert!(hash_segment.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let hashed_worker_path = out_dir.join(&hashed_worker.path);
+        let hashed_map_path = out_dir.join(format!("{}.map", hashed_worker.path));
+        assert!(hashed_worker_path.exists());
+        assert!(hashed_map_path.exists());
+        assert!(
+            worker_maps
+                .iter()
+                .any(|o| o.path == format!("{}.map", hashed_worker.path))
+        );
+
+        let hashed_worker_content = fs::read_to_string(&hashed_worker_path).unwrap();
+        assert!(!hashed_worker_content.contains("HMR"));
+        assert!(!hashed_worker_content.contains("import.meta.hot"));
+        assert!(!hashed_worker_content.contains(": number"));
+        assert!(!hashed_worker_content.contains(": MessageEvent"));
+        assert!(hashed_worker_content.contains("self.postMessage"));
+        let expected_map_name = Path::new(&hashed_worker.path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy();
+        assert!(
+            hashed_worker_content
+                .contains(&format!("//# sourceMappingURL={expected_map_name}.map"))
+        );
+    }
+
+    #[test]
     fn test_build_rejects_invalid_target_and_duplicate_outputs() {
         let tmp = TempDir::new().unwrap();
         let a = tmp.path().join("a.ts");
@@ -610,6 +785,24 @@ mod tests {
             Err(BundlerError::Transform(_))
         ));
 
+        let empty_target = BundleConfig::new(
+            String::new(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            false,
+            "es2022".to_string(),
+            vec![BundleEntrySpec {
+                entry: a.to_string_lossy().to_string(),
+                target: String::new(),
+                output_name: None,
+                hash: false,
+            }],
+        );
+        assert!(matches!(
+            bundler.build_internal(&empty_target),
+            Err(BundlerError::Transform(_))
+        ));
+
         let dup_config = BundleConfig::new(
             String::new(),
             out_dir.to_string_lossy().to_string(),
@@ -634,6 +827,31 @@ mod tests {
         let err = bundler.build_internal(&dup_config).unwrap_err();
         assert!(matches!(err, BundlerError::Transform(_)));
         assert!(!out_dir.join("same.js").exists());
+
+        let dup_worker_config = BundleConfig::new(
+            String::new(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            false,
+            "es2022".to_string(),
+            vec![
+                BundleEntrySpec {
+                    entry: a.to_string_lossy().to_string(),
+                    target: "service-worker".to_string(),
+                    output_name: Some("dup-worker.js".to_string()),
+                    hash: false,
+                },
+                BundleEntrySpec {
+                    entry: b.to_string_lossy().to_string(),
+                    target: "worker".to_string(),
+                    output_name: Some("dup-worker.js".to_string()),
+                    hash: false,
+                },
+            ],
+        );
+        let err = bundler.build_internal(&dup_worker_config).unwrap_err();
+        assert!(matches!(err, BundlerError::Transform(_)));
+        assert!(!out_dir.join("dup-worker.js").exists());
 
         let traversal_config = BundleConfig::new(
             String::new(),

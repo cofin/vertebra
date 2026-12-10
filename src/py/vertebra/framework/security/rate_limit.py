@@ -27,12 +27,12 @@ if TYPE_CHECKING:
     from vertebra._vertebra import Request
 
 __all__ = (
+    "KVRateLimitStore",
     "MemoryRateLimitStore",
     "RateLimitGuard",
     "RateLimitStore",
     "RedisRateLimitStore",
     "SQLSpecRateLimitStore",
-    "StoreRateLimiter",
     "ValkeyRateLimitStore",
     "composite_rate_limit_key",
     "forwarded_client_key",
@@ -298,7 +298,7 @@ class MemoryRateLimitStore:
             del self._buckets[oldest]
 
 
-class StoreRateLimiter:
+class KVRateLimitStore:
     """Fixed-window ``RateLimitStore`` backed by any ``KeyValueStoreProtocol``."""
 
     __slots__ = ("_clock", "_key_prefix", "_lock", "_store")
@@ -312,7 +312,7 @@ class StoreRateLimiter:
     ) -> None:
         """Wrap ``store`` as a fixed-window ``RateLimitStore``."""
         if not key_prefix.strip():
-            msg = "StoreRateLimiter.key_prefix must be non-empty"
+            msg = "KVRateLimitStore.key_prefix must be non-empty"
             raise ImproperConfigurationError(msg)
         self._store = store
         self._key_prefix = key_prefix.strip(":")

@@ -1,4 +1,4 @@
-"""Shared route-compilation primitives, scalar converters, and FastPathProvider registry."""
+"""Shared route-compilation primitives, scalar converters, and RouteDispatchProvider registry."""
 
 from __future__ import annotations
 
@@ -25,11 +25,11 @@ __all__ = (
     "BODYLESS_HTTP_METHODS",
     "FASTPATH_ATTR",
     "UNSET_DEFAULT",
+    "CompiledHandlerPlan",
     "CompiledRoute",
     "CompiledRouteBase",
-    "DirectPlan",
-    "FastPathProvider",
     "QueryParamSpec",
+    "RouteDispatchProvider",
     "coerce_path_param",
     "get_attached_fastpath",
     "get_fastpath_providers",
@@ -58,8 +58,8 @@ _ARROW_CURSOR_TYPES = (ArrowCursor, RustArrowCursor)
 _BUFFERED_RESPONSE_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("starlette.responses", ("Response", "HTMLResponse", "PlainTextResponse", "JSONResponse", "RedirectResponse")),
     ("fastapi.responses", ("ORJSONResponse", "UJSONResponse")),
-    ("vertebra.extensions.fastapi.responses", ("MsgspecJSONResponse",)),
-    ("vertebra.extensions.starlette.responses", ("MsgspecJSONResponse",)),
+    ("vertebra.extensions.fastapi.responses", ("JSONResponse",)),
+    ("vertebra.extensions.starlette.responses", ("JSONResponse",)),
 )
 
 
@@ -208,8 +208,8 @@ def has_custom_exception_handlers(
 
 
 @runtime_checkable
-class FastPathProvider(Protocol):
-    """Structural protocol for per-framework FastPath discovery and lazy compilation."""
+class RouteDispatchProvider(Protocol):
+    """Structural protocol for per-framework DirectRouteDispatcher discovery and lazy compilation."""
 
     name: str
 
@@ -218,12 +218,12 @@ class FastPathProvider(Protocol):
         ...
 
     def build(self, app: Any, *, mount_prefix: str = "") -> Any:
-        """Compile and return a framework ``FastPath`` instance for ``app``."""
+        """Compile and return a framework ``DirectRouteDispatcher`` instance for ``app``."""
         ...
 
 
 class QueryParamSpec(msgspec.Struct, frozen=True, gc=False):
-    """Compiled scalar query parameter extraction specification for ``DirectPlan``."""
+    """Compiled scalar query parameter extraction specification for ``CompiledHandlerPlan``."""
 
     name: str
     """Query parameter name."""
@@ -235,7 +235,7 @@ class QueryParamSpec(msgspec.Struct, frozen=True, gc=False):
     """Default parameter value or ``UNSET_DEFAULT`` when required."""
 
 
-class DirectPlan(msgspec.Struct, frozen=True, gc=False):
+class CompiledHandlerPlan(msgspec.Struct, frozen=True, gc=False):
     """Zero-allocation compiled signature execution plan for pure route handlers."""
 
     fn: Callable[..., Any]
@@ -442,8 +442,8 @@ def serialize_starlette_http_exception(exc: Exception) -> tuple[int, list[tuple[
     return status_code, headers, body
 
 
-def register_fastpath_provider(provider: FastPathProvider, *, prepend: bool = False) -> None:
-    """Register or replace a ``FastPathProvider`` in the server provider table."""
+def register_fastpath_provider(provider: RouteDispatchProvider, *, prepend: bool = False) -> None:
+    """Register or replace a ``RouteDispatchProvider`` in the server provider table."""
     unregister_fastpath_provider(provider.name)
     if prepend:
         _PROVIDERS.insert(0, provider)
@@ -452,7 +452,7 @@ def register_fastpath_provider(provider: FastPathProvider, *, prepend: bool = Fa
 
 
 def unregister_fastpath_provider(name: str) -> bool:
-    """Remove any registered ``FastPathProvider`` with ``provider.name == name``."""
+    """Remove any registered ``RouteDispatchProvider`` with ``provider.name == name``."""
     removed = False
     for idx in range(len(_PROVIDERS) - 1, -1, -1):
         if _PROVIDERS[idx].name == name:
@@ -461,13 +461,13 @@ def unregister_fastpath_provider(name: str) -> bool:
     return removed
 
 
-def get_fastpath_providers() -> tuple[FastPathProvider, ...]:
-    """Return an immutable snapshot of registered ``FastPathProvider`` entries."""
+def get_fastpath_providers() -> tuple[RouteDispatchProvider, ...]:
+    """Return an immutable snapshot of registered ``RouteDispatchProvider`` entries."""
     return tuple(_PROVIDERS)
 
 
-def resolve_fastpath_provider(app: Any) -> FastPathProvider | None:
-    """Return the first registered ``FastPathProvider`` matching ``app``, or ``None``."""
+def resolve_fastpath_provider(app: Any) -> RouteDispatchProvider | None:
+    """Return the first registered ``RouteDispatchProvider`` matching ``app``, or ``None``."""
     if app is None:
         return None
     for provider in _PROVIDERS:
@@ -522,8 +522,8 @@ def _is_loaded_instance(app: Any, module_name: str, attr_name: str) -> bool:
     return isinstance(cls, type) and isinstance(app, cls)
 
 
-class _LazyFastPathProvider:
-    """Data-driven lazy FastPath provider delegating detection and extension loading."""
+class _LazyRouteDispatchProvider:
+    """Data-driven lazy direct-route dispatch provider delegating detection and extension loading."""
 
     __slots__ = ("_detector", "_module_path", "name")
 
@@ -537,13 +537,13 @@ class _LazyFastPathProvider:
         return self._detector(app)
 
     def build(self, app: Any, *, mount_prefix: str = "") -> Any:
-        """Lazily import the framework extension module and build its ``FastPath`` wrapper."""
+        """Lazily import the framework extension module and build its ``DirectRouteDispatcher`` wrapper."""
         mod = import_optional(self._module_path)
-        return None if mod is None else mod.FastPath.from_app(app, mount_prefix=mount_prefix)
+        return None if mod is None else mod.DirectRouteDispatcher.from_app(app, mount_prefix=mount_prefix)
 
 
-_PROVIDERS: list[FastPathProvider] = [
-    _LazyFastPathProvider(
+_PROVIDERS: list[RouteDispatchProvider] = [
+    _LazyRouteDispatchProvider(
         "litestar",
         "vertebra.extensions.litestar.fastpath",
         lambda app: (
@@ -553,7 +553,7 @@ _PROVIDERS: list[FastPathProvider] = [
             )
         ),
     ),
-    _LazyFastPathProvider(
+    _LazyRouteDispatchProvider(
         "fastapi",
         "vertebra.extensions.fastapi.fastpath",
         lambda app: (
@@ -561,7 +561,7 @@ _PROVIDERS: list[FastPathProvider] = [
             or (hasattr(app, "routes") and hasattr(app, "dependency_overrides"))
         ),
     ),
-    _LazyFastPathProvider(
+    _LazyRouteDispatchProvider(
         "starlette",
         "vertebra.extensions.starlette.fastpath",
         lambda app: (
@@ -572,7 +572,7 @@ _PROVIDERS: list[FastPathProvider] = [
             )
         ),
     ),
-    _LazyFastPathProvider(
+    _LazyRouteDispatchProvider(
         "flask",
         "vertebra.extensions.flask.fastpath",
         lambda app: (
@@ -584,7 +584,7 @@ _PROVIDERS: list[FastPathProvider] = [
             )
         ),
     ),
-    _LazyFastPathProvider(
+    _LazyRouteDispatchProvider(
         "django",
         "vertebra.extensions.django.fastpath",
         lambda app: (

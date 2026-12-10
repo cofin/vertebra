@@ -6,9 +6,9 @@ from collections.abc import Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
 from vertebra._vertebra import InterfaceError
-from vertebra.db.adapters.db2._base import _Db2DriverBase
-from vertebra.db.adapters.db2.config import Db2Config, resolve_driver_config
-from vertebra.db.adapters.db2.core import Db2Core
+from vertebra.db.adapters.db2._base import _DB2DriverBase
+from vertebra.db.adapters.db2.config import DB2Config, resolve_driver_config
+from vertebra.db.adapters.db2.core import DB2Core
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.utils.schema import to_value_type
@@ -16,50 +16,50 @@ from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from vertebra._db2 import (
-        SyncDb2ArrowStream,
-        SyncDb2Client,
-        SyncDb2Cursor,
-        SyncDb2LobReader,
+        SyncDB2ArrowStream,
+        SyncDB2Client,
+        SyncDB2Cursor,
+        SyncDB2LobReader,
     )
     from vertebra._db2 import (
-        SyncDb2Pool as NativeSyncDb2Pool,
+        SyncDB2Pool as NativeSyncDB2Pool,
     )
     from vertebra.db.driver._common import DriverBroker
 
 __all__ = (
-    "SyncDb2Driver",
-    "SyncDb2Pool",
+    "SyncDB2Driver",
+    "SyncDB2Pool",
 )
 
 
-class SyncDb2Pool:
-    """Synchronous physical IBM Db2 connection pool backed by ``vertebra._db2.SyncDb2Pool``."""
+class SyncDB2Pool:
+    """Synchronous physical IBM Db2 connection pool backed by ``vertebra._db2.SyncDB2Pool``."""
 
     __slots__ = ("_config", "_pool")
 
-    _config: Db2Config
-    _pool: NativeSyncDb2Pool
+    _config: DB2Config
+    _pool: NativeSyncDB2Pool
 
     def __init__(
         self,
-        config: Db2Config | str | None = None,
+        config: DB2Config | str | None = None,
         *,
-        native_pool: NativeSyncDb2Pool | None = None,
+        native_pool: NativeSyncDB2Pool | None = None,
         **overrides: Any,
     ) -> None:
         """Create a synchronous Db2 connection pool from ``config`` or an injected native pool."""
         resolved = resolve_driver_config(config, overrides)
         self._config = resolved
-        self._pool = native_pool if native_pool is not None else Db2Core.create_sync_rust_pool(resolved)
+        self._pool = native_pool if native_pool is not None else DB2Core.create_sync_rust_pool(resolved)
 
     @property
-    def config(self) -> Db2Config:
-        """Return the ``Db2Config`` governing this pool."""
+    def config(self) -> DB2Config:
+        """Return the ``DB2Config`` governing this pool."""
         return self._config
 
     @property
-    def native_pool(self) -> NativeSyncDb2Pool:
-        """Return the underlying native ``SyncDb2Pool`` instance."""
+    def native_pool(self) -> NativeSyncDB2Pool:
+        """Return the underlying native ``SyncDB2Pool`` instance."""
         return self._pool
 
     @property
@@ -100,14 +100,14 @@ class SyncDb2Pool:
         """Close the pool upon exiting the synchronous context."""
         self.close()
 
-    def acquire(self, *, broker: DriverBroker | None = None) -> SyncDb2Driver:
-        """Borrow a pooled connection and return a ``SyncDb2Driver`` bound to this pool."""
+    def acquire(self, *, broker: DriverBroker | None = None) -> SyncDB2Driver:
+        """Borrow a pooled connection and return a ``SyncDB2Driver`` bound to this pool."""
         if self._pool.closed:
-            msg = "SyncDb2Pool is closed"
+            msg = "SyncDB2Pool is closed"
             raise InterfaceError(msg)
         resolved_broker = broker if broker is not None else self._config.broker
         client = self._pool.acquire()
-        driver = SyncDb2Driver(self._config, broker=resolved_broker, client=client, pool=self)
+        driver = SyncDB2Driver(self._config, broker=resolved_broker, client=client, pool=self)
         if driver.broker is not None:
             try:
                 driver._attach_checkout_lease(client)
@@ -116,21 +116,21 @@ class SyncDb2Pool:
                 raise
         return driver
 
-    def release(self, driver: SyncDb2Driver) -> None:
-        """Return a borrowed ``SyncDb2Driver`` connection back to the pool."""
+    def release(self, driver: SyncDB2Driver) -> None:
+        """Return a borrowed ``SyncDB2Driver`` connection back to the pool."""
         driver.close()
 
     def close(self) -> None:
         """Close the underlying native Db2 pool idempotently."""
         self._pool.close()
 
-    def _release_client(self, client: SyncDb2Client) -> None:
+    def _release_client(self, client: SyncDB2Client) -> None:
         """Return a native client back to the underlying pool."""
         self._pool.release(client)
 
 
-class SyncDb2Driver(_Db2DriverBase["SyncDb2Client"], SyncDatabaseDriver[Db2Config]):
-    """Synchronous IBM Db2 LUW DRDA driver backed by ``vertebra._db2.SyncDb2Client``."""
+class SyncDB2Driver(_DB2DriverBase["SyncDB2Client"], SyncDatabaseDriver[DB2Config]):
+    """Synchronous IBM Db2 LUW DRDA driver backed by ``vertebra._db2.SyncDB2Client``."""
 
     __slots__ = (
         "_client",
@@ -139,18 +139,18 @@ class SyncDb2Driver(_Db2DriverBase["SyncDb2Client"], SyncDatabaseDriver[Db2Confi
         "_pool",
     )
 
-    _client: SyncDb2Client | None
+    _client: SyncDB2Client | None
     _in_transaction: bool
     _owns_pool: bool
-    _pool: SyncDb2Pool | None
+    _pool: SyncDB2Pool | None
 
     def __init__(
         self,
-        config: Db2Config | str | None = None,
+        config: DB2Config | str | None = None,
         *,
         broker: DriverBroker | None = None,
-        client: SyncDb2Client | None = None,
-        pool: SyncDb2Pool | None = None,
+        client: SyncDB2Client | None = None,
+        pool: SyncDB2Pool | None = None,
         **overrides: Any,
     ) -> None:
         """Initialize a synchronous Db2 driver without performing network I/O."""
@@ -158,12 +158,12 @@ class SyncDb2Driver(_Db2DriverBase["SyncDb2Client"], SyncDatabaseDriver[Db2Confi
         super().__init__(resolved, broker=broker, client=client, pool=pool, owns_pool=False)
 
     def connect(self) -> Self:
-        """Ensure the native ``SyncDb2Client`` is connected and attach any configured broker lease."""
+        """Ensure the native ``SyncDB2Client`` is connected and attach any configured broker lease."""
         self._check_not_closed()
         existing = self._client
         if existing is None or existing.closed:
             created = True
-            client = Db2Core.create_sync_rust_client(self.config)
+            client = DB2Core.create_sync_rust_client(self.config)
             self._client = client
         else:
             created = False
@@ -204,8 +204,8 @@ class SyncDb2Driver(_Db2DriverBase["SyncDb2Client"], SyncDatabaseDriver[Db2Confi
         else:
             client.close()
 
-    def cursor(self, *, lazy_begin: bool = False) -> SyncDb2Cursor:
-        """Return a native PEP 249 ``SyncDb2Cursor`` bound to this driver's client."""
+    def cursor(self, *, lazy_begin: bool = False) -> SyncDB2Cursor:
+        """Return a native PEP 249 ``SyncDB2Cursor`` bound to this driver's client."""
         return self._ensure_client().cursor(lazy_begin=lazy_begin)
 
     def execute(
@@ -351,8 +351,8 @@ class SyncDb2Driver(_Db2DriverBase["SyncDb2Client"], SyncDatabaseDriver[Db2Confi
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         column_index: int = 0,
-    ) -> SyncDb2LobReader:
-        """Open a progressive ``SyncDb2LobReader`` for ``column_index``."""
+    ) -> SyncDB2LobReader:
+        """Open a progressive ``SyncDB2LobReader`` for ``column_index``."""
         return self._ensure_client().stream_lob(sql, parameters, column_index)
 
     def cancel(self) -> None:
@@ -361,12 +361,12 @@ class SyncDb2Driver(_Db2DriverBase["SyncDb2Client"], SyncDatabaseDriver[Db2Confi
         if self._client is not None:
             self._client.cancel()
 
-    def _ensure_client(self) -> SyncDb2Client:
+    def _ensure_client(self) -> SyncDB2Client:
         """Return an open native client, creating it lazily when not yet instantiated."""
         self._check_not_closed()
         client = self._client
         if client is None:
-            client = Db2Core.create_sync_rust_client(self.config)
+            client = DB2Core.create_sync_rust_client(self.config)
             self._client = client
             if self._broker is not None:
                 try:
@@ -389,7 +389,7 @@ def _wrap_arrow_cursor(raw_cursor: object) -> ArrowCursor:
     return ArrowCursor(raw_cursor)
 
 
-def _iter_sync_arrow_stream(stream: SyncDb2ArrowStream) -> Generator[ArrowCursor]:
+def _iter_sync_arrow_stream(stream: SyncDB2ArrowStream) -> Generator[ArrowCursor]:
     """Yield wrapped ``ArrowCursor`` batches from ``stream`` and guarantee ``stream.close()``."""
     try:
         for batch in stream:

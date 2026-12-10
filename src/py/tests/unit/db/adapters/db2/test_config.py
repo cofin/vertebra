@@ -1,4 +1,4 @@
-"""Unit tests for ``DB2_DIALECT_TAG``, ``Db2Config``, and Db2 registry URL dispatch."""
+"""Unit tests for ``DB2_DIALECT_TAG``, ``DB2Config``, and Db2 registry URL dispatch."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from typing import Any, cast
 
 import pytest
 
-from vertebra.db.adapters.db2.config import Db2Config, resolve_driver_config
+from vertebra.db.adapters.db2.config import DB2Config, resolve_driver_config
 from vertebra.db.driver import DB2_DIALECT_TAG
 from vertebra.db.registry import SCHEME_REGISTRY, DatabaseRegistry
 from vertebra.typing import ImproperConfigurationError
@@ -15,11 +15,13 @@ _VALID_CA_PEM = b"-----BEGIN CERTIFICATE-----\nMIIBtestcertpayload==\n-----END C
 
 
 def test_dialect_tag_is_15_and_exported_from_driver_package() -> None:
-    """``DB2_DIALECT_TAG`` equals 15 and matches ``Db2Config.dialect_tag``."""
+    """``DB2_DIALECT_TAG`` equals 15 and matches ``DB2Config.dialect_tag``."""
     assert DB2_DIALECT_TAG == 15
-    assert Db2Config.dialect_tag == 15
-    assert Db2Config.dialect == "db2"
-    assert Db2Config.url_schemes == ("db2", "db2s")
+    assert DB2Config.dialect_tag == 15
+    assert DB2Config.dialect == "db2"
+    assert DB2Config.url_schemes == ("db2", "db2s")
+    assert DB2Config.sync_driver_name == "SyncDB2Driver"
+    assert DB2Config.async_driver_name == "AsyncDB2Driver"
 
 
 @pytest.mark.parametrize(
@@ -87,8 +89,8 @@ def test_from_url_parses_db2_and_db2s_with_overrides(
     overrides: dict[str, Any],
     expected: dict[str, Any],
 ) -> None:
-    """``Db2Config.from_url`` unquotes credentials, reads query params, and applies overrides."""
-    cfg = Db2Config.from_url(url, **overrides)
+    """``DB2Config.from_url`` unquotes credentials, reads query params, and applies overrides."""
+    cfg = DB2Config.from_url(url, **overrides)
     for attr, expected_value in expected.items():
         assert getattr(cfg, attr) == expected_value
 
@@ -110,9 +112,9 @@ def test_from_url_parses_db2_and_db2s_with_overrides(
     ],
 )
 def test_from_url_rejects_memory_and_unknown_schemes(bad_url: str) -> None:
-    """``Db2Config.from_url`` rejects memory targets, unknown schemes, NUL bytes, and invalid endpoints."""
+    """``DB2Config.from_url`` rejects memory targets, unknown schemes, NUL bytes, and invalid endpoints."""
     with pytest.raises(ImproperConfigurationError):
-        Db2Config.from_url(bad_url)
+        DB2Config.from_url(bad_url)
 
 
 @pytest.mark.parametrize(
@@ -130,44 +132,44 @@ def test_from_url_rejects_memory_and_unknown_schemes(bad_url: str) -> None:
 def test_db2s_rejects_tls_downgrade(url: str, overrides: dict[str, Any]) -> None:
     """``db2s://`` and ``security=SSL`` refuse plaintext downgrades."""
     with pytest.raises(ImproperConfigurationError):
-        Db2Config.from_url(url, **overrides)
+        DB2Config.from_url(url, **overrides)
 
 
 def test_tls_port_defaults_and_50000_rejected() -> None:
     """Default port is 50000 without TLS and 50001 with TLS; explicit port 50000 with TLS fails."""
-    plain_cfg = Db2Config(host="db.local", database="mydb")
+    plain_cfg = DB2Config(host="db.local", database="mydb")
     assert plain_cfg.effective_tls_enabled is False
     assert plain_cfg.effective_port == 50_000
 
-    tls_cfg = Db2Config(host="db.local", database="mydb", tls_enabled=True)
+    tls_cfg = DB2Config(host="db.local", database="mydb", tls_enabled=True)
     assert tls_cfg.effective_tls_enabled is True
     assert tls_cfg.effective_port == 50_001
 
-    custom_tls = Db2Config(host="db.local", port=50_443, database="mydb", security="ssl")
+    custom_tls = DB2Config(host="db.local", port=50_443, database="mydb", security="ssl")
     assert custom_tls.effective_port == 50_443
 
     with pytest.raises(ImproperConfigurationError, match="50000"):
-        Db2Config(host="db.local", port=50_000, database="mydb", tls_enabled=True)
+        DB2Config(host="db.local", port=50_000, database="mydb", tls_enabled=True)
 
     with pytest.raises(ImproperConfigurationError, match="50000"):
-        Db2Config.from_url("db2s://u:p@db.local:50000/mydb")
+        DB2Config.from_url("db2s://u:p@db.local:50000/mydb")
 
 
 @pytest.mark.parametrize(
-    "kwargs",
+    ("kwargs", "pattern"),
     [
-        {"tls_profile": "strict"},
-        {"tls_profile": "STRICT"},
-        {"tls_profile": "invalid"},
-        {"trust_server_certificate": True},
-        {"server_name": "override.internal"},
+        ({"tls_profile": "strict"}, r"Db2"),
+        ({"tls_profile": "STRICT"}, r"Db2"),
+        ({"tls_profile": "invalid"}, r"TLS profile"),
+        ({"trust_server_certificate": True}, r"DB2Config\.trust_server_certificate"),
+        ({"server_name": "override.internal"}, r"DB2Config\.server_name"),
     ],
     ids=["strict-lower", "strict-upper", "invalid-profile", "trust-server-cert", "sni-override"],
 )
-def test_strict_tls_trust_and_sni_rejected(kwargs: dict[str, Any]) -> None:
+def test_strict_tls_trust_and_sni_rejected(kwargs: dict[str, Any], pattern: str) -> None:
     """Strict TLS profile, trust_server_certificate=True, and SNI server_name are rejected."""
-    with pytest.raises(ImproperConfigurationError):
-        Db2Config(host="db.local", database="mydb", **kwargs)
+    with pytest.raises(ImproperConfigurationError, match=pattern):
+        DB2Config(host="db.local", database="mydb", **kwargs)
 
 
 def test_kerberos_token_rules() -> None:
@@ -176,35 +178,35 @@ def test_kerberos_token_rules() -> None:
     def _provider() -> bytes:
         return b"fresh-token"
 
-    static_cfg = Db2Config(security="kerberos", krb_token=b"static-gss-token")
+    static_cfg = DB2Config(security="kerberos", krb_token=b"static-gss-token")
     assert static_cfg.normalized_security == "kerberos"
     assert static_cfg.krb_token == b"static-gss-token"
 
-    provider_cfg = Db2Config(security="kerberos+ssl", token_provider=_provider)
+    provider_cfg = DB2Config(security="kerberos+ssl", token_provider=_provider)
     assert provider_cfg.effective_tls_enabled is True
     assert provider_cfg.token_provider is _provider
 
     with pytest.raises(ImproperConfigurationError):
-        Db2Config(security="kerberos")
+        DB2Config(security="kerberos")
 
     with pytest.raises(ImproperConfigurationError):
-        Db2Config(security="kerberos+ssl")
+        DB2Config(security="kerberos+ssl")
 
-    with pytest.raises(ImproperConfigurationError):
-        Db2Config(security="kerberos", krb_token=b"")
+    with pytest.raises(ImproperConfigurationError, match=r"DB2Config\.krb_token"):
+        DB2Config(security="kerberos", krb_token=b"")
 
-    with pytest.raises(ImproperConfigurationError):
-        Db2Config(security="kerberos", krb_token=b"tok", token_provider=_provider)
+    with pytest.raises(ImproperConfigurationError, match=r"DB2Config\.krb_token.*DB2Config\.token_provider"):
+        DB2Config(security="kerberos", krb_token=b"tok", token_provider=_provider)
 
-    with pytest.raises(ImproperConfigurationError):
-        Db2Config(security="kerberos", token_provider=cast("Any", "not-callable"))
+    with pytest.raises(ImproperConfigurationError, match=r"DB2Config\.token_provider"):
+        DB2Config(security="kerberos", token_provider=cast("Any", "not-callable"))
 
 
 def test_pool_key_stable_without_raw_secrets() -> None:
     """``pool_key()`` is deterministic and never leaks passwords, CA PEM text, or Kerberos token bytes."""
     secret_pw = "ultra-secret-password-99"
     secret_tok = b"super-secret-kerberos-ticket"
-    cfg_a = Db2Config(
+    cfg_a = DB2Config(
         host="DB2.EXAMPLE.COM",
         port=50_001,
         database="prod",
@@ -215,7 +217,7 @@ def test_pool_key_stable_without_raw_secrets() -> None:
         krb_token=secret_tok,
         krb_principal="db2/db2.example.com@REALM",
     )
-    cfg_b = Db2Config(
+    cfg_b = DB2Config(
         host="db2.example.com",
         port=50_001,
         database="prod",
@@ -243,12 +245,13 @@ def test_pool_key_stable_without_raw_secrets() -> None:
 
 def test_repr_redacts_password_and_token() -> None:
     """``__repr__`` masks passwords, DSN credentials, CA PEM bodies, and Kerberos tokens."""
-    cfg = Db2Config.from_url(
+    cfg = DB2Config.from_url(
         "db2s://db2inst1:hunter2secret@db2.example.com:50001/appdb",
         krb_token=b"raw-gssapi-bytes",
         ca_pem=_VALID_CA_PEM,
     )
     text = repr(cfg)
+    assert text.startswith("DB2Config(")
     assert "hunter2secret" not in text
     assert "raw-gssapi-bytes" not in text
     assert "BEGIN CERTIFICATE" not in text
@@ -282,27 +285,27 @@ def test_repr_redacts_password_and_token() -> None:
 )
 def test_numeric_bounds_and_ca_pem_validation(kwargs: dict[str, Any]) -> None:
     """Non-positive sizes/timeouts, invalid pool ordering, bad ports, and malformed PEMs raise."""
-    with pytest.raises(ImproperConfigurationError):
-        Db2Config(**kwargs)
+    with pytest.raises(ImproperConfigurationError, match=r"DB2Config\."):
+        DB2Config(**kwargs)
 
 
 def test_resolve_driver_config_and_registry_dispatch() -> None:
     """``resolve_driver_config`` and ``DatabaseRegistry.parse_url`` handle ``db2://`` and ``db2s://``."""
-    assert SCHEME_REGISTRY["db2"] is Db2Config
-    assert SCHEME_REGISTRY["db2s"] is Db2Config
+    assert SCHEME_REGISTRY["db2"] is DB2Config
+    assert SCHEME_REGISTRY["db2s"] is DB2Config
 
     plain = DatabaseRegistry.parse_url("db2://u:p@h:50000/mydb")
-    assert isinstance(plain, Db2Config)
+    assert isinstance(plain, DB2Config)
     assert plain.effective_tls_enabled is False
     assert plain.effective_port == 50_000
 
     tls = DatabaseRegistry.parse_url("db2s://u:p@h:50001/mydb")
-    assert isinstance(tls, Db2Config)
+    assert isinstance(tls, DB2Config)
     assert tls.effective_tls_enabled is True
     assert tls.effective_port == 50_001
 
     ssl_param = DatabaseRegistry.parse_url("db2://u:p@h/mydb?security=SSL")
-    assert isinstance(ssl_param, Db2Config)
+    assert isinstance(ssl_param, DB2Config)
     assert ssl_param.effective_tls_enabled is True
     assert ssl_param.effective_port == 50_001
 

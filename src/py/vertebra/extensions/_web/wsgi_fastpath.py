@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 __all__ = (
     "CompiledRouterProtocol",
     "RouteCompilerProtocol",
-    "WsgiFastPathBase",
+    "WsgiDirectRouteBase",
     "http_status_line",
 )
 
@@ -51,7 +51,7 @@ class RouteCompilerProtocol(Protocol):
         ...
 
 
-class WsgiFastPathBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRouteBase]:
+class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRouteBase]:
     """Shared WSGI/ASGI fastpath route-table and wrapper skeleton for WSGI host extensions."""
 
     __slots__ = ("_compiler", "_mount_prefix", "_routes", "_wsgi_fallback")

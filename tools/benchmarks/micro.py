@@ -22,7 +22,7 @@ import msgspec
 from tools.benchmarks.provider_stream import benchmark_provider_stream
 from vertebra._vertebra import LeaseBroker, Request, Response, init_transport
 from vertebra.cache import SyncCacheStore
-from vertebra.extensions.starlette.fastpath import FastPath as StarletteFastPath
+from vertebra.extensions.starlette.fastpath import DirectRouteDispatcher as StarletteDirectRouteDispatcher
 from vertebra.framework._app import Vertebra
 from vertebra.framework._router import get
 from vertebra.framework.di import Dependency, Provider
@@ -495,7 +495,7 @@ def benchmark_di_guard_invoke(iterations: int = 2000) -> MicroBenchSample:
 
 
 def benchmark_host_fastpath_dispatch(iterations: int = 2000) -> MicroBenchSample:
-    """Benchmark Starlette FastPath.dispatch using Request.asgi_scope() on an opted-in route."""
+    """Benchmark Starlette DirectRouteDispatcher.dispatch using Request.asgi_scope() on an opted-in route."""
     if _STARLETTE_APPLICATIONS is None or _STARLETTE_RESPONSES is None or _STARLETTE_ROUTING is None:
         msg = "starlette optional dependency is unavailable for host_fastpath_dispatch"
         raise RuntimeError(msg)
@@ -508,7 +508,7 @@ def benchmark_host_fastpath_dispatch(iterations: int = 2000) -> MicroBenchSample
         return json_response_cls({"item_id": request.path_params["item_id"], "ok": True})
 
     app = starlette_cls(routes=[route_cls("/items/{item_id}", get_item, methods=["GET"])])
-    fastpath = StarletteFastPath.from_app(app)
+    fastpath = StarletteDirectRouteDispatcher.from_app(app)
     req = Request.from_parts("GET", "/items/42", headers=[("accept", "application/json")])
 
     async def noop_receive() -> dict[str, Any]:
@@ -521,7 +521,7 @@ def benchmark_host_fastpath_dispatch(iterations: int = 2000) -> MicroBenchSample
     try:
         probe = loop.run_until_complete(fastpath.dispatch(req.asgi_scope(), noop_receive, noop_send))
         if probe is None or probe[0] != 200:
-            msg = f"Starlette FastPath.dispatch returned unexpected outcome: {probe!r}"
+            msg = f"Starlette DirectRouteDispatcher.dispatch returned unexpected outcome: {probe!r}"
             raise RuntimeError(msg)
 
         def run() -> None:
@@ -754,17 +754,22 @@ def benchmark_arrow_storage_pipeline(
     )
 
 
-def measure_import_time_ms(module_name: str, rounds: int = 5) -> float:
-    """Measure warm subprocess import time in milliseconds."""
-    subprocess.run([sys.executable, "-c", f"import {module_name}"], check=True)
+def measure_import_statement_ms(statement: str, rounds: int = 5) -> float:
+    """Measure warm subprocess import statement latency in milliseconds."""
+    subprocess.run([sys.executable, "-c", statement], check=True)
 
     durations: list[float] = []
     for _ in range(rounds):
         start = time.perf_counter_ns()
-        subprocess.run([sys.executable, "-c", f"import {module_name}"], check=True)
+        subprocess.run([sys.executable, "-c", statement], check=True)
         durations.append((time.perf_counter_ns() - start) / 1_000_000.0)
 
     return float(statistics.median(durations))
+
+
+def measure_import_time_ms(module_name: str, rounds: int = 5) -> float:
+    """Measure warm subprocess import time in milliseconds."""
+    return measure_import_statement_ms(f"import {module_name}", rounds=rounds)
 
 
 def benchmark_arrow_ipc_stream(
@@ -927,6 +932,7 @@ def run_all_micro_benchmarks(*, iterations: int = 2000) -> MicroBenchSuiteResult
     import_timings: dict[str, float] = {
         "import_vertebra_ms": measure_import_time_ms("vertebra"),
         "import_vertebra_framework_ms": measure_import_time_ms("vertebra.framework"),
+        "import_vertebra_app_ms": measure_import_statement_ms("from vertebra import Vertebra, get"),
     }
 
     return MicroBenchSuiteResult(

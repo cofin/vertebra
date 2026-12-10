@@ -5,11 +5,17 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, cast
 
+import msgspec
 import pytest
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.utils.serializers import from_json
 
-from vertebra.extensions.sqlspec._adk._exec import adk_settings
+from vertebra.extensions.sqlspec._adk._exec import (
+    ReturningStatement,
+    WriteStatement,
+    WriteThenSelectStatements,
+    adk_settings,
+)
 from vertebra.extensions.sqlspec.adapters.duckdb import (
     DuckDBAsyncADKArtifactStore,
     DuckDBAsyncADKMemoryStore,
@@ -239,3 +245,58 @@ def test_adk_settings_rejects_malformed_non_mapping_extension_config(bad_value: 
 
     with pytest.raises(ImproperConfigurationError, match="expected a mapping"):
         adk_settings(cast("Any", _CfgStub({"adk": bad_value})))
+
+
+@pytest.mark.parametrize(
+    ("struct_cls", "positional_args", "keyword_args", "mutate_attr"),
+    [
+        pytest.param(
+            ReturningStatement,
+            ("INSERT INTO sessions VALUES ($1) RETURNING id", ["s1"]),
+            {"sql": "INSERT INTO sessions VALUES ($1) RETURNING id", "params": ["s1"]},
+            "sql",
+            id="returning-statement",
+        ),
+        pytest.param(
+            WriteThenSelectStatements,
+            (
+                "INSERT INTO sessions VALUES (:id)",
+                {"id": "s1"},
+                "SELECT id FROM sessions WHERE id = :id",
+                {"id": "s1"},
+            ),
+            {
+                "write_sql": "INSERT INTO sessions VALUES (:id)",
+                "write_params": {"id": "s1"},
+                "select_sql": "SELECT id FROM sessions WHERE id = :id",
+                "select_params": {"id": "s1"},
+            },
+            "write_sql",
+            id="write-then-select-statements",
+        ),
+        pytest.param(
+            WriteStatement,
+            ("UPDATE sessions SET state = ? WHERE id = ?", ("{}", "s1")),
+            {"sql": "UPDATE sessions SET state = ? WHERE id = ?", "params": ("{}", "s1")},
+            "params",
+            id="write-statement",
+        ),
+    ],
+)
+def test_adk_write_plan_structs_are_frozen_msgspec_structs(
+    struct_cls: type[ReturningStatement | WriteThenSelectStatements | WriteStatement],
+    positional_args: tuple[Any, ...],
+    keyword_args: dict[str, Any],
+    mutate_attr: str,
+) -> None:
+    """ADK write plan value objects are frozen msgspec.Struct instances preserving positional and keyword fields."""
+    positional = struct_cls(*positional_args)
+    keyword = struct_cls(**keyword_args)
+
+    assert isinstance(positional, msgspec.Struct)
+    assert positional == keyword
+    for attr_name, expected_value in keyword_args.items():
+        assert getattr(positional, attr_name) == expected_value
+
+    with pytest.raises(AttributeError):
+        setattr(positional, mutate_attr, "mutated")

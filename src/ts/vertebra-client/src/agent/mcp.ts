@@ -1,7 +1,9 @@
 import { TraceContext } from "../telemetry";
 import { type JsonObject, rpcIdentifier, rpcObject } from "./json";
 import {
+  assertNotAborted,
   encodeMcpHeaderValue,
+  isRequestCompatibleSignal,
   MCP_ACCEPT,
   MCP_CAPABILITIES_META,
   MCP_CLIENT_INFO,
@@ -17,19 +19,20 @@ import {
   MCP_STATELESS_ERRORS,
   MCP_TASKS,
   MCP_VERSION_META,
-  type McpCallback,
-  type McpCallOptions,
-  McpClientError,
-  type McpClientOptions,
-  type McpInputMethod,
-  McpInputPending,
-  type McpMode,
-  type McpTask,
+  type MCPCallback,
+  type MCPCallOptions,
+  MCPClientError,
+  type MCPClientOptions,
+  type MCPInputMethod,
+  MCPInputPending,
+  type MCPMode,
+  type MCPTask,
   mcpParameterHeaders,
   mcpTask,
   mcpTaskDelay,
   type ParameterHeader,
   parseMcpJsonRpcResponse,
+  raceWithAbort,
   setMcpParameterHeaders,
 } from "./mcp_protocol";
 
@@ -37,27 +40,63 @@ export {
   encodeMcpHeaderValue,
   MCP_PROTOCOL_VERSION,
   MCP_SESSION_VERSIONS,
-  type McpCallOptions,
-  McpClientError,
-  type McpClientOptions,
-  type McpInputHandler,
-  McpInputPending,
-  type McpTask,
+  type MCPCallOptions,
+  MCPClientError,
+  type MCPClientOptions,
+  type MCPInputHandler,
+  MCPInputPending,
+  type MCPTask,
   parseMcpJsonRpcResponse,
 } from "./mcp_protocol";
 
-export class McpClient {
+function combinePollSignals(
+  deadline: AbortSignal,
+  callerSignal?: AbortSignal,
+): { signal: AbortSignal; cleanup?: () => void } {
+  if (!callerSignal) {
+    return { signal: deadline };
+  }
+  if (isRequestCompatibleSignal(callerSignal)) {
+    return { signal: AbortSignal.any([deadline, callerSignal]) };
+  }
+  const controller = new AbortController();
+  const abortFromCaller = () => {
+    controller.abort(callerSignal.reason ?? new Error("The operation was aborted"));
+  };
+  const abortFromDeadline = () => {
+    controller.abort(deadline.reason ?? new Error("The operation was aborted"));
+  };
+  if (callerSignal.aborted) {
+    abortFromCaller();
+    return { signal: controller.signal };
+  }
+  if (deadline.aborted) {
+    abortFromDeadline();
+    return { signal: controller.signal };
+  }
+  callerSignal.addEventListener("abort", abortFromCaller, { once: true });
+  deadline.addEventListener("abort", abortFromDeadline, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      callerSignal.removeEventListener("abort", abortFromCaller);
+      deadline.removeEventListener("abort", abortFromDeadline);
+    },
+  };
+}
+
+export class MCPClient {
   readonly baseUrl: string;
   private readonly endpoint: string;
-  private readonly transport: (req: Request) => Promise<Response>;
+  private readonly transport: (req: Request, signal?: AbortSignal) => Promise<Response>;
   private readonly traceContext?: TraceContext;
   private readonly configuredHeaders: Headers;
   private readonly clientInfo: JsonObject | null;
   private readonly capabilities: JsonObject;
-  private readonly tokenProvider?: McpClientOptions["tokenProvider"];
-  private readonly handlers: NonNullable<McpClientOptions["inputHandlers"]>;
+  private readonly tokenProvider?: MCPClientOptions["tokenProvider"];
+  private readonly handlers: NonNullable<MCPClientOptions["inputHandlers"]>;
   private readonly maxInputRounds: number;
-  private readonly onNotification?: McpCallback;
+  private readonly onNotification?: MCPCallback;
   private version: string;
   private sessionMode: boolean;
   private sessionId?: string;
@@ -69,7 +108,7 @@ export class McpClient {
   private readonly toolSchemas = new Map<string, JsonObject>();
   private readonly invalidTools = new Set<string>();
 
-  constructor(options: McpClientOptions = {}) {
+  constructor(options: MCPClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
     this.endpoint = options.endpoint
       ? new URL(options.endpoint, this.baseUrl ? `${this.baseUrl}/` : globalThis.location?.href).href
@@ -102,23 +141,23 @@ export class McpClient {
 
   private resolveCapabilities(
     baseCapabilities: JsonObject | undefined,
-    handlers: NonNullable<McpClientOptions["inputHandlers"]>,
+    handlers: NonNullable<MCPClientOptions["inputHandlers"]>,
   ): JsonObject {
     const capabilities: JsonObject = { ...baseCapabilities };
-    for (const method of Object.keys(MCP_INPUT_CAPABILITIES) as McpInputMethod[]) {
+    for (const method of Object.keys(MCP_INPUT_CAPABILITIES) as MCPInputMethod[]) {
       const capability = MCP_INPUT_CAPABILITIES[method];
       if (handlers[method]) capabilities[capability] ??= capability === "elicitation" ? { form: {} } : {};
     }
     return capabilities;
   }
 
-  private resolveProtocolConfig(options: McpClientOptions): {
+  private resolveProtocolConfig(options: MCPClientOptions): {
     sessionMode: boolean;
     version: string;
     sessionId?: string;
     connected: boolean;
   } {
-    const inferredMode: McpMode =
+    const inferredMode: MCPMode =
       options.sessionId || MCP_SESSION_VERSIONS.includes(options.protocolVersion ?? "") ? "session" : "stateless";
     const mode = options.mode ?? inferredMode;
     if (!["stateless", "session", "auto"].includes(mode)) throw new TypeError("Unknown MCP client mode");
@@ -159,6 +198,19 @@ export class McpClient {
     return headers;
   }
 
+  private dispatchPost(headers: Headers, body: string, signal: AbortSignal | undefined): Promise<Response> {
+    const attachSignal = signal !== undefined && isRequestCompatibleSignal(signal);
+    const request = new Request(this.endpoint, {
+      method: "POST",
+      redirect: "manual",
+      headers,
+      ...(attachSignal ? { signal } : {}),
+      body,
+    });
+    const responsePromise = this.transport(request, attachSignal ? request.signal : signal);
+    return !attachSignal && signal !== undefined ? raceWithAbort(responsePromise, signal) : responsePromise;
+  }
+
   private async post(
     method: string,
     original: JsonObject,
@@ -166,7 +218,7 @@ export class McpClient {
     notification = false,
     capabilities = this.capabilities,
   ): Promise<{ result: JsonObject; sessionId?: string }> {
-    signal?.throwIfAborted();
+    assertNotAborted(signal);
     const headers = await this.requestHeaders();
     headers.set("content-type", "application/json");
     headers.set("accept", MCP_ACCEPT);
@@ -194,20 +246,12 @@ export class McpClient {
       };
       if (method === "tools/call" && typeof name === "string") {
         if (this.invalidTools.has(name))
-          throw new McpClientError("Cannot call a tool with invalid MCP tool header annotations");
+          throw new MCPClientError("Cannot call a tool with invalid MCP tool header annotations");
         setMcpParameterHeaders(headers, this.toolHeaders.get(name) ?? [], params.arguments);
       }
     }
     const id = notification ? undefined : rpcIdentifier();
-    const response = await this.transport(
-      new Request(this.endpoint, {
-        method: "POST",
-        redirect: "manual",
-        headers,
-        signal,
-        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-      }),
-    );
+    const response = await this.dispatchPost(headers, JSON.stringify({ jsonrpc: "2.0", id, method, params }), signal);
     const result =
       notification && response.ok
         ? {}
@@ -228,7 +272,7 @@ export class McpClient {
         this.connected = true;
         return result;
       } catch (error) {
-        if (!(error instanceof McpClientError)) throw error;
+        if (!(error instanceof MCPClientError)) throw error;
         const supported = rpcObject(error.data) && Array.isArray(error.data.supported) ? error.data.supported : [];
         const version = MCP_SESSION_VERSIONS.find((candidate) => supported.includes(candidate));
         if (error.code === -32022 && version) this.version = version;
@@ -251,7 +295,7 @@ export class McpClient {
       signal,
     );
     if (typeof result.protocolVersion !== "string" || !MCP_SESSION_VERSIONS.includes(result.protocolVersion)) {
-      throw new McpClientError("Unsupported session MCP revision selected by server");
+      throw new MCPClientError("Unsupported session MCP revision selected by server");
     }
     this.version = result.protocolVersion;
     this.sessionId = sessionId;
@@ -270,7 +314,16 @@ export class McpClient {
     return this.connecting;
   }
 
-  async sendJsonRpc<T = unknown>(method: string, params: JsonObject = {}, options: McpCallOptions = {}): Promise<T> {
+  async sendJsonRpc<T = unknown>(method: string, params: JsonObject = {}, options: MCPCallOptions = {}): Promise<T> {
+    const existingMeta = params._meta;
+    if (existingMeta !== undefined && !rpcObject(existingMeta)) {
+      throw new TypeError("MCP metadata must be an object");
+    }
+    if (options.meta !== undefined && !rpcObject(options.meta)) {
+      throw new TypeError("MCP metadata must be an object");
+    }
+    const requestParams: JsonObject =
+      options.meta !== undefined ? { ...params, _meta: { ...(existingMeta ?? {}), ...options.meta } } : params;
     const prepared = await this.prepare(options.signal);
     if (method === "server/discover" && (this.sessionMode || prepared))
       return (prepared ?? this.initialResult ?? {}) as T;
@@ -278,17 +331,17 @@ export class McpClient {
       !this.sessionMode &&
       method === "tools/call" &&
       options.inputSchema &&
-      typeof params.name === "string" &&
-      this.toolSchemas.get(params.name) !== options.inputSchema
+      typeof requestParams.name === "string" &&
+      this.toolSchemas.get(requestParams.name) !== options.inputSchema
     ) {
-      this.toolHeaders.set(params.name, mcpParameterHeaders(options.inputSchema));
-      this.toolSchemas.set(params.name, options.inputSchema);
+      this.toolHeaders.set(requestParams.name, mcpParameterHeaders(options.inputSchema));
+      this.toolSchemas.set(requestParams.name, options.inputSchema);
     }
-    const result = await this.callReady(method, params, options);
+    const result = await this.callReady(method, requestParams, options);
     return result as T;
   }
 
-  private async callReady(method: string, original: JsonObject, options: McpCallOptions): Promise<JsonObject> {
+  private async callReady(method: string, original: JsonObject, options: MCPCallOptions): Promise<JsonObject> {
     let params = original;
     let refreshed = false;
     for (let round = 0; round <= this.maxInputRounds; round++) {
@@ -296,10 +349,10 @@ export class McpClient {
       refreshed = attempt.refreshed;
       const terminal = this.finalizeCallResult(method, attempt.result, options);
       if (terminal !== undefined) return terminal;
-      if (round === this.maxInputRounds) throw new McpClientError("MCP input round limit exceeded");
+      if (round === this.maxInputRounds) throw new MCPClientError("MCP input round limit exceeded");
       params = await this.buildInputContinuation(original, attempt.result, options.signal);
     }
-    throw new McpClientError("MCP input round limit exceeded");
+    throw new MCPClientError("MCP input round limit exceeded");
   }
 
   private async postWithToolRefresh(
@@ -317,7 +370,7 @@ export class McpClient {
         this.sessionMode ||
         refreshed ||
         method !== "tools/call" ||
-        !(error instanceof McpClientError) ||
+        !(error instanceof MCPClientError) ||
         error.code !== -32020
       ) {
         throw error;
@@ -328,7 +381,7 @@ export class McpClient {
     }
   }
 
-  private finalizeCallResult(method: string, result: JsonObject, options: McpCallOptions): JsonObject | undefined {
+  private finalizeCallResult(method: string, result: JsonObject, options: MCPCallOptions): JsonObject | undefined {
     const kind = result.resultType ?? "complete";
     if (kind === "complete") {
       if (method === "tools/list") this.rememberTools(result);
@@ -344,7 +397,7 @@ export class McpClient {
       return result;
     }
     if (kind !== "input_required" || this.sessionMode || !MCP_INPUT_METHODS.has(method)) {
-      throw new McpClientError("Unexpected MCP result type");
+      throw new MCPClientError("Unexpected MCP result type");
     }
     return options.driveInputs === false ? result : undefined;
   }
@@ -355,9 +408,9 @@ export class McpClient {
     signal?: AbortSignal,
   ): Promise<JsonObject> {
     if ("requestState" in result && typeof result.requestState !== "string")
-      throw new McpClientError("Invalid MCP requestState");
+      throw new MCPClientError("Invalid MCP requestState");
     if (!("requestState" in result) && !("inputRequests" in result))
-      throw new McpClientError("MCP input result is missing continuation data");
+      throw new MCPClientError("MCP input result is missing continuation data");
     const { requestState: _, inputResponses: __, ...base } = original;
     const params: JsonObject = { ...base };
     if ("inputRequests" in result)
@@ -367,7 +420,7 @@ export class McpClient {
   }
 
   private async resolveInputs(raw: unknown, result: JsonObject, signal?: AbortSignal): Promise<JsonObject> {
-    if (!rpcObject(raw)) throw new McpClientError("Invalid MCP inputRequests");
+    if (!rpcObject(raw)) throw new MCPClientError("Invalid MCP inputRequests");
     const requests = Object.entries(raw).map(([id, request]) => {
       if (
         !rpcObject(request) ||
@@ -377,20 +430,20 @@ export class McpClient {
         "id" in request ||
         "jsonrpc" in request
       ) {
-        throw new McpClientError("Invalid MCP input request");
+        throw new MCPClientError("Invalid MCP input request");
       }
-      const method = request.method as McpInputMethod;
+      const method = request.method as MCPInputMethod;
       const handler = this.handlers[method];
-      if (!handler) throw new McpInputPending(result);
+      if (!handler) throw new MCPInputPending(result);
       const params = rpcObject(request.params) ? request.params : {};
       this.checkInput(method, params);
       return { id, method, params, handler };
     });
     const responses: Array<[string, JsonObject]> = [];
     for (const { id, method, params, handler } of requests) {
-      signal?.throwIfAborted();
+      assertNotAborted(signal);
       const value = await handler(params, signal);
-      signal?.throwIfAborted();
+      assertNotAborted(signal);
       if (
         !rpcObject(value) ||
         (method === "roots/list" && !Array.isArray(value.roots)) ||
@@ -399,16 +452,16 @@ export class McpClient {
         (method === "sampling/createMessage" &&
           (typeof value.model !== "string" || value.role !== "assistant" || !value.content))
       ) {
-        throw new McpClientError("Invalid MCP input response");
+        throw new MCPClientError("Invalid MCP input response");
       }
       responses.push([id, value]);
     }
     return Object.fromEntries(responses);
   }
 
-  private checkInput(method: McpInputMethod, params: JsonObject): void {
+  private checkInput(method: MCPInputMethod, params: JsonObject): void {
     const capability = this.capabilities[MCP_INPUT_CAPABILITIES[method]];
-    if (!rpcObject(capability)) throw new McpClientError("MCP input capability was not declared");
+    if (!rpcObject(capability)) throw new MCPClientError("MCP input capability was not declared");
     if (
       method === "sampling/createMessage" &&
       (!Array.isArray(params.messages) ||
@@ -418,7 +471,7 @@ export class McpClient {
         params.maxTokens < 1 ||
         (("tools" in params || "toolChoice" in params) && !("tools" in capability)))
     ) {
-      throw new McpClientError("Invalid or unsupported MCP sampling request");
+      throw new MCPClientError("Invalid or unsupported MCP sampling request");
     }
     if (method === "elicitation/create") {
       const mode = params.mode ?? "form";
@@ -433,13 +486,13 @@ export class McpClient {
             URL.canParse(params.url) &&
             ["http:", "https:"].includes(new URL(params.url).protocol);
       if (!supported || !valid || typeof params.message !== "string") {
-        throw new McpClientError("Invalid or unsupported MCP elicitation request");
+        throw new MCPClientError("Invalid or unsupported MCP elicitation request");
       }
     }
   }
 
   private rememberTools(result: JsonObject): void {
-    if (!Array.isArray(result.tools)) throw new McpClientError("MCP tools/list did not return a tool array");
+    if (!Array.isArray(result.tools)) throw new MCPClientError("MCP tools/list did not return a tool array");
     result.tools = result.tools.filter((tool) => {
       if (!rpcObject(tool) || typeof tool.name !== "string" || !rpcObject(tool.inputSchema)) return false;
       this.toolSchemas.delete(tool.name);
@@ -479,7 +532,7 @@ export class McpClient {
         !result.supportedVersions.includes(this.version) ||
         !rpcObject(result.capabilities))
     ) {
-      throw new McpClientError("Invalid MCP server/discover result");
+      throw new MCPClientError("Invalid MCP server/discover result");
     }
     this.serverCapabilities = rpcObject(result.capabilities) ? result.capabilities : undefined;
   }
@@ -510,7 +563,7 @@ export class McpClient {
       new Request(this.endpoint, { method: "DELETE", redirect: "manual", headers }),
     );
     if (!response.ok && response.status !== 404 && response.status !== 405) {
-      throw new McpClientError("MCP session termination failed", { status: response.status });
+      throw new MCPClientError("MCP session termination failed", { status: response.status });
     }
     this.sessionId = undefined;
     this.connected = false;
@@ -521,7 +574,7 @@ export class McpClient {
     return this.sendJsonRpc("tools/list", { cursor });
   }
 
-  async callTool<T = unknown>(name: string, args: JsonObject = {}, options: McpCallOptions = {}): Promise<T> {
+  async callTool<T = unknown>(name: string, args: JsonObject = {}, options: MCPCallOptions = {}): Promise<T> {
     return this.sendJsonRpc("tools/call", { name, arguments: args }, options);
   }
 
@@ -547,7 +600,7 @@ export class McpClient {
     if (!this.serverCapabilities) await this.discover();
     const extensions = this.serverCapabilities?.extensions;
     if (!rpcObject(extensions) || !rpcObject(extensions[MCP_SKILLS])) {
-      throw new McpClientError("The MCP peer did not advertise the Skills extension");
+      throw new MCPClientError("The MCP peer did not advertise the Skills extension");
     }
   }
 
@@ -561,11 +614,11 @@ export class McpClient {
     return this.sendJsonRpc("skills/get", this.sessionMode ? { name: nameOrUri } : { uri: nameOrUri });
   }
 
-  async getTask(taskId: string, options: McpCallOptions = {}): Promise<McpTask> {
+  async getTask(taskId: string, options: MCPCallOptions = {}): Promise<MCPTask> {
     return mcpTask(await this.sendJsonRpc<JsonObject>("tasks/get", { taskId }, options));
   }
 
-  async updateTask(taskId: string, inputResponses: JsonObject, options: McpCallOptions = {}): Promise<JsonObject> {
+  async updateTask(taskId: string, inputResponses: JsonObject, options: MCPCallOptions = {}): Promise<JsonObject> {
     await this.prepare(options.signal);
     return this.sendJsonRpc(
       "tasks/update",
@@ -574,33 +627,37 @@ export class McpClient {
     );
   }
 
-  async cancelTask(taskId: string, options: McpCallOptions = {}): Promise<JsonObject> {
+  async cancelTask(taskId: string, options: MCPCallOptions = {}): Promise<JsonObject> {
     return this.sendJsonRpc("tasks/cancel", { taskId }, options);
   }
 
   async pollTask(
     taskId: string,
-    options: { signal?: AbortSignal; timeoutMs?: number; onTask?: (task: McpTask) => void | Promise<void> } = {},
-  ): Promise<McpTask> {
+    options: { signal?: AbortSignal; timeoutMs?: number; onTask?: (task: MCPTask) => void | Promise<void> } = {},
+  ): Promise<MCPTask> {
     const deadline = AbortSignal.timeout(options.timeoutMs ?? 30_000);
-    const signal = options.signal ? AbortSignal.any([deadline, options.signal]) : deadline;
+    const { signal, cleanup } = combinePollSignals(deadline, options.signal);
     const submitted = new Set<string>();
-    for (;;) {
-      const task = await this.getTask(taskId, { signal });
-      await options.onTask?.(task);
-      if (task.status === "completed" || task.status === "failed" || task.status === "cancelled") return task;
-      if (task.status === "input_required" && rpcObject(task.inputRequests)) {
-        const pending = Object.fromEntries(Object.entries(task.inputRequests).filter(([key]) => !submitted.has(key)));
-        if (Object.keys(pending).length) {
-          await this.updateTask(taskId, await this.resolveInputs(pending, task, signal), { signal });
-          for (const key of Object.keys(pending)) submitted.add(key);
+    try {
+      for (;;) {
+        const task = await this.getTask(taskId, { signal });
+        await options.onTask?.(task);
+        if (task.status === "completed" || task.status === "failed" || task.status === "cancelled") return task;
+        if (task.status === "input_required" && rpcObject(task.inputRequests)) {
+          const pending = Object.fromEntries(Object.entries(task.inputRequests).filter(([key]) => !submitted.has(key)));
+          if (Object.keys(pending).length) {
+            await this.updateTask(taskId, await this.resolveInputs(pending, task, signal), { signal });
+            for (const key of Object.keys(pending)) submitted.add(key);
+          }
         }
+        const interval = task.pollIntervalMs;
+        await mcpTaskDelay(
+          typeof interval === "number" && Number.isFinite(interval) ? Math.max(1, interval) : 250,
+          signal,
+        );
       }
-      const interval = task.pollIntervalMs;
-      await mcpTaskDelay(
-        typeof interval === "number" && Number.isFinite(interval) ? Math.max(1, interval) : 250,
-        signal,
-      );
+    } finally {
+      cleanup?.();
     }
   }
 }

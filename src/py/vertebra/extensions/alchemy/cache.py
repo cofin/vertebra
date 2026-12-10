@@ -13,7 +13,7 @@ import msgspec
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.serializers import (
-    ZeroCopyCodecRegistry,
+    TypeCodecRegistry,
     decode_json,
     decode_msgpack,
     encode_json_bytes,
@@ -44,8 +44,8 @@ __all__ = (
     "AsyncCacheRegion",
     "CacheConfig",
     "CacheManager",
+    "SchemaServiceMixin",
     "SyncCacheRegion",
-    "ZeroCopyServiceMixin",
     "create_cache_config",
     "msgspec_model_deserializer",
     "msgspec_model_serializer",
@@ -232,13 +232,13 @@ def msgspec_model_deserializer[T](
             raise ValueError(msg)
         return schema_type(**parsed)
 
-    plan = ZeroCopyCodecRegistry.compile(schema_type)
+    plan = TypeCodecRegistry.compile(schema_type)
     if plan.kind in ("msgspec", "dataclass", "attrs"):
         return cast("T", plan.hydrate_one(parsed))
     return msgspec.convert(parsed, type=schema_type)
 
 
-class ZeroCopyServiceMixin:
+class SchemaServiceMixin:
     """Mixin for Advanced Alchemy repository services accelerating ``to_schema`` via C-API vectorcall."""
 
     __slots__ = ()
@@ -492,7 +492,7 @@ class ZeroCopyServiceMixin:
             if projected_seq is not None:
                 return cast("OffsetPagination[ModelDTOT]", _build_pagination(projected_seq, filters, total))
         elif not hasattr(schema_type, "__pydantic_validator__"):
-            plan = ZeroCopyCodecRegistry.compile(schema_type)
+            plan = TypeCodecRegistry.compile(schema_type)
             if (
                 plan.kind in ("msgspec", "dataclass", "attrs")
                 and not isinstance(data, Mapping)
@@ -618,10 +618,10 @@ def _build_pagination[T](
 
 
 def _project_sequence_zero_copy[T](items: list[Any], schema_type: type[T]) -> list[T] | None:
-    """Project a sequence of ORM models or mappings via ``ZeroCopyCodecRegistry``, or return ``None`` on fallback."""
+    """Project a sequence of ORM models or mappings via ``TypeCodecRegistry``, or return ``None`` on fallback."""
     if hasattr(schema_type, "__pydantic_validator__"):
         return None
-    plan = ZeroCopyCodecRegistry.compile(schema_type)
+    plan = TypeCodecRegistry.compile(schema_type)
     if plan.kind not in ("msgspec", "dataclass", "attrs"):
         return None
     if not items:
@@ -639,7 +639,7 @@ def _project_sequence_items[T](
     items: list[Any],
     schema_type: type[T],
 ) -> list[T]:
-    """Project sequence items via ``ZeroCopyCodecRegistry``, falling back to ``ResultConverter.to_schema``."""
+    """Project sequence items via ``TypeCodecRegistry``, falling back to ``ResultConverter.to_schema``."""
     projected = _project_sequence_zero_copy(items, schema_type)
     if projected is not None:
         return projected

@@ -5,18 +5,18 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from vertebra._vertebra import InterfaceError
-from vertebra.db.adapters.db2.config import Db2Config
+from vertebra.db.adapters.db2.config import DB2Config
 from vertebra.db.adapters.db2.core import DB2_DIALECT_TAG
 from vertebra.db.driver._common import CommonDriverMixin
 
 if TYPE_CHECKING:
     from vertebra.db.driver._common import DriverBroker
 
-__all__ = ("_Db2DriverBase",)
+__all__ = ("_DB2DriverBase",)
 
 
-class _Db2ClientShape(Protocol):
-    """Minimal native Db2 client attributes and zero-I/O telemetry methods inspected by ``_Db2DriverBase``."""
+class _DB2ClientShape(Protocol):
+    """Minimal native Db2 client attributes and zero-I/O telemetry methods inspected by ``_DB2DriverBase``."""
 
     @property
     def closed(self) -> bool:
@@ -42,8 +42,8 @@ class _Db2ClientShape(Protocol):
         ...
 
 
-class _Db2PoolShape(Protocol):
-    """Minimal pool metric attributes inspected by ``_Db2DriverBase``."""
+class _DB2PoolShape(Protocol):
+    """Minimal pool metric attributes inspected by ``_DB2DriverBase``."""
 
     @property
     def min_size(self) -> int:
@@ -76,7 +76,7 @@ class _Db2PoolShape(Protocol):
         ...
 
 
-class _Db2DriverBase[ClientT: _Db2ClientShape](CommonDriverMixin[Db2Config]):
+class _DB2DriverBase[ClientT: _DB2ClientShape](CommonDriverMixin[DB2Config]):
     """Shared dialect metadata, state accessors, and telemetry helpers for Db2 drivers."""
 
     __slots__ = ()
@@ -91,11 +91,11 @@ class _Db2DriverBase[ClientT: _Db2ClientShape](CommonDriverMixin[Db2Config]):
 
     def __init__(
         self,
-        config: Db2Config,
+        config: DB2Config,
         *,
         broker: DriverBroker | None = None,
         client: ClientT | None = None,
-        pool: _Db2PoolShape | None = None,
+        pool: _DB2PoolShape | None = None,
         owns_pool: bool = False,
     ) -> None:
         """Initialize shared non-I/O Db2 driver state."""
@@ -132,7 +132,7 @@ class _Db2DriverBase[ClientT: _Db2ClientShape](CommonDriverMixin[Db2Config]):
 
     def pool_metrics(self) -> dict[str, int] | None:
         """Return a snapshot of attached pool metrics, or ``None`` for standalone drivers."""
-        pool: _Db2PoolShape | None = self._pool
+        pool: _DB2PoolShape | None = self._pool
         if pool is None:
             return None
         return {

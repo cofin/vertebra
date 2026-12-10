@@ -16,7 +16,7 @@ from vertebra.utils.validation import contains_control_or_whitespace, validate_h
 if TYPE_CHECKING:
     from vertebra._vertebra import Request
     from vertebra.framework.security.rate_limit import RateLimitStore
-    from vertebra.framework.security.revocation import AccessTokenRevocationStore
+    from vertebra.framework.security.revocation import AccessTokenRevocationStore, SecurityEpochStore
 
 __all__ = (
     "CsrfConfig",
@@ -25,9 +25,11 @@ __all__ = (
     "RateLimitConfig",
     "RequestPathAudience",
     "SecurityConfig",
+    "TokenCookieConfig",
 )
 
 type CsrfSameSite = Literal["lax", "strict", "none"]
+type TokenCookieSameSite = Literal["lax", "strict", "none"]
 
 
 class CsrfConfig(msgspec.Struct, frozen=True, kw_only=True):
@@ -302,6 +304,10 @@ class SecurityConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Optional sync or async callable resolving a request ``AuthorizationSnapshot``."""
     revocation_store: AccessTokenRevocationStore | None = None
     """Optional async access-token JTI revocation store wired into JWT/JWKS verification and DI."""
+    epoch_store: SecurityEpochStore | None = None
+    """Optional async security-epoch store enforcing per-subject ``se`` claims on built-in JWT authentication."""
+    token_cookies: TokenCookieConfig | None = None
+    """Optional RFC 6265bis HttpOnly cookie configuration for access and refresh JWTs."""
 
     def __post_init__(self) -> None:
         """Validate IAP uniqueness, CSRF exemption prerequisites, headers, opt keys, and mechanisms."""
@@ -325,6 +331,10 @@ class SecurityConfig(msgspec.Struct, frozen=True, kw_only=True):
         raw_headers: Any = self.headers
         if raw_headers is not None and not isinstance(raw_headers, SecurityHeadersConfig):
             msg = "SecurityConfig.headers must be a SecurityHeadersConfig instance or None"
+            raise ImproperConfigurationError(msg)
+        raw_token_cookies: Any = self.token_cookies
+        if raw_token_cookies is not None and not isinstance(raw_token_cookies, TokenCookieConfig):
+            msg = "SecurityConfig.token_cookies must be a TokenCookieConfig instance or None"
             raise ImproperConfigurationError(msg)
 
         raw_mechanisms: Any = self.mechanisms
@@ -415,5 +425,171 @@ class JWKSConfig(msgspec.Struct, frozen=True, gc=False):
     """When True, reject tokens lacking a non-empty string ``sub`` claim."""
 
 
+class TokenCookieConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """RFC 6265bis HttpOnly cookie delivery configuration for access and refresh tokens."""
+
+    access_cookie_name: str = "__Host-vtb-access"
+    refresh_cookie_name: str = "__Host-vtb-refresh"
+    secure: bool = True
+    same_site: TokenCookieSameSite = "lax"
+    path: str = "/"
+    refresh_path: str | None = None
+    domain: str | None = None
+    allow_insecure: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate transport flags, RFC 6265bis cookie prefixes, names, paths, and domain."""
+        raw_secure: object = self.secure
+        raw_allow_insecure: object = self.allow_insecure
+        if type(raw_secure) is not bool:
+            msg = "TokenCookieConfig.secure must be a boolean"
+            raise ImproperConfigurationError(msg)
+        if type(raw_allow_insecure) is not bool:
+            msg = "TokenCookieConfig.allow_insecure must be a boolean"
+            raise ImproperConfigurationError(msg)
+        if self.secure and self.allow_insecure:
+            msg = "TokenCookieConfig cannot set both secure=True and allow_insecure=True"
+            raise ImproperConfigurationError(msg)
+        if not self.secure and not self.allow_insecure:
+            msg = "TokenCookieConfig requires allow_insecure=True when secure=False"
+            raise ImproperConfigurationError(msg)
+        if self.same_site not in ("lax", "strict", "none"):
+            msg = f"Unsupported TokenCookieConfig.same_site value: {self.same_site!r}"
+            raise ImproperConfigurationError(msg)
+        if self.same_site == "none" and not self.secure:
+            msg = "TokenCookieConfig requires secure=True when same_site='none'"
+            raise ImproperConfigurationError(msg)
+        if not _is_valid_cookie_name(self.access_cookie_name):
+            msg = "TokenCookieConfig.access_cookie_name must be a valid HTTP cookie token"
+            raise ImproperConfigurationError(msg)
+        if not _is_valid_cookie_name(self.refresh_cookie_name):
+            msg = "TokenCookieConfig.refresh_cookie_name must be a valid HTTP cookie token"
+            raise ImproperConfigurationError(msg)
+        if self.access_cookie_name == self.refresh_cookie_name:
+            msg = "TokenCookieConfig.access_cookie_name and refresh_cookie_name must differ"
+            raise ImproperConfigurationError(msg)
+        if not _is_valid_cookie_path(self.path):
+            msg = "TokenCookieConfig.path must be an absolute path without whitespace, ';', or control chars"
+            raise ImproperConfigurationError(msg)
+        if self.refresh_path is not None and not _is_valid_cookie_path(self.refresh_path):
+            msg = "TokenCookieConfig.refresh_path must be an absolute path without whitespace, ';', or control chars"
+            raise ImproperConfigurationError(msg)
+        if self.domain is not None and not _is_valid_cookie_domain(self.domain):
+            msg = "TokenCookieConfig.domain must be a valid domain without whitespace, ';', or control chars"
+            raise ImproperConfigurationError(msg)
+        if self.access_cookie_name.startswith("__Host-") and (
+            not self.secure or self.path != "/" or self.domain is not None
+        ):
+            msg = (
+                f"Cookie {self.access_cookie_name!r} uses '__Host-' and requires secure=True, path='/', and domain=None"
+            )
+            raise ImproperConfigurationError(msg)
+        if self.refresh_cookie_name.startswith("__Host-") and (
+            not self.secure or self.effective_refresh_path != "/" or self.domain is not None
+        ):
+            msg = (
+                f"Cookie {self.refresh_cookie_name!r} uses '__Host-' and requires "
+                "secure=True, effective_refresh_path='/', and domain=None"
+            )
+            raise ImproperConfigurationError(msg)
+        for name in (self.access_cookie_name, self.refresh_cookie_name):
+            if name.startswith("__Secure-") and not self.secure:
+                msg = f"Cookie {name!r} uses '__Secure-' and requires secure=True"
+                raise ImproperConfigurationError(msg)
+
+    @property
+    def effective_refresh_path(self) -> str:
+        """Path applied to the refresh-token cookie, falling back to ``path`` when ``refresh_path`` is None."""
+        return self.refresh_path if self.refresh_path is not None else self.path
+
+    @property
+    def cookie_names(self) -> tuple[str, str]:
+        """Tuple of ``(access_cookie_name, refresh_cookie_name)``."""
+        return (self.access_cookie_name, self.refresh_cookie_name)
+
+    def build_access_cookie_header(self, token: str, *, max_age: int) -> str:
+        """Build an HttpOnly ``Set-Cookie`` header carrying an access token."""
+        return self._build_active_header(self.access_cookie_name, token, path=self.path, max_age=max_age)
+
+    def build_refresh_cookie_header(self, token: str, *, max_age: int) -> str:
+        """Build an HttpOnly ``Set-Cookie`` header carrying a refresh token on ``effective_refresh_path``."""
+        return self._build_active_header(
+            self.refresh_cookie_name,
+            token,
+            path=self.effective_refresh_path,
+            max_age=max_age,
+        )
+
+    def build_expired_access_cookie_header(self) -> str:
+        """Build an expired ``Set-Cookie`` header clearing the access-token cookie."""
+        return self._build_expired_header(self.access_cookie_name, path=self.path)
+
+    def build_expired_refresh_cookie_header(self) -> str:
+        """Build an expired ``Set-Cookie`` header clearing the refresh-token cookie."""
+        return self._build_expired_header(self.refresh_cookie_name, path=self.effective_refresh_path)
+
+    def _build_active_header(self, name: str, token: str, *, path: str, max_age: int) -> str:
+        if not token or contains_control_or_whitespace(token) or ";" in token:
+            msg = "Cookie token value must be non-empty without whitespace, ';', or control characters"
+            raise ValueError(msg)
+        raw_max_age: object = max_age
+        if type(raw_max_age) is not int or max_age < 0:
+            msg = "Cookie max_age must be a non-negative integer"
+            raise ValueError(msg)
+        parts: list[str] = [
+            f"{name}={token}",
+            f"Path={path}",
+            f"Max-Age={max_age}",
+        ]
+        if self.domain is not None:
+            parts.append(f"Domain={self.domain}")
+        if self.secure:
+            parts.append("Secure")
+        parts.append("HttpOnly")
+        parts.append(f"SameSite={_SAMESITE_WIRE[self.same_site]}")
+        return "; ".join(parts)
+
+    def _build_expired_header(self, name: str, *, path: str) -> str:
+        parts: list[str] = [
+            f"{name}=",
+            f"Path={path}",
+            "Max-Age=0",
+            f"Expires={_EXPIRED_COOKIE_DATE}",
+        ]
+        if self.domain is not None:
+            parts.append(f"Domain={self.domain}")
+        if self.secure:
+            parts.append("Secure")
+        parts.append("HttpOnly")
+        parts.append(f"SameSite={_SAMESITE_WIRE[self.same_site]}")
+        return "; ".join(parts)
+
+
 _COOKIE_TOKEN_FORBIDDEN: Final[frozenset[str]] = frozenset(";= \t\r\n")
 _COOKIE_ATTR_FORBIDDEN: Final[frozenset[str]] = frozenset(";\r\n")
+_COOKIE_NAME_FORBIDDEN: Final[frozenset[str]] = frozenset('()<>@,;:\\"/[]?={} \t\r\n')
+_EXPIRED_COOKIE_DATE: Final[str] = "Thu, 01 Jan 1970 00:00:00 GMT"
+_SAMESITE_WIRE: Final[dict[TokenCookieSameSite, str]] = {
+    "lax": "Lax",
+    "strict": "Strict",
+    "none": "None",
+}
+
+
+def _is_valid_cookie_name(value: str) -> bool:
+    """Return True when ``value`` is a non-empty RFC 6265 HTTP cookie token."""
+    return bool(value) and all(33 <= ord(ch) <= 126 and ch not in _COOKIE_NAME_FORBIDDEN for ch in value)
+
+
+def _is_valid_cookie_path(value: str) -> bool:
+    """Return True when ``value`` is an absolute cookie path free of whitespace, ';', and control characters."""
+    return bool(value) and value.startswith("/") and not contains_control_or_whitespace(value) and ";" not in value
+
+
+def _is_valid_cookie_domain(value: str) -> bool:
+    """Return True when ``value`` is a printable cookie domain free of whitespace, ';', and token separators."""
+    return (
+        bool(value)
+        and not contains_control_or_whitespace(value)
+        and all(33 <= ord(ch) <= 126 and ch not in _COOKIE_NAME_FORBIDDEN for ch in value)
+    )

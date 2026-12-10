@@ -13,14 +13,14 @@ import msgspec
 from vertebra._vertebra import BrokerAttachServer, BrokerEngineRegistry, ReclaimedLease
 from vertebra.extensions.broker.dbrpc import (
     DBRPC_VERSION,
-    DbRpcOp,
-    DbRpcRequest,
+    DBRPCOp,
+    DBRPCRequest,
     decode_dbrpc_response,
     encode_dbrpc_request,
 )
 from vertebra.extensions.broker.engines import BrokerEngineDiscovery
 from vertebra.extensions.broker.errors import BrokerAttachError, BrokerAuthenticationError
-from vertebra.extensions.broker.transport import BrokerConfig, SyncSHMBrokerTransport
+from vertebra.extensions.broker.transport import BrokerConfig, SyncBrokerTransport
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -54,7 +54,7 @@ class BrokerHost:
         *,
         socket_path: str | None = None,
         secret: bytes | str | None = None,
-        transport: SyncSHMBrokerTransport | None = None,
+        transport: SyncBrokerTransport | None = None,
         on_disposal_error: Callable[[ReclaimedLease, Exception], None] | None = None,
     ) -> None:
         base_cfg = config or BrokerConfig()
@@ -63,7 +63,7 @@ class BrokerHost:
         self._config = base_cfg
         self._socket_path = socket_path if socket_path is not None else base_cfg.socket_path
         self._secret = secret if secret is not None else base_cfg.attach_secret
-        self._transport = transport if transport is not None else SyncSHMBrokerTransport(base_cfg)
+        self._transport = transport if transport is not None else SyncBrokerTransport(base_cfg)
         self._executor = _HostExecutor()
         self._attach_server: BrokerAttachServer | None = None
         self._pools: dict[int, tuple[int, int]] = {}
@@ -93,7 +93,7 @@ class BrokerHost:
         return self._config
 
     @property
-    def transport(self) -> SyncSHMBrokerTransport:
+    def transport(self) -> SyncBrokerTransport:
         """Return synchronous broker transport owned by this host."""
         return self._transport
 
@@ -420,9 +420,9 @@ class BrokerHost:
         lease_slot: int,
         lease_generation: int,
     ) -> None:
-        req = DbRpcRequest(
+        req = DBRPCRequest(
             version=DBRPC_VERSION,
-            op=int(DbRpcOp.ROLLBACK),
+            op=int(DBRPCOp.ROLLBACK),
             request_id=max(1, time.monotonic_ns() & 0x7FFF_FFFF_FFFF_FFFF),
             lease_slot=lease_slot,
             lease_generation=lease_generation,

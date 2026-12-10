@@ -34,10 +34,10 @@ from vertebra.extensions.broker import (
     BrokerEngineDiscovery,
     BrokerHost,
     BrokerPlugin,
-    DbRpcOp,
-    DbRpcRequest,
+    DBRPCOp,
+    DBRPCRequest,
     ShutdownReport,
-    SyncSHMBrokerTransport,
+    SyncBrokerTransport,
 )
 from vertebra.extensions.broker import host as broker_host_mod
 from vertebra.extensions.broker.dbrpc import (
@@ -50,7 +50,7 @@ from vertebra.utils.serializers import decode_json
 
 
 def _child_publish_and_compile(shm_name: str, pool_size: int, max_overflow: int, stmt_cap: int) -> None:
-    """Attach to a named SyncSHMBrokerTransport in a child process, compile a statement, and publish a channel message.
+    """Attach to a named SyncBrokerTransport in a child process, compile a statement, and publish a channel message.
 
     Args:
         shm_name: Name of the POSIX shared-memory segment.
@@ -64,7 +64,7 @@ def _child_publish_and_compile(shm_name: str, pool_size: int, max_overflow: int,
         statement_cache_capacity=stmt_cap,
         shm_name=shm_name,
     )
-    transport = SyncSHMBrokerTransport(cfg)
+    transport = SyncBrokerTransport(cfg)
     plan = transport.get_or_compile_statement(
         "postgresql",
         "SELECT id, email FROM users WHERE id = :id",
@@ -77,7 +77,7 @@ def _child_publish_and_compile(shm_name: str, pool_size: int, max_overflow: int,
 
 
 def test_shm_broker_colocated_statement_cache_single_region_and_fd() -> None:
-    """Verify SyncSHMBrokerTransport co-locates statement cache in a single ShmRegion and shares across FD attachment."""
+    """Verify SyncBrokerTransport co-locates statement cache in a single ShmRegion and shares across FD attachment."""
     name = f"/vtb-colocated-{uuid.uuid4().hex[:8]}"
     cfg = BrokerConfig(
         pool_size=4,
@@ -85,8 +85,8 @@ def test_shm_broker_colocated_statement_cache_single_region_and_fd() -> None:
         statement_cache_capacity=32,
         shm_name=name,
     )
-    primary = SyncSHMBrokerTransport(cfg)
-    fd_attached: SyncSHMBrokerTransport | None = None
+    primary = SyncBrokerTransport(cfg)
+    fd_attached: SyncBrokerTransport | None = None
     try:
         assert primary.stmt_capacity == 32
         assert primary.stmt_offset > 0
@@ -111,7 +111,7 @@ def test_shm_broker_colocated_statement_cache_single_region_and_fd() -> None:
         assert compile_count == 1
 
         assert primary.shm_fd is not None
-        fd_attached = SyncSHMBrokerTransport.from_fd(primary.shm_fd, primary.shm_size, cfg)
+        fd_attached = SyncBrokerTransport.from_fd(primary.shm_fd, primary.shm_size, cfg)
         plan2 = fd_attached.get_or_compile_statement(
             "postgresql",
             "SELECT id, email FROM users WHERE id = :id",
@@ -138,9 +138,9 @@ def test_shm_broker_colocated_statement_cache_single_region_and_fd() -> None:
 
 
 def test_shm_broker_active_leases_for_worker_and_reclaim() -> None:
-    """Verify active_leases_for_worker and reclaim_worker on SyncSHMBrokerTransport."""
+    """Verify active_leases_for_worker and reclaim_worker on SyncBrokerTransport."""
     cfg = BrokerConfig(pool_size=3, max_overflow=1, statement_cache_capacity=16)
-    shm_transport = SyncSHMBrokerTransport(cfg)
+    shm_transport = SyncBrokerTransport(cfg)
 
     l1 = shm_transport.acquire(worker_id=4100, bind_key="writer")
     l2 = shm_transport.acquire(worker_id=4100, bind_key="reader")
@@ -174,7 +174,7 @@ def test_shm_broker_cross_process_publish_and_drain_channel() -> None:
         statement_cache_capacity=32,
         shm_name=name,
     )
-    parent = SyncSHMBrokerTransport(cfg)
+    parent = SyncBrokerTransport(cfg)
     proc: Any = None
     try:
         parent.get_or_compile_statement(
@@ -208,11 +208,11 @@ def test_shm_broker_cross_process_publish_and_drain_channel() -> None:
 
 
 def test_shm_broker_channel_isolation_and_ring_wraparound() -> None:
-    """Verify multi-channel isolation and bounded ring wraparound on SyncSHMBrokerTransport."""
+    """Verify multi-channel isolation and bounded ring wraparound on SyncBrokerTransport."""
     cfg = BrokerConfig(pool_size=2, max_overflow=1, statement_cache_capacity=16)
-    primary = SyncSHMBrokerTransport(cfg)
+    primary = SyncBrokerTransport(cfg)
     assert primary.shm_fd is not None
-    secondary = SyncSHMBrokerTransport.from_fd(primary.shm_fd, primary.shm_size, cfg)
+    secondary = SyncBrokerTransport.from_fd(primary.shm_fd, primary.shm_size, cfg)
 
     primary.publish("chan.alpha", b"a1", lease_id="0:1")
     secondary.publish("chan.beta", b"b1", lease_id="1:1")
@@ -312,7 +312,7 @@ def test_engine_capsules_register_normalize_and_fail_loud(
         BrokerEngineRegistry.open_pool(tag, invalid_dsn, 2)
 
     unknown_frame = encode_dbrpc_request(
-        DbRpcRequest(DBRPC_VERSION, int(DbRpcOp.EXECUTE), 1, 0, 1, "SELECT 1", (), None, 0)
+        DBRPCRequest(DBRPC_VERSION, int(DBRPCOp.EXECUTE), 1, 0, 1, "SELECT 1", (), None, 0)
     )
     with pytest.raises(RuntimeError, match="unknown pool id 999999"):
         BrokerEngineRegistry.execute(tag, 999999, unknown_frame)
@@ -326,9 +326,9 @@ def test_duckdb_broker_capsule_execute_vtbarrow_and_error_handling() -> None:
     pool_id = BrokerEngineRegistry.open_pool(6, "duckdb:///:memory:", 2)
     try:
         ddl_req = encode_dbrpc_request(
-            DbRpcRequest(
+            DBRPCRequest(
                 DBRPC_VERSION,
-                int(DbRpcOp.EXECUTE),
+                int(DBRPCOp.EXECUTE),
                 1,
                 0,
                 1,
@@ -343,9 +343,9 @@ def test_duckdb_broker_capsule_execute_vtbarrow_and_error_handling() -> None:
         assert ddl_resp.status == 0
 
         ins_req = encode_dbrpc_request(
-            DbRpcRequest(
+            DBRPCRequest(
                 DBRPC_VERSION,
-                int(DbRpcOp.EXECUTE),
+                int(DBRPCOp.EXECUTE),
                 2,
                 0,
                 1,
@@ -360,9 +360,9 @@ def test_duckdb_broker_capsule_execute_vtbarrow_and_error_handling() -> None:
         assert ins_resp.rowcount == 1
 
         sel_req = encode_dbrpc_request(
-            DbRpcRequest(
+            DBRPCRequest(
                 DBRPC_VERSION,
-                int(DbRpcOp.EXECUTE),
+                int(DBRPCOp.EXECUTE),
                 3,
                 0,
                 1,
@@ -378,9 +378,9 @@ def test_duckdb_broker_capsule_execute_vtbarrow_and_error_handling() -> None:
         assert sel_resp.rows == ((42, "alpha"),)
 
         err_req = encode_dbrpc_request(
-            DbRpcRequest(
+            DBRPCRequest(
                 DBRPC_VERSION,
-                int(DbRpcOp.EXECUTE),
+                int(DBRPCOp.EXECUTE),
                 4,
                 0,
                 1,
@@ -397,9 +397,9 @@ def test_duckdb_broker_capsule_execute_vtbarrow_and_error_handling() -> None:
         assert err_resp.error_message is not None and "missing_table_xyz" in err_resp.error_message
 
         arrow_req = encode_dbrpc_request(
-            DbRpcRequest(
+            DBRPCRequest(
                 DBRPC_VERSION,
-                int(DbRpcOp.EXECUTE),
+                int(DBRPCOp.EXECUTE),
                 5,
                 0,
                 1,
@@ -450,7 +450,7 @@ def test_uds_broker_attach_wrong_secret_perms_and_worker_transport(tmp_path: Pat
             finally:
                 os.chmod(sock_dir, 0o700)
 
-            worker = SyncSHMBrokerTransport(
+            worker = SyncBrokerTransport(
                 BrokerConfig(
                     pool_size=2,
                     max_overflow=0,
@@ -556,7 +556,7 @@ def test_broker_plugin_snapshot_metrics_and_zpages_quarantine_counters() -> None
         name="telemetry_pool",
     )
     transport = plugin.transport
-    assert isinstance(transport, SyncSHMBrokerTransport)
+    assert isinstance(transport, SyncBrokerTransport)
     lease = transport.acquire(worker_id=91001, bind_key="telemetry_pool")
     reclaimed = transport.reclaim_worker_leases(91001)
     assert len(reclaimed) == 1
@@ -596,7 +596,7 @@ def _child_hold_partition_lease(
 ) -> None:
     """Attach to a named broker segment, acquire one partitioned lease, notify parent, and pause."""
     cfg = BrokerConfig(pool_size=pool_size, max_overflow=max_overflow, shm_name=shm_name, role="worker")
-    transport = SyncSHMBrokerTransport(cfg)
+    transport = SyncBrokerTransport(cfg)
     transport.register_partition(pool_name, pool_size=pool_size, max_overflow=max_overflow)
     lease = transport.acquire(worker_id=os.getpid(), bind_key=pool_name, timeout_ms=1000)
     child_conn.send((os.getpid(), lease.slot_index, lease.generation))
@@ -670,7 +670,7 @@ def test_broker_plugin_multiprocess_sigkill_reclaim_metrics_parity() -> None:
         name="crash_pool",
     )
     transport = plugin.transport
-    assert isinstance(transport, SyncSHMBrokerTransport)
+    assert isinstance(transport, SyncBrokerTransport)
     proc: Any = None
     try:
         transport.register_partition("crash_pool", pool_size=2, max_overflow=0)

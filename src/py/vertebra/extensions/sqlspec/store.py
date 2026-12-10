@@ -234,6 +234,35 @@ class SQLSpecStore:
             await driver.execute(sql, *params)
             await self._commit_async(driver)
 
+    async def set_if_absent(
+        self,
+        key: str,
+        value: str | bytes,
+        expires_in: int | float | timedelta | None = None,
+    ) -> bool:
+        """Atomically insert or replace an expired key-value entry, returning True when claimed.
+
+        Args:
+            key: Logical key within the table.
+            value: String or byte payload to store.
+            expires_in: Optional positive TTL duration in seconds or as a ``timedelta``.
+
+        Returns:
+            True if the key was absent or expired and the value was stored, False otherwise.
+        """
+        payload = value_to_bytes(value)
+        now = datetime.now(UTC)
+        expires_at = self._encode_expires_at(calculate_expires_at(expires_in, now))
+        if not self._is_async:
+            return await anyio.to_thread.run_sync(self._set_if_absent_sync, key, payload, expires_at, now)
+        statements = self._set_if_absent_queries(key, payload, expires_at, now)
+        async with self._config.provide_session(**self._write_session_kwargs()) as driver:
+            result: Any = None
+            for sql, params in statements:
+                result = await driver.execute(sql, *params)
+            await self._commit_async(driver)
+        return _extract_row_count(result) > 0
+
     async def delete(self, key: str) -> None:
         """Delete the entry associated with ``key`` if present."""
         if not self._is_async:
@@ -471,6 +500,102 @@ class SQLSpecStore:
             (key, value, encoded_expires_at),
         )
 
+    def _set_if_absent_queries(
+        self,
+        key: str,
+        value: bytes,
+        encoded_expires_at: Any,
+        now: datetime,
+    ) -> tuple[tuple[str, tuple[Any, ...]], ...]:
+        """Build dialect-specific atomic insert-if-absent-or-expired SQL statement sequences."""
+        table = self._table_name
+        if self._dialect == "sqlite":
+            return (
+                (
+                    (
+                        f'INSERT INTO {table} AS target ("key", value, expires_at) VALUES (?, ?, ?) '
+                        'ON CONFLICT("key") DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at '
+                        "WHERE target.expires_at IS NOT NULL AND target.expires_at <= ?"
+                    ),
+                    (key, value, encoded_expires_at, now.timestamp()),
+                ),
+            )
+        if self._dialect == "postgres":
+            return (
+                (
+                    (
+                        f"INSERT INTO {table} AS target (key, value, expires_at) VALUES ($1, $2, $3) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at "
+                        "WHERE target.expires_at IS NOT NULL AND target.expires_at <= $4"
+                    ),
+                    (key, value, encoded_expires_at, now),
+                ),
+            )
+        if self._dialect == "oracle":
+            return (
+                (
+                    (
+                        f"MERGE INTO {table} target "
+                        "USING (SELECT :key AS key, :value AS value, :expires_at AS expires_at, :now AS now_ts FROM DUAL) src "
+                        "ON (target.key = src.key) "
+                        "WHEN MATCHED THEN UPDATE SET target.value = src.value, target.expires_at = src.expires_at "
+                        "WHERE target.expires_at IS NOT NULL AND target.expires_at <= src.now_ts "
+                        "WHEN NOT MATCHED THEN INSERT (key, value, expires_at) VALUES (src.key, src.value, src.expires_at)"
+                    ),
+                    ({"key": key, "value": value, "expires_at": encoded_expires_at, "now": now},),
+                ),
+            )
+        if self._dialect == "spanner":
+            return (
+                (
+                    (
+                        f"MERGE INTO {table} AS target "
+                        "USING (SELECT @key AS key, @value AS value, @expires_at AS expires_at, @now AS now_ts) AS source "
+                        "ON target.key = source.key "
+                        "WHEN MATCHED AND target.expires_at IS NOT NULL AND target.expires_at <= source.now_ts THEN "
+                        "UPDATE SET value = source.value, expires_at = source.expires_at "
+                        "WHEN NOT MATCHED THEN INSERT (key, value, expires_at) "
+                        "VALUES (source.key, source.value, source.expires_at)"
+                    ),
+                    ({"key": key, "value": value, "expires_at": encoded_expires_at, "now": now.isoformat()},),
+                ),
+            )
+        if self._dialect == "spangres":
+            return (
+                (
+                    f"DELETE FROM {table} WHERE key = @key AND expires_at IS NOT NULL AND expires_at <= @now",
+                    ({"key": key, "now": now.isoformat()},),
+                ),
+                (
+                    (
+                        f"INSERT INTO {table} (key, value, expires_at) VALUES (@key, @value, @expires_at) "
+                        "ON CONFLICT (key) DO NOTHING"
+                    ),
+                    ({"key": key, "value": value, "expires_at": encoded_expires_at},),
+                ),
+            )
+        if self._dialect == "mysql":
+            return (
+                (
+                    f"DELETE FROM {table} WHERE `key` = ? AND expires_at IS NOT NULL AND expires_at <= ?",
+                    (key, now.replace(tzinfo=None)),
+                ),
+                (
+                    f"INSERT IGNORE INTO {table} (`key`, value, expires_at) VALUES (?, ?, ?)",
+                    (key, value, encoded_expires_at),
+                ),
+            )
+        return (
+            (
+                (
+                    f'INSERT INTO {table} AS target ("key", value, expires_at) VALUES (?, ?, ?) '
+                    'ON CONFLICT ("key") DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at '
+                    "WHERE target.expires_at IS NOT NULL AND target.expires_at <= ?"
+                ),
+                (key, value, encoded_expires_at, now),
+            ),
+        )
+
     def _delete_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
         table = self._table_name
         if self._dialect == "postgres":
@@ -597,6 +722,15 @@ class SQLSpecStore:
         with self._config.provide_session(**self._write_session_kwargs()) as driver:
             driver.execute(sql, *params)
             self._commit_sync(driver)
+
+    def _set_if_absent_sync(self, key: str, payload: bytes, expires_at: Any, now: datetime) -> bool:
+        statements = self._set_if_absent_queries(key, payload, expires_at, now)
+        with self._config.provide_session(**self._write_session_kwargs()) as driver:
+            result: Any = None
+            for sql, params in statements:
+                result = driver.execute(sql, *params)
+            self._commit_sync(driver)
+        return _extract_row_count(result) > 0
 
     def _delete_sync(self, key: str) -> None:
         sql, params = self._delete_query(key)

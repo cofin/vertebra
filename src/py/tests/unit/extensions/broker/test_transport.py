@@ -1,4 +1,4 @@
-"""Tests for SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncSHMSessionBroker, and DBRPC wire frames."""
+"""Tests for SyncBrokerTransport, AsyncBrokerTransport, SyncSessionBroker, and DBRPC wire frames."""
 
 from __future__ import annotations
 
@@ -25,25 +25,25 @@ from vertebra._vertebra import (
     StatementCache,
     stable_hash64,
 )
-from vertebra.extensions.alchemy.broker import AsyncSHMSessionBroker, SyncSHMSessionBroker
+from vertebra.extensions.alchemy.broker import AsyncSessionBroker, SyncSessionBroker
 from vertebra.extensions.broker import (
     DBRPC_HEADER_SIZE,
     DBRPC_VERSION,
     AsyncBrokerStream,
+    AsyncBrokerTransport,
     AsyncConnectionLease,
-    AsyncSHMBrokerTransport,
     BrokerAttachError,
     BrokerConfig,
     BrokerEngineDiscovery,
     BrokerMetrics,
     BrokerPlugin,
-    DbRpcHeader,
-    DbRpcOp,
-    DbRpcRequest,
-    DbRpcResponse,
+    DBRPCHeader,
+    DBRPCOp,
+    DBRPCRequest,
+    DBRPCResponse,
     LeaseQuarantinedError,
     PoolMetrics,
-    SyncSHMBrokerTransport,
+    SyncBrokerTransport,
 )
 from vertebra.extensions.broker import transport as broker_transport_mod
 from vertebra.extensions.broker.dbrpc import (
@@ -64,7 +64,7 @@ if TYPE_CHECKING:
 def test_shm_broker_transport_sync_lifecycle() -> None:
     """Verify synchronous SHM transport acquire, release, and statement caching."""
     cfg = BrokerConfig(pool_size=2, max_overflow=1)
-    transport = SyncSHMBrokerTransport(cfg)
+    transport = SyncBrokerTransport(cfg)
 
     l1 = transport.acquire(worker_id=101, bind_key="test")
     assert l1.worker_id == 101
@@ -99,10 +99,10 @@ def test_shm_broker_transport_sync_lifecycle() -> None:
 
 @pytest.mark.anyio
 async def test_shm_broker_transport_async_and_cache() -> None:
-    """Verify SHMBrokerTransport async acquire, release, and prepared statement caching."""
+    """Verify BrokerTransport async acquire, release, and prepared statement caching."""
     name = unique_shm_name("trans")
     cfg = BrokerConfig(pool_size=3, max_overflow=1, shm_name=name)
-    transport = AsyncSHMBrokerTransport(cfg)
+    transport = AsyncBrokerTransport(cfg)
 
     lease = await transport.acquire(worker_id=os.getpid(), bind_key="app")
     assert lease.worker_id == os.getpid()
@@ -133,11 +133,11 @@ async def test_shm_broker_transport_async_and_cache() -> None:
 
 
 def test_shm_session_broker_checkout_checkin() -> None:
-    """Verify SHMSessionBroker checkout and checkin hook lifecycle."""
+    """Verify SessionBroker checkout and checkin hook lifecycle."""
     name = unique_shm_name("sess")
     cfg = BrokerConfig(pool_size=2, max_overflow=1, shm_name=name)
-    transport = SyncSHMBrokerTransport(cfg)
-    session_broker = SyncSHMSessionBroker(transport=transport)
+    transport = SyncBrokerTransport(cfg)
+    session_broker = SyncSessionBroker(transport=transport)
 
     class FakeConn:
         pass
@@ -157,7 +157,7 @@ def test_broker_plugin_zpages_integration() -> None:
     cfg = BrokerConfig(pool_size=5, max_overflow=2)
     plugin = BrokerPlugin(config=cfg, zpages=zpages, otel_recorder=otel_recorder)
     plugin.on_app_init(SimpleNamespace(state={}, dependencies={}))
-    assert isinstance(plugin.transport, SyncSHMBrokerTransport)
+    assert isinstance(plugin.transport, SyncBrokerTransport)
 
     lease = plugin.transport.acquire(worker_id=1, bind_key="test")
     sample = plugin.snapshot_metrics()
@@ -290,8 +290,8 @@ def test_broker_plugin_host_framework_attribute_state_and_zpages() -> None:
     ],
 )
 def test_broker_dialect_tags_cover_all_nine_sql_dialects(dialect: str) -> None:
-    """Verify SyncSHMBrokerTransport._DIALECT_TAGS maps all 9 SQL dialects and aliases to distinct tags 1..9."""
-    tags = SyncSHMBrokerTransport._DIALECT_TAGS
+    """Verify SyncBrokerTransport._DIALECT_TAGS maps all 9 SQL dialects and aliases to distinct tags 1..9."""
+    tags = SyncBrokerTransport._DIALECT_TAGS
     assert tags["postgresql"] == 1
     assert tags["postgres"] == 1
     assert tags["mysql"] == 2
@@ -305,7 +305,7 @@ def test_broker_dialect_tags_cover_all_nine_sql_dialects(dialect: str) -> None:
     assert tags["spanner"] == 8
     assert tags["spangres"] == 9
 
-    transport = SyncSHMBrokerTransport(BrokerConfig())
+    transport = SyncBrokerTransport(BrokerConfig())
     sql = "SELECT * FROM events WHERE tenant_id = :tenant_id"
     compiled_count = 0
 
@@ -330,9 +330,9 @@ def test_broker_dialect_tags_cover_all_nine_sql_dialects(dialect: str) -> None:
 
 @pytest.mark.anyio
 async def test_async_shm_session_broker_int_transport_and_sync_checkout_checkin() -> None:
-    """Verify AsyncSHMSessionBroker async lifecycle, InterfaceError on sync hooks, and SyncSHMSessionBroker checkout/checkin."""
-    broker = AsyncSHMSessionBroker(2)
-    assert isinstance(broker.transport, AsyncSHMBrokerTransport)
+    """Verify AsyncSessionBroker async lifecycle, InterfaceError on sync hooks, and SyncSessionBroker checkout/checkin."""
+    broker = AsyncSessionBroker(2)
+    assert isinstance(broker.transport, AsyncBrokerTransport)
     assert broker.capacity == 2
 
     assert await broker.acquire() is True
@@ -364,8 +364,8 @@ async def test_async_shm_session_broker_int_transport_and_sync_checkout_checkin(
     assert broker.in_use == 0
     assert broker.transport.metrics().active_leases == 0
 
-    shm_async = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
-    async_session_broker = AsyncSHMSessionBroker(transport=shm_async, capacity=1)
+    shm_async = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    async_session_broker = AsyncSessionBroker(transport=shm_async, capacity=1)
 
     class FakeConn:
         pass
@@ -382,8 +382,8 @@ async def test_async_shm_session_broker_int_transport_and_sync_checkout_checkin(
     runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert runtime_warnings == []
 
-    shm_sync = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
-    sync_session_broker = SyncSHMSessionBroker(transport=shm_sync, capacity=1)
+    shm_sync = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    sync_session_broker = SyncSessionBroker(transport=shm_sync, capacity=1)
     sync_session_broker.on_checkout(conn)
     assert shm_sync.metrics().active_leases == 1
     assert sync_session_broker.in_use == 1
@@ -394,8 +394,8 @@ async def test_async_shm_session_broker_int_transport_and_sync_checkout_checkin(
 
 
 def test_sync_shm_session_broker_multithreaded_contention() -> None:
-    """Verify SyncSHMSessionBroker wakes contended threads cleanly via shared-memory transport."""
-    broker = SyncSHMSessionBroker(capacity=1)
+    """Verify SyncSessionBroker wakes contended threads cleanly via shared-memory transport."""
+    broker = SyncSessionBroker(capacity=1)
     assert broker.acquire(timeout=1.0) is True
     assert broker.in_use == 1
 
@@ -467,24 +467,24 @@ def test_stable_hash64_cross_process_pythonhashseed_and_statement_cache() -> Non
         sc_owner.unlink()
 
 
-@pytest.mark.parametrize("op", list(DbRpcOp))
-def test_dbrpc_roundtrip_all_ops(op: DbRpcOp) -> None:
-    """Verify DbRpcHeader, DbRpcRequest, and DbRpcResponse round-trip cleanly across all ops."""
-    req = DbRpcRequest(
+@pytest.mark.parametrize("op", list(DBRPCOp))
+def test_dbrpc_roundtrip_all_ops(op: DBRPCOp) -> None:
+    """Verify DBRPCHeader, DBRPCRequest, and DBRPCResponse round-trip cleanly across all ops."""
+    req = DBRPCRequest(
         version=DBRPC_VERSION,
         op=int(op),
         request_id=100 + int(op),
         lease_slot=2,
         lease_generation=7,
-        sql="SELECT 1" if op is DbRpcOp.EXECUTE else None,
-        params=(1, "alpha") if op is DbRpcOp.EXECUTE else None,
-        savepoint="sp1" if op is DbRpcOp.SAVEPOINT else None,
-        chunk_rows=64 if op is DbRpcOp.FETCH_CHUNK else 0,
+        sql="SELECT 1" if op is DBRPCOp.EXECUTE else None,
+        params=(1, "alpha") if op is DBRPCOp.EXECUTE else None,
+        savepoint="sp1" if op is DBRPCOp.SAVEPOINT else None,
+        chunk_rows=64 if op is DBRPCOp.FETCH_CHUNK else 0,
     )
     raw = encode_dbrpc_request(req)
     assert len(raw) > DBRPC_HEADER_SIZE
     hdr, decoded = decode_dbrpc_request(raw)
-    assert hdr == DbRpcHeader(
+    assert hdr == DBRPCHeader(
         version=DBRPC_VERSION,
         op=int(op),
         request_id=req.request_id,
@@ -493,7 +493,7 @@ def test_dbrpc_roundtrip_all_ops(op: DbRpcOp) -> None:
     )
     assert decoded == req
 
-    resp = DbRpcResponse(
+    resp = DBRPCResponse(
         request_id=req.request_id,
         status=0,
         rowcount=1,
@@ -512,9 +512,9 @@ def test_dbrpc_roundtrip_all_ops(op: DbRpcOp) -> None:
     ],
 )
 def test_dbrpc_rejects_malformed_headers(bad_header: bytes) -> None:
-    """Verify DbRpcHeader.decode rejects truncated buffers, version mismatches, and invalid ops."""
+    """Verify DBRPCHeader.decode rejects truncated buffers, version mismatches, and invalid ops."""
     with pytest.raises(ValueError):
-        DbRpcHeader.decode(bad_header)
+        DBRPCHeader.decode(bad_header)
 
 
 @pytest.mark.parametrize("bind_key", [None, "writer", "default"])
@@ -522,7 +522,7 @@ def test_dbrpc_rejects_malformed_headers(bad_header: bytes) -> None:
 async def test_deterministic_bind_keys_and_partitions(bind_key: str | None) -> None:
     """Verify bind_key=None uses 0 and partition exhaustion raises BrokerAttachError."""
     expected_hash = 0 if bind_key is None else stable_hash64(bind_key)
-    sync_t = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    sync_t = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     lease = sync_t.acquire(bind_key=bind_key)
     active = sync_t._native.active_leases_for_worker(os.getpid())
     assert len(active) == 1
@@ -533,12 +533,12 @@ async def test_deterministic_bind_keys_and_partitions(bind_key: str | None) -> N
     assert raw_grant.bind_key_hash == expected_hash
     assert sync_t._native.release(raw_grant.slot_index, raw_grant.generation) is True
 
-    async_t = AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    async_t = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     async_lease = await async_t.acquire(bind_key=bind_key)
     assert async_t._bind_key_hash(bind_key) == expected_hash
     await async_lease.release()
 
-    part_t = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    part_t = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     for idx in range(64):
         part_t.register_partition(f"pool-{idx}", pool_size=1, max_overflow=0)
     with pytest.raises(BrokerAttachError):
@@ -558,7 +558,7 @@ def test_broker_config_repr_redacts_secrets(secret: bytes | str) -> None:
 
 def test_session_pinning_transaction_lifecycle_and_two_partition_pool_metrics() -> None:
     """Verify session/tx affinity pinning and two-partition PoolMetrics summing to BrokerMetrics."""
-    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=50))
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=50))
     part_a = transport.register_partition("pool_a", pool_size=2, max_overflow=0)
     part_b = transport.register_partition("pool_b", pool_size=2, max_overflow=0)
 
@@ -599,7 +599,7 @@ def test_stream_dbrpc_vtbarrow_and_cancel_quarantine() -> None:
     """Verify stream_dbrpc delivers DuckDB VTBARROW results and quarantines leases on cancel."""
     BrokerEngineDiscovery.register_installed()
 
-    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
     pool_id = BrokerEngineRegistry.open_pool(6, ":memory:", 2)
     try:
         lease_arrow = transport.acquire(worker_id=78001)
@@ -622,8 +622,8 @@ def test_stream_dbrpc_vtbarrow_and_cancel_quarantine() -> None:
             6,
             pool_id,
             chunk_source=[
-                DbRpcResponse(request_id=1, status=0, rows=((1,),)),
-                DbRpcResponse(request_id=1, status=0, rows=((2,),)),
+                DBRPCResponse(request_id=1, status=0, rows=((1,),)),
+                DBRPCResponse(request_id=1, status=0, rows=((2,),)),
             ],
             lease=lease_cancel,
             on_cancel=lambda: cancel_called.append(True),
@@ -648,12 +648,12 @@ def test_stream_dbrpc_vtbarrow_and_cancel_quarantine() -> None:
 
 def test_execute_dbrpc_and_rollback_raise_and_quarantine_on_nonzero_status(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify non-zero DBRPC statuses raise BrokerAttachError before altering transaction state."""
-    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     lease = transport.acquire(worker_id=79001)
     transport.begin_transaction(lease)
 
     fail_raw = encode_dbrpc_response(
-        DbRpcResponse(
+        DBRPCResponse(
             request_id=1,
             status=1,
             error_class="DatabaseError",
@@ -663,7 +663,7 @@ def test_execute_dbrpc_and_rollback_raise_and_quarantine_on_nonzero_status(monke
     monkeypatch.setattr(broker_transport_mod, "BrokerEngineRegistry", SimpleNamespace(execute=lambda *_args: fail_raw))
 
     with pytest.raises(BrokerAttachError, match="simulated rollback failure"):
-        transport.execute_dbrpc(6, 1, DbRpcOp.EXECUTE, sql="SELECT 1", lease=lease)
+        transport.execute_dbrpc(6, 1, DBRPCOp.EXECUTE, sql="SELECT 1", lease=lease)
 
     with pytest.raises(BrokerAttachError, match="simulated rollback failure"):
         transport.commit_transaction(lease, dialect_tag=6, engine_pool_id=1)
@@ -688,8 +688,8 @@ async def test_lease_release_preserves_state_on_failure_and_retries(
 ) -> None:
     """Verify SyncConnectionLease and AsyncConnectionLease keep _released False on failure until retry succeeds."""
     transport_cls: dict[Literal["sync", "async"], type[Any]] = {
-        "sync": SyncSHMBrokerTransport,
-        "async": AsyncSHMBrokerTransport,
+        "sync": SyncBrokerTransport,
+        "async": AsyncBrokerTransport,
     }
     worker_ids: dict[Literal["sync", "async"], int] = {"sync": 81001, "async": 81002}
     transport = transport_cls[mode](BrokerConfig(pool_size=1, max_overflow=0))
@@ -726,7 +726,7 @@ async def test_async_lease_release_sync_preserves_state_on_failure_and_retries(
     exc_cls: type[Exception],
 ) -> None:
     """Verify AsyncConnectionLease.release_sync keeps _released False on failure until retry succeeds."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     lease = await transport.acquire(worker_id=81003)
     original_release_impl = transport._release_impl
     attempts = 0
@@ -755,7 +755,7 @@ async def test_async_lease_release_sync_preserves_state_on_failure_and_retries(
 @pytest.mark.anyio
 async def test_async_lease_release_sync_uses_native_path() -> None:
     """Verify release_sync runs synchronously on SHM transport without warnings and is idempotent."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     lease = await transport.acquire(worker_id=81004)
     assert isinstance(lease, AsyncConnectionLease)
 
@@ -780,20 +780,20 @@ def test_broker_config_millisecond_timeouts_and_rejected_aliases() -> None:
     assert custom_cfg.acquire_timeout_ms == 250
     assert custom_cfg.lease_ttl_ms == 1500
 
-    transport = SyncSHMBrokerTransport(custom_cfg)
+    transport = SyncBrokerTransport(custom_cfg)
     assert transport.config.acquire_timeout_ms == 250
     assert transport.config.lease_ttl_ms == 1500
 
 
 @pytest.mark.anyio
 async def test_async_broker_stream_multi_frame_order_and_idempotent_aclose() -> None:
-    """Verify AsyncSHMBrokerTransport.stream_dbrpc returns AsyncBrokerStream with ordered iteration and idempotent aclose."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
+    """Verify AsyncBrokerTransport.stream_dbrpc returns AsyncBrokerStream with ordered iteration and idempotent aclose."""
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
     lease = await transport.acquire(worker_id=82001)
     try:
-        frame_1 = encode_dbrpc_response(DbRpcResponse(request_id=10, status=0, rowcount=1, rows=((1, "a"),)))
-        frame_2 = encode_dbrpc_response(DbRpcResponse(request_id=10, status=0, rowcount=1, rows=((2, "b"),)))
-        frame_3 = DbRpcResponse(request_id=10, status=0, rowcount=1, rows=((3, "c"),))
+        frame_1 = encode_dbrpc_response(DBRPCResponse(request_id=10, status=0, rowcount=1, rows=((1, "a"),)))
+        frame_2 = encode_dbrpc_response(DBRPCResponse(request_id=10, status=0, rowcount=1, rows=((2, "b"),)))
+        frame_3 = DBRPCResponse(request_id=10, status=0, rowcount=1, rows=((3, "c"),))
 
         stream = transport.stream_dbrpc(
             6,
@@ -879,7 +879,7 @@ async def test_async_broker_stream_multi_frame_order_and_idempotent_aclose() -> 
 )
 async def test_broker_streams_raise_data_error_on_malformed_dbrpc_frames(corrupt_frame: bytes) -> None:
     """Verify both SyncBrokerStream and AsyncBrokerStream fail closed with DataError on malformed DBRPC frames."""
-    sync_transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    sync_transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     sync_stream = sync_transport.stream_dbrpc(6, None, chunk_source=[corrupt_frame])
     try:
         with pytest.raises(DataError):
@@ -888,7 +888,7 @@ async def test_broker_streams_raise_data_error_on_malformed_dbrpc_frames(corrupt
         sync_stream.close()
         sync_transport.close()
 
-    async_transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    async_transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     async_stream = async_transport.stream_dbrpc(6, None, chunk_source=[corrupt_frame])
     try:
         with pytest.raises(DataError):
@@ -900,9 +900,9 @@ async def test_broker_streams_raise_data_error_on_malformed_dbrpc_frames(corrupt
 
 @pytest.mark.parametrize("method_name", ["acquire_sync", "release_sync", "quarantine_sync", "close_sync"])
 def test_async_shm_broker_transport_removes_sync_methods(method_name: str) -> None:
-    """Verify AsyncSHMBrokerTransport exposes no public *_sync methods."""
-    assert hasattr(AsyncSHMBrokerTransport, method_name) is False
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    """Verify AsyncBrokerTransport exposes no public *_sync methods."""
+    assert hasattr(AsyncBrokerTransport, method_name) is False
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     assert hasattr(transport, method_name) is False
 
 
@@ -911,7 +911,7 @@ async def test_async_shm_broker_transport_offloads_shm_ops_and_pins_sessions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify pinned session APIs and SyncPool offloading do not block an active event-loop heartbeat task."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
     try:
         pinned = await transport.pin_session("sess-async", bind_key="sess-async")
         assert await transport.get_pinned_session("sess-async") is pinned
@@ -979,7 +979,7 @@ async def test_broker_plugin_and_zpages_plugin_order_independent_composition(bro
 
     assert app.dependency_context is not None
     assert app.dependency_context.solve_sync(BrokerConfig) is broker_plugin.config
-    assert app.dependency_context.solve_sync(SyncSHMBrokerTransport) is broker_plugin.transport
+    assert app.dependency_context.solve_sync(SyncBrokerTransport) is broker_plugin.transport
     assert app.dependency_context.solve_sync(ZPagesRegistry) is zpages_plugin.registry
 
     lease = broker_plugin.transport.acquire(worker_id=91001, partition=broker_plugin.partition_id)

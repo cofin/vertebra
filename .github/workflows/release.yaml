@@ -159,7 +159,7 @@ jobs:
           - name: db2
             path: src/rs/vertebra-db2
             module: vertebra._db2
-            exports: SyncDb2Client AsyncDb2Client SyncDb2Pool AsyncDb2Pool
+            exports: SyncDB2Client AsyncDB2Client SyncDB2Pool AsyncDB2Pool
           - name: duckdb
             path: src/rs/vertebra-duckdb
             module: vertebra._duckdb
@@ -410,7 +410,7 @@ jobs:
                   "SyncDatabricksCursor",
                   "AsyncDatabricksCursor",
               ),
-              "db2": ("SyncDb2Client", "AsyncDb2Client", "SyncDb2Pool", "AsyncDb2Pool"),
+              "db2": ("SyncDB2Client", "AsyncDB2Client", "SyncDB2Pool", "AsyncDB2Pool"),
               "duckdb": ("SyncDuckDBClient", "AsyncDuckDBClient"),
               "mongodb": (
                   "SyncMongoDBClient",
@@ -498,7 +498,7 @@ jobs:
           assert not hasattr(_vertebra, "Bundler")
           assert not hasattr(_vertebra, "SyncBigQueryClient")
           assert not hasattr(_vertebra, "SyncDatabricksClient")
-          assert not hasattr(_vertebra, "SyncDb2Client")
+          assert not hasattr(_vertebra, "SyncDB2Client")
           assert not hasattr(_vertebra, "SyncDuckDBClient")
           assert not hasattr(_vertebra, "SyncMongoDBClient")
           assert not hasattr(_vertebra, "SyncMSSQLClient")

@@ -90,18 +90,6 @@ impl<'r, 's> UpstreamRowStream<'r, 's> {
         }
     }
 
-    /// Wrap an active [`justybase_db2::Db2RowReader`] with explicit column metadata.
-    pub fn with_columns(
-        reader: &'r mut justybase_db2::Db2RowReader<'s>,
-        columns: Vec<Db2ColumnMeta>,
-    ) -> Self {
-        Self {
-            columns,
-            reader,
-            pending_first_row: None,
-        }
-    }
-
     /// Wrap an active [`justybase_db2::Db2RowReader`], inferring fallback column metadata from the
     /// first row only when the DRDA server omitted `SQLDARD` (as in synthetic replay fixtures).
     pub async fn open(reader: &'r mut justybase_db2::Db2RowReader<'s>) -> Result<Self, Db2Error> {

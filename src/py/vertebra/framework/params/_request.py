@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 import re
 import types
 from types import MappingProxyType
@@ -19,7 +20,7 @@ from vertebra.framework.params._markers import (
     _constraint_signature,
     _parse_msgspec_error,
 )
-from vertebra.utils.serializers import ZeroCopyCodecRegistry
+from vertebra.utils.serializers import TypeCodecRegistry
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
     from vertebra._vertebra import Request
     from vertebra.framework.params._declaration import ParamDeclaration
     from vertebra.framework.params._markers import ParameterKwarg, ParamKey
-    from vertebra.utils.serializers import TypeAdapterPlan
+    from vertebra.utils.serializers import TypeCodecPlan
 
 __all__ = (
     "RequestParams",
@@ -35,6 +36,7 @@ __all__ = (
 )
 
 _EMPTY_MAPPING: Final[Mapping[str, Any]] = MappingProxyType({})
+_DIRECT_HEADER_LOOKUP_LIMIT: Final[int] = 4
 
 
 class RequestParams:
@@ -78,7 +80,7 @@ class RequestParams:
         field_names_by_key: Mapping[ParamKey, str],
         validation_struct: type[msgspec.Struct] | None,
         body_declaration: ParamDeclaration | None,
-        body_plan: TypeAdapterPlan | None,
+        body_plan: TypeCodecPlan | None,
     ) -> None:
         """Initialize the precompiled parameter extraction and validation plan."""
         self.declarations = declarations
@@ -170,16 +172,17 @@ class RequestParams:
         header_decls = self._header_decls
         if header_decls:
             headers = request.headers
-            if len(header_decls) == 1:
-                wire_name, key, field_name, decl = header_decls[0]
-                header_val = headers.get(wire_name)
-                if header_val is not None:
-                    if field_name is None:
-                        result[key] = header_val
-                    elif raw is not None:
-                        raw[field_name] = header_val
-                elif field_name is None:
-                    result[key] = _resolve_missing_skip_validation(decl)
+            if len(header_decls) <= _DIRECT_HEADER_LOOKUP_LIMIT:
+                for wire_name, key, field_name, decl in header_decls:
+                    values = headers.get_all(wire_name)
+                    if values:
+                        header_val = values[-1]
+                        if field_name is None:
+                            result[key] = header_val
+                        elif raw is not None:
+                            raw[field_name] = header_val
+                    elif field_name is None:
+                        result[key] = _resolve_missing_skip_validation(decl)
             else:
                 _assign_map(header_decls, headers.as_dict(), raw, result)
 
@@ -201,6 +204,117 @@ class RequestParams:
 
         return result
 
+    def compile_positional_extractor(
+        self,
+        param_keys: tuple[ParamKey, ...],
+    ) -> Callable[[Request, Mapping[str, Any]], tuple[Any, ...]] | None:
+        """Compile a positional tuple extractor when all route parameters are validated via ``validation_struct``."""
+        validation_struct = self.validation_struct
+        if (
+            not param_keys
+            or validation_struct is None
+            or self.body_declaration is not None
+            or len(self.field_names_by_key) != len(self.canonical_declarations)
+        ):
+            return None
+
+        field_names_by_key = self.field_names_by_key
+        ordered_field_names: list[str] = []
+        for param_key in param_keys:
+            field_name = field_names_by_key.get(param_key)
+            if field_name is None:
+                return None
+            ordered_field_names.append(field_name)
+
+        is_single = len(ordered_field_names) == 1
+        field0 = ordered_field_names[0]
+        getter: Callable[[Any], tuple[Any, ...]] = operator.attrgetter(*ordered_field_names)
+
+        path_fields = tuple(
+            (wire_name, field_name) for wire_name, _, field_name, _ in self._path_decls if field_name is not None
+        )
+        query_multi_fields = tuple(
+            (wire_name, field_name, is_seq)
+            for wire_name, _, field_name, _, is_seq in self._query_multi_decls
+            if field_name is not None
+        )
+        query_fields = tuple(
+            (wire_name, field_name) for wire_name, _, field_name, _ in self._query_decls if field_name is not None
+        )
+        header_fields = tuple(
+            (wire_name, field_name) for wire_name, _, field_name, _ in self._header_decls if field_name is not None
+        )
+        cookie_fields = tuple(
+            (wire_name, field_name) for wire_name, _, field_name, _ in self._cookie_decls if field_name is not None
+        )
+        use_direct_headers = len(header_fields) <= _DIRECT_HEADER_LOOKUP_LIMIT
+        field_keys_by_name = self._field_keys_by_name
+        convert = msgspec.convert
+        validation_error = msgspec.ValidationError
+
+        def _extract_positional(
+            request: Request,
+            path_map: Mapping[str, Any] = _EMPTY_MAPPING,
+        ) -> tuple[Any, ...]:
+            raw: dict[str, Any] = {}
+
+            if path_fields:
+                resolved_path: Mapping[str, Any] = path_map or request.path_params
+                for wire_name, field_name in path_fields:
+                    val = resolved_path.get(wire_name, _MISSING)
+                    if val is not _MISSING:
+                        raw[field_name] = val
+
+            if query_multi_fields:
+                raw_query = request.query
+                if raw_query:
+                    query_multi = _parse_query_multi_dict(raw_query)
+                    for wire_name, field_name, is_seq in query_multi_fields:
+                        values = query_multi.get(wire_name)
+                        if values is not None:
+                            raw[field_name] = values if is_seq else values[-1]
+            elif query_fields:
+                raw_query = request.query
+                if raw_query:
+                    query_dict = _parse_query_dict(raw_query)
+                    for wire_name, field_name in query_fields:
+                        val = query_dict.get(wire_name, _MISSING)
+                        if val is not _MISSING:
+                            raw[field_name] = val
+
+            if header_fields:
+                headers = request.headers
+                if use_direct_headers:
+                    for wire_name, field_name in header_fields:
+                        values = headers.get_all(wire_name)
+                        if values:
+                            raw[field_name] = values[-1]
+                else:
+                    header_dict = headers.as_dict()
+                    for wire_name, field_name in header_fields:
+                        val = header_dict.get(wire_name, _MISSING)
+                        if val is not _MISSING:
+                            raw[field_name] = val
+
+            if cookie_fields:
+                cookies = _extract_cookies(request)
+                if cookies:
+                    for wire_name, field_name in cookie_fields:
+                        val = cookies.get(wire_name, _MISSING)
+                        if val is not _MISSING:
+                            raw[field_name] = val
+
+            try:
+                validated_obj = convert(raw, type=validation_struct, strict=False)
+            except validation_error as exc:
+                raise _build_param_validation_error(exc, field_keys_by_name) from exc
+
+            if is_single:
+                return (getattr(validated_obj, field0),)
+            return getter(validated_obj)
+
+        return _extract_positional
+
     def bind_consumer_kwargs(
         self,
         validated: Mapping[ParamKey, Any],
@@ -217,7 +331,7 @@ class RequestParams:
         return kwargs
 
     def _decode_body(self, request: Request) -> Any:
-        """Decode and validate the request body using the precompiled ZeroCopyCodecRegistry plan."""
+        """Decode and validate the request body using the precompiled TypeCodecRegistry plan."""
         decl = self.body_declaration
         plan = self._body_plan
         if decl is None:
@@ -290,16 +404,16 @@ def compile_request_params(
     field_names_by_key: dict[ParamKey, str] = {}
     struct_fields: list[tuple[Any, ...]] = []
     body_declaration: ParamDeclaration | None = None
-    body_plan: TypeAdapterPlan | None = None
+    body_plan: TypeCodecPlan | None = None
 
     for idx, decl in enumerate(canonical_decls):
         if decl.location == "body":
             body_declaration = decl
             if decl.annotation is RawBody or decl.annotation in _RAW_BUFFER_TYPES:
-                body_plan = ZeroCopyCodecRegistry.compile(bytes)
+                body_plan = TypeCodecRegistry.compile(bytes)
             else:
                 target_type = Any if decl.skip_validation else decl.annotation
-                body_plan = ZeroCopyCodecRegistry.compile(target_type)
+                body_plan = TypeCodecRegistry.compile(target_type)
             continue
 
         if decl.skip_validation:

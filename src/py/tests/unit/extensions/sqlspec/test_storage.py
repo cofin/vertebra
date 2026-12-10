@@ -1,4 +1,4 @@
-"""Unit tests for SQLSpec ObjectStoreProtocol storage, Arrow streaming pipelines, and FastPath responses."""
+"""Unit tests for SQLSpec ObjectStoreProtocol storage, Arrow streaming pipelines, and DirectRouteDispatcher responses."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ from vertebra.extensions.sqlspec.storage import ObjectStoreBackend as SQLSpecObj
 from vertebra.extensions.starlette.fastpath import CompiledRoute as StarletteCompiledRoute
 from vertebra.extensions.starlette.fastpath import dispatch_handler_direct as dispatch_starlette_direct
 from vertebra.server._fastpath import ARROW_STREAM_MEDIA_TYPE, serialize_fastpath_special_result
-from vertebra.server._fastpath_core import DirectPlan
+from vertebra.server._fastpath_core import CompiledHandlerPlan
 from vertebra.server._responses import _coerce_response
 from vertebra.storage import (
     AsyncGcpTokenCache,
@@ -1758,7 +1758,7 @@ def test_sqlspec_storage_registry_custom_backend_and_live_instance_alias(tmp_pat
 
 @pytest.mark.anyio
 async def test_fastpath_zero_copy_arrow_cursor_and_streaming_storage() -> None:
-    """Verify FastPath zero-copy ArrowCursor and StreamingStorageResponse across all framework adapters."""
+    """Verify DirectRouteDispatcher zero-copy ArrowCursor and StreamingStorageResponse across all framework adapters."""
     ipc_payload = b"ARROW1\x00\x00test-arrow-ipc-payload"
     cursor = ArrowCursor(
         ipc_payload,
@@ -1828,7 +1828,7 @@ async def test_fastpath_zero_copy_arrow_cursor_and_streaming_storage() -> None:
     assert store_tuple[0] == 206
     assert store_tuple[2] == b"0123"
 
-    ls_plan = DirectPlan(
+    ls_plan = CompiledHandlerPlan(
         fn=lambda: cursor,
         is_async=False,
         status_code=200,

@@ -8,14 +8,14 @@ from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.extensions.litestar.mcp.a2a import LitestarA2AMount
-    from vertebra.extensions.litestar.mcp.accelerator import JSONRPCFrameAccelerator
+    from vertebra.extensions.litestar.mcp.accelerator import JSONRPCFrameClassifier
     from vertebra.extensions.litestar.mcp.card import WellKnownAgentCardOffload
     from vertebra.extensions.litestar.mcp.plugin import create_mcp_plugin
     from vertebra.extensions.litestar.mcp.skills import ObjectStoreSkillSource
     from vertebra.extensions.litestar.mcp.tasks import create_shm_mcp_task_config
 
 __all__ = (
-    "JSONRPCFrameAccelerator",
+    "JSONRPCFrameClassifier",
     "LitestarA2AMount",
     "ObjectStoreSkillSource",
     "WellKnownAgentCardOffload",
@@ -24,7 +24,7 @@ __all__ = (
 )
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
-    "JSONRPCFrameAccelerator": ("vertebra.extensions.litestar.mcp.accelerator", "JSONRPCFrameAccelerator"),
+    "JSONRPCFrameClassifier": ("vertebra.extensions.litestar.mcp.accelerator", "JSONRPCFrameClassifier"),
     "LitestarA2AMount": ("vertebra.extensions.litestar.mcp.a2a", "LitestarA2AMount"),
     "ObjectStoreSkillSource": ("vertebra.extensions.litestar.mcp.skills", "ObjectStoreSkillSource"),
     "WellKnownAgentCardOffload": ("vertebra.extensions.litestar.mcp.card", "WellKnownAgentCardOffload"),

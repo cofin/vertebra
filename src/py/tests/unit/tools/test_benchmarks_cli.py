@@ -20,7 +20,7 @@ from tools.benchmarks.micro import (
 from tools.benchmarks.targets import _ft_run
 
 from vertebra._vertebra import submit_batch_raw
-from vertebra.extensions.starlette.fastpath import FastPath as StarletteFastPath
+from vertebra.extensions.starlette.fastpath import DirectRouteDispatcher as StarletteDirectRouteDispatcher
 from vertebra.server import _dispatch, _responses
 
 
@@ -36,7 +36,7 @@ def test_ft_run_missing_binary_raises_file_not_found(monkeypatch: pytest.MonkeyP
 
 def test_micro_benchmarks_emit_expected_keys() -> None:
     """Verify run_all_micro_benchmarks executes and populates all required metrics."""
-    with patch("tools.benchmarks.micro.measure_import_time_ms", return_value=12.5):
+    with patch("tools.benchmarks.micro.measure_import_statement_ms", return_value=12.5) as mock_measure:
         suite = run_all_micro_benchmarks(iterations=5)
 
     expected_samples = {
@@ -65,8 +65,16 @@ def test_micro_benchmarks_emit_expected_keys() -> None:
         assert sample.p99_ns >= sample.median_ns
         assert sample.ops_per_sec > 0
 
-    assert "import_vertebra_ms" in suite.import_ms
-    assert "import_vertebra_framework_ms" in suite.import_ms
+    assert suite.import_ms == {
+        "import_vertebra_ms": 12.5,
+        "import_vertebra_framework_ms": 12.5,
+        "import_vertebra_app_ms": 12.5,
+    }
+    assert [call.args[0] for call in mock_measure.call_args_list] == [
+        "import vertebra",
+        "import vertebra.framework",
+        "from vertebra import Vertebra, get",
+    ]
 
 
 def test_baseline_check_fails_on_3pct_throughput_drop_or_5pct_p99_increase() -> None:
@@ -215,14 +223,14 @@ def test_cache_memory_and_broker_lease_benchmarks() -> None:
 def test_host_fastpath_dispatch_returns_response_tuple(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify host_fastpath_dispatch returns (status, headers, body) tuples rather than None."""
     outcomes: list[Any] = []
-    real_dispatch = StarletteFastPath.dispatch
+    real_dispatch = StarletteDirectRouteDispatcher.dispatch
 
-    async def spy_dispatch(self: StarletteFastPath, *args: Any, **kwargs: Any) -> Any:
+    async def spy_dispatch(self: StarletteDirectRouteDispatcher, *args: Any, **kwargs: Any) -> Any:
         outcome = await real_dispatch(self, *args, **kwargs)
         outcomes.append(outcome)
         return outcome
 
-    monkeypatch.setattr(StarletteFastPath, "dispatch", spy_dispatch)
+    monkeypatch.setattr(StarletteDirectRouteDispatcher, "dispatch", spy_dispatch)
     sample = benchmark_host_fastpath_dispatch(iterations=1)
 
     assert sample.name == "host_fastpath_dispatch"

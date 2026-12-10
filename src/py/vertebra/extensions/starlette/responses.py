@@ -1,4 +1,4 @@
-"""MsgspecJSONResponse lazily subclassing ``starlette.responses.JSONResponse``."""
+"""JSONResponse lazily subclassing ``starlette.responses.JSONResponse``."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ from vertebra.utils.serializers import encode_json_bytes
 if TYPE_CHECKING:
     from starlette.responses import JSONResponse as _StarletteJSONResponse
 
-__all__ = ("MsgspecJSONResponse",)
+__all__ = ("JSONResponse",)
 
 
-class _MsgspecJSONResponseImpl:
+class _JSONResponseImpl:
     """Starlette ``JSONResponse`` subclass rendering payloads directly via ``encode_json_bytes``."""
 
     def render(self, content: Any) -> bytes:
@@ -28,15 +28,15 @@ class _MsgspecJSONResponseImpl:
 
 if TYPE_CHECKING:
 
-    class MsgspecJSONResponse(_MsgspecJSONResponseImpl, _StarletteJSONResponse):
+    class JSONResponse(_JSONResponseImpl, _StarletteJSONResponse):
         """Starlette ``JSONResponse`` subclass rendering payloads directly via ``encode_json_bytes``."""
 
 
 __getattr__, __dir__ = make_host_binder(
     __name__,
     {
-        "MsgspecJSONResponse": HostBindingSpec(
-            impl_cls=_MsgspecJSONResponseImpl,
+        "JSONResponse": HostBindingSpec(
+            impl_cls=_JSONResponseImpl,
             host_module="starlette.responses",
             host_attr="JSONResponse",
             package="starlette",

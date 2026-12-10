@@ -20,20 +20,20 @@ __all__ = [
     "TaskAwaitable",
     "assemble_gcs_iam_v4_url",
     "build_gcs_v4_canonical_request",
-    "py_chunk_r2_uniform_parts",
-    "py_sign_aws_sigv4_headers",
-    "py_sign_azure_sas_url",
-    "py_sign_gcs_v4_iam_url",
-    "py_sign_gcs_v4_iam_url_async",
-    "py_sign_hmac_url",
-    "py_sign_oci_cavage_headers",
-    "py_sign_s3_v4_url",
-    "py_verify_azure_sas_url",
-    "py_verify_gcs_v4_url",
-    "py_verify_hmac_url",
-    "py_verify_oci_par_url",
-    "py_verify_s3_v4_url",
+    "chunk_r2_uniform_parts",
+    "sign_aws_sigv4_headers",
+    "sign_azure_sas_url",
+    "sign_gcs_v4_iam_url",
+    "sign_gcs_v4_iam_url_async",
+    "sign_hmac_url",
+    "sign_oci_cavage_headers",
     "sign_oci_par_url",
+    "sign_s3_v4_url",
+    "verify_azure_sas_url",
+    "verify_gcs_v4_url",
+    "verify_hmac_url",
+    "verify_oci_par_url",
+    "verify_s3_v4_url",
 ]
 
 @final
@@ -311,20 +311,20 @@ class AsyncObjectStore:
         prefix: str | None = None,
     ) -> TaskAwaitable: ...
 
-def py_sign_hmac_url(
+def sign_hmac_url(
     base_url: str,
     secret: str,
     method: str,
     expires_in_secs: int = 3600,
     timestamp: int | None = None,
 ) -> str: ...
-def py_verify_hmac_url(
+def verify_hmac_url(
     signed_url: str,
     secret: str,
     method: str,
     timestamp: int,
 ) -> bool: ...
-def py_sign_s3_v4_url(
+def sign_s3_v4_url(
     bucket: str,
     region: str,
     access_key_id: str,
@@ -336,7 +336,7 @@ def py_sign_s3_v4_url(
     endpoint: str | None = None,
     virtual_hosted_style: bool = False,
 ) -> str: ...
-def py_verify_s3_v4_url(
+def verify_s3_v4_url(
     bucket: str,
     region: str,
     access_key_id: str,
@@ -347,7 +347,7 @@ def py_verify_s3_v4_url(
     endpoint: str | None = None,
     virtual_hosted_style: bool = False,
 ) -> bool: ...
-def py_sign_gcs_v4_iam_url(
+def sign_gcs_v4_iam_url(
     bucket: str,
     service_account_email: str,
     method: str,
@@ -360,7 +360,7 @@ def py_sign_gcs_v4_iam_url(
     endpoint: str | None = None,
     token_cache_capsule: object | None = None,
 ) -> str: ...
-def py_sign_gcs_v4_iam_url_async(
+def sign_gcs_v4_iam_url_async(
     bucket: str,
     service_account_email: str,
     method: str,
@@ -373,7 +373,7 @@ def py_sign_gcs_v4_iam_url_async(
     endpoint: str | None = None,
     token_cache_capsule: object | None = None,
 ) -> TaskAwaitable: ...
-def py_sign_oci_cavage_headers(
+def sign_oci_cavage_headers(
     tenancy_ocid: str,
     user_ocid: str,
     fingerprint: str,
@@ -384,7 +384,7 @@ def py_sign_oci_cavage_headers(
     content_type: str | None = None,
     timestamp: int | None = None,
 ) -> dict[str, str]: ...
-def py_sign_azure_sas_url(
+def sign_azure_sas_url(
     account: str,
     container: str,
     access_key: str,
@@ -394,7 +394,7 @@ def py_sign_azure_sas_url(
     timestamp: int | None = None,
     endpoint: str | None = None,
 ) -> str: ...
-def py_verify_gcs_v4_url(
+def verify_gcs_v4_url(
     bucket: str,
     service_account_email: str,
     method: str,
@@ -405,7 +405,7 @@ def py_verify_gcs_v4_url(
     secret_access_key: str | None = None,
     endpoint: str | None = None,
 ) -> bool: ...
-def py_verify_azure_sas_url(
+def verify_azure_sas_url(
     account: str,
     container: str,
     access_key: str,
@@ -414,7 +414,7 @@ def py_verify_azure_sas_url(
     timestamp: int | None = None,
     endpoint: str | None = None,
 ) -> bool: ...
-def py_verify_oci_par_url(
+def verify_oci_par_url(
     bucket: str,
     namespace: str,
     region: str,
@@ -425,11 +425,11 @@ def py_verify_oci_par_url(
     timestamp: int | None = None,
     endpoint: str | None = None,
 ) -> bool: ...
-def py_chunk_r2_uniform_parts(
+def chunk_r2_uniform_parts(
     data: Buffer | bytes,
     part_size: int = 8388608,
 ) -> list[StorageBuffer]: ...
-def py_sign_aws_sigv4_headers(
+def sign_aws_sigv4_headers(
     service: str,
     region: str,
     access_key_id: str,

@@ -1218,6 +1218,39 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[
     specs = tuple(
         (segment.name, _param_converter(segment.param_type)) for segment in segments if isinstance(segment, ParamSpec)
     )
+    all_plain_str = all(convert is None for _, convert in specs)
+    if all_plain_str and len(specs) == 1:
+        name0 = specs[0][0]
+
+        def extract_single_str(request: Request) -> dict[str, Any]:
+            matched = request.path_params
+            if matched and name0 in matched:
+                return matched
+            try:
+                return _extract_params_from_segments(segments, request.path)
+            except ValueError as exc:
+                raise NotFoundException(detail="Not Found") from exc
+
+        return extract_single_str
+
+    if all_plain_str and len(specs) > 1:
+        names = tuple(name for name, _ in specs)
+        spec_count = len(names)
+
+        def extract_multi_str(request: Request) -> dict[str, Any]:
+            matched = request.path_params
+            if matched and len(matched) >= spec_count:
+                for name in names:
+                    if name not in matched:
+                        break
+                else:
+                    return matched
+            try:
+                return _extract_params_from_segments(segments, request.path)
+            except ValueError as exc:
+                raise NotFoundException(detail="Not Found") from exc
+
+        return extract_multi_str
 
     def extract(request: Request) -> dict[str, Any]:
         matched = request.path_params

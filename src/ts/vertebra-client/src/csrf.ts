@@ -179,9 +179,75 @@ function isSingleSlashRelative(raw: string): boolean {
   return stripped.startsWith("/") && !stripped.startsWith("//") && !stripped.startsWith("/\\");
 }
 
+function isUrlLike(value: unknown): value is URL {
+  if (typeof URL !== "undefined" && value instanceof URL) {
+    return true;
+  }
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  if (Object.prototype.toString.call(value) !== "[object URL]") {
+    return false;
+  }
+  const candidate = value as { href?: unknown; protocol?: unknown };
+  return typeof candidate.href === "string" && typeof candidate.protocol === "string";
+}
+
+function isRequestLike(value: unknown): value is Request {
+  if (typeof Request !== "undefined" && value instanceof Request) {
+    return true;
+  }
+  if (typeof value !== "object" || value === null || isUrlLike(value)) {
+    return false;
+  }
+  const candidate = value as { url?: unknown; method?: unknown };
+  return typeof candidate.url === "string" && typeof candidate.method === "string" && "headers" in value;
+}
+
+function copyHeaders(source: unknown): Headers {
+  if (source === undefined || source === null) {
+    return new Headers();
+  }
+  if (typeof Headers !== "undefined" && source instanceof Headers) {
+    return new Headers(source);
+  }
+  if (Array.isArray(source)) {
+    return new Headers(source as [string, string][]);
+  }
+  if (typeof source === "object") {
+    const headersLike = source as {
+      forEach?: (cb: (value: string, key: string) => void) => void;
+      entries?: () => Iterable<[string, string]>;
+    };
+    if (typeof headersLike.forEach === "function") {
+      const copied = new Headers();
+      headersLike.forEach((value, key) => {
+        copied.append(key, value);
+      });
+      return copied;
+    }
+    if (typeof headersLike.entries === "function") {
+      const copied = new Headers();
+      for (const [key, value] of headersLike.entries()) {
+        copied.append(key, value);
+      }
+      return copied;
+    }
+    return new Headers(source as Record<string, string>);
+  }
+  return new Headers();
+}
+
 function parseTargetUrl(target: string | URL, resolvedCurrentOrigin: string | null): URL | null {
-  if (target instanceof URL) {
+  if (typeof URL !== "undefined" && target instanceof URL) {
     return target;
+  }
+  if (isUrlLike(target)) {
+    try {
+      return new URL(target.href);
+    } catch {
+      return null;
+    }
   }
   try {
     return resolvedCurrentOrigin !== null ? new URL(target, resolvedCurrentOrigin) : new URL(target);
@@ -257,7 +323,7 @@ function resolveRequestTargetAndMethod(
   input: RequestInfo | URL,
   methodOverride?: string,
 ): { readonly target: string | URL; readonly method: string } {
-  if (typeof Request !== "undefined" && input instanceof Request) {
+  if (isRequestLike(input)) {
     return {
       target: input.url,
       method: (methodOverride ?? input.method ?? "GET").toUpperCase(),
@@ -271,12 +337,139 @@ function resolveRequestTargetAndMethod(
 
 function resolveInitialHeaders(input: RequestInfo | URL, initHeaders?: HeadersInit): Headers {
   if (initHeaders !== undefined) {
-    return new Headers(initHeaders);
+    return copyHeaders(initHeaders);
   }
-  if (typeof Request !== "undefined" && input instanceof Request) {
-    return new Headers(input.headers);
+  if (isRequestLike(input)) {
+    return copyHeaders(input.headers);
   }
   return new Headers();
+}
+
+type NativeAbortSignalCtor = abstract new (...args: never[]) => unknown;
+let cachedNativeSignalCtor: NativeAbortSignalCtor | null | undefined;
+
+function isNativeAbortSignal(signal: AbortSignal): boolean {
+  if (typeof Request === "undefined") {
+    return true;
+  }
+  if (cachedNativeSignalCtor === undefined) {
+    try {
+      const probe = new Request("http://localhost");
+      const ctor = probe.signal?.constructor;
+      cachedNativeSignalCtor = typeof ctor === "function" ? (ctor as NativeAbortSignalCtor) : null;
+    } catch {
+      cachedNativeSignalCtor = null;
+    }
+  }
+  return cachedNativeSignalCtor === null ? true : signal instanceof cachedNativeSignalCtor;
+}
+
+async function raceFetchWithAbort(promise: Promise<Response>, signal: AbortSignal): Promise<Response> {
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    throw signal.reason ?? new Error("The operation was aborted");
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      reject(signal.reason ?? new Error("The operation was aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+async function extractForeignRequestBody(input: Request, method: string): Promise<BodyInit | undefined> {
+  if (method === "GET" || method === "HEAD") {
+    return undefined;
+  }
+  const rawBody: unknown = (input as { body?: unknown }).body;
+  if (typeof rawBody === "string") {
+    return rawBody;
+  }
+  if (rawBody instanceof ArrayBuffer || ArrayBuffer.isView(rawBody)) {
+    return rawBody as BodyInit;
+  }
+  if (Object.prototype.toString.call(rawBody) === "[object ArrayBuffer]") {
+    return new Uint8Array(rawBody as ArrayBuffer);
+  }
+  if (rawBody !== null && typeof input.arrayBuffer === "function") {
+    const buffer = await input.arrayBuffer();
+    if (buffer.byteLength === 0) {
+      return undefined;
+    }
+    return buffer instanceof ArrayBuffer ? buffer : new Uint8Array(buffer);
+  }
+  return undefined;
+}
+
+async function normalizeForeignRequest(
+  input: Request,
+  method: string,
+  requestInit: RequestInit,
+): Promise<{ readonly target: string; readonly init: RequestInit }> {
+  const normalizedInit: RequestInit = {
+    ...requestInit,
+    method: requestInit.method ?? input.method,
+    headers: requestInit.headers !== undefined ? copyHeaders(requestInit.headers) : copyHeaders(input.headers),
+  };
+  if (normalizedInit.signal === undefined && "signal" in input && input.signal !== undefined && input.signal !== null) {
+    normalizedInit.signal = input.signal;
+  }
+  if (normalizedInit.body === undefined) {
+    const body = await extractForeignRequestBody(input, method);
+    if (body !== undefined) {
+      normalizedInit.body = body;
+    }
+  }
+  return { target: input.url, init: normalizedInit };
+}
+
+async function invokeNativeFetch(
+  fetchImpl: typeof globalThis.fetch,
+  input: RequestInfo | URL,
+  method: string,
+  requestInit: RequestInit,
+  omitInitWhenUnmodified: boolean,
+): Promise<Response> {
+  const initialSignal = requestInit.signal;
+  if (
+    initialSignal !== undefined &&
+    initialSignal !== null &&
+    !isNativeAbortSignal(initialSignal) &&
+    initialSignal.aborted
+  ) {
+    throw initialSignal.reason ?? new Error("The operation was aborted");
+  }
+
+  let targetInput: RequestInfo | URL = input;
+  let forwardedInit: RequestInit = requestInit;
+  const isForeignRequest = isRequestLike(input) && !(typeof Request !== "undefined" && input instanceof Request);
+
+  if (isForeignRequest) {
+    const normalized = await normalizeForeignRequest(input, method, requestInit);
+    targetInput = normalized.target;
+    forwardedInit = normalized.init;
+  } else if (isUrlLike(input) && !(typeof URL !== "undefined" && input instanceof URL)) {
+    targetInput = input.href;
+  }
+
+  const activeSignal = forwardedInit.signal;
+  if (activeSignal !== undefined && activeSignal !== null && !isNativeAbortSignal(activeSignal)) {
+    if (activeSignal.aborted) {
+      throw activeSignal.reason ?? new Error("The operation was aborted");
+    }
+    const { signal: _omitted, ...initWithoutSignal } = forwardedInit;
+    return raceFetchWithAbort(fetchImpl(targetInput, initWithoutSignal), activeSignal);
+  }
+
+  return omitInitWhenUnmodified && !isForeignRequest ? fetchImpl(targetInput) : fetchImpl(targetInput, forwardedInit);
 }
 
 /**
@@ -319,7 +512,11 @@ export async function csrfFetch(input: RequestInfo | URL, init?: CsrfRequestInit
     }
   }
 
-  return init === undefined && !injectedHeader ? fetchImpl(input) : fetchImpl(input, requestInit);
+  if (fetchImpl !== globalThis.fetch) {
+    return init === undefined && !injectedHeader ? fetchImpl(input) : fetchImpl(input, requestInit);
+  }
+
+  return invokeNativeFetch(fetchImpl, input, method, requestInit, init === undefined && !injectedHeader);
 }
 
 /**

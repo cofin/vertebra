@@ -11,7 +11,7 @@ from uuid import UUID
 
 import msgspec
 
-from vertebra._vertebra import ShmQueueRing
+from vertebra._vertebra import SharedQueue
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.extensions.litestar.queues._time import _ensure_utc, _parse_dt
 from vertebra.utils.module_loader import ensure_module, import_optional
@@ -39,16 +39,16 @@ if TYPE_CHECKING:
     from litestar_queues.service import QueueService
 
 __all__ = (
-    "SHMExecutionBackend",
-    "SHMQueueBackend",
-    "SHMQueueBackendConfig",
+    "SharedExecutionBackend",
+    "SharedQueueBackend",
+    "SharedQueueBackendConfig",
 )
 
 _MIN_DATETIME = datetime(1, 1, 1, tzinfo=UTC)
 _VALID_STATUSES: frozenset[str] = frozenset(
     {"pending", "scheduled", "running", "completed", "failed", "cancelled", "expired"}
 )
-_SHM_QUEUE_SLOTS: tuple[str, ...] = (
+_SHARED_QUEUE_SLOTS: tuple[str, ...] = (
     "_adaptive_clamping",
     "_capacity",
     "_control_epoch",
@@ -62,10 +62,10 @@ _SHM_QUEUE_SLOTS: tuple[str, ...] = (
     "_slot_bytes",
     "_terminal_ttl",
 )
-_SHM_EXEC_SLOTS: tuple[str, ...] = ("_warm_contexts",)
+_SHARED_EXEC_SLOTS: tuple[str, ...] = ("_warm_contexts",)
 
 
-class SHMQueueBackendConfig(msgspec.Struct, frozen=True):
+class SharedQueueBackendConfig(msgspec.Struct, frozen=True):
     """Configuration for vertebra_shm queue backend."""
 
     backend_name: ClassVar[str] = "vertebra_shm"
@@ -73,7 +73,7 @@ class SHMQueueBackendConfig(msgspec.Struct, frozen=True):
     """POSIX shared-memory segment name used for cross-worker queues and wakeups."""
 
     ring_name: str | None = None
-    """Optional alias overriding segment_name for the underlying ShmQueueRing."""
+    """Optional alias overriding segment_name for the underlying SharedQueue."""
 
     min_wakeup_timeout: float = 0.005
     """Minimum adaptive wakeup interval in seconds."""
@@ -88,14 +88,14 @@ class SHMQueueBackendConfig(msgspec.Struct, frozen=True):
     """Optional retention duration for completed or failed task records."""
 
     capacity: int = 4096
-    """Slot capacity of the underlying ShmQueueRing."""
+    """Slot capacity of the underlying SharedQueue."""
 
     slot_bytes: int = 8192
     """Maximum encoded payload size in bytes per ring/record slot."""
 
-    def create_backend(self, config: QueueConfig | None = None) -> SHMQueueBackend:
-        """Create a configured SHMQueueBackend instance."""
-        backend_cls = cast("type[SHMQueueBackend]", __getattr__("SHMQueueBackend"))
+    def create_backend(self, config: QueueConfig | None = None) -> SharedQueueBackend:
+        """Create a configured SharedQueueBackend instance."""
+        backend_cls = cast("type[SharedQueueBackend]", __getattr__("SharedQueueBackend"))
         resolved_name = self.ring_name if self.ring_name is not None else self.segment_name
         return backend_cls(
             config=config,
@@ -111,14 +111,14 @@ class SHMQueueBackendConfig(msgspec.Struct, frozen=True):
         )
 
 
-class _SHMQueueBackendImpl:
-    """Shared-memory BaseQueueBackend implementation backed by Rust ShmQueueRing."""
+class _SharedQueueBackendImpl:
+    """Shared-memory BaseQueueBackend implementation backed by Rust SharedQueue."""
 
     def __init__(
         self,
         config: QueueConfig | None = None,
         *,
-        backend_config: SHMQueueBackendConfig | None = None,
+        backend_config: SharedQueueBackendConfig | None = None,
         min_wakeup_timeout: float = 0.005,
         max_wakeup_timeout: float = 30.0,
         adaptive_clamping: bool = True,
@@ -152,7 +152,7 @@ class _SHMQueueBackendImpl:
         self._notification_event = asyncio.Event()
         self._control_event = asyncio.Event()
         self._control_epoch = 0
-        self._ring: ShmQueueRing | None = ShmQueueRing(
+        self._ring: SharedQueue | None = SharedQueue(
             self._segment_name,
             capacity=self._capacity,
             slot_bytes=self._slot_bytes,
@@ -184,10 +184,10 @@ class _SHMQueueBackendImpl:
         return self._terminal_ttl
 
     @property
-    def ring(self) -> ShmQueueRing:
-        """Active ShmQueueRing instance, reopening if closed."""
+    def ring(self) -> SharedQueue:
+        """Active SharedQueue instance, reopening if closed."""
         if self._ring is None:
-            self._ring = ShmQueueRing(
+            self._ring = SharedQueue(
                 self._segment_name,
                 capacity=self._capacity,
                 slot_bytes=self._slot_bytes,
@@ -1399,7 +1399,7 @@ class _SHMQueueBackendImpl:
         return None
 
 
-class _SHMExecutionBackendImpl:
+class _SharedExecutionBackendImpl:
     """Vertebra shared-memory execution backend with zero-cold-start execution."""
 
     def __init__(self) -> None:
@@ -1570,30 +1570,30 @@ def _register_shm_queue_backend(cls: type[Any]) -> None:
 
 if TYPE_CHECKING:
 
-    class SHMQueueBackend(_SHMQueueBackendImpl, _BaseQueueBackend):
+    class SharedQueueBackend(_SharedQueueBackendImpl, _BaseQueueBackend):
         """Vertebra shared-memory queue backend with adaptive wakeup clamping."""
 
-    class SHMExecutionBackend(_SHMExecutionBackendImpl, _BaseExecutionBackend):
+    class SharedExecutionBackend(_SharedExecutionBackendImpl, _BaseExecutionBackend):
         """Vertebra shared-memory execution backend with zero-cold-start execution."""
 
 
 __getattr__, __dir__ = make_host_binder(
     __name__,
     {
-        "SHMQueueBackend": HostBindingSpec(
-            impl_cls=_SHMQueueBackendImpl,
+        "SharedQueueBackend": HostBindingSpec(
+            impl_cls=_SharedQueueBackendImpl,
             host_module="litestar_queues.backends.base",
             host_attr="BaseQueueBackend",
             package="litestar-queues",
-            slots=_SHM_QUEUE_SLOTS,
+            slots=_SHARED_QUEUE_SLOTS,
             post_bind=_register_shm_queue_backend,
         ),
-        "SHMExecutionBackend": HostBindingSpec(
-            impl_cls=_SHMExecutionBackendImpl,
+        "SharedExecutionBackend": HostBindingSpec(
+            impl_cls=_SharedExecutionBackendImpl,
             host_module="litestar_queues.execution.base",
             host_attr="BaseExecutionBackend",
             package="litestar-queues",
-            slots=_SHM_EXEC_SLOTS,
+            slots=_SHARED_EXEC_SLOTS,
         ),
     },
     exports=__all__,
@@ -1601,4 +1601,4 @@ __getattr__, __dir__ = make_host_binder(
 
 
 if import_optional("litestar_queues") is not None:
-    __getattr__("SHMQueueBackend")
+    __getattr__("SharedQueueBackend")

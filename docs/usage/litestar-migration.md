@@ -198,7 +198,7 @@ app = Vertebra(route_handlers=[search, echo], dependencies={"repo": get_repo})
 ## Middleware, Sessions, Stores, and Telemetry
 
 Vertebra runs built-in transport middleware natively (`vertebra-http`)
-with Python `TestClient` fallback, and supports native Python middleware chains
+with Python `SyncTestClient` fallback, and supports native Python middleware chains
 on `Vertebra`, `Router`, `Controller`, and individual routes via `middleware=`
 and `MiddlewareProtocol`:
 
@@ -251,7 +251,7 @@ from `vertebra.framework.stores` (neither imports `litestar` or `advanced_alchem
 | Litestar Ecosystem | Native Vertebra Equivalent | Import Path |
 | --- | --- | --- |
 | `litestar-security` | `SecurityPlugin`, `SecureController`, `PublicController`, `CurrentUser[T]`, `Principal[T]`, `AuthorizationSnapshot` | `vertebra.framework.security` |
-| `advanced-alchemy` | `AlchemyPlugin`, `AlchemyAsyncConfig`, `AlchemySyncConfig`, `vtb db` CLI | `vertebra.extensions.alchemy` |
+| `advanced-alchemy` | `AlchemyPlugin`, `AsyncAlchemyConfig`, `SyncAlchemyConfig`, `vtb db` CLI | `vertebra.extensions.alchemy` |
 | `litestar-queues` / `litestar-saq` | `QueuePlugin`, `@task`, `BackgroundResponse`, `vtb queues` CLI | `vertebra.framework.queues` |
 | `litestar-email` | `EmailPlugin` | `vertebra.framework.email` |
 | `litestar-htmx` | `HTMXPlugin`, `HTMXRequest`, `HTMXResponse` | `vertebra.framework.htmx` |
@@ -264,7 +264,7 @@ from `vertebra.framework.stores` (neither imports `litestar` or `advanced_alchem
 ## Testing and Async JSON/YAML Fixtures
 
 Replace `litestar.testing.TestClient` and `AsyncTestClient` with
-`vertebra.testing.TestClient` and `AsyncTestClient`, and replace Litestar or
+`vertebra.testing.SyncTestClient` and `AsyncTestClient`, and replace Litestar or
 Advanced Alchemy fixture helpers with `open_fixture_sync`, `open_fixture_async`,
 `load_fixture`, and `load_fixture_async` from `vertebra.testing`:
 
@@ -275,7 +275,7 @@ import pytest
 from vertebra import Vertebra, get
 from vertebra.testing import (
     AsyncTestClient,
-    TestClient,
+    SyncTestClient,
     load_fixture_async,
     open_fixture_async,
 )
@@ -304,7 +304,7 @@ async def test_app_and_fixtures(fixtures_dir: Path) -> None:
 ```
 
 See [Testing](testing.md) for lifespan hooks, cookie jars, SSE streaming, and
-synchronous `TestClient` usage.
+synchronous `SyncTestClient` usage.
 
 ## Behavioral Differences and Remaining Gaps
 

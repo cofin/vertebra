@@ -20,6 +20,8 @@ from advanced_alchemy.types.file_object import FileObject, StoredObject
 from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, delete, insert, select, text, update
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.dialects import registry
+from sqlalchemy.dialects.mssql.base import MSExecutionContext as _BaseMSExecutionContext
+from sqlalchemy.dialects.oracle.base import OracleExecutionContext as _BaseOracleExecutionContext
 from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -71,9 +73,9 @@ from vertebra.extensions.alchemy import (
     create_async_alchemy_config,
     create_sync_alchemy_config,
 )
-from vertebra.extensions.broker.transport import BrokerConfig, SyncSHMBrokerTransport
+from vertebra.extensions.broker.transport import BrokerConfig, SyncBrokerTransport
 from vertebra.extensions.sqlalchemy import (
-    MsgspecJSON,
+    StructuredJSON,
     SyncMySQLDialect,
     SyncOracleDialect,
     SyncPostgreSQLDialect,
@@ -81,8 +83,8 @@ from vertebra.extensions.sqlalchemy import (
     Vector,
 )
 from vertebra.extensions.sqlalchemy.async_adapter import (
-    AsyncAdapt_vertebra_connection,
-    SQLAlchemyAsyncDBAPI,
+    AsyncSQLAlchemyDBAPI,
+    SQLAlchemyAsyncConnection,
 )
 from vertebra.extensions.sqlalchemy.dialects import (
     ALL_DIALECT_SCHEMES,
@@ -94,7 +96,8 @@ from vertebra.extensions.sqlalchemy.dialects import (
     NullPool,
     SyncMSSQLDialect,
 )
-from vertebra.extensions.sqlalchemy.dialects.mssql import MSExecutionContext_vtb
+from vertebra.extensions.sqlalchemy.dialects.mssql import MSSQLExecutionContext
+from vertebra.extensions.sqlalchemy.dialects.oracle import OracleExecutionContext
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import (
@@ -395,7 +398,7 @@ def test_postgres_vtb_dialect_dbapi_and_compiler_features() -> None:
     assert conn.closed is True
 
     vec = Vector(768)
-    mjson = MsgspecJSON()
+    mjson = StructuredJSON()
     pg_dialect = cast("Any", SyncPostgreSQLDialect)()
     assert pg_dialect.type_descriptor(vec) is vec
     assert pg_dialect.type_descriptor(mjson) is mjson
@@ -457,7 +460,7 @@ def test_alchemy_config_injects_broker_connect_args_only_for_vtb_urls(
     vtb_url: str,
 ) -> None:
     """Verify standard SQLAlchemy dialects exclude Vertebra-specific connect_args while +vtb dialects inject them."""
-    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     factory = create_async_alchemy_config if is_async else create_sync_alchemy_config
     try:
         plain_cfg = factory(plain_url, broker=transport)
@@ -493,8 +496,8 @@ def test_sqlalchemy_and_alchemy_extensions_import_without_sqlspec(module_name: s
         f"importlib.import_module({module_name!r}); "
         "from vertebra.extensions.alchemy import create_sync_alchemy_config; "
         "from vertebra.extensions.sqlalchemy.pool import SyncBrokerPool; "
-        "from vertebra.extensions.broker import BrokerConfig, SyncSHMBrokerTransport; "
-        "t = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0)); "
+        "from vertebra.extensions.broker import BrokerConfig, SyncBrokerTransport; "
+        "t = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0)); "
         "cfg = create_sync_alchemy_config('sqlite+vtb:///:memory:', broker=t); "
         "p = SyncBrokerPool(broker=t, url='sqlite+vtb:///%3Amemory%3A'); "
         "p.dispose(); t.close(); "
@@ -1096,7 +1099,7 @@ def test_sqlite_get_pool_class_broker_routes_to_bound_broker_pool(
     tmp_path: Path,
 ) -> None:
     """Verify SQLite ?broker=true returns a bound SyncBrokerPool / AsyncBrokerPool from DatabaseRegistry."""
-    fake_broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    fake_broker = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     db_path = tmp_path / "brokered.db"
     try:
         monkeypatch.setattr(DatabaseRegistry, "default_broker", classmethod(lambda cls: fake_broker))
@@ -1137,8 +1140,8 @@ async def test_sqlite_do_ping_leaves_no_open_transaction() -> None:
     async_dialect = cast("Any", AsyncSQLiteDialect)()
     async_driver = AsyncSQLiteDriver()
     async_raw_conn = AsyncDBAPIConnection(driver=async_driver, autocommit=False, share_pool=False)
-    async_dbapi = SQLAlchemyAsyncDBAPI(dialect="sqlite")
-    adapted = AsyncAdapt_vertebra_connection(async_dbapi, cast("Any", async_raw_conn))
+    async_dbapi = AsyncSQLAlchemyDBAPI(dialect="sqlite")
+    adapted = SQLAlchemyAsyncConnection(async_dbapi, cast("Any", async_raw_conn))
     try:
         assert await greenlet_spawn(async_dialect.do_ping, adapted) is True
         assert async_raw_conn.autocommit is False
@@ -1903,7 +1906,7 @@ async def test_mssql_get_server_version_info_queries_and_falls_back_to_version(
     try:
         with sync_engine.connect():
             assert sync_engine.dialect.server_version_info == expected_version
-            assert sync_engine.dialect.execution_ctx_cls is MSExecutionContext_vtb
+            assert sync_engine.dialect.execution_ctx_cls is MSSQLExecutionContext
     finally:
         sync_engine.dispose()
 
@@ -1923,7 +1926,7 @@ async def test_mssql_get_server_version_info_queries_and_falls_back_to_version(
     try:
         async with async_engine.connect():
             assert async_engine.dialect.server_version_info == expected_version
-            assert async_engine.dialect.execution_ctx_cls is MSExecutionContext_vtb
+            assert async_engine.dialect.execution_ctx_cls is MSSQLExecutionContext
     finally:
         await async_engine.dispose()
 
@@ -2251,3 +2254,23 @@ async def test_sqlalchemy_vtb_dialects_forward_token_provider_and_ca_connect_arg
 
     with pytest.raises(InterfaceError, match="unsupported_cloud_arg"):
         sync_dbapi.connect(*sync_args, **sync_params, share_pool=False, unsupported_cloud_arg=True)
+
+
+@pytest.mark.parametrize(
+    ("dialect_cls", "expected_ctx", "base_ctx"),
+    [
+        (SyncMSSQLDialect, MSSQLExecutionContext, _BaseMSExecutionContext),
+        (AsyncMSSQLDialect, MSSQLExecutionContext, _BaseMSExecutionContext),
+        (SyncOracleDialect, OracleExecutionContext, _BaseOracleExecutionContext),
+        (AsyncOracleDialect, OracleExecutionContext, _BaseOracleExecutionContext),
+    ],
+)
+def test_execution_context_classes_inherit_upstream_without_shadowing(
+    dialect_cls: type[Any],
+    expected_ctx: type[Any],
+    base_ctx: type[Any],
+) -> None:
+    """Verify MSSQL and Oracle dialects bind renamed execution contexts subclassing upstream SQLAlchemy bases."""
+    assert dialect_cls.execution_ctx_cls is expected_ctx
+    assert expected_ctx is not base_ctx
+    assert issubclass(expected_ctx, base_ctx)

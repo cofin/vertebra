@@ -2,7 +2,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use bytes::Bytes;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyString;
@@ -313,8 +312,10 @@ impl RsgiScope {
     pub fn headers(&self, py: Python<'_>) -> PyResult<Py<Headers>> {
         self.headers_cache
             .get_or_try_init(py, || {
-                let raw = self.batch.headers_raw(self.index);
-                Py::new(py, Headers::new(Bytes::copy_from_slice(raw)))
+                Py::new(
+                    py,
+                    Headers::from_snapshot(Arc::clone(&self.batch), self.index),
+                )
             })
             .map(|h| h.clone_ref(py))
     }

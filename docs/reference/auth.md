@@ -1,6 +1,6 @@
 # Security, Identity, Passkeys & OAuth
 
-Authentication, layered policies, authorization guards, first-party sessions, CSRF, security headers, rate limiting, revocation, step-up, local accounts, TOTP MFA, API keys, WebAuthn passkeys, OAuth 2.1 / OIDC ceremonies, WebSocket connect tokens, and Apple / Android well-known association plugins in `vertebra.framework.security` and `vertebra.framework.auth`. See [DI, Security & OpenAPI](../usage/framework-features.md) and [Identity, Local Accounts, Passkeys & OAuth](../usage/native-webview-identity.md) for usage guides.
+Authentication, layered policies, authorization guards, first-party sessions, rotating refresh tokens and cookie/Bearer JWT auth, CSRF, security headers, rate limiting, revocation, step-up, local accounts, TOTP MFA, API keys, WebAuthn passkeys, OAuth 2.1 / OIDC ceremonies, WebSocket connect tokens, and Apple / Android well-known association plugins in `vertebra.framework.security` and `vertebra.framework.auth`. See [DI, Security & OpenAPI](../usage/framework-features.md) and [Identity, Local Accounts, Passkeys & OAuth](../usage/native-webview-identity.md) for usage guides.
 
 ## Security Policy, Guards, CSRF & Rate Limiting
 
@@ -125,6 +125,38 @@ Authentication, layered policies, authorization guards, first-party sessions, CS
       members: false
       summary: false
 
+## Refresh Tokens & Cookie JWT Auth
+
+::: vertebra.framework.security.refresh_tokens.RefreshTokenConfig
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.refresh_tokens.TokenCookieConfig
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.refresh_tokens.TokenPair
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.refresh_tokens.RefreshTokenService
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.refresh_tokens.TokenPairService
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
 ## Local Accounts, MFA, API Keys & OAuth Vault
 
 ::: vertebra.framework.auth.local.LocalAuthService
@@ -176,12 +208,20 @@ Authentication, layered policies, authorization guards, first-party sessions, CS
       heading_level: 4
       members: false
 
+::: vertebra.framework.auth.passkeys.PasskeySignupResult
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
 ::: vertebra.framework.auth.passkeys.PasskeyService
     options:
       heading_level: 3
       members:
         - begin_registration
         - finish_registration
+        - begin_signup
+        - finish_signup
         - begin_authentication
         - finish_authentication
 

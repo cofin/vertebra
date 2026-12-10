@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from vertebra._vertebra import (
-    StaticEmbedderCore,
+    StaticTextEmbedder,
     VectorBatchView,
     VectorCache,
     VectorView,
@@ -238,7 +238,7 @@ class FastEmbedder(Embedder):
 
 
 class StaticEmbedder(Embedder):
-    """Pure-Rust static token embedding lookup (`StaticEmbedderCore`) with `< 10 us` mean-pooling."""
+    """Pure-Rust static token embedding lookup (`StaticTextEmbedder`) with `< 10 us` mean-pooling."""
 
     def __init__(
         self,
@@ -264,7 +264,7 @@ class StaticEmbedder(Embedder):
             else:
                 nested_seq = cast("Sequence[Sequence[float]]", weights)
                 weights_2d = [[float(x) for x in row] for row in nested_seq]
-        self._core = StaticEmbedderCore(
+        self._core = StaticTextEmbedder(
             vocab=vocab_dict,
             weights=weights_2d,
             vocab_size=vocab_size,

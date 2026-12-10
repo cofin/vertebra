@@ -32,7 +32,7 @@ sources:
 # Native Outbound HTTP Client and Provider Streams
 
 <!-- truth: start -->
-- `vertebra._vertebra` exposes `AsyncHttpClient`, `SyncHttpClient`, `HttpResponse`, `HttpResponseStream`, `AwsSigV4`, `ProviderStream`, `ProviderDeltaBatch`, `ProviderStreamSummary`, and `ProviderToolCall`; `vertebra.utils.http_client` re-exports them with the `AsyncHttpRequester` and `SyncHttpRequester` protocols.
+- `vertebra._vertebra` exposes `AsyncHttpClient`, `SyncHttpClient`, `HttpResponse`, `HttpResponseStream`, `AWSSigV4`, `ProviderStream`, `ProviderDeltaBatch`, `ProviderStreamSummary`, and `ProviderToolCall`; `vertebra.utils.http_client` re-exports them with the `AsyncHttpRequester` and `SyncHttpRequester` protocols.
 - GIL-free code lives in `vertebra_core::outbound` behind the `outbound-http` feature; PyO3 classes live in `vertebra-py`.
 - Every model adapter runs on one provider stream per request and implements `BatchedModelProvider.stream_chat_batches`.
 - Pool exhaustion raises `HttpPoolTimeoutError`, which is neither `TimeoutError` nor `ConnectionError`, so `AgentRuntime` does not retry it.
@@ -90,7 +90,7 @@ Text deltas keep upstream fragment boundaries. Tool-call arguments are joined in
 
 | Condition | Python exception |
 | --- | --- |
-| Non-2xx provider status, or a mapped provider error event | `ProviderHTTPError(status)` |
+| Non-2xx provider status, or a mapped provider error event | `ProviderHttpError(status)` |
 | Protocol violation or frame bound exceeded | `ProviderStreamError` |
 | DNS, connect, TLS, reset | `HttpConnectError` (`ConnectionError`) |
 | Connect, read, or total timeout | `HttpTimeoutError` (`TimeoutError`) |

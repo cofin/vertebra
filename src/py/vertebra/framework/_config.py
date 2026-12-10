@@ -23,6 +23,7 @@ if TYPE_CHECKING:
         ProxyHeadersConfig,
     )
     from vertebra.framework.middleware._types import MiddlewareCallable
+    from vertebra.server._offload import StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = (
@@ -102,6 +103,7 @@ class AppConfig(msgspec.Struct, kw_only=True):
     on_app_init: list[Callable[[AppConfig], AppConfig]] = msgspec.field(default_factory=list)
     discovery_documents: list[Any] = msgspec.field(default_factory=list)
     on_app_ready: list[Callable[[Any], None]] = msgspec.field(default_factory=list)
+    static_mounts: list[StaticMountOffloadSpec] = msgspec.field(default_factory=list)
 
 
 _ISOLATION_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@/-]*")

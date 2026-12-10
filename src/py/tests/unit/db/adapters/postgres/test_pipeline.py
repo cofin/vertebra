@@ -41,15 +41,15 @@ from vertebra.db.adapters.postgres._async import AsyncPostgreSQLDriver
 from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.pipeline import (
-    AsyncPipelineClientProtocol,
     AsyncPostgresPipeline,
-    SyncPipelineClientProtocol,
+    AsyncPostgresPipelineClientProtocol,
     SyncPostgresPipeline,
+    SyncPostgresPipelineClientProtocol,
 )
 from vertebra.db.adapters.postgres.types import (
     PgArray,
     PgComposite,
-    PgJson,
+    PgJSON,
     PgParameter,
     PostgresColumn,
     PostgresPipelineOperation,
@@ -64,7 +64,7 @@ if TYPE_CHECKING:
 
 
 class _RecordingSyncClient:
-    """Deterministic structural double satisfying SyncPipelineClientProtocol without _postgres I/O."""
+    """Deterministic structural double satisfying SyncPostgresPipelineClientProtocol without _postgres I/O."""
 
     def __init__(self, outcomes: tuple[PostgresPipelineOutcome, ...] = ()) -> None:
         """Initialize recorded event log and canned outcomes."""
@@ -96,7 +96,7 @@ class _RecordingSyncClient:
 
 
 class _RecordingAsyncClient:
-    """Deterministic structural double satisfying AsyncPipelineClientProtocol."""
+    """Deterministic structural double satisfying AsyncPostgresPipelineClientProtocol."""
 
     def __init__(self, outcomes: tuple[PostgresPipelineOutcome, ...] = ()) -> None:
         """Initialize recorded event log and canned outcomes."""
@@ -130,7 +130,7 @@ class _RecordingAsyncClient:
 def test_pipeline_protocol_satisfaction_and_empty_batch_skips_results_call() -> None:
     """Verify runtime protocol checks, empty results() == [], and release ordering after finish."""
     client = _RecordingSyncClient()
-    assert isinstance(client, SyncPipelineClientProtocol)
+    assert isinstance(client, SyncPostgresPipelineClientProtocol)
 
     pipe = SyncPostgresPipeline(client, release=lambda: client.events.append("release"))
     assert isinstance(pipe, SyncPipeline)
@@ -168,7 +168,7 @@ def test_enqueue_deep_snapshots_nested_mutable_containers_and_projects_pgjson_nu
             status="result",
             result=PostgresQueryResult(
                 columns=dup_cols,
-                rows=((1, 9, PgJson(None), [PgJson(None), ts]),),
+                rows=((1, 9, PgJSON(None), [PgJSON(None), ts]),),
                 command_tag="SELECT 1",
                 affected_rows=1,
                 transaction_status="T",
@@ -189,7 +189,7 @@ def test_enqueue_deep_snapshots_nested_mutable_containers_and_projects_pgjson_nu
         mutable_dict,
         mutable_buf,
         mem_view,
-        PgJson(mutable_json_inner),
+        PgJSON(mutable_json_inner),
         PgArray(values=(arr_inner_list,), dimensions=(1,), lower_bounds=(1,), element_oid=17),
         PgComposite(type_oid=99001, field_names=("f",), field_oids=(17,), values=(comp_inner,)),
         PgParameter(value=bytearray(b"typed"), type_oid=17),
@@ -211,13 +211,13 @@ def test_enqueue_deep_snapshots_nested_mutable_containers_and_projects_pgjson_nu
 
     assert projected == [
         2,
-        [{"dup": 9, "payload": None, "nested_arr": [PgJson(None), ts]}],
+        [{"dup": 9, "payload": None, "nested_arr": [PgJSON(None), ts]}],
     ]
     captured = client.captured_ops[0].parameters
     assert captured[0] == {"tags": ["a", "b"]}
     assert captured[1] == b"hello"
     assert captured[2] == b"world"
-    assert captured[3] == PgJson({"nested": [1, 2]})
+    assert captured[3] == PgJSON({"nested": [1, 2]})
     assert captured[4] == PgArray(values=([b"x"],), dimensions=(1,), lower_bounds=(1,), element_oid=17)
     assert captured[5] == PgComposite(type_oid=99001, field_names=("f",), field_oids=(17,), values=(b"c",))
     assert captured[6] == PgParameter(value=b"typed", type_oid=17)
@@ -240,7 +240,7 @@ def test_caught_prepare_failure_and_cycle_rejection_force_sticky_rollback() -> N
 
     async def _async_cycle() -> None:
         ac = _RecordingAsyncClient()
-        assert isinstance(ac, AsyncPipelineClientProtocol)
+        assert isinstance(ac, AsyncPostgresPipelineClientProtocol)
         ap = AsyncPostgresPipeline(ac, release=lambda: _async_mark(ac.events, "release"))
         assert isinstance(ap, AsyncPipeline)
         with pytest.raises(ValueError, match="caller boom"):

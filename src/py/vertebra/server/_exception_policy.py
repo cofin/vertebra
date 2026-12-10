@@ -538,7 +538,7 @@ def _normalize_validation_error(
         return exc
     detail = (
         f"Validation failed for {request.method} {request.path}"
-        if request is not None and request.method and request.path
+        if request is not None and request.method and request.method != "-" and request.path and request.path != "-"
         else "Validation failed"
     )
     if isinstance(exc, ParamValidationError):

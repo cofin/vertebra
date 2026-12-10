@@ -21,7 +21,17 @@ const SHM_CACHE_HEADER_VERSION: u32 = 2;
 const SHM_CACHE_MAGIC: u32 = 0x4342_5456;
 const MAX_SHM_CACHE_CAPACITY: u32 = 1 << 20;
 const SHM_CACHE_PROBE_STEPS: usize = 16;
+const SHM_CACHE_MAX_BUSY_RETRIES: u32 = 64;
 const VAL_FLAG_ARENA: u32 = 1 << 9;
+
+#[cfg(test)]
+type BusyBackoffCallback = Box<dyn FnMut(u32)>;
+
+#[cfg(test)]
+thread_local! {
+    static BUSY_BACKOFF_HOOK: std::cell::RefCell<Option<BusyBackoffCallback>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 const _: () = assert!(SHM_CACHE_MAGIC > MAX_SHM_CACHE_CAPACITY);
 
@@ -65,7 +75,7 @@ const _: () = assert!(std::mem::size_of::<ShmCacheHeader>() == 128);
 const _: () = assert!(std::mem::align_of::<ShmCacheHeader>() == 64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ShmCacheStats {
+pub struct SharedCacheStats {
     pub capacity: u32,
     pub max_entries: u32,
     pub capacity_bytes: u64,
@@ -78,7 +88,7 @@ pub struct ShmCacheStats {
     pub arena_bytes: u64,
 }
 
-pub struct ShmCache {
+pub struct SharedCache {
     header: *mut ShmCacheHeader,
     slots: *mut ShmCacheSlot,
     capacity: usize,
@@ -102,6 +112,7 @@ enum CacheSlotSnapshot {
     Tombstone {
         seq: u64,
     },
+    Busy,
     Unreadable,
     Occupied {
         seq: u64,
@@ -116,12 +127,12 @@ enum CacheSlotSnapshot {
 
 // SAFETY: All `ShmCacheHeader`, `ShmCacheSlot`, and overflow arena words accessed after
 // initialization use atomics, and `capacity`, `max_value_bytes`, and `arena_size` are validated
-// once and stored immutably on `ShmCache`.
-unsafe impl Send for ShmCache {}
+// once and stored immutably on `SharedCache`.
+unsafe impl Send for SharedCache {}
 // SAFETY: Shared references only perform atomic operations or read immutable layout fields.
-unsafe impl Sync for ShmCache {}
+unsafe impl Sync for SharedCache {}
 
-impl ShmCache {
+impl SharedCache {
     #[inline]
     fn compute_key_hash(key: &[u8]) -> u64 {
         let mut hash = 0xcbf29ce484222325u64;
@@ -760,7 +771,7 @@ impl ShmCache {
                 if seq1 == last_odd_seq {
                     stuck_spins += 1;
                     if stuck_spins > 2048 {
-                        return CacheSlotSnapshot::Unreadable;
+                        return CacheSlotSnapshot::Busy;
                     }
                     if stuck_spins > 64 {
                         std::thread::yield_now();
@@ -846,21 +857,33 @@ impl ShmCache {
         key_bytes == expected
     }
 
-    fn select_clock_victim(&self, start_idx: usize, max_probes: usize, mask: usize) -> usize {
+    fn select_clock_victim(
+        &self,
+        start_idx: usize,
+        max_probes: usize,
+        mask: usize,
+    ) -> Option<usize> {
+        let mut fallback: Option<usize> = None;
         for _ in 0..2 {
             for step in 0..max_probes {
                 let idx = (start_idx + step) & mask;
                 let slot = self.slot(idx);
+                if (slot.seq.load(Ordering::Acquire) & 1) != 0 {
+                    continue;
+                }
+                if fallback.is_none() {
+                    fallback = Some(idx);
+                }
                 let cf = slot.clock_and_flags.load(Ordering::Relaxed);
                 if (cf & CLOCK_REF_BIT) != 0 {
                     slot.clock_and_flags
                         .fetch_and(!CLOCK_REF_BIT, Ordering::Relaxed);
                 } else {
-                    return idx;
+                    return Some(idx);
                 }
             }
         }
-        start_idx
+        fallback
     }
 
     pub fn attach_lease_table(&self, table: Arc<ShmLeaseTable>) {
@@ -1099,6 +1122,8 @@ impl ShmCache {
         let start_idx = (hash as usize) & mask;
         let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
 
+        let mut busy_retries = 0u32;
+
         for _attempt in 0..65_536 {
             if let Some(entry) = prepared
                 && !self.is_arena_entry_live(entry.ticket, value.len())
@@ -1112,6 +1137,7 @@ impl ShmCache {
             let expiry = ttl_ns.map(|ns| now.saturating_add(ns)).unwrap_or(0);
             let mut existing_match: Option<(usize, u64)> = None;
             let mut first_reusable: Option<(usize, u64)> = None;
+            let mut saw_busy = false;
 
             for step in 0..max_probes {
                 let idx = (start_idx + step) & mask;
@@ -1127,6 +1153,9 @@ impl ShmCache {
                         if first_reusable.is_none() {
                             first_reusable = Some((idx, seq));
                         }
+                    }
+                    CacheSlotSnapshot::Busy => {
+                        saw_busy = true;
                     }
                     CacheSlotSnapshot::Unreadable => {}
                     CacheSlotSnapshot::Occupied {
@@ -1151,12 +1180,30 @@ impl ShmCache {
                 }
             }
 
+            if existing_match.is_none() && saw_busy {
+                if busy_retries < SHM_CACHE_MAX_BUSY_RETRIES {
+                    busy_retries += 1;
+                    Self::backoff_busy_writer(busy_retries);
+                    continue;
+                }
+                // Treat persistently busy slots (for example, from a killed writer) as
+                // unreadable so `set` can still land in another slot in the probe window.
+            } else {
+                busy_retries = 0;
+            }
+
             let (target_idx, expected_seq, is_eviction) = if let Some((idx, seq)) = existing_match {
                 (idx, seq, false)
             } else if let Some((idx, seq)) = first_reusable {
                 (idx, seq, false)
             } else {
-                let chosen = self.select_clock_victim(start_idx, max_probes, mask);
+                let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
+                    if saw_busy && busy_retries >= SHM_CACHE_MAX_BUSY_RETRIES {
+                        return false;
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                };
                 let seq = self.slot(chosen).seq.load(Ordering::Acquire);
                 if (seq & 1) != 0 {
                     std::hint::spin_loop();
@@ -1197,6 +1244,21 @@ impl ShmCache {
         false
     }
 
+    #[inline]
+    fn backoff_busy_writer(retry: u32) {
+        #[cfg(test)]
+        BUSY_BACKOFF_HOOK.with(|hook| {
+            if let Some(cb) = hook.borrow_mut().as_mut() {
+                cb(retry);
+            }
+        });
+        if retry <= 8 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     pub fn delete(&self, key: &[u8]) -> bool {
         if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
             return false;
@@ -1216,7 +1278,9 @@ impl ShmCache {
                 let slot = self.slot(idx);
                 match self.read_slot_snapshot(slot) {
                     CacheSlotSnapshot::Empty => return false,
-                    CacheSlotSnapshot::Tombstone { .. } | CacheSlotSnapshot::Unreadable => {}
+                    CacheSlotSnapshot::Tombstone { .. }
+                    | CacheSlotSnapshot::Busy
+                    | CacheSlotSnapshot::Unreadable => {}
                     CacheSlotSnapshot::Occupied {
                         seq,
                         key_hash,
@@ -1275,11 +1339,14 @@ impl ShmCache {
         let start_idx = (hash as usize) & mask;
         let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
 
+        let mut busy_retries = 0u32;
+
         for _attempt in 0..65_536 {
             let now = monotonic_now_ns();
             let expiry = ttl_ns.map(|ns| now.saturating_add(ns)).unwrap_or(0);
             let mut existing_expired: Option<(usize, u64)> = None;
             let mut first_reusable: Option<(usize, u64)> = None;
+            let mut saw_busy = false;
 
             for step in 0..max_probes {
                 let idx = (start_idx + step) & mask;
@@ -1295,6 +1362,9 @@ impl ShmCache {
                         if first_reusable.is_none() {
                             first_reusable = Some((idx, seq));
                         }
+                    }
+                    CacheSlotSnapshot::Busy => {
+                        saw_busy = true;
                     }
                     CacheSlotSnapshot::Unreadable => {}
                     CacheSlotSnapshot::Occupied {
@@ -1321,6 +1391,16 @@ impl ShmCache {
                 }
             }
 
+            if existing_expired.is_none() && saw_busy {
+                busy_retries += 1;
+                if busy_retries > SHM_CACHE_MAX_BUSY_RETRIES {
+                    return false;
+                }
+                Self::backoff_busy_writer(busy_retries);
+                continue;
+            }
+            busy_retries = 0;
+
             let (target_idx, expected_seq, is_eviction) = if let Some((idx, seq)) = existing_expired
             {
                 (idx, seq, false)
@@ -1329,7 +1409,10 @@ impl ShmCache {
             } else if !evict {
                 return false;
             } else {
-                let chosen = self.select_clock_victim(start_idx, max_probes, mask);
+                let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
+                    std::hint::spin_loop();
+                    continue;
+                };
                 let seq = self.slot(chosen).seq.load(Ordering::Acquire);
                 if (seq & 1) != 0 {
                     std::hint::spin_loop();
@@ -1381,7 +1464,7 @@ impl ShmCache {
 
     /// Report whether `key` holds a live entry without copying its value.
     ///
-    /// Counts toward `hits` and `misses` like [`ShmCache::get`]. An overflow arena entry is
+    /// Counts toward `hits` and `misses` like [`SharedCache::get`]. An overflow arena entry is
     /// checked against the arena cursor only; its payload digest is verified on `get`.
     pub fn has_key(&self, key: &[u8]) -> bool {
         let hdr = self.header();
@@ -1399,7 +1482,9 @@ impl ShmCache {
             let slot = self.slot((start_idx + step) & mask);
             match self.read_slot_snapshot(slot) {
                 CacheSlotSnapshot::Empty => break,
-                CacheSlotSnapshot::Tombstone { .. } | CacheSlotSnapshot::Unreadable => {}
+                CacheSlotSnapshot::Tombstone { .. }
+                | CacheSlotSnapshot::Busy
+                | CacheSlotSnapshot::Unreadable => {}
                 CacheSlotSnapshot::Occupied {
                     key_hash,
                     expiry_ns,
@@ -1453,7 +1538,9 @@ impl ShmCache {
                 let slot = self.slot(idx);
                 match self.read_slot_snapshot(slot) {
                     CacheSlotSnapshot::Empty => return false,
-                    CacheSlotSnapshot::Tombstone { .. } | CacheSlotSnapshot::Unreadable => {}
+                    CacheSlotSnapshot::Tombstone { .. }
+                    | CacheSlotSnapshot::Busy
+                    | CacheSlotSnapshot::Unreadable => {}
                     CacheSlotSnapshot::Occupied {
                         seq,
                         key_hash,
@@ -1505,10 +1592,13 @@ impl ShmCache {
         let start_idx = (hash as usize) & mask;
         let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
 
+        let mut busy_retries = 0u32;
+
         for _attempt in 0..65_536 {
             let now = monotonic_now_ns();
             let mut existing_match: Option<(usize, u64)> = None;
             let mut first_reusable: Option<(usize, u64)> = None;
+            let mut saw_busy = false;
 
             for step in 0..max_probes {
                 let idx = (start_idx + step) & mask;
@@ -1524,6 +1614,9 @@ impl ShmCache {
                         if first_reusable.is_none() {
                             first_reusable = Some((idx, seq));
                         }
+                    }
+                    CacheSlotSnapshot::Busy => {
+                        saw_busy = true;
                     }
                     CacheSlotSnapshot::Unreadable => {}
                     CacheSlotSnapshot::Occupied {
@@ -1547,6 +1640,16 @@ impl ShmCache {
                     }
                 }
             }
+
+            if existing_match.is_none() && saw_busy {
+                busy_retries += 1;
+                if busy_retries > SHM_CACHE_MAX_BUSY_RETRIES {
+                    return Err(BrokerError::PoolExhausted);
+                }
+                Self::backoff_busy_writer(busy_retries);
+                continue;
+            }
+            busy_retries = 0;
 
             if let Some((idx, expected_seq)) = existing_match {
                 let slot = self.slot(idx);
@@ -1611,7 +1714,10 @@ impl ShmCache {
             let (target_idx, expected_seq, is_eviction) = if let Some((idx, seq)) = first_reusable {
                 (idx, seq, false)
             } else {
-                let chosen = self.select_clock_victim(start_idx, max_probes, mask);
+                let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
+                    std::hint::spin_loop();
+                    continue;
+                };
                 let seq = self.slot(chosen).seq.load(Ordering::Acquire);
                 if (seq & 1) != 0 {
                     std::hint::spin_loop();
@@ -1659,6 +1765,7 @@ impl ShmCache {
                 match self.read_slot_snapshot(slot) {
                     CacheSlotSnapshot::Empty
                     | CacheSlotSnapshot::Tombstone { .. }
+                    | CacheSlotSnapshot::Busy
                     | CacheSlotSnapshot::Unreadable => break,
                     CacheSlotSnapshot::Occupied {
                         seq,
@@ -1731,9 +1838,9 @@ impl ShmCache {
         self.publish_invalidation(b"");
     }
 
-    pub fn stats(&self) -> ShmCacheStats {
+    pub fn stats(&self) -> SharedCacheStats {
         let hdr = self.header();
-        ShmCacheStats {
+        SharedCacheStats {
             capacity: self.capacity as u32,
             max_entries: hdr.max_entries,
             capacity_bytes: hdr.capacity_bytes,
@@ -1773,7 +1880,7 @@ mod tests {
     fn test_shm_cache_lifecycle() {
         let name = unique_test_shm_name("test-shm-cache");
         let (cache, created) =
-            ShmCache::open_or_create_named(&name, 1024 * 32, 32, SHM_CACHE_MAX_VALUE_BYTES, 0)
+            SharedCache::open_or_create_named(&name, 1024 * 32, 32, SHM_CACHE_MAX_VALUE_BYTES, 0)
                 .unwrap();
         assert!(created);
         assert!(cache.set(b"key1", b"val1", None));
@@ -1804,9 +1911,9 @@ mod tests {
 
     #[test]
     fn test_shm_cache_attach_validates_capacity_and_corrupted_slot_lengths() {
-        let req_size = ShmCache::required_size(16, 0);
+        let req_size = SharedCache::required_size(16, 0);
         let region = Arc::new(ShmRegion::create(req_size).unwrap());
-        let cache = ShmCache::from_region_at_offset(
+        let cache = SharedCache::from_region_at_offset(
             Arc::clone(&region),
             0,
             16,
@@ -1826,7 +1933,7 @@ mod tests {
             hdr.capacity = 0;
         }
         assert_eq!(
-            ShmCache::from_region_at_offset(
+            SharedCache::from_region_at_offset(
                 Arc::clone(&region),
                 0,
                 16,
@@ -1843,7 +1950,7 @@ mod tests {
             hdr.capacity = 24;
         }
         assert_eq!(
-            ShmCache::from_region_at_offset(
+            SharedCache::from_region_at_offset(
                 Arc::clone(&region),
                 0,
                 16,
@@ -1860,7 +1967,7 @@ mod tests {
             hdr.capacity = 64;
         }
         assert!(matches!(
-            ShmCache::from_region_at_offset(
+            SharedCache::from_region_at_offset(
                 Arc::clone(&region),
                 0,
                 16,
@@ -1882,7 +1989,7 @@ mod tests {
         slot0.val_len.store(u32::MAX, Ordering::Relaxed);
         slot0
             .key_hash
-            .store(ShmCache::compute_key_hash(b"probe"), Ordering::Relaxed);
+            .store(SharedCache::compute_key_hash(b"probe"), Ordering::Relaxed);
         slot0.seq.store(4, Ordering::Release);
 
         assert_eq!(cache.get(b"probe"), None);
@@ -1893,9 +2000,9 @@ mod tests {
 
     #[test]
     fn test_shm_cache_tombstone_monotonicity_and_expired_collision_probing() {
-        let req_size = ShmCache::required_size(16, 0);
+        let req_size = SharedCache::required_size(16, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache = ShmCache::from_region_at_offset(
+        let cache = SharedCache::from_region_at_offset(
             Arc::new(region),
             0,
             16,
@@ -1906,12 +2013,12 @@ mod tests {
         .unwrap();
 
         // Find three distinct keys hashing to the same bucket index (`hash & 15`).
-        let target_bucket = (ShmCache::compute_key_hash(b"k0") as usize) & 15;
+        let target_bucket = (SharedCache::compute_key_hash(b"k0") as usize) & 15;
         let mut colliding = vec![b"k0".to_vec()];
         let mut candidate = 1u64;
         while colliding.len() < 3 {
             let k = format!("cand-{candidate}").into_bytes();
-            if ((ShmCache::compute_key_hash(&k) as usize) & 15) == target_bucket {
+            if ((SharedCache::compute_key_hash(&k) as usize) & 15) == target_bucket {
                 colliding.push(k);
             }
             candidate += 1;
@@ -1949,10 +2056,10 @@ mod tests {
 
     #[test]
     fn test_shm_cache_concurrent_atomic_add_and_incr_preserves_ttl() {
-        let req_size = ShmCache::required_size(64, 0);
+        let req_size = SharedCache::required_size(64, 0);
         let region = ShmRegion::create(req_size).unwrap();
         let cache = Arc::new(
-            ShmCache::from_region_at_offset(
+            SharedCache::from_region_at_offset(
                 Arc::new(region),
                 0,
                 64,
@@ -1979,7 +2086,7 @@ mod tests {
         assert_eq!(wins, 1);
 
         assert!(cache.set(b"ttl-counter", b"10", Some(60_000_000_000)));
-        let bucket = (ShmCache::compute_key_hash(b"ttl-counter") as usize) & 63;
+        let bucket = (SharedCache::compute_key_hash(b"ttl-counter") as usize) & 63;
         let orig_expiry = cache.slot(bucket).expiry_ns.load(Ordering::Acquire);
         assert!(orig_expiry > 0);
 
@@ -2004,11 +2111,227 @@ mod tests {
         );
     }
 
+    struct BusyBackoffHookGuard;
+
+    impl BusyBackoffHookGuard {
+        fn install(cb: impl FnMut(u32) + 'static) -> Self {
+            BUSY_BACKOFF_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(cb));
+            });
+            Self
+        }
+    }
+
+    impl Drop for BusyBackoffHookGuard {
+        fn drop(&mut self) {
+            BUSY_BACKOFF_HOOK.with(|hook| {
+                *hook.borrow_mut() = None;
+            });
+        }
+    }
+
+    fn run_while_slot_busy<T: Send + 'static>(
+        cache: &Arc<SharedCache>,
+        bucket: usize,
+        next_bucket: usize,
+        op: impl FnOnce(Arc<SharedCache>) -> T + Send + 'static,
+    ) -> T {
+        let slot = cache.slot(bucket);
+        let seq = slot.seq.load(Ordering::Acquire);
+        assert_eq!(seq & 1, 0, "bucket must start unlocked");
+        let odd_seq = seq.wrapping_add(1);
+        slot.seq.store(odd_seq, Ordering::Release);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+        let worker_cache = Arc::clone(cache);
+        let handle = std::thread::spawn(move || {
+            let mut signalled = false;
+            let _guard = BusyBackoffHookGuard::install(move |retry| {
+                if !signalled && retry == 1 {
+                    signalled = true;
+                    entered_tx.send(()).expect("signal busy backoff entry");
+                    unlock_rx.recv().expect("wait for slot unlock");
+                }
+            });
+            op(worker_cache)
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("caller must enter busy backoff while slot is locked");
+        assert_eq!(
+            cache.slot(next_bucket).seq.load(Ordering::Acquire),
+            0,
+            "next slot must remain untouched while writer holds the bucket"
+        );
+        SharedCache::unlock_slot(cache.slot(bucket), odd_seq);
+        unlock_tx.send(()).expect("release caller after unlock");
+        handle.join().expect("caller thread joined")
+    }
+
+    #[test]
+    fn busy_slot_waits_for_writer_without_inserting_duplicate_key() {
+        let req_size = SharedCache::required_size(16, 0);
+        let region = ShmRegion::create(req_size).unwrap();
+        let cache = Arc::new(
+            SharedCache::from_region_at_offset(
+                Arc::new(region),
+                0,
+                16,
+                SHM_CACHE_MAX_VALUE_BYTES,
+                0,
+                true,
+            )
+            .unwrap(),
+        );
+
+        assert!(cache.set(b"counter", b"10", None));
+        let bucket = (SharedCache::compute_key_hash(b"counter") as usize) & 15;
+        let next_bucket = (bucket + 1) & 15;
+
+        // `incr` waits for the busy writer and updates the existing slot in place.
+        let incr_val = run_while_slot_busy(&cache, bucket, next_bucket, |c| {
+            c.incr(b"counter", 5).unwrap()
+        });
+        assert_eq!(incr_val, 15);
+        assert_eq!(cache.get(b"counter").as_deref(), Some(&b"15"[..]));
+        assert_eq!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+
+        // `set` waits for the busy writer and overwrites the existing slot in place.
+        let set_ok = run_while_slot_busy(&cache, bucket, next_bucket, |c| {
+            c.set(b"counter", b"25", None)
+        });
+        assert!(set_ok);
+        assert_eq!(cache.get(b"counter").as_deref(), Some(&b"25"[..]));
+        assert_eq!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+
+        // `add` on a live busy key waits and rejects duplicate insertion.
+        let add_live_ok = run_while_slot_busy(&cache, bucket, next_bucket, |c| {
+            c.add(b"counter", b"99", None, true)
+        });
+        assert!(!add_live_ok);
+        assert_eq!(cache.get(b"counter").as_deref(), Some(&b"25"[..]));
+        assert_eq!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+
+        // `add` on an expired busy key waits, then reclaims the slot in place and succeeds.
+        cache.set_slot_expiry_for_test(bucket, 1);
+        let add_expired_ok = run_while_slot_busy(&cache, bucket, next_bucket, |c| {
+            c.add(b"counter", b"30", None, true)
+        });
+        assert!(add_expired_ok);
+        assert_eq!(cache.get(b"counter").as_deref(), Some(&b"30"[..]));
+        assert_eq!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+
+        // Permanently stuck slot (simulating a killed writer): `add` and `incr` fail cleanly
+        // without creating duplicates, while `set` skips the stuck slot and lands in another slot.
+        let stuck_seq = cache.slot(bucket).seq.load(Ordering::Acquire);
+        let stuck_odd = stuck_seq.wrapping_add(1);
+        cache.slot(bucket).seq.store(stuck_odd, Ordering::Release);
+        assert_eq!(
+            cache.incr(b"counter", 1).err(),
+            Some(BrokerError::PoolExhausted)
+        );
+        assert!(!cache.add(b"counter", b"20", None, true));
+        assert_eq!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+
+        assert!(cache.set(b"counter", b"40", None));
+        assert_ne!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+        assert_eq!(cache.get(b"counter").as_deref(), Some(&b"40"[..]));
+
+        // Even when every other slot in the probe window is live, `set` evicts a live non-stuck
+        // victim instead of spinning forever on the stuck slot.
+        for i in 0..32usize {
+            let k = format!("fill-{i}");
+            assert!(cache.set(k.as_bytes(), b"v", None));
+        }
+        assert!(cache.set(b"after-full", b"landed", None));
+        assert_eq!(cache.get(b"after-full").as_deref(), Some(&b"landed"[..]));
+
+        SharedCache::unlock_slot(cache.slot(bucket), stuck_odd);
+    }
+
+    #[test]
+    fn concurrent_set_same_key_never_creates_duplicate_slots() {
+        let cap = 64u32;
+        let req_size = SharedCache::required_size(cap, 0);
+        let region = ShmRegion::create(req_size).unwrap();
+        let cache = Arc::new(
+            SharedCache::from_region_at_offset(
+                Arc::new(region),
+                0,
+                cap,
+                SHM_CACHE_MAX_VALUE_BYTES,
+                0,
+                true,
+            )
+            .unwrap(),
+        );
+
+        let keys: Vec<Vec<u8>> = (0..8)
+            .map(|i| format!("hot-key-{i}").into_bytes())
+            .collect();
+        let threads = 8usize;
+        let iters = 100usize;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+
+        std::thread::scope(|s| {
+            for tid in 0..threads {
+                let c = Arc::clone(&cache);
+                let b = Arc::clone(&barrier);
+                let keys_ref = &keys;
+                s.spawn(move || {
+                    b.wait();
+                    for iter in 0..iters {
+                        for key in keys_ref {
+                            let val = format!("t{tid}-{iter}");
+                            assert!(c.set(key, val.as_bytes(), None));
+                        }
+                    }
+                });
+            }
+        });
+
+        let now = monotonic_now_ns();
+        for key in &keys {
+            let hash = SharedCache::compute_key_hash(key);
+            let start_idx = (hash as usize) & ((cap as usize) - 1);
+            let max_probes = SHM_CACHE_PROBE_STEPS.min(cap as usize);
+            let mut probe_matches = 0usize;
+            for step in 0..max_probes {
+                let idx = (start_idx + step) & ((cap as usize) - 1);
+                if let CacheSlotSnapshot::Occupied {
+                    key_hash,
+                    expiry_ns,
+                    key_len,
+                    key_words,
+                    val_len,
+                    arena_ticket,
+                    ..
+                } = cache.read_slot_snapshot(cache.slot(idx))
+                    && key_hash == hash
+                    && SharedCache::key_words_eq(&key_words, key_len, key)
+                    && cache.is_snapshot_live(expiry_ns, now, val_len, arena_ticket)
+                {
+                    probe_matches += 1;
+                }
+            }
+            assert_eq!(
+                probe_matches,
+                1,
+                "expected exactly one live slot in probe window for {:?}",
+                String::from_utf8_lossy(key)
+            );
+            let val = cache.get(key).expect("key must remain readable");
+            assert!(val.starts_with(b"t"));
+        }
+    }
+
     #[test]
     fn add_no_evict_refuses_when_probe_window_is_live() {
-        let req_size = ShmCache::required_size(16, 0);
+        let req_size = SharedCache::required_size(16, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache = ShmCache::from_region_at_offset(
+        let cache = SharedCache::from_region_at_offset(
             Arc::new(region),
             0,
             16,
@@ -2045,11 +2368,17 @@ mod tests {
         let cap = 64u32;
         let max_val = 65_536usize;
         let arena_bytes = 256 * 1024usize;
-        let req_size = ShmCache::required_size(cap, arena_bytes);
+        let req_size = SharedCache::required_size(cap, arena_bytes);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache =
-            ShmCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
-                .unwrap();
+        let cache = SharedCache::from_region_at_offset(
+            Arc::new(region),
+            0,
+            cap,
+            max_val,
+            arena_bytes,
+            true,
+        )
+        .unwrap();
 
         assert_eq!(cache.max_value_bytes(), max_val);
         assert_eq!(cache.arena_bytes(), arena_bytes);
@@ -2100,7 +2429,7 @@ mod tests {
         let bucket_1k = (0..cache.capacity() as usize)
             .find(|&idx| {
                 let slot = cache.slot(idx);
-                slot.key_hash.load(Ordering::Acquire) == ShmCache::compute_key_hash(b"k:1k")
+                slot.key_hash.load(Ordering::Acquire) == SharedCache::compute_key_hash(b"k:1k")
             })
             .unwrap();
         cache.set_slot_expiry_for_test(bucket_1k, 1);
@@ -2126,11 +2455,17 @@ mod tests {
         let cap = 64u32;
         let max_val = 4096usize;
         let arena_bytes = 16_384usize;
-        let req_size = ShmCache::required_size(cap, arena_bytes);
+        let req_size = SharedCache::required_size(cap, arena_bytes);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache =
-            ShmCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
-                .unwrap();
+        let cache = SharedCache::from_region_at_offset(
+            Arc::new(region),
+            0,
+            cap,
+            max_val,
+            arena_bytes,
+            true,
+        )
+        .unwrap();
 
         let v0 = vec![0xA0u8; 4096];
         assert!(cache.set(b"wrap:0", &v0, None));
@@ -2170,9 +2505,9 @@ mod tests {
 
         let cap = 64u32;
         let arena_bytes = 32_768usize;
-        let region = ShmRegion::create(ShmCache::required_size(cap, arena_bytes)).unwrap();
+        let region = ShmRegion::create(SharedCache::required_size(cap, arena_bytes)).unwrap();
         let cache = Arc::new(
-            ShmCache::from_region_at_offset(Arc::new(region), 0, cap, 4096, arena_bytes, true)
+            SharedCache::from_region_at_offset(Arc::new(region), 0, cap, 4096, arena_bytes, true)
                 .unwrap(),
         );
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2246,9 +2581,9 @@ mod tests {
 
     #[test]
     fn test_shm_cache_arena_read_misses_after_lapped_writer_overwrites_published_payload() {
-        let region = ShmRegion::create(ShmCache::required_size(16, 2048)).unwrap();
+        let region = ShmRegion::create(SharedCache::required_size(16, 2048)).unwrap();
         let cache =
-            ShmCache::from_region_at_offset(Arc::new(region), 0, 16, 1024, 2048, true).unwrap();
+            SharedCache::from_region_at_offset(Arc::new(region), 0, 16, 1024, 2048, true).unwrap();
         let stalled_payload = vec![0xA1u8; 1024];
         let published_payload: Vec<u8> = (0..1024usize).map(|i| (i % 251) as u8).collect();
 
@@ -2281,15 +2616,17 @@ mod tests {
 
     #[test]
     fn test_shm_cache_attach_rejects_corrupted_arena_header_fields() {
-        let req_size = ShmCache::required_size(16, 16_384);
+        let req_size = SharedCache::required_size(16, 16_384);
         let region = Arc::new(ShmRegion::create(req_size).unwrap());
-        let cache = ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 16_384, true)
-            .unwrap();
+        let cache =
+            SharedCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 16_384, true)
+                .unwrap();
         let large = vec![0x5Au8; 2048];
         assert!(cache.set(b"large", &large, None));
 
         let attach_err = || {
-            ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 16_384, false).err()
+            SharedCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 16_384, false)
+                .err()
         };
         // SAFETY: `region` holds a valid `ShmCacheHeader` at offset 0 and this test is the only writer.
         let header = || unsafe { &mut *(region.as_ptr() as *mut ShmCacheHeader) };
@@ -2345,15 +2682,15 @@ mod tests {
 
     #[test]
     fn test_shm_cache_arena_slot_with_out_of_range_ticket_or_length_reads_as_absent() {
-        let region = ShmRegion::create(ShmCache::required_size(16, 16_384)).unwrap();
-        let cache =
-            ShmCache::from_region_at_offset(Arc::new(region), 0, 16, 4096, 16_384, true).unwrap();
+        let region = ShmRegion::create(SharedCache::required_size(16, 16_384)).unwrap();
+        let cache = SharedCache::from_region_at_offset(Arc::new(region), 0, 16, 4096, 16_384, true)
+            .unwrap();
         let large = vec![0x3Cu8; 2048];
         assert!(cache.set(b"large", &large, None));
         let idx = (0..cache.capacity() as usize)
             .find(|&idx| {
                 cache.slot(idx).key_hash.load(Ordering::Acquire)
-                    == ShmCache::compute_key_hash(b"large")
+                    == SharedCache::compute_key_hash(b"large")
             })
             .unwrap();
         let slot = cache.slot(idx);
@@ -2385,7 +2722,7 @@ mod tests {
     fn test_shm_cache_named_cross_handle_attach_adopts_creator_limits() {
         let name_large = unique_test_shm_name("test-shm-large");
         let (creator, created) =
-            ShmCache::open_or_create_named(&name_large, 65_536, 64, 65_536, 0).unwrap();
+            SharedCache::open_or_create_named(&name_large, 65_536, 64, 65_536, 0).unwrap();
         assert!(created);
         assert_eq!(creator.max_value_bytes(), 65_536);
         assert_eq!(creator.arena_bytes(), SHM_CACHE_DEFAULT_ARENA_MIN_BYTES);
@@ -2394,9 +2731,14 @@ mod tests {
         assert!(creator.set(b"shared:large", &large_val, None));
 
         // Attacher using inline-only limits must adopt creator's arena & value limit.
-        let (attacher, attacher_created) =
-            ShmCache::open_or_create_named(&name_large, 16_384, 16, SHM_CACHE_MAX_VALUE_BYTES, 0)
-                .unwrap();
+        let (attacher, attacher_created) = SharedCache::open_or_create_named(
+            &name_large,
+            16_384,
+            16,
+            SHM_CACHE_MAX_VALUE_BYTES,
+            0,
+        )
+        .unwrap();
         assert!(!attacher_created);
         assert_eq!(attacher.max_value_bytes(), 65_536);
         assert_eq!(attacher.arena_bytes(), SHM_CACHE_DEFAULT_ARENA_MIN_BYTES);
@@ -2408,16 +2750,21 @@ mod tests {
 
         // Reverse direction: inline-only creator, large-value attacher adopts creator's 856B limit.
         let name_inline = unique_test_shm_name("test-shm-inline");
-        let (inline_creator, inline_created) =
-            ShmCache::open_or_create_named(&name_inline, 16_384, 16, SHM_CACHE_MAX_VALUE_BYTES, 0)
-                .unwrap();
+        let (inline_creator, inline_created) = SharedCache::open_or_create_named(
+            &name_inline,
+            16_384,
+            16,
+            SHM_CACHE_MAX_VALUE_BYTES,
+            0,
+        )
+        .unwrap();
         assert!(inline_created);
         assert_eq!(inline_creator.max_value_bytes(), SHM_CACHE_MAX_VALUE_BYTES);
         assert_eq!(inline_creator.arena_bytes(), 0);
         assert!(inline_creator.set(b"small", b"ok", None));
 
         let (large_attacher, large_attacher_created) =
-            ShmCache::open_or_create_named(&name_inline, 65_536, 64, 65_536, 0).unwrap();
+            SharedCache::open_or_create_named(&name_inline, 65_536, 64, 65_536, 0).unwrap();
         assert!(!large_attacher_created);
         assert_eq!(large_attacher.max_value_bytes(), SHM_CACHE_MAX_VALUE_BYTES);
         assert_eq!(large_attacher.arena_bytes(), 0);
@@ -2428,14 +2775,14 @@ mod tests {
 
     #[test]
     fn test_shm_cache_rejects_invalid_value_and_arena_limits() {
-        let req_size = ShmCache::required_size(16, 16_384);
+        let req_size = SharedCache::required_size(16, 16_384);
         let region = Arc::new(ShmRegion::create(req_size).unwrap());
         assert_eq!(
-            ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, 0, 0, true).err(),
+            SharedCache::from_region_at_offset(Arc::clone(&region), 0, 16, 0, 0, true).err(),
             Some(BrokerError::InvalidCapacity)
         );
         assert_eq!(
-            ShmCache::from_region_at_offset(
+            SharedCache::from_region_at_offset(
                 Arc::clone(&region),
                 0,
                 16,
@@ -2447,11 +2794,11 @@ mod tests {
             Some(BrokerError::InvalidCapacity)
         );
         assert_eq!(
-            ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 4096, true).err(),
+            SharedCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 4096, true).err(),
             Some(BrokerError::InvalidCapacity)
         );
         assert_eq!(
-            ShmCache::from_region_at_offset(
+            SharedCache::from_region_at_offset(
                 Arc::clone(&region),
                 0,
                 16,

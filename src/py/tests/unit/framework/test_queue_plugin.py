@@ -23,7 +23,7 @@ from vertebra.framework.queues import (
     task,
 )
 from vertebra.framework.queues import service as queues_service
-from vertebra.framework.queues.backends import SHMQueueBackend
+from vertebra.framework.queues.backends import SharedQueueBackend
 from vertebra.framework.queues.oracle import OracleQueueBackend
 from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
 from vertebra.framework.queues.redis import RedisQueueBackend
@@ -229,8 +229,8 @@ def test_queue_service_build_backend_memory_variants(
 @pytest.mark.parametrize(
     ("kind", "expected_cls", "expects_kwarg"),
     [
-        ("shm", SHMQueueBackend, True),
-        ("SHM", SHMQueueBackend, True),
+        ("shm", SharedQueueBackend, True),
+        ("SHM", SharedQueueBackend, True),
         ("redis", RedisQueueBackend, False),
         ("valkey", ValkeyQueueBackend, False),
         ("postgres", PostgreSQLQueueBackend, False),
@@ -282,8 +282,8 @@ def test_queue_service_build_backend_resolves_kind_aliases(
 @pytest.mark.parametrize(
     ("backend_url", "expected_cls", "expects_kwarg"),
     [
-        ("shm://test-ring", SHMQueueBackend, True),
-        ("SHM://test-ring", SHMQueueBackend, True),
+        ("shm://test-ring", SharedQueueBackend, True),
+        ("SHM://test-ring", SharedQueueBackend, True),
         ("redis://localhost:6379/0", RedisQueueBackend, False),
         ("rediss://localhost:6379/0", RedisQueueBackend, False),
         ("valkey://localhost:6379/0", ValkeyQueueBackend, False),
@@ -357,7 +357,7 @@ def test_queue_service_build_backend_rejects_unknown_kind_and_scheme(
 async def test_queues_channels_stores_email_and_procedures() -> None:
     """Verify QueueService, ChannelsBackend, NamespacedStore, EmailService, and ProcedureRouter."""
     qsvc = QueueService(QueueBackendSettings(kind="shm", dsn=f"shm://vtb-q-{uuid.uuid4().hex[:12]}"))
-    queue_backend = cast("SHMQueueBackend", qsvc.backend)
+    queue_backend = cast("SharedQueueBackend", qsvc.backend)
 
     async def compute_square(n: int) -> int:
         return n * n
@@ -412,7 +412,7 @@ async def test_queue_and_email_backend_validation_and_policies(monkeypatch: pyte
         QueueService(QueueConfig(backend_url="amqp://localhost:5672"))
 
     qsvc = QueueService(QueueBackendSettings(kind="shm", dsn=f"shm://vtb-q-{uuid.uuid4().hex[:12]}"))
-    backend = cast("SHMQueueBackend", qsvc.backend)
+    backend = cast("SharedQueueBackend", qsvc.backend)
     try:
         attempts = 0
 

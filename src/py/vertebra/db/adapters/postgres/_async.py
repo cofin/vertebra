@@ -423,7 +423,7 @@ class AsyncPostgreSQLDriver(
         pinned = self._tx_conn or self._tenant_conn
         if pinned is not None:
             return AsyncPostgresPipeline(pinned, prepare=PostgreSQLCore.prepare_query, release=None)
-        lease = _PooledAsyncPipelineLease(
+        lease = _AsyncPipelineLease(
             self._acquire_pool_client,
             lambda client, evict: self._release_pooled_client(client, evict=evict),
         )
@@ -869,7 +869,7 @@ _FETCH_VALUE = attrgetter("fetch_value")
 _EXECUTE_DML = attrgetter("execute_dml")
 
 
-class _PooledAsyncPipelineLease:
+class _AsyncPipelineLease:
     """Lazy asynchronous pooled client adapter binding ``AsyncPostgresPipeline`` to one lease."""
 
     __slots__ = ("_acquire", "_client", "_release")

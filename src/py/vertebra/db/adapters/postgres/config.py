@@ -27,7 +27,7 @@ from vertebra.db.dialer._base import (
 )
 from vertebra.db.dialer.alloydb import AlloyDBConfig
 from vertebra.db.dialer.cloudsql import CloudSQLConfig
-from vertebra.db.driver._aws_auth import AwsAuroraDsqlIamTokenProvider, AwsRdsIamTokenProvider
+from vertebra.db.driver._aws_auth import AWSAuroraDSQLIAMTokenProvider, AWSRDSIAMTokenProvider
 from vertebra.db.driver._cloud_auth import AZURE_POSTGRES_SCOPE
 from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, BaseDatabaseConfig, build_dialer_driver
 from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
@@ -110,7 +110,7 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
     session_gucs: Mapping[str, str] = msgspec.field(default_factory=dict)
     """Additional PostgreSQL session GUC key-value pairs applied on connection startup."""
     broker: Any = None
-    """Optional shared-memory `DatabaseBroker`, `SyncSHMBrokerTransport`, or `AsyncSHMBrokerTransport` for cross-worker connection leasing."""
+    """Optional shared-memory `DatabaseBroker`, `SyncBrokerTransport`, or `AsyncBrokerTransport` for cross-worker connection leasing."""
 
     def __post_init__(self) -> None:
         if self.min_size < 0 or self.max_size < 1 or self.min_size > self.max_size:
@@ -147,7 +147,7 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
             )
         if isinstance(
             self.token_provider,
-            AwsAuroraDsqlIamTokenProvider | AwsRdsIamTokenProvider | AzureEntraTokenProvider,
+            AWSAuroraDSQLIAMTokenProvider | AWSRDSIAMTokenProvider | AzureEntraTokenProvider,
         ):
             for candidate_dsn in (self.dsn, self.direct_dsn):
                 if not candidate_dsn:

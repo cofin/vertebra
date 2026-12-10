@@ -299,11 +299,18 @@ def test_settlement_listener_fires_immediately_for_an_inactive_task() -> None:
     store.watch_settlement(settled.task_id, "alice", lambda task: seen.append(task.status.state))
     assert seen == ["idle", "completed"]
 
-    for task_id, owner_id in (("idle", "bob"), ("unknown", "alice")):
-        with pytest.raises(JSONRPCException) as raised:
-            store.watch_settlement(task_id, owner_id, lambda task: seen.append(task.task_id))
-        assert raised.value.error.code == TASK_NOT_FOUND
-    assert seen == ["idle", "completed"]
+
+@pytest.mark.parametrize(("task_id", "owner_id"), [("idle", "bob"), ("unknown", "alice")])
+def test_settlement_listener_rejects_missing_or_foreign_task(task_id: str, owner_id: str) -> None:
+    """Watching settlement for a foreign or unknown task raises TASK_NOT_FOUND without invoking the listener."""
+    store = ClockedStore()
+    seen: list[str] = []
+    store.save(stored("idle"), "alice")
+
+    with pytest.raises(JSONRPCException) as raised:
+        store.watch_settlement(task_id, owner_id, lambda task: seen.append(task.task_id))
+    assert raised.value.error.code == TASK_NOT_FOUND
+    assert seen == []
 
 
 @pytest.mark.parametrize("settle", ["finish", "cancel"])

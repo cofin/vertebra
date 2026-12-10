@@ -13,7 +13,7 @@ from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.db.adapters.postgres.types import (
     PgArray,
     PgComposite,
-    PgJson,
+    PgJSON,
     PgParameter,
     PgUnchangedToast,
     PgVector,
@@ -47,7 +47,7 @@ def normalize_postgres_parameter(value: Any) -> Any:
     Copies mutable ``bytearray`` and ``memoryview`` buffers into immutable
     ``bytes`` instances, snapshots ``VectorView`` / ``VectorBatchView`` views into
     owned ``PgVector`` / ``PgArray`` records, and normalizes nested elements inside
-    ``PgArray``, ``PgComposite``, ``PgJson``, ``PgParameter``, lists, tuples,
+    ``PgArray``, ``PgComposite``, ``PgJSON``, ``PgParameter``, lists, tuples,
     and dicts without mutating caller containers.
     """
     if type(value) in _PRIMITIVE_PARAM_TYPES:
@@ -66,8 +66,8 @@ def normalize_postgres_parameter(value: Any) -> Any:
         return tuple(
             PgVector(tuple(float(x) for x in value[idx].to_list()), kind="vector") for idx in range(len(value))
         )
-    if isinstance(value, PgJson):
-        return PgJson(_copy_json_container(value.value))
+    if isinstance(value, PgJSON):
+        return PgJSON(_copy_json_container(value.value))
     if isinstance(value, PgParameter):
         inner = value.value
         if value.type_oid == PG_JSONB_TEXT and isinstance(inner, (dict, list)):

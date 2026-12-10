@@ -15,7 +15,6 @@ __all__ = [
     "BundleOutput",
     "BundleResult",
     "Bundler",
-    "IsolatedDeclarationsGenerator",
     "JsTestCaseResult",
     "JsTestFileResult",
     "JsTestReport",
@@ -25,6 +24,7 @@ __all__ = [
     "SSRPool",
     "SSRResult",
     "SourceWatcher",
+    "TypeDeclarationGenerator",
     "install_npm_packages",
     "minify_css",
     "precompress_assets",
@@ -152,8 +152,8 @@ class SSRPool:
     def shutdown(self) -> None: ...
 
 @final
-class IsolatedDeclarationsGenerator:
-    def __new__(cls, strip_internal: bool = True) -> IsolatedDeclarationsGenerator: ...
+class TypeDeclarationGenerator:
+    def __new__(cls, strip_internal: bool = True) -> TypeDeclarationGenerator: ...
     def emit_dts(self, filename: str, source_text: str) -> str: ...
 
 @final

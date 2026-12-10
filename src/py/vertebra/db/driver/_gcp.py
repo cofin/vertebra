@@ -16,8 +16,8 @@ from vertebra.utils.serializers import decode_json
 __all__ = (
     "MUTATING_VERBS",
     "VERTEX_TASK_TYPES",
-    "ArrowArrayCapsuleProxy",
-    "ArrowStreamCapsuleProxy",
+    "ArrowArrayView",
+    "ArrowStreamView",
     "extract_vector",
     "hydrate_query_rows",
     "leading_verb",
@@ -143,7 +143,7 @@ def leading_verb(sql: str) -> str:
     return cleaned.split(None, 1)[0].rstrip(";(,").upper() if cleaned else ""
 
 
-class ArrowStreamCapsuleProxy:
+class ArrowStreamView:
     """Thin adapter exposing a raw `arrow_array_stream` `PyCapsule` via `__arrow_c_stream__`."""
 
     __slots__ = ("_capsule",)
@@ -155,7 +155,7 @@ class ArrowStreamCapsuleProxy:
         return self._capsule
 
 
-class ArrowArrayCapsuleProxy:
+class ArrowArrayView:
     """Thin adapter exposing a raw `(arrow_schema, arrow_array)` capsule pair via `__arrow_c_array__`."""
 
     __slots__ = ("_capsules",)

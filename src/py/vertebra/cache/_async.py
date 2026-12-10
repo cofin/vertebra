@@ -10,7 +10,7 @@ from vertebra.cache._backends import (
     _AsyncMemoryBackend,
     _AsyncObjectBackend,
     _AsyncRespBackend,
-    _AsyncShmBackend,
+    _AsyncSharedBackend,
 )
 from vertebra.cache._sync import SyncCacheStore, _BaseCacheStore
 from vertebra.utils.module_loader import ensure_module, import_optional
@@ -379,7 +379,7 @@ class AsyncCacheStore(_BaseCacheStore):
             if shm is None:
                 msg = "SHM cache handle is not initialized"
                 raise RuntimeError(msg)
-            return _AsyncShmBackend(
+            return _AsyncSharedBackend(
                 shm,
                 key_prefix=self._key_prefix,
                 ns_prefix=self._shm_ns_prefix,

@@ -10,9 +10,9 @@ import msgspec
 from vertebra._vertebra import BrokerEngineRegistry, DataError
 from vertebra.extensions.broker.dbrpc import (
     DBRPC_VERSION,
-    DbRpcOp,
-    DbRpcRequest,
-    DbRpcResponse,
+    DBRPCOp,
+    DBRPCRequest,
+    DBRPCResponse,
     decode_dbrpc_response,
     encode_dbrpc_request,
 )
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from vertebra.extensions.broker._lease import _BaseConnectionLease
-    from vertebra.extensions.broker.transport import _BaseSHMBrokerTransport
+    from vertebra.extensions.broker.transport import _BaseBrokerTransport
 
 __all__ = (
     "AsyncBrokerStream",
@@ -37,7 +37,7 @@ class _BaseBrokerStream:
 
     def __init__(
         self,
-        transport: _BaseSHMBrokerTransport,
+        transport: _BaseBrokerTransport,
         dialect_tag: int,
         engine_pool_id: int | None,
         sql: str = "",
@@ -45,8 +45,8 @@ class _BaseBrokerStream:
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
         lease: _BaseConnectionLease | None = None,
         chunk_size: int = 1024,
-        chunk_source: Iterable[DbRpcResponse | bytes | str]
-        | Callable[[], Iterator[DbRpcResponse | bytes | str]]
+        chunk_source: Iterable[DBRPCResponse | bytes | str]
+        | Callable[[], Iterator[DBRPCResponse | bytes | str]]
         | None = None,
         on_cancel: Callable[[], None] | None = None,
     ) -> None:
@@ -59,7 +59,7 @@ class _BaseBrokerStream:
         self._chunk_size = chunk_size
         self._on_cancel = on_cancel
         resolved_source = chunk_source() if callable(chunk_source) else chunk_source
-        self._chunk_iter: Iterator[DbRpcResponse | bytes | str] | None = (
+        self._chunk_iter: Iterator[DBRPCResponse | bytes | str] | None = (
             iter(resolved_source) if resolved_source is not None else None
         )
         self._request_id = transport._next_request_id()
@@ -85,11 +85,11 @@ class _BaseBrokerStream:
                 "broker stream cancelled and backing lease quarantined",
             )
 
-    def _decode_chunk(self, chunk: DbRpcResponse | bytes | str) -> DbRpcResponse:
-        if isinstance(chunk, DbRpcResponse):
+    def _decode_chunk(self, chunk: DBRPCResponse | bytes | str) -> DBRPCResponse:
+        if isinstance(chunk, DBRPCResponse):
             return chunk
         if isinstance(chunk, str):
-            return DbRpcResponse(request_id=self._request_id, status=0, arrow_shm=chunk)
+            return DBRPCResponse(request_id=self._request_id, status=0, arrow_shm=chunk)
         try:
             return decode_dbrpc_response(chunk)
         except DataError:
@@ -97,13 +97,13 @@ class _BaseBrokerStream:
         except (msgspec.MsgspecError, ValueError, TypeError) as exc:
             raise DataError(f"Malformed DBRPC response frame: {exc}") from exc
 
-    def _execute_next_dbrpc(self, engine_pool_id: int) -> DbRpcResponse:
+    def _execute_next_dbrpc(self, engine_pool_id: int) -> DBRPCResponse:
         if not self._started:
             self._started = True
             return self._transport._execute_dbrpc_impl(
                 self._dialect_tag,
                 engine_pool_id,
-                DbRpcOp.EXECUTE,
+                DBRPCOp.EXECUTE,
                 sql=self._sql,
                 params=self._params,
                 lease=self._lease,
@@ -112,12 +112,12 @@ class _BaseBrokerStream:
         return self._transport._execute_dbrpc_impl(
             self._dialect_tag,
             engine_pool_id,
-            DbRpcOp.FETCH_CHUNK,
+            DBRPCOp.FETCH_CHUNK,
             lease=self._lease,
             chunk_rows=self._chunk_size,
         )
 
-    def _mark_exhausted_if_terminal(self, resp: DbRpcResponse) -> DbRpcResponse:
+    def _mark_exhausted_if_terminal(self, resp: DBRPCResponse) -> DBRPCResponse:
         if (
             resp.arrow_shm is not None
             or resp.rows is None
@@ -129,9 +129,9 @@ class _BaseBrokerStream:
     def _cancel_impl(self) -> None:
         if self._engine_pool_id is not None and self._dialect_tag > 0:
             with contextlib.suppress(Exception):
-                req = DbRpcRequest(
+                req = DBRPCRequest(
                     version=DBRPC_VERSION,
-                    op=int(DbRpcOp.CANCEL),
+                    op=int(DBRPCOp.CANCEL),
                     request_id=self._request_id,
                     lease_slot=self._lease.slot_index if self._lease is not None else 0,
                     lease_generation=self._lease.generation if self._lease is not None else 0,
@@ -147,7 +147,7 @@ class _BaseBrokerStream:
         if self._lease is not None and not self._lease.quarantined:
             self._transport._quarantine_impl(self._lease)
 
-    def _detach_chunk_iter(self) -> Iterator[DbRpcResponse | bytes | str] | None:
+    def _detach_chunk_iter(self) -> Iterator[DBRPCResponse | bytes | str] | None:
         self._exhausted = True
         chunk_iter = self._chunk_iter
         self._chunk_iter = None
@@ -160,7 +160,7 @@ class SyncBrokerStream(_BaseBrokerStream):
     def __iter__(self) -> SyncBrokerStream:
         return self
 
-    def __next__(self) -> DbRpcResponse:
+    def __next__(self) -> DBRPCResponse:
         self._ensure_active()
         if self._exhausted:
             raise StopIteration
@@ -171,7 +171,7 @@ class SyncBrokerStream(_BaseBrokerStream):
                 self._exhausted = True
                 raise StopIteration
             self._ensure_active()
-            return self._decode_chunk(cast("DbRpcResponse | bytes | str", chunk))
+            return self._decode_chunk(cast("DBRPCResponse | bytes | str", chunk))
 
         pool_id = self._engine_pool_id
         if pool_id is None:
@@ -226,7 +226,7 @@ class AsyncBrokerStream(_BaseBrokerStream):
     def __aiter__(self) -> AsyncBrokerStream:
         return self
 
-    async def __anext__(self) -> DbRpcResponse:
+    async def __anext__(self) -> DBRPCResponse:
         self._ensure_active()
         if self._exhausted:
             raise StopAsyncIteration
@@ -237,7 +237,7 @@ class AsyncBrokerStream(_BaseBrokerStream):
                 self._exhausted = True
                 raise StopAsyncIteration
             self._ensure_active()
-            return self._decode_chunk(cast("DbRpcResponse | bytes | str", chunk))
+            return self._decode_chunk(cast("DBRPCResponse | bytes | str", chunk))
 
         pool_id = self._engine_pool_id
         if pool_id is None:

@@ -7,12 +7,12 @@ from typing import Any
 import msgspec
 
 __all__ = (
-    "BrokerRpcRequest",
-    "BrokerRpcResponse",
+    "BrokerRPCRequest",
+    "BrokerRPCResponse",
 )
 
 
-class BrokerRpcRequest(msgspec.Struct, frozen=True):
+class BrokerRPCRequest(msgspec.Struct, frozen=True):
     """RPC request frame dispatched from a worker proxy driver to SQLSpecSyncProvider or SQLSpecAsyncProvider."""
 
     request_id: int = 0
@@ -30,7 +30,7 @@ class BrokerRpcRequest(msgspec.Struct, frozen=True):
     chunk_rows: int = 0
 
 
-class BrokerRpcResponse(msgspec.Struct, frozen=True):
+class BrokerRPCResponse(msgspec.Struct, frozen=True):
     """RPC response frame returned from SQLSpecSyncProvider or SQLSpecAsyncProvider to a worker proxy driver."""
 
     request_id: int = 0

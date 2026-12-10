@@ -13,7 +13,7 @@ use crate::client::{
     AsyncOracleClient, ORACLE_COMPLETION_DRAINER_ATTR, OracleWorkerHandle, SyncOracleClient,
     WorkerCommand, build_raw_oracle_options,
 };
-use crate::config::NativeOracleConfig;
+use crate::config::OracleClientConfig;
 use crate::cursor::{
     BuiltReply, PreparedExecute, build_reply, prepare_execute, reply_dicts, reply_dml,
     reply_first_value, reply_rows_and_names,
@@ -30,7 +30,7 @@ fn is_fatal_transport(err: &OracleError) -> bool {
 /// Validated connection pool configuration options.
 #[derive(Clone, Debug)]
 pub struct OraclePoolOptions {
-    pub config: NativeOracleConfig,
+    pub config: OracleClientConfig,
     pub min_size: usize,
     pub max_size: usize,
     pub acquire_timeout: Duration,
@@ -43,7 +43,7 @@ pub struct OraclePoolOptions {
 
 impl OraclePoolOptions {
     pub fn validate(
-        config: NativeOracleConfig,
+        config: OracleClientConfig,
         min_size: i64,
         max_size: i64,
         acquire_timeout: f64,
@@ -677,7 +677,7 @@ fn build_pool_options_from_py(
         action,
         ecid,
     );
-    let mut cfg = NativeOracleConfig::validate(raw)?;
+    let mut cfg = OracleClientConfig::validate(raw)?;
     cfg.enable_reset_relay = enable_reset_relay;
     OraclePoolOptions::validate(
         cfg,

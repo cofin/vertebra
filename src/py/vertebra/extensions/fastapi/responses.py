@@ -1,4 +1,4 @@
-"""MsgspecJSONResponse for FastAPI applications."""
+"""JSONResponse for FastAPI applications."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ from vertebra.utils.serializers import encode_json_bytes
 if TYPE_CHECKING:
     from fastapi.responses import JSONResponse as _BaseJSONResponse
 
-__all__ = ("MsgspecJSONResponse",)
+__all__ = ("JSONResponse",)
 
 
-class _MsgspecJSONResponseImpl:
+class _JSONResponseImpl:
     """FastAPI-compatible JSON response class backed by Vertebra's msgspec serializer."""
 
     def render(self, content: Any) -> bytes:
@@ -28,15 +28,15 @@ class _MsgspecJSONResponseImpl:
 
 if TYPE_CHECKING:
 
-    class MsgspecJSONResponse(_MsgspecJSONResponseImpl, _BaseJSONResponse):
+    class JSONResponse(_JSONResponseImpl, _BaseJSONResponse):
         """FastAPI-compatible JSON response class backed by Vertebra's msgspec serializer."""
 
 
 __getattr__, __dir__ = make_host_binder(
     __name__,
     {
-        "MsgspecJSONResponse": HostBindingSpec(
-            impl_cls=_MsgspecJSONResponseImpl,
+        "JSONResponse": HostBindingSpec(
+            impl_cls=_JSONResponseImpl,
             host_module="fastapi.responses",
             host_attr="JSONResponse",
             package="fastapi",

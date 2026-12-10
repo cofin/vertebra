@@ -405,7 +405,7 @@ class _AsgiMountRunner:
 
     @property
     def __vertebra_fastpath_attached__(self) -> bool:
-        """Return True when a zero-copy FastPath wrapper is attached to the underlying runner."""
+        """Return True when a zero-copy DirectRouteDispatcher wrapper is attached to the underlying runner."""
         return self._runner.__vertebra_fastpath_attached__
 
     def __call__(self, requests: list[Any]) -> list[AsgiResponse]:

@@ -4,7 +4,6 @@ schema_version = 1
 model = "inherit"
 common_preload = ["review-core"]
 valid_tools = [
-  "code_search",
   "edit_file",
   "find_by_name",
   "grep_search",
@@ -33,7 +32,6 @@ reviewer_required_tools = [
   "grep_search",
   "find_by_name",
   "list_dir",
-  "code_search",
   "run_command",
   "search_web",
   "moma_search",

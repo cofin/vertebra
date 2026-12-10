@@ -661,6 +661,145 @@ def test_python_imports_catches_naming_violations(tmp_path: Path) -> None:
     assert any("NativeSampleBroker" in i.message for i in issues)
 
 
+@pytest.mark.parametrize(
+    ("class_name", "expected_fragment"),
+    [
+        ("ShmWidget", "Shm*'/'SHM*' prefix"),
+        ("SHMQueue", "Shm*'/'SHM*' prefix"),
+        ("ZeroCopyThing", "ZeroCopy*' prefix"),
+        ("OracleContext_vtb", "*_vtb' suffix"),
+        ("AsyncAdapt_vertebra_cursor", "AsyncAdapt_vertebra_*' prefix"),
+    ],
+)
+def test_python_imports_rejects_extended_forbidden_classes(
+    tmp_path: Path,
+    class_name: str,
+    expected_fragment: str,
+) -> None:
+    """Verify python_imports rejects Shm*, SHM*, ZeroCopy*, *_vtb, and AsyncAdapt_vertebra_* classes."""
+    repo = build_minimal_review_tree(tmp_path)
+    pkg_dir = repo / "src/py/vertebra/sample"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "mod.py").write_text(f"class {class_name}:\n    pass\n", encoding="utf-8")
+
+    issues = ReviewSetupValidator(repo).validate(frozenset({"python_imports"}))
+    assert len(issues) == 1
+    assert issues[0].rule == "python_imports"
+    assert class_name in issues[0].message
+    assert expected_fragment in issues[0].message
+    assert "(PY-07)" in issues[0].message
+
+
+@pytest.mark.parametrize(
+    ("stub_source", "expected_name"),
+    [
+        ("def py_sign_url() -> str: ...\n", "py_sign_url"),
+        ("async def py_fetch_blob() -> bytes: ...\n", "py_fetch_blob"),
+    ],
+)
+def test_python_imports_rejects_py_prefixed_stub_functions(
+    tmp_path: Path,
+    stub_source: str,
+    expected_name: str,
+) -> None:
+    """Verify python_imports rejects top-level py_* sync and async functions in .pyi stubs."""
+    repo = build_minimal_review_tree(tmp_path)
+    pkg_root = repo / "src/py/vertebra"
+    pkg_root.mkdir(parents=True, exist_ok=True)
+    (pkg_root / "_sample.pyi").write_text(stub_source, encoding="utf-8")
+
+    issues = ReviewSetupValidator(repo).validate(frozenset({"python_imports"}))
+    assert len(issues) == 1
+    assert issues[0].rule == "python_imports"
+    assert expected_name in issues[0].message
+    assert "(PY-07)" in issues[0].message
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "alias_line", "alias_name"),
+    [
+        ("src/py/vertebra/sample/mod.py", "ShmCache = SharedCache\n", "ShmCache"),
+        ("src/py/vertebra/sample/mod.py", "ZeroCopyCodec = TypeCodec\n", "ZeroCopyCodec"),
+        ("src/py/vertebra/sample/mod.py", "MSContext_vtb = MSSQLContext\n", "MSContext_vtb"),
+        (
+            "src/py/vertebra/sample/mod.py",
+            "AsyncAdapt_vertebra_conn = SQLAlchemyAsyncConnection\n",
+            "AsyncAdapt_vertebra_conn",
+        ),
+        ("src/py/vertebra/_sample.pyi", "py_sign_url = sign_url\n", "py_sign_url"),
+        (
+            "src/py/vertebra/sample/mod.py",
+            "from vertebra.sample import SharedCache as ShmCache\n",
+            "ShmCache",
+        ),
+        (
+            "src/py/vertebra/sample/mod.py",
+            'from vertebra.sample import SharedCache as ShmCache\n__all__ = ("ShmCache",)\n',
+            "ShmCache",
+        ),
+        ("src/py/vertebra/sample/mod.py", "type ShmCache = SharedCache\n", "ShmCache"),
+        ("src/py/vertebra/sample/mod.py", "ShmCache: TypeAlias = SharedCache\n", "ShmCache"),
+        ("src/py/vertebra/sample/mod.py", "ShmCache = mod.SharedCache\n", "ShmCache"),
+    ],
+    ids=[
+        "assign-name-shm",
+        "assign-name-zerocopy",
+        "assign-name-vtb-suffix",
+        "assign-name-asyncadapt",
+        "stub-assign-py-prefix",
+        "import-from-asname",
+        "import-from-asname-exported",
+        "pep695-type-alias",
+        "annotated-assign-alias",
+        "assign-attribute-alias",
+    ],
+)
+def test_python_imports_rejects_extended_forbidden_aliases(
+    tmp_path: Path,
+    rel_path: str,
+    alias_line: str,
+    alias_name: str,
+) -> None:
+    """Verify python_imports rejects top-level compatibility aliases with forbidden names."""
+    repo = build_minimal_review_tree(tmp_path)
+    target = repo / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(alias_line, encoding="utf-8")
+
+    issues = ReviewSetupValidator(repo).validate(frozenset({"python_imports"}))
+    assert len(issues) == 1
+    assert issues[0].rule == "python_imports"
+    assert alias_name in issues[0].message
+    assert "(PY-07)" in issues[0].message
+
+
+def test_python_imports_allows_domain_allowlist_and_non_top_level_stub_methods(tmp_path: Path) -> None:
+    """Verify SHMAllocationPolicy, ZeroCopySendResponse, private classes, and stub methods pass."""
+    repo = build_minimal_review_tree(tmp_path)
+    pkg_dir = repo / "src/py/vertebra/sample"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "allowed.py").write_text(
+        "from vertebra._vertebra import Response as NativeResponse\n\n"
+        '__all__ = ("SHMAllocationPolicy", "ZeroCopySendResponse")\n\n'
+        "class SHMAllocationPolicy:\n"
+        "    pass\n\n"
+        "class ZeroCopySendResponse:\n"
+        "    pass\n\n"
+        "class _ShmInternalBuffer:\n"
+        "    pass\n\n"
+        "def py_local_helper() -> str:\n"
+        '    return "ok"\n',
+        encoding="utf-8",
+    )
+    (repo / "src/py/vertebra/_sample.pyi").write_text(
+        "class StorageClient:\n    def py_internal_method(self) -> None: ...\n\ndef sign_url() -> str: ...\n",
+        encoding="utf-8",
+    )
+
+    issues = ReviewSetupValidator(repo).validate(frozenset({"python_imports"}))
+    assert issues == []
+
+
 def test_validator_raises_on_broken_areas_toml(tmp_path: Path) -> None:
     """Verify ReviewSetupValidator raises on invalid TOML or manifest schema errors."""
     repo = build_minimal_review_tree(tmp_path)

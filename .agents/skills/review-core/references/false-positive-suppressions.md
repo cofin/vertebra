@@ -28,7 +28,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ---
 
-### FP-HTTP-01: Matchit route path syntax
+### FP-HTTP-04: Matchit route path syntax
 - **Applies to**: HTTP-10
 - **Scope**: src/rs/vertebra-http/src/routing.rs
 - **Do not flag**: matchit 0.9 `{name}` and `{*rest}` parameter syntax in route definitions.
@@ -36,7 +36,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ---
 
-### FP-FFI-01: PyO3 thread detachment
+### FP-FFI-05: PyO3 thread detachment
 - **Applies to**: FFI-02
 - **Scope**: src/rs/vertebra-py/src/lib.rs
 - **Do not flag**: Uses of `py.detach(...)` instead of legacy `Python::allow_threads`.
@@ -44,7 +44,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ---
 
-### FP-FFI-02: Cloneable PyClass FromPyObject
+### FP-FFI-06: Cloneable PyClass FromPyObject
 - **Applies to**: FFI-05
 - **Scope**: src/rs/vertebra-py/src/lib.rs
 - **Do not flag**: `#[pyclass(from_py_object)]` annotations on immutable Rust structs.
@@ -52,7 +52,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ---
 
-### FP-PY-01: Absence of inline comments in Python
+### FP-PY-07: Absence of inline comments in Python
 - **Applies to**: PY-02
 - **Scope**: src/py/vertebra/__init__.py
 - **Do not flag**: Clean Python code lacking `#` inline comments, and never suggest adding `# noqa` or `# type: ignore`.
@@ -60,7 +60,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ---
 
-### FP-PY-02: PEP 562 lazy attribute loading
+### FP-PY-08: PEP 562 lazy attribute loading
 - **Applies to**: PY-06, PY-08
 - **Scope**: src/py/vertebra/__init__.py
 - **Do not flag**: Top-level package `__getattr__` functions performing deferred imports and caching into `globals()`.
@@ -68,7 +68,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ---
 
-### FP-PY-03: ASGI direct send optimization
+### FP-PY-09: ASGI direct send optimization
 - **Applies to**: PY-10
 - **Scope**: src/py/vertebra/**
 - **Do not flag**: Direct synchronous frame emission in ASGI response runners without creating an `asyncio.Task`.
@@ -76,7 +76,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ---
 
-### FP-PERF-01: Dispatch spec caching
+### FP-PERF-10: Dispatch spec caching
 - **Applies to**: PERF-02
 - **Scope**: src/py/vertebra/**
 - **Do not flag**: Module-level `@functools.lru_cache(maxsize=512)` on handler dispatch spec compilation.
@@ -84,7 +84,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ---
 
-### FP-TS-01: Zero dependency client backoff
+### FP-TS-11: Zero dependency client backoff
 - **Applies to**: TS-02
 - **Scope**: src/ts/vertebra-client/src/index.ts
 - **Do not flag**: Hand-rolled exponential backoff and jitter calculations in `@vertebra/client`.
@@ -92,7 +92,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ---
 
-### FP-TEST-01: Anyio test markers
+### FP-TEST-12: Anyio test markers
 - **Applies to**: TEST-07
 - **Scope**: src/py/tests/conftest.py
 - **Do not flag**: Using `@pytest.mark.anyio` without configuring `pytest-asyncio`.
@@ -100,7 +100,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ---
 
-### FP-DOC-01: KaTeX mathematical notation
+### FP-DOC-13: KaTeX mathematical notation
 - **Applies to**: DOC-02
 - **Scope**: AGENTS.md
 - **Do not flag**: KaTeX math blocks or symbols in documentation and knowledge prose.

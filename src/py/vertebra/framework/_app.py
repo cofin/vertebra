@@ -45,7 +45,6 @@ from vertebra.framework._router import (
     _normalize_path,
     normalize_prefix,
 )
-from vertebra.framework._welcome import WelcomePageRenderer
 from vertebra.framework.di import (
     DEFAULT_SCOPES,
     DependencyKey,
@@ -59,11 +58,8 @@ from vertebra.framework.params import LayerParameters, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security._principal import AuthorizationSnapshot
-from vertebra.server._discovery import DiscoveryDocument
-from vertebra.server._mounts import resolve_mount_target, validate_mount_target_spec
-from vertebra.server._offload import OffloadPlan
 from vertebra.typing import LifecycleHook
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import encode_grpc_frame_into
 
 if TYPE_CHECKING:
@@ -75,6 +71,8 @@ if TYPE_CHECKING:
     )
     from vertebra.framework.middleware._types import MiddlewareCallable, MiddlewareInput
     from vertebra.framework.security._policy import AuthenticationPolicy
+    from vertebra.server._discovery import DiscoveryDocument
+    from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = ("CrossOriginIsolationPolicy", "HandlerInfo", "LifecycleHook", "State", "Vertebra", "_make_handler_id")
@@ -82,6 +80,8 @@ __all__ = ("CrossOriginIsolationPolicy", "HandlerInfo", "LifecycleHook", "State"
 
 class State(dict[str, Any]):
     """Mutable application state dictionary seeded at app scope."""
+
+    __slots__ = ()
 
 
 class HandlerInfo(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
@@ -136,6 +136,7 @@ class Vertebra:
         "_shutdown_hooks",
         "_startup_hooks",
         "_state",
+        "_static_mounts",
         "_stores",
         "_tags",
         "_type_encoders",
@@ -174,6 +175,7 @@ class Vertebra:
         on_app_init: Sequence[Callable[[AppConfig], AppConfig]] = (),
         discovery_documents: Sequence[Any] = (),
         on_app_ready: Sequence[Callable[[Any], None]] = (),
+        static_mounts: Sequence[StaticMountOffloadSpec] = (),
         debug: bool = False,
         cross_origin_isolation: CrossOriginIsolationMode | CrossOriginIsolationPolicy = "off",
     ) -> None:
@@ -211,6 +213,7 @@ class Vertebra:
             on_app_init=list(on_app_init),
             discovery_documents=list(discovery_documents),
             on_app_ready=list(on_app_ready),
+            static_mounts=list(static_mounts),
         )
 
         if not any(isinstance(plugin, MsgspecDIPlugin) for plugin in app_config.plugins):
@@ -218,7 +221,7 @@ class Vertebra:
 
         openapi_plugin_cls: Any = None
         if app_config.openapi_config is not None:
-            openapi_mod = ensure_module("vertebra.framework.openapi")
+            openapi_mod = import_module("vertebra.framework.openapi")
             openapi_plugin_cls = openapi_mod.OpenAPIPlugin
             if not any(isinstance(plugin, openapi_plugin_cls) for plugin in app_config.plugins):
                 app_config.plugins.append(openapi_plugin_cls(app_config.openapi_config))
@@ -298,6 +301,7 @@ class Vertebra:
         self._opt: dict[str, Any] = dict(app_config.opt)
         self._parameters: LayerParameters = coerce_layer_parameters(app_config.parameters)
         self._tags: tuple[str, ...] = tuple(app_config.tags)
+        self._static_mounts: tuple[StaticMountOffloadSpec, ...] = tuple(app_config.static_mounts)
 
         self._procedure_router = ProcedureRouter(
             guards=self._guards,
@@ -317,7 +321,7 @@ class Vertebra:
 
         if app_config.openapi_config is not None:
             if openapi_plugin_cls is None:
-                openapi_mod = ensure_module("vertebra.framework.openapi")
+                openapi_mod = import_module("vertebra.framework.openapi")
                 openapi_plugin_cls = openapi_mod.OpenAPIPlugin
             has_openapi_plugin = any(isinstance(plugin, openapi_plugin_cls) for plugin in self._plugins)
             if not has_openapi_plugin:
@@ -479,6 +483,11 @@ class Vertebra:
         return tuple(self._mounts)
 
     @property
+    def static_mounts(self) -> tuple[StaticMountOffloadSpec, ...]:
+        """All configured static file mounts emitted to Rust offload."""
+        return self._static_mounts
+
+    @property
     def discovery_documents(self) -> tuple[DiscoveryDocument, ...]:
         """Published discovery documents in first-publication order, one per path."""
         return tuple(self._discovery_documents.values())
@@ -521,16 +530,21 @@ class Vertebra:
             and proxy_spec is None
             and hosts_spec is None
             and logging_spec is None
+            and not self._static_mounts
         ):
             return None
-        return OffloadPlan(
-            compression=compression_spec,
-            cors=cors_spec,
-            static_mounts=(),
-            openapi=None,
-            proxy_headers=proxy_spec,
-            allowed_hosts=hosts_spec,
-            request_logging=logging_spec,
+        offload_mod = import_module("vertebra.server._offload")
+        return cast(
+            "OffloadPlan",
+            offload_mod.OffloadPlan(
+                compression=compression_spec,
+                cors=cors_spec,
+                static_mounts=self._static_mounts,
+                openapi=None,
+                proxy_headers=proxy_spec,
+                allowed_hosts=hosts_spec,
+                request_logging=logging_spec,
+            ),
         )
 
     def publish_discovery_document(self, document: DiscoveryDocument) -> bool:
@@ -1124,8 +1138,11 @@ class Vertebra:
         norm_prefix = normalize_prefix(prefix)
         resolved_sub_app = sub_app
         if isinstance(sub_app, str):
-            validated = validate_mount_target_spec(sub_app, prefix=norm_prefix or "/")
-            resolved_sub_app = validated if lazy else resolve_mount_target(validated, prefix=norm_prefix or "/")
+            mounts_mod = import_module("vertebra.server._mounts")
+            validated = mounts_mod.validate_mount_target_spec(sub_app, prefix=norm_prefix or "/")
+            resolved_sub_app = (
+                validated if lazy else mounts_mod.resolve_mount_target(validated, prefix=norm_prefix or "/")
+            )
         if norm_prefix in {"", "/"} and self._welcome_route_active:
             welcome_id = _make_handler_id("GET", "/")
             self._handler_index.pop(welcome_id, None)
@@ -1140,6 +1157,7 @@ class Vertebra:
         is_dev = bool(force_dev or self._debug or dev_env)
         has_user_get_root = any(route.path == "/" and route.method.upper() in {"GET", "ANY"} for route in self._routes)
         has_root_mount = any(prefix in {"", "/"} for prefix, _, _ in self._mounts)
+        has_root_static_mount = any(mount.path_prefix == "/" for mount in self._static_mounts)
         has_frontend_root = (
             self._cross_origin_isolation.mode != "off"
             and self._cross_origin_isolation.frontend_prefix == "/"
@@ -1147,7 +1165,7 @@ class Vertebra:
         )
         welcome_id = _make_handler_id("GET", "/")
 
-        if not is_dev or has_user_get_root or has_root_mount or has_frontend_root:
+        if not is_dev or has_user_get_root or has_root_mount or has_root_static_mount or has_frontend_root:
             if self._welcome_route_active:
                 if not any(route.path == "/" and route.method.upper() == "GET" for route in self._routes):
                     self._handler_index.pop(welcome_id, None)
@@ -1158,7 +1176,8 @@ class Vertebra:
         if self._welcome_route_active and welcome_id in self._handlers:
             return True
 
-        welcome_handler = WelcomePageRenderer.make_handler(self)
+        welcome_mod = import_module("vertebra.framework._welcome")
+        welcome_handler = welcome_mod.WelcomePageRenderer.make_handler(self)
         self._handler_index[welcome_id] = HandlerInfo(
             handler_id=welcome_id,
             method="GET",
@@ -1172,7 +1191,7 @@ class Vertebra:
 
     def enable_docs(self, config: Any = None) -> Any:
         """Enable OpenAPI schema and configured interactive documentation portals."""
-        openapi_mod = ensure_module("vertebra.framework.openapi")
+        openapi_mod = import_module("vertebra.framework.openapi")
         cfg = config or openapi_mod.OpenAPIConfig()
         builder = openapi_mod.OpenAPISpecBuilder.from_app(self, config=cfg)
         self._openapi_config = cfg

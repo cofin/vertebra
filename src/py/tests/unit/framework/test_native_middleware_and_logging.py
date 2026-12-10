@@ -1,10 +1,11 @@
-"""Unit tests for native Vertebra middleware chains, offload configs, RequestLoggingConfig, and TestClient parity."""
+"""Unit tests for native Vertebra middleware chains, offload configs, RequestLoggingConfig, and SyncTestClient parity."""
 
 from __future__ import annotations
 
 import gzip
 import logging
 import threading
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -31,6 +32,7 @@ from vertebra.framework.middleware import (
     MiddlewareProtocol,
     build_builtin_middlewares,
 )
+from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.server._dispatch import (
     _compile_worker_middleware_pipeline,
     dispatch_batch,
@@ -40,7 +42,7 @@ from vertebra.server._handler_spec import compile_handler_spec, compile_handler_
 from vertebra.server._loops import EventLoopPool
 from vertebra.server.worker import Worker, _resolve_app_middlewares
 from vertebra.telemetry import TelemetryConfig, TelemetryPlugin, TraceContext
-from vertebra.testing import AsyncTestClient, TestClient
+from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.utils.serializers import decode_json
 
 
@@ -88,7 +90,7 @@ def test_middleware_outer_to_inner_ordering_across_layers() -> None:
         middleware=[_make_recorder("app_outer"), _make_recorder("app_inner")],
     )
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         resp = client.get("/api/items/42")
 
     assert resp.status_code == 200
@@ -139,7 +141,7 @@ def test_sync_short_circuit_and_protocol_middleware() -> None:
 
     app = Vertebra(route_handlers=[protected], middleware=[tagger, block_without_token])
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         denied = client.get("/protected")
         assert denied.status_code == 401
         assert denied.text == "unauthorized"
@@ -183,7 +185,7 @@ def test_middleware_modifies_404_405_and_error_responses() -> None:
 
     app = Vertebra(route_handlers=[only_get, http_err, boom], middleware=[app_mw])
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         r404 = client.get("/missing")
         assert r404.status_code == 404
         assert r404.headers["x-app-seen"] == "404"
@@ -205,7 +207,7 @@ def test_middleware_modifies_404_405_and_error_responses() -> None:
 
     assert seen_statuses == [404, 405, 418, 500]
 
-    with TestClient(app, raise_server_exceptions=True) as strict_client, pytest.raises(RuntimeError, match="boom"):
+    with SyncTestClient(app, raise_server_exceptions=True) as strict_client, pytest.raises(RuntimeError, match="boom"):
         strict_client.get("/boom")
 
 
@@ -227,7 +229,7 @@ def test_zero_overhead_fast_path_when_middleware_unused() -> None:
     assert spec.is_async is False
     assert _resolve_app_middlewares(app) == ()
 
-    client = TestClient(app, run_lifespan=False)
+    client = SyncTestClient(app, run_lifespan=False)
     assert client._app_middleware_pipeline is None
     assert client.get("/fast").text == "fast"
 
@@ -256,7 +258,7 @@ def test_cors_config_validation_preflight_and_response_headers() -> None:
         ),
     )
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         preflight = client.options(
             "/data",
             headers={
@@ -325,7 +327,7 @@ def test_compression_config_gzip_threshold_vary_and_exclusions() -> None:
         ),
     )
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         compressed = client.get("/large", headers={"Accept-Encoding": "gzip"})
         assert compressed.status_code == 200
         assert compressed.headers["content-encoding"] == "gzip"
@@ -372,7 +374,7 @@ def test_proxy_headers_trusted_vs_untrusted_and_hop_walk() -> None:
         ),
     )
 
-    with TestClient(app, client=("10.0.0.5", 44321)) as client:
+    with SyncTestClient(app, client=("10.0.0.5", 44321)) as client:
         trusted_resp = client.get(
             "/whoami",
             headers={
@@ -471,7 +473,7 @@ def test_allowed_hosts_exact_wildcard_ipv6_exclusions_and_www_redirect() -> None
         ),
     )
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         assert client.get("/ping", headers={"Host": "example.com:8080"}).status_code == 200
         assert client.get("/ping", headers={"Host": "v1.api.example.com"}).status_code == 200
         assert client.get("/ping", headers={"Host": "[::1]:8000"}).status_code == 200
@@ -491,7 +493,7 @@ def test_allowed_hosts_exact_wildcard_ipv6_exclusions_and_www_redirect() -> None
             www_redirect=False,
         ),
     )
-    with TestClient(no_redir_app) as client:
+    with SyncTestClient(no_redir_app) as client:
         assert client.get("/ping", headers={"Host": "www.example.com"}).status_code == 400
 
 
@@ -541,7 +543,7 @@ def test_request_logging_config_fields_redaction_trace_and_sink(caplog: pytest.L
         ),
     )
 
-    with TestClient(app, client=("203.0.113.10", 51000)) as client:
+    with SyncTestClient(app, client=("203.0.113.10", 51000)) as client:
         resp = client.post(
             "/login",
             headers={
@@ -588,7 +590,7 @@ def test_request_logging_config_fields_redaction_trace_and_sink(caplog: pytest.L
     ctx = TraceContext(trace_id=trace_id, span_id=span_id, trace_flags=1)
     token = TraceContext.set_current(ctx)
     try:
-        with caplog.at_level(logging.INFO, logger=logger_name), TestClient(text_app) as client:
+        with caplog.at_level(logging.INFO, logger=logger_name), SyncTestClient(text_app) as client:
             assert client.get("/healthz").status_code == 200
     finally:
         TraceContext.reset_current(token)
@@ -624,7 +626,7 @@ def test_telemetry_plugin_wires_request_logging_config() -> None:
     app = Vertebra(route_handlers=[ping], plugins=[plugin])
     assert app.request_logging_config is not None
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         resp = client.get("/ping")
         assert resp.status_code == 200
 
@@ -778,7 +780,7 @@ def test_offload_plan_json_matches_rust_schema_and_avoids_double_execution(
     )
     assert len(active_with_body_logging) == 1
 
-    with TestClient(sink_app) as client:
+    with SyncTestClient(sink_app) as client:
         resp = client.get(
             "/hello",
             headers={
@@ -859,3 +861,55 @@ async def test_worker_middleware_pipeline_and_dispatch_batch() -> None:
     assert len(submitted) == 2
     statuses = {r.request_id: r.status for r in submitted}
     assert statuses == {7: 200, 8: 404}
+
+
+def test_static_files_plugin_populates_offload_plan_and_suppresses_welcome_route(tmp_path: Path) -> None:
+    """Verify StaticFilesPlugin populates app.static_mounts, emits Rust offload keys, and claims root."""
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "index.html").write_bytes(b"<html>ok</html>")
+
+    app = Vertebra(
+        debug=True,
+        plugins=[
+            StaticFilesPlugin(
+                StaticFilesConfig(
+                    path="/",
+                    directories=(dist_dir,),
+                    html_mode=True,
+                    send_as_attachment=False,
+                    headers={"X-Static-Mount": "root"},
+                    follow_symlinks=True,
+                    exclude_prefixes=("/api", "/health/"),
+                    precompressed=False,
+                    immutable_max_age=86_400,
+                    default_max_age=60,
+                )
+            )
+        ],
+    )
+
+    assert len(app.static_mounts) == 1
+    assert app.routes == ()
+    assert app.ensure_dev_welcome_route(force_dev=True) is False
+
+    plan = app.build_offload_plan()
+    assert plan is not None
+    raw_json = _extract_offload_config_json(app)
+    assert raw_json is not None
+    decoded = decode_json(raw_json)
+    assert decoded == plan.to_server_config()
+    assert decoded["static_mounts"] == [
+        {
+            "path_prefix": "/",
+            "directories": [str(dist_dir.resolve())],
+            "html_mode": True,
+            "send_as_attachment": False,
+            "headers": {"X-Static-Mount": "root"},
+            "follow_symlinks": True,
+            "exclude_prefixes": ["/api", "/health"],
+            "precompressed": False,
+            "immutable_max_age_secs": 86_400,
+            "default_max_age_secs": 60,
+        }
+    ]

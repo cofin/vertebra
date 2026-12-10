@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+import vertebra.extensions.apex as apex_mod
 from vertebra.agent.confirmation import ConfirmationGate as RuntimeConfirmationGate
 from vertebra.extensions.apex import (
     ApexAccessPolicy,
@@ -26,7 +27,9 @@ from vertebra.extensions.apex import (
     ConfirmationGate,
     DualityViewSpec,
     OracleSessionManager,
+    ORDSRestTransport,
 )
+from vertebra.extensions.apex import gateway as apex_gateway_mod
 from vertebra.extensions.apex.gateway import ConfirmationGate as GatewayConfirmationGate
 from vertebra.framework.live import LiveState
 from vertebra.typing import UnsupportedBackendError
@@ -559,3 +562,12 @@ async def test_oracle_session_manager_trusted_package_and_evict_on_failed_detach
     assert bad_pool.conn.evicted is True
     assert bad_pool.conn.client_identifier is None
     assert bad_pool.conn.ecid is None
+
+
+def test_ords_rest_transport_clean_break_export() -> None:
+    """Verify ORDSRestTransport is exported with canonical uppercase ORDS casing and zero legacy alias."""
+    assert ORDSRestTransport is apex_gateway_mod.ORDSRestTransport
+    assert "ORDSRestTransport" in apex_mod.__all__
+    assert "ORDSRestTransport" in apex_gateway_mod.__all__
+    assert not hasattr(apex_mod, "OrdsRestTransport")
+    assert not hasattr(apex_gateway_mod, "OrdsRestTransport")

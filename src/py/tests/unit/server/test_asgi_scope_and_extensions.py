@@ -340,3 +340,87 @@ async def test_asgi_protocol_zerocopysend_pathsend_and_lifespan_batch(tmp_path: 
     assert inline_done == 2
     assert shared_state["count"] == 10
     assert seen_paths_and_states == [("/items", "/v2", 11), ("/", "/v2", 11)]
+
+
+@pytest.mark.parametrize("missing_key", ["app", "route_handler", "custom_extra"])
+def test_asgi_scope_missing_key_get_pop_setdefault(missing_key: str) -> None:
+    """Verify get, pop, and setdefault handle missing known and extra keys without spurious errors."""
+    scope = AsgiScope.from_parts(method="GET", path="/items")
+
+    assert scope.get(missing_key) is None
+    assert scope.get(missing_key, "fallback") == "fallback"
+    assert scope.pop(missing_key, "fallback") == "fallback"
+    with pytest.raises(KeyError, match=missing_key):
+        scope.pop(missing_key)
+
+    assert scope.setdefault(missing_key, "inserted") == "inserted"
+    assert scope[missing_key] == "inserted"
+    assert scope.setdefault(missing_key, "ignored") == "inserted"
+    assert scope.pop(missing_key) == "inserted"
+    assert missing_key not in scope
+
+
+def test_asgi_scope_deleted_standard_key_and_materialization_parity() -> None:
+    """Verify deleted, re-inserted, and extra keys maintain exact parity across items, values, copy, and dict."""
+    scope = AsgiScope.from_parts(method="POST", path="/orig", query_string="a=1")
+    del scope["path"]
+    assert "path" not in scope
+    assert scope.get("path") is None
+    assert scope.get("path", "fallback") == "fallback"
+    assert scope.pop("path", "fallback") == "fallback"
+    with pytest.raises(KeyError, match="path"):
+        scope.pop("path")
+
+    assert scope.setdefault("path", "/restored") == "/restored"
+    scope["path"] = "/new"
+    del scope["query_string"]
+    scope["app"] = "my-app"
+    scope["custom_a"] = 1
+    scope["custom_b"] = "two"
+
+    keys = scope.keys()
+    items = scope.items()
+    values = scope.values()
+    copied = scope.copy()
+    as_dict = dict(scope)
+
+    item_keys = [k for k, _ in items]
+    item_values = [v for _, v in items]
+    assert len(item_keys) == len(set(item_keys))
+    assert len(scope) == len(keys) == len(items) == len(values) == len(copied) == len(as_dict)
+    assert item_keys == keys
+    assert item_values == values
+    assert dict(items) == copied == as_dict
+    assert "query_string" not in copied
+    assert copied["path"] == "/new"
+    assert copied["app"] == "my-app"
+    assert copied["custom_a"] == 1
+    assert copied["custom_b"] == "two"
+
+
+@pytest.mark.parametrize("materialize", ["copy", "dict"])
+def test_asgi_scope_materialization_clones_and_caches_lifespan_state(materialize: str) -> None:
+    """Verify copy() and dict(scope) materialize and cache per-request shallow copies of lifespan_state."""
+    init_transport()
+    shared_state: dict[str, object] = {"count": 10, "token": "test-token-placeholder"}
+    observed: list[tuple[bool, bool, object]] = []
+
+    async def inspect_app(scope: Any, receive: Any, send: Any) -> None:
+        await receive()
+        materialized = scope.copy() if materialize == "copy" else dict(scope)
+        state_copy = materialized["state"]
+        is_isolated = state_copy is not shared_state
+        is_cached = state_copy is scope["state"]
+        state_copy["count"] = 99
+        observed.append((is_isolated, is_cached, scope["state"]["count"]))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    done = drive_asgi_batch(
+        inspect_app,
+        [Request.from_parts("GET", "/state-check", b"", request_id=705)],
+        lifespan_state=shared_state,
+    )
+    assert done == 1
+    assert shared_state["count"] == 10
+    assert observed == [(True, True, 99)]

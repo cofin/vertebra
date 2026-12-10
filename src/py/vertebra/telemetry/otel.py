@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 import msgspec
 
-from vertebra._vertebra import SpanRing, format_traceparent, parse_traceparent
+from vertebra._vertebra import SpanBuffer, format_traceparent, parse_traceparent
 from vertebra.utils.module_loader import import_optional
 
 __all__ = (
@@ -133,7 +133,7 @@ class SpanExporter:
 
     def __init__(self, capacity: int = 4096) -> None:
         self.capacity = max(1, capacity)
-        self._ring = SpanRing(self.capacity)
+        self._ring = SpanBuffer(self.capacity)
         self.append_record: Callable[[tuple[Any, ...]], None] = self._ring.push
         """Append one span given as its `SpanData` field tuple, in field order."""
 

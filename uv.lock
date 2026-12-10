@@ -5,12 +5,12 @@ resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
@@ -597,12 +597,12 @@ resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
@@ -647,12 +647,12 @@ resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
@@ -5508,29 +5508,29 @@ wheels = [
 
 [[package]]
 name = "vertebra-bigquery"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-bigquery" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-bundler"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-bundler" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-core"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -5544,6 +5544,9 @@ dependencies = [
 a2a = [
     { name = "a2a-sdk", extra = ["signing"] },
     { name = "grpcio" },
+]
+acp = [
+    { name = "websockets" },
 ]
 arrow = [
     { name = "pyarrow" },
@@ -5830,11 +5833,12 @@ requires-dist = [
     { name = "vertebra-valkey", marker = "extra == 'valkey'", editable = "src/rs/vertebra-valkey" },
     { name = "wasmtime", marker = "extra == 'wasmtime'", specifier = ">=25.0" },
     { name = "webauthn", marker = "extra == 'passkeys'", specifier = ">=3.0.1" },
+    { name = "websockets", marker = "extra == 'acp'", specifier = ">=15.0" },
     { name = "winloop", marker = "sys_platform == 'win32' and extra == 'winloop'", specifier = ">=0.8.1" },
     { name = "zstandard", marker = "extra == 'zstandard'", specifier = ">=0.23" },
     { name = "zuvloop", marker = "python_full_version >= '3.14' and extra == 'zuvloop'", specifier = ">=0.0.17" },
 ]
-provides-extras = ["arrow", "aws", "a2a", "embeddings", "iap", "passkeys", "cryptography", "datafusion", "numpy", "opentelemetry", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "databricks", "db2", "duckdb", "mongodb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "sybase", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
+provides-extras = ["arrow", "aws", "a2a", "acp", "embeddings", "iap", "passkeys", "cryptography", "datafusion", "numpy", "opentelemetry", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "databricks", "db2", "duckdb", "mongodb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "sybase", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
 
 [package.metadata.requires-dev]
 bench = [
@@ -5982,157 +5986,157 @@ test = [
 
 [[package]]
 name = "vertebra-databricks"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-databricks" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-db2"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-db2" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-duckdb"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-duckdb" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-mongodb"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-mongodb" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-mssql"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-mssql" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-mysql"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-mysql" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-oracle"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-oracle" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-postgres"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-postgres" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-redis"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-redis" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-spanner"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-spanner" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-sqlite"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-sqlite" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-storage"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-storage" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-sybase"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-sybase" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "vertebra-valkey"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "src/rs/vertebra-valkey" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.11.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
 
 [[package]]
 name = "wasmtime"

@@ -18,10 +18,10 @@ from vertebra.db.dbapi import (
     AsyncDBAPIConnection,
 )
 from vertebra.extensions.sqlalchemy.async_adapter import (
-    AsyncAdapt_vertebra_connection,
-    AsyncAdapt_vertebra_cursor,
-    AsyncAdapt_vertebra_ss_cursor,
-    SQLAlchemyAsyncDBAPI,
+    AsyncSQLAlchemyDBAPI,
+    SQLAlchemyAsyncConnection,
+    SQLAlchemyAsyncCursor,
+    SQLAlchemyAsyncStreamingCursor,
 )
 
 if TYPE_CHECKING:
@@ -30,10 +30,10 @@ if TYPE_CHECKING:
 
 @pytest.mark.anyio
 async def test_async_dialect_sqlite_transaction_ownership() -> None:
-    """AsyncAdapt_vertebra_connection owns transactions through SQLAlchemy's async adapter."""
+    """SQLAlchemyAsyncConnection owns transactions through SQLAlchemy's async adapter."""
     driver = AsyncSQLiteDriver()
     await driver.execute("CREATE TABLE transaction_items (id INTEGER)")
-    module = SQLAlchemyAsyncDBAPI(dialect="sqlite")
+    module = AsyncSQLAlchemyDBAPI(dialect="sqlite")
     adapted = await greenlet_spawn(module.connect, driver=driver, share_pool=False)
     try:
         cursor = await greenlet_spawn(adapted.cursor)
@@ -46,7 +46,7 @@ async def test_async_dialect_sqlite_transaction_ownership() -> None:
 
 @pytest.mark.anyio
 async def test_async_adapter_never_calls_cursor_aenter(monkeypatch: pytest.MonkeyPatch) -> None:
-    """AsyncAdapt_vertebra_cursor executes statements without awaiting cursor.__aenter__."""
+    """SQLAlchemyAsyncCursor executes statements without awaiting cursor.__aenter__."""
     orig_cursor = AsyncSQLiteDriver.cursor
 
     class _NoAenterCursorProxy:
@@ -212,15 +212,15 @@ async def test_async_adapter_setinputsizes_var_nextset_and_terminate() -> None:
             forced_closed = True
             self.closed = True
 
-    dbapi = SQLAlchemyAsyncDBAPI(dialect="sqlite")
+    dbapi = AsyncSQLAlchemyDBAPI(dialect="sqlite")
     raw_graceful = _FakeAsyncConnection()
-    adapted = AsyncAdapt_vertebra_connection(dbapi, cast("Any", raw_graceful))
+    adapted = SQLAlchemyAsyncConnection(dbapi, cast("Any", raw_graceful))
     assert adapted.autocommit is False
     adapted.autocommit = True
     assert raw_graceful.autocommit is True
 
     cur = await greenlet_spawn(adapted.cursor)
-    assert isinstance(cur, AsyncAdapt_vertebra_cursor)
+    assert isinstance(cur, SQLAlchemyAsyncCursor)
     assert cur._awaitable_cursor_close is True
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", RuntimeWarning)
@@ -246,7 +246,7 @@ async def test_async_adapter_setinputsizes_var_nextset_and_terminate() -> None:
     await greenlet_spawn(cur.close)
 
     ss_cur = await greenlet_spawn(adapted.cursor, True)
-    assert isinstance(ss_cur, AsyncAdapt_vertebra_ss_cursor)
+    assert isinstance(ss_cur, SQLAlchemyAsyncStreamingCursor)
     await greenlet_spawn(ss_cur.close)
 
     await greenlet_spawn(adapted.terminate)
@@ -254,7 +254,7 @@ async def test_async_adapter_setinputsizes_var_nextset_and_terminate() -> None:
     assert raw_graceful.closed is True
 
     raw_force = _FakeAsyncConnection()
-    adapted_force = AsyncAdapt_vertebra_connection(dbapi, cast("Any", raw_force))
+    adapted_force = SQLAlchemyAsyncConnection(dbapi, cast("Any", raw_force))
     with warnings.catch_warnings(record=True) as caught_force:
         warnings.simplefilter("always", RuntimeWarning)
         adapted_force.terminate()
@@ -273,7 +273,7 @@ async def test_async_adapter_async_creator_fn_and_error_hierarchy() -> None:
         created_drivers.append(driver)
         return AsyncDBAPIConnection(driver=driver, share_pool=False)
 
-    pg_dbapi = SQLAlchemyAsyncDBAPI(paramstyle="numeric_dollar", dialect="postgresql")
+    pg_dbapi = AsyncSQLAlchemyDBAPI(paramstyle="numeric_dollar", dialect="postgresql")
     assert not hasattr(pg_dbapi, "sqlite_version")
     assert not hasattr(pg_dbapi, "sqlite_version_info")
     assert pg_dbapi.paramstyle == "numeric_dollar"
@@ -284,13 +284,13 @@ async def test_async_adapter_async_creator_fn_and_error_hierarchy() -> None:
     assert issubclass(pg_dbapi.OperationalError, pg_dbapi.DatabaseError)
     assert issubclass(pg_dbapi.DatabaseError, pg_dbapi.Error)
 
-    sqlite_dbapi = SQLAlchemyAsyncDBAPI(dialect="sqlite")
+    sqlite_dbapi = AsyncSQLAlchemyDBAPI(dialect="sqlite")
     assert isinstance(sqlite_dbapi.sqlite_version, str)
     assert isinstance(sqlite_dbapi.sqlite_version_info, tuple)
 
     adapted = await greenlet_spawn(sqlite_dbapi.connect, async_creator_fn=_make_conn)
     try:
-        assert isinstance(adapted, AsyncAdapt_vertebra_connection)
+        assert isinstance(adapted, SQLAlchemyAsyncConnection)
         assert len(created_drivers) == 1
     finally:
         await greenlet_spawn(adapted.close)
@@ -309,7 +309,7 @@ async def test_async_adapter_async_creator_fn_and_error_hierarchy() -> None:
 async def test_asyncio_adapter_receives_native_async_cursor() -> None:
     """Verify SQLAlchemy asyncio adapter holds an exact AsyncSQLiteCursor and executes queries."""
     driver = AsyncSQLiteDriver()
-    module = SQLAlchemyAsyncDBAPI(dialect="sqlite")
+    module = AsyncSQLAlchemyDBAPI(dialect="sqlite")
     adapted = await greenlet_spawn(module.connect, driver=driver, share_pool=False)
     try:
         cursor = await greenlet_spawn(adapted.cursor)

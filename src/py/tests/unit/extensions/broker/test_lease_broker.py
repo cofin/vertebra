@@ -23,14 +23,14 @@ from vertebra._vertebra import LeaseBroker, StatementCache
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.alchemy import broker as alchemy_broker
-from vertebra.extensions.alchemy.broker import AsyncSHMSessionBroker, SyncSHMSessionBroker
+from vertebra.extensions.alchemy.broker import AsyncSessionBroker, SyncSessionBroker
 from vertebra.extensions.broker import (
-    AsyncSHMBrokerTransport,
+    AsyncBrokerTransport,
     BrokerAttachError,
     BrokerConfig,
     BrokerSegmentInUseError,
     LeaseQuarantinedError,
-    SyncSHMBrokerTransport,
+    SyncBrokerTransport,
 )
 from vertebra.extensions.broker import transport as transport_mod
 from vertebra.extensions.broker.transport import AsyncBrokerLeaseSource, SyncBrokerLeaseSource
@@ -174,23 +174,23 @@ def test_worker_role_attach_failures_raise_without_fallback(case: str) -> None:
     """Verify worker role never falls back to create_named and raises typed attach errors."""
     if case == "worker_missing_name":
         with pytest.raises(BrokerAttachError):
-            SyncSHMBrokerTransport(BrokerConfig(role="worker"))
+            SyncBrokerTransport(BrokerConfig(role="worker"))
         return
 
     name = unique_shm_name("werr")
 
     if case == "enoent":
         with pytest.raises(BrokerAttachError):
-            SyncSHMBrokerTransport(BrokerConfig(shm_name=name, role="worker"))
+            SyncBrokerTransport(BrokerConfig(shm_name=name, role="worker"))
         assert not shm_exists(name)
         return
 
-    owner = SyncSHMBrokerTransport(
+    owner = SyncBrokerTransport(
         BrokerConfig(pool_size=2, max_overflow=0, statement_cache_capacity=16, shm_name=name, role="owner")
     )
     try:
         with pytest.raises(BrokerSegmentInUseError) as exc_info:
-            SyncSHMBrokerTransport(
+            SyncBrokerTransport(
                 BrokerConfig(pool_size=6, max_overflow=2, statement_cache_capacity=16, shm_name=name, role="worker")
             )
         assert exc_info.value.segment_name == name
@@ -202,10 +202,10 @@ def test_worker_role_attach_failures_raise_without_fallback(case: str) -> None:
 def test_owner_and_worker_roles_share_pool_capacity() -> None:
     """Verify owner and worker role transports share a single underlying LeaseBroker capacity."""
     name = unique_shm_name("role")
-    owner = SyncSHMBrokerTransport(
+    owner = SyncBrokerTransport(
         BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50, shm_name=name, role="owner")
     )
-    worker = SyncSHMBrokerTransport(
+    worker = SyncBrokerTransport(
         BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50, shm_name=name, role="worker")
     )
     try:
@@ -321,11 +321,11 @@ class _MinimalAsyncLeaseSource:
 
 @pytest.mark.parametrize("use_minimal_source", [False, True])
 def test_sync_session_broker_transport_delegation_and_non_underflow(use_minimal_source: bool) -> None:
-    """Verify SyncSHMSessionBroker delegates acquire/release/in_use without underflowing or requiring transport.release."""
+    """Verify SyncSessionBroker delegates acquire/release/in_use without underflowing or requiring transport.release."""
     if use_minimal_source:
         source = _MinimalSyncLeaseSource()
         assert isinstance(source, SyncBrokerLeaseSource)
-        broker = SyncSHMSessionBroker(transport=source, capacity=2)
+        broker = SyncSessionBroker(transport=source, capacity=2)
         assert broker.in_use == 0
         assert broker.acquire() is True
         assert broker.in_use == 1
@@ -342,8 +342,8 @@ def test_sync_session_broker_transport_delegation_and_non_underflow(use_minimal_
         assert broker.in_use == 0
         return
 
-    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
-    broker = SyncSHMSessionBroker(transport=transport, capacity=1)
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    broker = SyncSessionBroker(transport=transport, capacity=1)
     assert broker.in_use == 0
     assert broker.acquire() is True
     assert transport.metrics().active_leases == 1
@@ -361,11 +361,11 @@ def test_sync_session_broker_transport_delegation_and_non_underflow(use_minimal_
 @pytest.mark.anyio
 @pytest.mark.parametrize("use_minimal_source", [False, True])
 async def test_async_session_broker_transport_delegation_and_sync_hook_error(use_minimal_source: bool) -> None:
-    """Verify AsyncSHMSessionBroker delegates async acquire/release/in_use and rejects sync pool hooks."""
+    """Verify AsyncSessionBroker delegates async acquire/release/in_use and rejects sync pool hooks."""
     if use_minimal_source:
         source = _MinimalAsyncLeaseSource()
         assert isinstance(source, AsyncBrokerLeaseSource)
-        broker = AsyncSHMSessionBroker(transport=source, capacity=2)
+        broker = AsyncSessionBroker(transport=source, capacity=2)
         assert broker.in_use == 0
         assert await broker.acquire() is True
         assert broker.in_use == 1
@@ -381,8 +381,8 @@ async def test_async_session_broker_transport_delegation_and_sync_hook_error(use
         assert lease.released is True
         assert broker.in_use == 0
     else:
-        transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
-        broker = AsyncSHMSessionBroker(transport=transport, capacity=1)
+        transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+        broker = AsyncSessionBroker(transport=transport, capacity=1)
         assert broker.in_use == 0
         assert await broker.acquire() is True
         assert transport.metrics().active_leases == 1
@@ -398,9 +398,9 @@ async def test_async_session_broker_transport_delegation_and_sync_hook_error(use
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", RuntimeWarning)
-        with pytest.raises(InterfaceError):
+        with pytest.raises(InterfaceError, match="AsyncSessionBroker.*SyncSessionBroker"):
             broker.on_checkout(object())
-        with pytest.raises(InterfaceError):
+        with pytest.raises(InterfaceError, match="AsyncSessionBroker.*SyncSessionBroker"):
             broker.on_checkin(object())
 
     runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
@@ -409,8 +409,8 @@ async def test_async_session_broker_transport_delegation_and_sync_hook_error(use
 
 def test_sync_session_broker_single_index_checkout_and_checkin() -> None:
     """Verify on_checkout indexes each lease once in _active_leases and on_checkin clears both maps."""
-    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
-    broker = SyncSHMSessionBroker(transport=transport, capacity=2)
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    broker = SyncSessionBroker(transport=transport, capacity=2)
     conn = object()
 
     broker.on_checkout(conn)
@@ -431,7 +431,7 @@ async def test_session_broker_attach_and_acquire_avoid_placeholder_compile_and_s
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify attach_to_engine never compiles placeholder SQL and acquire_lease avoids inspect.signature."""
-    sync_transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    sync_transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     compile_calls = 0
 
     def _fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
@@ -441,7 +441,7 @@ async def test_session_broker_attach_and_acquire_avoid_placeholder_compile_and_s
 
     monkeypatch.setattr(sync_transport, "get_or_compile_statement", _fail_if_called)
 
-    sync_broker = SyncSHMSessionBroker(transport=sync_transport, capacity=2)
+    sync_broker = SyncSessionBroker(transport=sync_transport, capacity=2)
 
     sa_mod = import_optional("sqlalchemy")
     if sa_mod is not None:
@@ -462,8 +462,8 @@ async def test_session_broker_attach_and_acquire_avoid_placeholder_compile_and_s
     sync_lease = sync_broker.acquire_lease()
     assert sync_broker.release_lease(sync_lease) is True
 
-    async_broker = AsyncSHMSessionBroker(
-        transport=AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0)),
+    async_broker = AsyncSessionBroker(
+        transport=AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0)),
         capacity=2,
     )
     async_lease = await async_broker.acquire_lease()
@@ -472,8 +472,8 @@ async def test_session_broker_attach_and_acquire_avoid_placeholder_compile_and_s
 
 @pytest.mark.anyio
 async def test_async_driver_releases_async_broker_transport_lease_without_warnings() -> None:
-    """Verify an async driver releases AsyncSHMBrokerTransport leases cleanly on query and transaction end."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    """Verify an async driver releases AsyncBrokerTransport leases cleanly on query and transaction end."""
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     driver = AsyncPostgreSQLDriver(
         PostgreSQLConfig(dsn="postgresql://localhost/test"),
         pool=FakeAsyncPostgresPool(FakePostgresCluster()),
@@ -497,7 +497,7 @@ async def test_async_driver_releases_async_broker_transport_lease_without_warnin
 
 
 def test_session_brokers_reject_non_conforming_transport_without_quarantine() -> None:
-    """Verify SyncSHMSessionBroker and AsyncSHMSessionBroker reject transports missing quarantine()."""
+    """Verify SyncSessionBroker and AsyncSessionBroker reject transports missing quarantine()."""
 
     class _NoQuarantineTransport:
         def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> object:
@@ -510,19 +510,19 @@ def test_session_brokers_reject_non_conforming_transport_without_quarantine() ->
 
     bad_transport: Any = _NoQuarantineTransport()
     with pytest.raises(TypeError, match="SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
-        SyncSHMSessionBroker(transport=bad_transport)
+        SyncSessionBroker(transport=bad_transport)
     with pytest.raises(TypeError, match="SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
-        AsyncSHMSessionBroker(transport=bad_transport)
+        AsyncSessionBroker(transport=bad_transport)
     with pytest.raises(TypeError, match="SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
-        SyncSHMSessionBroker(transport=cast("Any", object()))
+        SyncSessionBroker(transport=cast("Any", object()))
 
 
 @pytest.mark.anyio
 async def test_async_broker_release_bypasses_sync_pool_waiters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify AsyncSHMBrokerTransport.release executes inline without queuing behind SyncPool waiters."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    """Verify AsyncBrokerTransport.release executes inline without queuing behind SyncPool waiters."""
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     lease = await transport.acquire(worker_id=1)
     assert transport.metrics().active_leases == 1
 
@@ -541,7 +541,7 @@ async def test_async_broker_c128_contention_bypasses_sync_pool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify c=128 concurrent async acquires over 10 slots complete without SyncPool submissions."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=10, max_overflow=0, acquire_timeout_ms=5000))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=10, max_overflow=0, acquire_timeout_ms=5000))
 
     class _ForbidSyncPool:
         @classmethod
@@ -569,7 +569,7 @@ async def test_async_broker_c128_contention_bypasses_sync_pool(
 
 
 async def _wait_until_waiters_queued(
-    transport: AsyncSHMBrokerTransport,
+    transport: AsyncBrokerTransport,
     expected: int,
     *,
     partition: int | None = None,
@@ -600,7 +600,7 @@ async def _wait_until_waiters_queued(
 @pytest.mark.anyio
 async def test_async_broker_leader_cancel_promotes_follower() -> None:
     """Verify cancelling the oldest waiter still wakes remaining followers on remote/native release."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
     held = await transport.acquire(worker_id=1)
 
     first_waiter = asyncio.create_task(transport.acquire(worker_id=2, timeout_ms=2000))
@@ -632,7 +632,7 @@ async def test_async_broker_leader_cancel_promotes_follower() -> None:
 @pytest.mark.anyio
 async def test_async_broker_multi_slot_remote_release_wakes_all_waiters() -> None:
     """Verify remote multi-slot releases wake queued waiters without losing the cross-process watcher."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=3, max_overflow=0, acquire_timeout_ms=2000))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=3, max_overflow=0, acquire_timeout_ms=2000))
     held = [await transport.acquire(worker_id=idx + 1) for idx in range(3)]
 
     w1 = asyncio.create_task(transport.acquire(worker_id=11, timeout_ms=2000))
@@ -658,7 +658,7 @@ async def test_async_broker_multi_slot_remote_release_wakes_all_waiters() -> Non
 @pytest.mark.anyio
 async def test_async_broker_sustained_local_contention_fifo_no_starvation() -> None:
     """Verify oldest queued waiter acquires in FIFO order without starvation under continuous local churn."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
     held = await transport.acquire(worker_id=1)
 
     order: list[str] = []
@@ -686,7 +686,7 @@ async def test_async_broker_sustained_local_contention_fifo_no_starvation() -> N
 @pytest.mark.anyio
 async def test_async_broker_cross_thread_release_sync_wakes_other_loop() -> None:
     """Verify release_sync() from another OS thread wakes a waiting coroutine via call_soon_threadsafe."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
     held = await transport.acquire(worker_id=1)
 
     waiter = asyncio.create_task(transport.acquire(worker_id=2, timeout_ms=2000))
@@ -708,8 +708,8 @@ async def test_async_broker_cross_thread_release_sync_wakes_other_loop() -> None
 
 
 def test_async_broker_weakref_evicts_closed_event_loop() -> None:
-    """Verify closed event loops that contended on AsyncSHMBrokerTransport are garbage-collected."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
+    """Verify closed event loops that contended on AsyncBrokerTransport are garbage-collected."""
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
 
     async def _contend_once() -> None:
         held = await transport.acquire(worker_id=1)
@@ -734,7 +734,7 @@ def test_async_broker_weakref_evicts_closed_event_loop() -> None:
 @pytest.mark.anyio
 async def test_async_broker_release_sync_wakes_local_waiter() -> None:
     """Verify lease.release_sync() wakes a queued async waiter directly on the same loop."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
     held = await transport.acquire(worker_id=1)
 
     waiter_one = asyncio.create_task(transport.acquire(worker_id=2, timeout_ms=2000))
@@ -758,9 +758,9 @@ async def test_async_broker_release_sync_wakes_local_waiter() -> None:
 
 @pytest.mark.anyio
 async def test_async_broker_cross_process_wake_via_named_shm() -> None:
-    """Verify a remote OS process releasing a named SHM slot wakes AsyncSHMBrokerTransport promptly."""
+    """Verify a remote OS process releasing a named SHM slot wakes AsyncBrokerTransport promptly."""
     name = unique_shm_name("wake")
-    transport = AsyncSHMBrokerTransport(
+    transport = AsyncBrokerTransport(
         BrokerConfig(pool_size=1, max_overflow=0, shm_name=name, role="owner", acquire_timeout_ms=2000)
     )
     ctx = mp.get_context("spawn")
@@ -794,7 +794,7 @@ async def test_async_broker_cross_process_wake_via_named_shm() -> None:
 @pytest.mark.anyio
 async def test_async_broker_multi_partition_waiters_no_starvation() -> None:
     """Verify releasing partition A wakes a waiter blocked on global capacity in partition B."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
     part_a = transport.register_partition("pool-a", pool_size=1, max_overflow=0)
     part_b = transport.register_partition("pool-b", pool_size=1, max_overflow=0)
 
@@ -813,7 +813,7 @@ async def test_async_broker_multi_partition_waiters_no_starvation() -> None:
 @pytest.mark.anyio
 async def test_async_broker_zero_and_short_timeout_cleanup() -> None:
     """Verify zero-timeout fails immediately and short timeouts leave zero leaked waiters or leases."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
     held = await transport.acquire(worker_id=1)
 
     with pytest.raises(TimeoutError, match="Connection broker pool exhausted"):
@@ -842,7 +842,7 @@ async def test_async_broker_zero_and_short_timeout_cleanup() -> None:
 @pytest.mark.anyio
 async def test_async_broker_cross_thread_release_no_stale_local_wake_debt() -> None:
     """Verify late _on_slot_freed after watcher advances seq never swallows a subsequent remote release."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=2000))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=2000))
     held1 = await transport.acquire(worker_id=1)
     held2 = await transport.acquire(worker_id=2)
 
@@ -873,7 +873,7 @@ async def test_async_broker_cross_thread_release_no_stale_local_wake_debt() -> N
 
 def test_async_broker_eager_task_factory_no_deadlock() -> None:
     """Verify contended acquire never deadlocks _waiter_lock when loop uses asyncio.eager_task_factory."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=2000))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=2000))
 
     async def _run() -> None:
         loop = asyncio.get_running_loop()
@@ -892,3 +892,54 @@ def test_async_broker_eager_task_factory_no_deadlock() -> None:
     assert transport.metrics().active_leases == 0
     assert transport.metrics().total_acquired == 64
     assert transport.metrics().total_released == 64
+
+
+@pytest.mark.parametrize("use_partition", [False, True])
+def test_lease_broker_acquire_fastpath_contention_and_zero_timeout(use_partition: bool) -> None:
+    """Verify LeaseBroker.acquire and acquire_in fastpath, contended wakeup, and zero-timeout metrics."""
+    broker = LeaseBroker(pool_size=1, max_overflow=0)
+    pid = os.getpid()
+    partition = broker.register_partition(pool_key_hash=4242, pool_size=1, max_overflow=0) if use_partition else None
+
+    def _acquire(timeout_ms: int) -> Any:
+        if partition is None:
+            return broker.acquire(worker_pid=pid, ttl_ns=0, timeout_ms=timeout_ms, bind_key_hash=0)
+        return broker.acquire_in(partition=partition, worker_pid=pid, ttl_ns=0, timeout_ms=timeout_ms, bind_key_hash=0)
+
+    first = _acquire(timeout_ms=500)
+    assert first is not None
+    assert broker.stats().active_leases == 1
+    assert broker.stats().total_acquired == 1
+
+    assert _acquire(timeout_ms=0) is None
+    assert broker.stats().total_timeouts == 1
+    assert _acquire(timeout_ms=0) is None
+    assert broker.stats().total_timeouts == 2
+
+    acquired_event = threading.Event()
+    waiter_result: list[Any] = []
+
+    def _waiter() -> None:
+        waiter_result.append(_acquire(timeout_ms=2000))
+        acquired_event.set()
+
+    waiter_thread = threading.Thread(target=_waiter, daemon=True)
+    waiter_thread.start()
+    time.sleep(0.03)
+    assert not acquired_event.is_set()
+
+    assert broker.release(first.slot_index, first.generation) is True
+    assert acquired_event.wait(timeout=2.0)
+    waiter_thread.join(timeout=2.0)
+
+    assert len(waiter_result) == 1
+    second = waiter_result[0]
+    assert second is not None
+    assert broker.release(second.slot_index, second.generation) is True
+    assert broker.stats().active_leases == 0
+    assert broker.stats().total_acquired == 2
+    assert broker.stats().total_timeouts == 2
+
+    if partition is not None:
+        with pytest.raises(ValueError):
+            broker.acquire_in(partition=999, worker_pid=pid, ttl_ns=0, timeout_ms=100, bind_key_hash=0)

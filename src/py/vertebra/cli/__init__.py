@@ -54,7 +54,6 @@ def _build_cli() -> Any:
     queues_mod = ensure_module("vertebra.cli.queues")
     run_mod = ensure_module("vertebra.cli.run")
     security_mod = ensure_module("vertebra.cli.security")
-    workers_mod = ensure_module("vertebra.cli.workers")
 
     config_mod.configure_rich_click()
 
@@ -94,7 +93,6 @@ def _build_cli() -> Any:
     root_cli.add_command(ai_mod.ai)
     root_cli.add_command(queues_mod.queues)
     root_cli.add_command(security_mod.security)
-    root_cli.add_command(workers_mod.workers)
     root_cli.add_command(build_mod.build, name="build")
     root_cli.add_command(convert_mod.convert)
     root_cli.add_command(doctor_mod.doctor)

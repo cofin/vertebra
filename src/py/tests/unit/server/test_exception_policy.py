@@ -13,6 +13,7 @@ from vertebra._vertebra import Request, Response
 from vertebra.framework import di as _framework_di
 from vertebra.framework._config import AppConfig
 from vertebra.framework._exceptions import (
+    HTTPException,
     NotFoundException,
     ServerException,
     ServiceUnavailableException,
@@ -40,7 +41,7 @@ from vertebra.server._exception_policy import (
     handle_exception_sync,
     log_exception_event,
 )
-from vertebra.server._responses import _AsyncErrorStub
+from vertebra.server._responses import _AsyncErrorStub, _format_default_native_error
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import decode_json
 
@@ -858,3 +859,72 @@ async def test_async_error_stub_logs_method_path_and_request_id(
     assert "PATCH" in msg
     assert "/orders/303" in msg
     assert "request_id=303" in msg
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "method", "path", "expect_error_log"),
+    [
+        pytest.param(lambda: HTTPException(status_code=418, detail="teapot"), "POST", "/brew", False, id="http"),
+        pytest.param(
+            lambda: ParamValidationError("too large", errors=[{"key": "limit", "message": "too large"}]),
+            "GET",
+            "/items",
+            False,
+            id="param-validation",
+        ),
+        pytest.param(lambda: PermissionDeniedError("forbidden"), "DELETE", "/admin", False, id="permission-denied"),
+        pytest.param(lambda: RuntimeError("unexpected crash"), "PUT", "/crash", True, id="generic-exception"),
+    ],
+)
+def test_format_default_native_error_matches_handle_exception_sync(
+    exc_factory: Any,
+    method: str,
+    path: str,
+    expect_error_log: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """_format_default_native_error produces identical responses and logging to handle_exception_sync."""
+    req = _make_request(method=method, path=path, request_id=404)
+    exc_a = _raised_error(exc_factory())
+    exc_b = _raised_error(exc_factory())
+
+    with caplog.at_level(logging.DEBUG, logger="vertebra.server.exceptions"):
+        expected = handle_exception_sync(exc_a, req, ExceptionDispatchContext())
+        expected_records = [r for r in caplog.records if r.name == "vertebra.server.exceptions"]
+        caplog.clear()
+        actual = _format_default_native_error(exc_b, req.request_id, method, path)
+        actual_records = [r for r in caplog.records if r.name == "vertebra.server.exceptions"]
+
+    assert actual.status == expected.status
+    assert actual.request_id == expected.request_id
+    assert actual.headers == expected.headers
+    assert decode_json(bytes(actual.body)) == decode_json(bytes(expected.body))
+    if expect_error_log:
+        assert len(actual_records) == len(expected_records) == 1
+        assert actual_records[0].levelno == expected_records[0].levelno == logging.ERROR
+        assert method in actual_records[0].getMessage()
+        assert path in actual_records[0].getMessage()
+        assert f"request_id={req.request_id}" in actual_records[0].getMessage()
+    else:
+        assert actual_records == expected_records == []
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "expected_detail"),
+    [
+        pytest.param("-", "-", "Validation failed", id="both-placeholder"),
+        pytest.param("GET", "-", "Validation failed", id="path-placeholder"),
+        pytest.param("-", "/items", "Validation failed", id="method-placeholder"),
+        pytest.param("GET", "/items", "Validation failed for GET /items", id="concrete-stub"),
+    ],
+)
+def test_normalize_validation_error_placeholder_stub_detail(
+    method: str,
+    path: str,
+    expected_detail: str,
+) -> None:
+    """_normalize_validation_error omits method/path from detail when given placeholder '-' metadata."""
+    stub = _AsyncErrorStub(request_id=505, method=method, path=path)
+    normalized = _normalize_validation_error(ParamValidationError("bad input"), {}, request=stub)
+    assert isinstance(normalized, ValidationException)
+    assert normalized.detail == expected_detail

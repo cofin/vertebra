@@ -72,7 +72,7 @@ Configure built-in HTTP policies directly on `Vertebra(...)`:
 - **`AllowedHostsConfig`**: Host header validation with optional `www.` redirect (`allowed_hosts`, `exclude_paths`, `www_redirect`, `redirect_domains`).
 - **`RequestLoggingConfig`**: Structured JSON or text access logging with selectable `request_fields` and `response_fields`, case-insensitive redaction (`obfuscate_headers`, `obfuscate_cookies`, `obfuscate_body_fields`), precompiled `exclude_paths`, `x-request-id`, and W3C `trace_id` / `span_id` propagation.
 
-When serving under `vtb run`, `vertebra-http` executes CORS, compression, proxy-header parsing, host validation, and access logging off the GIL. Under `TestClient` or custom Python sinks, the matching Python middleware runs automatically with identical semantics.
+When serving under `vtb run`, `vertebra-http` executes CORS, compression, proxy-header parsing, host validation, and access logging off the GIL. Under `SyncTestClient` or custom Python sinks, the matching Python middleware runs automatically with identical semantics.
 
 ```python
 from vertebra import (
@@ -400,7 +400,7 @@ app = Vertebra(
   `forwarded_client_key`, or `composite_rate_limit_key`), returning HTTP 429
   (`TooManyRequestsException`) with `Retry-After`. Supply `store=` with a
   shared async `RateLimitStore` (`MemoryRateLimitStore`, `RedisRateLimitStore`,
-  `ValkeyRateLimitStore`, `SQLSpecRateLimitStore`, or `StoreRateLimiter`) to
+  `ValkeyRateLimitStore`, `SQLSpecRateLimitStore`, or `KVRateLimitStore`) to
   enforce limits across workers with `fail_closed=True` (HTTP 503 on store
   outages). Sensitive identity flows use `OperationRateLimitGuard` and the 19
   canonical `RATE_LIMITED_OPERATIONS` constants (`LOGIN`, `LOGIN_MFA`,

@@ -9,6 +9,7 @@ Covers:
 - Litestar `StoreQueueBackend` zero-vendor-import gate
 - SQLSpec `provider/` zero-`sqlite3`-import gate
 - BigQuery SQLSpec adapter zero-top-level-`pyarrow` gate
+- Native SQLSpec plugin and CLI zero-`litestar` and zero-private-`sqlspec` import gate
 """
 
 from __future__ import annotations
@@ -231,3 +232,63 @@ def test_bigquery_no_top_level_pyarrow() -> None:
     pkg_dir = _SQLSPEC_ADAPTERS_ROOT / "bigquery"
     driver_text = (pkg_dir / "driver.py").read_text(encoding="utf-8")
     assert "import pyarrow" not in driver_text
+
+
+def _is_forbidden_native_sqlspec_target(target: str) -> bool:
+    """Return True when ``target`` references Litestar or a private ``sqlspec`` module."""
+    if target == "litestar" or target.startswith("litestar."):
+        return True
+    if target == "sqlspec.extensions.litestar" or target.startswith("sqlspec.extensions.litestar."):
+        return True
+    if target == "sqlspec" or target.startswith("sqlspec."):
+        return any(part.startswith("_") for part in target.split("."))
+    return False
+
+
+@pytest.mark.parametrize("module_name", ["native.py", "cli.py"])
+def test_native_sqlspec_plugin_and_cli_have_zero_litestar_imports(module_name: str) -> None:
+    """Verify native SQLSpec plugin and CLI avoid Litestar and private ``sqlspec`` imports."""
+    module_path = _SQLSPEC_PACKAGE_ROOT / module_name
+    source = module_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(module_path))
+
+    dynamic_loaders = frozenset({"ensure_module", "import_optional", "import_string", "import_module", "__import__"})
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            violations.extend(
+                f"{module_name}:{node.lineno}: import {alias.name}"
+                for alias in node.names
+                if _is_forbidden_native_sqlspec_target(alias.name)
+            )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if _is_forbidden_native_sqlspec_target(mod):
+                violations.append(f"{module_name}:{node.lineno}: from {mod}")
+            if mod == "sqlspec" or mod.startswith("sqlspec."):
+                violations.extend(
+                    f"{module_name}:{node.lineno}: from {mod} import {alias.name}"
+                    for alias in node.names
+                    if alias.name.startswith("_")
+                )
+        elif isinstance(node, ast.Call):
+            callee = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else None
+            )
+            if callee not in dynamic_loaders:
+                continue
+            call_arg_nodes = [*node.args, *(kw.value for kw in node.keywords)]
+            violations.extend(
+                f"{module_name}:{node.lineno}: {callee}({arg_node.value!r})"
+                for arg_node in call_arg_nodes
+                if isinstance(arg_node, ast.Constant)
+                and isinstance(arg_node.value, str)
+                and _is_forbidden_native_sqlspec_target(arg_node.value)
+            )
+
+    assert violations == [], f"Forbidden imports in {module_name}: {violations}"

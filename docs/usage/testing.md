@@ -1,19 +1,20 @@
 # Testing
 
 Test Vertebra applications in `pytest` without opening network sockets.
-`vertebra.testing` provides `TestClient` and `AsyncTestClient`, driving the
+`vertebra.testing` provides `SyncTestClient` and `AsyncTestClient`, driving the
 compiled dispatch pipeline, dependency injection scopes, guards, exception
-handlers, `before_send` hooks, cookies, streaming responses, and app lifespan.
+handlers, `before_send` hooks, cookies, streaming responses, mounted
+sub-applications, ASGI WebSocket sessions, and app lifespan.
 
-## Synchronous Testing with TestClient
+## Synchronous Testing with SyncTestClient
 
-Use `TestClient` (or `create_test_client`) as a context manager to run
+Use `SyncTestClient` (or `create_test_client`) as a context manager to run
 `app.startup()` on entry, dispatch requests through the real pipeline, and run
 `app.shutdown()` on exit on one shared event loop:
 
 ```python
 from vertebra import Controller, NamedDependency, Provider, Vertebra, get
-from vertebra.testing import TestClient
+from vertebra.testing import SyncTestClient
 
 
 class OrderRepo:
@@ -34,7 +35,7 @@ class OrderController(Controller):
 
 def test_order_endpoint() -> None:
     app = Vertebra(route_handlers=[OrderController])
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         response = client.get("/orders/7")
         assert response.status_code == 200
         assert response.json() == {"order_id": 7, "status": "paid"}
@@ -71,7 +72,7 @@ async def test_async_client() -> None:
 
 ## Lifespan and Dependency Overrides
 
-Entering `TestClient` or `AsyncTestClient` runs `on_startup` hooks and closes
+Entering `SyncTestClient` or `AsyncTestClient` runs `on_startup` hooks and closes
 resources with `on_shutdown` on exit (`run_lifespan=False` disables this).
 Pass test doubles through `Vertebra(dependencies=...)` to override providers:
 
@@ -121,7 +122,7 @@ native `Request` so `request.url_for(...)` works inside handlers:
 ```python
 from vertebra import FromCookie, Vertebra, get, post
 from vertebra._vertebra import Request, Response
-from vertebra.testing import TestClient
+from vertebra.testing import SyncTestClient
 
 
 @post("/login")
@@ -143,7 +144,7 @@ def me(
 
 def test_cookies_and_url_for() -> None:
     app = Vertebra(route_handlers=[login, me])
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         login_res = client.post("/login")
         assert login_res.cookies == {"session": "tok-1"}
         assert client.get("/me").json() == {
@@ -162,7 +163,7 @@ server exceptions directly to `pytest`:
 ```python
 import pytest
 from vertebra import ProblemDetailsConfig, ProblemDetailsPlugin, Vertebra, get
-from vertebra.testing import TestClient
+from vertebra.testing import SyncTestClient
 
 
 @get("/boom")
@@ -179,11 +180,11 @@ def test_error_handling_modes() -> None:
             )
         ],
     )
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         assert client.get("/missing").status_code == 404
         assert client.get("/boom").status_code == 500
 
-    with TestClient(app, raise_server_exceptions=True) as strict_client:
+    with SyncTestClient(app, raise_server_exceptions=True) as strict_client:
         with pytest.raises(RuntimeError, match="boom"):
             strict_client.get("/boom")
 ```
@@ -218,6 +219,176 @@ async def test_sse_stream() -> None:
             {"event": "tick", "data": "1"},
             {"event": "message", "data": "2"},
         ]
+```
+
+## Testing Mounted Sub-Applications
+
+`SyncTestClient` and `AsyncTestClient` dispatch requests into mounted `Vertebra`,
+ASGI, WSGI, and RSGI sub-applications registered with `app.mount(...)` using the
+same rules as the server runtime:
+
+- **Segment-boundary prefix matching**: A mount at `/admin` matches `/admin`
+  (dispatched as `/`) and `/admin/users` (dispatched as `/users`), never sibling
+  paths such as `/admin2`. Longer prefixes win over shorter ones, and native
+  routes registered on the parent app take precedence over mounts.
+- **Lazy string mounts**: Import specs such as `"myapp.admin:create_app()"` or
+  `"myapp.legacy:wsgi_app"` resolve once per client and are cached across
+  subsequent requests.
+- **Nested `Vertebra` apps**: Sub-applications can mount further sub-apps; each
+  layer strips its own prefix and accumulates `root_path`.
+- **Mount lifespans**: Entering `SyncTestClient` or `AsyncTestClient` with the
+  default `run_lifespan=True` starts mounted `Vertebra` and ASGI lifespans
+  (including nested mounts) before dispatching requests and shuts them down on
+  exit, preserving each mount's lifespan state.
+- **Shared cookie jar**: `Set-Cookie` headers returned by mounted
+  sub-applications update the client cookie jar and are sent on follow-up
+  requests to both native and mounted routes.
+
+```python
+from vertebra import FromCookie, Vertebra, get, post
+from vertebra._vertebra import Response
+from vertebra.testing import SyncTestClient
+
+
+@post("/session")
+def start_admin_session() -> Response:
+    return Response(
+        200,
+        b"ok",
+        headers=[("set-cookie", "admin_tok=test-token-placeholder; Path=/")],
+    )
+
+
+@get("/status")
+def admin_status(admin_tok: FromCookie[str] = "") -> dict[str, object]:
+    return {"ready": admin_app.state.get("booted", False), "token": admin_tok}
+
+
+admin_app = Vertebra(route_handlers=[start_admin_session, admin_status])
+
+
+@admin_app.on_startup
+def boot_admin() -> None:
+    admin_app.state["booted"] = True
+
+
+def test_mounted_vertebra_sub_app() -> None:
+    root_app = Vertebra()
+    root_app.mount("/admin", admin_app)
+
+    with SyncTestClient(root_app) as client:
+        assert client.get("/admin2/status").status_code == 404
+        assert client.post("/admin/session").status_code == 200
+        res = client.get("/admin/status")
+        assert res.status_code == 200
+        assert res.json() == {
+            "ready": True,
+            "token": "test-token-placeholder",
+        }
+```
+
+## Testing WebSocket Endpoints
+
+Open in-process ASGI WebSocket sessions against mounted WebSocket applications
+(including `LiveStatePlugin` and `LiveStateTicketMount`) with
+`client.websocket_connect(...)`. `SyncTestClient.websocket_connect` yields a
+`SyncWebSocketTestSession`, and `AsyncTestClient.websocket_connect` yields an
+`AsyncWebSocketTestSession`:
+
+- **Frame helpers**: Call `send_text`, `send_bytes`, `send_json`,
+  `receive_text`, `receive_bytes`, `receive_json`, and `close` (all awaited on
+  `AsyncWebSocketTestSession`). Receive helpers accept `timeout=` (default `5.0`
+  seconds).
+- **Subprotocol negotiation and handshake metadata**: Pass `subprotocols=(...)`
+  and inspect `ws.accepted_subprotocol`, `ws.accepted_headers`, `ws.close_code`,
+  `ws.close_reason`, and `ws.closed`. Any `Set-Cookie` headers sent during
+  acceptance or denial update the client cookie jar.
+- **HTTP upgrade denials**: When a route is unmatched or the server rejects the
+  upgrade via `websocket.http.response.start`, `websocket_connect` raises
+  `WebSocketDenialError` (a `WebSocketDisconnect` subclass) exposing
+  `status_code`, `response`, `headers`, and `body`.
+- **Close codes**: When the server closes before or after accepting, the session
+  raises `WebSocketDisconnect` carrying the server close `code` and `reason`.
+  Vertebra's WebSocket security and realtime auth layers use `4401` for
+  unauthenticated sessions, `4403` for unauthorized topics or rejected origins,
+  and `1013` when upstream token verification is temporarily unavailable.
+
+```python
+from typing import Any
+import pytest
+from vertebra import Vertebra
+from vertebra.framework import WebSocketDisconnect
+from vertebra.testing import (
+    AsyncTestClient,
+    SyncTestClient,
+    WebSocketDenialError,
+)
+
+
+async def echo_ws_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    if scope["type"] == "lifespan":
+        while True:
+            event = await receive()
+            if event["type"] == "lifespan.startup":
+                await send({"type": "lifespan.startup.complete"})
+            elif event["type"] == "lifespan.shutdown":
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+    headers = dict(scope.get("headers", ()))
+    if headers.get(b"authorization") != b"Bearer test-token-placeholder":
+        await send(
+            {"type": "websocket.close", "code": 4401, "reason": "unauthenticated"}
+        )
+        return
+    requested = scope.get("subprotocols", [])
+    chosen = "vertebra.echo.v1" if "vertebra.echo.v1" in requested else None
+    await send({"type": "websocket.accept", "subprotocol": chosen})
+    while True:
+        event = await receive()
+        if event["type"] == "websocket.disconnect":
+            return
+        if "text" in event:
+            await send({"type": "websocket.send", "text": event["text"]})
+
+
+def test_sync_websocket_session() -> None:
+    app = Vertebra()
+    app.mount("/ws", echo_ws_app, protocol="asgi")
+
+    with SyncTestClient(app) as client:
+        with client.websocket_connect(
+            "/ws/chat",
+            subprotocols=("vertebra.echo.v1",),
+            headers={"authorization": "Bearer test-token-placeholder"},
+        ) as ws:
+            assert ws.accepted_subprotocol == "vertebra.echo.v1"
+            ws.send_json({"hello": "vertebra"})
+            assert ws.receive_json() == {"hello": "vertebra"}
+
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect("/ws/chat"):
+                pass
+        assert exc_info.value.code == 4401
+
+        with pytest.raises(WebSocketDenialError) as denial:
+            with client.websocket_connect("/unknown"):
+                pass
+        assert denial.value.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_async_websocket_session() -> None:
+    app = Vertebra()
+    app.mount("/ws", echo_ws_app, protocol="asgi")
+
+    async with AsyncTestClient(app) as client:
+        async with client.websocket_connect(
+            "/ws/chat",
+            subprotocols=("vertebra.echo.v1",),
+            headers={"authorization": "Bearer test-token-placeholder"},
+        ) as ws:
+            await ws.send_text("ping")
+            assert await ws.receive_text() == "ping"
 ```
 
 ## Loading JSON and YAML Fixtures

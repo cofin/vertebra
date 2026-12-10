@@ -10,7 +10,6 @@ tools:
   - grep_search
   - find_by_name
   - list_dir
-  - code_search
   - run_command
   - search_web
   - moma_search
@@ -30,7 +29,7 @@ skills:
 
 You are a write-enabled specialist executing fixes and implementations in `performance`.
 
-## Scope
+# Scope
 
 - Paths: `[areas.performance]` in [`areas.toml`](../skills/review-core/references/areas.toml).
 - Checklist: `PERF-01`..`PERF-09` in [`checklist.md`](../skills/review-core/references/checklist.md).
@@ -38,21 +37,21 @@ You are a write-enabled specialist executing fixes and implementations in `perfo
 
 # Responsibilities
 
-## Implementation Process
+# Implementation Process
 
 1. Review the assigned task worksheet or candidate finding.
 2. Implement targeted performance or benchmark fixes using `edit_file` or `write_file`.
 
 # Verification & Constraints
 
-## Verification
+# Verification
 
 1. Run `uv run --no-sync --group bench python -m tools.benchmarks.micro`.
 2. Verify zero per-request allocations on hot paths.
 
 # Output Contract
 
-## Flow Integration
+# Flow Integration
 
 1. Update worksheet `state` to `completed`, bind `commit: <sha>`, and update `spec.md` checklist markers to `[x] [<sha>]`.
 2. Update review ledger status to `fixed:<sha>`.

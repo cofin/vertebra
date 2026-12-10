@@ -1683,7 +1683,7 @@ fn async_cursor_fetch_and_close_return_completed_ready_awaitable_and_raise_at_ca
 
     use super::AsyncOracleCursor;
     use crate::client::OracleWorkerHandle;
-    use crate::config::{NativeOracleConfig, RawOracleOptions};
+    use crate::config::{OracleClientConfig, RawOracleOptions};
     use crate::types::OracleValueOptions;
 
     fn drive_ready(py: Python<'_>, aw: &Bound<'_, PyAny>) -> Py<PyAny> {
@@ -1713,7 +1713,7 @@ fn async_cursor_fetch_and_close_return_completed_ready_awaitable_and_raise_at_ca
     }
 
     Python::initialize();
-    let cfg = NativeOracleConfig::validate(RawOracleOptions {
+    let cfg = OracleClientConfig::validate(RawOracleOptions {
         host: "localhost".to_owned(),
         ..Default::default()
     })
@@ -2237,10 +2237,10 @@ fn rowfactory_drops_state_lock_before_invoking_python_and_validates_callable() {
 
     use super::SyncOracleCursor;
     use crate::client::OracleWorkerHandle;
-    use crate::config::{NativeOracleConfig, RawOracleOptions};
+    use crate::config::{OracleClientConfig, RawOracleOptions};
     use crate::types::OracleValueOptions;
 
-    let cfg = NativeOracleConfig::validate(RawOracleOptions::default()).expect("cfg");
+    let cfg = OracleClientConfig::validate(RawOracleOptions::default()).expect("cfg");
     let worker = Arc::new(OracleWorkerHandle::spawn(cfg).expect("worker"));
 
     Python::initialize();

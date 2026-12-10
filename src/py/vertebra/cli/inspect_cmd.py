@@ -12,6 +12,7 @@ import msgspec
 
 import vertebra
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
+from vertebra.cli.plugin_registry import app_options
 from vertebra.framework._app import Vertebra
 from vertebra.framework._plugins import (
     CLIPluginProtocol,
@@ -44,6 +45,7 @@ _PLUGIN_PROTOCOL_TAGS: tuple[tuple[str, type[Any]], ...] = (
 
 
 @click.command("info")
+@app_options
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit application information as JSON.")
 def info(env: VertebraEnv, as_json: bool = False) -> None:
     """Display application metadata, route and mount counts, and registered plugins."""
@@ -55,6 +57,7 @@ def info(env: VertebraEnv, as_json: bool = False) -> None:
 
 
 @click.command("routes")
+@app_options
 @click.option("--method", default=None, help="Filter routes by HTTP/WebSocket method (case-insensitive).")
 @click.option("--tag", default=None, help="Filter routes by tag (case-insensitive).")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit route entries as JSON.")
@@ -85,6 +88,7 @@ def routes(
 
 
 @click.command("schema")
+@app_options
 @click.option(
     "--type",
     "schema_type",

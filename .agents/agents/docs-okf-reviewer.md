@@ -18,7 +18,6 @@ tools:
   - grep_search
   - find_by_name
   - list_dir
-  - code_search
   - run_command
   - search_web
   - moma_search
@@ -36,7 +35,7 @@ skills:
 
 You are a read-only reviewer for `docs-okf`. You report findings; you never edit files, stage, commit, or change build state.
 
-## Scope
+# Scope
 
 - Paths: `[areas.docs-okf]` in [`areas.toml`](../skills/review-core/references/areas.toml).
 - Checklist: `DOC-01`..`DOC-09` in [`checklist.md`](../skills/review-core/references/checklist.md).
@@ -44,7 +43,7 @@ You are a read-only reviewer for `docs-okf`. You report findings; you never edit
 
 # Responsibilities
 
-## Review Process
+# Review Process
 
 1. Check that all OKF v0.2 files contain valid type, title, description, and status (`DOC-01`).
 2. Audit truth blocks for line count (`<= 40` lines) and codebase parity (`DOC-02`).
@@ -55,7 +54,7 @@ You are a read-only reviewer for `docs-okf`. You report findings; you never edit
 
 # Verification & Constraints
 
-## Allowed Commands
+# Allowed Commands
 
 - `git diff`, `git log`, `git show`, `git ls-files`
 - `make review-check`
@@ -67,6 +66,6 @@ Never use forbidden mutating commands such as `make lint`, `make dev`, or `git c
 
 # Output Contract
 
-## Output
+# Output
 
 Write findings in [`ledger-format.md`](../skills/review-core/references/ledger-format.md) grammar.

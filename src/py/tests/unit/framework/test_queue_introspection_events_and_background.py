@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -13,18 +14,27 @@ from vertebra import Vertebra
 from vertebra.framework.queues import (
     BackgroundResponse,
     CronExpression,
+    CronLease,
     CronScheduler,
+    DeadLetterEntry,
     JobCancelledError,
     MemoryQueueBackend,
     NonRetryableError,
+    QueueBackend,
     QueueBackendSettings,
     QueueConfig,
+    QueueControlCapable,
     QueuedBackgroundTask,
     QueueEvent,
+    QueueIdentityCapable,
+    QueueIntrospectionCapable,
     QueuePlugin,
+    QueuePurgeCapable,
     QueueService,
     ScheduleConfig,
+    TaskEnvelope,
     TaskExecutionContext,
+    TaskLane,
     TaskRetryPolicy,
     beat,
     format_sse_event,
@@ -37,6 +47,17 @@ from vertebra.framework.queues import (
     publish_task_progress,
     require_current_task_context,
     task,
+)
+from vertebra.framework.queues.base import (
+    QueueCancelTaskCapable,
+    QueueGetTaskCapable,
+    QueueHasIdentityCapable,
+    QueueListTasksCapable,
+    QueueReserveIdentityCapable,
+    QueueResetIdentityCapable,
+    QueueRetryTaskCapable,
+    QueueStatisticsCapable,
+    TaskRecord,
 )
 from vertebra.server.lanes import LaneConfig, WorkerRunner
 
@@ -511,3 +532,336 @@ async def test_queue_plugin_lifecycle_binds_and_resets_default_service() -> None
     assert get_default_queue_service() is plugin.service
     await app.shutdown()
     assert get_default_queue_service() is None
+
+
+class _MinimalQueueBackend:
+    """Minimal QueueBackend stub implementing none of the optional capability protocols."""
+
+    def __init__(self) -> None:
+        self.items: list[TaskEnvelope] = []
+        self.dlq: list[DeadLetterEntry] = []
+        self.acked: list[str] = []
+
+    async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
+        self.items.append(envelope)
+        return envelope
+
+    async def dequeue(
+        self,
+        lanes: Sequence[TaskLane],
+        *,
+        batch_size: int = 1,
+        timeout_seconds: float = 0.0,
+    ) -> list[TaskEnvelope]:
+        del timeout_seconds
+        claimed: list[TaskEnvelope] = []
+        remaining: list[TaskEnvelope] = []
+        for env in self.items:
+            if len(claimed) < batch_size and env.lane in lanes:
+                claimed.append(env)
+            else:
+                remaining.append(env)
+        self.items = remaining
+        return claimed
+
+    async def ack(self, envelope: TaskEnvelope) -> bool:
+        self.acked.append(envelope.task_id)
+        return True
+
+    async def nack(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        error: Exception | str,
+        delay_seconds: float | None = None,
+        send_to_dlq: bool = False,
+    ) -> DeadLetterEntry | None:
+        del delay_seconds
+        if send_to_dlq:
+            entry = DeadLetterEntry(
+                dlq_id=envelope.task_id,
+                envelope=envelope,
+                error_type=type(error).__name__,
+                error_message=str(error),
+                failed_at=1.0,
+            )
+            self.dlq.append(entry)
+            return entry
+        self.items.append(envelope)
+        return None
+
+    async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
+        del now, batch_size
+        return 0
+
+    async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
+        return self.dlq[:limit]
+
+    async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
+        for idx, entry in enumerate(self.dlq):
+            if entry.dlq_id == dlq_id:
+                popped = self.dlq.pop(idx)
+                self.items.append(popped.envelope)
+                return popped.envelope
+        return None
+
+    async def acquire_lease(
+        self,
+        lease_key: str,
+        owner_id: str,
+        ttl_seconds: float,
+        *,
+        slot: str | None = None,
+    ) -> CronLease | None:
+        del lease_key, owner_id, ttl_seconds, slot
+        return None
+
+    async def renew_lease(
+        self,
+        lease_key: str,
+        owner_id: str,
+        ttl_seconds: float,
+        *,
+        slot: str | None = None,
+    ) -> CronLease | None:
+        del lease_key, owner_id, ttl_seconds, slot
+        return None
+
+    async def close(self) -> None:
+        return None
+
+
+class _LegacyReleaseMinimalBackend(_MinimalQueueBackend):
+    """Minimal QueueBackend exposing claim_id and legacy release_identity without QueueIdentityCapable."""
+
+    def __init__(self, claim_id: str) -> None:
+        super().__init__()
+        self._claim_id = claim_id
+        self.released_identities: list[tuple[str, str | None]] = []
+
+    @property
+    def claim_id(self) -> str:
+        return self._claim_id
+
+    async def release_identity(self, key: str, *, owner_id: str | None = None) -> bool:
+        self.released_identities.append((key, owner_id))
+        return True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "config",
+    [
+        QueueConfig(backend_url="memory://"),
+        QueueConfig(backend=QueueBackendSettings(kind="sqlite", dsn="sqlite:///:memory:")),
+    ],
+    ids=["memory", "sqlite"],
+)
+async def test_introspection_and_purge_dispatch_on_capable_backends(config: QueueConfig) -> None:
+    """Verify get_task, list_tasks, get_statistics, and purge_terminal dispatch via protocols."""
+    service = QueueService(config)
+    assert isinstance(service.backend, QueueIntrospectionCapable)
+    assert isinstance(service.backend, QueuePurgeCapable)
+
+    @task(lane="io", queue="billing")
+    async def invoice_job(order_id: str) -> str:
+        return f"invoiced:{order_id}"
+
+    service.register(invoice_job)
+    env = await service.enqueue("invoice_job", "ord-9")
+    assert await service.run_next() == "invoiced:ord-9"
+
+    record = await service.get_task(env.task_id)
+    assert record is not None
+    assert record.status == "completed"
+    assert record.result == "invoiced:ord-9"
+
+    page = await service.list_tasks(task_name="invoice_job", queue="billing")
+    assert page.total == 1
+    assert len(page.items) == 1
+    assert page.items[0].task_id == env.task_id
+
+    stats = await service.get_statistics(queue="billing")
+    assert stats.completed == 1
+    assert stats.total == 1
+
+    purged = await service.purge_terminal(older_than_seconds=0.0)
+    assert purged >= 1
+    after_stats = await service.get_statistics(queue="billing")
+    assert after_stats.total == 0
+    await service.close()
+
+
+@pytest.mark.anyio
+async def test_minimal_queue_backend_fallbacks_and_claim_id_protocol() -> None:
+    """Verify safe fallbacks on minimal QueueBackend stubs and _ClaimIdCapable worker_id resolution."""
+    stub = _MinimalQueueBackend()
+    assert isinstance(stub, QueueBackend)
+    assert not isinstance(stub, QueueIntrospectionCapable)
+    assert not isinstance(stub, QueueControlCapable)
+    assert not isinstance(stub, QueuePurgeCapable)
+    assert not isinstance(stub, QueueIdentityCapable)
+
+    service = QueueService(QueueConfig(consumer_name="fallback-consumer"), backend=stub)
+    observed_workers: list[str] = []
+
+    @task(lane="io", queue="ops")
+    async def ok_job(ctx: TaskExecutionContext) -> str:
+        observed_workers.append(ctx.worker_id)
+        return "done"
+
+    @task(lane="io", queue="ops")
+    async def fatal_job() -> str:
+        raise non_retryable("fatal")
+
+    service.register(ok_job)
+    service.register(fatal_job)
+
+    env_ok = await service.enqueue("ok_job")
+    assert await service.run_next() == "done"
+    assert observed_workers == ["fallback-consumer"]
+
+    cached_rec = await service.get_task(env_ok.task_id)
+    assert cached_rec is not None
+    assert cached_rec.status == "completed"
+    assert cached_rec.result == "done"
+
+    empty_page = await service.list_tasks(task_name="ok_job")
+    assert empty_page.items == ()
+    assert empty_page.total == 0
+
+    assert await service.purge_terminal(older_than_seconds=0.0) == 0
+    assert await service.get_task(env_ok.task_id) is None
+
+    env_fatal = await service.enqueue("fatal_job")
+    assert await service.cancel_task(env_fatal.task_id) is False
+    with pytest.raises(NonRetryableError):
+        await service.run_next()
+
+    stats = await service.get_statistics(queue="ops")
+    assert stats.dead_letter == 1
+    assert stats.dlq == 1
+    assert stats.total == 1
+
+    replayed = await service.retry_task(env_fatal.task_id)
+    assert replayed is not None
+    assert replayed.task_id == env_fatal.task_id
+    await service.close()
+
+    legacy_stub = _LegacyReleaseMinimalBackend(claim_id="custom-claim-7")
+    assert not isinstance(legacy_stub, QueueIdentityCapable)
+    legacy_service = QueueService(QueueConfig(consumer_name="ignored-consumer"), backend=legacy_stub)
+    legacy_workers: list[str] = []
+
+    @task(lane="io", unique_by="arguments", unique_until="terminal")
+    async def unique_legacy_job(item: str, ctx: TaskExecutionContext) -> str:
+        legacy_workers.append(ctx.worker_id)
+        return item
+
+    legacy_service.register(unique_legacy_job)
+    env_legacy = await legacy_service.enqueue("unique_legacy_job", "alpha")
+    assert await legacy_service.run_next() == "alpha"
+    assert legacy_workers == ["custom-claim-7"]
+    assert len(legacy_stub.released_identities) == 1
+    assert legacy_stub.released_identities[0][1] == env_legacy.task_id
+    await legacy_service.close()
+
+
+class _PartialCapabilityBackend(_MinimalQueueBackend):
+    """Third-party style backend implementing only a subset of optional capability methods."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelled_ids: list[tuple[str, bool]] = []
+        self.reserved: dict[str, str] = {}
+        self.reset_calls: list[tuple[str, str | None]] = []
+
+    async def get_task(self, task_id: str) -> TaskRecord | None:
+        for env in self.items:
+            if env.task_id == task_id:
+                return TaskRecord(
+                    task_id=env.task_id,
+                    task_name=env.task_name,
+                    status="ready",
+                    lane=env.lane,
+                    queue=env.queue,
+                )
+        return None
+
+    async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
+        self.cancelled_ids.append((task_id, include_running))
+        before = len(self.items)
+        self.items = [env for env in self.items if env.task_id != task_id]
+        return len(self.items) < before
+
+    async def reserve_identity(
+        self,
+        key: str,
+        task_id: str,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        del ttl_seconds
+        if key in self.reserved:
+            return False
+        self.reserved[key] = task_id
+        return True
+
+    async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
+        self.reset_calls.append((key, expected_task_id))
+        if expected_task_id is not None and self.reserved.get(key) != expected_task_id:
+            return False
+        return self.reserved.pop(key, None) is not None
+
+
+@pytest.mark.anyio
+async def test_partial_capability_backend_dispatches_implemented_methods_and_falls_back() -> None:
+    """Verify QueueService uses per-method capability protocols so partial backends work cleanly."""
+    partial = _PartialCapabilityBackend()
+    assert isinstance(partial, QueueGetTaskCapable)
+    assert not isinstance(partial, QueueListTasksCapable)
+    assert not isinstance(partial, QueueStatisticsCapable)
+    assert not isinstance(partial, QueueIntrospectionCapable)
+    assert isinstance(partial, QueueCancelTaskCapable)
+    assert not isinstance(partial, QueueRetryTaskCapable)
+    assert not isinstance(partial, QueueControlCapable)
+    assert isinstance(partial, QueueReserveIdentityCapable)
+    assert isinstance(partial, QueueResetIdentityCapable)
+    assert not isinstance(partial, QueueHasIdentityCapable)
+    assert not isinstance(partial, QueueIdentityCapable)
+
+    service = QueueService(backend=partial)
+
+    @task(lane="io", queue="partial", unique_by="arguments", unique_until="terminal")
+    async def work(item: str) -> str:
+        return f"done:{item}"
+
+    @task(lane="io", queue="partial")
+    async def boom() -> str:
+        raise non_retryable("explode")
+
+    service.register(work)
+    service.register(boom)
+
+    env = await service.enqueue("work", "a")
+    assert len(partial.reserved) == 1
+    inspected = await service.get_task(env.task_id)
+    assert inspected is not None
+    assert inspected.task_name == "work"
+    assert inspected.status == "ready"
+
+    assert (await service.list_tasks()).items == ()
+    assert await service.cancel_task(env.task_id) is True
+    assert partial.cancelled_ids == [(env.task_id, False)]
+    assert len(partial.reset_calls) == 1
+    assert partial.reserved == {}
+
+    env_fail = await service.enqueue("boom")
+    with pytest.raises(NonRetryableError):
+        await service.run_next()
+    stats = await service.get_statistics(queue="partial")
+    assert stats.dlq == 1
+    replayed = await service.retry_task(env_fail.task_id)
+    assert replayed is not None
+    assert replayed.task_id == env_fail.task_id
+    await service.close()

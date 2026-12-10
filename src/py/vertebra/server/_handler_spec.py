@@ -100,6 +100,10 @@ class HandlerSpec(msgspec.Struct, frozen=True, gc=False):
     """Optional pre-compiled callable resolving positional arguments from a `Request`."""
     exception_context: ExceptionDispatchContext | None = None
     """Optional route-scoped exception handling, hook, and debug context."""
+    error_method: str | None = None
+    """Static uppercase HTTP verb cached for lazy async error metadata."""
+    error_path: str | None = None
+    """Static literal route path cached for lazy async error metadata."""
 
 
 def compile_handler_spec(
@@ -134,6 +138,12 @@ def compile_handler_spec(
         )
         spec = msgspec.structs.replace(spec, exception_context=merged_ctx)
     bound_route = _resolve_bound_route(handler, route)
+    if bound_route is not None and bound_route.method and bound_route.method != "ANY" and "{" not in bound_route.path:
+        spec = msgspec.structs.replace(
+            spec,
+            error_method=bound_route.method,
+            error_path=bound_route.path,
+        )
     if bound_route is not None and bound_route.middleware:
         return _wrap_route_middleware_spec(
             spec,

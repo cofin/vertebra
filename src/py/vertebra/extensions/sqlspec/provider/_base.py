@@ -19,7 +19,7 @@ from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 from vertebra.db.driver import NotFoundError
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
 from vertebra.extensions.sqlspec._leases import validate_broker_lease_source
-from vertebra.extensions.sqlspec.provider.rpc import BrokerRpcRequest, BrokerRpcResponse
+from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import (
     decode_json,
@@ -317,14 +317,14 @@ class _BaseSQLSpecProvider[UpstreamT]:
 
     def _build_spilled_select_response(
         self,
-        request: BrokerRpcRequest,
+        request: BrokerRPCRequest,
         in_tx: bool,
         columns: list[str],
         row_count: int,
         cursor: ArrowCursor,
         key: tuple[int, int] | None = None,
-    ) -> BrokerRpcResponse:
-        """Record an active VTBARROW SHM cursor and return its Arrow SHM BrokerRpcResponse."""
+    ) -> BrokerRPCResponse:
+        """Record an active VTBARROW SHM cursor and return its Arrow SHM BrokerRPCResponse."""
         shm_name, byte_len, tracked_cols, _ = self._track_arrow_cursor(cursor, key=key)
         resolved_cols = list(columns) if columns else tracked_cols
         return self._ok_response(
@@ -412,17 +412,17 @@ class _BaseSQLSpecProvider[UpstreamT]:
         return rows, list(stream.columns), has_more
 
     @staticmethod
-    def _decode_raw_frame(payload: bytes | bytearray | memoryview) -> tuple[BrokerRpcRequest, bool]:
+    def _decode_raw_frame(payload: bytes | bytearray | memoryview) -> tuple[BrokerRPCRequest, bool]:
         """Decode a MessagePack or JSON RPC request frame and report whether JSON was used."""
         raw_bytes = bytes(payload)
         if raw_bytes.lstrip().startswith(b"{"):
             decoded_dict = decode_json(raw_bytes)
-            return msgspec.convert(decoded_dict, type=BrokerRpcRequest), True
-        return decode_msgpack(raw_bytes, type=BrokerRpcRequest), False
+            return msgspec.convert(decoded_dict, type=BrokerRPCRequest), True
+        return decode_msgpack(raw_bytes, type=BrokerRPCRequest), False
 
     @staticmethod
-    def _encode_raw_response(response: BrokerRpcResponse, *, is_json: bool) -> bytes:
-        """Encode a BrokerRpcResponse as JSON or MessagePack bytes."""
+    def _encode_raw_response(response: BrokerRPCResponse, *, is_json: bool) -> bytes:
+        """Encode a BrokerRPCResponse as JSON or MessagePack bytes."""
         return encode_json_bytes(response) if is_json else encode_msgpack_bytes(response)
 
     @staticmethod
@@ -438,15 +438,15 @@ class _BaseSQLSpecProvider[UpstreamT]:
 
     @staticmethod
     def _ok_response(
-        request: BrokerRpcRequest,
+        request: BrokerRPCRequest,
         *,
         slot_idx: int | None = None,
         generation: int | None = None,
         in_tx: bool = False,
         **extra: Any,
-    ) -> BrokerRpcResponse:
-        """Build a successful BrokerRpcResponse echoing request metadata."""
-        return BrokerRpcResponse(
+    ) -> BrokerRPCResponse:
+        """Build a successful BrokerRPCResponse echoing request metadata."""
+        return BrokerRPCResponse(
             request_id=request.request_id,
             ok=True,
             slot_idx=request.slot_idx if slot_idx is None else slot_idx,
@@ -457,11 +457,11 @@ class _BaseSQLSpecProvider[UpstreamT]:
 
     def _ok_select_one_response(
         self,
-        request: BrokerRpcRequest,
+        request: BrokerRPCRequest,
         key: tuple[int, int],
         row: Mapping[str, Any] | None,
-    ) -> BrokerRpcResponse:
-        """Build a successful BrokerRpcResponse for select_one and select_one_or_none."""
+    ) -> BrokerRPCResponse:
+        """Build a successful BrokerRPCResponse for select_one and select_one_or_none."""
         if row is None:
             return self._ok_response(
                 request,
@@ -481,11 +481,11 @@ class _BaseSQLSpecProvider[UpstreamT]:
 
     def _ok_select_value_response(
         self,
-        request: BrokerRpcRequest,
+        request: BrokerRPCRequest,
         key: tuple[int, int],
         scalar: Any,
-    ) -> BrokerRpcResponse:
-        """Build a successful BrokerRpcResponse for select_value and select_value_or_none."""
+    ) -> BrokerRPCResponse:
+        """Build a successful BrokerRPCResponse for select_value and select_value_or_none."""
         return self._ok_response(
             request,
             in_tx=self._tx_state_for(key, request.in_tx),
@@ -493,9 +493,9 @@ class _BaseSQLSpecProvider[UpstreamT]:
             rowcount=1 if scalar is not None else 0,
         )
 
-    def _error_response(self, request: BrokerRpcRequest, key: tuple[int, int], exc: Exception) -> BrokerRpcResponse:
-        """Build a failed BrokerRpcResponse capturing the exception type and formatted message."""
-        return BrokerRpcResponse(
+    def _error_response(self, request: BrokerRPCRequest, key: tuple[int, int], exc: Exception) -> BrokerRPCResponse:
+        """Build a failed BrokerRPCResponse capturing the exception type and formatted message."""
+        return BrokerRPCResponse(
             request_id=request.request_id,
             ok=False,
             slot_idx=request.slot_idx,

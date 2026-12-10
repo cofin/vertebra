@@ -12,7 +12,7 @@ from vertebra.extensions.litestar.cli import build_litestar_run_command
 from vertebra.extensions.litestar.config import VertebraConfig
 from vertebra.extensions.litestar.fastpath import (
     CompiledRoute,
-    FastPath,
+    DirectRouteDispatcher,
     compile_fastpath_routes,
 )
 from vertebra.extensions.litestar.mcp.a2a import LitestarA2AMount
@@ -23,6 +23,7 @@ from vertebra.extensions.litestar.offload import (
 )
 from vertebra.extensions.litestar.router import _claim_autowire_plugins, extract_routes
 from vertebra.extensions.litestar.store import swap_response_cache_store
+from vertebra.framework import stores as framework_stores
 from vertebra.server._fastpath_core import FASTPATH_ATTR, get_attached_fastpath, set_attached_fastpath
 from vertebra.server._offload import is_rust_offload_active
 from vertebra.typing import MissingDependencyError
@@ -43,6 +44,7 @@ class VertebraPlugin:
     __slots__ = ("_compiled_routes", "_config", "_finalized_app", "_offload_plan", "_router_table")
 
     def __init__(self, config: VertebraConfig | None = None) -> None:
+        framework_stores._register_stores()
         self._config = config or VertebraConfig()
         self._offload_plan: OffloadPlan | None = None
         self._compiled_routes: dict[int, CompiledRoute] = {}
@@ -71,6 +73,7 @@ class VertebraPlugin:
 
     def on_app_init(self, app_config: Any) -> Any:
         """Intercept CompressionConfig and CORSConfig before Litestar builds its routing trie."""
+        framework_stores._register_stores()
         app_config.state["vertebra_config"] = self._config
         app_config.state["vertebra_plugin"] = self
 
@@ -148,7 +151,7 @@ class VertebraPlugin:
                 self._router_table = extract_routes(app_config)
             except (AttributeError, TypeError, ValueError, KeyError):
                 self._router_table = None
-            app_config.state[FASTPATH_ATTR] = FastPath(self._router_table)
+            app_config.state[FASTPATH_ATTR] = DirectRouteDispatcher(self._router_table)
 
         self._offload_plan = offload_middlewares(
             app_config,
@@ -232,13 +235,13 @@ class VertebraPlugin:
             except (AttributeError, TypeError, ValueError, KeyError):
                 self._router_table = None
 
-            bypass: FastPath | None = None
+            bypass: DirectRouteDispatcher | None = None
             existing = get_attached_fastpath(app)
-            if isinstance(existing, FastPath):
+            if isinstance(existing, DirectRouteDispatcher):
                 bypass = existing
 
             if bypass is None:
-                bypass = FastPath(
+                bypass = DirectRouteDispatcher(
                     self._router_table,
                     app=app,
                     compiled_routes=self._compiled_routes or None,
@@ -257,44 +260,52 @@ class VertebraPlugin:
 @contextlib.contextmanager
 def enter_litestar_server_lifespan(app: Any, *, app_path: str | None = None) -> Generator[None]:
     """Export LITESTAR_APP and enter all registered CLIPlugin.server_lifespan context managers."""
-    if app_path:
-        os.environ["LITESTAR_APP"] = app_path
-        os.environ["VERTEBRA_APP"] = app_path
+    saved_env = {key: os.environ.get(key) for key in ("LITESTAR_APP", "VERTEBRA_APP", "VERTEBRA_OFFLOAD_CONFIG")}
+    try:
+        if app_path:
+            os.environ["LITESTAR_APP"] = app_path
+            os.environ["VERTEBRA_APP"] = app_path
 
-    plugins = getattr(app, "plugins", None)
-    cli_plugins: list[Any] = []
-    seen: set[int] = set()
-    if plugins is not None:
-        raw_cli = getattr(plugins, "cli", None) or ()
-        for p in raw_cli:
-            if id(p) not in seen and hasattr(p, "server_lifespan"):
-                seen.add(id(p))
-                cli_plugins.append(p)
-        raw_list = getattr(plugins, "plugins", None)
-        if raw_list is None and hasattr(plugins, "__iter__"):
-            raw_list = list(plugins)
-        for p in raw_list or ():
-            if id(p) not in seen and hasattr(p, "server_lifespan"):
-                seen.add(id(p))
-                cli_plugins.append(p)
+        plugins = getattr(app, "plugins", None)
+        cli_plugins: list[Any] = []
+        seen: set[int] = set()
+        if plugins is not None:
+            raw_cli = getattr(plugins, "cli", None) or ()
+            for p in raw_cli:
+                if id(p) not in seen and hasattr(p, "server_lifespan"):
+                    seen.add(id(p))
+                    cli_plugins.append(p)
+            raw_list = getattr(plugins, "plugins", None)
+            if raw_list is None and hasattr(plugins, "__iter__"):
+                raw_list = list(plugins)
+            for p in raw_list or ():
+                if id(p) not in seen and hasattr(p, "server_lifespan"):
+                    seen.add(id(p))
+                    cli_plugins.append(p)
 
-    state = getattr(app, "state", None)
-    if state is not None and hasattr(state, "get"):
-        state_plugin = state.get("vertebra_plugin")
-        if state_plugin is not None and id(state_plugin) not in seen and hasattr(state_plugin, "server_lifespan"):
-            seen.add(id(state_plugin))
-            cli_plugins.append(state_plugin)
-
-    with contextlib.ExitStack() as stack:
-        for plugin in cli_plugins:
-            lifespan_fn = getattr(plugin, "server_lifespan", None)
-            if callable(lifespan_fn):
-                stack.enter_context(cast("contextlib.AbstractContextManager[Any]", lifespan_fn(app)))
+        state = getattr(app, "state", None)
         if state is not None and hasattr(state, "get"):
-            offload_json = state.get("vertebra_offload_config_json")
-            if isinstance(offload_json, str) and offload_json:
-                os.environ["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
-        yield
+            state_plugin = state.get("vertebra_plugin")
+            if state_plugin is not None and id(state_plugin) not in seen and hasattr(state_plugin, "server_lifespan"):
+                seen.add(id(state_plugin))
+                cli_plugins.append(state_plugin)
+
+        with contextlib.ExitStack() as stack:
+            for plugin in cli_plugins:
+                lifespan_fn = getattr(plugin, "server_lifespan", None)
+                if callable(lifespan_fn):
+                    stack.enter_context(cast("contextlib.AbstractContextManager[Any]", lifespan_fn(app)))
+            if state is not None and hasattr(state, "get"):
+                offload_json = state.get("vertebra_offload_config_json")
+                if isinstance(offload_json, str) and offload_json:
+                    os.environ["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
+            yield
+    finally:
+        for key, prev_val in saved_env.items():
+            if prev_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev_val
 
 
 def _load_litestar_get() -> Callable[..., Callable[[Callable[..., Any]], Any]]:

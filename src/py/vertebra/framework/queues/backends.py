@@ -8,7 +8,7 @@ import urllib.parse
 import uuid
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra._vertebra import ShmQueueRing
+from vertebra._vertebra import SharedQueue
 from vertebra.framework.queues.base import (
     TERMINAL_STATUSES,
     CronLease,
@@ -39,15 +39,15 @@ __all__ = (
     "PostgreSQLQueueBackend",
     "QueueBackend",
     "RedisQueueBackend",
-    "SHMQueueBackend",
     "SQLiteQueueBackend",
+    "SharedQueueBackend",
     "SpannerQueueBackend",
     "ValkeyQueueBackend",
 )
 
 
-class SHMQueueBackend:
-    """First-party shared-memory queue backend backed by Rust ShmQueueRing."""
+class SharedQueueBackend:
+    """First-party shared-memory queue backend backed by Rust SharedQueue."""
 
     __slots__ = (
         "_capacity",
@@ -71,7 +71,7 @@ class SHMQueueBackend:
         self._ring_name = self._resolve_ring_name(self._config, ring_name)
         self._capacity = capacity
         self._slot_bytes = slot_bytes
-        self._ring: ShmQueueRing | None = ShmQueueRing(
+        self._ring: SharedQueue | None = SharedQueue(
             self._ring_name,
             capacity=self._capacity,
             slot_bytes=self._slot_bytes,
@@ -84,10 +84,10 @@ class SHMQueueBackend:
         return self._ring_name
 
     @property
-    def ring(self) -> ShmQueueRing:
-        """Active ShmQueueRing handle, reopening automatically if closed."""
+    def ring(self) -> SharedQueue:
+        """Active SharedQueue handle, reopening automatically if closed."""
         if self._ring is None:
-            self._ring = ShmQueueRing(
+            self._ring = SharedQueue(
                 self._ring_name,
                 capacity=self._capacity,
                 slot_bytes=self._slot_bytes,
@@ -818,7 +818,7 @@ class SHMQueueBackend:
 
     def unlink(self) -> None:
         """Unlink the underlying named POSIX SHM segment."""
-        ShmQueueRing.unlink(self._ring_name)
+        SharedQueue.unlink(self._ring_name)
 
     async def on_drain(self) -> None:
         """Wake blocked SHM dequeue waiters when a worker enters lame-duck shutdown."""
@@ -826,7 +826,7 @@ class SHMQueueBackend:
             self._ring.wake(True)
 
     async def close(self) -> None:
-        """Close the local ShmQueueRing mapping without unlinking the shared segment."""
+        """Close the local SharedQueue mapping without unlinking the shared segment."""
         if self._ring is not None:
             self._ring.close()
             self._ring = None

@@ -239,4 +239,4 @@ class SESEmailTransport(_RetryableRestTransport):
 
 _py_sign_headers: Any = None
 with contextlib.suppress(ImportError, AttributeError):
-    from vertebra._storage import py_sign_aws_sigv4_headers as _py_sign_headers
+    from vertebra._storage import sign_aws_sigv4_headers as _py_sign_headers

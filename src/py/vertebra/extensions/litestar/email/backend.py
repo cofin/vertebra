@@ -41,7 +41,7 @@ class SESEmailConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     http_transport: Literal["native", "httpx", "aiohttp"] = "native"
 
 
-class _NativeResponse:
+class _HttpClientResponse:
     """`litestar_email` HTTP response view over a native `HttpResponse`."""
 
     __slots__ = ("_response",)
@@ -63,7 +63,7 @@ class _NativeResponse:
         return self._response.header(name, default)
 
 
-class _NativeTransport:
+class _HttpClientTransport:
     """`litestar_email` HTTP transport on the native pooled client; sends JSON or raw bytes."""
 
     def __init__(self) -> None:
@@ -94,7 +94,7 @@ class _NativeTransport:
         files: Any = None,
         content: bytes | None = None,
         headers: dict[str, str] | None = None,
-    ) -> _NativeResponse:
+    ) -> _HttpClientResponse:
         """POST raw bytes, or a JSON document with a JSON content type."""
         exc_mod = ensure_module("litestar_email.exceptions", package="litestar-email")
         if data is not None or files is not None:
@@ -112,7 +112,7 @@ class _NativeTransport:
             response = await self._client.request("POST", url, headers=request_headers, body=body)
         except (HttpConnectError, HttpTimeoutError) as exc:
             raise exc_mod.EmailConnectionError(str(exc)) from exc
-        return _NativeResponse(response)
+        return _HttpClientResponse(response)
 
     async def __aenter__(self) -> Self:
         return self
@@ -124,7 +124,7 @@ class _NativeTransport:
 
 
 class _SESEmailBackendImpl:
-    """Amazon SES email backend using Rust py_sign_aws_sigv4_headers with zero botocore dependency."""
+    """Amazon SES email backend using Rust sign_aws_sigv4_headers with zero botocore dependency."""
 
     fail_silently: bool
     _resolve_from: Any
@@ -160,7 +160,7 @@ class _SESEmailBackendImpl:
 
         trans_mod = ensure_module("litestar_email.transports", package="litestar-email")
         selected = self._config.http_transport
-        transport = trans_mod.get_transport(_NativeTransport if selected == "native" else selected)
+        transport = trans_mod.get_transport(_HttpClientTransport if selected == "native" else selected)
         self._transport = transport
         await transport.open(timeout=float(self._config.timeout))
         return True
@@ -283,7 +283,7 @@ class _SESEmailBackendImpl:
     def _sign_request(self, url: str, body: bytes) -> dict[str, str]:
         """Sign the request using native Rust SigV4 signer without botocore."""
         storage_mod = ensure_module("vertebra._storage", package="vertebra-storage", extra="storage")
-        headers = storage_mod.py_sign_aws_sigv4_headers(
+        headers = storage_mod.sign_aws_sigv4_headers(
             "ses",
             self._config.region,
             self._config.aws_access_key_id or "",
@@ -320,7 +320,7 @@ def _parse_retry_after(value: str | None) -> int | None:
 if TYPE_CHECKING:
 
     class SESEmailBackend(_SESEmailBackendImpl, BaseEmailBackend):
-        """Amazon SES email backend using Rust py_sign_aws_sigv4_headers with zero botocore dependency."""
+        """Amazon SES email backend using Rust sign_aws_sigv4_headers with zero botocore dependency."""
 
 
 __getattr__, __dir__ = make_host_binder(

@@ -28,7 +28,7 @@ from vertebra.framework.inertia import (
 )
 from vertebra.framework.sessions import ServerSideSessionConfig, SessionPlugin
 from vertebra.framework.stores import MemoryStore
-from vertebra.testing import TestClient
+from vertebra.testing import SyncTestClient
 
 
 class _MockRequest:
@@ -274,7 +274,7 @@ def test_inertia_redirect_middleware_rewrites_3xx_to_303_for_mutating_inertia_re
     def mutate_item() -> Response:
         return Response(status=orig_status, headers={"Location": "/items"})
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         inertia_resp = client.request(method, "/items/1", headers={"X-Inertia": "true"})
         assert inertia_resp.status_code == 303
         assert inertia_resp.headers["location"] == "/items"
@@ -284,7 +284,7 @@ def test_inertia_redirect_middleware_rewrites_3xx_to_303_for_mutating_inertia_re
 
 
 def test_live_session_prg_roundtrip_with_error_bag_extra_session_props_and_csrf() -> None:
-    """End-to-end TestClient session PRG persists flash, shared props, error bag, extra session props, and history."""
+    """End-to-end SyncTestClient session PRG persists flash, shared props, error bag, extra session props, and history."""
     store = MemoryStore()
     session_cfg = ServerSideSessionConfig(secret="session-secret-key", store=store, secure=False)
     inertia_cfg = InertiaConfig(
@@ -315,7 +315,7 @@ def test_live_session_prg_roundtrip_with_error_bag_extra_session_props_and_csrf(
         request.state["csrf_token"] = "csrf-tok-123"
         return inertia("Pages/Posts", {"override_me": "from-handler", "items": [1, 2]})
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         post_resp = client.post("/posts", headers={"X-Inertia": "true"})
         assert post_resp.status_code == 303
         assert post_resp.headers["location"] == "/posts"
@@ -353,7 +353,7 @@ def test_live_session_prg_roundtrip_with_error_bag_extra_session_props_and_csrf(
 
 
 def test_live_sessionless_cookie_prg_roundtrip_sets_consumes_and_clears_cookie() -> None:
-    """End-to-end TestClient sessionless PRG emits a signed cookie on redirect and clears it on target GET."""
+    """End-to-end SyncTestClient sessionless PRG emits a signed cookie on redirect and clears it on target GET."""
     inertia_cfg = InertiaConfig(
         version="v2",
         sessionless=True,
@@ -374,7 +374,7 @@ def test_live_sessionless_cookie_prg_roundtrip_sets_consumes_and_clears_cookie()
     def list_widgets() -> InertiaResponse:
         return inertia("Pages/Widgets", {"total": 0})
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         del_resp = client.delete("/widgets/7", headers={"X-Inertia": "true"})
         assert del_resp.status_code == 303
         assert del_resp.headers["location"] == "/widgets"

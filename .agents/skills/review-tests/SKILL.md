@@ -9,7 +9,7 @@ description: Use when evaluating test strength, observable assertions, negative 
 - **Failures**: Defect fixes require a test that fails without the change (red/green proof) (`TEST-01`).
 - **Hygiene**: Canonical test naming; no `test_*_fix.py`, `*remediation*`, or stage numbers (`TEST-02`).
 - **Async**: Async tests use `@pytest.mark.anyio` without pytest-asyncio plugins (`TEST-07`).
-- **Suppressions**: Respect `FP-TEST-01` in the shared catalog.
+- **Suppressions**: Respect `FP-TEST-12` in the shared catalog.
 <!-- truth: end -->
 
 # Tests Review (`review-tests`)
@@ -39,7 +39,7 @@ description: Use when evaluating test strength, observable assertions, negative 
 
 Shared catalog: [`false-positive-suppressions.md`](../review-core/references/false-positive-suppressions.md).
 
-- `FP-TEST-01`: Anyio test markers
+- `FP-TEST-12`: Anyio test markers
 
 ## Focused Commands
 

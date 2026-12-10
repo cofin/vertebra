@@ -34,7 +34,6 @@ __all__ = (
 )
 
 ONEFILE_MAGIC: bytes = TRAILER_MAGIC
-ONEFILE_TRAILER_STRUCT = TRAILER_STRUCT
 ONEFILE_TRAILER_SIZE: int = TRAILER_SIZE
 _TAURI_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 _WINDOWS_RESERVED = frozenset(
@@ -88,7 +87,7 @@ class OnefileBuilder:
             digest, length = self._write_payload(payload, dereference=False)
             payload.seek(0)
             stub = self._launcher_stub(digest.hex()[:16])
-            trailer = ONEFILE_TRAILER_STRUCT.pack(ONEFILE_MAGIC, length, digest)
+            trailer = TRAILER_STRUCT.pack(ONEFILE_MAGIC, length, digest)
             with out.open("wb") as handle:
                 handle.write(stub)
                 shutil.copyfileobj(payload, handle)

@@ -337,6 +337,7 @@ def test_exceptions_configs_stores_testing_channels_alchemy_and_ecosystem_rewrit
         "    mw = LoggingMiddlewareConfig()\n"
         "    plugin = SQLAlchemyPlugin(config=SQLAlchemyAsyncConfig())\n"
         "    init_plugin = SQLAlchemyInitPlugin(config=SQLAlchemyAsyncConfig())\n"
+        "    client = TestClient(app=None)\n"
         "    try:\n"
         "        raise ImproperlyConfiguredException('bad')\n"
         "    except ImproperlyConfiguredException:\n"
@@ -359,7 +360,7 @@ def test_exceptions_configs_stores_testing_channels_alchemy_and_ecosystem_rewrit
     assert "from vertebra.framework.stores import MemoryStore" in converted
     assert "from vertebra.framework.stores import RedisStore" in converted
     assert (
-        "from vertebra.testing import AsyncTestClient, TestClient, create_async_test_client, create_test_client"
+        "from vertebra.testing import AsyncTestClient, SyncTestClient, create_async_test_client, create_test_client"
         in converted
     )
     assert "from vertebra.framework.channels import ChannelsPlugin" in converted
@@ -379,6 +380,7 @@ def test_exceptions_configs_stores_testing_channels_alchemy_and_ecosystem_rewrit
     assert "mw = RequestLoggingConfig()" in converted
     assert "plugin = AlchemyPlugin(config=SQLAlchemyAsyncConfig())" in converted
     assert "init_plugin = AlchemyPlugin(config=SQLAlchemyAsyncConfig())" in converted
+    assert "client = SyncTestClient(app=None)" in converted
     assert "raise ImproperConfigurationError('bad')" in converted
     assert "except ImproperConfigurationError:" in converted
 
@@ -764,4 +766,38 @@ def test_long_import_wraps_multiline_and_path_parameter_rewrite() -> None:
     assert "from vertebra import (\n" in converted
     assert "from vertebra import PathParameter" in converted
     assert "p = PathParameter('item_id', ge=1)" in converted
+    ast.parse(converted)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_import", "expected_usage"),
+    [
+        (
+            "from litestar.testing import TestClient\n\ndef run(app: object) -> object:\n    return TestClient(app)\n",
+            "from vertebra.testing import SyncTestClient",
+            "return SyncTestClient(app)",
+        ),
+        (
+            "from litestar.testing.client import TestClient\n\ndef make(app: object) -> 'TestClient':\n    return TestClient(app)\n",
+            "from vertebra.testing import SyncTestClient",
+            "def make(app: object) -> 'SyncTestClient':\n    return SyncTestClient(app)",
+        ),
+        (
+            "from litestar.testing import TestClient as TC\n\nclient = TC(app=None)\n",
+            "from vertebra.testing import SyncTestClient as TC",
+            "client = TC(app=None)",
+        ),
+    ],
+)
+def test_convert_litestar_testing_test_client_rewrites_to_sync_test_client(
+    source: str,
+    expected_import: str,
+    expected_usage: str,
+) -> None:
+    """Verify ``litestar.testing.TestClient`` imports and references rewrite to ``SyncTestClient``."""
+    converted, result = convert_source(source, path="test_app.py")
+
+    assert result.changed is True
+    assert expected_import in converted
+    assert expected_usage in converted
     ast.parse(converted)

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions.litestar.channels import ChannelsBackend
 from vertebra.extensions.litestar.queues.backend import StoreQueueBackendConfig
-from vertebra.extensions.litestar.queues.shm_backend import SHMQueueBackendConfig
+from vertebra.extensions.litestar.queues.shm_backend import SharedQueueBackendConfig
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 
@@ -145,13 +145,13 @@ def create_shm_queue_config(
     task_dependency_provider: Any = None,
     **kwargs: Any,
 ) -> QueueConfig:
-    """Create a QueueConfig using Vertebra SHMQueueBackend and SHMExecutionBackend."""
+    """Create a QueueConfig using Vertebra SharedQueueBackend and SharedExecutionBackend."""
     ensure_module(
         "litestar_queues",
         package="litestar-queues",
     )
 
-    backend_config = SHMQueueBackendConfig(
+    backend_config = SharedQueueBackendConfig(
         min_wakeup_timeout=min_wakeup_timeout,
         max_wakeup_timeout=max_wakeup_timeout,
     )
@@ -159,7 +159,7 @@ def create_shm_queue_config(
 
     return QueueConfig(
         queue_backend=backend_config,
-        execution_backend="vertebra.extensions.litestar.queues.backend.SHMExecutionBackend",
+        execution_backend="vertebra.extensions.litestar.queues.backend.SharedExecutionBackend",
         worker=resolved_worker,
         events=events,
         task_dependency_provider=task_dependency_provider,

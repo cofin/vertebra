@@ -15,7 +15,7 @@ from vertebra.db.adapters.oracle import (
     SyncOraclePool,
 )
 from vertebra.db.adapters.oracle.config import (
-    OracleDrcpConfig,
+    OracleDRCPConfig,
 )
 from vertebra.db.adapters.oracle.config import (
     OracleDriverFeatures as NativeOracleDriverFeatures,
@@ -268,7 +268,7 @@ class _OracleConfigMixin(_AdapterLifecycleMixin):
         connection_tag = merged.pop("connection_tag", None)
         effective_tag = connection_tag if connection_tag is not None else tag
         if (cclass is not None or purity is not None or effective_tag is not None) and "drcp" not in merged:
-            merged["drcp"] = OracleDrcpConfig(
+            merged["drcp"] = OracleDRCPConfig(
                 cclass=cclass,
                 purity=str(purity) if purity is not None else "SELF",
                 connection_tag=effective_tag,

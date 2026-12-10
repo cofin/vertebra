@@ -60,6 +60,8 @@ use crate::tls::TlsAcceptor;
 pub struct StaticAssetMount {
     pub path_prefix: String,
     pub managers: Vec<AssetManager>,
+    pub html_mode: bool,
+    pub exclude_prefixes: Vec<String>,
     pub send_as_attachment: bool,
     pub follow_symlinks: bool,
     pub headers: Vec<(HeaderName, HeaderValue)>,
@@ -74,9 +76,31 @@ impl StaticAssetMount {
         } else {
             format!("/{trimmed}")
         };
+        let exclude_prefixes = cfg
+            .exclude_prefixes
+            .iter()
+            .filter_map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                if trimmed == "/" {
+                    return Some("/".to_string());
+                }
+                let inner = trimmed.trim_matches('/');
+                if inner.is_empty() {
+                    Some("/".to_string())
+                } else {
+                    Some(format!("/{inner}"))
+                }
+            })
+            .collect();
         let serve_cfg = StaticAssetServeConfig {
             spa_fallback: cfg.html_mode,
             follow_symlinks: cfg.follow_symlinks,
+            precompressed: cfg.precompressed,
+            immutable_max_age_secs: cfg.immutable_max_age_secs,
+            default_max_age_secs: cfg.default_max_age_secs,
             directory_mode: if dev_mode {
                 AssetDirectoryMode::Live
             } else {
@@ -101,6 +125,8 @@ impl StaticAssetMount {
         Self {
             path_prefix,
             managers,
+            html_mode: cfg.html_mode,
+            exclude_prefixes,
             send_as_attachment: cfg.send_as_attachment,
             follow_symlinks: cfg.follow_symlinks,
             headers,
@@ -108,7 +134,21 @@ impl StaticAssetMount {
     }
 
     #[inline]
+    pub fn is_excluded(&self, req_path: &str) -> bool {
+        self.exclude_prefixes.iter().any(|prefix| {
+            prefix == "/"
+                || req_path == prefix
+                || req_path
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    #[inline]
     pub fn match_relative_path<'a>(&self, req_path: &'a str) -> Option<&'a str> {
+        if self.is_excluded(req_path) {
+            return None;
+        }
         if self.path_prefix == "/" {
             return Some(req_path);
         }
@@ -1105,5 +1145,54 @@ mod tests {
                 .collector_for_shard(1)
                 .same_channel(state.collector_for_shard(4))
         );
+    }
+
+    #[test]
+    fn static_asset_mount_excludes_normalized_segment_prefixes() {
+        let cfg = StaticMountConfig {
+            path_prefix: "/".to_string(),
+            html_mode: true,
+            exclude_prefixes: vec![
+                "  ".to_string(),
+                "".to_string(),
+                "/api/".to_string(),
+                " admin ".to_string(),
+            ],
+            ..StaticMountConfig::default()
+        };
+        let mount = StaticAssetMount::from_config(&cfg, false);
+        assert!(mount.html_mode);
+        assert_eq!(mount.exclude_prefixes, vec!["/api", "/admin"]);
+
+        for excluded in ["/api", "/api/", "/api/v1", "/admin", "/admin/users"] {
+            assert!(mount.is_excluded(excluded), "{excluded}");
+            assert_eq!(mount.match_relative_path(excluded), None, "{excluded}");
+        }
+        for allowed in [
+            "/",
+            "/apiv2",
+            "/apiv2/dashboard",
+            "/api-docs",
+            "/administrator",
+        ] {
+            assert!(!mount.is_excluded(allowed), "{allowed}");
+            assert_eq!(
+                mount.match_relative_path(allowed),
+                Some(allowed),
+                "{allowed}"
+            );
+        }
+
+        let root_excluded = StaticAssetMount::from_config(
+            &StaticMountConfig {
+                path_prefix: "/".to_string(),
+                exclude_prefixes: vec![" / ".to_string()],
+                ..StaticMountConfig::default()
+            },
+            false,
+        );
+        assert_eq!(root_excluded.exclude_prefixes, vec!["/"]);
+        assert_eq!(root_excluded.match_relative_path("/"), None);
+        assert_eq!(root_excluded.match_relative_path("/anything"), None);
     }
 }

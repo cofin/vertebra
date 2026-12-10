@@ -20,7 +20,7 @@ from vertebra.db.dialer._base import (
     validate_connector_retry_config,
 )
 from vertebra.db.driver._auth_http import is_loopback_host
-from vertebra.db.driver._aws_auth import AwsRdsIamTokenProvider
+from vertebra.db.driver._aws_auth import AWSRDSIAMTokenProvider
 from vertebra.db.driver._cloud_auth import AZURE_MYSQL_SCOPE
 from vertebra.db.driver._common import MYSQL_DIALECT_TAG, BaseDatabaseConfig, build_dialer_driver
 from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
@@ -61,7 +61,7 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
 
     `ssl_mode` holds only what the caller set; `None` means unset. `canonical_ssl_mode` resolves the
     effective mode: an explicit DSN ssl parameter, then the `ssl_mode` field, then a default. The default is
-    `verify-full` for `AwsRdsIamTokenProvider` or `AzureEntraTokenProvider` on a remote host, `require` for
+    `verify-full` for `AWSRDSIAMTokenProvider` or `AzureEntraTokenProvider` on a remote host, `require` for
     any other token provider or for loopback, unix-socket, and Cloud SQL targets, and `prefer` without a
     token provider. Remote cloud IAM targets reject explicit `disable` and `prefer`.
     """
@@ -493,7 +493,7 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
                 )
                 raise ImproperConfigurationError(msg)
 
-        if isinstance(self.token_provider, AwsRdsIamTokenProvider) and self.ssl_ca is None and not has_dsn_ssl_ca:
+        if isinstance(self.token_provider, AWSRDSIAMTokenProvider) and self.ssl_ca is None and not has_dsn_ssl_ca:
             msgspec.structs.force_setattr(self, "ssl_ca", aws_rds_root_ca_pem())
 
     @staticmethod
@@ -570,7 +570,7 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
 
     def _is_remote_cloud_iam_target(self) -> bool:
         """Return True for an AWS RDS or Azure Entra token provider on a non-loopback TCP endpoint."""
-        if not isinstance(self.token_provider, AwsRdsIamTokenProvider | AzureEntraTokenProvider):
+        if not isinstance(self.token_provider, AWSRDSIAMTokenProvider | AzureEntraTokenProvider):
             return False
         dsn = self.dsn.strip()
         if self.cloud_sql_instance is not None or self._is_cloudsql_dsn(dsn):

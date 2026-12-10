@@ -602,6 +602,150 @@ impl WsgiEnviron {
         }
         keys
     }
+
+    fn get_item_opt(&mut self, py: Python<'_>, key: &str) -> PyResult<Option<Py<PyAny>>> {
+        if self.is_deleted(key) {
+            return Ok(None);
+        }
+        if let Some(ref extras) = self.extras
+            && let Some(v) = extras.get(key)
+        {
+            return Ok(Some(v.clone_ref(py)));
+        }
+        if let Some(v) = self.build_static_key(py, key)? {
+            return Ok(Some(v));
+        }
+        if let Some(ref cached) = self.cached
+            && let Some(v) = cached.get(key)
+        {
+            return Ok(Some(v.clone_ref(py)));
+        }
+        if let Some(v) = self.build_header_key(py, key)? {
+            let clone = v.clone_ref(py);
+            self.cached
+                .get_or_insert_with(HashMap::new)
+                .insert(key.to_string(), v);
+            return Ok(Some(clone));
+        }
+        Ok(None)
+    }
+
+    fn for_each_live_entry<'py, F>(&mut self, py: Python<'py>, mut emit: F) -> PyResult<()>
+    where
+        F: FnMut(Bound<'py, PyString>, Py<PyAny>) -> PyResult<()>,
+    {
+        let _ = self.ensure_headers();
+        for &k in STATIC_KEYS {
+            if self.is_deleted(k) {
+                continue;
+            }
+            let val = if let Some(v) = self.extras.as_ref().and_then(|e| e.get(k)) {
+                v.clone_ref(py)
+            } else if let Some(v) = self.build_static_key(py, k)? {
+                v
+            } else {
+                continue;
+            };
+            emit(intern_static_wsgi_key(py, k), val)?;
+        }
+
+        let Some(ref headers) = self.header_cache else {
+            return Ok(());
+        };
+        let has_body = !self.batch.body(self.index).is_empty();
+        let has_content_type = if let Some(raw_val) = headers.get("content-type") {
+            if !self.is_deleted("CONTENT_TYPE") {
+                let val = if let Some(v) = self.extras.as_ref().and_then(|e| e.get("CONTENT_TYPE"))
+                {
+                    v.clone_ref(py)
+                } else if let Some(v) = self.cached.as_ref().and_then(|c| c.get("CONTENT_TYPE")) {
+                    v.clone_ref(py)
+                } else {
+                    PyString::new(py, raw_val).into_any().unbind()
+                };
+                emit(intern_static_wsgi_key(py, "CONTENT_TYPE"), val)?;
+            }
+            true
+        } else {
+            false
+        };
+
+        let cl_header = headers.get("content-length");
+        let has_content_length = cl_header.is_some() || has_body;
+        if has_content_length && !self.is_deleted("CONTENT_LENGTH") {
+            let val = if let Some(v) = self.extras.as_ref().and_then(|e| e.get("CONTENT_LENGTH")) {
+                v.clone_ref(py)
+            } else if let Some(v) = self.cached.as_ref().and_then(|c| c.get("CONTENT_LENGTH")) {
+                v.clone_ref(py)
+            } else if let Some(raw_val) = cl_header {
+                PyString::new(py, raw_val).into_any().unbind()
+            } else {
+                PyString::new(py, &self.batch.body(self.index).len().to_string())
+                    .into_any()
+                    .unbind()
+            };
+            emit(intern_static_wsgi_key(py, "CONTENT_LENGTH"), val)?;
+        }
+
+        let mut cgi_buf = String::with_capacity(32);
+        for (name, raw_val) in headers {
+            if name == "content-type" || name == "content-length" {
+                continue;
+            }
+            cgi_buf.clear();
+            cgi_buf.push_str("HTTP_");
+            for ch in name.chars() {
+                if ch == '-' {
+                    cgi_buf.push('_');
+                } else {
+                    cgi_buf.push(ch.to_ascii_uppercase());
+                }
+            }
+            if self.is_deleted(&cgi_buf) {
+                continue;
+            }
+            let val = if let Some(v) = self.extras.as_ref().and_then(|e| e.get(&cgi_buf)) {
+                v.clone_ref(py)
+            } else if let Some(v) = self.cached.as_ref().and_then(|c| c.get(&cgi_buf)) {
+                v.clone_ref(py)
+            } else {
+                PyString::new(py, raw_val).into_any().unbind()
+            };
+            emit(intern_static_wsgi_key(py, &cgi_buf), val)?;
+        }
+
+        if let Some(ref extras) = self.extras {
+            for (k, v) in extras {
+                if self.is_deleted(k)
+                    || STATIC_KEYS.contains(&k.as_str())
+                    || (k == "CONTENT_TYPE" && has_content_type)
+                    || (k == "CONTENT_LENGTH" && has_content_length)
+                {
+                    continue;
+                }
+                if let Some(rest) = k.strip_prefix("HTTP_")
+                    && rest.bytes().all(|b| !b.is_ascii_lowercase() && b != b'-')
+                {
+                    cgi_buf.clear();
+                    for ch in rest.chars() {
+                        if ch == '_' {
+                            cgi_buf.push('-');
+                        } else {
+                            cgi_buf.push(ch.to_ascii_lowercase());
+                        }
+                    }
+                    if cgi_buf != "content-type"
+                        && cgi_buf != "content-length"
+                        && headers.contains_key(&cgi_buf)
+                    {
+                        continue;
+                    }
+                }
+                emit(intern_static_wsgi_key(py, k), v.clone_ref(py))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[pymethods]
@@ -644,30 +788,10 @@ impl WsgiEnviron {
     }
 
     pub fn __getitem__(&mut self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
-        if self.is_deleted(key) {
-            return Err(PyKeyError::new_err(key.to_string()));
+        match self.get_item_opt(py, key)? {
+            Some(v) => Ok(v),
+            None => Err(PyKeyError::new_err(key.to_string())),
         }
-        if let Some(ref extras) = self.extras
-            && let Some(v) = extras.get(key)
-        {
-            return Ok(v.clone_ref(py));
-        }
-        if let Some(v) = self.build_static_key(py, key)? {
-            return Ok(v);
-        }
-        if let Some(ref cached) = self.cached
-            && let Some(v) = cached.get(key)
-        {
-            return Ok(v.clone_ref(py));
-        }
-        if let Some(v) = self.build_header_key(py, key)? {
-            let clone = v.clone_ref(py);
-            self.cached
-                .get_or_insert_with(HashMap::new)
-                .insert(key.to_string(), v);
-            return Ok(clone);
-        }
-        Err(PyKeyError::new_err(key.to_string()))
     }
 
     pub fn __setitem__(&mut self, key: String, value: Py<PyAny>) {
@@ -757,12 +881,9 @@ impl WsgiEnviron {
         key: &str,
         default: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        match self.__getitem__(py, key) {
-            Ok(v) => Ok(v),
-            Err(err) if err.is_instance_of::<PyKeyError>(py) => {
-                Ok(default.unwrap_or_else(|| py.None()))
-            }
-            Err(err) => Err(err),
+        match self.get_item_opt(py, key)? {
+            Some(v) => Ok(v),
+            None => Ok(default.unwrap_or_else(|| py.None())),
         }
     }
 
@@ -773,19 +894,15 @@ impl WsgiEnviron {
         key: &str,
         default: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        match self.__getitem__(py, key) {
-            Ok(v) => {
+        match self.get_item_opt(py, key)? {
+            Some(v) => {
                 self.__delitem__(key)?;
                 Ok(v)
             }
-            Err(err) if err.is_instance_of::<PyKeyError>(py) => {
-                if let Some(def) = default {
-                    Ok(def)
-                } else {
-                    Err(err)
-                }
-            }
-            Err(err) => Err(err),
+            None => match default {
+                Some(def) => Ok(def),
+                None => Err(PyKeyError::new_err(key.to_string())),
+            },
         }
     }
 
@@ -796,15 +913,14 @@ impl WsgiEnviron {
         key: String,
         default: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        match self.__getitem__(py, &key) {
-            Ok(v) => Ok(v),
-            Err(err) if err.is_instance_of::<PyKeyError>(py) => {
+        match self.get_item_opt(py, &key)? {
+            Some(v) => Ok(v),
+            None => {
                 let val = default.unwrap_or_else(|| py.None());
                 let clone = val.clone_ref(py);
                 self.__setitem__(key, val);
                 Ok(clone)
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -818,26 +934,31 @@ impl WsgiEnviron {
     }
 
     pub fn values<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let keys = self.collect_keys();
-        let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(keys.len());
-        for k in &keys {
-            let v = self.__getitem__(py, k)?;
+        let _ = self.ensure_headers();
+        let cap = STATIC_KEYS.len()
+            + self.header_cache.as_ref().map_or(0, HashMap::len)
+            + self.extras.as_ref().map_or(0, HashMap::len)
+            + 1;
+        let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(cap);
+        self.for_each_live_entry(py, |_k, v| {
             items.push(v.into_bound(py));
-        }
+            Ok(())
+        })?;
         PyList::new(py, &items)
     }
 
     pub fn items<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let keys = self.collect_keys();
-        let mut tuples: Vec<Bound<'py, PyAny>> = Vec::with_capacity(keys.len());
-        for k in &keys {
-            let v = self.__getitem__(py, k)?;
-            let t = PyTuple::new(
-                py,
-                [intern_static_wsgi_key(py, k).into_any(), v.into_bound(py)],
-            )?;
+        let _ = self.ensure_headers();
+        let cap = STATIC_KEYS.len()
+            + self.header_cache.as_ref().map_or(0, HashMap::len)
+            + self.extras.as_ref().map_or(0, HashMap::len)
+            + 1;
+        let mut tuples: Vec<Bound<'py, PyAny>> = Vec::with_capacity(cap);
+        self.for_each_live_entry(py, |k, v| {
+            let t = PyTuple::new(py, [k.into_any(), v.into_bound(py)])?;
             tuples.push(t.into_any());
-        }
+            Ok(())
+        })?;
         PyList::new(py, &tuples)
     }
 
@@ -863,11 +984,7 @@ impl WsgiEnviron {
 
     pub fn copy<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        let keys = self.collect_keys();
-        for k in &keys {
-            let v = self.__getitem__(py, k)?;
-            d.set_item(intern_static_wsgi_key(py, k), v)?;
-        }
+        self.for_each_live_entry(py, |k, v| d.set_item(k, v))?;
         Ok(d)
     }
 

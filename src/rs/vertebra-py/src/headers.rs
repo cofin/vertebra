@@ -1,6 +1,7 @@
 //! Lazy headers proxy for `Request`.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use pyo3::ffi;
@@ -8,20 +9,34 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
+use vertebra_core::transport::BatchSnapshot;
 pub(crate) use vertebra_core::transport::{encode_headers_compact, iter_raw_headers};
 
 /// Return the lowercase `str` for a header name, interned when it is a common header.
 #[inline]
-fn intern_or_alloc_header_key<'py>(py: Python<'py>, name: &[u8]) -> Bound<'py, PyString> {
+fn intern_or_alloc_header_key<'py>(py: Python<'py>, name: &[u8]) -> PyResult<Bound<'py, PyString>> {
     if let Some(interned) = interned_header_name(py, name) {
-        return interned;
+        return Ok(interned);
     }
     if !name.iter().any(u8::is_ascii_uppercase) {
-        return PyString::new(py, &String::from_utf8_lossy(name));
+        return wire_str(py, name);
+    }
+    if name.len() <= 32 {
+        let mut stack = [0u8; 32];
+        for (dst, &src) in stack[..name.len()].iter_mut().zip(name.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower = &stack[..name.len()];
+        if let Some(interned) = interned_header_name(py, lower) {
+            return Ok(interned);
+        }
+        return wire_str(py, lower);
     }
     let lower = name.to_ascii_lowercase();
-    interned_header_name(py, &lower)
-        .unwrap_or_else(|| PyString::new(py, &String::from_utf8_lossy(&lower)))
+    if let Some(interned) = interned_header_name(py, &lower) {
+        return Ok(interned);
+    }
+    wire_str(py, &lower)
 }
 
 /// Return the interned Python string for a common lowercase header name, matched exactly.
@@ -65,7 +80,13 @@ pub(crate) fn wire_str<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Bound<'py
     unsafe {
         let ptr = ffi::PyUnicode_New(bytes.len() as ffi::Py_ssize_t, 127);
         let string = Bound::from_owned_ptr_or_err(py, ptr)?;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ffi::PyUnicode_1BYTE_DATA(ptr), bytes.len());
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                ffi::PyUnicode_1BYTE_DATA(ptr),
+                bytes.len(),
+            );
+        }
         Ok(string.cast_into_unchecked::<PyString>())
     }
 }
@@ -346,6 +367,34 @@ fn intern_or_alloc_header_bytes<'py>(
     Ok(PyBytes::new(py, name))
 }
 
+/// Allocate a Python list of exact length `len` and populate each slot via `PyList_SET_ITEM`.
+fn build_pylist_exact<'py, F>(
+    py: Python<'py>,
+    len: usize,
+    mut populate: F,
+) -> PyResult<Bound<'py, PyList>>
+where
+    F: FnMut(usize) -> PyResult<Bound<'py, PyAny>>,
+{
+    let list_len = ffi::Py_ssize_t::try_from(len).map_err(|_| {
+        pyo3::exceptions::PyOverflowError::new_err("list length exceeds Py_ssize_t")
+    })?;
+    // SAFETY: `py` proves the Python runtime is attached. `PyList_New(list_len)` allocates a
+    // `PyList` with `list_len` NULL-initialized item pointers or returns NULL with an exception
+    // set. `Bound::from_owned_ptr_or_err` checks for NULL and owns the list immediately, so an
+    // early `Err` drops the list cleanly (CPython's `list_dealloc` skips NULL slots). Each
+    // `idx < len` writes a freshly owned pointer stolen by `PyList_SET_ITEM`.
+    unsafe {
+        let list_ptr = ffi::PyList_New(list_len);
+        let list = Bound::from_owned_ptr_or_err(py, list_ptr)?.cast_into_unchecked::<PyList>();
+        for idx in 0..len {
+            let item = populate(idx)?;
+            ffi::PyList_SET_ITEM(list.as_ptr(), idx as ffi::Py_ssize_t, item.into_ptr());
+        }
+        Ok(list)
+    }
+}
+
 /// Decode raw compact headers directly into an ASGI-compliant list of `(bytes, bytes)` tuples
 /// with lowercased header names, reusing interned `bytes` objects for common header names.
 pub(crate) fn decode_asgi_headers<'py>(
@@ -353,15 +402,45 @@ pub(crate) fn decode_asgi_headers<'py>(
     data: &[u8],
 ) -> PyResult<Bound<'py, PyList>> {
     let table = interned_header_bytes_table(py);
-    let mut tuples: Vec<Bound<'py, PyAny>> = Vec::with_capacity(8);
-    for (name, value) in iter_raw_headers(data) {
+    let len = iter_raw_headers(data).count();
+    let mut iter = iter_raw_headers(data);
+    build_pylist_exact(py, len, |_| {
+        let (name, value) = iter.next().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("header iterator ended early")
+        })?;
         let name_py = intern_or_alloc_header_bytes(py, table, name)?;
         let t = PyTuple::new(py, [name_py.into_any(), PyBytes::new(py, value).into_any()])?;
-        tuples.push(t.into_any());
-    }
-    PyList::new(py, &tuples)
+        Ok(t.into_any())
+    })
 }
 
+/// Storage backing for [`Headers`] and [`HeadersIterator`].
+#[derive(Clone)]
+pub(crate) enum HeadersBacking {
+    Owned(Bytes),
+    Snapshot {
+        batch: Arc<BatchSnapshot>,
+        index: usize,
+    },
+}
+
+impl HeadersBacking {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(raw) => raw.as_ref(),
+            Self::Snapshot { batch, index } => batch.headers_raw(*index),
+        }
+    }
+}
+
+/// Lazy zero-copy HTTP headers view.
+///
+/// Instances returned from [`crate::request::Request::headers`] borrow directly from the
+/// underlying [`BatchSnapshot`] without copying the compact header bytes. Retaining a `Headers`
+/// instance (or a [`HeadersIterator`] created from it) past the lifetime of the request keeps the
+/// entire batch snapshot alive, including any backing shared-memory slot. Materialize a detached
+/// copy with [`Headers::as_dict`] or [`Headers::items`] when header data must outlive the request.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
     pyclass(
@@ -378,16 +457,36 @@ pub(crate) fn decode_asgi_headers<'py>(
 )]
 #[derive(Clone)]
 pub struct Headers {
-    pub(crate) raw: Bytes,
+    pub(crate) backing: HeadersBacking,
 }
 
 impl Headers {
     pub fn new(raw: Bytes) -> Self {
-        Self { raw }
+        Self {
+            backing: HeadersBacking::Owned(raw),
+        }
     }
 
-    pub fn raw_bytes(&self) -> &Bytes {
-        &self.raw
+    /// Create a zero-copy `Headers` view borrowing request `index` from `batch`.
+    ///
+    /// Keeps `batch` alive until the returned `Headers` (and any iterators cloned from it) drop.
+    pub fn from_snapshot(batch: Arc<BatchSnapshot>, index: usize) -> Self {
+        Self {
+            backing: HeadersBacking::Snapshot { batch, index },
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        self.backing.as_slice()
+    }
+
+    #[inline]
+    fn find_raw(&self, key: &str) -> Option<&[u8]> {
+        let key_bytes = key.as_bytes();
+        iter_raw_headers(self.as_slice())
+            .find(|(name, _)| name.eq_ignore_ascii_case(key_bytes))
+            .map(|(_, value)| value)
     }
 }
 
@@ -400,103 +499,107 @@ impl Headers {
             .into_iter()
             .map(|(k, v)| (k.into_bytes(), v.into_bytes()))
             .collect();
-        Self {
-            raw: Bytes::from(encode_headers_compact(&raw_pairs)),
-        }
+        Self::new(Bytes::from(encode_headers_compact(&raw_pairs)))
     }
 
     fn __getitem__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyString>> {
-        let key_bytes = key.as_bytes();
-        for (name, value) in iter_raw_headers(&self.raw) {
-            if name.eq_ignore_ascii_case(key_bytes) {
-                let val_str = String::from_utf8_lossy(value);
-                return Ok(PyString::new(py, &val_str));
-            }
+        match self.find_raw(key) {
+            Some(val) => wire_str(py, val),
+            None => Err(pyo3::exceptions::PyKeyError::new_err(key.to_string())),
         }
-        Err(pyo3::exceptions::PyKeyError::new_err(key.to_string()))
     }
 
     fn __contains__(&self, key: &str) -> bool {
-        let key_bytes = key.as_bytes();
-        iter_raw_headers(&self.raw).any(|(name, _)| name.eq_ignore_ascii_case(key_bytes))
+        self.find_raw(key).is_some()
     }
 
     fn __len__(&self) -> usize {
-        iter_raw_headers(&self.raw).count()
+        iter_raw_headers(self.as_slice()).count()
     }
 
     #[pyo3(signature = (key, default=None))]
-    fn get(&self, py: Python<'_>, key: &str, default: Option<Py<PyAny>>) -> Py<PyAny> {
-        match self.__getitem__(py, key) {
-            Ok(v) => v.unbind().into(),
-            Err(_) => default.unwrap_or_else(|| py.None()),
+    fn get(&self, py: Python<'_>, key: &str, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+        match self.find_raw(key) {
+            Some(val) => Ok(wire_str(py, val)?.into_any().unbind()),
+            None => Ok(default.unwrap_or_else(|| py.None())),
         }
     }
 
     /// Return all values matching `key` as a list of strings.
-    pub fn get_all(&self, key: &str) -> Vec<String> {
+    pub fn get_all<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyList>> {
         let key_bytes = key.as_bytes();
-        let mut out = Vec::new();
-        for (name, value) in iter_raw_headers(&self.raw) {
-            if name.eq_ignore_ascii_case(key_bytes) {
-                out.push(String::from_utf8_lossy(value).into_owned());
-            }
-        }
-        out
+        let raw = self.as_slice();
+        let len = iter_raw_headers(raw)
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key_bytes))
+            .count();
+        let mut iter =
+            iter_raw_headers(raw).filter(|(name, _)| name.eq_ignore_ascii_case(key_bytes));
+        build_pylist_exact(py, len, |_| {
+            let (_, value) = iter.next().ok_or_else(|| {
+                pyo3::exceptions::PyRuntimeError::new_err("header iterator ended early")
+            })?;
+            Ok(wire_str(py, value)?.into_any())
+        })
     }
 
     fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let mut names: Vec<Bound<'py, PyAny>> = Vec::new();
-        for (name, _) in iter_raw_headers(&self.raw) {
-            names.push(intern_or_alloc_header_key(py, name).into_any());
-        }
-        PyList::new(py, &names)
+        let raw = self.as_slice();
+        let len = iter_raw_headers(raw).count();
+        let mut iter = iter_raw_headers(raw);
+        build_pylist_exact(py, len, |_| {
+            let (name, _) = iter.next().ok_or_else(|| {
+                pyo3::exceptions::PyRuntimeError::new_err("header iterator ended early")
+            })?;
+            Ok(intern_or_alloc_header_key(py, name)?.into_any())
+        })
     }
 
     fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let mut vals: Vec<Bound<'py, PyAny>> = Vec::new();
-        for (_, value) in iter_raw_headers(&self.raw) {
-            let val_str = String::from_utf8_lossy(value);
-            vals.push(PyString::new(py, &val_str).into_any());
-        }
-        PyList::new(py, &vals)
+        let raw = self.as_slice();
+        let len = iter_raw_headers(raw).count();
+        let mut iter = iter_raw_headers(raw);
+        build_pylist_exact(py, len, |_| {
+            let (_, value) = iter.next().ok_or_else(|| {
+                pyo3::exceptions::PyRuntimeError::new_err("header iterator ended early")
+            })?;
+            Ok(wire_str(py, value)?.into_any())
+        })
     }
 
     fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let mut tuples: Vec<Bound<'py, PyAny>> = Vec::with_capacity(8);
-        for (name, value) in iter_raw_headers(&self.raw) {
-            let val_str = String::from_utf8_lossy(value);
-            let t = PyTuple::new(
-                py,
-                [
-                    intern_or_alloc_header_key(py, name).into_any(),
-                    PyString::new(py, &val_str).into_any(),
-                ],
-            )?;
-            tuples.push(t.into_any());
-        }
-        PyList::new(py, &tuples)
+        let raw = self.as_slice();
+        let len = iter_raw_headers(raw).count();
+        let mut iter = iter_raw_headers(raw);
+        build_pylist_exact(py, len, |_| {
+            let (name, value) = iter.next().ok_or_else(|| {
+                pyo3::exceptions::PyRuntimeError::new_err("header iterator ended early")
+            })?;
+            let key_py = intern_or_alloc_header_key(py, name)?;
+            let val_py = wire_str(py, value)?;
+            let t = PyTuple::new(py, [key_py.into_any(), val_py.into_any()])?;
+            Ok(t.into_any())
+        })
     }
 
     /// Optimized path for ASGI: returns headers as a list of (bytes, bytes)
     /// where keys are lowercased.
     pub fn asgi_items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        decode_asgi_headers(py, &self.raw)
+        decode_asgi_headers(py, self.as_slice())
     }
 
     fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        compact_pairs_dict(py, &self.raw)
+        compact_pairs_dict(py, self.as_slice())
     }
 
     fn __iter__(&self) -> HeadersIterator {
         HeadersIterator {
-            raw: self.raw.clone(),
+            backing: self.backing.clone(),
             pos: 0,
         }
     }
 
     fn __repr__(&self) -> String {
-        format!("Headers(raw_len={})", self.raw.len())
+        format!("Headers(raw_len={})", self.as_slice().len())
     }
 }
 
@@ -506,7 +609,7 @@ impl Headers {
 )]
 #[cfg_attr(Py_GIL_DISABLED, pyclass(name = "HeadersIterator", immutable_type))]
 pub struct HeadersIterator {
-    raw: Bytes,
+    backing: HeadersBacking,
     pos: usize,
 }
 
@@ -516,26 +619,27 @@ impl HeadersIterator {
         slf
     }
 
-    fn __next__(&mut self) -> Option<String> {
-        if self.pos >= self.raw.len() {
-            return None;
+    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyString>>> {
+        let raw = self.backing.as_slice();
+        if self.pos >= raw.len() {
+            return Ok(None);
         }
-        let name_len = self.raw[self.pos] as usize;
-        self.pos += 1;
-        if self.pos + name_len > self.raw.len() {
-            return None;
+        let name_len = raw[self.pos] as usize;
+        let name_start = self.pos + 1;
+        let name_end = name_start + name_len;
+        if name_end + 2 > raw.len() {
+            self.pos = raw.len();
+            return Ok(None);
         }
-        let name =
-            String::from_utf8_lossy(&self.raw[self.pos..self.pos + name_len]).to_ascii_lowercase();
-        self.pos += name_len;
-
-        if self.pos + 2 > self.raw.len() {
-            return None;
+        let value_len = u16::from_le_bytes([raw[name_end], raw[name_end + 1]]) as usize;
+        let next_pos = name_end + 2 + value_len;
+        if next_pos > raw.len() {
+            self.pos = raw.len();
+            return Ok(None);
         }
-        let value_len = u16::from_le_bytes([self.raw[self.pos], self.raw[self.pos + 1]]) as usize;
-        self.pos += 2 + value_len;
-
-        Some(name)
+        let name_py = intern_or_alloc_header_key(py, &raw[name_start..name_end])?;
+        self.pos = next_pos;
+        Ok(Some(name_py))
     }
 }
 
@@ -574,5 +678,88 @@ mod tests {
         assert!(matches!(decode_latin1(b"plain"), Cow::Borrowed("plain")));
         assert_eq!(decode_latin1(b"caf\xe9").as_ref(), "café");
         assert_eq!(decode_latin1(b"\xc3\xa9").as_ref(), "\u{00c3}\u{00a9}");
+    }
+
+    #[test]
+    fn headers_from_snapshot_borrows_zero_copy_and_survives_parent_drop() {
+        let raw_encoded = encode_headers_compact(&[
+            (b"Content-Type".to_vec(), b"application/json".to_vec()),
+            (
+                b"X-Very-Long-Mixed-Case-Custom-Header-Name-Over-32".to_vec(),
+                b"val".to_vec(),
+            ),
+        ]);
+        let snapshot = crate::synthetic::SyntheticRequest::build(
+            "GET",
+            "/items",
+            None,
+            &raw_encoded,
+            b"",
+            1,
+            0,
+            "1.1",
+        );
+        let expected_ptr = snapshot.headers_raw(0).as_ptr();
+        let headers = Headers::from_snapshot(Arc::clone(&snapshot), 0);
+        assert!(std::ptr::eq(headers.as_slice().as_ptr(), expected_ptr));
+        assert_eq!(
+            headers.find_raw("content-type"),
+            Some(&b"application/json"[..])
+        );
+        assert_eq!(headers.find_raw("x-missing"), None);
+
+        drop(snapshot);
+        assert_eq!(headers.as_slice(), raw_encoded.as_slice());
+        assert_eq!(
+            headers.find_raw("x-very-long-mixed-case-custom-header-name-over-32"),
+            Some(&b"val"[..])
+        );
+    }
+
+    #[test]
+    fn build_pylist_exact_unwinds_cleanly_on_mid_iteration_error() {
+        Python::attach(|py| {
+            let err = build_pylist_exact(py, 5, |idx| {
+                if idx == 2 {
+                    return Err(pyo3::exceptions::PyValueError::new_err("boom at 2"));
+                }
+                Ok(wire_str(py, b"ok")?.into_any())
+            })
+            .expect_err("mid-list error should propagate");
+            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+
+            let ok_list = build_pylist_exact(py, 3, |idx| {
+                let label = format!("item-{idx}");
+                Ok(wire_str(py, label.as_bytes())?.into_any())
+            })
+            .expect("build_pylist_exact should succeed");
+            assert_eq!(
+                ok_list.extract::<Vec<String>>().unwrap(),
+                vec!["item-0", "item-1", "item-2"]
+            );
+        });
+    }
+
+    #[test]
+    fn intern_or_alloc_header_key_handles_short_long_and_non_ascii_names() {
+        Python::attach(|py| {
+            let host_lower = intern_or_alloc_header_key(py, b"host").unwrap();
+            let host_mixed = intern_or_alloc_header_key(py, b"Host").unwrap();
+            assert!(host_lower.is(&host_mixed));
+
+            let short_mixed = intern_or_alloc_header_key(py, b"X-Custom-Short").unwrap();
+            assert_eq!(short_mixed.to_str().unwrap(), "x-custom-short");
+
+            let long_mixed =
+                intern_or_alloc_header_key(py, b"X-Mixed-Case-Header-Name-Longer-Than-32-Bytes")
+                    .unwrap();
+            assert_eq!(
+                long_mixed.to_str().unwrap(),
+                "x-mixed-case-header-name-longer-than-32-bytes"
+            );
+
+            let invalid_utf8 = intern_or_alloc_header_key(py, b"X-Bad-\xff-Key").unwrap();
+            assert_eq!(invalid_utf8.to_str().unwrap(), "x-bad-\u{fffd}-key");
+        });
     }
 }

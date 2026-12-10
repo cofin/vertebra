@@ -20,7 +20,7 @@ from vertebra.extensions.litestar.channels import (
 from vertebra.extensions.litestar.config import VertebraConfig
 from vertebra.extensions.litestar.fastpath import (
     CompiledRoute,
-    FastPath,
+    DirectRouteDispatcher,
     ScopeState,
     compile_fastpath_routes,
     dispatch_handler_direct,
@@ -35,10 +35,10 @@ from vertebra.extensions.litestar.store import (
 )
 from vertebra.server._fastpath import attach_framework_fastpath, wrap_asgi_fastpath
 from vertebra.server._fastpath_core import (
+    CompiledHandlerPlan,
     CompiledRouteBase,
-    DirectPlan,
-    FastPathProvider,
     QueryParamSpec,
+    RouteDispatchProvider,
     coerce_path_param,
     get_attached_fastpath,
     get_fastpath_providers,
@@ -810,7 +810,7 @@ async def test_fastpath_bypass_dispatches_eligible_sync_and_async_routes_and_ski
 
     app = Litestar(route_handlers=[get_item, create_fast_order, guarded_route, middleware_route])
     router_table = extract_routes(app)
-    bypass = FastPath(router_table, app=app)
+    bypass = DirectRouteDispatcher(router_table, app=app)
 
     async def forbidden_receive() -> dict[str, Any]:
         raise AssertionError("receive() must not be called on GET or pre-supplied POST body")
@@ -865,7 +865,7 @@ async def test_fastpath_wrap_asgi_replays_body_on_fallback_and_handles_empty_sen
         return {"sku": data.sku, "quantity": data.quantity}
 
     app = Litestar(route_handlers=[strict_order])
-    bypass = FastPath.from_app(app)
+    bypass = DirectRouteDispatcher.from_app(app)
 
     fresh_scope: dict[str, Any] = {
         "type": "http",
@@ -946,7 +946,7 @@ async def test_fastpath_http_exception_serialization_disqualifiers_query_and_upl
         route_handlers=[deny_route, plain_text_route, custom_headers_route],
         request_max_body_size=16,
     )
-    bypass = FastPath.from_app(app)
+    bypass = DirectRouteDispatcher.from_app(app)
 
     async def noop_receive() -> dict[str, Any]:
         return {"type": "http.request", "body": b"", "more_body": False}
@@ -974,14 +974,14 @@ async def test_fastpath_http_exception_serialization_disqualifiers_query_and_upl
     assert hdr_route.handler_id not in bypass._direct_plans
 
     csrf_app = Litestar(route_handlers=[plain_text_route], csrf_config=CSRFConfig(secret="test-csrf-secret-1234"))
-    csrf_bypass = FastPath.from_app(csrf_app)
+    csrf_bypass = DirectRouteDispatcher.from_app(csrf_app)
     assert (
         await csrf_bypass.dispatch(AsgiScope.from_parts(method="GET", path="/plain-text"), noop_receive, noop_send)
         is None
     )
 
     py_comp_app = Litestar(route_handlers=[plain_text_route], compression_config=CompressionConfig(backend="gzip"))
-    py_comp_bypass = FastPath.from_app(py_comp_app)
+    py_comp_bypass = DirectRouteDispatcher.from_app(py_comp_app)
     assert (
         await py_comp_bypass.dispatch(AsgiScope.from_parts(method="GET", path="/plain-text"), noop_receive, noop_send)
         is None
@@ -1056,7 +1056,7 @@ async def test_v2_ownership_layers_hooks_metadata_and_unoffloaded_middleware_dis
     resp_cls_router = Router(path="/", response_class=cast("Any", _CustomResponse), route_handlers=[v2_resp_cls_route])
 
     v2_app = Litestar(route_handlers=[after_req_router, v2_decoders_route, resp_cls_router])
-    v2_bypass = FastPath.from_app(v2_app)
+    v2_bypass = DirectRouteDispatcher.from_app(v2_app)
     after_req_compiled = next(c for c in v2_bypass._compiled_routes.values() if c.path_template == "/v2-after-req")
     assert after_req_compiled.has_middleware is True
     assert after_req_compiled.is_bypass_eligible is False
@@ -1085,7 +1085,7 @@ async def test_v2_ownership_layers_hooks_metadata_and_unoffloaded_middleware_dis
         route_handlers=[hello_active],
         compression_config=CompressionConfig(backend="gzip"),
     )
-    unstripped_comp_bypass = FastPath.from_app(unstripped_comp_app)
+    unstripped_comp_bypass = DirectRouteDispatcher.from_app(unstripped_comp_app)
     assert (
         await unstripped_comp_bypass.dispatch(
             AsgiScope.from_parts(method="GET", path="/hello-active"),
@@ -1096,7 +1096,7 @@ async def test_v2_ownership_layers_hooks_metadata_and_unoffloaded_middleware_dis
     )
 
     unstripped_comp_app.compression_config = None
-    stripped_comp_bypass = FastPath.from_app(unstripped_comp_app)
+    stripped_comp_bypass = DirectRouteDispatcher.from_app(unstripped_comp_app)
     stripped_res = await stripped_comp_bypass.dispatch(
         AsgiScope.from_parts(method="GET", path="/hello-active"),
         noop_receive,
@@ -1110,7 +1110,7 @@ async def test_v2_ownership_layers_hooks_metadata_and_unoffloaded_middleware_dis
         cors_config=CORSConfig(allow_origins=["https://example.com"]),
     )
     py_cors_app.state["vertebra_config"] = VertebraConfig(offload_cors=False)
-    py_cors_bypass = FastPath.from_app(py_cors_app)
+    py_cors_bypass = DirectRouteDispatcher.from_app(py_cors_app)
     assert (
         await py_cors_bypass.dispatch(
             AsgiScope.from_parts(method="GET", path="/hello-active"),
@@ -1121,7 +1121,7 @@ async def test_v2_ownership_layers_hooks_metadata_and_unoffloaded_middleware_dis
     )
 
     py_cors_app.state["vertebra_config"] = VertebraConfig(offload_cors=True)
-    rust_cors_bypass = FastPath.from_app(py_cors_app)
+    rust_cors_bypass = DirectRouteDispatcher.from_app(py_cors_app)
     rust_cors_res = await rust_cors_bypass.dispatch(
         AsgiScope.from_parts(method="GET", path="/hello-active"),
         noop_receive,
@@ -1135,7 +1135,7 @@ async def test_v2_ownership_layers_hooks_metadata_and_unoffloaded_middleware_dis
         return {"sku": data.sku, "quantity": data.quantity}
 
     mv_app = Litestar(route_handlers=[mv_echo])
-    mv_bypass = FastPath.from_app(mv_app)
+    mv_bypass = DirectRouteDispatcher.from_app(mv_app)
     mv_scope = AsgiScope.from_parts(
         method="POST",
         path="/mv-echo",
@@ -1150,14 +1150,14 @@ async def test_v2_ownership_layers_hooks_metadata_and_unoffloaded_middleware_dis
 
 @pytest.mark.anyio
 async def test_litestar_fastpath_wrap_asgi_uses_send_raw_response_and_mount_prefix() -> None:
-    """Verify LitestarFastPathBypass.wrap_asgi invokes send.send_raw_response directly and strips root_path."""
+    """Verify DirectRouteDispatcher.wrap_asgi invokes send.send_raw_response directly and strips root_path."""
 
     @get("/items/{item_id:int}", sync_to_thread=False)
     def get_item(item_id: FromPath[int]) -> dict[str, int]:
         return {"item_id": item_id}
 
     app = Litestar(route_handlers=[get_item])
-    bypass = FastPath.from_app(app)
+    bypass = DirectRouteDispatcher.from_app(app)
 
     async def fallback_app(_scope: Any, _receive: Any, _send: Any) -> None:
         raise AssertionError("fallback_app must not be called for matched fastpath route")
@@ -1192,7 +1192,7 @@ async def test_litestar_fastpath_wrap_asgi_uses_send_raw_response_and_mount_pref
 
 @pytest.mark.anyio
 async def test_fastpath_core_provider_registry_and_shared_primitives() -> None:
-    """Verify FastPathProvider registration, __vertebra_fastpath__ attachment, DirectPlan, and step_coro_sync."""
+    """Verify RouteDispatchProvider registration, __vertebra_fastpath__ attachment, CompiledHandlerPlan, and step_coro_sync."""
     assert tuple(p.name for p in get_fastpath_providers()) == (
         "litestar",
         "fastapi",
@@ -1237,7 +1237,7 @@ async def test_fastpath_core_provider_registry_and_shared_primitives() -> None:
             return _CustomBypass(mount_prefix)
 
     provider = _CustomProvider()
-    assert isinstance(provider, FastPathProvider)
+    assert isinstance(provider, RouteDispatchProvider)
     register_fastpath_provider(provider, prepend=True)
     try:
         custom_app = _CustomApp()
@@ -1259,9 +1259,9 @@ async def test_fastpath_core_provider_registry_and_shared_primitives() -> None:
     ls_app = Litestar(route_handlers=[core_check])
     attach_framework_fastpath(ls_app)
     ls_fp = get_attached_fastpath(ls_app)
-    assert isinstance(ls_fp, FastPath)
+    assert isinstance(ls_fp, DirectRouteDispatcher)
     plan = next(iter(ls_fp._direct_plans.values()))
-    assert isinstance(plan, DirectPlan)
+    assert isinstance(plan, CompiledHandlerPlan)
     assert all(isinstance(qp, QueryParamSpec) for qp in plan.query_params)
 
     assert parse_bool_query("yes") is True
@@ -1331,7 +1331,7 @@ async def test_litestar_fastpath_v3_jsonbody_head_sync_to_thread_and_store_expor
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=r".*query parameter 'payload'.*", category=DeprecationWarning)
         app = Litestar(route_handlers=[threaded_route, typed_body, head_check, v3_body])
-    fp = FastPath.from_app(app)
+    fp = DirectRouteDispatcher.from_app(app)
 
     async def noop_receive() -> dict[str, Any]:
         return {"type": "http.request", "body": b"", "more_body": False}

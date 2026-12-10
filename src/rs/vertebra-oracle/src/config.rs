@@ -246,7 +246,7 @@ impl fmt::Debug for RawOracleOptions {
 
 /// Validated, immutable Oracle client configuration with secret-redacted `Debug` formatting.
 #[derive(Clone, PartialEq, Eq)]
-pub struct NativeOracleConfig {
+pub struct OracleClientConfig {
     pub user: Option<String>,
     pub password: Option<String>,
     pub dsn: Option<String>,
@@ -340,7 +340,7 @@ fn reject_synthetic_memory_dsn(field_name: &str, value: &str) -> Result<(), Orac
     Ok(())
 }
 
-impl NativeOracleConfig {
+impl OracleClientConfig {
     /// Validate raw constructor options purely in memory without DNS, filesystem, or socket I/O.
     pub fn validate(raw: RawOracleOptions) -> Result<Self, OracleError> {
         check_opt_no_nul("user", raw.user.as_ref())?;
@@ -513,9 +513,9 @@ impl NativeOracleConfig {
     }
 }
 
-impl fmt::Debug for NativeOracleConfig {
+impl fmt::Debug for OracleClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NativeOracleConfig")
+        f.debug_struct("OracleClientConfig")
             .field("user", &self.user)
             .field("password", &redact_opt(self.password.as_ref()))
             .field("dsn", &self.dsn)
@@ -572,14 +572,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        DrcpPurity, NativeOracleConfig, OracleAuthMode, OracleProtocol, RawOracleOptions,
+        DrcpPurity, OracleAuthMode, OracleClientConfig, OracleProtocol, RawOracleOptions,
         TlsProfile,
     };
     use crate::errors::OracleError;
 
     #[test]
     fn default_options_validate_cleanly() {
-        let cfg = NativeOracleConfig::validate(RawOracleOptions::default()).expect("default valid");
+        let cfg = OracleClientConfig::validate(RawOracleOptions::default()).expect("default valid");
         assert_eq!(cfg.host, "localhost");
         assert_eq!(cfg.port, 1521);
         assert_eq!(cfg.service_name, "FREEPDB1");
@@ -594,11 +594,11 @@ mod tests {
 
     #[test]
     fn tls_profile_accepts_compatible_and_rejects_strict() {
-        let default_cfg = NativeOracleConfig::validate(RawOracleOptions::default()).unwrap();
+        let default_cfg = OracleClientConfig::validate(RawOracleOptions::default()).unwrap();
         assert_eq!(default_cfg.tls_profile, TlsProfile::Compatible);
 
         for protocol in ["tcp", "tcps"] {
-            let compatible = NativeOracleConfig::validate(RawOracleOptions {
+            let compatible = OracleClientConfig::validate(RawOracleOptions {
                 protocol: protocol.to_owned(),
                 tls_profile: "Compatible".to_owned(),
                 ..RawOracleOptions::default()
@@ -607,7 +607,7 @@ mod tests {
             assert_eq!(compatible.tls_profile, TlsProfile::Compatible);
 
             let Err(OracleError::Config(message)) =
-                NativeOracleConfig::validate(RawOracleOptions {
+                OracleClientConfig::validate(RawOracleOptions {
                     protocol: protocol.to_owned(),
                     tls_profile: "strict".to_owned(),
                     ..RawOracleOptions::default()
@@ -621,7 +621,7 @@ mod tests {
             );
         }
 
-        let Err(OracleError::Config(message)) = NativeOracleConfig::validate(RawOracleOptions {
+        let Err(OracleError::Config(message)) = OracleClientConfig::validate(RawOracleOptions {
             tls_profile: "modern".to_owned(),
             ..RawOracleOptions::default()
         }) else {
@@ -638,7 +638,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            NativeOracleConfig::validate(bad_purity),
+            OracleClientConfig::validate(bad_purity),
             Err(OracleError::Config(_))
         ));
 
@@ -647,7 +647,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            NativeOracleConfig::validate(bad_port_zero),
+            OracleClientConfig::validate(bad_port_zero),
             Err(OracleError::Config(_))
         ));
 
@@ -656,7 +656,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            NativeOracleConfig::validate(bad_port_high),
+            OracleClientConfig::validate(bad_port_high),
             Err(OracleError::Config(_))
         ));
 
@@ -665,7 +665,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            NativeOracleConfig::validate(bad_timeout),
+            OracleClientConfig::validate(bad_timeout),
             Err(OracleError::Config(_))
         ));
 
@@ -674,7 +674,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            NativeOracleConfig::validate(nan_timeout),
+            OracleClientConfig::validate(nan_timeout),
             Err(OracleError::Config(_))
         ));
 
@@ -683,7 +683,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            NativeOracleConfig::validate(nul_user),
+            OracleClientConfig::validate(nul_user),
             Err(OracleError::Config(_))
         ));
 
@@ -692,7 +692,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            NativeOracleConfig::validate(bad_auth),
+            OracleClientConfig::validate(bad_auth),
             Err(OracleError::Config(_))
         ));
 
@@ -701,7 +701,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            NativeOracleConfig::validate(bad_prefetch),
+            OracleClientConfig::validate(bad_prefetch),
             Err(OracleError::Config(_))
         ));
 
@@ -710,7 +710,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            NativeOracleConfig::validate(bad_arraysize),
+            OracleClientConfig::validate(bad_arraysize),
             Err(OracleError::Config(_))
         ));
 
@@ -719,7 +719,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            NativeOracleConfig::validate(bad_stmtcache),
+            OracleClientConfig::validate(bad_stmtcache),
             Err(OracleError::Config(_))
         ));
 
@@ -729,7 +729,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(matches!(
-                NativeOracleConfig::validate(bad_host),
+                OracleClientConfig::validate(bad_host),
                 Err(OracleError::Config(_))
             ));
         }
@@ -746,7 +746,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(matches!(
-                NativeOracleConfig::validate(bad_dsn),
+                OracleClientConfig::validate(bad_dsn),
                 Err(OracleError::Config(_))
             ));
         }
@@ -756,7 +756,7 @@ mod tests {
     fn debug_output_redacts_all_secret_fields() {
         let mut token_opts = BTreeMap::new();
         token_opts.insert("client_secret".to_owned(), "super-secret-value".to_owned());
-        let cfg = NativeOracleConfig::validate(RawOracleOptions {
+        let cfg = OracleClientConfig::validate(RawOracleOptions {
             user: Some("system".to_owned()),
             password: Some("s3cr3t".to_owned()),
             wallet_password: Some("w4ll3t-p4ss".to_owned()),
@@ -769,6 +769,7 @@ mod tests {
         .expect("valid config");
 
         let rendered = format!("{cfg:?}");
+        assert!(rendered.starts_with("OracleClientConfig {"));
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains("s3cr3t"));
         assert!(!rendered.contains("w4ll3t-p4ss"));
@@ -778,7 +779,7 @@ mod tests {
 
     #[test]
     fn enable_reset_relay_defaults_to_true_and_prints_in_debug() {
-        let cfg = NativeOracleConfig::validate(RawOracleOptions::default()).expect("default valid");
+        let cfg = OracleClientConfig::validate(RawOracleOptions::default()).expect("default valid");
         assert!(cfg.enable_reset_relay);
 
         let rendered = format!("{cfg:?}");
@@ -791,7 +792,7 @@ mod tests {
 
     #[test]
     fn externalauth_sets_external_mode_and_rejects_token_conflict() {
-        let ext = NativeOracleConfig::validate(RawOracleOptions {
+        let ext = OracleClientConfig::validate(RawOracleOptions {
             externalauth: true,
             ..Default::default()
         })
@@ -799,7 +800,7 @@ mod tests {
         assert!(ext.externalauth);
         assert_eq!(ext.auth_mode, OracleAuthMode::External);
 
-        let via_mode = NativeOracleConfig::validate(RawOracleOptions {
+        let via_mode = OracleClientConfig::validate(RawOracleOptions {
             auth_mode: "external".to_owned(),
             ..Default::default()
         })
@@ -813,7 +814,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            NativeOracleConfig::validate(conflict),
+            OracleClientConfig::validate(conflict),
             Err(OracleError::Config(_))
         ));
     }

@@ -38,11 +38,11 @@ from vertebra.db.adapters.postgres import PostgresEmbeddingPushdown
 from vertebra.db.adapters.spanner import SpannerEmbeddingPushdown
 from vertebra.db.driver import AsyncDatabaseDriver, DataError, EmbeddingPushdown
 from vertebra.embeddings import (
+    DatabaseEmbedder,
     Embedder,
     EmbeddingError,
     GeminiEmbedder,
     MultimodalPart,
-    PushdownEmbedder,
     RemoteEmbedder,
     VertexEmbedder,
     create_embedding_grpc_service,
@@ -327,9 +327,9 @@ async def test_pushdown_rejects_invalid_vectors(provider: Any, rows: Any) -> Non
     with pytest.raises(DataError):
         await pushdown.embed_query("bad")
     with pytest.raises(EmbeddingError):
-        await PushdownEmbedder(pushdown, dimensions=4).embed_query("bad")
+        await DatabaseEmbedder(pushdown, dimensions=4).embed_query("bad")
     with pytest.raises(EmbeddingError):
-        await PushdownEmbedder(pushdown, dimensions=4).embed_document("bad")
+        await DatabaseEmbedder(pushdown, dimensions=4).embed_document("bad")
 
 
 @pytest.mark.anyio
@@ -376,7 +376,7 @@ async def test_pushdown_embedder_inherited_surfaces_and_cache() -> None:
     port = _SelectPort([{"embedding": [3.0, 4.0, 0.0, 0.0]}])
     pushdown = BigQueryEmbeddingPushdown(port, dimensions=4)
     cache = VectorCache(dimensions=4, capacity=32)
-    embedder = PushdownEmbedder(pushdown, model="gemini-embedding-001", dimensions=4, cache=cache)
+    embedder = DatabaseEmbedder(pushdown, model="gemini-embedding-001", dimensions=4, cache=cache)
     assert embedder.pushdown is pushdown and embedder.normalize is True
     assert isinstance(embedder, Embedder)
     vector = await embedder.embed_query("query")
@@ -408,7 +408,7 @@ def test_postgres_sql_expression_model_binding_and_clean_break() -> None:
         [
             sys.executable,
             "-c",
-            "import sys; import vertebra.embeddings as e; assert not any(k.startswith('vertebra.embeddings._') for k in sys.modules); assert e.PushdownEmbedder.__name__ == 'PushdownEmbedder'",
+            "import sys; import vertebra.embeddings as e; assert not any(k.startswith('vertebra.embeddings._') for k in sys.modules); assert e.DatabaseEmbedder.__name__ == 'DatabaseEmbedder'",
         ],
         capture_output=True,
         text=True,
@@ -518,7 +518,7 @@ class _CapabilityPort:
 async def test_facade_dispatches_query_and_document_capability_methods() -> None:
     """Query and document APIs use the declared capability with caller options."""
     capability = _CapabilityPort()
-    embedder = PushdownEmbedder(capability, dimensions=4, normalize=False)
+    embedder = DatabaseEmbedder(capability, dimensions=4, normalize=False)
     await embedder.embed_query("q")
     embedder.embed_query_sync("qs")
     await embedder.embed_document("d", title="T")
@@ -597,9 +597,9 @@ async def test_embed_document_and_embed_many_vector_cache_parity_and_partial_mis
 
 @pytest.mark.anyio
 async def test_pushdown_embedder_preserves_document_titles() -> None:
-    """PushdownEmbedder prefixes non-empty document titles before delegating to embed_documents."""
+    """DatabaseEmbedder prefixes non-empty document titles before delegating to embed_documents."""
     capability = _CapabilityPort()
-    embedder = PushdownEmbedder(capability, dimensions=4, normalize=False)
+    embedder = DatabaseEmbedder(capability, dimensions=4, normalize=False)
     await embedder.embed_document("b1", title="T1")
     await embedder.embed_many(["b1", "b2"], titles=["T1", None])
     assert capability.calls[0] == (

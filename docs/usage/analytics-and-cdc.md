@@ -69,7 +69,7 @@ notify_config = PostgresNotifyConfig(
 How streaming and spills work:
 
 - **PostgreSQL notifications**: Pass the feed to a sync or async PostgreSQL notification source to publish parameterized notifications with automatic spill envelopes. Stream live events with `source.listen()`, or build logical message SQL with `build_emit_message_sql()`.
-- **PostgreSQL logical replication**: For durable pgoutput streaming, pass a replication driver and slot/publication config to `PostgresChangeSource`. Checkpoints are saved before acknowledgments are sent back to PostgreSQL.
+- **PostgreSQL logical replication**: For durable pgoutput streaming, pass a replication driver and slot/publication config to `AsyncPostgresChangeStreamSource`. Checkpoints are saved before acknowledgments are sent back to PostgreSQL.
 - **Payload spills**: Oversized payloads spill to a bounded in-memory LRU cache by default; hydrating an evicted entry raises `KeyError`. Attach an object store for durable spill storage.
 - **Spanner change streams**: Import sync or async Spanner change-stream sources from `vertebra.db.adapters.spanner.change_stream`. Set defaults such as start timestamp in the constructor so `stream()` takes no required arguments.
 

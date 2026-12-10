@@ -192,10 +192,9 @@ def test_vtb_workers_run_oneshot_with_payload(
     res = runner.invoke(
         cli,
         [
-            "workers",
             "run",
             "app:app",
-            "--oneshot",
+            "--oneshot-job",
             "backfill_vectors",
             "--payload",
             '{"batch":100}',
@@ -1028,4 +1027,23 @@ def test_vtb_run_with_workers_preflight_fails_closed_on_malformed_or_broken_moun
     res = runner.invoke(cli, ["run", f"{base_mod_name}:app", "--with-workers", "--no-banner"])
     assert res.exit_code == EXIT_CONFIG_ERROR, res.output
     assert supervisor_called is False
+    assert expected_fragment in res.output
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_fragment"),
+    [
+        (["run", "demo:app", "--payload", '{"a":1}'], "--oneshot-job"),
+        (["run", "demo:app", "--oneshot-job", "job1", "--payload", "{not-json"], "--payload"),
+    ],
+    ids=["payload-without-oneshot", "invalid-payload-json"],
+)
+def test_vtb_run_payload_validation_errors(
+    runner: CliRunner,
+    args: list[str],
+    expected_fragment: str,
+) -> None:
+    """vtb run rejects --payload without --oneshot-job and rejects invalid JSON payloads."""
+    res = runner.invoke(cli, args)
+    assert res.exit_code == 2
     assert expected_fragment in res.output

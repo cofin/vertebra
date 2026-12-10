@@ -38,7 +38,7 @@ from vertebra.db.adapters.redis import (
 from vertebra.db.adapters.valkey import (
     AsyncValkeyDriver,
     AsyncValkeyNotificationSource,
-    Resp3Parser,
+    RESP3Parser,
     SyncValkeyDriver,
     SyncValkeyNotificationSource,
     ValkeyConfig,
@@ -280,7 +280,7 @@ def test_sync_socketpair_hello3_client_tracking_and_iam_refresh() -> None:
                         buf.extend(chunk)
                         while buf:
                             try:
-                                frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                                frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                             except ValueError:
                                 break
                             del buf[:next_offset]
@@ -381,7 +381,7 @@ def test_bounded_lru_client_cache_and_live_socket_push_invalidation() -> None:
                         buf.extend(chunk)
                         while buf:
                             try:
-                                frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                                frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                             except ValueError:
                                 break
                             del buf[:next_offset]
@@ -470,7 +470,7 @@ async def test_async_cluster_moved_and_ask_redirection() -> None:
             buf.extend(chunk)
             while buf:
                 try:
-                    frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                    frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                 except ValueError:
                     break
                 del buf[:next_offset]
@@ -500,7 +500,7 @@ async def test_async_cluster_moved_and_ask_redirection() -> None:
             buf.extend(chunk)
             while buf:
                 try:
-                    frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                    frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                 except ValueError:
                     break
                 del buf[:next_offset]
@@ -526,7 +526,7 @@ async def test_async_cluster_moved_and_ask_redirection() -> None:
             buf.extend(chunk)
             while buf:
                 try:
-                    frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                    frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                 except ValueError:
                     break
                 del buf[:next_offset]
@@ -596,7 +596,7 @@ async def test_sentinel_master_discovery_and_failover() -> None:
             buf.extend(chunk)
             while buf:
                 try:
-                    frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                    frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                 except ValueError:
                     break
                 del buf[:next_offset]
@@ -624,7 +624,7 @@ async def test_sentinel_master_discovery_and_failover() -> None:
             buf.extend(chunk)
             while buf:
                 try:
-                    frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                    frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                 except ValueError:
                     break
                 del buf[:next_offset]
@@ -683,7 +683,7 @@ async def test_multiplexed_resp3_pubsub_and_broker_forwarding() -> None:
             buf.extend(chunk)
             while buf:
                 try:
-                    frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                    frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                 except ValueError:
                     break
                 del buf[:next_offset]
@@ -812,7 +812,7 @@ async def test_async_iam_token_provider_coroutine_refresh_on_reconnect() -> None
             buf.extend(chunk)
             while buf:
                 try:
-                    frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                    frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                 except ValueError:
                     break
                 del buf[:next_offset]
@@ -1118,7 +1118,7 @@ def test_redis_and_valkey_core_reexport_shared_resp_types_and_constants() -> Non
     assert redis_core_mod.PubSubMessage is valkey_core_mod.PubSubMessage is shared_resp_mod.PubSubMessage
     assert redis_core_mod.HASH_SLOT_COUNT == valkey_core_mod.HASH_SLOT_COUNT == shared_resp_mod.HASH_SLOT_COUNT == 16384
     assert redis_core_mod.NON_KEY_COMMANDS is valkey_core_mod.NON_KEY_COMMANDS is shared_resp_mod.NON_KEY_COMMANDS
-    assert valkey_core_mod.Resp3Error is shared_resp_mod.Resp3Error
+    assert valkey_core_mod.RESP3Error is shared_resp_mod.RESP3Error
 
 
 @pytest.mark.parametrize(
@@ -1222,7 +1222,7 @@ async def _start_mock_cluster_nodes(
             buf.extend(chunk)
             while buf:
                 try:
-                    frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                    frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                 except ValueError:
                     break
                 del buf[:next_offset]
@@ -1257,7 +1257,7 @@ async def _start_mock_cluster_nodes(
             buf.extend(chunk)
             while buf:
                 try:
-                    frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                    frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                 except ValueError:
                     break
                 del buf[:next_offset]
@@ -1286,7 +1286,7 @@ async def _start_mock_cluster_nodes(
             buf.extend(chunk)
             while buf:
                 try:
-                    frame, next_offset = Resp3Parser.parse_frame(buf, 0)
+                    frame, next_offset = RESP3Parser.parse_frame(buf, 0)
                 except ValueError:
                     break
                 del buf[:next_offset]

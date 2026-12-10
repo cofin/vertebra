@@ -13,6 +13,9 @@ generated:
   by: flow/0.30.1
   at: "2026-11-06T18:28:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-09T23:50:00Z"
+    commit: ecf49a73
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -61,20 +64,20 @@ sources:
 ```bash
 # 1. Bootstrap & Native PyO3 Extension Rebuild (primary checkout; symlinked in linked worktrees)
 make setup-env                                                        # Configure public registries where needed; no-op elsewhere
-make install                                                          # destroy + clean + setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc, ts-install/build, dev
-make dev                                                              # cargo build non-extension crates + maturin develop across all 13 PyO3 extensions
-make dev-ext EXT=postgres                                             # Rebuild one native extension in debug mode (core|bundler|storage|mysql|bigquery|mssql|spanner|duckdb|oracle|postgres|sqlite|redis|valkey)
+make install                                                          # destroy + clean + setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc --group polars, ts-install/build, dev
+make dev                                                              # cargo build non-extension crates + maturin develop across all 17 PyO3 extensions
+make dev-ext EXT=postgres                                             # Rebuild one native extension in debug mode (core|bundler|storage|mysql|bigquery|databricks|db2|mssql|spanner|duckdb|mongodb|oracle|postgres|sqlite|redis|valkey|sybase)
 make upgrade                                                          # uv lock --upgrade + uv sync, cargo update, bun update, pre-commit autoupdate
 make clean                                                            # Remove Python/Rust/TS build artifacts and caches (keeps .venv)
 make release bump=patch                                               # Non-main branch only: check metadata, bump version, relock uv/cargo, build docs
 make release                                                          # Finalize the current X.Y.Z-(alpha|beta|rc).N pre-release as X.Y.Z
-make pre-release version=0.10.0-alpha.1                               # Start or advance a pre-release
+make pre-release version=0.12.0-alpha.1                               # Start or advance a pre-release
 
 # 2. Fast Chapter Gate (< 60s — run once per chapter batch) & Focused Suites
 make lint-all                                                         # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs)
-make lint                                                             # Auto-fix Biome, Ruff, rustfmt + Clippy, then run TS typecheck, Mypy, bare Pyright, check_extras, check_package_metadata, and 13-ext stubtest
+make lint                                                             # Auto-fix Biome, Ruff, rustfmt + Clippy, then run TS typecheck, Mypy, bare Pyright, check_extras, check_package_metadata, and 17-ext stubtest
 make lint-ts                                                          # Read-only TypeScript Biome + tsc (--noEmit & tsconfig.test.json); also make lint-py, make lint-rs
-make stubtest                                                         # Run 13-extension fail-loud mypy.stubtest against already-built extensions
+make stubtest                                                         # Run 17-extension fail-loud mypy.stubtest against already-built extensions
 make review-check                                                     # Validate review capability manifests, skills, agents, OKF bundles, and privacy constraints
 make review-route                                                     # Route changed files to owning review areas and shards (BASE=origin/main)
 uv run --no-sync pytest src/py/tests/unit/server/test_dispatch.py -q  # Targeted Python unit test file
@@ -90,8 +93,12 @@ make oracle-test     # vertebra-oracle Rust tests, stubtest, and Python Oracle s
 make postgres-test   # vertebra-postgres Rust tests and _postgres stubtest (make postgres-wheel-check)
 make redis-test      # vertebra-redis Rust tests, stubtest, and Python Redis/queue suites (make redis-wheel-check)
 make valkey-test     # vertebra-valkey Rust tests, stubtest, and Python Valkey/queue suites (make valkey-wheel-check)
-make core-wheel-check # Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run (plus make <pkg>-wheel-check via verify_wheels.py for all 12 companion crates)
-make db-conformance  # Live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey> [VERSION=<v>])
+make databricks-test # vertebra-databricks Rust tests, stubtest, and Python unit tests (make databricks-wheel-check)
+make db2-test        # vertebra-db2 Rust tests, stubtest, and Python unit tests (make db2-wheel-check)
+make mongodb-test    # vertebra-mongodb Rust tests, stubtest, and Python unit/conformance suites (make mongodb-wheel-check)
+make sybase-test     # vertebra-sybase Rust tests, stubtest, and Python unit/conformance suites (make sybase-wheel-check)
+make core-wheel-check # Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run (plus make <pkg>-wheel-check via verify_wheels.py for all 16 companion crates)
+make db-conformance  # Live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2|sybase> [VERSION=<v>])
 make postgres-bench-check # Criterion postgres_native test mode + comparator tests (make postgres-bench for live run)
 make docs            # Scan public docstrings (.pyi-only --check-overloads), check diagrams and CLI docs, build Zensical site, run postbuild, and verify artifacts
 make docs-check      # make docs + live zensical serve HTTP 200 check (make docs-serve, make docs-clean, make docs-rust)
@@ -121,8 +128,8 @@ make bench                                                            # make bui
 ## Polyglot Rebuild & Hygiene Rules
 
 - **GNU Make 4.0 or Newer**: The `Makefile` runs each recipe in one shell (`.ONESHELL`). GNU Make 3.81, the macOS system `make`, ignores `.ONESHELL`, so multi-line recipes such as `rs-test`, `py-test`, `lint`, and `check` fail; the `Makefile` prints a warning on that version. On macOS, `brew install make` and run `gmake`.
-- **Rust to Python FFI Rebuild**: Use `uv run --no-sync` to preserve installed extras in an existing `.venv` or linked `git worktree`. After editing any `.rs` file in `vertebra-core`, `vertebra-db`, `vertebra-resp`, or any of the 13 extension crates, rebuild the touched extension (or run `make dev`) before running `pytest`, `pyright`, or `mypy.stubtest`.
-- **Wheel Isolation & Release Guards**: [`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml] publishes `vertebra-core` (`module-name = "vertebra._vertebra"`). Each of the 12 companion packages pins `vertebra-core==<version>`, includes only its own `.pyi` stub, and excludes `vertebra/*.py` files (verified by `make <name>-wheel-check` via `tools/scripts/verify_wheels.py` and `tools/scripts/check_package_metadata.py`). `.github/workflows/release.yaml` runs `validate_release_manifest` (failing if `[tool.uv.sources]` carries git pins or tags mismatch versions), checks artifacts with `twine check --strict`, builds sdists for core plus all 12 companions, and uploads to PyPI only on `release` events.
+- **Rust to Python FFI Rebuild**: Use `uv run --no-sync` to preserve installed extras in an existing `.venv` or linked `git worktree`. After editing any `.rs` file in `vertebra-core`, `vertebra-db`, `vertebra-resp`, or any of the 17 extension crates, rebuild the touched extension (or run `make dev`) before running `pytest`, `pyright`, or `mypy.stubtest`.
+- **Wheel Isolation & Release Guards**: [`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml] publishes `vertebra-core` (`module-name = "vertebra._vertebra"`). Each of the 16 companion packages pins `vertebra-core==<version>`, includes only its own `.pyi` stub, and excludes `vertebra/*.py` files (verified by `make <name>-wheel-check` via `tools/scripts/verify_wheels.py` and `tools/scripts/check_package_metadata.py`). `.github/workflows/release.yaml` runs `validate_release_manifest` (failing if `[tool.uv.sources]` carries git pins or tags mismatch versions), checks artifacts with `twine check --strict`, builds sdists for core plus all 16 companions, and uploads to PyPI only on `release` events.
 - **TypeScript Bundle Sync**: `make ts-build` compiles all 18 `@vertebra/client` entrypoints ([`package.json`](../../../src/ts/vertebra-client/package.json)[^src-package-json]) and copies `dist/` into `src/py/vertebra/server/_js/bundle/`.
 - **Shared-Memory Cleanup**: `make rs-test` clears `/dev/shm/test-*` and `/dev/shm/*vertebra*`. Parallel agents must run targeted `cargo test -p <crate>` commands instead so concurrent SHM segments are not unlinked.
 - **Dependency Group Isolation**: Keep upstream `duckdb>=1.0; python_version < '3.14'` in `[dependency-groups].duckdb` and `bench`, HTTP benchmark tools in `bench`, PostgreSQL comparators in `postgres-bench`, and Zensical packages in `doc` ([`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml]). `tools/scripts/check_extras.py` enforces optional-import parity with `[project.optional-dependencies]`.

@@ -1,7 +1,7 @@
 import { TraceContext } from "../telemetry";
 import { consumeRpcSse, rpcIdentifier, rpcObject } from "./json";
 
-export interface A2aClientOptions {
+export interface A2AClientOptions {
   baseUrl?: string;
   endpoint?: string;
   dialect?: "1.0" | "0.3";
@@ -10,7 +10,7 @@ export interface A2aClientOptions {
   traceContext?: TraceContext;
 }
 
-export interface A2aMessageInput {
+export interface A2AMessageInput {
   role: string;
   content?: string;
   parts?: unknown[];
@@ -30,7 +30,7 @@ const A2A_V03_METHODS = {
   SubscribeToTask: "tasks/resubscribe",
 } as const;
 
-type A2aMethod = keyof typeof A2A_V03_METHODS;
+type A2AMethod = keyof typeof A2A_V03_METHODS;
 
 function a2aHttpEndpoint(value: string, base: string | undefined): string {
   const url = new URL(value, base);
@@ -55,7 +55,7 @@ function a2aOfficialPart(part: unknown): Record<string, unknown> {
   return fields;
 }
 
-function a2aOfficialMessage(input: A2aMessageInput): Record<string, unknown> {
+function a2aOfficialMessage(input: A2AMessageInput): Record<string, unknown> {
   const { role, content, parts, messageId, ...fields } = input;
   const value = role.toUpperCase();
   const wireRole =
@@ -89,7 +89,7 @@ function a2aVariant(value: unknown, fields: readonly string[]): Record<string, u
   return variant;
 }
 
-export class A2aClient {
+export class A2AClient {
   readonly baseUrl: string;
   private readonly transport: (req: Request) => Promise<Response>;
   private readonly traceContext?: TraceContext;
@@ -101,7 +101,7 @@ export class A2aClient {
   private cachedCard?: unknown;
   private cachedEtag?: string;
 
-  constructor(options: A2aClientOptions = {}) {
+  constructor(options: A2AClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
     this.transport = options.transport ?? ((req: Request) => fetch(req));
     this.traceContext = options.traceContext;
@@ -162,7 +162,7 @@ export class A2aClient {
   }
 
   private async postJsonRpc(
-    method: A2aMethod,
+    method: A2AMethod,
     params: Record<string, unknown>,
     requestHeaders: Record<string, string> = {},
   ): Promise<{ response: Response; id: string }> {
@@ -221,7 +221,7 @@ export class A2aClient {
     });
   }
 
-  async sendMessage(message: A2aMessageInput, configuration: Record<string, unknown> = {}): Promise<unknown> {
+  async sendMessage(message: A2AMessageInput, configuration: Record<string, unknown> = {}): Promise<unknown> {
     const { response, id } = await this.postJsonRpc("SendMessage", {
       message: this.v03 ? message : a2aOfficialMessage(message),
       configuration,
@@ -230,7 +230,7 @@ export class A2aClient {
     return this.v03 ? result : a2aVariant(result, ["task", "message"]);
   }
 
-  async streamMessage(message: A2aMessageInput, onEvent: (event: unknown) => void): Promise<void> {
+  async streamMessage(message: A2AMessageInput, onEvent: (event: unknown) => void): Promise<void> {
     await this.stream("SendStreamingMessage", { message: this.v03 ? message : a2aOfficialMessage(message) }, onEvent);
   }
 

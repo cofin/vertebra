@@ -11,11 +11,17 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from vertebra.build._assets import AssetManifest
+from vertebra.build._assets import (
+    PROTECTED_METADATA_FILENAMES,
+    AssetManifest,
+    is_protected_build_metadata_path,
+)
 from vertebra.build._config import BuildConfig
 from vertebra.build._vite import DevServerProcess
 from vertebra.build.spa import export_static_spa
+from vertebra.framework._config import AppConfig
 from vertebra.framework.dev import DevMiddleware, TypeBridge
+from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
 from vertebra.utils.serializers import decode_json
 
 _WASM = b"\x00asm\x01\x00\x00\x00"
@@ -108,3 +114,109 @@ async def test_python_dev_route_serves_packaged_wasm_as_a_binary_asset(
     await middleware({"type": "http", "path": "/__vertebra/client/fixture.wasm"}, None, send)
     assert dict(sent[0]["headers"])[b"content-type"] == b"application/wasm"
     assert sent[1]["body"] == _WASM
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("tauri.conf.json", True),
+        ("TAURI.CONF.JSON", True),
+        ("sub/tauri.conf.json.br", True),
+        ("tauri.conf.json.zst.gz", True),
+        (".vertebra/importmap.json", True),
+        (".VERTEBRA/importmap.json", True),
+        (".vertebra/ownership.json", True),
+        ("nested/.vertebra/cache.bin", True),
+        ("../secret.txt", True),
+        ("./index.html", True),
+        ("a//b", True),
+        ("a\\b", True),
+        ("index.html\x00", True),
+        ("C:/secret", True),
+        ("manifest.json.zst", True),
+        ("manifest.json.br", True),
+        ("", False),
+        ("/", False),
+        ("/dashboard/", False),
+        ("assets/main-abc12345.js", False),
+        ("worker.wasm", False),
+        ("index.html", False),
+    ],
+)
+def test_is_protected_build_metadata_path_parity(path: str, expected: bool) -> None:
+    """Block protected metadata, traversal, and compressed metadata paths in parity with Rust."""
+    assert "tauri.conf.json" in PROTECTED_METADATA_FILENAMES
+    assert is_protected_build_metadata_path(path) is expected
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_fields"),
+    [
+        (
+            {},
+            {
+                "exclude_prefixes": [],
+                "precompressed": True,
+                "immutable_max_age_secs": 31_536_000,
+                "default_max_age_secs": 0,
+            },
+        ),
+        (
+            {
+                "exclude_prefixes": ("/api", "/internal"),
+                "precompressed": False,
+                "immutable_max_age": 604_800,
+                "default_max_age": 120,
+            },
+            {
+                "exclude_prefixes": ["/api", "/internal"],
+                "precompressed": False,
+                "immutable_max_age_secs": 604_800,
+                "default_max_age_secs": 120,
+            },
+        ),
+    ],
+)
+def test_static_mount_offload_spec_defaults_and_serialization(
+    kwargs: dict[str, Any],
+    expected_fields: dict[str, Any],
+) -> None:
+    """Serialize StaticMountOffloadSpec defaults and explicit cache/exclude settings."""
+    spec = StaticMountOffloadSpec(
+        path_prefix="/",
+        directories=("/srv/static",),
+        html_mode=True,
+        send_as_attachment=False,
+        headers={"x-asset": "1"},
+        **kwargs,
+    )
+    if not kwargs:
+        assert spec.exclude_prefixes == ()
+        assert spec.precompressed is True
+        assert spec.immutable_max_age == 31_536_000
+        assert spec.default_max_age == 0
+
+    serialized = OffloadPlan(static_mounts=(spec,)).to_server_config()["static_mounts"]
+    assert len(serialized) == 1
+    entry = serialized[0]
+    for key, value in expected_fields.items():
+        assert entry[key] == value
+
+
+def test_app_config_static_mounts_initializes_independently() -> None:
+    """Initialize AppConfig.static_mounts as an independent empty list per instance."""
+    first = AppConfig()
+    second = AppConfig()
+    assert first.static_mounts == []
+    assert second.static_mounts == []
+
+    mount = StaticMountOffloadSpec(
+        path_prefix="/static",
+        directories=("/srv/static",),
+        html_mode=False,
+        send_as_attachment=False,
+        headers={},
+    )
+    first.static_mounts.append(mount)
+    assert first.static_mounts == [mount]
+    assert second.static_mounts == []

@@ -215,6 +215,15 @@ sources:
   - id: src-postgres-notify-tests
     resource: src/py/tests/unit/db/adapters/postgres/test_notify.py
     title: PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests
+  - id: src-testing-client-py
+    resource: src/py/vertebra/testing/_client.py
+    title: In-process SyncTestClient and AsyncTestClient HTTP, mount, and WebSocket test harness
+  - id: src-testing-mounts-py
+    resource: src/py/vertebra/testing/_mounts.py
+    title: In-process mounted sub-app compilation, longest-prefix resolution, and LIFO lifespan manager
+  - id: src-testing-websocket-py
+    resource: src/py/vertebra/testing/_websocket.py
+    title: In-process SyncWebSocketTestSession, AsyncWebSocketTestSession, and WebSocketDenialError
 ---
 
 # Polyglot Test Matrix & Environment Setup
@@ -222,6 +231,7 @@ sources:
 <!-- truth: start -->
 - Verify polyglot changes with `make rs-test`, `make py-test`, `make ts-test`, `make lint-all`, and `make review-check`, running `make dev` after any Rust edit before invoking `pytest` or `stubtest`.
 - Exercise real local SHM, SQLite, in-memory, and loopback backends with unique allocation names. In `pytest`, an xdist worker (`PYTEST_XDIST_WORKER` set) unlinks only the names `shm_name` handed out in that test, single-process runs sweep post-test, and the controller sweeps at session end. Two separate concurrent `pytest` commands act as independent controllers and can remove each other's segments.
+- In-process `SyncTestClient` and `AsyncTestClient` dispatch mounted sub-apps (`Vertebra`, ASGI, WSGI, and lazy mount targets) by longest segment-boundary prefix with LIFO lifespans, cookies, and middleware parity, and provide `websocket_connect()` sessions (`SyncWebSocketTestSession`, `AsyncWebSocketTestSession`) with `WebSocketDenialError` and preserved close codes (`4401`, `4403`, `1013`).
 <!-- truth: end -->
 
 Vertebra runs verification gates across Rust (`cargo test`), Python (`pytest` + AnyIO), and TypeScript (`vitest`), orchestrated through [`Makefile`](../../../../Makefile)[^src-makefile], [`pyproject.toml`](../../../../pyproject.toml)[^src-pyproject-toml], and [`src/rs/Cargo.toml`](../../../../src/rs/Cargo.toml)[^src-cargo-toml].
@@ -269,7 +279,7 @@ Two rules keep the jobs behind `build-native` running and fast:
 
 - **Status check on dependent jobs**: `build-native` tolerates a skipped `lint-ts` or `lint-python`. GitHub skips any job without a status function when a job anywhere up its `needs` chain was skipped, so `test-python`, `verify-wheels`, `postgres-conformance`, `test-db-conformance`, and `conformance-oracle` each state `!cancelled() && needs.build-native.result == 'success'` ahead of their path conditions. Without it a Python-only change skips the whole Python suite.
 - **Matching uv cache inputs**: the `astral-sh/setup-uv` cache key includes `prune-cache` and `cache-python` along with the Python version and the `uv.lock` hash, and the action restores exact keys only. `build-native` saves the free-threaded caches unpruned with the toolchain, so `test-python` and `test-db-conformance` pass the same two inputs with `save-cache: false`. A job with different inputs misses the cache and rebuilds every dependency that ships no free-threaded wheel (`grpcio` takes 13 to 20 minutes), which exceeds the `test-python` timeout on `3.15t`. A `uv.lock` change still costs one cold `build-native` per free-threaded version.
-- **Keep-alive assertions**: the outbound HTTP client returns a connection to its pool from a background task after the response body ends, so a request sent straight after the previous one can open a second connection on a busy runner. Keep-alive tests send several sequential requests and assert that fewer connections than requests were opened; they never assert an exact connection count for more than one request.
+- **Keep-alive assertions**: the outbound HTTP client returns a connection to its pool from a background task after the response body ends. On a busy runner, a request sent right after the previous one can open a second connection. Keep-alive tests send several sequential requests and assert that fewer connections than requests were opened; they never assert an exact connection count for more than one request.
 
 ## 4. Python Unit Test Layout
 
@@ -301,6 +311,13 @@ The docs example harness imports native `App` entry points or runs workflow `mai
   - Agent and MCP suites cover core dispatch, protocol sessions, SSE, skills, UI extensions, registry, and provider regressions[^src-tests-unit-agent-mcp-core-py][^src-tests-unit-agent-mcp-sessions-py][^src-tests-unit-agent-mcp-skills-py][^src-agent-mcp-registry-py][^src-provider-regressions][^src-provider-schema-regressions][^src-provider-snapshot-regressions].
 - **Rust & TypeScript**: Integration harnesses in `vertebra-core`, `vertebra-http`, `vertebra-storage`[^src-storage-native-tests], and `vertebra-db`[^src-storage-shm-tests]; Vitest suites in [`tests/agent/mcp.test.ts`](../../../../src/ts/vertebra-client/tests/agent/mcp.test.ts)[^src-ts-tests-agent-mcp-ts] (with sibling `a2a.test.ts`, `stream.test.ts`, and `workflow.test.ts`), [`tests/react.test.ts`](../../../../src/ts/vertebra-client/tests/react.test.ts)[^src-ts-tests-react-ts] (with sibling `vue.test.ts` and `svelte.test.ts`), [`tests/angular.test.ts`](../../../../src/ts/vertebra-client/tests/angular.test.ts)[^src-ts-tests-angular-ts] (with sibling `htmx.test.ts` and `vite.test.ts`), and sibling client modules; and zero-skip cross-engine SQL/Arrow conformance in [`test_driver_conformance.py`](../../../../src/py/tests/integration/db/test_driver_conformance.py)[^src-db-conformance].
 - **SHM Hygiene**: [`conftest.py`](../../../../src/py/tests/conftest.py)[^src-tests-conftest-py] pins AnyIO to `asyncio` and generates `test-<uuid8>` SHM names. An xdist worker (`PYTEST_XDIST_WORKER` set) removes only the names `shm_name` handed out in that test. A single-process run sweeps `/dev/shm/{test-*,vtb-*,*vertebra*}` after each test, and the controller sweeps once at session end. Use targeted `cargo test -p <crate>` during parallel runs to avoid `make rs-test` SHM sweeps. Limitation: two separate `pytest` commands running at the same time each act as a controller and can remove each other's segments, so run them one after the other or use one command with `-n`.
+
+## 6. In-Process Test Clients (`vertebra.testing`)
+
+[`SyncTestClient` and `AsyncTestClient`](../../../../src/py/vertebra/testing/_client.py)[^src-testing-client-py] run full request lifecycles in process without binding a socket:
+
+- **Mounted sub-app dispatch**: [`_mounts.py`](../../../../src/py/vertebra/testing/_mounts.py)[^src-testing-mounts-py] compiles declared mounts (`compile_test_mounts()`) and selects the matching target using longest segment-boundary prefix resolution (`resolve_test_mount()` and `match_mount_prefix()`). Mount dispatch supports nested `Vertebra` applications, ASGI and WSGI sub-apps, and lazy `"module:attr"` or `"module:factory()"` targets. `MountLifespanManager` starts compiled `Vertebra` and ASGI mount lifespans on client entry and shuts them down in reverse LIFO order on exit (unwinding already-started mounts on failure). Requests routed to mounted sub-apps keep client cookie jar persistence (`Cookie` and `Set-Cookie`) and outer middleware execution parity.
+- **WebSocket sessions (`websocket_connect`)**: [`_websocket.py`](../../../../src/py/vertebra/testing/_websocket.py)[^src-testing-websocket-py] backs `SyncTestClient.websocket_connect(...)` (`SyncWebSocketTestSession`) and `AsyncTestClient.websocket_connect(...)` (`AsyncWebSocketTestSession`) over recursively resolved mounted ASGI WebSocket targets (`resolve_websocket_mount()`). HTTP upgrade denials and unmatched routes raise `WebSocketDenialError` (a `WebSocketDisconnect` subclass exposing `status_code`, `response`, `headers`, and `body`, while recording `Set-Cookie` headers in the client cookie jar). Pre-accept and post-accept server closures raise `WebSocketDisconnect` while preserving application and protocol close codes including `4401`, `4403`, and `1013`.
 
 ## Protocol and browser verification
 
@@ -370,4 +387,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-ext-import-boundary-tests]: `src/py/tests/unit/extensions/test_import_boundaries.py` — Extension AST import-boundary and SQLSpec public-seam gate tests.
 [^src-core-import-boundary-tests]: `src/py/tests/unit/test_import_boundaries.py` — Permanent core architectural import-boundary gates.
 [^src-postgres-notify-tests]: `src/py/tests/unit/db/adapters/postgres/test_notify.py` — PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests.
+[^src-testing-client-py]: `src/py/vertebra/testing/_client.py` — In-process `SyncTestClient` and `AsyncTestClient` HTTP, mount, and WebSocket test harness.
+[^src-testing-mounts-py]: `src/py/vertebra/testing/_mounts.py` — In-process mounted sub-app compilation, longest-prefix resolution, and LIFO lifespan manager.
+[^src-testing-websocket-py]: `src/py/vertebra/testing/_websocket.py` — In-process `SyncWebSocketTestSession`, `AsyncWebSocketTestSession`, and `WebSocketDenialError`.
 [^src-docs-example-tests]: `src/py/tests/unit/docs/test_examples.py` exercises documentation examples.

@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 __all__ = (
     "_await_async_item",
     "_build_route_exception_context",
+    "_format_default_native_error",
     "_guard_native_coro",
     "_has_custom_not_found",
     "_submit_coerced",
@@ -252,6 +253,20 @@ def _submit_exception(
         _schedule_coros(scheduler, [_submit_exception_async(exc, request, ctx, submit)])
         return
     submit(handle_exception_sync(exc, request, ctx, coerce_response=_coerce_response))
+
+
+def _format_default_native_error(
+    exc: Exception,
+    request_id: int,
+    method: str = "-",
+    path: str = "-",
+) -> Response:
+    """Format a default-policy error response lazily for an unhandled native coroutine exception."""
+    stub = _AsyncErrorStub(request_id, method, path)
+    response = handle_exception_sync(exc, stub, _DEFAULT_EXCEPTION_CONTEXT, coerce_response=_coerce_response)
+    if isinstance(response, Response):
+        return response
+    return _coerce_response(response, request_id, status_code=500)
 
 
 async def _guard_native_coro(
@@ -648,18 +663,21 @@ async def _submit_background_response_async(
     raw: BackgroundResponse,
     *,
     request_id: int,
-    err_target: Request | _AsyncErrorStub,
+    err_target: Request | _AsyncErrorStub | None,
     ctx: ExceptionDispatchContext,
     active_submit: Callable[[Any], None],
     status_code: int = 200,
     stream_submitter: Callable[..., None] | None = None,
+    err_method: str = "-",
+    err_path: str = "-",
 ) -> None:
     """Submit a ``BackgroundResponse`` inner response asynchronously, then await its deferred background tasks."""
     bg_tasks = raw.iter_tasks()
     effective_status = raw.status_code if raw.status_code is not None else status_code
     if ctx.before_send and _runs_before_send(raw.content):
+        resolved_target = err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
         response = _materialize_background_response(raw, request_id, status_code)
-        active_submit(await _run_before_send_async(response, err_target, ctx))
+        active_submit(await _run_before_send_async(response, resolved_target, ctx))
     elif raw.headers is None and not isinstance(raw.content, Response) and _is_potential_special_return(raw.content):
         special_outcome = _dispatch_special_return(
             raw.content,
@@ -670,27 +688,43 @@ async def _submit_background_response_async(
         )
         if special_outcome is True:
             if ctx.before_send:
-                await _notify_direct_submit_async(ctx, err_target, _direct_submit_status(raw.content, effective_status))
+                resolved_target = (
+                    err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                )
+                await _notify_direct_submit_async(
+                    ctx,
+                    resolved_target,
+                    _direct_submit_status(raw.content, effective_status),
+                )
         elif inspect.iscoroutine(special_outcome):
             try:
                 await special_outcome
             finally:
                 if ctx.before_send:
+                    resolved_target = (
+                        err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                    )
                     await _notify_direct_submit_async(
                         ctx,
-                        err_target,
+                        resolved_target,
                         _direct_submit_status(raw.content, effective_status),
                     )
         else:
             response = _materialize_background_response(raw, request_id, status_code)
             active_submit(response)
             if ctx.before_send:
-                await _notify_direct_submit_async(ctx, err_target, response.status)
+                resolved_target = (
+                    err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                )
+                await _notify_direct_submit_async(ctx, resolved_target, response.status)
     else:
         response = _materialize_background_response(raw, request_id, status_code)
         active_submit(response)
         if ctx.before_send:
-            await _notify_direct_submit_async(ctx, err_target, response.status)
+            resolved_target = (
+                err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+            )
+            await _notify_direct_submit_async(ctx, resolved_target, response.status)
     if bg_tasks:
         await _run_background_tasks_async(bg_tasks)
 
@@ -766,12 +800,15 @@ def _submit_coerced(
 async def _await_async_item(
     coro: Coroutine[Any, Any, Any],
     request_id: int,
-    err_target: Request | _AsyncErrorStub,
+    err_target: Request | _AsyncErrorStub | None,
     active_submit: Callable[[Any], None],
     active_submit_raw: Callable[..., None] | None,
     status_code: int = 200,
     stream_submitter: Callable[..., None] | None = None,
     exception_context: ExceptionDispatchContext | None = None,
+    *,
+    err_method: str = "-",
+    err_path: str = "-",
 ) -> None:
     """Await a pre-invoked handler coroutine and submit its response or policy error response."""
     ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
@@ -786,11 +823,16 @@ async def _await_async_item(
                 active_submit=active_submit,
                 status_code=status_code,
                 stream_submitter=stream_submitter,
+                err_method=err_method,
+                err_path=err_path,
             )
             return
         if ctx.before_send and _runs_before_send(raw):
+            resolved_target = (
+                err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+            )
             response = _materialize_response(raw, request_id, status_code)
-            active_submit(await _run_before_send_async(response, err_target, ctx))
+            active_submit(await _run_before_send_async(response, resolved_target, ctx))
             return
         if active_submit_raw is not None:
             if isinstance(raw, _RAW_BUFFER_TYPES):
@@ -813,25 +855,38 @@ async def _await_async_item(
         )
         if special_outcome is True:
             if ctx.before_send:
-                await _notify_direct_submit_async(ctx, err_target, _direct_submit_status(raw, status_code))
+                resolved_target = (
+                    err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                )
+                await _notify_direct_submit_async(ctx, resolved_target, _direct_submit_status(raw, status_code))
             return
         if inspect.iscoroutine(special_outcome):
             try:
                 await special_outcome
             finally:
                 if ctx.before_send:
-                    await _notify_direct_submit_async(ctx, err_target, _direct_submit_status(raw, status_code))
+                    resolved_target = (
+                        err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                    )
+                    await _notify_direct_submit_async(ctx, resolved_target, _direct_submit_status(raw, status_code))
             return
         if active_submit_raw is not None:
             active_submit_raw(request_id, status_code, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT)
             if ctx.before_send:
-                await _notify_direct_submit_async(ctx, err_target, status_code)
+                resolved_target = (
+                    err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                )
+                await _notify_direct_submit_async(ctx, resolved_target, status_code)
             return
         active_submit(_coerce_response(raw, request_id, status_code=status_code))
         if ctx.before_send:
-            await _notify_direct_submit_async(ctx, err_target, _direct_submit_status(raw, status_code))
+            resolved_target = (
+                err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+            )
+            await _notify_direct_submit_async(ctx, resolved_target, _direct_submit_status(raw, status_code))
     except Exception as exc:
-        active_submit(await handle_exception_async(exc, err_target, ctx, coerce_response=_coerce_response))
+        resolved_target = err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+        active_submit(await handle_exception_async(exc, resolved_target, ctx, coerce_response=_coerce_response))
 
 
 def _is_potential_special_return(raw: Any) -> bool:

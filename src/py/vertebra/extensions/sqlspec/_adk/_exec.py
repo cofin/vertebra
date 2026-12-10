@@ -6,10 +6,10 @@ import contextlib
 import functools
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import msgspec
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.utils.serializers import from_json
 
@@ -57,16 +57,14 @@ _logger = logging.getLogger(__name__)
 type ADKParams = Sequence[Any] | Mapping[str, Any]
 
 
-@dataclass(frozen=True, slots=True)
-class ReturningStatement:
+class ReturningStatement(msgspec.Struct, frozen=True):
     """Single SQL write statement returning the affected row via ``RETURNING``."""
 
     sql: str
     params: ADKParams
 
 
-@dataclass(frozen=True, slots=True)
-class WriteThenSelectStatements:
+class WriteThenSelectStatements(msgspec.Struct, frozen=True):
     """Two-step SQL plan executing a write statement followed by a row re-select."""
 
     write_sql: str
@@ -75,8 +73,7 @@ class WriteThenSelectStatements:
     select_params: ADKParams
 
 
-@dataclass(frozen=True, slots=True)
-class WriteStatement:
+class WriteStatement(msgspec.Struct, frozen=True):
     """Single SQL write statement without an inline ``RETURNING`` or re-select row."""
 
     sql: str

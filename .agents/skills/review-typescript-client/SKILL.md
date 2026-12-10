@@ -10,7 +10,7 @@ description: Use when reviewing TypeScript client SDK code, Biome linting, tsup 
 - **Codegen & Vite**: Route registries (`{ method, path }`, `{ method: "WS", path }`) and runtime Vite `/__vertebra/manifest.json` fetches match Python codegen (`TS-04`).
 - **Realtime & WebMCP**: Reconnection enforces exponential backoff with jitter (`TS-05`); WebMCP `requiresConfirmation` tools fail closed via `onConfirm` / `confirm`.
 - **Tree-shaking**: Package marks `"sideEffects": false` with pure ESM `tsup` entrypoints (`TS-06`).
-- **Suppressions**: Respect `FP-TS-01` in the shared catalog.
+- **Suppressions**: Respect `FP-TS-11` in the shared catalog.
 <!-- truth: end -->
 
 # TypeScript Client Review (`review-typescript-client`)
@@ -42,7 +42,7 @@ description: Use when reviewing TypeScript client SDK code, Biome linting, tsup 
 
 Shared catalog: [`false-positive-suppressions.md`](../review-core/references/false-positive-suppressions.md).
 
-- `FP-TS-01`: Zero dependency client backoff
+- `FP-TS-11`: Zero dependency client backoff
 
 ## Focused Commands
 

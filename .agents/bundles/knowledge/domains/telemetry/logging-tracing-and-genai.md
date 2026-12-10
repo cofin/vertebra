@@ -134,7 +134,7 @@ Adapters publish only measured token information. OpenRouter can return the actu
 
 ## 5. TypeScript Client (`@vertebra/client/telemetry`)
 
-[`src/ts/vertebra-client/src/telemetry.ts`](../../../../../src/ts/vertebra-client/src/telemetry.ts)[^src-src-telemetry-ts] exports `TraceContext` (`parse`, `format`, static `format`, `injectHeader`), consumed by `McpClient` and `A2aClient` in `@vertebra/client/agent` and re-exported from both `./telemetry` and the root `@vertebra/client` index.
+[`src/ts/vertebra-client/src/telemetry.ts`](../../../../../src/ts/vertebra-client/src/telemetry.ts)[^src-src-telemetry-ts] exports `TraceContext` (`parse`, `format`, static `format`, `injectHeader`), consumed by `MCPClient` and `A2AClient` in `@vertebra/client/agent` and re-exported from both `./telemetry` and the root `@vertebra/client` index.
 
 Provenance sources: [^src-vertebra-http-src-access-log-rs].
 

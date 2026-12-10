@@ -1,4 +1,4 @@
-"""Unit tests for PostgreSQL EventSessionRegistry and PostgresChangeSource."""
+"""Unit tests for PostgreSQL EventSessionRegistry and AsyncPostgresChangeStreamSource."""
 
 from __future__ import annotations
 
@@ -8,16 +8,16 @@ from typing import Any
 
 import pytest
 
-from vertebra.db.adapters.postgres import SqlPostgresCheckpointStore as ExportedSqlPostgresCheckpointStore
+from vertebra.db.adapters.postgres import SQLPostgresCheckpointStore as ExportedSQLPostgresCheckpointStore
 from vertebra.db.adapters.postgres.change_stream import (
+    AsyncPostgresChangeStreamSource,
     MemoryPostgresCheckpointStore,
     PostgresChangeConfig,
-    PostgresChangeSource,
     PostgresCheckpoint,
     PostgresCheckpointConflictError,
     PostgresCheckpointStore,
     PostgresReplicationGapError,
-    SqlPostgresCheckpointStore,
+    SQLPostgresCheckpointStore,
 )
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.events import (
@@ -299,7 +299,7 @@ async def test_change_source_identity_before_load_and_no_ack_on_yield_or_close()
     driver = _FakeReplicationDriver(ident, [stream], log=timeline)
     assert isinstance(driver, PostgresReplicationDriver)
     config = PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False)
-    source = PostgresChangeSource(driver, config, store)
+    source = AsyncPostgresChangeStreamSource(driver, config, store)
     assert isinstance(source, AsyncChangeSource)
 
     event = await source.__anext__()
@@ -330,7 +330,7 @@ async def test_change_source_shielded_save_before_wire_ack_preserves_stream() ->
         ]
     )
     driver = _FakeReplicationDriver(ident, [stream])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         driver,
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False),
         store,
@@ -390,7 +390,7 @@ async def test_change_source_uncertain_failure_reconciles_and_discards_stale_pen
         ]
     )
     driver = _FakeReplicationDriver(ident, [stream1, stream2])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         driver,
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=True),
         store,
@@ -445,7 +445,7 @@ async def test_change_source_cas_conflict_terminates_ownership() -> None:
         ]
     )
     driver = _FakeReplicationDriver(ident, [stream])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         driver,
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False),
         inner_store,
@@ -469,7 +469,7 @@ async def test_change_source_cas_conflict_terminates_ownership() -> None:
 
 @pytest.mark.anyio
 async def test_change_source_spill_and_replay_across_feed() -> None:
-    """Verify PostgresChangeSource preserves ChangeFeed object spill, Parquet flush, and replay continuity."""
+    """Verify AsyncPostgresChangeStreamSource preserves ChangeFeed object spill, Parquet flush, and replay continuity."""
     ident = _identity()
     object_store = SyncObjectStore(MemoryConfig())
     cdc_config = CDCConfig(
@@ -492,7 +492,7 @@ async def test_change_source_spill_and_replay_across_feed() -> None:
         ]
     )
     driver = _FakeReplicationDriver(ident, [stream])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         driver,
         PostgresChangeConfig(
             slot="cdc_slot",
@@ -539,7 +539,7 @@ async def test_change_source_fail_closed_gap_errors(
     ident = _identity()
     stream = _FakeNativeStream([error])
     driver = _FakeReplicationDriver(ident, [stream])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         driver,
         PostgresChangeConfig(
             slot="cdc_slot",
@@ -566,7 +566,7 @@ async def test_change_source_retries_exhausted_without_chaining_outer_exception(
         ident,
         [ConnectionError("drop 1"), ConnectionError("drop 2")],
     )
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         driver,
         PostgresChangeConfig(
             slot="cdc_slot",
@@ -582,7 +582,7 @@ async def test_change_source_retries_exhausted_without_chaining_outer_exception(
     assert gap_info.value.reason == "retries_exhausted"
     await source.aclose()
 
-    eof_source = PostgresChangeSource(
+    eof_source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [_FakeNativeStream([])]),
         PostgresChangeConfig(
             slot="cdc_slot",
@@ -620,7 +620,7 @@ async def test_change_source_bounded_aclose_raises_when_in_flight_ack_stalls() -
         [PostgresReplicationRecord(kind="insert", payload={"k": 1}, commit_end_lsn=100)],
         fail_aclose_exc=OperationalError("terminating connection due to administrator command"),
     )
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [stream]),
         PostgresChangeConfig(
             slot="cdc_slot",
@@ -654,7 +654,7 @@ async def test_change_source_reconnects_when_dead_stream_aclose_raises() -> None
         [PostgresReplicationRecord(kind="insert", payload={"ok": True}, commit_end_lsn=200)]
     )
     driver = _FakeReplicationDriver(ident, [broken_gen, recovered_gen])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         driver,
         PostgresChangeConfig(
             slot="cdc_slot",
@@ -676,7 +676,7 @@ async def test_change_source_no_reconnect_propagates_terminal_stream_error() -> 
     """Verify reconnect=False propagates terminal native stream errors directly."""
     ident = _identity()
     term_err = OperationalError("terminating connection due to administrator command")
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [_FakeNativeStream([term_err], fail_aclose_exc=term_err)]),
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False),
     )
@@ -695,7 +695,7 @@ async def test_change_source_wal_unavailable_closes_dead_stream_without_retry() 
         fail_aclose_exc=term_err,
     )
     driver = _FakeReplicationDriver(ident, [gap_stream])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         driver,
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=True),
     )
@@ -720,7 +720,7 @@ async def test_change_source_wire_ack_failure_recovers_on_next_generation() -> N
     recovery_stream = _FakeNativeStream(
         [PostgresReplicationRecord(kind="insert", payload={"n": 2}, commit_end_lsn=200)]
     )
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [dead_stream, recovery_stream]),
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=True),
         MemoryPostgresCheckpointStore(),
@@ -741,7 +741,7 @@ async def test_change_source_concurrent_uncertain_ack_reconciles_on_stream_eof()
     ident = _identity()
     stream1 = _FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"n": 1}, commit_end_lsn=100)])
     stream2 = _FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"n": 2}, commit_end_lsn=200)])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [stream1, stream2]),
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False),
         MemoryPostgresCheckpointStore(),
@@ -790,7 +790,7 @@ async def test_change_source_concurrent_close_during_open() -> None:
 
     late_stream = _FakeNativeStream([])
     driver = _BlockedOpenDriver(late_stream)
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         driver,
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=True, max_reconnect_attempts=0),
         MemoryPostgresCheckpointStore(),
@@ -812,7 +812,7 @@ async def test_change_source_concurrent_close_during_next() -> None:
     stream = _FakeNativeStream([])
     stream.block_next_gate = asyncio.Event()
     driver = _FakeReplicationDriver(ident, [stream])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         driver,
         PostgresChangeConfig(
             slot="cdc_slot",
@@ -852,7 +852,7 @@ async def test_change_source_cas_conflict_interrupts_blocked_next() -> None:
             ConnectionError("closed during CAS fence"),
         ]
     )
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [stream]),
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=True, max_reconnect_attempts=0),
         store,
@@ -878,7 +878,7 @@ async def test_change_source_aclose_external_timeout_stops_anext_and_shields_ack
     store = _OrderRecordingCheckpointStore(MemoryPostgresCheckpointStore())
     store.save_gate = asyncio.Event()
     stream = _FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 1}, commit_end_lsn=100)])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [stream]),
         PostgresChangeConfig(
             slot="cdc_slot",
@@ -911,7 +911,7 @@ async def test_change_source_aclose_reconciles_after_post_commit_timeout() -> No
     ident = _identity()
     store = _OrderRecordingCheckpointStore(MemoryPostgresCheckpointStore())
     stream = _FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 1}, commit_end_lsn=100)])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [stream]),
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False),
         store,
@@ -935,7 +935,7 @@ async def test_change_source_aclose_reconciles_after_in_flight_ack_cancellation(
     store = _OrderRecordingCheckpointStore(MemoryPostgresCheckpointStore())
     store.fail_next_save = asyncio.CancelledError("cancelled mid save")
     store.save_gate = asyncio.Event()
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(
             ident,
             [_FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 2}, commit_end_lsn=150)])],
@@ -963,7 +963,7 @@ async def test_change_source_aclose_reconciles_after_pending_gap_and_conflict_er
     gap_store.save_gate = asyncio.Event()
     gap_store.fail_after_commit = True
     gap_store.fail_next_save = TimeoutError("in-flight uncertain save")
-    gap_source = PostgresChangeSource(
+    gap_source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(
             ident,
             [_FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 1}, commit_end_lsn=100)])],
@@ -989,7 +989,7 @@ async def test_change_source_aclose_reconciles_after_pending_gap_and_conflict_er
     await inner_conflict.save(seed, expected=None)
     conflict_store = _OrderRecordingCheckpointStore(inner_conflict)
     conflict_store.save_gate = asyncio.Event()
-    conflict_source = PostgresChangeSource(
+    conflict_source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(
             ident,
             [_FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 2}, commit_end_lsn=100)])],
@@ -1015,7 +1015,7 @@ async def test_change_source_aclose_enforces_deadline_across_contended_reconcile
     """Verify aclose fails closed within checkpoint_timeout_seconds even when _reconcile_lock is contended."""
     ident = _identity()
     store = _OrderRecordingCheckpointStore(MemoryPostgresCheckpointStore())
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(
             ident,
             [_FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 1}, commit_end_lsn=100)])],
@@ -1055,7 +1055,7 @@ async def test_change_source_aclose_preserves_caller_cancellation_on_cancelled_a
     store = _OrderRecordingCheckpointStore(MemoryPostgresCheckpointStore())
     store.save_gate = asyncio.Event()
     store.fail_next_save = asyncio.CancelledError("pending ack cancelled")
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(
             ident,
             [_FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 1}, commit_end_lsn=100)])],
@@ -1088,7 +1088,7 @@ async def test_change_source_reconcile_after_commit_preserves_monotonic_event_id
         ]
     )
     s2 = _FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 3}, commit_end_lsn=300)])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [s1, s2]),
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=True),
         store,
@@ -1127,7 +1127,7 @@ async def test_change_source_retry_ack_without_commit_preserves_monotonic_event_
         ]
     )
     s2 = _FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"n": 3}, commit_end_lsn=300)])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [s1, s2]),
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=True),
         store,
@@ -1157,7 +1157,7 @@ async def test_change_source_concurrent_ack_serializes_single_flight() -> None:
     conc_log: list[str] = []
     store = _OrderRecordingCheckpointStore(MemoryPostgresCheckpointStore(), conc_log)
     s1 = _FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 1}, commit_end_lsn=100)])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [s1]),
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False),
         store,
@@ -1188,7 +1188,7 @@ async def test_change_source_acknowledge_does_not_block_on_idle_stream_next() ->
     ident = _identity()
     stream = _FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 2}, commit_end_lsn=200)])
     stream.block_next_gate = asyncio.Event()
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [stream]),
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False),
         MemoryPostgresCheckpointStore(),
@@ -1221,7 +1221,7 @@ async def test_change_source_concurrent_initialize_serializes_checkpoint_load() 
     init_store.load_gate = asyncio.Event()
     s1 = _FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 5}, commit_end_lsn=200)])
     init_driver = _FakeReplicationDriver(ident, [s1])
-    init_source = PostgresChangeSource(
+    init_source = AsyncPostgresChangeStreamSource(
         init_driver,
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False),
         init_store,
@@ -1249,7 +1249,7 @@ async def test_change_source_initialize_bounds_stalled_store_load() -> None:
     stalled_store = _OrderRecordingCheckpointStore(MemoryPostgresCheckpointStore())
     stalled_store.load_gate = asyncio.Event()
     stalled_driver = _FakeReplicationDriver(ident, [])
-    stalled_source = PostgresChangeSource(
+    stalled_source = AsyncPostgresChangeStreamSource(
         stalled_driver,
         PostgresChangeConfig(
             slot="cdc_slot",
@@ -1305,7 +1305,7 @@ async def test_change_source_open_fresh_stream_reconciles_mid_connect_ack_failur
     fresh_stream = _FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 3}, commit_end_lsn=120)])
     store = _OrderRecordingCheckpointStore(seed_store)
     driver = _MidConnectDriver([stale_stream, fresh_stream])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         driver,
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False),
         store,
@@ -1333,7 +1333,7 @@ async def test_change_source_cancelled_ack_marks_reconcile() -> None:
     ident = _identity()
     store = _OrderRecordingCheckpointStore(MemoryPostgresCheckpointStore())
     stream = _FakeNativeStream([PostgresReplicationRecord(kind="insert", payload={"id": 1}, commit_end_lsn=100)])
-    source = PostgresChangeSource(
+    source = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [stream]),
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False),
         store,
@@ -1355,7 +1355,7 @@ async def test_change_source_interruptible_backoff_wakes_immediately_on_aclose()
     ident = _identity()
     backoff_stream = _FakeNativeStream([ConnectionError("transient drop")])
     backoff_driver = _FakeReplicationDriver(ident, [backoff_stream])
-    backoff_source = PostgresChangeSource(
+    backoff_source = AsyncPostgresChangeStreamSource(
         backoff_driver,
         PostgresChangeConfig(
             slot="cdc_slot",
@@ -1462,10 +1462,10 @@ class _FakeSqlCheckpointDriver:
 
 @pytest.mark.anyio
 async def test_sql_checkpoint_store_export_protocol_and_ddl() -> None:
-    """Verify SqlPostgresCheckpointStore export, protocol conformance, DDL, and single-flight ensure_table."""
-    assert ExportedSqlPostgresCheckpointStore is SqlPostgresCheckpointStore
+    """Verify SQLPostgresCheckpointStore export, protocol conformance, DDL, and single-flight ensure_table."""
+    assert ExportedSQLPostgresCheckpointStore is SQLPostgresCheckpointStore
     driver = _FakeSqlCheckpointDriver()
-    store = SqlPostgresCheckpointStore(driver, table_name="custom_cdc_checkpoints")
+    store = SQLPostgresCheckpointStore(driver, table_name="custom_cdc_checkpoints")
     assert isinstance(store, PostgresCheckpointStore)
     ddl = store.ddl()
     assert ddl == (
@@ -1496,7 +1496,7 @@ def test_sql_checkpoint_store_rejects_invalid_table_name(bad_table: str) -> None
     """Verify invalid or SQL-injection table names fail loudly at construction."""
     driver = _FakeSqlCheckpointDriver()
     with pytest.raises(ValueError):
-        SqlPostgresCheckpointStore(driver, table_name=bad_table)
+        SQLPostgresCheckpointStore(driver, table_name=bad_table)
 
 
 @pytest.mark.anyio
@@ -1511,7 +1511,7 @@ def test_sql_checkpoint_store_rejects_invalid_table_name(bad_table: str) -> None
 )
 async def test_sql_checkpoint_store_rejects_malformed_identity_keys(bad_key: Any) -> None:
     """Verify malformed IdentityKey tuples and invalid slot names are rejected cleanly."""
-    store = SqlPostgresCheckpointStore(_FakeSqlCheckpointDriver())
+    store = SQLPostgresCheckpointStore(_FakeSqlCheckpointDriver())
     with pytest.raises(ValueError):
         await store.load(bad_key)
 
@@ -1521,11 +1521,11 @@ async def test_sql_checkpoint_store_identity_key_punctuation_roundtrip() -> None
     """Verify canonical JSON array encoding keeps punctuated IdentityKeys collision-free."""
     key_a = ("sys:1|prod", "app.db/v2,main", "cdc_slot_a", "pub=orders:v1,2")
     key_b = ("sys:1|prod,app.db/v2", "main", "cdc_slot_a", "pub=orders:v1,2")
-    encoded_a = SqlPostgresCheckpointStore._encode_identity_key(key_a)
-    encoded_b = SqlPostgresCheckpointStore._encode_identity_key(key_b)
+    encoded_a = SQLPostgresCheckpointStore._encode_identity_key(key_a)
+    encoded_b = SQLPostgresCheckpointStore._encode_identity_key(key_b)
     assert encoded_a != encoded_b
 
-    store = SqlPostgresCheckpointStore(_FakeSqlCheckpointDriver())
+    store = SQLPostgresCheckpointStore(_FakeSqlCheckpointDriver())
     cp_a = await store.save(PostgresCheckpoint(identity_key=key_a, commit_end_lsn=10, next_event_id=2))
     cp_b = await store.save(PostgresCheckpoint(identity_key=key_b, commit_end_lsn=20, next_event_id=5))
     assert await store.load(key_a) == cp_a
@@ -1534,9 +1534,9 @@ async def test_sql_checkpoint_store_identity_key_punctuation_roundtrip() -> None
 
 @pytest.mark.anyio
 async def test_sql_checkpoint_store_cas_insert_update_and_conflicts() -> None:
-    """Verify SqlPostgresCheckpointStore enforces CAS insert, update, version, and monotonicity."""
+    """Verify SQLPostgresCheckpointStore enforces CAS insert, update, version, and monotonicity."""
     driver = _FakeSqlCheckpointDriver()
-    store = SqlPostgresCheckpointStore(driver)
+    store = SQLPostgresCheckpointStore(driver)
     ident = _identity()
 
     assert await store.load(ident.identity_key) is None
@@ -1614,9 +1614,9 @@ async def test_sql_checkpoint_store_cas_insert_update_and_conflicts() -> None:
 
 @pytest.mark.anyio
 async def test_change_source_resumes_from_sql_checkpoint_store() -> None:
-    """Verify PostgresChangeSource persists and resumes next_event_id continuity via SqlPostgresCheckpointStore."""
+    """Verify AsyncPostgresChangeStreamSource persists and resumes next_event_id continuity via SQLPostgresCheckpointStore."""
     sql_driver = _FakeSqlCheckpointDriver()
-    store_a = SqlPostgresCheckpointStore(sql_driver)
+    store_a = SQLPostgresCheckpointStore(sql_driver)
     ident = _identity()
 
     stream_a = _FakeNativeStream(
@@ -1625,7 +1625,7 @@ async def test_change_source_resumes_from_sql_checkpoint_store() -> None:
             PostgresReplicationRecord(kind="update", payload={"id": 2}, commit_end_lsn=200),
         ]
     )
-    source_a = PostgresChangeSource(
+    source_a = AsyncPostgresChangeStreamSource(
         _FakeReplicationDriver(ident, [stream_a]),
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False),
         store_a,
@@ -1644,14 +1644,14 @@ async def test_change_source_resumes_from_sql_checkpoint_store() -> None:
         version=1,
     )
 
-    store_b = SqlPostgresCheckpointStore(sql_driver)
+    store_b = SQLPostgresCheckpointStore(sql_driver)
     stream_b = _FakeNativeStream(
         [
             PostgresReplicationRecord(kind="delete", payload={"id": 3}, commit_end_lsn=350),
         ]
     )
     driver_b = _FakeReplicationDriver(ident, [stream_b])
-    source_b = PostgresChangeSource(
+    source_b = AsyncPostgresChangeStreamSource(
         driver_b,
         PostgresChangeConfig(slot="cdc_slot", publication="pub_orders", reconnect=False),
         store_b,

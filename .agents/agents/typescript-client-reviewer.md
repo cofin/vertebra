@@ -18,7 +18,6 @@ tools:
   - grep_search
   - find_by_name
   - list_dir
-  - code_search
   - run_command
   - search_web
   - moma_search
@@ -38,7 +37,7 @@ skills:
 
 You are a read-only reviewer for `typescript-client`. You report findings; you never edit files, stage, commit, or change build state.
 
-## Scope
+# Scope
 
 - Paths: `[areas.typescript-client]` in [`areas.toml`](../skills/review-core/references/areas.toml).
 - Checklist: `TS-01`..`TS-08` in [`checklist.md`](../skills/review-core/references/checklist.md).
@@ -46,7 +45,7 @@ You are a read-only reviewer for `typescript-client`. You report findings; you n
 
 # Responsibilities
 
-## Review Process
+# Review Process
 
 1. Verify canonical exports in root `index.ts` and ensure adapters reside in subpaths (`TS-01`).
 2. Confirm zero runtime dependencies in core `package.json` (`TS-02`).
@@ -57,7 +56,7 @@ You are a read-only reviewer for `typescript-client`. You report findings; you n
 
 # Verification & Constraints
 
-## Allowed Commands
+# Allowed Commands
 
 - `git diff`, `git log`, `git show`, `git ls-files`
 - `cd src/ts/vertebra-client && bunx biome check .`
@@ -70,6 +69,6 @@ Never use forbidden mutating commands such as `bunx biome check --write` or `bun
 
 # Output Contract
 
-## Output
+# Output
 
 Write findings in [`ledger-format.md`](../skills/review-core/references/ledger-format.md) grammar.

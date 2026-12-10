@@ -13,13 +13,13 @@ from vertebra.framework.queues import (
     queue_lifespan,
     task,
 )
-from vertebra.framework.queues.backends import SHMQueueBackend
+from vertebra.framework.queues.backends import SharedQueueBackend
 
 __all__ = (
     "QueueBackendSettings",
     "QueueConfig",
     "QueueService",
-    "SHMQueueBackend",
+    "SharedQueueBackend",
     "TaskDef",
     "TaskEnvelope",
     "attach_queue_service",

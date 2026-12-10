@@ -41,7 +41,7 @@ pub use asgi::{
 pub use async_bridge::{TaskAwaitable, TaskPanicError};
 pub use broker::{
     BrokerAttachClient, BrokerAttachServer, BrokerEngineRegistry, BrokerStats, LeaseBroker,
-    LeaseGrant, PartitionStats, ReclaimedLease, ShmCache, ShmCacheStats, StatementCache,
+    LeaseGrant, PartitionStats, ReclaimedLease, SharedCache, SharedCacheStats, StatementCache,
     StatementCacheStats, StatementPlan, pubsub_publish,
 };
 pub use db::{AlloyDBDialer, ArrowCursor, CloudSQLDialer};
@@ -55,7 +55,7 @@ pub use msgspec_bridge::{
     call_vectorcall, hydrate_one_vectorcall, hydrate_rows_vectorcall,
     instantiate_struct_vectorcall, orm_to_struct_vectorcall, pack_grpc_lpm_frame,
 };
-pub use queue_ring::ShmQueueRing;
+pub use queue_ring::SharedQueue;
 pub use request::{Request, RequestBatch, RequestBatchIterator};
 pub use response::Response;
 pub use rsgi::{RsgiHttpProtocol, RsgiScope, RsgiTransport, drive_rsgi_batch};
@@ -78,6 +78,10 @@ pub const FREE_THREADED: bool = false;
 #[pymodule(gil_used = false)]
 #[pyo3(name = "_vertebra")]
 pub fn pymodule_init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    populate_vertebra_module(m)
+}
+
+fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;
@@ -112,7 +116,7 @@ pub fn pymodule_init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<telemetry::LogSink>()?;
     m.add_class::<telemetry::JWTGuard>()?;
     m.add_class::<telemetry::RateLimiter>()?;
-    m.add_class::<telemetry::SpanRing>()?;
+    m.add_class::<telemetry::SpanBuffer>()?;
     m.add_class::<broker::BrokerAttachClient>()?;
     m.add_class::<broker::BrokerAttachServer>()?;
     m.add_class::<broker::BrokerEngineRegistry>()?;
@@ -124,9 +128,9 @@ pub fn pymodule_init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<broker::StatementPlan>()?;
     m.add_class::<broker::StatementCacheStats>()?;
     m.add_class::<broker::StatementCache>()?;
-    m.add_class::<broker::ShmCacheStats>()?;
-    m.add_class::<broker::ShmCache>()?;
-    m.add_class::<queue_ring::ShmQueueRing>()?;
+    m.add_class::<broker::SharedCacheStats>()?;
+    m.add_class::<broker::SharedCache>()?;
+    m.add_class::<queue_ring::SharedQueue>()?;
     m.add_function(wrap_pyfunction!(broker::stable_hash64, m)?)?;
     m.add_function(wrap_pyfunction!(broker::pubsub_publish, m)?)?;
     m.add_function(wrap_pyfunction!(discovery::discovery_publish, m)?)?;
@@ -203,4 +207,36 @@ pub fn pymodule_init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     webtransport::register(m)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn ensure_embedded_vertebra_module(py: Python<'_>) {
+    static EMBEDDED_INIT: pyo3::sync::PyOnceLock<()> = pyo3::sync::PyOnceLock::new();
+    let _ = EMBEDDED_INIT.get_or_init(py, || {
+        if py.import("vertebra._vertebra").is_ok() {
+            return;
+        }
+        let sys_modules = py
+            .import("sys")
+            .and_then(|s| s.getattr("modules"))
+            .expect("sys.modules");
+        let pkg = match py.import("vertebra") {
+            Ok(pkg) => pkg,
+            Err(_) => {
+                let stub = PyModule::new(py, "vertebra").expect("vertebra pkg");
+                stub.setattr("__path__", pyo3::types::PyList::empty(py))
+                    .expect("vertebra __path__");
+                sys_modules
+                    .set_item("vertebra", &stub)
+                    .expect("register vertebra");
+                stub
+            }
+        };
+        let core = PyModule::new(py, "vertebra._vertebra").expect("core mod");
+        populate_vertebra_module(&core).expect("init embedded _vertebra");
+        pkg.setattr("_vertebra", &core).expect("attach _vertebra");
+        sys_modules
+            .set_item("vertebra._vertebra", &core)
+            .expect("register _vertebra");
+    });
 }

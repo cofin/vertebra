@@ -14,7 +14,7 @@ from vertebra._vertebra import AsyncGcpTokenCache, AsyncHttpClient, GcpTokenSnap
 from vertebra.agent.agents import DEFAULT_AGENT_MODEL, AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
-from vertebra.agent.providers._http import ProviderHTTPError, ProviderTransport, stream_batches
+from vertebra.agent.providers._http import ProviderHttpError, ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.runtime import ModelDelta
 from vertebra.utils.serializers import encode_json
@@ -115,7 +115,7 @@ class GoogleGenAIProvider(BatchStreamMixin):
             async with aclosing(batches):
                 async for batch in batches:
                     yield batch
-        except ProviderHTTPError as error:
+        except ProviderHttpError as error:
             if error.status_code == 401 and snapshot is not None and self._token_cache is not None:
                 self._token_cache.invalidate(snapshot.generation)
             raise

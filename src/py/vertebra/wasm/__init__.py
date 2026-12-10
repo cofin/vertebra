@@ -10,7 +10,7 @@ import msgspec
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import (
-    ZeroCopyCodecRegistry,
+    TypeCodecRegistry,
     decode_json,
     decode_msgpack,
     encode_json_into,
@@ -53,7 +53,11 @@ class WASMHttpResponse(msgspec.Struct, frozen=True, gc=False, array_like=True):
 
 
 class WASMSandboxPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Capability-based WASI 0.2 sandbox policy for untrusted Wasm plugins and agent tools."""
+    """Capability-based WASI 0.2 sandbox policy for untrusted Wasm plugins and agent tools.
+
+    ``epoch_timeout_ms`` is enforced via Wasmtime epoch interruption for compiled Wasmtime
+    guest modules and does not apply to Python host-export callables registered via ``exports``.
+    """
 
     max_memory_bytes: int = 64 * 1024 * 1024
     max_fuel: int = 10_000_000
@@ -256,7 +260,7 @@ class WASMPluginHost:
             if isinstance(raw_out, bytes | bytearray | memoryview | str):
                 if isinstance(raw_out, str):
                     return decode_json(raw_out, type=return_type)
-                plan = ZeroCopyCodecRegistry.compile(return_type)
+                plan = TypeCodecRegistry.compile(return_type)
                 return plan.decode_buffer(raw_out, format="json")
             if return_type is not Any and not isinstance(raw_out, return_type):
                 return msgspec.convert(raw_out, type=return_type)
@@ -264,7 +268,7 @@ class WASMPluginHost:
 
         raw_res = self.call_export(module_name, export_name, bytes(mv), fuel_cost=fuel_cost)
         if isinstance(raw_res, bytes | bytearray | memoryview):
-            plan = ZeroCopyCodecRegistry.compile(return_type)
+            plan = TypeCodecRegistry.compile(return_type)
             return plan.decode_buffer(raw_res, format="json")
         return decode_json(str(raw_res), type=return_type)
 
@@ -293,7 +297,7 @@ class WASMPluginHost:
                 raise WASMExecutionError(msg)
             raw_out = fn(mv)
             if isinstance(raw_out, bytes | bytearray | memoryview):
-                plan = ZeroCopyCodecRegistry.compile(return_type)
+                plan = TypeCodecRegistry.compile(return_type)
                 return plan.decode_buffer(raw_out, format="msgpack")
             if return_type is not Any and not isinstance(raw_out, return_type):
                 return msgspec.convert(raw_out, type=return_type)
@@ -301,7 +305,7 @@ class WASMPluginHost:
 
         raw_res = self.call_export(module_name, export_name, bytes(mv), fuel_cost=fuel_cost)
         if isinstance(raw_res, bytes | bytearray | memoryview):
-            plan = ZeroCopyCodecRegistry.compile(return_type)
+            plan = TypeCodecRegistry.compile(return_type)
             return plan.decode_buffer(raw_res, format="msgpack")
         return decode_msgpack(bytes(raw_res), type=return_type)
 
@@ -348,7 +352,12 @@ def _has_runtime_attr(target: Any, attr: str, *, instantiate_if_missing: bool = 
 
 
 def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = False) -> None:
-    """Fail closed with ImproperConfigurationError when the active runtime cannot enforce policy fields."""
+    """Fail closed with ImproperConfigurationError when the active runtime cannot enforce policy fields.
+
+    ``epoch_timeout_ms`` is enforced only for Wasmtime guest modules and does not apply to
+    Python host-export callables, so custom ``epoch_timeout_ms`` validation is skipped when
+    ``exports_mode=True``.
+    """
     wasi_cls = None if _wasmtime is None else getattr(_wasmtime, "WasiConfig", None)
     linker_cls = None if _wasmtime is None else getattr(_wasmtime, "Linker", None)
     store_cls = None if _wasmtime is None else getattr(_wasmtime, "Store", None)
@@ -373,11 +382,14 @@ def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = 
         msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.env_vars"
         raise ImproperConfigurationError(msg)
 
-    if policy.epoch_timeout_ms != 500 and (
-        exports_mode
-        or not _has_runtime_attr(config_cls, "epoch_interruption", instantiate_if_missing=True)
-        or not _has_runtime_attr(engine_cls, "increment_epoch")
-        or not _has_runtime_attr(store_cls, "set_epoch_deadline")
+    if (
+        not exports_mode
+        and policy.epoch_timeout_ms != 500
+        and (
+            not _has_runtime_attr(config_cls, "epoch_interruption", instantiate_if_missing=True)
+            or not _has_runtime_attr(engine_cls, "increment_epoch")
+            or not _has_runtime_attr(store_cls, "set_epoch_deadline")
+        )
     ):
         msg = "Active WASM runtime cannot enforce custom WASMSandboxPolicy.epoch_timeout_ms"
         raise ImproperConfigurationError(msg)

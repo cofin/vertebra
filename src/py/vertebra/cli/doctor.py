@@ -85,6 +85,7 @@ class FrontendDoctor:
 
         try:
             build_config = BuildConfig.load(self.project_dir)
+            frontend_root = build_config.resolve_frontend_root(self.project_dir)
         except ValueError as exc:
             issues.append(
                 DoctorIssue(
@@ -95,11 +96,12 @@ class FrontendDoctor:
                 )
             )
             build_config = BuildConfig()
+            frontend_root = self.project_dir
 
         tauri_config = self._check_tauri_target(build_config, issues)
-        self._check_lockfile_runtime_alignment(issues)
+        self._check_lockfile_runtime_alignment(frontend_root, issues)
         self._check_manifest_presence(build_config, issues)
-        self._check_protected_metadata_exposure(tauri_config, issues)
+        self._check_protected_metadata_exposure(frontend_root, tauri_config, issues)
         self._check_ssr_config(raw_section, issues)
         self._check_codegen_output_freshness(build_config, issues)
 
@@ -144,6 +146,7 @@ class FrontendDoctor:
                 effective_cfg,
                 serve=True,
                 port=dev_port,
+                build_config=build_config,
             )
         except (FileNotFoundError, ValueError, OSError) as exc:
             issues.append(
@@ -159,10 +162,14 @@ class FrontendDoctor:
             )
         return effective_cfg
 
-    def _check_lockfile_runtime_alignment(self, issues: list[DoctorIssue]) -> None:
+    def _check_lockfile_runtime_alignment(
+        self,
+        frontend_root: Path,
+        issues: list[DoctorIssue],
+    ) -> None:
         """Detect conflicting JS lockfiles and verify the active lockfile runtime is installed."""
         detected: list[tuple[str, PackageManager]] = [
-            (filename, manager) for filename, manager in LOCKFILE_PRIORITY if (self.project_dir / filename).is_file()
+            (filename, manager) for filename, manager in LOCKFILE_PRIORITY if (frontend_root / filename).is_file()
         ]
         if not detected:
             return
@@ -218,11 +225,15 @@ class FrontendDoctor:
 
     def _check_protected_metadata_exposure(
         self,
+        frontend_root: Path,
         tauri_config: TauriConfig | None,
         issues: list[DoctorIssue],
     ) -> None:
         """Warn when internal metadata files appear inside static ``public/`` directories."""
-        candidate_dirs: list[Path] = [self.project_dir / "public"]
+        candidate_dirs: list[Path] = [frontend_root / "public"]
+        project_public = self.project_dir / "public"
+        if project_public not in candidate_dirs:
+            candidate_dirs.append(project_public)
         if tauri_config is not None and tauri_config.public_dir:
             extra_public = (self.project_dir / tauri_config.public_dir).resolve()
             if extra_public.is_relative_to(self.project_dir):

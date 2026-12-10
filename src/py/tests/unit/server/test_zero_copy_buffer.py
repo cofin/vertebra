@@ -186,6 +186,87 @@ def test_submit_response_raw_and_batch_raw_accept_buffers() -> None:
     )
 
 
+@pytest.mark.parametrize("container_kind", ["list", "tuple", "generator"])
+def test_submit_batch_raw_mixed_containers_and_headers(container_kind: str) -> None:
+    """Verify submit_batch_raw accepts lists, tuples, and generators with mixed buffers and compact headers."""
+    init_transport()
+    req = Request.from_parts("POST", "/batch", b"anchored-batch-body")
+    compact_headers = b"\x0ccontent-type\x0a\x00text/plain"
+    items: list[tuple[Any, ...]] = [
+        (1101, 200, b"bytes-payload"),
+        (1102, 201, bytearray(b"bytearray-payload"), compact_headers),
+        (1103, 202, memoryview(b"memoryview-payload"), memoryview(compact_headers)),
+        (1104, 204, req.body_view, None),
+    ]
+
+    if container_kind == "list":
+        submit_batch_raw([])
+        submit_batch_raw(items)
+    elif container_kind == "tuple":
+        submit_batch_raw(())
+        submit_batch_raw(tuple(items))
+    else:
+        empty_entered = False
+
+        def _empty_generator() -> Any:
+            nonlocal empty_entered
+            empty_entered = True
+            yield from ()
+
+        submit_batch_raw(_empty_generator())
+        assert empty_entered is True
+
+        yielded_ids: list[int] = []
+        reentrant_fired = False
+
+        def _reentrant_generator() -> Any:
+            nonlocal reentrant_fired
+            for idx, entry in enumerate(items):
+                if idx == 1:
+                    submit_response_raw(1199, 200, b"reentrant-ok")
+                    reentrant_fired = True
+                yielded_ids.append(entry[0])
+                yield entry
+
+        submit_batch_raw(_reentrant_generator())
+        assert reentrant_fired is True
+        assert yielded_ids == [1101, 1102, 1103, 1104]
+
+
+def test_submit_batch_raw_iterator_error_and_contract_validation() -> None:
+    """Verify mid-iteration errors and malformed batch entries raise cleanly without wedging transport."""
+    init_transport()
+    yielded_before_error: list[int] = []
+    closed_cleanly = False
+
+    def _failing_batch() -> Any:
+        nonlocal closed_cleanly
+        try:
+            yielded_before_error.append(1201)
+            yield (1201, 200, b"first-item", b"\x04x-id\x01\x001")
+            msg = "simulated mid-batch failure"
+            raise RuntimeError(msg)
+        finally:
+            closed_cleanly = True
+
+    with pytest.raises(RuntimeError, match="simulated mid-batch failure"):
+        submit_batch_raw(_failing_batch())
+
+    assert yielded_before_error == [1201]
+    assert closed_cleanly is True
+
+    with pytest.raises(TypeError, match="submit_batch_raw items must be tuples"):
+        submit_batch_raw(cast("Any", ["not-a-tuple"]))
+
+    with pytest.raises(ValueError, match="submit_batch_raw tuples must have 3 or 4 elements"):
+        submit_batch_raw(cast("Any", [(1203, 200)]))
+
+    with pytest.raises(TypeError):
+        submit_batch_raw(cast("Any", [(1204, 200, 12345)]))
+
+    submit_batch_raw([(1202, 200, b"recovery-item")])
+
+
 def test_serialize_fastpath_special_result_returns_zero_copy_arrow_memoryview() -> None:
     """Verify serialize_fastpath_special_result returns ArrowCursor buffer_view without bytes(...) copy."""
     backing = bytearray(b"ARROW1\x00\x00zero-copy-ipc-stream")
@@ -270,7 +351,7 @@ async def test_storage_response_async_ranges(
 async def test_async_storage_handler_submits_native_fastpath_frames(
     range_header: str | None, expected_status: int, expected_body: bytes
 ) -> None:
-    """An explicit async handler resolves storage before native FastPath buffer submission."""
+    """An explicit async handler resolves storage before native DirectRouteDispatcher buffer submission."""
     store = AsyncObjectStore("memory://")
     await store.put("body", b"0123456789")
 

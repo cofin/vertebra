@@ -23,6 +23,7 @@ from vertebra.agent.mcp.webmcp import (
     build_webmcp_manifest,
     render_webmcp_manifest_json,
 )
+from vertebra.agent.services import AgentServices
 from vertebra.utils.module_loader import ensure_module
 
 __all__ = (
@@ -76,6 +77,7 @@ def mount_mcp_routes(
             state.mcp_registry = resolved_registry
             state.mcp_core = core
             state.mcp_app = mcp_app
+    AgentServices.register(app, mcp=core)
 
     routes = getattr(app, "routes", None)
     if isinstance(routes, list):

@@ -101,42 +101,42 @@ these through [`vertebra.storage`](../storage.md) and [`vertebra.db`](../db.md).
 
 `vertebra._db2` exposes synchronous and asynchronous IBM Db2 LUW DRDA clients, connection pools, native cursors, progressive LOB readers, and shared-memory Arrow batch streams.
 
-::: vertebra._db2.SyncDb2Client
+::: vertebra._db2.SyncDB2Client
     options:
       heading_level: 4
       members: false
       summary: false
       show_signature: false
 
-::: vertebra._db2.AsyncDb2Client
+::: vertebra._db2.AsyncDB2Client
     options:
       heading_level: 4
       members: false
       summary: false
       show_signature: false
 
-::: vertebra._db2.SyncDb2Pool
+::: vertebra._db2.SyncDB2Pool
     options:
       heading_level: 4
       members: false
       summary: false
       show_signature: false
 
-::: vertebra._db2.AsyncDb2Pool
+::: vertebra._db2.AsyncDB2Pool
     options:
       heading_level: 4
       members: false
       summary: false
       show_signature: false
 
-::: vertebra._db2.SyncDb2Cursor
+::: vertebra._db2.SyncDB2Cursor
     options:
       heading_level: 4
       members: false
       summary: false
       show_signature: false
 
-::: vertebra._db2.AsyncDb2Cursor
+::: vertebra._db2.AsyncDB2Cursor
     options:
       heading_level: 4
       members: false

@@ -551,7 +551,7 @@ async def test_ses_transport_rust_sigv4_headers_simple_and_raw_mime() -> None:
 async def test_ses_transport_propagates_native_sigv4_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SESEmailTransport propagates native py_sign_aws_sigv4_headers failures instead of falling back."""
+    """SESEmailTransport propagates native sign_aws_sigv4_headers failures instead of falling back."""
     config = EmailConfig(
         backend="ses",
         aws_region="us-east-1",

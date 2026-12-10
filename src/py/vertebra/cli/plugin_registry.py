@@ -35,11 +35,14 @@ __all__ = (
     "VertebraEnv",
     "VertebraExtensionGroup",
     "VertebraGroup",
+    "app_options",
+    "command_app_options_provided",
     "discover_entry_point_commands",
     "ensure_vertebra_integration",
     "enter_app_server_lifespan",
     "register_app_cli_plugins",
     "resolve_cli_app_path",
+    "resolve_command_env",
 )
 
 logger = logging.getLogger(__name__)
@@ -424,6 +427,49 @@ def enter_app_server_lifespan(
                 os.environ["VERTEBRA_OFFLOAD_CONFIG"] = prev_offload
 
 
+def app_options[F: Callable[..., Any]](func: F) -> F:
+    """Attach shared ``--app`` and ``--app-dir`` options to a Click command.
+
+    Values passed on the command take precedence over root-level flags,
+    ``VERTEBRA_APP``, ``[tool.vertebra].app``, and autodiscovery.
+    """
+    decorated = click.option(
+        "--app-dir",
+        "app_dir",
+        type=click.Path(exists=True, file_okay=False, path_type=Path),
+        default=None,
+        expose_value=False,
+        is_eager=True,
+        callback=_store_command_app_dir,
+        help="Directory added to sys.path for application discovery",
+    )(func)
+    return click.option(
+        "--app",
+        "app_path",
+        default=None,
+        expose_value=False,
+        is_eager=True,
+        callback=_store_command_app_path,
+        help="Application import path in MODULE:ATTR format",
+    )(decorated)
+
+
+def command_app_options_provided(ctx: click.Context) -> bool:
+    """Return True when ``--app`` or ``--app-dir`` was explicitly supplied at command or root level."""
+    if ctx.meta.get("_vertebra_cmd_app_path") is not None or ctx.meta.get("_vertebra_cmd_app_dir") is not None:
+        return True
+    root_ctx = ctx.find_root()
+    return root_ctx.params.get("app_path") is not None or root_ctx.params.get("app_dir") is not None
+
+
+def resolve_command_env(ctx: click.Context) -> VertebraEnv:
+    """Resolve or load ``VertebraEnv`` for ``ctx``, honoring command-level ``@app_options`` overrides."""
+    env = _resolve_context_env(ctx)
+    if env is not None:
+        return env
+    return _require_context_env(ctx)
+
+
 def resolve_cli_app_path(
     explicit_app: str | None = None,
     *,
@@ -496,7 +542,24 @@ def _inject_cli_args(
     return wrapped
 
 
+def _store_command_app_path(ctx: click.Context, _param: click.Parameter, value: str | None) -> None:
+    if value is not None:
+        ctx.meta["_vertebra_cmd_app_path"] = value
+        ctx.meta.pop("_vertebra_cmd_env_resolved", None)
+
+
+def _store_command_app_dir(ctx: click.Context, _param: click.Parameter, value: Path | None) -> None:
+    if value is not None:
+        ctx.meta["_vertebra_cmd_app_dir"] = value
+        ctx.meta.pop("_vertebra_cmd_env_resolved", None)
+
+
 def _resolve_context_env(ctx: click.Context) -> VertebraEnv | None:
+    has_cmd_override = (
+        ctx.meta.get("_vertebra_cmd_app_path") is not None or ctx.meta.get("_vertebra_cmd_app_dir") is not None
+    )
+    if has_cmd_override and ctx.meta.get("_vertebra_cmd_env_resolved") is not ctx:
+        return None
     for candidate_ctx in (ctx, ctx.find_root()):
         obj = candidate_ctx.obj
         if callable(obj):
@@ -521,8 +584,10 @@ def _resolve_context_env(ctx: click.Context) -> VertebraEnv | None:
 
 def _require_context_env(ctx: click.Context) -> VertebraEnv:
     root_ctx = ctx.find_root()
-    app_path = cast("str | None", root_ctx.params.get("app_path"))
-    app_dir = cast("Path | None", root_ctx.params.get("app_dir"))
+    cmd_app_path = cast("str | None", ctx.meta.get("_vertebra_cmd_app_path"))
+    cmd_app_dir = cast("Path | None", ctx.meta.get("_vertebra_cmd_app_dir"))
+    app_path = cmd_app_path or cast("str | None", root_ctx.params.get("app_path"))
+    app_dir = cmd_app_dir or cast("Path | None", root_ctx.params.get("app_dir"))
     resolved = VertebraEnv.resolve_app_path(app_path, app_dir)
     try:
         env = VertebraEnv.from_env(app_path, app_dir)
@@ -533,7 +598,10 @@ def _require_context_env(ctx: click.Context) -> VertebraEnv:
             f"Failed to load application {app_path or resolved!r}: {exc}",
             exit_code=EXIT_CONFIG_ERROR,
         ) from exc
-    root_ctx.obj = env
+    if cmd_app_path is None and cmd_app_dir is None:
+        root_ctx.obj = env
+    else:
+        ctx.meta["_vertebra_cmd_env_resolved"] = ctx
     ctx.obj = env
     return env
 

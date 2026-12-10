@@ -12,7 +12,7 @@ from typing import Protocol, runtime_checkable
 
 from vertebra._vertebra import (
     AsyncHttpClient,
-    AwsSigV4,
+    AWSSigV4,
     HttpAddressDeniedError,
     HttpClientError,
     HttpConnectError,
@@ -23,7 +23,7 @@ from vertebra._vertebra import (
     HttpStatusError,
     HttpTimeoutError,
     ProviderDeltaBatch,
-    ProviderHTTPError,
+    ProviderHttpError,
     ProviderStream,
     ProviderStreamError,
     ProviderStreamSummary,
@@ -32,9 +32,9 @@ from vertebra._vertebra import (
 )
 
 __all__ = (
+    "AWSSigV4",
     "AsyncHttpClient",
     "AsyncHttpRequester",
-    "AwsSigV4",
     "HttpAddressDeniedError",
     "HttpClientError",
     "HttpConnectError",
@@ -45,7 +45,7 @@ __all__ = (
     "HttpStatusError",
     "HttpTimeoutError",
     "ProviderDeltaBatch",
-    "ProviderHTTPError",
+    "ProviderHttpError",
     "ProviderStream",
     "ProviderStreamError",
     "ProviderStreamSummary",

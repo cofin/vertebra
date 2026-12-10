@@ -153,9 +153,20 @@ async def test_task_promotion_polling_and_cancel_wire_contract() -> None:
             await stopped.wait()
         _, response = await request(core, "tasks/get", {"taskId": task_id})
         assert response["result"]["status"] == "cancelled"
-        for operation in ("tasks/list", "tasks/result"):
-            _, response = await request(core, operation, {})
-            assert response["error"]["code"] == -32601
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["tasks/list", "tasks/result"])
+async def test_unsupported_task_operations_return_method_not_found(operation: str) -> None:
+    """Unsupported task operations return JSON-RPC method-not-found error -32601."""
+    core = MCPCore(MCPConfig())
+    binding = TasksBinding(core.task_store, cancel_execution=core.cancel_task_execution)
+    core.register_binding(binding.binding())
+    try:
+        _, response = await request(core, operation, {})
+        assert response["error"]["code"] == -32601
     finally:
         await core.aclose()
 
@@ -260,7 +271,10 @@ async def test_midflight_input_accepts_partial_responses_and_keeps_request_ids_u
 
 
 @pytest.mark.anyio
-async def test_task_queue_preserves_identity_key_and_protocol_error_distinction() -> None:
+@pytest.mark.parametrize(
+    ("mode", "expected"), [("protocol", "failed"), ("application", "completed"), ("normal", "completed")]
+)
+async def test_task_queue_preserves_identity_key_and_protocol_error_distinction(mode: str, expected: str) -> None:
     """Use deterministic queued execution to observe durability, ownership, and final outcomes."""
 
     class Queue:
@@ -295,22 +309,21 @@ async def test_task_queue_preserves_identity_key_and_protocol_error_distinction(
 
     core.registry.register_tool(queued)
     try:
-        for mode, expected in (("protocol", "failed"), ("application", "completed"), ("normal", "completed")):
-            _, response = await request(core, "tools/call", {"name": "queued", "arguments": {"mode": mode}})
-            task_id = response["result"]["taskId"]
-            _, response = await request(core, "tasks/get", {"taskId": task_id})
-            assert response["result"]["status"] == "working"
-            await queue.execute_next()
-            _, response = await request(core, "tasks/get", {"taskId": task_id})
-            task = response["result"]
-            assert task["status"] == expected
-            if mode == "protocol":
-                assert task["error"] == {"code": -32602, "message": "Invalid operation input"}
-                assert "result" not in task
-            else:
-                assert task["result"]["isError"] is (mode == "application")
-                assert "private exception detail" not in str(task)
-                assert "error" not in task
+        _, response = await request(core, "tools/call", {"name": "queued", "arguments": {"mode": mode}})
+        task_id = response["result"]["taskId"]
+        _, response = await request(core, "tasks/get", {"taskId": task_id})
+        assert response["result"]["status"] == "working"
+        await queue.execute_next()
+        _, response = await request(core, "tasks/get", {"taskId": task_id})
+        task = response["result"]
+        assert task["status"] == expected
+        if mode == "protocol":
+            assert task["error"] == {"code": -32602, "message": "Invalid operation input"}
+            assert "result" not in task
+        else:
+            assert task["result"]["isError"] is (mode == "application")
+            assert "private exception detail" not in str(task)
+            assert "error" not in task
     finally:
         await core.aclose()
 

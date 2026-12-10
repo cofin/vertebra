@@ -393,7 +393,14 @@ def exec_cmd(cmd: tuple[str, ...]) -> None:
     """
     project_dir = Path.cwd()
     try:
-        full_cmd = build_exec_argv(cmd, project_dir=project_dir)
+        frontend_root = BuildConfig.load(project_dir).resolve_frontend_root(project_dir)
+    except ValueError as exc:
+        raise CLIError(str(exc)) from exc
+    if not frontend_root.is_dir():
+        raise CLIError(f"Frontend root directory does not exist: {frontend_root}")
+
+    try:
+        full_cmd = build_exec_argv(cmd, project_dir=frontend_root)
     except (RuntimeError, ValueError) as exc:
         raise CLIError(
             str(exc),
@@ -401,7 +408,7 @@ def exec_cmd(cmd: tuple[str, ...]) -> None:
         ) from exc
 
     try:
-        result = subprocess.run(full_cmd, cwd=project_dir, check=False)
+        result = subprocess.run(full_cmd, cwd=frontend_root, check=False)
         raise SystemExit(result.returncode)
     except FileNotFoundError:
         raise CLIError(f"Command not found: {full_cmd[0]}") from None

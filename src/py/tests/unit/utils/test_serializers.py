@@ -4,10 +4,13 @@ import dataclasses
 import datetime
 import decimal
 import enum
+import functools
 import gc
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import msgspec
 import pytest
@@ -29,8 +32,10 @@ from vertebra.typing import (
     FrozenCamelizedStruct,
 )
 from vertebra.utils.serializers import (
+    JSONSerializer,
     MsgPackSerializer,
-    ZeroCopyCodecRegistry,
+    TypeCodecPlan,
+    TypeCodecRegistry,
     decode_grpc_frame,
     decode_grpc_frames,
     decode_json,
@@ -39,6 +44,7 @@ from vertebra.utils.serializers import (
     encode_grpc_frame_into,
     encode_json,
     encode_json_bytes,
+    encode_json_bytes_with_encoders,
     encode_json_sorted,
     encode_jsonl,
     encode_msgpack_bytes,
@@ -46,6 +52,7 @@ from vertebra.utils.serializers import (
     get_default_json_serializer,
     get_default_msgpack_serializer,
 )
+from vertebra.utils.serializers import _json as _json_mod
 
 
 class MyEnum(enum.Enum):
@@ -411,7 +418,8 @@ def test_zero_copy_grpc_lpm_framing_and_codec_registry() -> None:
     assert isinstance(proto_msg, _DummyProtobufMessage)
     assert proto_msg.payload == b"raw-proto-bytes"
 
-    dc_plan = ZeroCopyCodecRegistry.compile(MyData)
+    dc_plan = TypeCodecRegistry.compile(MyData)
+    assert isinstance(dc_plan, TypeCodecPlan)
     dc_req = Request.from_parts("POST", "/dc", body=b'{"name":"ada","age":36}')
     dc_val = dc_plan.decode_request(dc_req, format="json")
     assert dc_val == MyData(name="ada", age=36)
@@ -452,3 +460,245 @@ def test_encode_jsonl_streams_into_single_buffer(
     result = encode_jsonl(items, as_bytes=as_bytes)
     assert type(result) is type(expected)
     assert result == expected
+
+
+class _CustomBaseValue:
+    """Base custom value type for encoder MRO dispatch tests."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+
+
+class _CustomSubValue(_CustomBaseValue):
+    """Subclass inheriting custom encoder via MRO fallback."""
+
+
+class _UnhashableCallable:
+    """Callable whose custom ``__eq__`` disables hashing to exercise unhashable encoder fallback."""
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+    def __call__(self, value: _CustomBaseValue) -> str:
+        return f"unhashable:{value.label}"
+
+
+@pytest.mark.parametrize(
+    ("serializer_cls", "encode_fn"),
+    [
+        (JSONSerializer, encode_json_bytes),
+        (MsgPackSerializer, encode_msgpack_bytes),
+    ],
+    ids=["json", "msgpack"],
+)
+def test_typed_decoder_cache_hit_is_lock_free_and_immutable_snapshot(
+    serializer_cls: type[JSONSerializer] | type[MsgPackSerializer],
+    encode_fn: Any,
+) -> None:
+    """Verify typed-decoder hits reuse cached Decoder without acquiring the lock and copy on miss."""
+    serializer = serializer_cls()
+    payload = encode_fn(MyStruct(id=42, data="cached"))
+    second_payload = encode_fn(MyData(name="ada", age=36))
+
+    first_decoded = serializer.decode(payload, type=MyStruct)
+    assert first_decoded == MyStruct(id=42, data="cached")
+    cached_decoder = serializer._typed_decoders[MyStruct]
+    snapshot_after_first = serializer._typed_decoders
+
+    second_decoded = serializer.decode(payload, type=MyStruct)
+    assert second_decoded == first_decoded
+    assert serializer._typed_decoders is snapshot_after_first
+    assert serializer._typed_decoders[MyStruct] is cached_decoder
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        with serializer._decoder_lock:
+            future = pool.submit(serializer.decode, payload, type=MyStruct)
+            locked_hit = future.result(timeout=2.0)
+    finally:
+        pool.shutdown(wait=True)
+
+    assert locked_hit == MyStruct(id=42, data="cached")
+
+    other_decoded = serializer.decode(second_payload, type=MyData)
+    assert other_decoded == MyData(name="ada", age=36)
+    assert serializer._typed_decoders is not snapshot_after_first
+    assert MyData not in snapshot_after_first
+    assert MyData in serializer._typed_decoders
+
+
+@pytest.mark.parametrize(
+    ("serializer_cls", "encode_fn"),
+    [
+        (JSONSerializer, encode_json_bytes),
+        (MsgPackSerializer, encode_msgpack_bytes),
+    ],
+    ids=["json", "msgpack"],
+)
+def test_typed_decoder_cache_handles_unhashable_target_and_enforces_cap(
+    serializer_cls: type[JSONSerializer] | type[MsgPackSerializer],
+    encode_fn: Any,
+) -> None:
+    """Verify unhashable Annotated targets decode cleanly and cache stays capped at 1024 entries."""
+    serializer = serializer_cls()
+    unhashable_target: Any = Annotated[int, {"meta": "unhashable"}]
+    assert serializer.decode(encode_fn(7), type=unhashable_target) == 7
+    assert len(serializer._typed_decoders) == 0
+
+    raw_item = encode_fn({"x": 1})
+    dynamic_types = [msgspec.defstruct(f"_CapStruct_{idx}", [("x", int)]) for idx in range(1030)]
+    for struct_type in dynamic_types:
+        decoded = serializer.decode(raw_item, type=struct_type)
+        assert decoded.x == 1
+
+    assert len(serializer._typed_decoders) == 1024
+    assert dynamic_types[0] not in serializer._typed_decoders
+    assert dynamic_types[5] not in serializer._typed_decoders
+    assert dynamic_types[6] in serializer._typed_decoders
+    assert dynamic_types[-1] in serializer._typed_decoders
+
+
+@pytest.mark.parametrize(
+    "empty_encoders",
+    [None, {}],
+    ids=["none", "empty-dict"],
+)
+def test_encode_json_bytes_with_encoders_empty_fallback(empty_encoders: dict[Any, Any] | None) -> None:
+    """Verify None or empty type_encoders delegates directly to default JSON encoding."""
+    payload = {"k": "v", "n": 3}
+    assert encode_json_bytes_with_encoders(payload, empty_encoders) == encode_json_bytes(payload)
+
+
+def test_encode_json_bytes_with_encoders_caches_mro_and_isolates_mutations() -> None:
+    """Verify custom encoder caching, lock-free hit path, MRO fallback, and caller dict mutation isolation."""
+
+    def _encode_v1(val: _CustomBaseValue) -> str:
+        return f"v1:{val.label}"
+
+    def _encode_v2(val: _CustomBaseValue) -> str:
+        return f"v2:{val.label}"
+
+    encoders: dict[Any, Any] = {_CustomBaseValue: _encode_v1}
+    cache_key = tuple(encoders.items())
+
+    first = encode_json_bytes_with_encoders(
+        {"base": _CustomBaseValue("a"), "sub": _CustomSubValue("b"), "dec": decimal.Decimal("1.5")},
+        encoders,
+    )
+    assert decode_json(first) == {"base": "v1:a", "sub": "v1:b", "dec": "1.5"}
+    cached_encoder = _json_mod._CUSTOM_ENCODERS[cache_key]
+
+    second = encode_json_bytes_with_encoders({"base": _CustomBaseValue("c")}, {_CustomBaseValue: _encode_v1})
+    assert decode_json(second) == {"base": "v1:c"}
+    assert _json_mod._CUSTOM_ENCODERS[cache_key] is cached_encoder
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        with _json_mod._CUSTOM_ENCODER_LOCK:
+            future = pool.submit(
+                encode_json_bytes_with_encoders,
+                {"base": _CustomBaseValue("lockfree")},
+                encoders,
+            )
+            locked_hit = future.result(timeout=2.0)
+    finally:
+        pool.shutdown(wait=True)
+
+    assert locked_hit == b'{"base":"v1:lockfree"}'
+
+    encoders[_CustomBaseValue] = _encode_v2
+    mutated = encode_json_bytes_with_encoders({"base": _CustomBaseValue("d")}, encoders)
+    assert decode_json(mutated) == {"base": "v2:d"}
+
+    original_still_intact = encode_json_bytes_with_encoders(
+        {"base": _CustomBaseValue("e")},
+        {_CustomBaseValue: _encode_v1},
+    )
+    assert decode_json(original_still_intact) == {"base": "v1:e"}
+    assert _json_mod._CUSTOM_ENCODERS[cache_key] is cached_encoder
+
+
+@pytest.mark.parametrize(
+    ("encoder_fn", "expected"),
+    [
+        (_UnhashableCallable(), b'{"v":"unhashable:ok"}'),
+        (functools.partial(lambda prefix, val: f"{prefix[0]}:{val.label}", ["part"]), b'{"v":"part:ok"}'),
+    ],
+    ids=["unhashable-object", "partial-with-list"],
+)
+def test_encode_json_bytes_with_encoders_unhashable_callable_fallback(
+    encoder_fn: Any,
+    expected: bytes,
+) -> None:
+    """Verify unhashable encoder callables bypass the cache without raising TypeError."""
+    encoded = encode_json_bytes_with_encoders({"v": _CustomBaseValue("ok")}, {_CustomBaseValue: encoder_fn})
+    assert encoded == expected
+
+
+def test_encode_json_bytes_with_encoders_enforces_cap() -> None:
+    """Verify _CUSTOM_ENCODERS enforces the 256-entry FIFO eviction cap."""
+    original_cache = _json_mod._CUSTOM_ENCODERS
+    try:
+        _json_mod._CUSTOM_ENCODERS = {}
+        keys: list[tuple[tuple[Any, Any], ...]] = []
+        for idx in range(260):
+
+            def _make_encoder(tag: int) -> Any:
+                return lambda val: f"{tag}:{val.label}"
+
+            mapping = {_CustomBaseValue: _make_encoder(idx)}
+            keys.append(tuple(mapping.items()))
+            encoded = encode_json_bytes_with_encoders({"v": _CustomBaseValue("x")}, mapping)
+            assert encoded == f'{{"v":"{idx}:x"}}'.encode()
+
+        assert len(_json_mod._CUSTOM_ENCODERS) == 256
+        assert keys[0] not in _json_mod._CUSTOM_ENCODERS
+        assert keys[3] not in _json_mod._CUSTOM_ENCODERS
+        assert keys[4] in _json_mod._CUSTOM_ENCODERS
+        assert keys[-1] in _json_mod._CUSTOM_ENCODERS
+    finally:
+        _json_mod._CUSTOM_ENCODERS = original_cache
+
+
+def test_serializers_concurrent_barrier_reads_and_writes() -> None:
+    """Verify concurrent decode_json, decode_msgpack, and encode_json_bytes_with_encoders across 8 threads."""
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+
+    shared_json = encode_json_bytes(MyStruct(id=1, data="shared"))
+    shared_mp = encode_msgpack_bytes(MyStruct(id=2, data="shared-mp"))
+
+    def _shared_encoder(val: _CustomBaseValue) -> str:
+        return f"shared:{val.label}"
+
+    shared_encoders: dict[Any, Any] = {_CustomBaseValue: _shared_encoder}
+    thread_structs = [msgspec.defstruct(f"_ThreadStruct_{idx}", [("v", int)]) for idx in range(thread_count)]
+
+    def _worker(tid: int) -> None:
+        local_struct = thread_structs[tid]
+        local_json = encode_json_bytes({"v": tid})
+        local_mp = encode_msgpack_bytes({"v": tid})
+
+        def _local_encoder(val: _CustomBaseValue) -> str:
+            return f"t{tid}:{val.label}"
+
+        local_encoders: dict[Any, Any] = {_CustomBaseValue: _local_encoder}
+        barrier.wait(timeout=5.0)
+        for iteration in range(40):
+            assert decode_json(shared_json, type=MyStruct) == MyStruct(id=1, data="shared")
+            assert decode_msgpack(shared_mp, type=MyStruct) == MyStruct(id=2, data="shared-mp")
+            assert decode_json(local_json, type=local_struct).v == tid
+            assert decode_msgpack(local_mp, type=local_struct).v == tid
+            assert (
+                encode_json_bytes_with_encoders({"v": _CustomBaseValue(str(iteration))}, shared_encoders)
+                == f'{{"v":"shared:{iteration}"}}'.encode()
+            )
+            assert (
+                encode_json_bytes_with_encoders({"v": _CustomBaseValue(str(iteration))}, local_encoders)
+                == f'{{"v":"t{tid}:{iteration}"}}'.encode()
+            )
+
+    with ThreadPoolExecutor(max_workers=thread_count) as pool:
+        futures = [pool.submit(_worker, idx) for idx in range(thread_count)]
+        for future in futures:
+            future.result(timeout=15.0)

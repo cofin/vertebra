@@ -14,10 +14,10 @@ __all__ = (
     "DBRPC_HEADER_SIZE",
     "DBRPC_HEADER_STRUCT",
     "DBRPC_VERSION",
-    "DbRpcHeader",
-    "DbRpcOp",
-    "DbRpcRequest",
-    "DbRpcResponse",
+    "DBRPCHeader",
+    "DBRPCOp",
+    "DBRPCRequest",
+    "DBRPCResponse",
     "decode_dbrpc_request",
     "decode_dbrpc_response",
     "encode_dbrpc_request",
@@ -29,8 +29,8 @@ DBRPC_HEADER_STRUCT: Final[struct.Struct] = struct.Struct("<HBQIQ")
 DBRPC_HEADER_SIZE: Final[int] = DBRPC_HEADER_STRUCT.size
 
 
-class DbRpcOp(IntEnum):
-    """Wire operation discriminants matching ``vertebra_core::dbrpc::DbRpcOp``."""
+class DBRPCOp(IntEnum):
+    """Wire operation discriminants matching the ``vertebra_core::dbrpc`` Rust enum."""
 
     EXECUTE = 1
     EXECUTE_MANY = 2
@@ -43,8 +43,8 @@ class DbRpcOp(IntEnum):
     CLOSE = 9
 
 
-class DbRpcHeader(msgspec.Struct, frozen=True, gc=False, array_like=True):
-    """Fixed 23-byte little-endian DBRPC header matching ``vertebra_core::dbrpc::DbRpcHeader``."""
+class DBRPCHeader(msgspec.Struct, frozen=True, gc=False, array_like=True):
+    """Fixed 23-byte little-endian DBRPC header matching the ``vertebra_core::dbrpc`` wire layout."""
 
     version: int
     op: int
@@ -56,7 +56,7 @@ class DbRpcHeader(msgspec.Struct, frozen=True, gc=False, array_like=True):
         """Encode the header into a 23-byte little-endian buffer."""
         if self.version != DBRPC_VERSION:
             raise ValueError(f"unsupported dbrpc version: {self.version}")
-        op_code = DbRpcOp(self.op)
+        op_code = DBRPCOp(self.op)
         return DBRPC_HEADER_STRUCT.pack(
             self.version,
             int(op_code),
@@ -66,7 +66,7 @@ class DbRpcHeader(msgspec.Struct, frozen=True, gc=False, array_like=True):
         )
 
     @classmethod
-    def decode(cls, data: bytes | bytearray | memoryview) -> DbRpcHeader:
+    def decode(cls, data: bytes | bytearray | memoryview) -> DBRPCHeader:
         """Decode and validate a 23-byte little-endian header prefix."""
         view = memoryview(data)
         if len(view) < DBRPC_HEADER_SIZE:
@@ -74,7 +74,7 @@ class DbRpcHeader(msgspec.Struct, frozen=True, gc=False, array_like=True):
         version, raw_op, request_id, lease_slot, lease_generation = DBRPC_HEADER_STRUCT.unpack_from(view, 0)
         if version != DBRPC_VERSION:
             raise ValueError(f"unsupported dbrpc version: {version}")
-        op_code = DbRpcOp(raw_op)
+        op_code = DBRPCOp(raw_op)
         return cls(
             version=version,
             op=int(op_code),
@@ -84,7 +84,7 @@ class DbRpcHeader(msgspec.Struct, frozen=True, gc=False, array_like=True):
         )
 
 
-class DbRpcRequest(msgspec.Struct, frozen=True, gc=False, array_like=True):
+class DBRPCRequest(msgspec.Struct, frozen=True, gc=False, array_like=True):
     """Acyclic immutable DBRPC request frame carried across shared-memory rings."""
 
     version: int
@@ -97,9 +97,9 @@ class DbRpcRequest(msgspec.Struct, frozen=True, gc=False, array_like=True):
     savepoint: str | None = None
     chunk_rows: int = 0
 
-    def header(self) -> DbRpcHeader:
-        """Construct the binary :class:`DbRpcHeader` corresponding to this request."""
-        return DbRpcHeader(
+    def header(self) -> DBRPCHeader:
+        """Construct the binary :class:`DBRPCHeader` corresponding to this request."""
+        return DBRPCHeader(
             version=self.version,
             op=self.op,
             request_id=self.request_id,
@@ -108,7 +108,7 @@ class DbRpcRequest(msgspec.Struct, frozen=True, gc=False, array_like=True):
         )
 
 
-class DbRpcResponse(msgspec.Struct, frozen=True, gc=False, array_like=True):
+class DBRPCResponse(msgspec.Struct, frozen=True, gc=False, array_like=True):
     """Acyclic immutable DBRPC response frame carried across shared-memory rings."""
 
     request_id: int
@@ -122,26 +122,26 @@ class DbRpcResponse(msgspec.Struct, frozen=True, gc=False, array_like=True):
     error_message: str | None = None
 
 
-def encode_dbrpc_request(request: DbRpcRequest) -> bytes:
-    """Serialize a :class:`DbRpcRequest` prefixed by its 23-byte binary header."""
+def encode_dbrpc_request(request: DBRPCRequest) -> bytes:
+    """Serialize a :class:`DBRPCRequest` prefixed by its 23-byte binary header."""
     return request.header().encode() + encode_msgpack_bytes(request)
 
 
-def decode_dbrpc_request(frame: bytes | bytearray | memoryview) -> tuple[DbRpcHeader, DbRpcRequest]:
+def decode_dbrpc_request(frame: bytes | bytearray | memoryview) -> tuple[DBRPCHeader, DBRPCRequest]:
     """Decode and validate a binary DBRPC request frame into ``(header, request)``."""
     view = memoryview(frame)
-    hdr = DbRpcHeader.decode(view[:DBRPC_HEADER_SIZE])
-    req = cast("DbRpcRequest", decode_msgpack(view[DBRPC_HEADER_SIZE:], type=DbRpcRequest))
+    hdr = DBRPCHeader.decode(view[:DBRPC_HEADER_SIZE])
+    req = cast("DBRPCRequest", decode_msgpack(view[DBRPC_HEADER_SIZE:], type=DBRPCRequest))
     if req.version != hdr.version or req.op != hdr.op or req.request_id != hdr.request_id:
         raise ValueError("dbrpc header metadata does not match body payload")
     return hdr, req
 
 
-def encode_dbrpc_response(response: DbRpcResponse) -> bytes:
-    """Serialize a :class:`DbRpcResponse` payload."""
+def encode_dbrpc_response(response: DBRPCResponse) -> bytes:
+    """Serialize a :class:`DBRPCResponse` payload."""
     return encode_msgpack_bytes(response)
 
 
-def decode_dbrpc_response(frame: bytes | bytearray | memoryview) -> DbRpcResponse:
-    """Deserialize a :class:`DbRpcResponse` payload."""
-    return cast("DbRpcResponse", decode_msgpack(frame, type=DbRpcResponse))
+def decode_dbrpc_response(frame: bytes | bytearray | memoryview) -> DBRPCResponse:
+    """Deserialize a :class:`DBRPCResponse` payload."""
+    return cast("DBRPCResponse", decode_msgpack(frame, type=DBRPCResponse))

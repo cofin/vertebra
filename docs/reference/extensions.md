@@ -30,47 +30,67 @@
 
 ## SQLSpec Integration
 
+::: vertebra.extensions.sqlspec.native.SQLSpecPlugin
+    options:
+      heading_level: 3
+      members: false
+      summary: false
+      show_bases: false
+
+::: vertebra.extensions.sqlspec.plugin.create_sqlspec_plugin
+    options:
+      heading_level: 4
+      summary: false
+      separate_signature: false
+
 ::: vertebra.extensions.sqlspec._driver.SyncAdapterConfig
     options:
       heading_level: 4
       members: false
       summary: false
+      show_bases: false
 
 ::: vertebra.extensions.sqlspec._driver.AsyncAdapterConfig
     options:
       heading_level: 4
       members: false
       summary: false
+      show_bases: false
 
 ::: vertebra.extensions.sqlspec.storage.ObjectStoreBackend
     options:
       heading_level: 4
       members: false
       summary: false
+      show_bases: false
 
 ::: vertebra.extensions.sqlspec.plugin.ProxySyncConfig
     options:
       heading_level: 4
       members: false
       summary: false
+      show_bases: false
 
 ::: vertebra.extensions.sqlspec.plugin.ProxyAsyncConfig
     options:
       heading_level: 4
       members: false
       summary: false
+      show_bases: false
 
 ::: vertebra.extensions.sqlspec.provider.SQLSpecSyncProvider
     options:
       heading_level: 4
       members: false
       summary: false
+      show_bases: false
 
 ::: vertebra.extensions.sqlspec.provider.SQLSpecAsyncProvider
     options:
       heading_level: 4
       members: false
       summary: false
+      show_bases: false
 
 ## SQLAlchemy & Advanced Alchemy
 
@@ -162,7 +182,7 @@
       members: false
       summary: false
 
-::: vertebra.extensions.broker.transport.SyncSHMBrokerTransport
+::: vertebra.extensions.broker.transport.SyncBrokerTransport
     options:
       heading_level: 4
       members: false

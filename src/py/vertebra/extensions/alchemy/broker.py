@@ -10,15 +10,15 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, runtime_checkab
 from vertebra.db.driver import InterfaceError
 from vertebra.db.driver._common import _cached_pid
 from vertebra.extensions.broker import (
+    AsyncBrokerTransport,
     AsyncConnectionLease,
-    AsyncSHMBrokerTransport,
     BrokerConfig,
     BrokerMetrics,
     BrokerPlugin,
     ChannelMessage,
     StatementPlan,
+    SyncBrokerTransport,
     SyncConnectionLease,
-    SyncSHMBrokerTransport,
 )
 from vertebra.extensions.broker.transport import (
     AsyncBrokerLeaseSource,
@@ -31,32 +31,30 @@ if TYPE_CHECKING:
     pass
 
 type SessionBrokerTransport = (
-    SyncSHMBrokerTransport | AsyncSHMBrokerTransport | SyncBrokerLeaseSource | AsyncBrokerLeaseSource
+    SyncBrokerTransport | AsyncBrokerTransport | SyncBrokerLeaseSource | AsyncBrokerLeaseSource
 )
 
 __all__ = (
     "AsyncBrokerLeaseSource",
+    "AsyncBrokerTransport",
     "AsyncConnectionLease",
-    "AsyncSHMBrokerTransport",
-    "AsyncSHMSessionBroker",
+    "AsyncSessionBroker",
     "BrokerConfig",
     "BrokerMetrics",
     "BrokerPlugin",
     "ChannelMessage",
     "StatementPlan",
     "SyncBrokerLeaseSource",
+    "SyncBrokerTransport",
     "SyncConnectionLease",
-    "SyncSHMBrokerTransport",
-    "SyncSHMSessionBroker",
+    "SyncSessionBroker",
 )
 
 
-class _BaseSHMSessionBroker:
+class _BaseSessionBroker:
     """Shared state and lease tracking for SQLAlchemy session brokers."""
 
-    _DEFAULT_TRANSPORT_CLS: ClassVar[type[SyncSHMBrokerTransport] | type[AsyncSHMBrokerTransport]] = (
-        SyncSHMBrokerTransport
-    )
+    _DEFAULT_TRANSPORT_CLS: ClassVar[type[SyncBrokerTransport] | type[AsyncBrokerTransport]] = SyncBrokerTransport
 
     __slots__ = (
         "_active_leases",
@@ -82,13 +80,13 @@ class _BaseSHMSessionBroker:
             resolved_transport: SessionBrokerTransport = self._DEFAULT_TRANSPORT_CLS(
                 config or BrokerConfig(pool_size=resolved_capacity, max_overflow=0)
             )
-            transport_is_async = isinstance(resolved_transport, AsyncSHMBrokerTransport)
+            transport_is_async = isinstance(resolved_transport, AsyncBrokerTransport)
         elif isinstance(transport, int) and not isinstance(transport, bool):
             resolved_capacity = max(1, transport)
             resolved_transport = self._DEFAULT_TRANSPORT_CLS(
                 config or BrokerConfig(pool_size=resolved_capacity, max_overflow=0)
             )
-            transport_is_async = isinstance(resolved_transport, AsyncSHMBrokerTransport)
+            transport_is_async = isinstance(resolved_transport, AsyncBrokerTransport)
         else:
             resolved_capacity = max(1, capacity)
             resolved_transport, transport_is_async = _validate_session_transport(transport)
@@ -109,7 +107,7 @@ class _BaseSHMSessionBroker:
     @property
     def in_use(self) -> int:
         """Return number of currently active session leases."""
-        if isinstance(self.transport, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
+        if isinstance(self.transport, (SyncBrokerTransport, AsyncBrokerTransport)):
             return self.transport.metrics().active_leases
         with self._lock:
             return len(self._active_leases)
@@ -173,7 +171,7 @@ class _BaseSHMSessionBroker:
         timeout: float | None = None,
     ) -> Any:
         """Acquire a lease directly from the synchronous transport without signature inspection."""
-        if isinstance(self.transport, SyncSHMBrokerTransport):
+        if isinstance(self.transport, SyncBrokerTransport):
             return self.transport.acquire(
                 worker_id=worker_pid,
                 timeout_ms=timeout_ms,
@@ -181,7 +179,7 @@ class _BaseSHMSessionBroker:
                 timeout=timeout,
             )
         if self._transport_is_async:
-            msg = "Async broker transport cannot acquire leases synchronously; use SyncSHMBrokerTransport"
+            msg = "Async broker transport cannot acquire leases synchronously; use SyncBrokerTransport"
             raise InterfaceError(msg)
         return cast("SyncBrokerLeaseSource", self.transport).acquire(bind_key=pool_name, worker_id=worker_pid)
 
@@ -201,7 +199,7 @@ class _BaseSHMSessionBroker:
         ):
             target_lease.release()
             return True
-        if isinstance(target_lease, str) and isinstance(self.transport, SyncSHMBrokerTransport):
+        if isinstance(target_lease, str) and isinstance(self.transport, SyncBrokerTransport):
             return self.transport.release(target_lease)
         return False
 
@@ -246,16 +244,16 @@ class _BaseSHMSessionBroker:
         return self._release_sync_target(target_lease)
 
 
-class SyncSHMSessionBroker(_BaseSHMSessionBroker):
+class SyncSessionBroker(_BaseSessionBroker):
     """SQLAlchemy synchronous connection pool and session broker backed by shared-memory lease table."""
 
-    _DEFAULT_TRANSPORT_CLS = SyncSHMBrokerTransport
+    _DEFAULT_TRANSPORT_CLS = SyncBrokerTransport
 
     __slots__ = ()
 
     def __init__(
         self,
-        transport: SyncSHMBrokerTransport | SyncBrokerLeaseSource | int | None = None,
+        transport: SyncBrokerTransport | SyncBrokerLeaseSource | int | None = None,
         config: BrokerConfig | None = None,
         *,
         capacity: int = 10,
@@ -350,10 +348,10 @@ class SyncSHMSessionBroker(_BaseSHMSessionBroker):
                 self.release_lease(lease, in_tx=False, pool_name=pool_name)
 
 
-class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
+class AsyncSessionBroker(_BaseSessionBroker):
     """SQLAlchemy asynchronous connection pool and session broker backed by shared-memory lease table."""
 
-    _DEFAULT_TRANSPORT_CLS = AsyncSHMBrokerTransport
+    _DEFAULT_TRANSPORT_CLS = AsyncBrokerTransport
 
     __slots__ = ()
 
@@ -380,7 +378,7 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
     ) -> None:
         """Reject synchronous SQLAlchemy checkout hooks on an asynchronous session broker."""
         _ = (dbapi_connection, connection_record, connection_proxy)
-        msg = "AsyncSHMSessionBroker does not support synchronous pool checkout hooks; use SyncSHMSessionBroker"
+        msg = "AsyncSessionBroker does not support synchronous pool checkout hooks; use SyncSessionBroker"
         raise InterfaceError(msg)
 
     def on_checkin(
@@ -390,7 +388,7 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
     ) -> None:
         """Reject synchronous SQLAlchemy checkin hooks on an asynchronous session broker."""
         _ = (dbapi_connection, connection_record)
-        msg = "AsyncSHMSessionBroker does not support synchronous pool checkin hooks; use SyncSHMSessionBroker"
+        msg = "AsyncSessionBroker does not support synchronous pool checkin hooks; use SyncSessionBroker"
         raise InterfaceError(msg)
 
     async def acquire(self, timeout: float | None = None) -> bool:
@@ -507,14 +505,14 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
         timeout: float | None = None,
     ) -> Any:
         """Acquire a lease from the asynchronous or compatible transport without signature inspection."""
-        if isinstance(self.transport, AsyncSHMBrokerTransport):
+        if isinstance(self.transport, AsyncBrokerTransport):
             return await self.transport.acquire(
                 worker_id=worker_pid,
                 timeout_ms=timeout_ms,
                 bind_key=pool_name,
                 timeout=timeout,
             )
-        if isinstance(self.transport, SyncSHMBrokerTransport):
+        if isinstance(self.transport, SyncBrokerTransport):
             return self.transport.acquire(
                 worker_id=worker_pid,
                 timeout_ms=timeout_ms,
@@ -542,9 +540,9 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
                 await res
             return True
         if isinstance(target_lease, str):
-            if isinstance(self.transport, AsyncSHMBrokerTransport):
+            if isinstance(self.transport, AsyncBrokerTransport):
                 return await self.transport.release(target_lease)
-            if isinstance(self.transport, SyncSHMBrokerTransport):
+            if isinstance(self.transport, SyncBrokerTransport):
                 return self.transport.release(target_lease)
         return False
 
@@ -592,9 +590,9 @@ class _HasClose(Protocol):
 
 def _validate_session_transport(transport: object) -> tuple[SessionBrokerTransport, bool]:
     """Validate ``transport`` against supported broker types and return ``(transport, is_async)``."""
-    if isinstance(transport, SyncSHMBrokerTransport):
+    if isinstance(transport, SyncBrokerTransport):
         return transport, False
-    if isinstance(transport, AsyncSHMBrokerTransport):
+    if isinstance(transport, AsyncBrokerTransport):
         return transport, True
     if (
         callable(getattr(transport, "acquire", None))
@@ -604,7 +602,7 @@ def _validate_session_transport(transport: object) -> tuple[SessionBrokerTranspo
         return transport, is_coroutine_callable(transport.acquire)
     msg = (
         f"Unsupported broker transport {type(transport).__name__!r}: expected "
-        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
+        "SyncBrokerTransport, AsyncBrokerTransport, SyncBrokerLeaseSource, "
         "or AsyncBrokerLeaseSource"
     )
     raise TypeError(msg)

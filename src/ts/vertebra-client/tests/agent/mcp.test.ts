@@ -2,12 +2,93 @@ import { describe, expect, it, vi } from "vitest";
 import {
   encodeMcpHeaderValue,
   MCP_PROTOCOL_VERSION,
-  McpClient,
-  McpClientError,
+  MCPClient,
+  MCPClientError,
   parseMcpJsonRpcResponse,
 } from "../../src/agent/index";
+import {
+  MCP_CONFIRMATION_REQUIRED_CODE,
+  MCP_CONFIRMATION_TOKEN_META_KEY,
+  mcpTaskDelay,
+} from "../../src/agent/mcp_protocol";
+import type {
+  WebMCPConfirmationApprover,
+  WebMCPConfirmationDecisionContext,
+  WebMCPConfirmationHandler,
+  WebMCPConfirmationMode,
+  WebMCPConfirmationRequest,
+} from "../../src/index";
 import { type BrowserModelContextTool, registerWebMCPTools } from "../../src/webmcp";
 import { eventStreamResponse, utf8 } from "./helpers";
+
+function createSyntheticAbortController(): {
+  signal: AbortSignal;
+  abort: (reason?: unknown) => void;
+  activeListeners: () => number;
+} {
+  const target = new EventTarget();
+  let aborted = false;
+  let reason: unknown;
+  let listeners = 0;
+  const wrapped = new Map<EventListenerOrEventListenerObject, EventListener>();
+
+  const signal = {
+    get aborted() {
+      return aborted;
+    },
+    get reason() {
+      return reason;
+    },
+    addEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | AddEventListenerOptions,
+    ) {
+      if (!listener) return;
+      const once = typeof options === "object" && options !== null && options.once === true;
+      const fn: EventListener = (event) => {
+        if (once && wrapped.delete(listener)) {
+          listeners -= 1;
+        }
+        if (typeof listener === "function") {
+          listener(event);
+        } else {
+          listener.handleEvent(event);
+        }
+      };
+      wrapped.set(listener, fn);
+      listeners += 1;
+      target.addEventListener(type, fn, options);
+    },
+    removeEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | EventListenerOptions,
+    ) {
+      if (!listener) return;
+      const fn = wrapped.get(listener);
+      if (fn) {
+        wrapped.delete(listener);
+        listeners -= 1;
+        target.removeEventListener(type, fn, options);
+      }
+    },
+    dispatchEvent(event: Event) {
+      return target.dispatchEvent(event);
+    },
+  } as unknown as AbortSignal;
+
+  return {
+    signal,
+    abort(abortReason?: unknown) {
+      if (aborted) return;
+      aborted = true;
+      reason = abortReason;
+      target.dispatchEvent(new Event("abort"));
+    },
+    activeListeners: () => listeners,
+  };
+}
 
 function countedHeaderSchema(): { schema: Record<string, unknown>; walks: () => number } {
   let walks = 0;
@@ -23,7 +104,7 @@ function countedHeaderSchema(): { schema: Record<string, unknown>; walks: () => 
   return { schema: { type: "object", properties }, walks: () => walks };
 }
 
-describe("McpClient and WebMCP", () => {
+describe("MCPClient and WebMCP", () => {
   it("encodes MCP headers correctly for ASCII, non-ASCII, and control/newline characters", () => {
     expect(encodeMcpHeaderValue("read_file")).toBe("read_file");
     expect(encodeMcpHeaderValue("tools/execute_query")).toBe("tools/execute_query");
@@ -45,7 +126,7 @@ describe("McpClient and WebMCP", () => {
     expect(encodedSpoof.startsWith("=?base64?")).toBe(true);
   });
 
-  it("McpClient sets protocol version, accept, _meta, and parses SSE JSON-RPC responses", async () => {
+  it("MCPClient sets protocol version, accept, _meta, and parses SSE JSON-RPC responses", async () => {
     const captured: {
       request: Request | null;
       body: { id?: unknown; params?: { _meta?: Record<string, unknown> } } | null;
@@ -70,7 +151,7 @@ describe("McpClient and WebMCP", () => {
       );
     };
 
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://agent.example.com",
       transport: mockTransport,
     });
@@ -98,9 +179,9 @@ describe("McpClient and WebMCP", () => {
     expect(client.getSessionId()).toBeUndefined();
   });
 
-  it("McpClient drives MRTR with request-local opaque state and mirrored parameters", async () => {
+  it("MCPClient drives MRTR with request-local opaque state and mirrored parameters", async () => {
     const ids = new Set<unknown>();
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       inputHandlers: { "roots/list": async () => ({ roots: [{ uri: "file:///root" }] }) },
       transport: async (req) => {
@@ -137,10 +218,10 @@ describe("McpClient and WebMCP", () => {
     expect(ids.size).toBe(2);
   });
 
-  it("McpClient rejects a named call to an excluded tool until its header annotation is repaired", async () => {
+  it("MCPClient rejects a named call to an excluded tool until its header annotation is repaired", async () => {
     let schemaType = "array";
     const called: string[] = [];
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       transport: async (req) => {
         const frame = await req.json();
@@ -163,9 +244,9 @@ describe("McpClient and WebMCP", () => {
     expect(called).toEqual(["lookup"]);
   });
 
-  it.each(["session", "auto"] as const)("McpClient initializes and terminates a session in %s mode", async (mode) => {
+  it.each(["session", "auto"] as const)("MCPClient initializes and terminates a session in %s mode", async (mode) => {
     const methods: string[] = [];
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       mode,
       transport: async (req) => {
@@ -208,15 +289,15 @@ describe("McpClient and WebMCP", () => {
     ]);
   });
 
-  it("McpClient rejects an unknown mode", () => {
-    expect(() => new McpClient({ baseUrl: "https://mcp.example", mode: "sessionless" as never })).toThrow(
+  it("MCPClient rejects an unknown mode", () => {
+    expect(() => new MCPClient({ baseUrl: "https://mcp.example", mode: "sessionless" as never })).toThrow(
       new TypeError("Unknown MCP client mode"),
     );
   });
 
-  it("McpClient preserves stateless 400 errors during automatic discovery", async () => {
+  it("MCPClient preserves stateless 400 errors during automatic discovery", async () => {
     const methods: string[] = [];
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       mode: "auto",
       transport: async (req) => {
@@ -233,6 +314,7 @@ describe("McpClient and WebMCP", () => {
       },
     });
     await expect(client.callTool("example")).rejects.toMatchObject({
+      name: "MCPClientError",
       code: -32020,
       status: 400,
       data: { header: "Mcp-Method" },
@@ -240,10 +322,10 @@ describe("McpClient and WebMCP", () => {
     expect(methods).toEqual(["server/discover"]);
   });
 
-  it("McpClient polls flat Tasks results and sends input once across eventual acknowledgements", async () => {
+  it("MCPClient polls flat Tasks results and sends input once across eventual acknowledgements", async () => {
     const methods: string[] = [];
     const statuses: string[] = [];
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       clientCapabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } },
       inputHandlers: { "roots/list": () => ({ roots: [{ uri: "file:///root" }] }) },
@@ -281,11 +363,11 @@ describe("McpClient and WebMCP", () => {
     expect(statuses).toEqual(["input_required", "input_required", "completed"]);
   });
 
-  it("McpClient aborts the active SSE response without starting another request", async () => {
+  it("MCPClient aborts the active SSE response without starting another request", async () => {
     const caller = new AbortController();
     let closed = false;
     let sent = 0;
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       onNotification: () => caller.abort(new Error("caller stopped")),
       transport: async () => {
@@ -616,9 +698,9 @@ describe("McpClient and WebMCP", () => {
     }
   });
 
-  it("McpClient drops reserved configured headers and stamps a fresh trace span on every request", async () => {
+  it("MCPClient drops reserved configured headers and stamps a fresh trace span on every request", async () => {
     const requests: Request[] = [];
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       headers: { "Mcp-Method": "x", "Mcp-Param-Q": "spoofed", "Mcp-Session-Id": "spoofed", "X-App": "1" },
       transport: async (req) => {
@@ -643,9 +725,9 @@ describe("McpClient and WebMCP", () => {
     expect(spans[0]).not.toBe(spans[1]);
   });
 
-  it("McpClient walks a tool schema once per schema object", async () => {
+  it("MCPClient walks a tool schema once per schema object", async () => {
     const sent: Array<string | null> = [];
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       transport: async (req) => {
         sent.push(req.headers.get("mcp-param-q"));
@@ -664,9 +746,9 @@ describe("McpClient and WebMCP", () => {
     expect(sent).toEqual(["v", "v", "v", "v"]);
   });
 
-  it("McpClient rejects an invalid tool schema on every call", async () => {
+  it("MCPClient rejects an invalid tool schema on every call", async () => {
     let requests = 0;
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       transport: async () => {
         requests++;
@@ -675,7 +757,9 @@ describe("McpClient and WebMCP", () => {
     });
     const inputSchema = { type: "object", properties: { q: { type: "array", "x-mcp-header": "Q" } } };
     for (let call = 0; call < 2; call++) {
-      await expect(client.callTool("lookup", { q: ["v"] }, { inputSchema })).rejects.toBeInstanceOf(McpClientError);
+      const error = await client.callTool("lookup", { q: ["v"] }, { inputSchema }).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(MCPClientError);
+      expect((error as MCPClientError).name).toBe("MCPClientError");
     }
     expect(requests).toBe(0);
   });
@@ -771,4 +855,1000 @@ describe("parseMcpJsonRpcResponse event streams", () => {
       "MCP event stream ended without a response",
     );
   });
+
+  it("parseMcpJsonRpcResponse works and aborts cleanly with a synthetic non-instanceof AbortSignal", async () => {
+    const okCtrl = createSyntheticAbortController();
+    const { response: okResp } = eventStreamResponse([utf8('data: {"jsonrpc":"2.0","id":9,"result":{"ok":true}}\n\n')]);
+    expect(await parseMcpJsonRpcResponse(okResp, { id: 9, signal: okCtrl.signal })).toEqual({ ok: true });
+    expect(okCtrl.activeListeners()).toBe(0);
+
+    const abortCtrl = createSyntheticAbortController();
+    let streamCancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(utf8('data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'));
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    const abortResp = new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    await expect(
+      parseMcpJsonRpcResponse(abortResp, {
+        id: 10,
+        signal: abortCtrl.signal,
+        onNotification: () => {
+          abortCtrl.abort(new Error("synthetic sse abort"));
+        },
+      }),
+    ).rejects.toThrow("synthetic sse abort");
+    expect(streamCancelled).toBe(true);
+    expect(abortCtrl.activeListeners()).toBe(0);
+  });
+});
+
+describe("MCPClient _meta forwarding and cross-realm AbortSignal handling", () => {
+  it("exports confirmation protocol constants", () => {
+    expect(MCP_CONFIRMATION_REQUIRED_CODE).toBe(-32003);
+    expect(MCP_CONFIRMATION_TOKEN_META_KEY).toBe("vertebra/confirmationToken");
+  });
+
+  it.each(["stateless", "session"] as const)(
+    "forwards MCPCallOptions.meta in %s mode while preserving protocol _meta keys",
+    async (mode) => {
+      const capturedMetas: Array<Record<string, unknown> | undefined> = [];
+      const client = new MCPClient({
+        baseUrl: "https://mcp.example",
+        mode,
+        sessionId: mode === "session" ? "sess-1" : undefined,
+        transport: async (req) => {
+          const body = (await req.json()) as {
+            id?: unknown;
+            params?: { _meta?: Record<string, unknown> };
+          };
+          capturedMetas.push(body.params?._meta);
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { ok: true } });
+        },
+      });
+
+      const result = await client.callTool(
+        "delete_item",
+        { id: 1 },
+        {
+          meta: {
+            [MCP_CONFIRMATION_TOKEN_META_KEY]: "tok-1",
+            "io.modelcontextprotocol/protocolVersion": "spoofed",
+          },
+        },
+      );
+
+      expect(result).toEqual({ ok: true });
+      expect(capturedMetas).toHaveLength(1);
+      const sentMeta = capturedMetas[0];
+      expect(sentMeta?.[MCP_CONFIRMATION_TOKEN_META_KEY]).toBe("tok-1");
+      if (mode === "stateless") {
+        expect(sentMeta?.["io.modelcontextprotocol/protocolVersion"]).toBe(MCP_PROTOCOL_VERSION);
+        expect(sentMeta?.["io.modelcontextprotocol/clientCapabilities"]).toEqual({});
+      }
+    },
+  );
+
+  it.each([
+    ["string", "bad-meta"],
+    ["null", null],
+    ["array", ["tok-1"]],
+    ["number", 42],
+  ] as const)("rejects non-object options.meta (%s) and malformed params._meta", async (_label, invalidMeta) => {
+    let calls = 0;
+    const stateless = new MCPClient({
+      baseUrl: "https://mcp.example",
+      transport: async () => {
+        calls += 1;
+        return Response.json({ jsonrpc: "2.0", id: "1", result: {} });
+      },
+    });
+    const session = new MCPClient({
+      baseUrl: "https://mcp.example",
+      mode: "session",
+      sessionId: "sess-1",
+      transport: async () => {
+        calls += 1;
+        return Response.json({ jsonrpc: "2.0", id: "1", result: {} });
+      },
+    });
+
+    for (const client of [stateless, session]) {
+      await expect(client.callTool("x", {}, { meta: invalidMeta as never })).rejects.toThrow(
+        new TypeError("MCP metadata must be an object"),
+      );
+      await expect(client.sendJsonRpc("tools/call", { name: "x", _meta: invalidMeta })).rejects.toThrow(
+        new TypeError("MCP metadata must be an object"),
+      );
+      await expect(
+        client.sendJsonRpc(
+          "tools/call",
+          { name: "x", _meta: invalidMeta },
+          { meta: { [MCP_CONFIRMATION_TOKEN_META_KEY]: "tok-1" } },
+        ),
+      ).rejects.toThrow(new TypeError("MCP metadata must be an object"));
+    }
+    expect(calls).toBe(0);
+  });
+
+  it("handles synthetic non-instanceof AbortSignal across callTool, resolveInputs, mcpTaskDelay, and pollTask", async () => {
+    const receivedSignals: Array<AbortSignal | undefined> = [];
+    const okCtrl = createSyntheticAbortController();
+    const client = new MCPClient({
+      baseUrl: "https://mcp.example",
+      clientCapabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } },
+      inputHandlers: {
+        "roots/list": async (_params, signal) => {
+          expect(signal).toBeDefined();
+          return { roots: [{ uri: "file:///workspace" }] };
+        },
+      },
+      transport: async (req, signal) => {
+        receivedSignals.push(signal);
+        const body = (await req.json()) as { id?: unknown; method: string; params?: { requestState?: string } };
+        if (body.method === "tools/call" && !body.params?.requestState) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              resultType: "input_required",
+              requestState: "state-1",
+              inputRequests: { r1: { method: "roots/list" } },
+            },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: { resultType: "complete", ok: true } });
+      },
+    });
+
+    const output = await client.callTool("needs_input", {}, { signal: okCtrl.signal });
+    expect(output).toEqual({ resultType: "complete", ok: true });
+    expect(receivedSignals).toEqual([okCtrl.signal, okCtrl.signal]);
+    expect(okCtrl.activeListeners()).toBe(0);
+
+    const preAborted = createSyntheticAbortController();
+    preAborted.abort();
+    await expect(client.callTool("needs_input", {}, { signal: preAborted.signal })).rejects.toThrow(
+      "The operation was aborted",
+    );
+
+    const inFlightCtrl = createSyntheticAbortController();
+    const slowClient = new MCPClient({
+      baseUrl: "https://mcp.example",
+      transport: () => new Promise<Response>(() => undefined),
+    });
+    const inFlightPromise = slowClient.callTool("slow", {}, { signal: inFlightCtrl.signal });
+    await vi.waitFor(() => expect(inFlightCtrl.activeListeners()).toBe(1));
+    inFlightCtrl.abort(new Error("cancelled in flight"));
+    await expect(inFlightPromise).rejects.toThrow("cancelled in flight");
+    expect(inFlightCtrl.activeListeners()).toBe(0);
+
+    const inputAbortCtrl = createSyntheticAbortController();
+    const inputAbortClient = new MCPClient({
+      baseUrl: "https://mcp.example",
+      inputHandlers: {
+        "roots/list": async () => {
+          inputAbortCtrl.abort(new Error("aborted in handler"));
+          return { roots: [] };
+        },
+      },
+      transport: async (req) => {
+        const body = (await req.json()) as { id?: unknown };
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            resultType: "input_required",
+            requestState: "state-2",
+            inputRequests: { r1: { method: "roots/list" } },
+          },
+        });
+      },
+    });
+    await expect(inputAbortClient.callTool("abort_input", {}, { signal: inputAbortCtrl.signal })).rejects.toThrow(
+      "aborted in handler",
+    );
+    expect(inputAbortCtrl.activeListeners()).toBe(0);
+
+    const delayAbortCtrl = createSyntheticAbortController();
+    const delayPromise = mcpTaskDelay(5_000, delayAbortCtrl.signal);
+    expect(delayAbortCtrl.activeListeners()).toBe(1);
+    delayAbortCtrl.abort();
+    await expect(delayPromise).rejects.toThrow("The operation was aborted");
+    expect(delayAbortCtrl.activeListeners()).toBe(0);
+
+    let pollCount = 0;
+    const pollClient = new MCPClient({
+      baseUrl: "https://mcp.example",
+      clientCapabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } },
+      transport: async (req) => {
+        pollCount += 1;
+        const body = (await req.json()) as { id?: unknown };
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            taskId: "t-1",
+            status: pollCount >= 2 ? "completed" : "working",
+            pollIntervalMs: 5,
+          },
+        });
+      },
+    });
+
+    const pollOkCtrl = createSyntheticAbortController();
+    const doneTask = await pollClient.pollTask("t-1", { signal: pollOkCtrl.signal });
+    expect(doneTask.status).toBe("completed");
+    expect(pollOkCtrl.activeListeners()).toBe(0);
+
+    const pollAbortCtrl = createSyntheticAbortController();
+    const slowPollClient = new MCPClient({
+      baseUrl: "https://mcp.example",
+      clientCapabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } },
+      transport: async (req) => {
+        const body = (await req.json()) as { id?: unknown };
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { taskId: "t-2", status: "working", pollIntervalMs: 5_000 },
+        });
+      },
+    });
+    const abortedPoll = slowPollClient.pollTask("t-2", {
+      signal: pollAbortCtrl.signal,
+      onTask: () => {
+        setTimeout(() => pollAbortCtrl.abort(new Error("poll stopped")), 5);
+      },
+    });
+    await expect(abortedPoll).rejects.toThrow("poll stopped");
+    expect(pollAbortCtrl.activeListeners()).toBe(0);
+  });
+});
+
+describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling", () => {
+  it("handles -32003 challenge in auto mode with relative same-origin endpoint and CSRF token", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevLocation = g.location;
+    const prevCsrf = g.__VERTEBRA_CSRF_TOKEN__;
+    g.location = { href: "https://app.example.com/chat", origin: "https://app.example.com" };
+    g.__VERTEBRA_CSRF_TOKEN__ = "test-token-placeholder";
+
+    try {
+      const requests: Array<{ url: string; method: string; headers: Headers; body: string }> = [];
+      const prompts: WebMCPConfirmationRequest[] = [];
+      let mcpCalls = 0;
+
+      const handle = await registerWebMCPTools(
+        {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          mcpEndpoint: "/mcp",
+          tools: [{ name: "delete_item", description: "Deletes an item", inputSchema: { type: "object" } }],
+        },
+        {
+          modelContext: null,
+          onConfirm: (req) => {
+            prompts.push(req);
+            return true;
+          },
+          fetchImpl: async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const body = String(init?.body ?? "");
+            requests.push({ url, method: init?.method ?? "GET", headers: new Headers(init?.headers), body });
+
+            if (url === "/agent/confirmations/tok-rel-1") {
+              return Response.json({ status: "ok", decision: "approve", token: "tok-rel-1" });
+            }
+            const payload = JSON.parse(body) as { id: unknown; params?: { _meta?: Record<string, unknown> } };
+            mcpCalls += 1;
+            if (mcpCalls === 1) {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: payload.id,
+                error: {
+                  code: MCP_CONFIRMATION_REQUIRED_CODE,
+                  message: "Tool 'delete_item' requires confirmation",
+                  data: { confirmationToken: "tok-rel-1", tool: "delete_item" },
+                },
+              });
+            }
+            expect(payload.params?._meta?.[MCP_CONFIRMATION_TOKEN_META_KEY]).toBe("tok-rel-1");
+            return Response.json({ jsonrpc: "2.0", id: payload.id, result: { deleted: true } });
+          },
+        },
+      );
+
+      const out = await handle.tools[0]?.execute({ id: 42 });
+      expect(out).toEqual({ deleted: true });
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]?.confirmationToken).toBe("tok-rel-1");
+      expect(prompts[0]?.reason).toBe("Tool 'delete_item' requires confirmation");
+      expect(requests).toHaveLength(3);
+      expect(requests[1]?.url).toBe("/agent/confirmations/tok-rel-1");
+      expect(requests[1]?.method).toBe("POST");
+      expect(requests[1]?.body).toBe(JSON.stringify({ decision: "approve" }));
+      expect(requests[1]?.headers.get("x-csrf-token")).toBe("test-token-placeholder");
+      handle.dispose();
+    } finally {
+      if (prevLocation === undefined) delete g.location;
+      else g.location = prevLocation;
+      if (prevCsrf === undefined) delete g.__VERTEBRA_CSRF_TOKEN__;
+      else g.__VERTEBRA_CSRF_TOKEN__ = prevCsrf;
+    }
+  });
+
+  it("handles headless absolute endpoint with csrf.trustedOrigins and omits CSRF token fail-closed without it", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevLocation = g.location;
+    const prevCsrf = g.__VERTEBRA_CSRF_TOKEN__;
+    delete g.location;
+    g.__VERTEBRA_CSRF_TOKEN__ = "test-token-placeholder";
+
+    try {
+      const runScenario = async (trustedOrigins?: readonly string[]): Promise<string | null> => {
+        let capturedCsrfHeader: string | null = null;
+        let mcpCalls = 0;
+
+        const handle = await registerWebMCPTools(
+          {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            mcpEndpoint: "https://api.example.com/mcp",
+            tools: [{ name: "purge", description: "Purges cache", inputSchema: { type: "object" } }],
+          },
+          {
+            modelContext: null,
+            csrf: trustedOrigins ? { trustedOrigins } : undefined,
+            onConfirm: () => true,
+            fetchImpl: async (input, init) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+              if (url === "https://api.example.com/agent/confirmations/tok-abs-1") {
+                capturedCsrfHeader = new Headers(init?.headers).get("x-csrf-token");
+                return Response.json({ status: "ok" });
+              }
+              const payload = JSON.parse(String(init?.body ?? "{}")) as {
+                id: unknown;
+                params?: { _meta?: Record<string, unknown> };
+              };
+              mcpCalls += 1;
+              if (mcpCalls === 1) {
+                return Response.json({
+                  jsonrpc: "2.0",
+                  id: payload.id,
+                  error: {
+                    code: MCP_CONFIRMATION_REQUIRED_CODE,
+                    message: "Confirm purge",
+                    data: { confirmationToken: "tok-abs-1" },
+                  },
+                });
+              }
+              expect(payload.params?._meta?.[MCP_CONFIRMATION_TOKEN_META_KEY]).toBe("tok-abs-1");
+              return Response.json({ jsonrpc: "2.0", id: payload.id, result: { purged: true } });
+            },
+          },
+        );
+
+        expect(await handle.tools[0]?.execute({})).toEqual({ purged: true });
+        handle.dispose();
+        return capturedCsrfHeader;
+      };
+
+      expect(await runScenario(["https://api.example.com"])).toBe("test-token-placeholder");
+      expect(await runScenario(undefined)).toBeNull();
+    } finally {
+      if (prevLocation === undefined) delete g.location;
+      else g.location = prevLocation;
+      if (prevCsrf === undefined) delete g.__VERTEBRA_CSRF_TOKEN__;
+      else g.__VERTEBRA_CSRF_TOKEN__ = prevCsrf;
+    }
+  });
+
+  it("strips trailing slashes on confirmationEndpoint without {token} and encodes token", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevLocation = g.location;
+    g.location = { href: "https://app.example.com/", origin: "https://app.example.com" };
+
+    try {
+      const postedUrls: string[] = [];
+      let mcpCalls = 0;
+
+      const handle = await registerWebMCPTools(
+        {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          mcpEndpoint: "/mcp",
+          tools: [{ name: "deploy", description: "Deploys", inputSchema: { type: "object" } }],
+        },
+        {
+          modelContext: null,
+          confirmationEndpoint: "/agent/confirmations/",
+          onConfirm: () => true,
+          fetchImpl: async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.startsWith("/agent/confirmations")) {
+              postedUrls.push(url);
+              return Response.json({ status: "ok" });
+            }
+            const payload = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+            mcpCalls += 1;
+            if (mcpCalls === 1) {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: payload.id,
+                error: {
+                  code: MCP_CONFIRMATION_REQUIRED_CODE,
+                  message: "Confirm deploy",
+                  data: { confirmationToken: "tok/a b" },
+                },
+              });
+            }
+            return Response.json({ jsonrpc: "2.0", id: payload.id, result: { ok: true } });
+          },
+        },
+      );
+
+      expect(await handle.tools[0]?.execute({})).toEqual({ ok: true });
+      expect(postedUrls).toEqual(["/agent/confirmations/tok%2Fa%20b"]);
+      handle.dispose();
+    } finally {
+      if (prevLocation === undefined) delete g.location;
+      else g.location = prevLocation;
+    }
+  });
+
+  it("prompts once without double-prompting when requiresConfirmation is true and server returns -32003", async () => {
+    let promptCount = 0;
+    let approvalPosts = 0;
+    let mcpCalls = 0;
+
+    const handle = await registerWebMCPTools(
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "https://app.example.com/mcp",
+        tools: [
+          {
+            name: "wipe",
+            description: "Wipes data",
+            inputSchema: { type: "object" },
+            requiresConfirmation: true,
+          },
+        ],
+      },
+      {
+        modelContext: null,
+        onConfirm: () => {
+          promptCount += 1;
+          return true;
+        },
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.includes("/agent/confirmations/")) {
+            approvalPosts += 1;
+            expect(init?.body).toBe(JSON.stringify({ decision: "approve" }));
+            return Response.json({ status: "ok" });
+          }
+          const payload = JSON.parse(String(init?.body ?? "{}")) as {
+            id: unknown;
+            params?: { _meta?: Record<string, unknown> };
+          };
+          mcpCalls += 1;
+          if (mcpCalls === 1) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: payload.id,
+              error: {
+                code: MCP_CONFIRMATION_REQUIRED_CODE,
+                message: "Server confirmation required",
+                data: { confirmationToken: "tok-once" },
+              },
+            });
+          }
+          expect(payload.params?._meta?.[MCP_CONFIRMATION_TOKEN_META_KEY]).toBe("tok-once");
+          return Response.json({ jsonrpc: "2.0", id: payload.id, result: { wiped: true } });
+        },
+      },
+    );
+
+    expect(await handle.tools[0]?.execute({})).toEqual({ wiped: true });
+    expect(promptCount).toBe(1);
+    expect(approvalPosts).toBe(1);
+    expect(mcpCalls).toBe(2);
+    handle.dispose();
+  });
+
+  it("posts reject decision and skips retry when user declines -32003 challenge", async () => {
+    const decisionBodies: string[] = [];
+    let mcpCalls = 0;
+
+    const handle = await registerWebMCPTools(
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "https://app.example.com/mcp",
+        tools: [{ name: "delete_user", description: "Deletes user", inputSchema: { type: "object" } }],
+      },
+      {
+        modelContext: null,
+        onConfirm: () => false,
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.includes("/agent/confirmations/")) {
+            decisionBodies.push(String(init?.body ?? ""));
+            return new Response("gone", { status: 404 });
+          }
+          mcpCalls += 1;
+          const payload = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+          return Response.json({
+            jsonrpc: "2.0",
+            id: payload.id,
+            error: {
+              code: MCP_CONFIRMATION_REQUIRED_CODE,
+              message: "Needs approval",
+              data: { confirmationToken: "tok-reject" },
+            },
+          });
+        },
+      },
+    );
+
+    await expect(handle.tools[0]?.execute({ userId: "u1" })).rejects.toThrow(
+      "WebMCP tool call 'delete_user' cancelled: user confirmation declined",
+    );
+    expect(decisionBodies).toEqual([JSON.stringify({ decision: "reject" })]);
+    expect(mcpCalls).toBe(1);
+    handle.dispose();
+  });
+
+  it("prevents infinite retry loops on repeated -32003 and surfaces failed approval POST status", async () => {
+    let promptCount = 0;
+    let approvalPosts = 0;
+    let mcpCalls = 0;
+
+    const repeatedHandle = await registerWebMCPTools(
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "https://app.example.com/mcp",
+        tools: [{ name: "flaky", description: "Always challenges", inputSchema: { type: "object" } }],
+      },
+      {
+        modelContext: null,
+        onConfirm: () => {
+          promptCount += 1;
+          return true;
+        },
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.includes("/agent/confirmations/")) {
+            approvalPosts += 1;
+            return Response.json({ status: "ok" });
+          }
+          mcpCalls += 1;
+          const payload = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+          return Response.json({
+            jsonrpc: "2.0",
+            id: payload.id,
+            error: {
+              code: MCP_CONFIRMATION_REQUIRED_CODE,
+              message: "Still requires confirmation",
+              data: { confirmationToken: `tok-${mcpCalls}` },
+            },
+          });
+        },
+      },
+    );
+
+    const repeatedErr = await repeatedHandle.tools[0]?.execute({}).catch((err: unknown) => err);
+    expect(repeatedErr).toBeInstanceOf(MCPClientError);
+    expect((repeatedErr as MCPClientError).code).toBe(MCP_CONFIRMATION_REQUIRED_CODE);
+    expect(promptCount).toBe(1);
+    expect(approvalPosts).toBe(1);
+    expect(mcpCalls).toBe(2);
+    repeatedHandle.dispose();
+
+    let failedPostMcpCalls = 0;
+    const failedApprovalHandle = await registerWebMCPTools(
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "https://app.example.com/mcp",
+        tools: [{ name: "forbidden", description: "Approval 403", inputSchema: { type: "object" } }],
+      },
+      {
+        modelContext: null,
+        onConfirm: () => true,
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.includes("/agent/confirmations/")) {
+            return new Response("forbidden", { status: 403 });
+          }
+          failedPostMcpCalls += 1;
+          const payload = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+          return Response.json({
+            jsonrpc: "2.0",
+            id: payload.id,
+            error: {
+              code: MCP_CONFIRMATION_REQUIRED_CODE,
+              message: "Requires confirmation",
+              data: { confirmationToken: "tok-403" },
+            },
+          });
+        },
+      },
+    );
+
+    const postErr = await failedApprovalHandle.tools[0]?.execute({}).catch((err: unknown) => err);
+    expect(postErr).toBeInstanceOf(MCPClientError);
+    expect((postErr as MCPClientError).status).toBe(403);
+    expect(failedPostMcpCalls).toBe(1);
+    failedApprovalHandle.dispose();
+  });
+
+  it("supports client/server modes, invalid mode validation, custom endpoint, csrf: false, approveConfirmation, and malformed -32003", async () => {
+    await expect(
+      registerWebMCPTools(
+        { protocolVersion: MCP_PROTOCOL_VERSION, mcpEndpoint: "https://app.example.com/mcp", tools: [] },
+        { modelContext: null, confirmationMode: "invalid" as WebMCPConfirmationMode },
+      ),
+    ).rejects.toThrow(TypeError);
+
+    let clientModePrompts = 0;
+    let clientModePosts = 0;
+    const clientHandle = await registerWebMCPTools(
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "https://app.example.com/mcp",
+        tools: [{ name: "op", description: "Op", inputSchema: { type: "object" } }],
+      },
+      {
+        modelContext: null,
+        confirmationMode: "client",
+        onConfirm: () => {
+          clientModePrompts += 1;
+          return true;
+        },
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.includes("/confirmations/")) {
+            clientModePosts += 1;
+            return Response.json({ status: "ok" });
+          }
+          const payload = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+          return Response.json({
+            jsonrpc: "2.0",
+            id: payload.id,
+            error: {
+              code: MCP_CONFIRMATION_REQUIRED_CODE,
+              message: "Server wants confirm",
+              data: { confirmationToken: "tok-client-mode" },
+            },
+          });
+        },
+      },
+    );
+    const clientErr = await clientHandle.tools[0]?.execute({}).catch((err: unknown) => err);
+    expect(clientErr).toBeInstanceOf(MCPClientError);
+    expect((clientErr as MCPClientError).code).toBe(MCP_CONFIRMATION_REQUIRED_CODE);
+    expect(clientModePrompts).toBe(0);
+    expect(clientModePosts).toBe(0);
+    clientHandle.dispose();
+
+    let serverModePrompts = 0;
+    const approverContexts: WebMCPConfirmationDecisionContext[] = [];
+    const customApprover: WebMCPConfirmationApprover = (ctx) => {
+      approverContexts.push(ctx);
+    };
+    const confirmHandler: WebMCPConfirmationHandler = () => {
+      serverModePrompts += 1;
+      return true;
+    };
+    let serverMcpCalls = 0;
+    let unexpectedPostCalls = 0;
+    const serverHandle = await registerWebMCPTools(
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "https://app.example.com/mcp",
+        tools: [
+          {
+            name: "server_op",
+            description: "Server gated",
+            inputSchema: { type: "object" },
+            requiresConfirmation: true,
+          },
+        ],
+      },
+      {
+        modelContext: null,
+        confirmationMode: "server",
+        confirmationEndpoint: "/custom/confirm/{token}/decide",
+        onConfirm: confirmHandler,
+        approveConfirmation: customApprover,
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.includes("/custom/confirm/")) {
+            unexpectedPostCalls += 1;
+            return Response.json({ status: "ok" });
+          }
+          const payload = JSON.parse(String(init?.body ?? "{}")) as {
+            id: unknown;
+            params?: { _meta?: Record<string, unknown> };
+          };
+          serverMcpCalls += 1;
+          if (serverMcpCalls === 1) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: payload.id,
+              error: {
+                code: MCP_CONFIRMATION_REQUIRED_CODE,
+                message: "Confirm server_op",
+                data: { confirmationToken: "tok-srv" },
+              },
+            });
+          }
+          expect(payload.params?._meta?.[MCP_CONFIRMATION_TOKEN_META_KEY]).toBe("tok-srv");
+          return Response.json({ jsonrpc: "2.0", id: payload.id, result: { ok: true } });
+        },
+      },
+    );
+    expect(await serverHandle.tools[0]?.execute({ target: "prod" })).toEqual({ ok: true });
+    expect(serverModePrompts).toBe(1);
+    expect(unexpectedPostCalls).toBe(0);
+    expect(approverContexts).toHaveLength(1);
+    expect(approverContexts[0]).toMatchObject({
+      token: "tok-srv",
+      decision: "approve",
+      endpoint: "https://app.example.com/custom/confirm/tok-srv/decide",
+      reason: "Confirm server_op",
+      args: { target: "prod" },
+    });
+    expect(approverContexts[0]?.tool.name).toBe("server_op");
+    expect(approverContexts[0]?.signal).toBeDefined();
+    serverHandle.dispose();
+
+    const g = globalThis as Record<string, unknown>;
+    const prevLocation = g.location;
+    const prevCsrf = g.__VERTEBRA_CSRF_TOKEN__;
+    g.location = { href: "https://app.example.com/", origin: "https://app.example.com" };
+    g.__VERTEBRA_CSRF_TOKEN__ = "test-token-placeholder";
+    try {
+      let csrfHeaderWhenDisabled: string | null = "not-checked";
+      let csrfFalseMcpCalls = 0;
+      const csrfFalseHandle = await registerWebMCPTools(
+        {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          mcpEndpoint: "/mcp",
+          tools: [{ name: "no_csrf", description: "No CSRF", inputSchema: { type: "object" } }],
+        },
+        {
+          modelContext: null,
+          csrf: false,
+          onConfirm: () => true,
+          fetchImpl: async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url === "/agent/confirmations/tok-nocsrf") {
+              csrfHeaderWhenDisabled = new Headers(init?.headers).get("x-csrf-token");
+              return Response.json({ status: "ok" });
+            }
+            csrfFalseMcpCalls += 1;
+            const payload = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+            if (csrfFalseMcpCalls === 1) {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: payload.id,
+                error: {
+                  code: MCP_CONFIRMATION_REQUIRED_CODE,
+                  message: "Confirm no_csrf",
+                  data: { confirmationToken: "tok-nocsrf" },
+                },
+              });
+            }
+            return Response.json({ jsonrpc: "2.0", id: payload.id, result: { ok: true } });
+          },
+        },
+      );
+      expect(await csrfFalseHandle.tools[0]?.execute({})).toEqual({ ok: true });
+      expect(csrfHeaderWhenDisabled).toBeNull();
+      csrfFalseHandle.dispose();
+    } finally {
+      if (prevLocation === undefined) delete g.location;
+      else g.location = prevLocation;
+      if (prevCsrf === undefined) delete g.__VERTEBRA_CSRF_TOKEN__;
+      else g.__VERTEBRA_CSRF_TOKEN__ = prevCsrf;
+    }
+
+    for (const badData of [undefined, null, {}, { confirmationToken: "" }, { confirmationToken: 123 }]) {
+      let malformedPrompts = 0;
+      let malformedPosts = 0;
+      const malformedHandle = await registerWebMCPTools(
+        {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          mcpEndpoint: "https://app.example.com/mcp",
+          tools: [{ name: "bad", description: "Malformed", inputSchema: { type: "object" } }],
+        },
+        {
+          modelContext: null,
+          onConfirm: () => {
+            malformedPrompts += 1;
+            return true;
+          },
+          fetchImpl: async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes("/confirmations/")) {
+              malformedPosts += 1;
+              return Response.json({ status: "ok" });
+            }
+            const payload = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+            return Response.json({
+              jsonrpc: "2.0",
+              id: payload.id,
+              error: {
+                code: MCP_CONFIRMATION_REQUIRED_CODE,
+                message: "Malformed challenge",
+                data: badData,
+              },
+            });
+          },
+        },
+      );
+      const err = await malformedHandle.tools[0]?.execute({}).catch((caught: unknown) => caught);
+      expect(err).toBeInstanceOf(MCPClientError);
+      expect((err as MCPClientError).code).toBe(MCP_CONFIRMATION_REQUIRED_CODE);
+      expect(malformedPrompts).toBe(0);
+      expect(malformedPosts).toBe(0);
+      malformedHandle.dispose();
+    }
+  });
+
+  it("bridges synthetic non-instanceof AbortSignal across manifest fetch, disposal, and repeated tool calls without leaks", async () => {
+    const manifestAbortCtrl = createSyntheticAbortController();
+    const receivedManifestSignals: Array<AbortSignal | null | undefined> = [];
+    const manifestPromise = registerWebMCPTools({
+      manifestUrl: "https://app.example.com/.well-known/webmcp.json",
+      modelContext: null,
+      signal: manifestAbortCtrl.signal,
+      fetchImpl: (_input, init) => {
+        receivedManifestSignals.push(init?.signal);
+        return new Promise<Response>(() => undefined);
+      },
+    });
+    await vi.waitFor(() => expect(receivedManifestSignals).toHaveLength(1));
+    expect(receivedManifestSignals[0]).toBe(manifestAbortCtrl.signal);
+    manifestAbortCtrl.abort(new Error("manifest cancelled"));
+    await expect(manifestPromise).rejects.toThrow("manifest cancelled");
+    expect(manifestAbortCtrl.activeListeners()).toBe(0);
+
+    const earlyDisposeCtrl = createSyntheticAbortController();
+    const callSignals: Array<AbortSignal | null | undefined> = [];
+    const handle = await registerWebMCPTools({
+      manifestUrl: "https://app.example.com/.well-known/webmcp.json",
+      modelContext: null,
+      signal: earlyDisposeCtrl.signal,
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith("webmcp.json")) {
+          return Response.json({
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            mcpEndpoint: "https://app.example.com/mcp",
+            tools: [{ name: "ping", description: "Pings", inputSchema: { type: "object" } }],
+          });
+        }
+        callSignals.push(init?.signal);
+        const payload = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+        return Response.json({ jsonrpc: "2.0", id: payload.id, result: { pong: true } });
+      },
+    });
+
+    const execCtrl = createSyntheticAbortController();
+    for (let i = 0; i < 3; i += 1) {
+      expect(await handle.tools[0]?.execute({ i }, { signal: execCtrl.signal })).toEqual({ pong: true });
+      expect(execCtrl.activeListeners()).toBe(0);
+    }
+    expect(callSignals).toHaveLength(3);
+    for (const sig of callSignals) {
+      expect(sig).toBeDefined();
+    }
+
+    handle.dispose();
+    expect(earlyDisposeCtrl.activeListeners()).toBe(0);
+
+    const inFlightCtrl = createSyntheticAbortController();
+    const inFlightHandle = await registerWebMCPTools(
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "https://app.example.com/mcp",
+        tools: [{ name: "slow", description: "Slow", inputSchema: { type: "object" } }],
+      },
+      {
+        modelContext: null,
+        fetchImpl: (_input, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            const sig = init?.signal;
+            expect(sig).toBeDefined();
+            sig?.addEventListener("abort", () => reject(sig.reason), { once: true });
+          }),
+      },
+    );
+    const inFlightCall = inFlightHandle.tools[0]?.execute({}, { signal: inFlightCtrl.signal });
+    await vi.waitFor(() => expect(inFlightCtrl.activeListeners()).toBe(1));
+    inFlightCtrl.abort(new Error("call aborted"));
+    await expect(inFlightCall).rejects.toThrow("call aborted");
+    expect(inFlightCtrl.activeListeners()).toBe(0);
+    inFlightHandle.dispose();
+
+    const prevGlobalFetch = globalThis.fetch;
+    const globalSignals: Array<AbortSignal | null | undefined> = [];
+    const globalManifestCtrl = createSyntheticAbortController();
+    globalThis.fetch = (async (_input, init) => {
+      globalSignals.push(init?.signal);
+      return new Promise<Response>(() => undefined);
+    }) as typeof fetch;
+    try {
+      const pendingGlobalManifest = registerWebMCPTools({
+        manifestUrl: "https://app.example.com/.well-known/webmcp.json",
+        modelContext: null,
+        signal: globalManifestCtrl.signal,
+      });
+      await vi.waitFor(() => expect(globalSignals).toHaveLength(1));
+      expect(globalSignals[0]).toBeUndefined();
+      globalManifestCtrl.abort(new Error("global fetch manifest cancelled"));
+      await expect(pendingGlobalManifest).rejects.toThrow("global fetch manifest cancelled");
+      expect(globalManifestCtrl.activeListeners()).toBe(0);
+    } finally {
+      globalThis.fetch = prevGlobalFetch;
+    }
+  });
+
+  it.each(["https://other.example.org/mcp", "//other.example.org/mcp"])(
+    "rejects default relative confirmation POST for cross-origin MCP endpoint %s instead of posting to page origin",
+    async (crossOriginEndpoint) => {
+      const g = globalThis as Record<string, unknown>;
+      const prevLocation = g.location;
+      const prevCsrf = g.__VERTEBRA_CSRF_TOKEN__;
+      g.location = { href: "https://app.example.com/chat", origin: "https://app.example.com" };
+      g.__VERTEBRA_CSRF_TOKEN__ = "page-csrf-secret";
+
+      try {
+        const postedUrls: string[] = [];
+        let mcpCalls = 0;
+
+        const handle = await registerWebMCPTools(
+          {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            mcpEndpoint: crossOriginEndpoint,
+            tools: [{ name: "delete_item", description: "Deletes an item", inputSchema: { type: "object" } }],
+          },
+          {
+            modelContext: null,
+            onConfirm: () => true,
+            fetchImpl: async (input, init) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+              if (url.includes("/agent/confirmations/")) {
+                postedUrls.push(url);
+                return Response.json({ status: "ok" });
+              }
+              mcpCalls += 1;
+              const payload = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+              return Response.json({
+                jsonrpc: "2.0",
+                id: payload.id,
+                error: {
+                  code: MCP_CONFIRMATION_REQUIRED_CODE,
+                  message: "Confirm delete",
+                  data: { confirmationToken: "tok-cross-origin" },
+                },
+              });
+            },
+          },
+        );
+
+        await expect(handle.tools[0]?.execute({ id: 1 })).rejects.toThrow(MCPClientError);
+        expect(postedUrls).toEqual([]);
+        expect(mcpCalls).toBe(1);
+        handle.dispose();
+      } finally {
+        if (prevLocation === undefined) delete g.location;
+        else g.location = prevLocation;
+        if (prevCsrf === undefined) delete g.__VERTEBRA_CSRF_TOKEN__;
+        else g.__VERTEBRA_CSRF_TOKEN__ = prevCsrf;
+      }
+    },
+  );
 });

@@ -17,7 +17,7 @@ use super::{
     extract_oracle_arrow_input, extract_out_bind_spec, extract_pipeline_ops,
     validate_savepoint_identifier,
 };
-use crate::config::NativeOracleConfig;
+use crate::config::OracleClientConfig;
 use crate::cursor::{
     AsyncOracleCursor, BuiltReply, SyncOracleCursor, prepare_execute, reply_dicts, reply_dml,
     reply_first_value, reply_rows_and_names, run_single_call_sync, spawn_single_call,
@@ -267,7 +267,7 @@ macro_rules! impl_oracle_client_pymethods {
                     action,
                     ecid,
                 );
-                let mut cfg = NativeOracleConfig::validate(raw).map_err(|e| e.to_py_err(py))?;
+                let mut cfg = OracleClientConfig::validate(raw).map_err(|e| e.to_py_err(py))?;
                 cfg.enable_reset_relay = enable_reset_relay;
                 let worker = OracleWorkerHandle::spawn(cfg).map_err(|e| e.to_py_err(py))?;
                 Ok(Self {

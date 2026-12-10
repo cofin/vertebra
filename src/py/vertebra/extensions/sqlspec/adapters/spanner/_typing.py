@@ -15,7 +15,7 @@ from vertebra.extensions.sqlspec._driver import (
     _AdapterSyncConnectionContext,
     _record_exit_exception,
 )
-from vertebra.extensions.sqlspec.adapters.spanner.core import SpannerConnectionShim
+from vertebra.extensions.sqlspec.adapters.spanner.core import SpannerConnection
 
 if TYPE_CHECKING:
     from sqlspec.core import StatementConfig
@@ -169,8 +169,8 @@ class SpannerSyncConnectionContext(_SyncConnectionBase):
 
     @staticmethod
     def _unwrap_sync_connection(conn: Any) -> Any:
-        """Unwrap ``SpannerConnectionShim`` instances to their underlying synchronous driver."""
-        return conn.driver if isinstance(conn, SpannerConnectionShim) else conn
+        """Unwrap ``SpannerConnection`` instances to their underlying synchronous driver."""
+        return conn.driver if isinstance(conn, SpannerConnection) else conn
 
     @staticmethod
     def _ensure_connected_sync(conn: Any) -> None:

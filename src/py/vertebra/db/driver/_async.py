@@ -22,7 +22,7 @@ from vertebra.utils.text import quote_dialect_identifier, validate_identifier
 
 __all__ = (
     "AsyncDatabaseDriver",
-    "ThreadOffloadAsyncDatabaseDriver",
+    "DelegatedAsyncDatabaseDriver",
 )
 
 
@@ -265,7 +265,7 @@ class AsyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT
         return await self.execute_many(sql, rows, **kwargs)
 
 
-class ThreadOffloadAsyncDatabaseDriver[
+class DelegatedAsyncDatabaseDriver[
     ConfigT: BaseDatabaseConfig,
     SyncDriverT: SyncDatabaseDriver[Any],
 ](AsyncDatabaseDriver[ConfigT]):

@@ -15,6 +15,8 @@ use std::thread::JoinHandle;
 #[cfg(feature = "python")]
 use pyo3::append_to_inittab;
 #[cfg(feature = "python")]
+use pyo3::exceptions::PyRuntimeError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use pyo3::types::{PyDict, PyTuple};
@@ -310,7 +312,10 @@ fn collect_discovery_documents(
 #[cfg(not(feature = "python"))]
 fn spawn_response_reader(dispatcher: Arc<Dispatcher>) {
     tokio::spawn(async move {
-        let bridge = BatchBridge::get().expect("bridge not initialized");
+        let Some(bridge) = BatchBridge::get() else {
+            error!("batch bridge not initialized");
+            return;
+        };
         while let Some(resps) = bridge.recv_responses().await {
             for resp in resps {
                 dispatcher.complete(
@@ -525,7 +530,7 @@ fn spawn_python_workers(
         })
     })?;
 
-    let mut handles = Vec::with_capacity(prepared.worker_threads);
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(prepared.worker_threads);
     for idx in 0..prepared.worker_threads {
         let handlers_ref = Python::attach(|py| prepared.handlers.clone_ref(py));
         let mounts_ref = Python::attach(|py| prepared.mounts.clone_ref(py));
@@ -535,7 +540,7 @@ fn spawn_python_workers(
         let shutdown_token = shutdown_token.clone();
         let worker_failed = Arc::clone(&worker_failed);
 
-        let handle = std::thread::Builder::new()
+        let handle = match std::thread::Builder::new()
             .name(format!("vtb-py-worker-{idx}"))
             .spawn(move || {
                 Python::attach(|py| {
@@ -584,8 +589,22 @@ fn spawn_python_workers(
                         Ok(()) => {}
                     }
                 });
-            })
-            .expect("failed to spawn embedded Python worker thread");
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                if !handles.is_empty() {
+                    Python::attach(|py| {
+                        let _ = prepared.stop_event.bind(py).call_method0("set");
+                    });
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                }
+                return Err(PyRuntimeError::new_err(format!(
+                    "failed to spawn embedded Python worker thread {idx}: {err}"
+                )));
+            }
+        };
         handles.push(handle);
     }
 
@@ -792,7 +811,7 @@ async fn run_server(
 
     if config.topology == Topology::Embedded {
         BatchBridge::init(256, 1_048_576, 16, config.thread_count.max(1))
-            .expect("failed to initialize batch bridge");
+            .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
     }
 
     #[cfg(feature = "python")]
@@ -891,7 +910,7 @@ async fn run_server(
                     config.workers.broker_max_overflow,
                     config.workers.broker_stmt_capacity,
                 )
-                .expect("failed to create ring factory");
+                .map_err(|err| format!("failed to create ring factory: {err}"))?;
 
                 info!(
                     workers = worker_count,
@@ -926,7 +945,7 @@ async fn run_server(
 
                 let children = factory
                     .spawn_all(&app_path, &config.workers.python_bin)
-                    .expect("failed to spawn workers");
+                    .map_err(|err| format!("failed to spawn workers: {err}"))?;
 
                 factory.attach_children(children, &app_path, &config.workers.python_bin);
 
@@ -950,7 +969,7 @@ async fn run_server(
             #[cfg(not(unix))]
             {
                 BatchBridge::init(256, 1_048_576, 16, config.thread_count.max(1))
-                    .expect("failed to initialize batch bridge");
+                    .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
                 dispatcher = Arc::new(
                     Dispatcher::new(config.stream_queue_depth)
                         .with_backpressure(config.backpressure.clone()),
@@ -990,7 +1009,7 @@ async fn run_server(
     {
         if config.topology != Topology::Embedded {
             BatchBridge::init(256, 1_048_576, 16, config.thread_count.max(1))
-                .expect("failed to initialize batch bridge");
+                .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
         }
         dispatcher = Arc::new(
             Dispatcher::new(config.stream_queue_depth)

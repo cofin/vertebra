@@ -13,7 +13,7 @@ import anyio.to_thread
 import msgspec
 
 from vertebra.extensions._web.fastpath_base import (
-    AsgiFastPathBase,
+    AsgiDirectRouteBase,
     get_buffered_response_types,
 )
 from vertebra.extensions._web.fastpath_base import (
@@ -64,15 +64,13 @@ if TYPE_CHECKING:
 __all__ = (
     "BUFFERED_RESPONSE_TYPES",
     "CompiledRoute",
-    "FastPath",
+    "DirectRouteDispatcher",
     "compile_fastpath_routes",
     "dispatch_handler_direct",
 )
 
 _EMPTY_BODY_STATUS_CODES: frozenset[int] = frozenset({204, 304})
-_DEFAULT_JSON_RESPONSE_CLASS_NAMES: frozenset[str] = frozenset(
-    {"JSONResponse", "MsgspecJSONResponse", "ORJSONResponse", "UJSONResponse"}
-)
+_DEFAULT_JSON_RESPONSE_CLASS_NAMES: frozenset[str] = frozenset({"JSONResponse", "ORJSONResponse", "UJSONResponse"})
 _FASTPATH_ATTEMPTED_KEY = "_vertebra_fastpath_attempted"
 
 
@@ -125,7 +123,7 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
     """Optional pre-compiled validated response model JSON serializer."""
 
     sync_to_thread: bool | None = None
-    """Explicit per-endpoint threadpool override, or ``None`` to inherit ``FastPath.sync_to_thread``."""
+    """Explicit per-endpoint threadpool override, or ``None`` to inherit ``DirectRouteDispatcher.sync_to_thread``."""
 
     has_unsupported_params: bool = False
     """Whether the endpoint signature uses parameters requiring full FastAPI routing."""
@@ -159,7 +157,7 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
         )
 
 
-class FastPath(AsgiFastPathBase[RouterTable, CompiledRoute]):
+class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
     """Fast-path bypass router dispatching directly to compiled FastAPI APIRoutes."""
 
     __slots__ = ("_sync_to_thread",)
@@ -186,7 +184,7 @@ class FastPath(AsgiFastPathBase[RouterTable, CompiledRoute]):
 
     @classmethod
     def from_app(cls, app: Any, *, mount_prefix: str = "", sync_to_thread: bool = True) -> Self:
-        """Construct a bound FastPath directly from a FastAPI application."""
+        """Construct a bound DirectRouteDispatcher directly from a FastAPI application."""
         instance = super().from_app(app, mount_prefix=mount_prefix)
         instance._sync_to_thread = sync_to_thread
         return instance

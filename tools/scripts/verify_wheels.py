@@ -201,27 +201,27 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         core_sentinel="vertebra/db/adapters/db2/driver.py",
         install_target="vertebra-core[db2]",
         exports=(
-            "SyncDb2Client",
-            "AsyncDb2Client",
-            "SyncDb2Pool",
-            "AsyncDb2Pool",
-            "SyncDb2Cursor",
-            "AsyncDb2Cursor",
-            "SyncDb2LobReader",
-            "AsyncDb2LobReader",
-            "SyncDb2ArrowStream",
-            "AsyncDb2ArrowStream",
+            "SyncDB2Client",
+            "AsyncDB2Client",
+            "SyncDB2Pool",
+            "AsyncDB2Pool",
+            "SyncDB2Cursor",
+            "AsyncDB2Cursor",
+            "SyncDB2LobReader",
+            "AsyncDB2LobReader",
+            "SyncDB2ArrowStream",
+            "AsyncDB2ArrowStream",
             "FREE_THREADED",
             "GIL_USED",
         ),
-        leaked_core_attr="SyncDb2Client",
+        leaked_core_attr="SyncDB2Client",
         forbidden_native_libs=("libdb2", "libdb2o", "libdb2clixml4c", "libibm_db"),
         preinstall_probe=(
             "import asyncio\n"
             "import vertebra.db.adapters.db2 as db2_pkg\n"
-            "from vertebra.db.adapters.db2 import AsyncDb2Driver, Db2Config, SyncDb2Driver\n"
+            "from vertebra.db.adapters.db2 import AsyncDB2Driver, DB2Config, SyncDB2Driver\n"
             "assert pathlib.Path(db2_pkg.__file__).resolve().is_relative_to(venv_root), db2_pkg.__file__\n"
-            "cfg = Db2Config(host='127.0.0.1', port=50000, database='testdb', user='db2inst1')\n"
+            "cfg = DB2Config(host='127.0.0.1', port=50000, database='testdb', user='db2inst1')\n"
             "def _expect_missing(label, probe):\n"
             "    try:\n"
             "        probe()\n"
@@ -232,18 +232,18 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
             "        assert 'vertebra-core[db2]' in str(exc), str(exc)\n"
             "    else:\n"
             "        raise AssertionError(f'{label} did not raise MissingDependencyError')\n"
-            "_expect_missing('SyncDb2Driver.connect', lambda: SyncDb2Driver(cfg).connect())\n"
-            "_expect_missing('AsyncDb2Driver.connect', lambda: asyncio.run(AsyncDb2Driver(cfg).connect()))\n"
+            "_expect_missing('SyncDB2Driver.connect', lambda: SyncDB2Driver(cfg).connect())\n"
+            "_expect_missing('AsyncDB2Driver.connect', lambda: asyncio.run(AsyncDB2Driver(cfg).connect()))\n"
         ),
         postinstall_probe=(
             "assert isinstance(mod.__version__, str) and mod.__version__\n"
             "assert mod.GIL_USED is False\n"
-            "sync_client = mod.SyncDb2Client(host='127.0.0.1', port=50000, database='testdb', user='db2inst1')\n"
-            "async_client = mod.AsyncDb2Client(host='127.0.0.1', port=50000, database='testdb', user='db2inst1')\n"
-            "sync_pool = mod.SyncDb2Pool(\n"
+            "sync_client = mod.SyncDB2Client(host='127.0.0.1', port=50000, database='testdb', user='db2inst1')\n"
+            "async_client = mod.AsyncDB2Client(host='127.0.0.1', port=50000, database='testdb', user='db2inst1')\n"
+            "sync_pool = mod.SyncDB2Pool(\n"
             "    host='127.0.0.1', port=50000, database='testdb', user='db2inst1', pool_min_size=0, pool_max_size=2\n"
             ")\n"
-            "async_pool = mod.AsyncDb2Pool(\n"
+            "async_pool = mod.AsyncDB2Pool(\n"
             "    host='127.0.0.1', port=50000, database='testdb', user='db2inst1', pool_min_size=0, pool_max_size=2\n"
             ")\n"
             "assert sync_pool.max_size == 2\n"

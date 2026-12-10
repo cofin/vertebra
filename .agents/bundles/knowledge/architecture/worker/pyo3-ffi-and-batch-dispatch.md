@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: PyO3 FFI & Vectorized Batch Dispatch
-description: "The vertebra._vertebra module surface, anchored zero-copy Request/Headers/Response/RequestBatch types, FastPathProvider dispatch plans, and Worker batch execution."
+description: "The vertebra._vertebra module surface, anchored zero-copy Request/Headers/Response/RequestBatch types, RouteDispatchProvider dispatch plans, and Worker batch execution."
 status: stable
 tags:
 - architecture
@@ -49,7 +49,7 @@ sources:
   title: Core ReadyAwaitable, TaskAwaitable, and TaskPanicError bridge
 - id: src-vertebra-py-src-broker-rs
   resource: src/rs/vertebra-py/src/broker.rs
-  title: Native LeaseBroker, StatementCache, ShmCache, and pubsub_publish bindings
+  title: Native LeaseBroker, StatementCache, SharedCache, and pubsub_publish bindings
 - id: src-vertebra-py-src-gcp-auth-rs
   resource: src/rs/vertebra-py/src/gcp_auth.rs
   title: Native GCP token cache and HTTP/2 post exports in vertebra._vertebra
@@ -61,7 +61,7 @@ sources:
   title: Canonical DatabaseError and GoogleCloudError exception hierarchy
 - id: src-vertebra-py-src-vector-rs
   resource: src/rs/vertebra-py/src/vector.rs
-  title: Zero-copy VectorView, VectorBatchView, VectorCache, and StaticEmbedderCore
+  title: Zero-copy VectorView, VectorBatchView, VectorCache, and StaticTextEmbedder
 - id: src-vertebra-py-src-text-rs
   resource: src/rs/vertebra-py/src/text.rs
   title: Native text, identifier, humanize, and UUID/NanoID primitives
@@ -112,7 +112,7 @@ sources:
   title: Python implementation module (src/py/vertebra/server/_fastpath.py)
 - id: src-server-fastpath-core-py
   resource: src/py/vertebra/server/_fastpath_core.py
-  title: FastPathProvider protocol and DirectPlan route bypass contracts
+  title: RouteDispatchProvider protocol and CompiledHandlerPlan route bypass contracts
 - id: src-utils-zero-copy-py
   resource: src/py/vertebra/utils/serializers/_zero_copy.py
   title: Direct vectorcall and gRPC LPM native bindings
@@ -155,7 +155,7 @@ sources:
 - **Runtime flags & hot classes**: `__version__`, `FREE_THREADED`, `GIL_USED` (`False`), `Request`, `Headers`, `HeadersIterator`, `Response`, `RequestBatch`, and `RequestBatchIterator`. Non-subclassed `#[pyclass]` types declare `immutable_type` (`Py_TPFLAGS_IMMUTABLETYPE`) and gate `freelist = 128` behind `#[cfg_attr(not(Py_GIL_DISABLED), ...)]` to avoid free-threaded global mutex contention.
 - **Protocol & stream drivers**: `AsgiScope`, `AsgiProtocol` (`body_bytes()`, `send_raw_response`, progressive `submit_stream_frame`), `EmptyAwaitable`, `ValueAwaitable`, `drive_asgi_batch`, `drive_native_batch`, `RsgiScope`, `RsgiHttpProtocol`, `RsgiTransport`, `_RsgiReadyAwaitable`, `drive_rsgi_batch`, `WsgiEnviron`, `WsgiInput`, `WsgiFileWrapper`, `_WsgiStartResponse`, `run_wsgi_callable`, `drive_wsgi_batch`, `shutdown_wsgi_executor`, and `stream_file_chunks` (see [ASGI, RSGI & WSGI Runners](asgi-and-wsgi-runners.md)).
 - **Transport, `ShmResponseLock` & Dekker sleep FFI**: `init_transport(mode="inprocess", ...)` attaches `BatchBridge` or inherited `RingPair::from_env` FDs (`mode="shm"` is Unix-only and raises `RuntimeError` on Windows). `get_batch` and `try_get_batch` return zero-copy `RequestBatch` views checking `poll_batch_async` / `try_poll_batch` before `py.detach`. `get_request_notify_fd` (returns `-1` on Windows or multi-consumer Embedded), `clear_request_notification`, `prepare_request_sleep`, and `cancel_request_sleep` drive Dekker `SeqCst` wakeups. `submit_response_raw` and `submit_batch_raw` accept contiguous buffer-protocol objects inline for `<= 64 KiB` payloads; `ResponseSubmitter::submit_batch_flushed` moves owned `Vec<u8>` headers/bodies zero-copy into `Bytes` on Embedded mode and serializes multi-thread SHM response writes under `ShmResponseLock` (`lock_shm_response`, detaching the GIL on contention). `submit_stream_frame` and `max_stream_frame_payload` manage chunked `VRSF` delivery (alongside `submit_response`, `submit_results`, `submit_raw_response`).
-- **Async bridge, broker, GCP auth/identity, vectors & text**: [`async_bridge.rs`](../../../../../src/rs/vertebra-py/src/async_bridge.rs)[^src-vertebra-py-src-async-bridge-rs] exports `ReadyAwaitable`, `TaskAwaitable`, and `TaskPanicError`; [`broker.rs`](../../../../../src/rs/vertebra-py/src/broker.rs)[^src-vertebra-py-src-broker-rs] exports `LeaseBroker` (including `wake_seq`, `partition_count`, `record_timeout`, `wait_for_wake_async`), `BrokerAttachServer`, `BrokerAttachClient`, `BrokerEngineRegistry`, `StatementCache`, `ShmCache`, `stable_hash64`, and `pubsub_publish`; [`gcp_auth.rs`](../../../../../src/rs/vertebra-py/src/gcp_auth.rs)[^src-vertebra-py-src-gcp-auth-rs] & [`gcp_identity.rs`](../../../../../src/rs/vertebra-py/src/gcp_identity.rs)[^src-vertebra-py-src-gcp-identity-rs] export `SyncGcpTokenCache`, `AsyncGcpTokenCache`, `GcpTokenSnapshot`, `SyncGcpIdTokenCache`, `AsyncGcpIdTokenCache`, `GcpIdTokenSnapshot`, and `gcp_http2_post_{sync,async}`; [`db/mod.rs`](../../../../../src/rs/vertebra-py/src/db/mod.rs)[^src-py-arrow-cursor] & [`errors.rs`](../../../../../src/rs/vertebra-py/src/errors.rs)[^src-vertebra-py-src-errors-rs] export canonical `DatabaseError`/`GoogleCloudError` subclasses, dialers ([`db/dialers.rs`](../../../../../src/rs/vertebra-py/src/db/dialers.rs)), and `ArrowCursor` ([`db/cursor.rs`](../../../../../src/rs/vertebra-py/src/db/cursor.rs)); [`vector.rs`](../../../../../src/rs/vertebra-py/src/vector.rs)[^src-vertebra-py-src-vector-rs] & [`text.rs`](../../../../../src/rs/vertebra-py/src/text.rs)[^src-vertebra-py-src-text-rs] export `VectorView`/`VectorBatchView`/`VectorCache`/`StaticEmbedderCore`, `encode_gemini_embed_grpc_frame`, `encode_gemini_embed_contents_grpc_frame`, `encode_gemini_embed_grpc_response_frame`, `decode_gemini_embed_grpc_frame_to_batch`, and fail-loud `getrandom` UUID/NanoID primitives.
+- **Async bridge, broker, GCP auth/identity, vectors & text**: [`async_bridge.rs`](../../../../../src/rs/vertebra-py/src/async_bridge.rs)[^src-vertebra-py-src-async-bridge-rs] exports `ReadyAwaitable`, `TaskAwaitable`, and `TaskPanicError`; [`broker.rs`](../../../../../src/rs/vertebra-py/src/broker.rs)[^src-vertebra-py-src-broker-rs] exports `LeaseBroker` (including `wake_seq`, `partition_count`, `record_timeout`, `wait_for_wake_async`), `BrokerAttachServer`, `BrokerAttachClient`, `BrokerEngineRegistry`, `StatementCache`, `SharedCache`, `stable_hash64`, and `pubsub_publish`; [`gcp_auth.rs`](../../../../../src/rs/vertebra-py/src/gcp_auth.rs)[^src-vertebra-py-src-gcp-auth-rs] & [`gcp_identity.rs`](../../../../../src/rs/vertebra-py/src/gcp_identity.rs)[^src-vertebra-py-src-gcp-identity-rs] export `SyncGcpTokenCache`, `AsyncGcpTokenCache`, `GcpTokenSnapshot`, `SyncGcpIdTokenCache`, `AsyncGcpIdTokenCache`, `GcpIdTokenSnapshot`, and `gcp_http2_post_{sync,async}`; [`db/mod.rs`](../../../../../src/rs/vertebra-py/src/db/mod.rs)[^src-py-arrow-cursor] & [`errors.rs`](../../../../../src/rs/vertebra-py/src/errors.rs)[^src-vertebra-py-src-errors-rs] export canonical `DatabaseError`/`GoogleCloudError` subclasses, dialers ([`db/dialers.rs`](../../../../../src/rs/vertebra-py/src/db/dialers.rs)), and `ArrowCursor` ([`db/cursor.rs`](../../../../../src/rs/vertebra-py/src/db/cursor.rs)); [`vector.rs`](../../../../../src/rs/vertebra-py/src/vector.rs)[^src-vertebra-py-src-vector-rs] & [`text.rs`](../../../../../src/rs/vertebra-py/src/text.rs)[^src-vertebra-py-src-text-rs] export `VectorView`/`VectorBatchView`/`VectorCache`/`StaticTextEmbedder`, `encode_gemini_embed_grpc_frame`, `encode_gemini_embed_contents_grpc_frame`, `encode_gemini_embed_grpc_response_frame`, `decode_gemini_embed_grpc_frame_to_batch`, and fail-loud `getrandom` UUID/NanoID primitives.
 
 ## Snapshot types & C-API zero-copy bridge (`request.rs`, `msgspec_bridge.rs`)
 
@@ -167,7 +167,7 @@ sources:
 
 - [`compile_handler_table`](../../../../../src/py/vertebra/server/_handler_spec.py)[^src-server-handler-spec-py] compiles routes into frozen `HandlerSpec` entries (pre-merging per-route `ExceptionDispatchContext`, with `sync_to_thread=False` default running inline and flushing via `submit_batch_raw`). [`_submit_coerced` / `_coerce_response`](../../../../../src/py/vertebra/server/_responses.py)[^src-server-responses-py] accept `_RAW_BUFFER_TYPES` copy-free; returning `(status, headers, AsyncIterable | Iterable)` streams non-empty chunks progressively over `submit_stream_frame` / `max_stream_frame_payload` with per-loop stream-task tracking.
 - `Worker._process_batch` delegates pure-sync (`all_sync_native`) and mixed sync/async (`native_only`) batches to `Worker._process_native_batch` in a single pass (flushing sync completions via `submit_batch_raw` and stepping `async def` handlers in C via `drive_native_batch`, zero `asyncio.Task` allocations on `PYGEN_RETURN`), and routes mixed mount or threaded batches through [`partition_batch` / `dispatch_batch`](../../../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py].
-- [`_mounts.py`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] validates and lazily resolves `module:attr` / `module:factory()` mount targets at worker startup and hosts `_AsgiMountRunner`, `_instantiate_mount_runners`, and `_build_mount_adapters`; [`_fastpath_core.py`](../../../../../src/py/vertebra/server/_fastpath_core.py)[^src-server-fastpath-core-py] defines `CompiledRouteBase`, canonical `__vertebra_fastpath__` attachment helpers (`get_attached_fastpath` / `set_attached_fastpath`), `FastPathProvider`, and `DirectPlan`; [`attach_framework_fastpath`](../../../../../src/py/vertebra/server/_fastpath.py)[^src-server-fastpath-py] wraps mounted Litestar, FastAPI, Starlette, Flask, and Django apps resolved strictly in `O(1)` via `MOUNT_HANDLER_BASE | mount_idx`.
+- [`_mounts.py`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] validates and lazily resolves `module:attr` / `module:factory()` mount targets at worker startup and hosts `_AsgiMountRunner`, `_instantiate_mount_runners`, and `_build_mount_adapters`; [`_fastpath_core.py`](../../../../../src/py/vertebra/server/_fastpath_core.py)[^src-server-fastpath-core-py] defines `CompiledRouteBase`, canonical `__vertebra_fastpath__` attachment helpers (`get_attached_fastpath` / `set_attached_fastpath`), `RouteDispatchProvider`, and `CompiledHandlerPlan`; [`attach_framework_fastpath`](../../../../../src/py/vertebra/server/_fastpath.py)[^src-server-fastpath-py] wraps mounted Litestar, FastAPI, Starlette, Flask, and Django apps resolved strictly in `O(1)` via `MOUNT_HANDLER_BASE | mount_idx`.
 - [`_loops.py`](../../../../../src/py/vertebra/server/_loops.py)[^src-server-loops-py] resolves `LoopBackend` (`uvloop`, `winloop`, `rloop`, `zuvloop`, `asyncio`) via `create_event_loop`; single-loop workers register `_on_notify_readable` on `loop.add_reader(notify_fd, ...)` and delegate draining to `_drain_batches` with Dekker guards.
 
 ## Database & storage extension boundaries
@@ -185,7 +185,7 @@ Provenance sources: [^src-vertebra-py-src-transport-rs].
 [^src-vertebra-py-src-response-rs]: `src/rs/vertebra-py/src/response.rs` — `Response` native wrapper.
 [^src-vertebra-py-src-msgspec-bridge-rs]: `src/rs/vertebra-py/src/msgspec_bridge.rs` — C-API decode, vectorcall & LPM codecs.
 [^src-vertebra-py-src-async-bridge-rs]: `src/rs/vertebra-py/src/async_bridge.rs` — Core `ReadyAwaitable`, `TaskAwaitable`, and `TaskPanicError` bridge.
-[^src-vertebra-py-src-broker-rs]: `src/rs/vertebra-py/src/broker.rs` — Native `LeaseBroker`, `StatementCache`, `ShmCache`, and `pubsub_publish` bindings.
+[^src-vertebra-py-src-broker-rs]: `src/rs/vertebra-py/src/broker.rs` — Native `LeaseBroker`, `StatementCache`, `SharedCache`, and `pubsub_publish` bindings.
 [^src-vertebra-py-src-gcp-auth-rs]: `src/rs/vertebra-py/src/gcp_auth.rs` — Native GCP token cache & HTTP/2 post.
 [^src-vertebra-py-src-gcp-identity-rs]: `src/rs/vertebra-py/src/gcp_identity.rs` — Native GCP OIDC ID token cache exports.
 [^src-vertebra-py-src-errors-rs]: `src/rs/vertebra-py/src/errors.rs` — Canonical DB & Google Cloud exception classes.
@@ -205,8 +205,8 @@ Provenance sources: [^src-vertebra-py-src-transport-rs].
 [^src-server-responses-py]: `src/py/vertebra/server/_responses.py` — Response coercion and progressive stream submission.
 [^src-server-mounts-py]: `src/py/vertebra/server/_mounts.py` — Lazy import-string mount resolution.
 [^src-server-loops-py]: `src/py/vertebra/server/_loops.py` — Unified event loop backend resolution.
-[^src-server-fastpath-py]: `src/py/vertebra/server/_fastpath.py` — Framework FastPath attachment.
-[^src-server-fastpath-core-py]: `src/py/vertebra/server/_fastpath_core.py` — `CompiledRouteBase`, `__vertebra_fastpath__` helpers, `DirectPlan`.
+[^src-server-fastpath-py]: `src/py/vertebra/server/_fastpath.py` — Framework DirectRouteDispatcher attachment.
+[^src-server-fastpath-core-py]: `src/py/vertebra/server/_fastpath_core.py` — `CompiledRouteBase`, `__vertebra_fastpath__` helpers, `CompiledHandlerPlan`.
 [^src-utils-zero-copy-py]: `src/py/vertebra/utils/serializers/_zero_copy.py` — Direct `vertebra._vertebra` vectorcall/LPM bindings.
 [^src-db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Per-extension completion queues & SHM capsule construction.
 [^src-core-shm-capsule]: `src/rs/vertebra-core/src/shm.rs` — C ABI capsule & shared-memory mapping ownership.

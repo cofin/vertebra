@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import jwt as pyjwt
@@ -25,7 +28,7 @@ from tests.unit.framework.security._security_doubles import (
 from vertebra._vertebra import HttpResponse, Request
 from vertebra.agent.core.context import CallerIdentity, LoweredHeaders
 from vertebra.agent.core.identity import IAP_ISSUER, IdentityRequest
-from vertebra.framework import NotAuthorizedException, TooManyRequestsException
+from vertebra.framework import NotAuthorizedException, TooManyRequestsException, get, post
 from vertebra.framework._app import Vertebra, _make_handler_id
 from vertebra.framework.di import DIContext, Provider, TypeDependency
 from vertebra.framework.procedures import query
@@ -36,6 +39,7 @@ from vertebra.framework.security import (
     JWKSConfig,
     JWKSVerifier,
     JWTAuthGuard,
+    MemoryAccessTokenRevocationStore,
     NoCredentials,
     PermissionDeniedError,
     Principal,
@@ -45,9 +49,14 @@ from vertebra.framework.security import (
     SecurityConfig,
     SecurityContext,
     SecurityPlugin,
+    TokenCookieConfig,
+    required,
     requires_role,
 )
+from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.testing import AsyncTestClient, SyncTestClient
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
 
 
@@ -908,3 +917,422 @@ def test_security_plugin_precomputes_exclude_patterns_once() -> None:
         csrf_guard(traversal_req)
     with pytest.raises(NotAuthorizedException):
         ctx_provider(traversal_req)
+
+
+@pytest.mark.parametrize("bad_token_cookies", ["invalid", 123, {"access_cookie_name": "a"}])
+def test_security_config_rejects_invalid_token_cookies(bad_token_cookies: Any) -> None:
+    """SecurityConfig rejects non-TokenCookieConfig values with ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="token_cookies"):
+        SecurityConfig(token_cookies=bad_token_cookies)
+
+
+@pytest.mark.anyio
+async def test_security_plugin_token_cookies_properties_di_and_lazy_config_imports() -> None:
+    """SecurityPlugin exposes token_cookies/mechanisms properties, registers DI, and avoids eager store imports."""
+    token_cookies = TokenCookieConfig(
+        access_cookie_name="vtb_access",
+        refresh_cookie_name="vtb_refresh",
+        secure=False,
+        allow_insecure=True,
+    )
+    plugin = SecurityPlugin(
+        SecurityConfig(token_cookies=token_cookies),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET, issuer=_JWT_ISSUER, audience="orders-api"),
+    )
+    assert plugin.token_cookies is token_cookies
+    assert isinstance(plugin.mechanisms, tuple)
+    mech_map = {mech.name: mech for mech in plugin.mechanisms}
+    assert tuple(mech_map) == ("bearer", "jwt_cookie")
+    cookie_mech = mech_map["jwt_cookie"]
+    assert cookie_mech.session_capable is True
+    assert cookie_mech.header_credential is False
+    assert cookie_mech.participates_by_default is True
+    assert cookie_mech.security_scheme_name == "CookieJWTAuth"
+    assert cookie_mech.security_scheme_in == "cookie"
+    assert cookie_mech.security_scheme == {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "vtb_access",
+    }
+
+    app = Vertebra(plugins=[plugin])
+    assert app.state["token_cookies"] is token_cookies
+    assert TokenCookieConfig in app.dependencies
+    async with DIContext(
+        app.dependency_registry,
+        "request",
+        parent=app.dependency_context,
+        allow_lazy_seeds=True,
+    ) as req_ctx:
+        resolved = await req_ctx.solve(TokenCookieConfig)
+        assert resolved is token_cookies
+
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, vertebra.framework.security._config; "
+                "forbidden = ("
+                "'vertebra.framework.security.refresh_tokens', "
+                "'vertebra.framework.security._refresh_stores', "
+                "'vertebra.framework.stores'"
+                "); "
+                "loaded = [m for m in forbidden if m in sys.modules]; "
+                "assert not loaded, loaded"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert probe.returncode == 0, probe.stderr
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "mode", "expected_status", "expected_mechanism"),
+    [
+        ("GET", "/me", "cookie", 200, "jwt_cookie"),
+        ("GET", "/me", "bearer", 200, "bearer"),
+        ("POST", "/action", "cookie", 200, "jwt_cookie"),
+        ("GET", "/cookie-only", "cookie", 200, "jwt_cookie"),
+        ("GET", "/cookie-only", "bearer", 401, None),
+        ("GET", "/bearer-only", "bearer", 200, "bearer"),
+        ("GET", "/bearer-only", "cookie", 401, None),
+        ("GET", "/me", "invalid_cookie", 401, None),
+    ],
+)
+def test_cookie_jwt_sync_hmac_and_route_policies(
+    method: str,
+    path: str,
+    mode: str,
+    expected_status: int,
+    expected_mechanism: str | None,
+) -> None:
+    """Sync HMAC JWTAuthGuard authenticates access cookies and enforces cookie-only and bearer-only route policies."""
+    token_cookies = TokenCookieConfig(
+        access_cookie_name="vtb_access",
+        refresh_cookie_name="vtb_refresh",
+        secure=False,
+        allow_insecure=True,
+    )
+    plugin = SecurityPlugin(
+        SecurityConfig(token_cookies=token_cookies),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET, issuer=_JWT_ISSUER, audience="orders-api"),
+    )
+
+    @get("/me", auth=required())
+    def get_me(ctx: TypeDependency[SecurityContext]) -> dict[str, Any]:
+        return {
+            "sub": ctx.principal.subject if ctx.principal is not None else None,
+            "mechanism": ctx.evidence[0].mechanism if ctx.evidence else None,
+            "slot": ctx.evidence[0].slot if ctx.evidence else None,
+        }
+
+    @post("/action", auth=required())
+    def post_action(ctx: TypeDependency[SecurityContext]) -> dict[str, Any]:
+        return {
+            "sub": ctx.principal.subject if ctx.principal is not None else None,
+            "mechanism": ctx.evidence[0].mechanism if ctx.evidence else None,
+        }
+
+    @get("/cookie-only", auth=required("jwt_cookie"))
+    def cookie_only(ctx: TypeDependency[SecurityContext]) -> dict[str, Any]:
+        return {
+            "sub": ctx.principal.subject if ctx.principal is not None else None,
+            "mechanism": ctx.evidence[0].mechanism if ctx.evidence else None,
+        }
+
+    @get("/bearer-only", auth=required("bearer"))
+    def bearer_only(ctx: TypeDependency[SecurityContext]) -> dict[str, Any]:
+        return {
+            "sub": ctx.principal.subject if ctx.principal is not None else None,
+            "mechanism": ctx.evidence[0].mechanism if ctx.evidence else None,
+        }
+
+    app = Vertebra(route_handlers=[get_me, post_action, cookie_only, bearer_only], plugins=[plugin])
+    valid_token = _hs256_token(_JWT_CLAIMS)
+    forged_token = _hs256_token(_JWT_CLAIMS, secret=_JWT_FORGING_SECRET)
+
+    headers: dict[str, str] = {}
+    cookies: dict[str, str] = {}
+    if mode == "cookie":
+        cookies["vtb_access"] = valid_token
+    elif mode == "bearer":
+        headers["authorization"] = f"Bearer {valid_token}"
+    elif mode == "invalid_cookie":
+        cookies["vtb_access"] = forged_token
+
+    with SyncTestClient(app) as client:
+        response = client.request(method, path, headers=headers, cookies=cookies)
+        assert response.status_code == expected_status
+        if expected_status == 200:
+            payload = response.json()
+            assert payload["sub"] == "alice"
+            assert payload["mechanism"] == expected_mechanism
+            if path == "/me" and expected_mechanism == "jwt_cookie":
+                assert payload["slot"] == "cookie"
+
+
+@pytest.mark.anyio
+async def test_cookie_jwt_async_revocation_and_jwks() -> None:
+    """Async cookie JWT verification enforces HMAC JTI revocation and verifies asymmetric JWKSVerifier cookies."""
+    token_cookies = TokenCookieConfig(
+        access_cookie_name="vtb_access",
+        refresh_cookie_name="vtb_refresh",
+        secure=False,
+        allow_insecure=True,
+    )
+    revocation_store = MemoryAccessTokenRevocationStore()
+    await revocation_store.revoke(
+        "jti-revoked",
+        subject="alice",
+        expires_at=datetime.now(UTC) + timedelta(seconds=300),
+    )
+
+    hmac_plugin = SecurityPlugin(
+        SecurityConfig(token_cookies=token_cookies, revocation_store=revocation_store),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET, issuer=_JWT_ISSUER, audience="orders-api"),
+    )
+
+    @get("/me", auth=required())
+    async def hmac_get_me(ctx: TypeDependency[SecurityContext]) -> dict[str, Any]:
+        return {
+            "sub": ctx.principal.subject if ctx.principal is not None else None,
+            "mechanism": ctx.evidence[0].mechanism if ctx.evidence else None,
+        }
+
+    @post("/me", auth=required())
+    async def hmac_post_me(ctx: TypeDependency[SecurityContext]) -> dict[str, Any]:
+        return {
+            "sub": ctx.principal.subject if ctx.principal is not None else None,
+            "mechanism": ctx.evidence[0].mechanism if ctx.evidence else None,
+        }
+
+    hmac_app = Vertebra(route_handlers=[hmac_get_me, hmac_post_me], plugins=[hmac_plugin])
+    active_token = _hs256_token({**_JWT_CLAIMS, "jti": "jti-active"})
+    revoked_token = _hs256_token({**_JWT_CLAIMS, "jti": "jti-revoked"})
+
+    async with AsyncTestClient(hmac_app) as client:
+        res_ok = await client.get("/me", cookies={"vtb_access": active_token})
+        assert res_ok.status_code == 200
+        assert res_ok.json() == {"sub": "alice", "mechanism": "jwt_cookie"}
+
+        res_post = await client.post("/me", cookies={"vtb_access": active_token})
+        assert res_post.status_code == 200
+        assert res_post.json() == {"sub": "alice", "mechanism": "jwt_cookie"}
+
+        res_revoked = await client.get("/me", cookies={"vtb_access": revoked_token})
+        assert res_revoked.status_code == 401
+
+        res_bad = await client.get("/me", cookies={"vtb_access": "not-a-jwt"})
+        assert res_bad.status_code == 401
+
+    verifier, private_key = _es256_jwks_verifier()
+    jwks_plugin = SecurityPlugin(SecurityConfig(token_cookies=token_cookies), jwks=verifier)
+
+    @get("/jwks-me", auth=required())
+    async def jwks_get_me(ctx: TypeDependency[SecurityContext]) -> dict[str, Any]:
+        return {
+            "sub": ctx.principal.subject if ctx.principal is not None else None,
+            "mechanism": ctx.evidence[0].mechanism if ctx.evidence else None,
+            "slot": ctx.evidence[0].slot if ctx.evidence else None,
+        }
+
+    @post("/jwks-me", auth=required())
+    async def jwks_post_me(ctx: TypeDependency[SecurityContext]) -> dict[str, Any]:
+        return {
+            "sub": ctx.principal.subject if ctx.principal is not None else None,
+            "mechanism": ctx.evidence[0].mechanism if ctx.evidence else None,
+        }
+
+    jwks_app = Vertebra(route_handlers=[jwks_get_me, jwks_post_me], plugins=[jwks_plugin])
+    es256_valid = _es256_token(_JWT_CLAIMS, private_key)
+    es256_other = _es256_token(_JWT_CLAIMS, ec.generate_private_key(ec.SECP256R1()))
+
+    async with AsyncTestClient(jwks_app) as client:
+        res_jwks_get = await client.get("/jwks-me", cookies={"vtb_access": es256_valid})
+        assert res_jwks_get.status_code == 200
+        assert res_jwks_get.json() == {"sub": "alice", "mechanism": "jwt_cookie", "slot": "cookie"}
+
+        res_jwks_post = await client.post("/jwks-me", cookies={"vtb_access": es256_valid})
+        assert res_jwks_post.status_code == 200
+        assert res_jwks_post.json() == {"sub": "alice", "mechanism": "jwt_cookie"}
+
+        res_jwks_invalid = await client.get("/jwks-me", cookies={"vtb_access": es256_other})
+        assert res_jwks_invalid.status_code == 401
+
+    failing_requester = StubRequester(lambda *_: HttpResponse(503, content=b"unavailable"))
+    unavailable_verifier = JWKSVerifier(
+        JWKSConfig(
+            jwks_url="https://idp.example.test/.well-known/jwks.json",
+            issuer=_JWT_ISSUER,
+            audience="orders-api",
+        ),
+        async_client=failing_requester,
+    )
+    unavailable_plugin = SecurityPlugin(
+        SecurityConfig(token_cookies=token_cookies),
+        jwks=unavailable_verifier,
+    )
+
+    @get("/jwks-fail-closed", auth=required())
+    async def jwks_fail_closed(ctx: TypeDependency[SecurityContext]) -> dict[str, Any]:
+        return {"sub": ctx.principal.subject if ctx.principal is not None else None}
+
+    unavailable_app = Vertebra(route_handlers=[jwks_fail_closed], plugins=[unavailable_plugin])
+    async with AsyncTestClient(unavailable_app) as client:
+        res_unavailable = await client.get("/jwks-fail-closed", cookies={"vtb_access": es256_valid})
+        assert res_unavailable.status_code == 503
+
+
+@pytest.mark.anyio
+async def test_cookie_jwt_direct_security_context_resolution_without_route_plan() -> None:
+    """Direct sync and async SecurityContext providers authenticate access cookies without a compiled route plan."""
+    token_cookies = TokenCookieConfig(
+        access_cookie_name="vtb_access",
+        refresh_cookie_name="vtb_refresh",
+        secure=False,
+        allow_insecure=True,
+    )
+    hmac_token = _hs256_token(_JWT_CLAIMS)
+    sync_plugin = SecurityPlugin(
+        SecurityConfig(token_cookies=token_cookies),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET, issuer=_JWT_ISSUER, audience="orders-api"),
+    )
+    sync_provider = sync_plugin._make_sync_context_provider()
+    sync_req = Request.from_parts(
+        "GET",
+        "/direct",
+        b"",
+        headers=[("cookie", f"vtb_access={hmac_token}")],
+    )
+    sync_ctx = sync_provider(sync_req)
+    assert sync_ctx.is_authenticated is True
+    assert sync_ctx.principal is not None
+    assert sync_ctx.principal.subject == "alice"
+    assert len(sync_ctx.evidence) == 1
+    assert sync_ctx.evidence[0].mechanism == "jwt_cookie"
+    assert sync_ctx.evidence[0].slot == "cookie"
+
+    bad_sync_req = Request.from_parts(
+        "GET",
+        "/direct",
+        b"",
+        headers=[("cookie", "vtb_access=invalid-token")],
+    )
+    with pytest.raises(NotAuthorizedException):
+        sync_provider(bad_sync_req)
+
+    verifier, private_key = _es256_jwks_verifier()
+    es256_token = _es256_token(_JWT_CLAIMS, private_key)
+    async_plugin = SecurityPlugin(
+        SecurityConfig(token_cookies=token_cookies),
+        jwks=verifier,
+    )
+    async_provider = async_plugin._make_async_context_provider()
+    async_req = Request.from_parts(
+        "GET",
+        "/direct",
+        b"",
+        headers=[("cookie", f"vtb_access={es256_token}")],
+    )
+    async_ctx = await async_provider(async_req)
+    assert async_ctx.is_authenticated is True
+    assert async_ctx.principal is not None
+    assert async_ctx.principal.subject == "alice"
+    assert len(async_ctx.evidence) == 1
+    assert async_ctx.evidence[0].mechanism == "jwt_cookie"
+    assert async_ctx.evidence[0].slot == "cookie"
+
+
+@pytest.mark.parametrize(
+    ("send_bearer", "send_access_cookie", "send_refresh_cookie", "send_valid_csrf", "expected_status"),
+    [
+        (False, True, False, False, 403),
+        (False, True, False, True, 200),
+        (True, False, False, False, 200),
+        (True, True, False, False, 403),
+        (True, False, True, False, 403),
+    ],
+)
+def test_cookie_jwt_csrf_enforcement_and_bearer_exemption(
+    send_bearer: bool,
+    send_access_cookie: bool,
+    send_refresh_cookie: bool,
+    send_valid_csrf: bool,
+    expected_status: int,
+) -> None:
+    """Cookie-bearing unsafe POST enforces CSRF while pure Bearer with zero security cookies stays exempt."""
+    token_cookies = TokenCookieConfig(
+        access_cookie_name="vtb_access",
+        refresh_cookie_name="vtb_refresh",
+        secure=False,
+        allow_insecure=True,
+    )
+    csrf_cfg = CsrfConfig(secret="test-token-placeholder", secure=False, allow_insecure=True)
+    plugin = SecurityPlugin(
+        SecurityConfig(
+            csrf=csrf_cfg,
+            csrf_exempt_header_credentials=True,
+            token_cookies=token_cookies,
+        ),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET, issuer=_JWT_ISSUER, audience="orders-api"),
+    )
+
+    @post("/mutate", auth=required())
+    def mutate(ctx: TypeDependency[SecurityContext]) -> dict[str, Any]:
+        return {"sub": ctx.principal.subject if ctx.principal is not None else None}
+
+    app = Vertebra(route_handlers=[mutate], plugins=[plugin])
+    valid_token = _hs256_token(_JWT_CLAIMS)
+    assert plugin.csrf_middleware is not None
+    csrf_token = plugin.csrf_middleware.generate_token()
+
+    headers: dict[str, str] = {}
+    cookies: dict[str, str] = {}
+    if send_bearer:
+        headers["authorization"] = f"Bearer {valid_token}"
+    if send_access_cookie:
+        cookies["vtb_access"] = valid_token
+    if send_refresh_cookie:
+        cookies["vtb_refresh"] = "test-token-placeholder"
+    if send_valid_csrf:
+        cookies[csrf_cfg.cookie_name] = csrf_token
+        headers[csrf_cfg.header_name] = csrf_token
+
+    with SyncTestClient(app) as client:
+        response = client.post("/mutate", headers=headers, cookies=cookies)
+        assert response.status_code == expected_status
+        if expected_status == 200:
+            assert response.json() == {"sub": "alice"}
+
+
+def test_token_cookies_standalone_flushes_set_cookies_state_key() -> None:
+    """SET_COOKIES_STATE_KEY flushes to Set-Cookie headers when only token_cookies is configured."""
+    token_cookies = TokenCookieConfig(
+        access_cookie_name="vtb_access",
+        refresh_cookie_name="vtb_refresh",
+        secure=False,
+        allow_insecure=True,
+    )
+    plugin = SecurityPlugin(SecurityConfig(token_cookies=token_cookies))
+    assert plugin.csrf_middleware is None
+    assert plugin.config.headers is None
+
+    @post("/issue")
+    def issue(request: Request) -> dict[str, str]:
+        request.state[SET_COOKIES_STATE_KEY] = [
+            token_cookies.build_access_cookie_header("test-token-placeholder", max_age=300),
+            token_cookies.build_refresh_cookie_header("test-token-placeholder", max_age=3600),
+        ]
+        return {"status": "ok"}
+
+    app = Vertebra(route_handlers=[issue], plugins=[plugin])
+    with SyncTestClient(app) as client:
+        response = client.post("/issue")
+        assert response.status_code == 200
+        set_cookies = response.get_headers("set-cookie")
+        assert len(set_cookies) == 2
+        assert any(hdr.startswith("vtb_access=test-token-placeholder;") for hdr in set_cookies)
+        assert any(hdr.startswith("vtb_refresh=test-token-placeholder;") for hdr in set_cookies)

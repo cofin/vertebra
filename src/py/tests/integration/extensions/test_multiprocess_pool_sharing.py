@@ -23,9 +23,9 @@ from vertebra.extensions.broker import (
     BrokerEngineDiscovery,
     BrokerHost,
     BrokerPlugin,
-    DbRpcOp,
-    DbRpcRequest,
-    SyncSHMBrokerTransport,
+    DBRPCOp,
+    DBRPCRequest,
+    SyncBrokerTransport,
 )
 from vertebra.extensions.broker.dbrpc import decode_dbrpc_response, encode_dbrpc_request
 from vertebra.server.platform import ZPagesRegistry
@@ -66,8 +66,8 @@ def _recv_frame(sock: socket.socket) -> bytes:
     return _recv_exact(sock, length)
 
 
-def _uds_rpc_call(rpc_socket_path: str, req: DbRpcRequest) -> Any:
-    """Send one DbRpcRequest over a UDS stream socket and decode the DbRpcResponse."""
+def _uds_rpc_call(rpc_socket_path: str, req: DBRPCRequest) -> Any:
+    """Send one DBRPCRequest over a UDS stream socket and decode the DBRPCResponse."""
     payload = encode_dbrpc_request(req)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.connect(rpc_socket_path)
@@ -83,7 +83,7 @@ class _EngineRpcServer:
         rpc_socket_path: str,
         dialect_tag: int,
         engine_pool_id: int,
-        transport: SyncSHMBrokerTransport,
+        transport: SyncBrokerTransport,
     ) -> None:
         self._rpc_socket_path = rpc_socket_path
         self._dialect_tag = dialect_tag
@@ -148,7 +148,7 @@ class _EngineRpcServer:
             threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
 
 
-def _attach_worker_transport(attach_socket_path: str, secret: bytes) -> SyncSHMBrokerTransport:
+def _attach_worker_transport(attach_socket_path: str, secret: bytes) -> SyncBrokerTransport:
     """Attach a spawned child process to the parent's broker SHM exclusively via UDS SCM_RIGHTS."""
     worker_cfg = BrokerConfig(
         role="worker",
@@ -156,7 +156,7 @@ def _attach_worker_transport(attach_socket_path: str, secret: bytes) -> SyncSHMB
         attach_secret=secret,
         acquire_timeout_ms=5000,
     )
-    return SyncSHMBrokerTransport(worker_cfg)
+    return SyncBrokerTransport(worker_cfg)
 
 
 def _worker_commit_rows(
@@ -179,9 +179,9 @@ def _worker_commit_rows(
             with transport.acquire(worker_id=pid, bind_key="shared") as lease:
                 begin_resp = _uds_rpc_call(
                     rpc_socket_path,
-                    DbRpcRequest(
+                    DBRPCRequest(
                         version=DBRPC_VERSION,
-                        op=int(DbRpcOp.BEGIN),
+                        op=int(DBRPCOp.BEGIN),
                         request_id=row_id * 10 + 1,
                         lease_slot=lease.slot_index,
                         lease_generation=lease.generation,
@@ -190,9 +190,9 @@ def _worker_commit_rows(
                 assert begin_resp.status == 0, begin_resp.error_message
                 ins_resp = _uds_rpc_call(
                     rpc_socket_path,
-                    DbRpcRequest(
+                    DBRPCRequest(
                         version=DBRPC_VERSION,
-                        op=int(DbRpcOp.EXECUTE),
+                        op=int(DBRPCOp.EXECUTE),
                         request_id=row_id * 10 + 2,
                         lease_slot=lease.slot_index,
                         lease_generation=lease.generation,
@@ -203,9 +203,9 @@ def _worker_commit_rows(
                 assert ins_resp.status == 0, ins_resp.error_message
                 commit_resp = _uds_rpc_call(
                     rpc_socket_path,
-                    DbRpcRequest(
+                    DBRPCRequest(
                         version=DBRPC_VERSION,
-                        op=int(DbRpcOp.COMMIT),
+                        op=int(DBRPCOp.COMMIT),
                         request_id=row_id * 10 + 3,
                         lease_slot=lease.slot_index,
                         lease_generation=lease.generation,
@@ -230,9 +230,9 @@ def _worker_hold_uncommitted_and_pause(
     lease = transport.acquire(worker_id=pid, bind_key="shared")
     begin_resp = _uds_rpc_call(
         rpc_socket_path,
-        DbRpcRequest(
+        DBRPCRequest(
             version=DBRPC_VERSION,
-            op=int(DbRpcOp.BEGIN),
+            op=int(DBRPCOp.BEGIN),
             request_id=1,
             lease_slot=lease.slot_index,
             lease_generation=lease.generation,
@@ -241,9 +241,9 @@ def _worker_hold_uncommitted_and_pause(
     assert begin_resp.status == 0, begin_resp.error_message
     ins_resp = _uds_rpc_call(
         rpc_socket_path,
-        DbRpcRequest(
+        DBRPCRequest(
             version=DBRPC_VERSION,
-            op=int(DbRpcOp.EXECUTE),
+            op=int(DBRPCOp.EXECUTE),
             request_id=2,
             lease_slot=lease.slot_index,
             lease_generation=lease.generation,
@@ -337,7 +337,7 @@ def _start_host_with_plugin(
     zpages = ZPagesRegistry("multiprocess-broker-test")
     recorder = DbPoolRecorder()
     plugin = BrokerPlugin(config=cfg, zpages=zpages, otel_recorder=recorder, name="shared")
-    assert isinstance(plugin.transport, SyncSHMBrokerTransport)
+    assert isinstance(plugin.transport, SyncBrokerTransport)
     plugin.transport.register_partition("shared", pool_size=pool_size, max_overflow=max_overflow)
     host = BrokerHost(cfg, socket_path=attach_sock, secret=secret, transport=plugin.transport)
     host.start()
@@ -374,9 +374,9 @@ def test_multiprocess_duckdb_pool_sharing_sigkill_rollback_and_eviction(tmp_path
                     _DIALECT_DUCKDB,
                     pool_id,
                     encode_dbrpc_request(
-                        DbRpcRequest(
+                        DBRPCRequest(
                             version=DBRPC_VERSION,
-                            op=int(DbRpcOp.EXECUTE),
+                            op=int(DBRPCOp.EXECUTE),
                             request_id=1,
                             lease_slot=0,
                             lease_generation=0,
@@ -415,9 +415,9 @@ def test_multiprocess_duckdb_pool_sharing_sigkill_rollback_and_eviction(tmp_path
 
             count_resp = _uds_rpc_call(
                 rpc_sock,
-                DbRpcRequest(
+                DBRPCRequest(
                     version=DBRPC_VERSION,
-                    op=int(DbRpcOp.EXECUTE),
+                    op=int(DBRPCOp.EXECUTE),
                     request_id=9001,
                     lease_slot=0,
                     lease_generation=0,
@@ -462,9 +462,9 @@ def test_multiprocess_duckdb_pool_sharing_sigkill_rollback_and_eviction(tmp_path
 
             post_crash_resp = _uds_rpc_call(
                 rpc_sock,
-                DbRpcRequest(
+                DBRPCRequest(
                     version=DBRPC_VERSION,
-                    op=int(DbRpcOp.EXECUTE),
+                    op=int(DBRPCOp.EXECUTE),
                     request_id=9002,
                     lease_slot=0,
                     lease_generation=0,

@@ -180,11 +180,6 @@ impl BinaryWriter {
         self.write_i32(count);
     }
 
-    /// Write a set header `(element_type, len)`.
-    pub fn write_set_begin(&mut self, elem: TType, len: usize) {
-        self.write_list_begin(elem, len);
-    }
-
     /// Write a map header `(key_type, val_type, len)`.
     pub fn write_map_begin(&mut self, key: TType, val: TType, len: usize) {
         let count = i32::try_from(len).expect("Thrift map length fits in i32");
@@ -336,14 +331,6 @@ impl<'a> BinaryReader<'a> {
         let elem = TType::try_from(self.read_exact(1)?[0])?;
         let raw_len = self.read_i32()?;
         let len = self.validate_length(raw_len, "list")?;
-        Ok((elem, len))
-    }
-
-    /// Read a bounded set header `(element_type, len)`.
-    pub fn read_set_begin(&mut self) -> Result<(TType, usize), DatabricksError> {
-        let elem = TType::try_from(self.read_exact(1)?[0])?;
-        let raw_len = self.read_i32()?;
-        let len = self.validate_length(raw_len, "set")?;
         Ok((elem, len))
     }
 

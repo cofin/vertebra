@@ -31,7 +31,6 @@ __all__ = (
     "UVLOOP_INSTALLED",
     "AttrsInstance",
     "BaseModel",
-    "BaseModelStub",
     "BaseStruct",
     "CamelizedBaseStruct",
     "DataclassProtocol",
@@ -186,7 +185,7 @@ class DataclassProtocol(Protocol):
     __dataclass_fields__: ClassVar[dict[str, Any]]
 
 
-class BaseModelStub:
+class _FallbackBaseModel:
     """Placeholder implementation for Pydantic BaseModel."""
 
     model_fields: ClassVar[dict[str, Any]] = {}
@@ -305,7 +304,7 @@ if TYPE_CHECKING:
     class FrozenCamelizedStruct(FrozenBaseStruct, rename="camel", frozen=True):
         """Immutable GC-free base struct with camelCase wire field names."""
 
-    BaseModel: Any = BaseModelStub
+    BaseModel = _FallbackBaseModel
     AttrsInstance: Any = Any
     attrs_asdict: Callable[..., Any] = attrs_asdict_stub
     attrs_has: Callable[[Any], bool] = _attrs_has_stub
@@ -351,7 +350,7 @@ def __getattr__(name: str) -> Any:
         return globals()[name]
 
     if name == "BaseModel":
-        resolved: Any = BaseModelStub
+        resolved: Any = _FallbackBaseModel
         if PYDANTIC_INSTALLED:
             with contextlib.suppress(ImportError):
                 from pydantic import BaseModel as _RealBaseModel

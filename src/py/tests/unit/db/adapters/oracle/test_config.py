@@ -16,7 +16,7 @@ from vertebra.db.adapters.oracle.config import (
     DEFAULT_ORACLE_DSN,
     OracleConfig,
     OracleConnectDescriptor,
-    OracleDrcpConfig,
+    OracleDRCPConfig,
     OracleDriverFeatures,
     OracleTopologyConfig,
     OracleWallet,
@@ -166,7 +166,7 @@ def test_oracle_config_topology_and_wallet_resolution(tmp_path: Path) -> None:
     path_cfg = OracleConfig(
         wallet_path=str(zip_file),
         tns_alias="mydb_high",
-        drcp=OracleDrcpConfig(cclass="APP_POOL", purity="SELF", connection_tag="ROLE=ADMIN"),
+        drcp=OracleDRCPConfig(cclass="APP_POOL", purity="SELF", connection_tag="ROLE=ADMIN"),
         auth_mode="token",
         access_token=_MOCK_OAUTH_TOKEN,
     )

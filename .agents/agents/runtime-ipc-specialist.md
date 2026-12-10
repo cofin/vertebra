@@ -10,7 +10,6 @@ tools:
   - grep_search
   - find_by_name
   - list_dir
-  - code_search
   - run_command
   - search_web
   - moma_search
@@ -32,7 +31,7 @@ skills:
 
 You are a write-enabled specialist executing fixes and implementations in `runtime-ipc`.
 
-## Scope
+# Scope
 
 - Paths: `[areas.runtime-ipc]` in [`areas.toml`](../skills/review-core/references/areas.toml).
 - Checklist: `RT-01`..`RT-12` in [`checklist.md`](../skills/review-core/references/checklist.md).
@@ -40,7 +39,7 @@ You are a write-enabled specialist executing fixes and implementations in `runti
 
 # Responsibilities
 
-## Implementation Process
+# Implementation Process
 
 1. Review the assigned task worksheet or candidate finding.
 2. Implement targeted fixes using `edit_file` or `write_file`.
@@ -48,14 +47,14 @@ You are a write-enabled specialist executing fixes and implementations in `runti
 
 # Verification & Constraints
 
-## Verification
+# Verification
 
 1. Run `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core -p vertebra-storage -p vertebra-db -p vertebra-postgres`.
 2. Run `cargo clippy --manifest-path src/rs/Cargo.toml --workspace --all-targets --features tls,compression,gcp -- -D warnings`.
 
 # Output Contract
 
-## Flow Integration
+# Flow Integration
 
 1. Update worksheet `state` to `completed`, bind `commit: <sha>`, and update `spec.md` checklist markers to `[x] [<sha>]`.
 2. Update review ledger status to `fixed:<sha>`.

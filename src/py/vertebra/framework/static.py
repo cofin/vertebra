@@ -1,0 +1,959 @@
+"""Native static file and SPA serving plugins with Rust offload emission and Python fallback."""
+
+from __future__ import annotations
+
+import html
+import mimetypes
+import re
+import urllib.parse
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import msgspec
+
+from vertebra._vertebra import Headers, Request, Response
+from vertebra.build._assets import (
+    AssetManifest,
+    EarlyHintsSpec,
+    is_fingerprinted_asset,
+    is_protected_build_metadata_path,
+)
+from vertebra.framework._exceptions import NotFoundException
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework._router import Route
+from vertebra.server._offload import StaticMountOffloadSpec, is_rust_offload_active
+
+if TYPE_CHECKING:
+    from vertebra.framework._app import Vertebra
+    from vertebra.framework._config import AppConfig
+    from vertebra.framework.middleware._types import NextHandler
+
+__all__ = (
+    "SPAConfig",
+    "SPAPlugin",
+    "StaticFilesConfig",
+    "StaticFilesPlugin",
+)
+
+_ROOT_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9:._-]*")
+
+_SIDECARS: tuple[tuple[str, str], ...] = (
+    (".zst", "zstd"),
+    (".br", "br"),
+    (".gz", "gzip"),
+)
+
+_MIME_OVERRIDES: dict[str, str] = {
+    ".wasm": "application/wasm",
+    ".js": "application/javascript",
+    ".mjs": "application/javascript",
+    ".css": "text/css",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".json": "application/json",
+    ".map": "application/json",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+    ".ico": "image/x-icon",
+}
+
+
+class _BlockedStaticPath(Exception):
+    """Raised when a static path request violates traversal, symlink, or protected metadata rules."""
+
+
+def _normalize_url_prefix(raw: str, *, field_name: str, owner: str = "StaticFilesConfig") -> str:
+    """Validate and normalize a URL prefix to ``/`` or ``/<segments>`` without trailing slash."""
+    if not raw or any(ch.isspace() for ch in raw):
+        msg = f"{owner} {field_name} must be a non-empty URL path without whitespace, got {raw!r}"
+        raise ValueError(msg)
+    if "//" in raw or ".." in raw or "?" in raw or "#" in raw or "\x00" in raw:
+        msg = f"{owner} {field_name} contains disallowed characters or segments: {raw!r}"
+        raise ValueError(msg)
+    stripped = raw.strip("/")
+    return f"/{stripped}" if stripped else "/"
+
+
+def _validate_index_file(index_file: str) -> str:
+    """Validate that an SPA ``index_file`` is a clean relative path without traversal or NUL bytes."""
+    if not index_file or index_file.strip() != index_file:
+        msg = f"SPAConfig index_file must be a non-empty relative filename without surrounding whitespace, got {index_file!r}"
+        raise ValueError(msg)
+    if (
+        index_file.startswith("/")
+        or index_file.endswith("/")
+        or "\\" in index_file
+        or "\x00" in index_file
+        or "//" in index_file
+        or "?" in index_file
+        or "#" in index_file
+    ):
+        msg = f"SPAConfig index_file must be a clean relative filename without leading slash, backslash, or NUL: {index_file!r}"
+        raise ValueError(msg)
+    for segment in index_file.split("/"):
+        if not segment or segment in (".", "..") or ":" in segment:
+            msg = f"SPAConfig index_file contains disallowed path segment: {index_file!r}"
+            raise ValueError(msg)
+    return index_file
+
+
+class StaticFilesConfig(msgspec.Struct, frozen=True, kw_only=True):
+    """Immutable configuration for native static file serving and Rust offload."""
+
+    path: str = "/static"
+    directories: tuple[Path | str, ...] = ()
+    html_mode: bool = False
+    send_as_attachment: bool = False
+    follow_symlinks: bool = False
+    headers: dict[str, str] = msgspec.field(default_factory=dict)
+    exclude_prefixes: tuple[str, ...] = ()
+    precompressed: bool = True
+    immutable_max_age: int = 31_536_000
+    default_max_age: int = 0
+
+    def __post_init__(self) -> None:
+        """Validate path prefixes, coerce directories, and enforce cache duration bounds."""
+        normalized_path = _normalize_url_prefix(self.path, field_name="path")
+        msgspec.structs.force_setattr(self, "path", normalized_path)
+
+        raw_dirs: Any = self.directories
+        if isinstance(raw_dirs, (str, Path)):
+            msg = "StaticFilesConfig directories must be a sequence of directory paths, not a single path"
+            raise TypeError(msg)
+        coerced_dirs = tuple(Path(directory) for directory in raw_dirs)
+        if not coerced_dirs:
+            msg = "StaticFilesConfig directories must contain at least one directory"
+            raise ValueError(msg)
+        msgspec.structs.force_setattr(self, "directories", coerced_dirs)
+
+        raw_excludes: Any = self.exclude_prefixes
+        if isinstance(raw_excludes, str):
+            msg = "StaticFilesConfig exclude_prefixes must be a sequence of path prefixes, not a single string"
+            raise TypeError(msg)
+        normalized_excludes = tuple(
+            _normalize_url_prefix(prefix, field_name="exclude_prefixes") for prefix in raw_excludes
+        )
+        msgspec.structs.force_setattr(self, "exclude_prefixes", normalized_excludes)
+
+        if self.immutable_max_age < 0:
+            msg = "StaticFilesConfig immutable_max_age must be >= 0"
+            raise ValueError(msg)
+        if self.default_max_age < 0:
+            msg = "StaticFilesConfig default_max_age must be >= 0"
+            raise ValueError(msg)
+
+    def to_offload_spec(self) -> StaticMountOffloadSpec:
+        """Convert this configuration into a framework-neutral Rust static mount offload spec."""
+        return StaticMountOffloadSpec(
+            path_prefix=self.path,
+            directories=tuple(str(Path(d).resolve()) for d in self.directories),
+            html_mode=self.html_mode,
+            send_as_attachment=self.send_as_attachment,
+            headers=dict(self.headers),
+            follow_symlinks=self.follow_symlinks,
+            exclude_prefixes=self.exclude_prefixes,
+            precompressed=self.precompressed,
+            immutable_max_age=self.immutable_max_age,
+            default_max_age=self.default_max_age,
+        )
+
+
+def _match_prefix(req_path: str, prefix: str) -> str | None:
+    """Match ``req_path`` against ``prefix`` at a segment boundary and return the relative path."""
+    if not req_path.startswith("/"):
+        return None
+    if prefix == "/":
+        return req_path[1:]
+    if req_path == prefix:
+        return ""
+    if req_path.startswith(f"{prefix}/"):
+        return req_path[len(prefix) + 1 :]
+    return None
+
+
+def _is_excluded(req_path: str, exclude_prefixes: tuple[str, ...]) -> bool:
+    """Return True when ``req_path`` matches any exclusion prefix at a segment boundary."""
+    return any(_match_prefix(req_path, prefix) is not None for prefix in exclude_prefixes)
+
+
+def _canonical_static_path(prefix: str, normalized_rel: str) -> str:
+    """Build the canonical decoded URL path from a mount prefix and validated relative path."""
+    if not normalized_rel:
+        return prefix
+    if prefix == "/":
+        return f"/{normalized_rel}"
+    return f"{prefix}/{normalized_rel}"
+
+
+def _validate_and_decode_rel_path(raw_rel_path: str) -> str:
+    """Validate both raw and percent-decoded relative static paths before filesystem resolution."""
+    if "\x00" in raw_rel_path or "\\" in raw_rel_path:
+        raise _BlockedStaticPath(raw_rel_path)
+    raw_lower = raw_rel_path.lower()
+    if "%00" in raw_lower or "%2f" in raw_lower or "%5c" in raw_lower:
+        raise _BlockedStaticPath(raw_rel_path)
+    if is_protected_build_metadata_path(raw_rel_path):
+        raise _BlockedStaticPath(raw_rel_path)
+
+    decoded = urllib.parse.unquote(raw_rel_path)
+    if "\x00" in decoded or "\\" in decoded:
+        raise _BlockedStaticPath(raw_rel_path)
+    cleaned = decoded.strip("/")
+    if not cleaned:
+        return ""
+    if len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":":
+        raise _BlockedStaticPath(raw_rel_path)
+    for segment in cleaned.split("/"):
+        if not segment or segment in (".", "..") or ":" in segment:
+            raise _BlockedStaticPath(raw_rel_path)
+    if is_protected_build_metadata_path(cleaned):
+        raise _BlockedStaticPath(raw_rel_path)
+    return cleaned
+
+
+def _is_target_protected_metadata(real_path: Path, canonical_root: Path) -> bool:
+    """Return True when a resolved filesystem path points to protected build metadata."""
+    try:
+        rel = real_path.relative_to(canonical_root).as_posix()
+    except ValueError:
+        if any(part.lower() == ".vertebra" for part in real_path.parts):
+            return True
+        if is_protected_build_metadata_path(real_path.name):
+            return True
+        parent_name = real_path.parent.name
+        if parent_name and ":" not in parent_name:
+            return is_protected_build_metadata_path(f"{parent_name}/{real_path.name}")
+        return False
+    return is_protected_build_metadata_path(rel)
+
+
+def _resolve_safe_file(
+    directories: tuple[Path, ...],
+    rel_path: str,
+    *,
+    follow_symlinks: bool,
+) -> tuple[Path, Path, str, Path] | None:
+    """Resolve a validated relative path against configured directories with symlink confinement."""
+    normalized_rel = _validate_and_decode_rel_path(rel_path)
+    if not normalized_rel:
+        return None
+    for directory in directories:
+        canonical_root = directory.resolve()
+        logical_path = canonical_root / normalized_rel
+        try:
+            real_path = logical_path.resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise _BlockedStaticPath(rel_path) from exc
+        if not follow_symlinks and not real_path.is_relative_to(canonical_root):
+            raise _BlockedStaticPath(rel_path)
+        if _is_target_protected_metadata(real_path, canonical_root):
+            raise _BlockedStaticPath(rel_path)
+        if real_path.is_file():
+            return logical_path, real_path, normalized_rel, canonical_root
+    return None
+
+
+def _accepts_encoding(accept_encoding: str | None, target: str) -> bool:
+    """Return True when an Accept-Encoding header allows ``target`` with a positive q-value."""
+    if not accept_encoding:
+        return False
+    target_lower = target.lower()
+    for raw_item in accept_encoding.split(","):
+        segments = raw_item.strip().split(";")
+        token = segments[0].strip().lower()
+        if token != target_lower:
+            continue
+        allowed = True
+        for param in segments[1:]:
+            trimmed = param.strip()
+            if len(trimmed) >= 2 and trimmed[0] in ("q", "Q") and trimmed[1] == "=":
+                try:
+                    q_value = float(trimmed[2:].strip())
+                except ValueError:
+                    allowed = False
+                    break
+                if q_value <= 0.0:
+                    allowed = False
+                    break
+        if allowed:
+            return True
+    return False
+
+
+def _validate_sidecar_candidate(
+    candidate: Path,
+    canonical_root: Path,
+    *,
+    follow_symlinks: bool,
+) -> Path | None:
+    """Resolve and verify symlink confinement and protected metadata rules for a sidecar file."""
+    if not candidate.exists() and not candidate.is_symlink():
+        return None
+    try:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+    if not follow_symlinks and not resolved.is_relative_to(canonical_root):
+        return None
+    if _is_target_protected_metadata(resolved, canonical_root):
+        return None
+    if resolved.is_file():
+        return resolved
+    return None
+
+
+def _negotiate_sidecar(
+    real_path: Path,
+    logical_path: Path,
+    canonical_root: Path,
+    accept_encoding: str | None,
+    *,
+    follow_symlinks: bool = False,
+) -> tuple[Path, str] | None:
+    """Select the highest-priority accepted precompressed sidecar (zstd > br > gzip)."""
+    if not accept_encoding:
+        return None
+    for suffix, encoding in _SIDECARS:
+        if not _accepts_encoding(accept_encoding, encoding):
+            continue
+        logical_candidate = Path(f"{logical_path}{suffix}")
+        verified = _validate_sidecar_candidate(
+            logical_candidate,
+            canonical_root,
+            follow_symlinks=follow_symlinks,
+        )
+        if verified is not None:
+            return verified, encoding
+        if follow_symlinks and real_path != logical_path:
+            real_candidate = Path(f"{real_path}{suffix}")
+            verified_real = _validate_sidecar_candidate(
+                real_candidate,
+                canonical_root,
+                follow_symlinks=True,
+            )
+            if verified_real is not None:
+                return verified_real, encoding
+    return None
+
+
+def _mime_type_for(path: Path) -> str:
+    """Return the HTTP Content-Type header value for a static asset file."""
+    override = _MIME_OVERRIDES.get(path.suffix.lower())
+    if override is not None:
+        return override
+    guessed, _ = mimetypes.guess_type(path.name)
+    return guessed or "application/octet-stream"
+
+
+def _normalize_etag(tag: str) -> str:
+    """Strip weak ETag prefix and surrounding quotes for weak comparison."""
+    cleaned = tag.strip()
+    if cleaned.startswith(("W/", "w/")):
+        cleaned = cleaned[2:].strip()
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        cleaned = cleaned[1:-1]
+    return cleaned
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    """Return True when ``if_none_match`` weak-matches ``etag``."""
+    target = _normalize_etag(etag)
+    if not target:
+        return False
+    for candidate in if_none_match.split(","):
+        token = candidate.strip()
+        if token == "*":
+            return True
+        if _normalize_etag(token) == target:
+            return True
+    return False
+
+
+def _append_vary_token(existing: str | None, token: str) -> str:
+    """Merge ``token`` into a comma-separated HTTP Vary header without duplicates."""
+    if not existing:
+        return token
+    parts = [part.strip() for part in existing.split(",") if part.strip()]
+    lowered = {part.lower() for part in parts}
+    if "*" in lowered or token.lower() in lowered:
+        return existing
+    return ", ".join([*parts, token])
+
+
+def _not_found_response(request_id: int) -> Response:
+    """Return a fail-closed 404 Not Found response."""
+    return Response(404, b"Not Found", [("content-type", "text/plain; charset=utf-8")], request_id)
+
+
+def _build_file_response(
+    request: Request,
+    logical_path: Path,
+    real_path: Path,
+    rel_path: str,
+    *,
+    config: StaticFilesConfig | SPAConfig,
+    canonical_root: Path,
+    allow_immutable: bool = True,
+) -> Response:
+    """Build a 200 or 304 HTTP response for a resolved static asset."""
+    content_type = _mime_type_for(logical_path)
+    served_path = real_path
+    content_encoding: str | None = None
+
+    if config.precompressed:
+        sidecar = _negotiate_sidecar(
+            real_path,
+            logical_path,
+            canonical_root,
+            request.headers.get("accept-encoding"),
+            follow_symlinks=config.follow_symlinks,
+        )
+        if sidecar is not None:
+            served_path, content_encoding = sidecar
+
+    try:
+        stat_result = served_path.stat()
+    except OSError:
+        return _not_found_response(request.request_id)
+
+    mtime_secs = max(0, int(stat_result.st_mtime))
+    if content_encoding is not None:
+        etag = f'W/"{stat_result.st_size:x}-{mtime_secs:x}-{content_encoding}"'
+    else:
+        etag = f'W/"{stat_result.st_size:x}-{mtime_secs:x}"'
+
+    if allow_immutable and is_fingerprinted_asset(rel_path):
+        cache_control = f"public, max-age={config.immutable_max_age}, immutable"
+    elif config.default_max_age > 0:
+        cache_control = f"public, max-age={config.default_max_age}"
+    else:
+        cache_control = "public, max-age=0, must-revalidate"
+
+    header_map: dict[str, str] = {
+        "content-type": content_type,
+        "etag": etag,
+        "cache-control": cache_control,
+    }
+    if config.precompressed:
+        header_map["vary"] = "Accept-Encoding"
+    if content_encoding is not None:
+        header_map["content-encoding"] = content_encoding
+    if isinstance(config, StaticFilesConfig) and config.send_as_attachment:
+        safe_name = logical_path.name.replace("\\", "_").replace('"', "_")
+        header_map["content-disposition"] = f'attachment; filename="{safe_name}"'
+
+    for raw_name, raw_value in config.headers.items():
+        lower_name = raw_name.strip().lower()
+        if not lower_name:
+            continue
+        if lower_name == "vary" and config.precompressed:
+            header_map["vary"] = _append_vary_token(raw_value, "Accept-Encoding")
+        else:
+            header_map[lower_name] = raw_value
+
+    if_none_match = request.headers.get("if-none-match")
+    if if_none_match is not None and _etag_matches(if_none_match, etag):
+        return Response(304, b"", list(header_map.items()), request.request_id)
+
+    if request.method.upper() == "HEAD":
+        header_map["content-length"] = str(stat_result.st_size)
+        return Response(200, b"", list(header_map.items()), request.request_id)
+
+    try:
+        body = served_path.read_bytes()
+    except OSError:
+        return _not_found_response(request.request_id)
+    header_map["content-length"] = str(len(body))
+    return Response(200, body, list(header_map.items()), request.request_id)
+
+
+class _StaticFilesMiddleware:
+    """Python fallback static file middleware bypassed automatically when Rust offload is active."""
+
+    __slots__ = ("_config", "_directories")
+
+    def __init__(self, config: StaticFilesConfig) -> None:
+        """Bind a validated ``StaticFilesConfig`` and cache coerced directory paths."""
+        self._config = config
+        self._directories: tuple[Path, ...] = tuple(Path(d) for d in config.directories)
+
+    async def __call__(self, request: Request, call_next: NextHandler) -> Response:
+        """Serve matching static files or delegate non-matching requests to ``call_next``."""
+        if is_rust_offload_active():
+            return await call_next(request)
+        if request.method.upper() not in ("GET", "HEAD"):
+            return await call_next(request)
+        req_path = request.path.split("?", 1)[0]
+        raw_rel = _match_prefix(req_path, self._config.path)
+        if raw_rel is None or _is_excluded(req_path, self._config.exclude_prefixes):
+            return await call_next(request)
+
+        try:
+            normalized_rel = _validate_and_decode_rel_path(raw_rel)
+        except _BlockedStaticPath:
+            return _not_found_response(request.request_id)
+
+        canonical_path = _canonical_static_path(self._config.path, normalized_rel)
+        if _is_excluded(canonical_path, self._config.exclude_prefixes):
+            return await call_next(request)
+
+        try:
+            resolved = _resolve_safe_file(
+                self._directories,
+                raw_rel,
+                follow_symlinks=self._config.follow_symlinks,
+            )
+            if resolved is None and self._config.html_mode:
+                index_rel = f"{normalized_rel}/index.html" if normalized_rel else "index.html"
+                resolved = _resolve_safe_file(
+                    self._directories,
+                    index_rel,
+                    follow_symlinks=self._config.follow_symlinks,
+                )
+        except _BlockedStaticPath:
+            return _not_found_response(request.request_id)
+
+        if resolved is None:
+            return await call_next(request)
+
+        logical_path, real_path, resolved_rel, canonical_root = resolved
+        return _build_file_response(
+            request,
+            logical_path,
+            real_path,
+            resolved_rel,
+            config=self._config,
+            canonical_root=canonical_root,
+        )
+
+
+class StaticFilesPlugin(InitPlugin):
+    """Native Vertebra plugin serving static files via Rust offload or Python fallback middleware."""
+
+    __slots__ = ("_config",)
+
+    def __init__(self, config: StaticFilesConfig) -> None:
+        """Initialize the plugin with a validated ``StaticFilesConfig``."""
+        self._config = config
+
+    @property
+    def config(self) -> StaticFilesConfig:
+        """Return the immutable static files configuration."""
+        return self._config
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register the Rust static mount spec and Python fallback middleware without adding routes."""
+        app_config.static_mounts.append(self._config.to_offload_spec())
+        app_config.middleware.append(_StaticFilesMiddleware(self._config))
+        return app_config
+
+
+class SPAConfig(msgspec.Struct, frozen=True, kw_only=True):
+    """Immutable configuration for native Single Page Application serving and Rust offload."""
+
+    directory: Path | str
+    path: str = "/"
+    index_file: str = "index.html"
+    exclude_prefixes: tuple[str, ...] = ()
+    follow_symlinks: bool = False
+    headers: dict[str, str] = msgspec.field(default_factory=dict)
+    precompressed: bool = True
+    immutable_max_age: int = 31_536_000
+    default_max_age: int = 0
+    manifest: AssetManifest | Path | str | None = None
+    entry: str | None = None
+    asset_url: str | None = None
+    title: str = "Vertebra"
+    root_id: str = "app"
+    csp_nonce: str | Callable[[Request], str | None] | None = None
+    emit_early_hints: bool = True
+    preload_dynamic: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate path prefixes, index file, root id, cache durations, and coerce directory."""
+        msgspec.structs.force_setattr(self, "directory", Path(self.directory))
+        normalized_path = _normalize_url_prefix(self.path, field_name="path", owner="SPAConfig")
+        msgspec.structs.force_setattr(self, "path", normalized_path)
+        _validate_index_file(self.index_file)
+
+        raw_excludes: Any = self.exclude_prefixes
+        if isinstance(raw_excludes, str):
+            msg = "SPAConfig exclude_prefixes must be a sequence of path prefixes, not a single string"
+            raise TypeError(msg)
+        normalized_excludes = tuple(
+            _normalize_url_prefix(prefix, field_name="exclude_prefixes", owner="SPAConfig") for prefix in raw_excludes
+        )
+        msgspec.structs.force_setattr(self, "exclude_prefixes", normalized_excludes)
+
+        if self.immutable_max_age < 0:
+            msg = "SPAConfig immutable_max_age must be >= 0"
+            raise ValueError(msg)
+        if self.default_max_age < 0:
+            msg = "SPAConfig default_max_age must be >= 0"
+            raise ValueError(msg)
+        if not _ROOT_ID_RE.fullmatch(self.root_id):
+            msg = f"SPAConfig root_id must match ^[A-Za-z][A-Za-z0-9:._-]*$, got {self.root_id!r}"
+            raise ValueError(msg)
+
+    def to_offload_spec(self) -> StaticMountOffloadSpec:
+        """Convert this SPA configuration into a Rust static mount offload spec."""
+        offloads_html = self.manifest is None and self.index_file == "index.html"
+        effective_exclude = self.exclude_prefixes
+        if self.manifest is not None:
+            index_exclude = f"/{self.index_file}" if self.path == "/" else f"{self.path}/{self.index_file}"
+            if index_exclude not in effective_exclude:
+                effective_exclude = (*effective_exclude, index_exclude)
+        return StaticMountOffloadSpec(
+            path_prefix=self.path,
+            directories=(str(Path(self.directory).resolve()),),
+            html_mode=offloads_html,
+            send_as_attachment=False,
+            headers=dict(self.headers),
+            follow_symlinks=self.follow_symlinks,
+            exclude_prefixes=effective_exclude,
+            precompressed=self.precompressed,
+            immutable_max_age=self.immutable_max_age,
+            default_max_age=self.default_max_age,
+        )
+
+
+def _header_values(headers: Mapping[str, str] | Headers, name: str) -> list[str]:
+    """Return all header values matching ``name`` case-insensitively."""
+    if isinstance(headers, Headers):
+        return headers.get_all(name)
+    target = name.lower()
+    return [value for key, value in headers.items() if key.lower() == target]
+
+
+def _accepts_spa_fallback(cleaned_rel: str, headers: Mapping[str, str] | Headers) -> bool:
+    """Return True when a request path and headers qualify for HTML SPA fallback, matching Rust ingress."""
+    trimmed = cleaned_rel.strip("/")
+    if not trimmed:
+        return True
+    last_segment = trimmed.rsplit("/", 1)[-1]
+    if "." in last_segment:
+        return False
+    sec_fetch_values = _header_values(headers, "sec-fetch-dest")
+    if sec_fetch_values:
+        return sec_fetch_values[0].strip().lower() in {"document", "frame", "iframe"}
+    for accept_value in _header_values(headers, "accept"):
+        for media_range in accept_value.split(","):
+            segments = media_range.split(";")
+            if segments[0].strip().lower() != "text/html":
+                continue
+            rejected = False
+            for param in segments[1:]:
+                trimmed_param = param.strip()
+                if len(trimmed_param) >= 2 and trimmed_param[0] in ("q", "Q") and trimmed_param[1] == "=":
+                    try:
+                        q_value = float(trimmed_param[2:].strip())
+                    except ValueError:
+                        continue
+                    if q_value <= 0.0:
+                        rejected = True
+                        break
+            if not rejected:
+                return True
+    return False
+
+
+class _SPAMiddleware:
+    """Python fallback SPA middleware bypassed automatically when Rust offload is active."""
+
+    __slots__ = ("_config", "_directories", "_manifest", "_mounts", "_offloads_html")
+
+    def __init__(self, plugin: SPAPlugin) -> None:
+        """Bind an initialized ``SPAPlugin`` for Python fallback serving."""
+        self._mounts: Sequence[tuple[str, Any, str]] | None = None
+        self._config = plugin.config
+        self._manifest = plugin.manifest
+        self._offloads_html = self._manifest is None and self._config.index_file == "index.html"
+        self._directories: tuple[Path, ...] = (Path(self._config.directory),)
+
+    def bind_app(self, app: Vertebra) -> None:
+        """Bind the owning ``Vertebra`` application's live mount registry for mount-prefix detection."""
+        self._mounts = app._mounts
+
+    def _matches_registered_mount(self, request: Request, req_path: str, canonical_path: str) -> bool:
+        """Return True when ``req_path`` or ``canonical_path`` falls under any registered app mount."""
+        mounts: Sequence[tuple[str, Any, str]] = (
+            self._mounts if self._mounts is not None else getattr(getattr(request, "app", None), "mounts", ())
+        )
+        for raw_prefix, _, _ in mounts:
+            stripped = str(raw_prefix).strip("/")
+            mount_prefix = f"/{stripped}" if stripped else "/"
+            if _match_prefix(req_path, mount_prefix) is not None or (
+                canonical_path != req_path and _match_prefix(canonical_path, mount_prefix) is not None
+            ):
+                return True
+        return False
+
+    async def __call__(self, request: Request, call_next: NextHandler) -> Response:
+        """Serve matching SPA static assets and disk SPA HTML fallback when Rust offload is inactive."""
+        if is_rust_offload_active():
+            return await call_next(request)
+        if request.method.upper() not in ("GET", "HEAD"):
+            return await call_next(request)
+        req_path = request.path.split("?", 1)[0]
+        raw_rel = _match_prefix(req_path, self._config.path)
+        if raw_rel is None or _is_excluded(req_path, self._config.exclude_prefixes):
+            return await call_next(request)
+
+        try:
+            cleaned = _validate_and_decode_rel_path(raw_rel)
+        except _BlockedStaticPath:
+            return _not_found_response(request.request_id)
+
+        canonical_path = _canonical_static_path(self._config.path, cleaned)
+        if _is_excluded(canonical_path, self._config.exclude_prefixes):
+            return await call_next(request)
+
+        try:
+            if cleaned and not (self._manifest is not None and cleaned == self._config.index_file):
+                resolved = _resolve_safe_file(
+                    self._directories,
+                    raw_rel,
+                    follow_symlinks=self._config.follow_symlinks,
+                )
+            else:
+                resolved = None
+        except _BlockedStaticPath:
+            return _not_found_response(request.request_id)
+
+        if resolved is not None:
+            logical_path, real_path, resolved_rel, canonical_root = resolved
+            return _build_file_response(
+                request,
+                logical_path,
+                real_path,
+                resolved_rel,
+                config=self._config,
+                canonical_root=canonical_root,
+            )
+
+        response = await call_next(request)
+        if not self._offloads_html:
+            return response
+        if (
+            response.status != 404
+            or request.handler_id != 0
+            or bool(request.state.get("_vertebra_mount_matched", False))
+            or self._matches_registered_mount(request, req_path, canonical_path)
+            or not _accepts_spa_fallback(cleaned, request.headers)
+        ):
+            return response
+
+        try:
+            index_resolved = _resolve_safe_file(
+                self._directories,
+                self._config.index_file,
+                follow_symlinks=self._config.follow_symlinks,
+            )
+        except _BlockedStaticPath:
+            return _not_found_response(request.request_id)
+
+        if index_resolved is None:
+            return response
+        logical_path, real_path, resolved_rel, canonical_root = index_resolved
+        return _build_file_response(
+            request,
+            logical_path,
+            real_path,
+            resolved_rel,
+            config=self._config,
+            canonical_root=canonical_root,
+            allow_immutable=False,
+        )
+
+
+class SPAPlugin(InitPlugin):
+    """Native Vertebra plugin serving Single Page Applications with optional AssetManifest shells."""
+
+    __slots__ = ("_config", "_manifest", "_offloads_html", "_resolved_entry")
+
+    def __init__(self, config: SPAConfig) -> None:
+        """Initialize the SPA plugin, loading and validating any configured ``AssetManifest``."""
+        self._config = config
+        manifest: AssetManifest | None
+        if config.manifest is None:
+            manifest = None
+        elif isinstance(config.manifest, AssetManifest):
+            manifest = config.manifest
+        else:
+            manifest = AssetManifest.from_file(config.manifest)
+
+        resolved_entry: str | None = None
+        if manifest is not None:
+            if config.entry is None:
+                entry_keys = [key for key, item in manifest.entries.items() if item.is_entry]
+                if not entry_keys:
+                    msg = "SPAConfig manifest contains no entrypoint (isEntry=true); specify SPAConfig.entry explicitly"
+                    raise ValueError(msg)
+                if len(entry_keys) > 1:
+                    msg = (
+                        f"SPAConfig manifest contains multiple entrypoints ({entry_keys!r}); "
+                        "specify SPAConfig.entry explicitly"
+                    )
+                    raise ValueError(msg)
+                resolved_entry = entry_keys[0]
+            else:
+                stripped = config.entry.strip()
+                clean = stripped.lstrip("/")
+                if stripped in manifest.entries:
+                    resolved_entry = stripped
+                elif clean in manifest.entries:
+                    resolved_entry = clean
+                else:
+                    msg = f"SPAConfig entry {config.entry!r} not found in AssetManifest"
+                    raise ValueError(msg)
+
+        self._manifest = manifest
+        self._resolved_entry = resolved_entry
+        self._offloads_html = self._manifest is None and config.index_file == "index.html"
+
+    @property
+    def config(self) -> SPAConfig:
+        """Return the immutable SPA configuration."""
+        return self._config
+
+    @property
+    def manifest(self) -> AssetManifest | None:
+        """Return the loaded ``AssetManifest`` when configured, or ``None``."""
+        return self._manifest
+
+    def render_shell(self, *, csp_nonce: str | None = None) -> tuple[bytes, EarlyHintsSpec]:
+        """Render the HTML5 shell document and Early Hints specification from the configured manifest."""
+        if self._manifest is None or self._resolved_entry is None:
+            msg = "SPAPlugin.render_shell requires SPAConfig.manifest"
+            raise RuntimeError(msg)
+        asset_url = (
+            self._config.asset_url
+            if self._config.asset_url is not None
+            else ("/" if self._config.path == "/" else f"{self._config.path}/")
+        )
+        resolved = self._manifest.resolve_entry(
+            self._resolved_entry,
+            asset_url=asset_url,
+            csp_nonce=csp_nonce,
+            preload_dynamic=self._config.preload_dynamic,
+        )
+        tags_html = resolved.to_html()
+        head_tags = f"\n{tags_html}" if tags_html else ""
+        doc = (
+            "<!doctype html>\n"
+            '<html lang="en">\n'
+            "<head>\n"
+            '<meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f"<title>{html.escape(self._config.title, quote=True)}</title>{head_tags}\n"
+            "</head>\n"
+            "<body>\n"
+            f'<div id="{html.escape(self._config.root_id, quote=True)}"></div>\n'
+            "</body>\n"
+            "</html>\n"
+        )
+        return doc.encode("utf-8"), resolved.early_hints
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register the Rust offload spec, Python fallback middleware, and dynamic shell routes when needed."""
+        app_config.static_mounts.append(self._config.to_offload_spec())
+        middleware = _SPAMiddleware(self)
+        app_config.middleware.append(middleware)
+        app_config.on_app_ready.append(middleware.bind_app)
+        if not self._offloads_html:
+            app_config.on_app_ready.append(self._register_dynamic_routes)
+        return app_config
+
+    def _register_dynamic_routes(self, app: Vertebra) -> None:
+        """Register internal GET and HEAD fallback routes after user routes are registered."""
+        mount_path = self._config.path
+        catchall_path = "/{spa_path:path}" if mount_path == "/" else f"{mount_path}/{{spa_path:path}}"
+        existing_routes = app.routes
+        for method in ("GET", "HEAD"):
+            root_claimed = any(
+                route.path == mount_path and route.method.upper() in {method, "ANY"} for route in existing_routes
+            )
+            if not root_claimed:
+                app.register(
+                    Route(
+                        method=method,
+                        path=mount_path,
+                        handler=self._handle_dynamic_shell,
+                        include_in_schema=False,
+                    )
+                )
+            catchall_claimed = any(
+                route.path == catchall_path and route.method.upper() in {method, "ANY"} for route in existing_routes
+            )
+            if not catchall_claimed:
+                app.register(
+                    Route(
+                        method=method,
+                        path=catchall_path,
+                        handler=self._handle_dynamic_shell,
+                        include_in_schema=False,
+                    )
+                )
+
+    def _handle_dynamic_shell(self, request: Request) -> Response:
+        """Render a manifest shell or serve a custom disk index file for eligible SPA fallback requests."""
+        req_path = request.path.split("?", 1)[0]
+        if _is_excluded(req_path, self._config.exclude_prefixes):
+            raise NotFoundException()
+        rel_path = _match_prefix(req_path, self._config.path)
+        if rel_path is None:
+            raise NotFoundException()
+        try:
+            cleaned = _validate_and_decode_rel_path(rel_path)
+        except _BlockedStaticPath as exc:
+            raise NotFoundException() from exc
+
+        canonical_path = _canonical_static_path(self._config.path, cleaned)
+        if _is_excluded(canonical_path, self._config.exclude_prefixes):
+            raise NotFoundException()
+
+        is_manifest_index = self._manifest is not None and cleaned == self._config.index_file
+        if cleaned != "" and not is_manifest_index and not _accepts_spa_fallback(cleaned, request.headers):
+            raise NotFoundException()
+
+        if self._manifest is not None:
+            raw_nonce = self._config.csp_nonce
+            nonce = raw_nonce(request) if callable(raw_nonce) else raw_nonce
+            body, early_hints = self.render_shell(csp_nonce=nonce)
+            header_map: dict[str, str] = {
+                "content-type": "text/html; charset=utf-8",
+                "cache-control": "public, max-age=0, must-revalidate",
+            }
+            for raw_name, raw_value in self._config.headers.items():
+                lower_name = raw_name.strip().lower()
+                if lower_name:
+                    header_map[lower_name] = raw_value
+            if self._config.emit_early_hints and early_hints.links:
+                header_map["link"] = early_hints.to_link_header()
+                request.state["early_hints"] = early_hints
+            header_map["content-length"] = str(len(body))
+            if request.method.upper() == "HEAD":
+                return Response(200, b"", list(header_map.items()), request.request_id)
+            return Response(200, body, list(header_map.items()), request.request_id)
+
+        try:
+            index_resolved = _resolve_safe_file(
+                (Path(self._config.directory),),
+                self._config.index_file,
+                follow_symlinks=self._config.follow_symlinks,
+            )
+        except _BlockedStaticPath as exc:
+            raise NotFoundException() from exc
+        if index_resolved is None:
+            raise NotFoundException()
+        logical_path, real_path, resolved_rel, canonical_root = index_resolved
+        return _build_file_response(
+            request,
+            logical_path,
+            real_path,
+            resolved_rel,
+            config=self._config,
+            canonical_root=canonical_root,
+            allow_immutable=False,
+        )

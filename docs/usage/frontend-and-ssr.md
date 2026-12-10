@@ -26,20 +26,57 @@ Or run it from the CLI:
 vtb js build
 ```
 
+### Frontend root & HTML shell customization
+
+Place JavaScript sources in a subdirectory by setting `frontend_root` under
+`[tool.vertebra]` in `pyproject.toml` (`frontend-root`, `js_dir`, and `js-dir`
+are accepted as equivalent keys). Setting `frontend_root = "frontend"` anchors
+`package.json`, `node_modules/`, `public/`, `tsconfig.json`, lockfiles, and
+JavaScript tests inside `frontend/` (used by `vtb js` commands and `vtb doctor`),
+while `outdir` and `.vertebra/` remain at the project root:
+
+```toml
+[tool.vertebra]
+frontend_root = "frontend"
+entry = "src/main.tsx"
+outdir = "dist"
+title = "Vertebra App"
+root_id = "app"
+html_template = "index.html"
+```
+
+Relative `entry`, `[[tool.vertebra.entries]]`, and `html_template` paths resolve
+within `frontend_root` (falling back to project-root paths when already prefixed).
+
+Static SPA exports (`vtb js build --target static`) generate `index.html` using:
+
+- `title`: document `<title>` in the generated shell (default `"Vertebra"`).
+- `root_id` (or `root-id`): mount container element ID (`<div id="...">`, default `"app"`).
+- `html_template` (or `html-template`): optional relative path to a custom HTML
+  shell containing a closing `</head>` tag. Vertebra injects `vertebra-config.js`,
+  bundled entry stylesheet and script tags, and the development HMR script
+  immediately before `</head>`.
+
 ### Multi-entry builds, JS toolchain & package managers
 
-Declare multiple browser or service-worker entry points under
-`[[tool.vertebra.entries]]` in `pyproject.toml`. Entries with
-`target = "service-worker"` emit non-hashed, HMR-free scripts suitable for
-root-scoped service workers:
+Declare multiple browser, dedicated Web Worker, or service-worker entry points
+under `[[tool.vertebra.entries]]` in `pyproject.toml`. Entries with
+`target = "worker"` compile dedicated ESM Web Workers with manifest SRI hashes
+and automatic `new URL(..., import.meta.url)` rewriting in browser entries.
+Entries with `target = "service-worker"` emit non-hashed, HMR-free scripts
+suitable for root-scoped service workers:
 
 ```toml
 [[tool.vertebra.entries]]
-src = "frontend/src/main.tsx"
+src = "src/main.tsx"
 target = "browser"
 
 [[tool.vertebra.entries]]
-src = "frontend/src/sw.ts"
+src = "src/worker.ts"
+target = "worker"
+
+[[tool.vertebra.entries]]
+src = "src/sw.ts"
 target = "service-worker"
 output = "sw.js"
 ```
@@ -93,12 +130,17 @@ cross-origin `no-cors` requests omit credentials. CORS requests still follow
 CORS. Use HTTPS in deployment and check `crossOriginIsolated` in the page and
 worker before starting threads. [Embedder policy checks](https://html.spec.whatwg.org/multipage/browsers.html#embedder-policy-checks)
 
-Configure the frontend entry in `pyproject.toml`.
+Configure the frontend browser entry and dedicated worker entry in `pyproject.toml`.
 
 ```toml
 [tool.vertebra]
 entry = "src/main.ts"
 outdir = "dist"
+
+[[tool.vertebra.entries]]
+src = "src/worker.ts"
+target = "worker"
+output = "worker.js"
 ```
 
 Run `vtb dev main:app` and open `http://127.0.0.1:8000/lab/`. With the native dev
@@ -127,8 +169,15 @@ smaller than the source. The Vertebra asset server picks one by the request's
 Import the WASM file as a URL so the static build emits a hashed artifact.
 For Vite development or a Vite production build, use
 `import wasmURL from "./counter.wasm?url&no-inline"` to keep a separate asset.
-Publish plain browser worker scripts under `public/`; the example loads
-`public/worker.js` at `/lab/worker.js`. In the network inspector, the WASM URL
+Declare dedicated ESM Web Workers with `target = "worker"` under
+`[[tool.vertebra.entries]]` and load them from the browser entry with
+`new Worker(new URL("./worker.ts", import.meta.url), { type: "module" })`. The
+static build bundles the worker (including TypeScript imports and WASM assets),
+rewrites the `new URL(...)` specifier to the emitted artifact URL, and records
+the worker's SRI hash in the asset manifest. Omitting `output` emits a
+content-hashed worker filename; setting a fixed `output` such as `worker.js`
+keeps a stable URL (`/lab/worker.js`) that matches
+`CrossOriginIsolationPolicy.worker_paths`. In the network inspector, the WASM URL
 should return `application/wasm` for identity and precompressed
 representations. `WASMClient.instantiateStreaming()` uses the browser's
 streaming API with this MIME type. It reads the existing response as bytes
@@ -151,9 +200,9 @@ atomically increments its first 32-bit integer.
 wat2wasm --enable-threads src/counter.wat -o src/counter.wasm
 ```
 
-```javascript
-// public/worker.js
-self.onmessage = ({ data }) => {
+```typescript
+// src/worker.ts
+self.onmessage = ({ data }: MessageEvent<SharedArrayBuffer>) => {
   const previous = Atomics.add(new Int32Array(data), 0, 41);
   self.postMessage({ previous, isolated: self.crossOriginIsolated });
 };
@@ -176,7 +225,9 @@ if (typeof increment !== "function") {
 }
 increment();
 
-const worker = new Worker("/lab/worker.js", { type: "module" });
+const worker = new Worker(new URL("./worker.ts", import.meta.url), {
+  type: "module",
+});
 try {
   type Reply = { previous: number; isolated: boolean };
   const reply = await new Promise<Reply>((resolve, reject) => {

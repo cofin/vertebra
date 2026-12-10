@@ -161,7 +161,7 @@ fn validate_ttl_seconds(ttl_seconds: i64, label: &str) -> PyResult<u32> {
 }
 
 /// Native AWS RDS, Aurora, and RDS Proxy IAM (`rds-db`) and TLS dialer.
-#[pyclass(name = "AwsRdsDialer", frozen, immutable_type, from_py_object)]
+#[pyclass(name = "AWSRDSDialer", frozen, immutable_type, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct AwsRdsDialer {
     inner: RsAwsRdsDialer,
@@ -254,7 +254,7 @@ impl AwsRdsDialer {
 }
 
 /// Native AWS Aurora DSQL IAM (`dsql` `DbConnect` / `DbConnectAdmin`) and TLS dialer.
-#[pyclass(name = "AwsAuroraDsqlDialer", frozen, immutable_type, from_py_object)]
+#[pyclass(name = "AWSAuroraDSQLDialer", frozen, immutable_type, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct AwsAuroraDsqlDialer {
     inner: RsAwsAuroraDsqlDialer,

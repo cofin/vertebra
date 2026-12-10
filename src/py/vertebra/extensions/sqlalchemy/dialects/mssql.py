@@ -15,7 +15,7 @@ from vertebra.extensions.sqlalchemy.dialects._base import (
 
 __all__ = (
     "AsyncMSSQLDialect",
-    "MSExecutionContext_vtb",
+    "MSSQLExecutionContext",
     "SyncMSSQLDialect",
 )
 
@@ -68,7 +68,7 @@ def _inspect_raw_server_version_info(connection: Any) -> tuple[int, ...] | None:
     return None
 
 
-class MSExecutionContext_vtb(MSExecutionContext):
+class MSSQLExecutionContext(MSExecutionContext):
     """Execution context advancing result sets for T-SQL OUTPUT clauses."""
 
     def post_exec(self) -> None:
@@ -142,7 +142,7 @@ class SyncMSSQLDialect(_MSSQLDialectMixin, _SyncDialectMixin, MSDialect):
     supports_statement_cache = True
     default_paramstyle = "qmark"
     paramstyle = "qmark"
-    execution_ctx_cls = MSExecutionContext_vtb
+    execution_ctx_cls = MSSQLExecutionContext
 
 
 class AsyncMSSQLDialect(_MSSQLDialectMixin, _AsyncDialectMixin, MSDialect):
@@ -153,4 +153,4 @@ class AsyncMSSQLDialect(_MSSQLDialectMixin, _AsyncDialectMixin, MSDialect):
     supports_statement_cache = True
     default_paramstyle = "qmark"
     paramstyle = "qmark"
-    execution_ctx_cls = MSExecutionContext_vtb
+    execution_ctx_cls = MSSQLExecutionContext

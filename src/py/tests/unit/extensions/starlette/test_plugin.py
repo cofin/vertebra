@@ -30,7 +30,8 @@ from starlette.authentication import AuthCredentials, AuthenticationBackend, Aut
 from starlette.background import BackgroundTask
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse as StarletteJSONResponse
+from starlette.responses import Response
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
@@ -51,7 +52,7 @@ from vertebra.extensions.starlette import (
     AsyncStorageRegistry,
     CacheStore,
     ChannelsBackend,
-    FastPath,
+    DirectRouteDispatcher,
     JWTAuthBackend,
     OpenAPIConfig,
     RateLimitGuard,
@@ -209,10 +210,10 @@ async def test_starlette_plugin_route_compiler_and_fastpath(monkeypatch: pytest.
     assert table.match("GET", "/swagger") is not None
     assert table.match("GET", "/.well-known/webmcp.json") is not None
 
-    fastpath: FastPath = app.__vertebra_fastpath__
+    fastpath: DirectRouteDispatcher = app.__vertebra_fastpath__
     unattached_app = _make_mock_starlette_app()
     attach_framework_fastpath(unattached_app, mount_prefix="/st")
-    assert isinstance(unattached_app.__vertebra_fastpath__, FastPath)
+    assert isinstance(unattached_app.__vertebra_fastpath__, DirectRouteDispatcher)
     scope_get = AsgiScope.from_parts(method="GET", path="/items/42")
 
     async def noop_receive() -> dict[str, Any]:
@@ -292,7 +293,7 @@ async def test_starlette_ecosystem_bridges() -> None:
 
 @pytest.mark.anyio
 async def test_starlette_fastpath_inline_sync_and_send_raw_response() -> None:
-    """Verify Starlette FastPath runs sync endpoints inline by default and wrap_asgi uses send_raw_response."""
+    """Verify Starlette DirectRouteDispatcher runs sync endpoints inline by default and wrap_asgi uses send_raw_response."""
     caller_tid = threading.get_ident()
     observed_tids: list[int] = []
 
@@ -307,7 +308,7 @@ async def test_starlette_fastpath_inline_sync_and_send_raw_response() -> None:
         state=SimpleNamespace(),
     )
     VertebraPlugin(app)
-    fastpath: FastPath = app.__vertebra_fastpath__
+    fastpath: DirectRouteDispatcher = app.__vertebra_fastpath__
 
     async def fallback_app(_scope: Any, _receive: Any, _send: Any) -> None:
         raise AssertionError("fallback_app must not be called")
@@ -462,8 +463,8 @@ async def test_starlette_mount_mcp_routes_uses_shared_asgi_mcp_app() -> None:
 async def test_starlette_compiled_route_base_attachment_and_buffered_responses() -> None:
     """Starlette plugin attaches __vertebra_fastpath__ and copies zero buffered bytes."""
 
-    async def ping(_request: Any) -> JSONResponse:
-        return JSONResponse({"ok": True})
+    async def ping(_request: Any) -> StarletteJSONResponse:
+        return StarletteJSONResponse({"ok": True})
 
     app = Starlette(routes=[Route("/ping", ping)])
     VertebraPlugin(app)
@@ -488,7 +489,7 @@ async def test_starlette_compiled_route_base_attachment_and_buffered_responses()
 
     subclass_asgi_called = False
 
-    class _CustomJSONResponse(JSONResponse):
+    class _CustomJSONResponse(StarletteJSONResponse):
         async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
             nonlocal subclass_asgi_called
             subclass_asgi_called = True
@@ -598,18 +599,18 @@ def test_starlette_plugin_testclient_lifespan_cors_openapi_and_idempotency() -> 
             lifespan_counts["shutdown"] += 1
             target_app.state.custom_stopped = True
 
-    async def ping(_request: Any) -> JSONResponse:
-        return JSONResponse({"ok": True})
+    async def ping(_request: Any) -> StarletteJSONResponse:
+        return StarletteJSONResponse({"ok": True})
 
-    async def openapi_json(_request: Any) -> JSONResponse:
+    async def openapi_json(_request: Any) -> StarletteJSONResponse:
         openapi_hits["count"] += 1
-        return JSONResponse({"openapi": "3.1.0", "info": {"title": "Test", "version": "1.0.0"}})
+        return StarletteJSONResponse({"openapi": "3.1.0", "info": {"title": "Test", "version": "1.0.0"}})
 
-    async def boom(_request: Any) -> JSONResponse:
+    async def boom(_request: Any) -> StarletteJSONResponse:
         raise _BoomError("handled")
 
-    async def handle_boom(_request: Any, exc: Exception) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=418)
+    async def handle_boom(_request: Any, exc: Exception) -> StarletteJSONResponse:
+        return StarletteJSONResponse({"error": str(exc)}, status_code=418)
 
     app = Starlette(
         routes=[
@@ -785,7 +786,7 @@ for fn in (
     lambda: mount_starlette_docs_routes(app, OpenAPIConfig()),
     lambda: mount_mcp_routes(app),
     lambda: fastpath_base.get_starlette_request_cls(),
-    lambda: getattr(starlette_responses, "MsgspecJSONResponse"),
+    lambda: getattr(starlette_responses, "JSONResponse"),
 ):
     try:
         fn()
@@ -894,7 +895,7 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify MsgspecJSONResponse, static offload middleware guards, nested mounts, and CacheStore LRU/TTL."""
+    """Verify JSONResponse, static offload middleware guards, nested mounts, and CacheStore LRU/TTL."""
     from starlette.endpoints import HTTPEndpoint
     from starlette.exceptions import HTTPException
     from starlette.middleware.gzip import GZipMiddleware
@@ -903,13 +904,13 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
     from starlette.staticfiles import StaticFiles
 
     from vertebra.extensions._web.offload import extract_asgi_static_mounts
-    from vertebra.extensions.starlette import MsgspecJSONResponse, StarletteOffloadMiddleware
+    from vertebra.extensions.starlette import JSONResponse, StarletteOffloadMiddleware
     from vertebra.extensions.starlette.offload import has_non_offloadable_middleware
     from vertebra.extensions.starlette.plugin import _maybe_compress_body
     from vertebra.extensions.starlette.router import extract_routes
 
-    resp = MsgspecJSONResponse({"msg": "fast"})
-    assert isinstance(resp, JSONResponse)
+    resp = JSONResponse({"msg": "fast"})
+    assert isinstance(resp, StarletteJSONResponse)
     assert serialize_buffered_response(resp) is not None
 
     static_dir = tmp_path / "pub"
@@ -937,8 +938,8 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
     assert has_non_offloadable_middleware(gzip_app, config=VertebraConfig(offload_compression=True)) is False
 
     class _ItemEndpoint(HTTPEndpoint):
-        async def get(self, _request: Any) -> JSONResponse:
-            return JSONResponse({"kind": "class"})
+        async def get(self, _request: Any) -> StarletteJSONResponse:
+            return StarletteJSONResponse({"kind": "class"})
 
     async def head_ok(_request: Any) -> Response:
         return Response(b"abcdef", media_type="text/plain")
@@ -970,7 +971,7 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
     assert table.match("GET", "/guarded") is None
     assert table.match("GET", "/ep") is not None
 
-    fp = FastPath.from_app(ep_app)
+    fp = DirectRouteDispatcher.from_app(ep_app)
     sent_ep: list[dict[str, Any]] = []
 
     async def cap_send(msg: dict[str, Any]) -> None:

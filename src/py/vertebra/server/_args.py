@@ -874,6 +874,31 @@ def _build_no_di_flat_invoker(plan: _CompiledHandlerPlan, invoker_name: str) -> 
 
         return _name_invoker(_invoke_no_params, invoker_name)
 
+    param_keys = tuple(p.param_key for p in compiled_plans if p.kind == "param" and p.param_key is not None)
+    if compiled_plans and len(param_keys) == len(compiled_plans):
+        pos_extractor = compiled_params.compile_positional_extractor(param_keys)
+        if pos_extractor is not None:
+            if path_extractor is None:
+
+                def _invoke_pos_no_path(
+                    request: Request,
+                    _h: Any = handler,
+                    _extract_pos: Callable[[Request, Mapping[str, Any]], tuple[Any, ...]] = pos_extractor,
+                ) -> Any:
+                    return _h(*_extract_pos(request, _EMPTY_PARAM_MAP))
+
+                return _name_invoker(_invoke_pos_no_path, invoker_name)
+
+            def _invoke_pos_with_path(
+                request: Request,
+                _h: Any = handler,
+                _extract_pos: Callable[[Request, Mapping[str, Any]], tuple[Any, ...]] = pos_extractor,
+                _read_path: Callable[[Any], dict[str, Any]] = path_extractor,
+            ) -> Any:
+                return _h(*_extract_pos(request, _read_path(request)))
+
+            return _name_invoker(_invoke_pos_with_path, invoker_name)
+
     extract = compiled_params.extract_and_validate
     if path_extractor is None:
 

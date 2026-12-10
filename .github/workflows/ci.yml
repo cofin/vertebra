@@ -580,7 +580,7 @@ jobs:
           python-version: "3.12"
           save-cache: false
       - name: Provision Python runtime for embedded PyO3 tests
-        run: uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "msgspec>=0.18"
+        run: uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "msgspec>=0.18" "anyio>=4.0"
       - name: Check Windows target portability
         working-directory: src/rs
         run: cargo check -p vertebra-core --target x86_64-pc-windows-msvc --no-default-features
@@ -618,7 +618,7 @@ jobs:
           python-version: "3.12"
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Provision Python runtime for embedded PyO3 tests
-        run: uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "msgspec>=0.18"
+        run: uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "msgspec>=0.18" "anyio>=4.0"
       - name: Test with macOS feature flags
         working-directory: src/rs
         run: |

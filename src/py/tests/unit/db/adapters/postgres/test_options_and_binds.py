@@ -26,7 +26,7 @@ from vertebra.db.adapters.postgres.types import (
     PG_UNCHANGED_TOAST,
     PgArray,
     PgComposite,
-    PgJson,
+    PgJSON,
     PgParameter,
     PgVector,
 )
@@ -363,7 +363,7 @@ def test_compile_postgres_binds_rejects_invalid_placeholders_and_params(
 
 
 def test_parameter_normalization_copies_mutable_buffers_and_ffi_views() -> None:
-    """Normalize bytearray, memoryview, VectorView, VectorBatchView, PgArray, PgComposite, PgJson, PgParameter."""
+    """Normalize bytearray, memoryview, VectorView, VectorBatchView, PgArray, PgComposite, PgJSON, PgParameter."""
     raw_ba = bytearray(b"hello")
     raw_mv = memoryview(bytearray(b"world"))
     json_payload: dict[str, Any] = {"nested": [1, 2]}
@@ -389,7 +389,7 @@ def test_parameter_normalization_copies_mutable_buffers_and_ffi_views() -> None:
         [
             raw_ba,
             raw_mv,
-            PgJson(json_payload),
+            PgJSON(json_payload),
             vec,
             batch,
             arr,
@@ -405,7 +405,7 @@ def test_parameter_normalization_copies_mutable_buffers_and_ffi_views() -> None:
     out = normalize_postgres_parameters(compiled.params)
     assert type(out[0]) is bytes and out[0] == b"hello"
     assert type(out[1]) is bytes and out[1] == b"world"
-    assert isinstance(out[2], PgJson) and out[2].value == {"nested": [1, 2]}
+    assert isinstance(out[2], PgJSON) and out[2].value == {"nested": [1, 2]}
     assert isinstance(out[3], PgVector) and out[3].values == (1.0, 0.0)
     assert isinstance(out[4], tuple) and len(out[4]) == 2
     assert isinstance(out[4][0], PgVector)

@@ -11,7 +11,7 @@ description: Use when reviewing PyO3 native extension modules, GIL release disci
 - **Free-threaded**: Shared mutable state uses atomics or `Mutex`; no `static mut` (`FFI-05`).
 - **Errors**: No `unwrap()` on caller-controlled input; map to typed `PyErr` (`FFI-06`).
 - **Stubs**: `{_vertebra,_bundler,_storage,_mysql,_bigquery,_mssql,_spanner,_duckdb,_oracle,_postgres,_sqlite,_redis,_valkey}.pyi` signatures match Rust `#[pyfunction]` and `#[pymethods]` exports (`FFI-09`).
-- **Suppressions**: Respect `FP-FFI-01`..`FP-FFI-02` in the shared catalog.
+- **Suppressions**: Respect `FP-FFI-05`..`FP-FFI-06` in the shared catalog.
 <!-- truth: end -->
 
 # PyO3 Bridge Review (`review-pyo3-bridge`)
@@ -42,8 +42,8 @@ description: Use when reviewing PyO3 native extension modules, GIL release disci
 
 Shared catalog: [`false-positive-suppressions.md`](../review-core/references/false-positive-suppressions.md).
 
-- `FP-FFI-01`: PyO3 thread detachment
-- `FP-FFI-02`: Cloneable PyClass FromPyObject
+- `FP-FFI-05`: PyO3 thread detachment
+- `FP-FFI-06`: Cloneable PyClass FromPyObject
 
 ## Focused Commands
 

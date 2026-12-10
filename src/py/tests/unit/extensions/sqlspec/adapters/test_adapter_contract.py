@@ -637,7 +637,7 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
                 litestar_companion_index_count=0,
             ),
         ),
-        extra_lazy_exports=(("BigQueryConnectionShim", "core"),),
+        extra_lazy_exports=(("BigQueryConnection", "core"),),
     ),
     "spanner": AdapterContractCase(
         engine="spanner",
@@ -710,7 +710,7 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         extra_lazy_exports=(
             ("SpangresSyncConfig", "config"),
             ("SpangresAsyncConfig", "config"),
-            ("SpannerConnectionShim", "core"),
+            ("SpannerConnection", "core"),
             ("SpannerConnectionBatch", "core"),
         ),
     ),
@@ -1203,3 +1203,60 @@ async def test_adapter_connection_and_spanner_session_strict_cleanup_never_swall
             async with _make_config(sp_async_tx_conn).provide_session(transaction=True):
                 raise ValueError("spanner async tx body boom")
         assert any("Spanner" in note and "rollback boom" in note for note in (sp_async_body_info.value.__notes__ or []))
+
+
+@pytest.mark.parametrize(
+    ("engine", "canonical_name"),
+    [
+        ("bigquery", "BigQueryConnection"),
+        ("spanner", "SpannerConnection"),
+    ],
+)
+def test_gcp_adapter_signature_namespace_and_zero_shim_aliases(
+    engine: str,
+    canonical_name: str,
+) -> None:
+    """Verify GCP adapter configs expose canonical connection names in signature namespaces without shim aliases."""
+    case = _get_case(engine)
+    pkg = import_module(case.module_path)
+    core_mod = import_module(f"{case.module_path}.core")
+    adapters_pkg = import_module("vertebra.extensions.sqlspec.adapters")
+    retired_name = f"{canonical_name}Shim"
+
+    conn_cls = getattr(core_mod, canonical_name)
+    assert getattr(pkg, canonical_name) is conn_cls
+    assert getattr(adapters_pkg, canonical_name) is conn_cls
+    assert not hasattr(core_mod, retired_name)
+    assert not hasattr(pkg, retired_name)
+    assert not hasattr(adapters_pkg, retired_name)
+
+    for cfg in (case.make_sync_config(), case.make_async_config()):
+        namespace = cfg.get_signature_namespace()
+        assert namespace[canonical_name] is conn_cls
+        assert retired_name not in namespace
+
+
+@pytest.mark.parametrize(
+    ("module_path", "canonical_name", "retired_prefix", "suffix"),
+    [
+        ("vertebra.extensions.sqlspec._driver.contexts", "_DriverSyncCursorContext", "_Native", "SyncCursorContext"),
+        ("vertebra.extensions.sqlspec._driver.contexts", "_DriverAsyncCursorContext", "_Native", "AsyncCursorContext"),
+        ("vertebra.extensions.sqlspec._driver.base", "_DriverSyncRowSource", "_Vertebra", "SyncRowSource"),
+        ("vertebra.extensions.sqlspec._driver.base", "_DriverAsyncRowSource", "_Vertebra", "AsyncRowSource"),
+    ],
+)
+def test_driver_internal_cursor_and_row_source_names_have_zero_aliases(
+    module_path: str,
+    canonical_name: str,
+    retired_prefix: str,
+    suffix: str,
+) -> None:
+    """Verify renamed SQLSpec driver cursor-context and row-source internals expose canonical names only."""
+    driver_pkg = import_module("vertebra.extensions.sqlspec._driver")
+    defining_mod = import_module(module_path)
+    retired_name = f"{retired_prefix}{suffix}"
+
+    canonical_cls = getattr(defining_mod, canonical_name)
+    assert getattr(driver_pkg, canonical_name) is canonical_cls
+    assert not hasattr(defining_mod, retired_name)
+    assert not hasattr(driver_pkg, retired_name)

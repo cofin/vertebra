@@ -16,10 +16,10 @@ from vertebra.extensions.sqlspec._driver.base import (
     _DeferredSyncExceptionHandler as _DeferredSyncExceptionHandler,
 )
 from vertebra.extensions.sqlspec._driver.base import (
-    _VertebraAsyncRowSource as _VertebraAsyncRowSource,
+    _DriverAsyncRowSource as _DriverAsyncRowSource,
 )
 from vertebra.extensions.sqlspec._driver.base import (
-    _VertebraSyncRowSource as _VertebraSyncRowSource,
+    _DriverSyncRowSource as _DriverSyncRowSource,
 )
 from vertebra.extensions.sqlspec._driver.config import (
     AsyncAdapterConfig,
@@ -51,13 +51,13 @@ from vertebra.extensions.sqlspec._driver.contexts import (
     _AdapterSyncSessionContext as _AdapterSyncSessionContext,
 )
 from vertebra.extensions.sqlspec._driver.contexts import (
+    _DriverAsyncCursorContext as _DriverAsyncCursorContext,
+)
+from vertebra.extensions.sqlspec._driver.contexts import (
+    _DriverSyncCursorContext as _DriverSyncCursorContext,
+)
+from vertebra.extensions.sqlspec._driver.contexts import (
     _is_unopened_native_driver as _is_unopened_native_driver,
-)
-from vertebra.extensions.sqlspec._driver.contexts import (
-    _NativeAsyncCursorContext as _NativeAsyncCursorContext,
-)
-from vertebra.extensions.sqlspec._driver.contexts import (
-    _NativeSyncCursorContext as _NativeSyncCursorContext,
 )
 from vertebra.extensions.sqlspec._driver.contexts import (
     _record_exit_exception as _record_exit_exception,

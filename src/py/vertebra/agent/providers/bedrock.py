@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import msgspec
 
-from vertebra._vertebra import AsyncHttpClient, AwsSigV4
+from vertebra._vertebra import AsyncHttpClient, AWSSigV4
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
@@ -21,10 +21,10 @@ from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.runtime import ModelDelta
 from vertebra.utils.module_loader import import_optional
 
-__all__ = ("AwsCredentials", "BedrockProvider")
+__all__ = ("AWSCredentials", "BedrockProvider")
 
 
-class AwsCredentials(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class AWSCredentials(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Static AWS credentials used to sign one Bedrock request."""
 
     access_key_id: str
@@ -35,7 +35,7 @@ class AwsCredentials(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Temporary session token, when the credentials are temporary."""
 
 
-type CredentialsProvider = Callable[[], AwsCredentials | Awaitable[AwsCredentials]]
+type CredentialsProvider = Callable[[], AWSCredentials | Awaitable[AWSCredentials]]
 
 
 class BedrockProvider(BatchStreamMixin):
@@ -74,7 +74,7 @@ class BedrockProvider(BatchStreamMixin):
         self._api_key = api_key
         self._credentials_provider = credentials_provider
         self._static = (
-            AwsCredentials(
+            AWSCredentials(
                 access_key_id=access_key_id, secret_access_key=secret_access_key, session_token=session_token
             )
             if access_key_id and secret_access_key
@@ -126,7 +126,7 @@ class BedrockProvider(BatchStreamMixin):
         """Release the internally owned HTTP client."""
         await self._transport.aclose()
 
-    async def _auth(self) -> tuple[dict[str, str], AwsSigV4 | None]:
+    async def _auth(self) -> tuple[dict[str, str], AWSSigV4 | None]:
         """Resolve per-request auth: bearer key, provider callable, static keys, environment, botocore chain."""
         if not self.region:
             raise ValueError("Bedrock requires a region")
@@ -140,7 +140,7 @@ class BedrockProvider(BatchStreamMixin):
         credentials = await self._credentials()
         if credentials is None:
             raise ValueError("Bedrock requires AWS credentials")
-        return {}, AwsSigV4(
+        return {}, AWSSigV4(
             "bedrock",
             self.region,
             credentials.access_key_id,
@@ -148,7 +148,7 @@ class BedrockProvider(BatchStreamMixin):
             credentials.session_token,
         )
 
-    async def _credentials(self) -> AwsCredentials | None:
+    async def _credentials(self) -> AWSCredentials | None:
         if self._credentials_provider is not None:
             supplied = self._credentials_provider()
             return await supplied if isawaitable(supplied) else supplied
@@ -156,7 +156,7 @@ class BedrockProvider(BatchStreamMixin):
             return self._static
         access_key, secret_key = os.getenv("AWS_ACCESS_KEY_ID"), os.getenv("AWS_SECRET_ACCESS_KEY")
         if access_key and secret_key:
-            return AwsCredentials(
+            return AWSCredentials(
                 access_key_id=access_key, secret_access_key=secret_key, session_token=os.getenv("AWS_SESSION_TOKEN")
             )
         if self._botocore_session is None:
@@ -234,15 +234,15 @@ class BedrockProvider(BatchStreamMixin):
         return content
 
 
-async def _default_chain_credentials(session: Any) -> AwsCredentials | None:
+async def _default_chain_credentials(session: Any) -> AWSCredentials | None:
     """Resolve credentials through the botocore chain off the event loop."""
 
-    def resolve() -> AwsCredentials | None:
+    def resolve() -> AWSCredentials | None:
         credentials = session.get_credentials()
         if credentials is None:
             return None
         frozen = credentials.get_frozen_credentials()
-        return AwsCredentials(
+        return AWSCredentials(
             access_key_id=frozen.access_key, secret_access_key=frozen.secret_key, session_token=frozen.token
         )
 

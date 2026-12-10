@@ -8,15 +8,18 @@ from typing import Any
 import msgspec
 import pytest
 
+import vertebra.server._responses as responses_mod
 import vertebra.server.worker as worker_mod
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import Request, Response, init_transport
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import HTTPException, NotFoundException
 from vertebra.framework._router import get
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsException, ProblemDetailsPlugin
+from vertebra.server._exception_policy import handle_exception_sync
 from vertebra.server._handler_spec import HandlerSpec, compile_handler_table
 from vertebra.server._loops import EventLoopPool
+from vertebra.server._responses import _format_default_native_error
 from vertebra.server.worker import Worker
 from vertebra.utils.serializers import decode_json
 
@@ -107,15 +110,18 @@ def _process(
     def fake_submit_batch_raw(items: list[tuple[Any, ...]]) -> None:
         harness.raw.extend((item[0], item[1], bytes(item[2]), *item[3:]) for item in items)
 
-    def fake_drive_native_batch(items: list[tuple[int, Any, int]], *, loop_obj: Any = None) -> int:
+    def fake_drive_native_batch(items: list[tuple[int, Any, int, Any]], *, loop_obj: Any = None) -> int:
         if not allow_drive_native:
-            for _req_id, coro, _status in items:
+            for _req_id, coro, _status, _req in items:
                 coro.close()
             msg = "custom pipeline routes must not use drive_native_batch"
             raise AssertionError(msg)
-        for req_id, coro, status in items:
+        for req_id, coro, status, req in items:
             harness.driven.append(req_id)
-            result = loop_obj.run_until_complete(coro)
+            try:
+                result = loop_obj.run_until_complete(coro)
+            except (HTTPException, RuntimeError, ValueError, DomainOutage) as exc:
+                result = _format_default_native_error(exc, req_id, req.method, req.path)
             if isinstance(result, Response):
                 if result.request_id == 0:
                     result.request_id = req_id
@@ -262,6 +268,106 @@ def test_hook_free_async_crash_is_guarded_inside_drive_native_batch(
     message = records[0].getMessage()
     assert "/boom" in message
     assert "request_id=33" in message
+
+
+def test_worker_real_drive_native_batch_maps_default_async_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Real drive_native_batch maps default async 404/500 exceptions lazily without monkeypatching drive_native_batch."""
+    init_transport()
+    captured: list[Response] = []
+    real_handle = handle_exception_sync
+
+    def spy_handle_exception_sync(*args: Any, **kwargs: Any) -> Any:
+        resp = real_handle(*args, **kwargs)
+        if isinstance(resp, Response):
+            captured.append(resp)
+        return resp
+
+    monkeypatch.setattr(responses_mod, "handle_exception_sync", spy_handle_exception_sync)
+
+    async def async_ok() -> bytes:
+        return b"async-ok"
+
+    async def async_missing() -> bytes:
+        raise NotFoundException(detail="gone")
+
+    async def async_boom() -> bytes:
+        msg = "real native boom"
+        raise RuntimeError(msg)
+
+    worker = Worker({1: async_ok, 2: async_missing, 3: async_boom})
+    compiled = compile_handler_table(worker._handlers)
+    batch = [
+        Request.from_parts("GET", "/ok", b"", 41, 1),
+        Request.from_parts("GET", "/missing", b"", 42, 2),
+        Request.from_parts("GET", "/boom", b"", 43, 3),
+    ]
+    loop_pool = EventLoopPool(size=1, inline_single_loop=True)
+    try:
+        with caplog.at_level(logging.DEBUG):
+            worker._process_batch(
+                batch,
+                compiled_handlers=compiled,
+                mount_runners=[],
+                mount_lookup={},
+                all_sync_native=False,
+                native_only=True,
+                loop_pool=loop_pool,
+            )
+            loop_pool.primary_loop.run_until_complete(_drain_scheduled())
+    finally:
+        loop_pool.stop()
+
+    by_id = {resp.request_id: resp for resp in captured}
+    assert sorted(by_id) == [42, 43]
+    assert by_id[42].status == 404
+    assert decode_json(by_id[42].body) == {"status_code": 404, "detail": "gone"}
+    assert by_id[43].status == 500
+    assert decode_json(by_id[43].body) == {"status_code": 500, "detail": "Internal Server Error"}
+
+    records = _policy_records(caplog)
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+    message = records[0].getMessage()
+    assert "GET" in message
+    assert "/boom" in message
+    assert "request_id=43" in message
+
+
+class _WorkerTag:
+    """Custom payload value serialized via Worker type_encoders."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+
+
+def test_worker_async_route_with_type_encoders_bypasses_drive_native_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker routes with custom type_encoders bypass drive_native_batch so HTTPException extra uses custom encoders."""
+    encoders: dict[Any, Callable[[Any], Any]] = {_WorkerTag: lambda tag: f"worker:{tag.label}"}
+
+    @get("/tagged", type_encoders=encoders)
+    async def tagged() -> dict[str, bool]:
+        raise HTTPException(status_code=422, detail="invalid tag", extra={"tag": _WorkerTag("beta")})
+
+    app = Vertebra(route_handlers=[tagged])
+    harness = _process(
+        monkeypatch,
+        Worker(app),
+        [_request(app, "/tagged", 55)],
+        allow_drive_native=False,
+    )
+    assert harness.driven == []
+    resp = harness.response_for(55)
+    assert resp.status == 422
+    assert decode_json(resp.body) == {
+        "status_code": 422,
+        "detail": "invalid tag",
+        "extra": {"tag": "worker:beta"},
+    }
 
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync-route", "async-route"])

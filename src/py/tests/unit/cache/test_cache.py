@@ -5,13 +5,15 @@ from __future__ import annotations
 import inspect
 import subprocess
 import sys
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from vertebra._vertebra import ShmCache
+from vertebra._vertebra import SharedCache
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
 
@@ -28,7 +30,7 @@ def _shm_segment(prefix: str = "vtb-test-cache") -> Generator[str]:
     try:
         yield segment
     finally:
-        handle = ShmCache(segment, capacity_bytes=65536, max_entries=16)
+        handle = SharedCache(segment, capacity_bytes=65536, max_entries=16)
         handle.close()
         handle.unlink()
 
@@ -497,7 +499,7 @@ async def test_oversize_shm_payloads_evict_stale_l1_and_pure_shm() -> None:
         tiered_sync = SyncCacheStore("memory://", l1_url=f"shm://{l1_seg}?max_value_bytes=856")
         tiered_async = AsyncCacheStore.from_sync(tiered_sync)
         default_shm = SyncCacheStore(f"shm://{default_seg}")
-        raw_l1 = ShmCache(l1_seg, capacity_bytes=65536, max_entries=2048)
+        raw_l1 = SharedCache(l1_seg, capacity_bytes=65536, max_entries=2048)
         try:
             pure_shm.set("k", b"small")
             assert pure_shm.get("k") == b"small"
@@ -1082,3 +1084,167 @@ async def test_append_capped_keeps_retained_entries_while_log_ttl_is_refreshed(
             assert await async_store.read_capped("log") == (0, [])
         sync_store.close()
         await async_store.aclose()
+
+
+def test_memory_cache_skips_clock_when_ttl_absent_and_under_capacity() -> None:
+    """Memory cache skips ``clock()`` for no-TTL operations below capacity and calls it for TTL or eviction."""
+    now = [100.0]
+    clock_calls = [0]
+
+    def counting_clock() -> float:
+        clock_calls[0] += 1
+        return now[0]
+
+    store = SyncCacheStore("memory://", capacity=2, _clock=counting_clock)
+    try:
+        state = store._state
+        assert state is not None
+        assert type(state.lock) is type(threading.Lock())
+
+        store.set("a", b"1")
+        store.set("b", b"2")
+        assert store.get("a") == b"1"
+        assert store.get("missing") is None
+        assert store.has("a") is True
+        assert store.has("missing") is False
+        assert state.get_with_expiry("a") == (b"1", None)
+        assert state.get_with_expiry("missing") is None
+        store.set("a", b"1-updated")
+        assert store.add("a", b"dup") is False
+        assert store.delete("b") is True
+        assert store.delete("missing") is False
+        assert store.add("counter", b"10") is True
+        assert store.incr("counter", 5) == 15
+        store.set("a", b"drop", ttl=0.0)
+        store.set("counter", b"drop", ttl=-1.0)
+        assert clock_calls[0] == 0
+
+        store.set("k1", b"v1")
+        store.set("k2", b"v2")
+        assert clock_calls[0] == 0
+
+        store.set("k3", b"v3")
+        assert clock_calls[0] == 1
+        assert store.get("k1") is None
+        assert store.get("k2") == b"v2"
+        assert store.get("k3") == b"v3"
+        assert clock_calls[0] == 1
+
+        store.set("expiring", b"v", ttl=5.0)
+        calls_after_ttl_set = clock_calls[0]
+        assert calls_after_ttl_set >= 2
+        assert store.get("expiring") == b"v"
+        assert clock_calls[0] == calls_after_ttl_set + 1
+
+        now[0] += 6.0
+        assert store.get("expiring") is None
+        assert clock_calls[0] == calls_after_ttl_set + 2
+    finally:
+        store.close()
+
+
+def test_memory_cache_has_does_not_promote_lru_recency() -> None:
+    """Calling ``has`` (``record_stats=False``) does not promote LRU recency or mutate hit/miss stats."""
+    store = SyncCacheStore("memory://", capacity=2)
+    try:
+        state = store._state
+        assert state is not None
+        store.set("k1", b"v1")
+        store.set("k2", b"v2")
+
+        assert store.has("k1") is True
+        assert state.has("k1") is True
+
+        store.set("k3", b"v3")
+
+        assert store.get("k1") is None
+        assert store.get("k2") == b"v2"
+        assert store.get("k3") == b"v3"
+
+        snapshot = store.stats()
+        assert snapshot.evictions == 1
+        assert snapshot.hits == 2
+        assert snapshot.misses == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("initial_ttl", "overwrite_ttl"),
+    [
+        pytest.param(None, None, id="no-ttl-to-no-ttl"),
+        pytest.param(5.0, None, id="ttl-cleared-on-overwrite"),
+        pytest.param(None, 10.0, id="no-ttl-to-ttl"),
+        pytest.param(5.0, 10.0, id="ttl-replaced-on-overwrite"),
+    ],
+)
+def test_memory_cache_overwrite_mutates_entry_in_place_and_refreshes_lru(
+    initial_ttl: float | None,
+    overwrite_ttl: float | None,
+) -> None:
+    """Overwriting at exact capacity mutates ``_MemoryEntry`` in place, refreshes LRU order, and updates expiry."""
+    now = [100.0]
+    store = SyncCacheStore("memory://", capacity=2, _clock=lambda: now[0])
+    try:
+        state = store._state
+        assert state is not None
+
+        store.set("k1", b"v1", ttl=initial_ttl)
+        store.set("k2", b"v2")
+        entry_before = state.entries["k1"]
+
+        store.set("k1", b"v1-updated", ttl=overwrite_ttl)
+
+        assert state.entries["k1"] is entry_before
+        assert list(state.entries.keys()) == ["k2", "k1"]
+        assert store.stats().evictions == 0
+        assert len(state.entries) == 2
+
+        if overwrite_ttl is None:
+            assert entry_before.expires_at is None
+            now[0] += 100.0
+            assert store.get("k1") == b"v1-updated"
+        else:
+            now[0] += 5.0
+            assert store.get("k1") == b"v1-updated"
+            now[0] += 6.0
+            assert store.get("k1") is None
+    finally:
+        store.close()
+
+
+def test_memory_cache_concurrent_operations_no_deadlock_under_lock() -> None:
+    """Concurrent threads exercising all memory cache operations complete without deadlocks under ``threading.Lock``."""
+    worker_count = 8
+    iterations = 200
+    store = SyncCacheStore("memory://", capacity=32)
+    try:
+        state = store._state
+        assert state is not None
+        assert type(state.lock) is type(threading.Lock())
+
+        barrier = threading.Barrier(worker_count, timeout=5.0)
+
+        def worker(worker_id: int) -> None:
+            barrier.wait()
+            for step in range(iterations):
+                key = f"k:{(worker_id + step) % 40}"
+                store.set(key, f"{worker_id}:{step}".encode(), ttl=60.0 if step % 3 == 0 else None)
+                store.get(key)
+                store.has(key)
+                store.add(f"add:{step % 16}", b"v", ttl=30.0 if step % 2 == 0 else None)
+                store.touch(key, ttl=None if step % 4 == 0 else 45.0)
+                store.incr("shared_counter", 1)
+                if step % 5 == 0:
+                    store.delete(f"k:{(step + 1) % 40}")
+                if step % 25 == 0:
+                    store.stats()
+
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = [pool.submit(worker, idx) for idx in range(worker_count)]
+            for future in futures:
+                future.result(timeout=10.0)
+
+        assert store.get("shared_counter") == str(worker_count * iterations).encode("utf-8")
+    finally:
+        store.close()

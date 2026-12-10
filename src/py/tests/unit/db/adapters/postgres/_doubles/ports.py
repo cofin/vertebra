@@ -18,7 +18,7 @@ from tests.unit.db._doubles import CountingAwaitable
 from vertebra._vertebra import IntegrityError, InterfaceError, NotFoundError, OperationalError, PoolExhaustedError
 from vertebra.db.adapters.postgres.binds import compile_postgres_binds
 from vertebra.db.adapters.postgres.types import (
-    PgJson,
+    PgJSON,
     PostgresArrowResult,
     PostgresColumn,
     PostgresPipelineOperation,
@@ -57,7 +57,7 @@ _VTBARROW_MAGIC = b"VTBARROW"
 
 def _coerce_sqlite_param(value: Any) -> Any:
     """Adapt PostgreSQL parameter wrappers for in-memory SQLite execution."""
-    if isinstance(value, PgJson):
+    if isinstance(value, PgJSON):
         return None if value.value is None else json.dumps(value.value)
     return value
 
@@ -337,8 +337,8 @@ class FakePostgresCluster:
                         _make_col(str(desc[0]), attribute_number=idx + 1) for idx, desc in enumerate(cur.description)
                     )
                     fetched = tuple(tuple(row) for row in cur.fetchall())
-                    if len(params_tuple) == 1 and isinstance(params_tuple[0], PgJson) and params_tuple[0].value is None:
-                        fetched = ((PgJson(None),),)
+                    if len(params_tuple) == 1 and isinstance(params_tuple[0], PgJSON) and params_tuple[0].value is None:
+                        fetched = ((PgJSON(None),),)
                     return PostgresQueryResult(
                         columns=col_objs,
                         rows=fetched,
@@ -707,7 +707,7 @@ class _BaseFakePostgresCursor:
 
     def _apply_result(self, res: Any) -> None:
         self._rows = [
-            tuple(None if isinstance(cell, PgJson) and cell.value is None else cell for cell in row) for row in res.rows
+            tuple(None if isinstance(cell, PgJSON) and cell.value is None else cell for cell in row) for row in res.rows
         ]
         self._pos = 0
         self._description = (

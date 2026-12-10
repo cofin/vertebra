@@ -393,10 +393,10 @@ class A2AService(StreamHostMixin):
         if responder is None or message.task_id or resolved.push_notification_config or resolved.return_immediately:
             return None
         self._validate_incoming_message(message)
-        _validate_history_length(resolved.history_length)
+        self._validate_history_length(resolved.history_length)
         if context is not None:
             context.cancellation_token.raise_if_cancelled()
-        responder_context = _execution_context(
+        responder_context = self._execution_context(
             context, tenant, resolved, cancellation_token=context.cancellation_token if context is not None else None
         )
         token = bind_agent_context(responder_context)
@@ -428,9 +428,9 @@ class A2AService(StreamHostMixin):
         """Accept an A2A 1.0 message and return the current or settled task."""
         self.require_atomic_task_store()
         resolved = options or A2ASendOptions()
-        _validate_history_length(resolved.history_length)
+        self._validate_history_length(resolved.history_length)
         reservation, _ = await self._begin_message(
-            message, _scoped_owner(context, tenant), context, resolved, tenant=tenant
+            message, self._scoped_owner(context, tenant), context, resolved, tenant=tenant
         )
         task = reservation.task if resolved.return_immediately else await self._await_message(reservation)
         return self._task_view(task, resolved.history_length)
@@ -447,8 +447,8 @@ class A2AService(StreamHostMixin):
         self.require_atomic_task_store()
         self._require_streaming()
         resolved = options or A2ASendOptions()
-        _validate_history_length(resolved.history_length)
-        owner_id = _scoped_owner(context, tenant)
+        self._validate_history_length(resolved.history_length)
+        owner_id = self._scoped_owner(context, tenant)
         reservation, initial_frame = await self._begin_message(message, owner_id, context, resolved, tenant=tenant)
         task = reservation.task
         snapshot = self._task_view(task, resolved.history_length)
@@ -467,7 +467,7 @@ class A2AService(StreamHostMixin):
         """Read an active A2A 1.0 task snapshot then follow updates without owning its execution."""
         self.require_atomic_task_store()
         self._require_streaming()
-        owner_id = _scoped_owner(context, tenant)
+        owner_id = self._scoped_owner(context, tenant)
         task = self._task_view(await self._store(self.task_store.get, task_id, owner_id))
         if task.status.state in TERMINAL_A2A_STATES:
             raise JSONRPCException(
@@ -489,8 +489,8 @@ class A2AService(StreamHostMixin):
         history_length: int | None = None,
     ) -> Task:
         """Return an owner-scoped A2A 1.0 task with the requested history window."""
-        _validate_history_length(history_length)
-        return self._task_view(self.task_store.get(task_id, _scoped_owner(context, tenant)), history_length)
+        self._validate_history_length(history_length)
+        return self._task_view(self.task_store.get(task_id, self._scoped_owner(context, tenant)), history_length)
 
     def list_tasks(
         self,
@@ -506,13 +506,13 @@ class A2AService(StreamHostMixin):
         status_timestamp_after: str | None = None,
     ) -> A2ATaskPage:
         """List visible A2A 1.0 tasks by status timestamp, optionally filtering their state and context."""
-        _validate_history_length(history_length)
+        self._validate_history_length(history_length)
         if not 1 <= page_size <= 100:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Page size must be in 1–100"))
         cutoff = _a2a_task_cache.parse_timestamp(status_timestamp_after)
         if status_timestamp_after is not None and cutoff is None:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid status timestamp"))
-        owner_id = _scoped_owner(context, tenant)
+        owner_id = self._scoped_owner(context, tenant)
         scope = hashlib.sha256(encode_json_bytes([owner_id, context_id, status, status_timestamp_after])).hexdigest()
         boundary = _a2a_task_cache.parse_task_page_token(page_token, scope) if page_token else None
         page, total = self.task_store.task_page(
@@ -529,7 +529,7 @@ class A2AService(StreamHostMixin):
 
     async def cancel_task(self, task_id: str, context: AgentContext | None = None, *, tenant: str = "") -> Task:
         """Commit A2A 1.0 task cancellation before interrupting executor work."""
-        return await self._cancel_task(task_id, _scoped_owner(context, tenant))
+        return await self._cancel_task(task_id, self._scoped_owner(context, tenant))
 
     async def create_push_notification_config(
         self,
@@ -542,7 +542,7 @@ class A2AService(StreamHostMixin):
     ) -> TaskPushNotificationConfig:
         """Validate and store an A2A 1.0 webhook for a visible task."""
         self._require_push()
-        owner_id = _scoped_owner(context, tenant)
+        owner_id = self._scoped_owner(context, tenant)
         await self._store(self.task_store.get, task_id, owner_id)
         await self._validate_push_url(config)
         await self._store(self.task_store.get, task_id, owner_id)
@@ -550,17 +550,17 @@ class A2AService(StreamHostMixin):
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Push configuration IDs differ"))
         named = msgspec.structs.replace(config, id=config_id or config.id)
         registered = self.push_dispatcher.add_config(task_id, named, owner_id)
-        return TaskPushNotificationConfig(task_id=task_id, config=_public_push_config(registered))
+        return TaskPushNotificationConfig(task_id=task_id, config=self._public_push_config(registered))
 
     def get_push_notification_config(
         self, task_id: str, config_id: str, context: AgentContext | None = None, *, tenant: str = ""
     ) -> TaskPushNotificationConfig:
         """Retrieve a visible A2A 1.0 webhook configuration and omit its credentials."""
         self._require_push()
-        owner_id = _scoped_owner(context, tenant)
+        owner_id = self._scoped_owner(context, tenant)
         self.task_store.get(task_id, owner_id)
         registered = self.push_dispatcher.get_named_config(task_id, config_id, owner_id)
-        return TaskPushNotificationConfig(task_id=task_id, config=_public_push_config(registered))
+        return TaskPushNotificationConfig(task_id=task_id, config=self._public_push_config(registered))
 
     def list_push_notification_configs(
         self,
@@ -573,7 +573,7 @@ class A2AService(StreamHostMixin):
     ) -> A2APushConfigPage:
         """Return the caller's A2A 1.0 webhook configurations for one task."""
         self._require_push()
-        owner_id = _scoped_owner(context, tenant)
+        owner_id = self._scoped_owner(context, tenant)
         self.task_store.get(task_id, owner_id)
         if page_size < 1:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Page size must be positive"))
@@ -581,7 +581,8 @@ class A2AService(StreamHostMixin):
         page = paginate_sequence(configs, cursor=page_token or None, page_size=page_size)
         return A2APushConfigPage(
             configs=tuple(
-                TaskPushNotificationConfig(task_id=task_id, config=_public_push_config(config)) for config in page.items
+                TaskPushNotificationConfig(task_id=task_id, config=self._public_push_config(config))
+                for config in page.items
             ),
             next_page_token=page.next_cursor,
         )
@@ -591,7 +592,7 @@ class A2AService(StreamHostMixin):
     ) -> None:
         """Remove a named A2A 1.0 webhook from a task visible to the caller."""
         self._require_push()
-        owner_id = _scoped_owner(context, tenant)
+        owner_id = self._scoped_owner(context, tenant)
         self.task_store.get(task_id, owner_id)
         self.push_dispatcher.delete_named_config(task_id, config_id, owner_id)
 
@@ -1057,7 +1058,7 @@ class A2AService(StreamHostMixin):
                 yield frame, update
                 if self._ends_stream(update, stop_on_interrupt=stop_on_interrupt):
                     return
-            yield _status_frame(settled), settled
+            yield self._status_frame(settled), settled
             return
 
     async def _poll_updates(
@@ -1084,7 +1085,7 @@ class A2AService(StreamHostMixin):
 
             settled = self._status_update(await self._store(self.task_store.get, task_id, owner_id))
             if self._ends_stream(settled, stop_on_interrupt=stop_on_interrupt):
-                yield _status_frame(settled), settled
+                yield self._status_frame(settled), settled
                 return
             with anyio.move_on_after(0.05):
                 try:
@@ -1196,7 +1197,7 @@ class A2AService(StreamHostMixin):
             initial_event = TaskStatusUpdateEvent(task_id=task.task_id, context_id=task.context_id, status=task.status)
             frame = self._publish_event(task.task_id, initial_event)
             if launch:
-                runner_context = _execution_context(context, tenant, options)
+                runner_context = self._execution_context(context, tenant, options)
                 job = asyncio.create_task(self._run_message(reservation, initial_event, runner_context))
                 self._running[reservation.key] = job
                 self._running_contexts[job] = runner_context
@@ -1482,6 +1483,61 @@ class A2AService(StreamHostMixin):
             update.final or (stop_on_interrupt and update.status.state in {"input-required", "auth-required"})
         )
 
+    @staticmethod
+    def _scoped_owner(context: AgentContext | None, tenant: str) -> str:
+        identity = context.identity if context is not None else None
+        effective_tenant = tenant or (identity.tenant_id if identity is not None else "default")
+        owner: tuple[str | None, ...]
+        if identity is None or not identity.is_authenticated:
+            owner = ("anonymous", effective_tenant)
+        elif identity.user_id is not None:
+            owner = ("authenticated", effective_tenant, "user_id", identity.user_id)
+        elif identity.email is not None:
+            owner = ("authenticated", effective_tenant, "email", identity.email)
+        else:
+            owner = ("authenticated", effective_tenant, "client_cert_subject", identity.client_cert_subject)
+        return "a2a_" + base64.urlsafe_b64encode(encode_json_bytes(owner)).decode("ascii")
+
+    @staticmethod
+    def _execution_context(
+        context: AgentContext | None,
+        tenant: str,
+        options: A2ASendOptions,
+        *,
+        cancellation_token: CancellationToken | None = None,
+    ) -> AgentContext:
+        """Fork the caller context for one execution, sharing `cancellation_token` when one is given."""
+        a2a = {"accepted_output_modes": options.accepted_output_modes, "request_metadata": options.metadata}
+        if context is None:
+            identity = CallerIdentity(tenant_id=tenant) if tenant else None
+            return AgentContext(identity, cancellation_token=cancellation_token, metadata={"a2a": a2a})
+        identity = msgspec.structs.replace(context.identity, tenant_id=tenant) if tenant else context.identity
+        return type(context)(
+            identity,
+            session_id=context.session_id,
+            turn_id=context.turn_id,
+            cancellation_token=cancellation_token,
+            progress_reporter=context.progress_reporter,
+            trace_context=context.trace_context,
+            metadata={**context.metadata, "a2a": a2a},
+        )
+
+    @staticmethod
+    def _public_push_config(config: PushNotificationConfig) -> PushNotificationConfig:
+        authentication = config.authentication
+        if authentication is not None:
+            authentication = msgspec.structs.replace(authentication, credentials=None)
+        return msgspec.structs.replace(config, token=None, authentication=authentication)
+
+    @staticmethod
+    def _validate_history_length(history_length: int | None) -> None:
+        if history_length is not None and history_length < 0:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="History length cannot be negative"))
+
+    @staticmethod
+    def _status_frame(update: TaskStatusUpdateEvent) -> SseFrame:
+        return SseFrame(event=update.kind, data=encode_json_bytes(update))
+
 
 class HubWireRequest:
     """Request from an SSE binding that the next task stream it opens also opens a hub stream.
@@ -1539,58 +1595,3 @@ class _SettlementWake:
         self.fired = True
         if self.scope is not None:
             self.scope.cancel()
-
-
-def _scoped_owner(context: AgentContext | None, tenant: str) -> str:
-    identity = context.identity if context is not None else None
-    effective_tenant = tenant or (identity.tenant_id if identity is not None else "default")
-    owner: tuple[str | None, ...]
-    if identity is None or not identity.is_authenticated:
-        owner = ("anonymous", effective_tenant)
-    elif identity.user_id is not None:
-        owner = ("authenticated", effective_tenant, "user_id", identity.user_id)
-    elif identity.email is not None:
-        owner = ("authenticated", effective_tenant, "email", identity.email)
-    else:
-        owner = ("authenticated", effective_tenant, "client_cert_subject", identity.client_cert_subject)
-    return "a2a_" + base64.urlsafe_b64encode(encode_json_bytes(owner)).decode("ascii")
-
-
-def _execution_context(
-    context: AgentContext | None,
-    tenant: str,
-    options: A2ASendOptions,
-    *,
-    cancellation_token: CancellationToken | None = None,
-) -> AgentContext:
-    """Fork the caller context for one execution, sharing `cancellation_token` when one is given."""
-    a2a = {"accepted_output_modes": options.accepted_output_modes, "request_metadata": options.metadata}
-    if context is None:
-        identity = CallerIdentity(tenant_id=tenant) if tenant else None
-        return AgentContext(identity, cancellation_token=cancellation_token, metadata={"a2a": a2a})
-    identity = msgspec.structs.replace(context.identity, tenant_id=tenant) if tenant else context.identity
-    return type(context)(
-        identity,
-        session_id=context.session_id,
-        turn_id=context.turn_id,
-        cancellation_token=cancellation_token,
-        progress_reporter=context.progress_reporter,
-        trace_context=context.trace_context,
-        metadata={**context.metadata, "a2a": a2a},
-    )
-
-
-def _public_push_config(config: PushNotificationConfig) -> PushNotificationConfig:
-    authentication = config.authentication
-    if authentication is not None:
-        authentication = msgspec.structs.replace(authentication, credentials=None)
-    return msgspec.structs.replace(config, token=None, authentication=authentication)
-
-
-def _validate_history_length(history_length: int | None) -> None:
-    if history_length is not None and history_length < 0:
-        raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="History length cannot be negative"))
-
-
-def _status_frame(update: TaskStatusUpdateEvent) -> SseFrame:
-    return SseFrame(event=update.kind, data=encode_json_bytes(update))

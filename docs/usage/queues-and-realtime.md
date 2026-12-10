@@ -422,7 +422,11 @@ server that accepts each socket and closes it inside that period uses up
 On another WebSocket-capable ASGI server the mount serves the socket in
 Python and keeps tickets in `store`, a process-local
 `MemoryRealtimeTicketStore` by default. Supply `subscribe` to stream room
-publications to each socket. For several workers, implement
+publications to each socket. For unprojected rooms `subscribe(room)` receives
+the `LiveStateRoom`; for projected rooms with a `publish_fn`, supply a
+two-argument `subscribe(room, viewer_channel)` callback so each socket consumes
+its isolated viewer topic (passing a one-argument `subscribe` raises
+`ImproperConfigurationError`). For several workers, implement
 `RealtimeTicketStore` with an atomic conditional consume and one shared
 namespace per deployment.
 
@@ -430,6 +434,106 @@ The Apple arm64 Tauri fixture sends `tauri://localhost` from WKWebView.
 It shares one refresh across concurrent HTTP 401s, negotiates
 `vertebra.livestate.v1`, and synchronizes binary room state again after an
 expired socket obtains a new ticket.
+
+### Per-viewer LiveState projection
+
+Rooms that hold sensitive or role-scoped fields can project snapshots and
+deltas per viewer without splitting state into separate `LiveState` objects.
+Pass `project_snapshot`, `project_delta`, and an optional `viewer_key` function
+to `LiveStateRoom`:
+
+- **`project_snapshot(snapshot, principal)`**: Transforms the full state
+  dictionary before encoding each `SYNC_RESPONSE` frame for a connecting or
+  resyncing viewer.
+- **`project_delta(frame, principal)`**: Transforms or redacts outbound delta
+  frames (`FIELD_SET`, `FIELD_DELETE`, `OBJECT_REPLACE`, `BATCH_PATCH`). Return
+  `None` to suppress delivery of a delta to that viewer group while keeping the
+  canonical state update intact.
+- **`viewer_key(principal)`**: Maps principals that share identical visibility
+  to one visibility group (for example, `"admin"` versus `"member"`). When
+  omitted, `LiveStateRoom` defaults to `"{tenant_id}:{subject}"` (or `subject`,
+  or `"anonymous"`).
+
+Viewers with the same resolved key share one reference-counted viewer channel
+(`f"{room.channel}#{key}"`). `LiveStateRoom` projects and encodes each delta
+once per active visibility group instead of once per socket, attaching and
+detaching groups automatically through `LiveStateTicketMount`. Unprojected
+rooms (where neither `project_snapshot` nor `project_delta` is set) keep the
+single-encode shared-topic path unchanged with no per-viewer overhead.
+
+Mounted through `LiveStateTicketMount`, each socket subscribes only to its own
+private viewer topic in the ingress hub, isolating projected broadcasts across
+roles and tenants. If a periodic authority recheck changes a viewer's resolved
+`viewer_channel`, the mount closes the socket so the client reconnects under
+its new visibility group.
+
+```python
+from collections.abc import AsyncIterator
+from typing import Any
+
+from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame
+from vertebra.framework.realtime_auth import LiveStateTicketMount
+from vertebra.framework.security import Principal
+
+
+class OrderBoard(LiveState):
+    public_count: int = 0
+    internal_margin: int = 0
+
+
+INTERNAL_MARGIN_ID = OrderBoard.compute_field_id("internal_margin")
+
+
+def viewer_group(principal: Principal | None) -> str:
+    if principal is not None and "admin" in principal.roles:
+        return "admin"
+    return "member"
+
+
+def project_board_snapshot(
+    snapshot: dict[str, Any],
+    principal: Principal | None,
+) -> dict[str, Any]:
+    if viewer_group(principal) == "admin":
+        return snapshot
+    return {k: v for k, v in snapshot.items() if k != "internal_margin"}
+
+
+def project_board_delta(
+    frame: StateDeltaFrame,
+    principal: Principal | None,
+) -> StateDeltaFrame | None:
+    if frame.field_id == INTERNAL_MARGIN_ID and viewer_group(principal) != "admin":
+        return None
+    return frame
+
+
+board_room = LiveStateRoom(
+    "orders",
+    OrderBoard(),
+    publish_fn=live.publish,
+    project_snapshot=project_board_snapshot,
+    project_delta=project_board_delta,
+    viewer_key=viewer_group,
+)
+
+
+async def subscribe_viewer_channel(
+    room: LiveStateRoom,
+    viewer_channel: str,
+) -> AsyncIterator[bytes]:
+    async for frame in channel_bus.subscribe(viewer_channel):
+        yield frame
+
+
+asgi_mount = LiveStateTicketMount(
+    audience="orders",
+    origins=origins,
+    authenticate=verify_api_bearer,
+    resolve_room=resolve_authorized_room,
+    subscribe=subscribe_viewer_channel,
+)
+```
 
 ## Key-Value Stores & Email
 

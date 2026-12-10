@@ -1,4 +1,4 @@
-//! Synchronous PyO3 `SyncDb2Pool` wrapping [`Db2PoolCore`] with single-call helpers,
+//! Synchronous PyO3 `SyncDB2Pool` wrapping [`Db2PoolCore`] with single-call helpers,
 //! `acquire`/`release`, and lazy Arrow batch streaming.
 
 use std::sync::Arc;
@@ -16,15 +16,15 @@ use crate::py_common::{
 };
 use crate::runner::Db2StatementRunner;
 use crate::streaming::{Db2OwnedConn, open_arrow_batch_stream, run_to_arrow_shm};
-use crate::sync_client::{SyncDb2ArrowStream, SyncDb2Client};
+use crate::sync_client::{SyncDB2ArrowStream, SyncDB2Client};
 
-/// Synchronous bounded IBM Db2 connection pool (`vertebra._db2.SyncDb2Pool`).
+/// Synchronous bounded IBM Db2 connection pool (`vertebra._db2.SyncDB2Pool`).
 #[pyclass(module = "vertebra._db2", frozen, immutable_type)]
-pub struct SyncDb2Pool {
+pub struct SyncDB2Pool {
     pool: Db2PoolCore,
 }
 
-impl SyncDb2Pool {
+impl SyncDB2Pool {
     fn check_open(&self, py: Python<'_>) -> PyResult<()> {
         if self.pool.metrics().closed {
             return Err(db2_error_to_py(py, Db2Error::config("pool is closed")));
@@ -34,7 +34,7 @@ impl SyncDb2Pool {
 }
 
 #[pymethods]
-impl SyncDb2Pool {
+impl SyncDB2Pool {
     #[new]
     #[pyo3(
         signature = (dsn = None, **kwargs),
@@ -81,7 +81,7 @@ impl SyncDb2Pool {
         self.pool.metrics().closed
     }
 
-    fn acquire(&self, py: Python<'_>) -> PyResult<SyncDb2Client> {
+    fn acquire(&self, py: Python<'_>) -> PyResult<SyncDB2Client> {
         self.check_open(py)?;
         let pool = self.pool.clone();
         let pooled = run_sync_with_completion_queue(py, async move { pool.acquire().await })
@@ -91,10 +91,10 @@ impl SyncDb2Pool {
             Arc::clone(self.pool.secrets()),
             pooled,
         );
-        Ok(SyncDb2Client::from_core(core))
+        Ok(SyncDB2Client::from_core(core))
     }
 
-    fn release(&self, py: Python<'_>, client: &SyncDb2Client) -> PyResult<()> {
+    fn release(&self, py: Python<'_>, client: &SyncDB2Client) -> PyResult<()> {
         client.core().lease.release(py);
         let core = Arc::clone(client.core());
         run_sync_with_completion_queue(py, core.close_async())
@@ -222,7 +222,7 @@ impl SyncDb2Pool {
         sql: &str,
         parameters: Option<&Bound<'_, PyAny>>,
         batch_size: usize,
-    ) -> PyResult<SyncDb2ArrowStream> {
+    ) -> PyResult<SyncDB2ArrowStream> {
         self.check_open(py)?;
         let bound = extract_py_params(py, parameters).map_err(|err| db2_error_to_py(py, err))?;
         let pool = self.pool.clone();
@@ -233,7 +233,7 @@ impl SyncDb2Pool {
             open_arrow_batch_stream(Db2OwnedConn::Pooled(pooled), sql_owned, bound, eff_batch).await
         })
         .map_err(|err| db2_error_to_py(py, err))?;
-        Ok(SyncDb2ArrowStream::new(channel, None))
+        Ok(SyncDB2ArrowStream::new(channel, None))
     }
 
     fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
@@ -270,7 +270,7 @@ mod tests {
             kwargs
                 .set_item("pool_max_size", 8_i64)
                 .expect("pool_max_size");
-            let pool = SyncDb2Pool::new(py, Some("db2://127.0.0.1:50000/SAMPLE"), Some(&kwargs))
+            let pool = SyncDB2Pool::new(py, Some("db2://127.0.0.1:50000/SAMPLE"), Some(&kwargs))
                 .expect("pool");
             assert_eq!(pool.max_size(), 1);
             assert_eq!(pool.size(), 0);
@@ -282,7 +282,7 @@ mod tests {
     fn test_sync_pool_closed_guard_and_metrics_shape() {
         Python::initialize();
         Python::attach(|py| {
-            let pool = SyncDb2Pool::new(py, Some("db2://db2inst1:pw@127.0.0.1:50000/SAMPLE"), None)
+            let pool = SyncDB2Pool::new(py, Some("db2://db2inst1:pw@127.0.0.1:50000/SAMPLE"), None)
                 .expect("pool");
             assert_eq!(pool.size(), 0);
             assert_eq!(pool.idle_size(), 0);

@@ -16,8 +16,8 @@ mod lease;
 mod statement_cache;
 
 pub use cache::{
-    SHM_CACHE_MAX_KEY_BYTES, SHM_CACHE_MAX_VALUE_BYTES, ShmCache, ShmCacheHeader, ShmCacheSlot,
-    ShmCacheStats,
+    SHM_CACHE_MAX_KEY_BYTES, SHM_CACHE_MAX_VALUE_BYTES, SharedCache, SharedCacheStats,
+    ShmCacheHeader, ShmCacheSlot,
 };
 pub use lease::ShmLeaseTable;
 pub use statement_cache::{

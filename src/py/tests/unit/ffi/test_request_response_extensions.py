@@ -1,10 +1,13 @@
-"""Tests for PyO3 `Request` (`client`, `scheme`, `host`) and `Response` header mutation extensions."""
+"""Tests for PyO3 `Request` (`client`, `scheme`, `host`), `Headers`, `RsgiScope`, and `Response` extensions."""
 
 from __future__ import annotations
 
+import gc
+import weakref
+
 import pytest
 
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import Request, Response, RsgiScope
 
 
 def test_request_from_parts_defaults_for_client_scheme_and_host() -> None:
@@ -147,3 +150,147 @@ def test_response_set_header_rejects_crlf_and_nul_values(bad_value: str) -> None
     with pytest.raises(ValueError, match="header value must not contain control bytes"):
         resp.set_header("content-security-policy", bad_value)
     assert resp.headers == [(b"Content-Security-Policy", b"default-src 'self'")]
+
+
+@pytest.mark.parametrize(
+    ("lookup_key", "expected_value"),
+    [
+        ("host", "api.example.com"),
+        ("HOST", "api.example.com"),
+        ("content-type", "application/json"),
+        ("Content-Type", "application/json"),
+        ("x-forwarded-for", "203.0.113.1"),
+        ("x-very-long-mixed-case-custom-header-name-over-32", "long-value"),
+        ("X-VERY-LONG-MIXED-CASE-CUSTOM-HEADER-NAME-OVER-32", "long-value"),
+        ("x-unicode-note", "café-🚀"),
+    ],
+)
+def test_request_headers_lookup_hits_and_misses(lookup_key: str, expected_value: str) -> None:
+    """`Request.headers` resolves case-insensitive hits and returns defaults on misses without raising."""
+    req = Request.from_parts(
+        "GET",
+        "/headers",
+        headers=[
+            ("Host", "api.example.com"),
+            ("Content-Type", "application/json"),
+            ("X-Forwarded-For", "203.0.113.1"),
+            ("x-forwarded-for", "203.0.113.2"),
+            ("X-Very-Long-Mixed-Case-Custom-Header-Name-Over-32", "long-value"),
+            ("X-Unicode-Note", "café-🚀"),
+        ],
+    )
+    headers = req.headers
+
+    assert lookup_key in headers
+    assert headers[lookup_key] == expected_value
+    assert headers.get(lookup_key) == expected_value
+    assert headers.get(lookup_key, "fallback") == expected_value
+
+    assert "x-missing" not in headers
+    assert headers.get("x-missing") is None
+    assert headers.get("x-missing", "fallback") == "fallback"
+    with pytest.raises(KeyError, match="x-missing"):
+        _ = headers["x-missing"]
+
+
+def test_request_headers_materialization_and_snapshot_lifetime_after_gc() -> None:
+    """A `Headers` proxy and its iterator keep snapshot bytes alive after the parent `Request` is collected."""
+    raw_headers = [
+        ("Host", "api.example.com"),
+        ("X-Forwarded-For", "203.0.113.1"),
+        ("x-forwarded-for", "203.0.113.2"),
+        ("X-Very-Long-Mixed-Case-Custom-Header-Name-Over-32", "long-value"),
+        ("X-Unicode-Note", "café-🚀"),
+        ("X-Empty", ""),
+    ]
+    req = Request.from_parts("GET", "/headers", headers=raw_headers)
+    req_ref = weakref.ref(req)
+    headers = req.headers
+    retained_iter = iter(headers)
+
+    del req
+    gc.collect()
+    assert req_ref() is None
+
+    expected_keys = [
+        "host",
+        "x-forwarded-for",
+        "x-forwarded-for",
+        "x-very-long-mixed-case-custom-header-name-over-32",
+        "x-unicode-note",
+        "x-empty",
+    ]
+    expected_values = [
+        "api.example.com",
+        "203.0.113.1",
+        "203.0.113.2",
+        "long-value",
+        "café-🚀",
+        "",
+    ]
+
+    assert len(headers) == len(raw_headers)
+    assert headers.keys() == expected_keys
+    assert headers.values() == expected_values
+    assert headers.items() == list(zip(expected_keys, expected_values, strict=True))
+    assert list(headers) == expected_keys
+    assert list(retained_iter) == expected_keys
+    assert headers.get_all("X-Forwarded-For") == ["203.0.113.1", "203.0.113.2"]
+    assert headers.get_all("x-missing") == []
+    assert headers.asgi_items() == [
+        (b"host", b"api.example.com"),
+        (b"x-forwarded-for", b"203.0.113.1"),
+        (b"x-forwarded-for", b"203.0.113.2"),
+        (b"x-very-long-mixed-case-custom-header-name-over-32", b"long-value"),
+        (b"x-unicode-note", "café-🚀".encode()),
+        (b"x-empty", b""),
+    ]
+    assert headers.as_dict() == {
+        "host": "api.example.com",
+        "x-forwarded-for": "203.0.113.2",
+        "x-very-long-mixed-case-custom-header-name-over-32": "long-value",
+        "x-unicode-note": "café-🚀",
+        "x-empty": "",
+    }
+
+
+def test_rsgi_scope_headers_matches_request_and_survives_parent_drop() -> None:
+    """`RsgiScope.headers` shares snapshot-backed semantics with `Request.headers` and survives scope drop."""
+    raw_headers = [
+        ("Host", "api.example.com"),
+        ("Content-Type", "application/json"),
+        ("X-Forwarded-For", "203.0.113.1"),
+        ("x-forwarded-for", "203.0.113.2"),
+        ("X-Very-Long-Mixed-Case-Custom-Header-Name-Over-32", "long-value"),
+        ("X-Unicode-Note", "café-🚀"),
+    ]
+    req = Request.from_parts("GET", "/rsgi", headers=raw_headers)
+    scope = RsgiScope(method="GET", path="/rsgi", headers=raw_headers)
+
+    scope_headers = scope.headers
+    scope_iter = iter(scope_headers)
+    req_headers = req.headers
+
+    del scope
+    gc.collect()
+
+    assert scope_headers.keys() == req_headers.keys()
+    assert scope_headers.values() == req_headers.values()
+    assert scope_headers.items() == req_headers.items()
+    assert scope_headers.asgi_items() == req_headers.asgi_items()
+    assert scope_headers.as_dict() == {
+        "Host": "api.example.com",
+        "Content-Type": "application/json",
+        "X-Forwarded-For": "203.0.113.1",
+        "x-forwarded-for": "203.0.113.2",
+        "X-Very-Long-Mixed-Case-Custom-Header-Name-Over-32": "long-value",
+        "X-Unicode-Note": "café-🚀",
+    }
+    assert scope_headers.get_all("x-forwarded-for") == req_headers.get_all("x-forwarded-for")
+    assert list(scope_headers) == list(req_headers)
+    assert list(scope_iter) == list(req_headers)
+    assert scope_headers.get("x-missing") is None
+    assert scope_headers.get("x-missing", "fallback") == "fallback"
+    assert scope_headers["X-Unicode-Note"] == "café-🚀"
+    with pytest.raises(KeyError, match="x-missing"):
+        _ = scope_headers["x-missing"]

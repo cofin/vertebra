@@ -22,7 +22,7 @@ from vertebra.extensions.sqlspec.provider.arrow import (
     _unlink_arrow_shm,
     _write_vtbarrow_cursor,
 )
-from vertebra.extensions.sqlspec.provider.rpc import BrokerRpcRequest, BrokerRpcResponse
+from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import VertebraError
 from vertebra.utils.sync_tools import SyncPool
 
@@ -57,7 +57,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
     )
     _UPSTREAM_TYPE_LABEL: ClassVar[str] = "AsyncDatabaseConfig, NoPoolAsyncConfig, or AsyncDriverAdapterBase"
     _op_handlers: ClassVar[
-        Mapping[str, Callable[[SQLSpecAsyncProvider, BrokerRpcRequest, tuple[int, int]], Awaitable[BrokerRpcResponse]]]
+        Mapping[str, Callable[[SQLSpecAsyncProvider, BrokerRPCRequest, tuple[int, int]], Awaitable[BrokerRPCResponse]]]
     ]
 
     def __init__(
@@ -78,12 +78,12 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
             arrow_threshold_bytes=arrow_threshold_bytes,
         )
 
-    async def handle_request(self, request: BrokerRpcRequest) -> BrokerRpcResponse:
-        """Execute an asynchronous BrokerRpcRequest without event-loop thread blocking."""
+    async def handle_request(self, request: BrokerRPCRequest) -> BrokerRPCResponse:
+        """Execute an asynchronous BrokerRPCRequest without event-loop thread blocking."""
         key = (request.slot_idx, request.generation)
         handler = self._op_handlers.get(request.op)
         if handler is None:
-            msg = f"Unsupported BrokerRpcRequest operation: {request.op!r}"
+            msg = f"Unsupported BrokerRPCRequest operation: {request.op!r}"
             return self._error_response(request, key, VertebraError(msg))
         try:
             return await handler(self, request, key)
@@ -92,7 +92,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
             return self._error_response(request, key, exc)
 
     async def handle_raw_frame(self, frame: bytes | bytearray | memoryview) -> bytes:
-        """Decode a msgpack or JSON BrokerRpcRequest frame, execute asynchronously, and encode the response."""
+        """Decode a msgpack or JSON BrokerRPCRequest frame, execute asynchronously, and encode the response."""
         req, is_json = self._decode_raw_frame(frame)
         resp = await self.handle_request(req)
         return self._encode_raw_response(resp, is_json=is_json)
@@ -107,13 +107,13 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         for name, cursor in arrow_items:
             await SyncPool.default().submit_async(_unlink_arrow_shm, name, cursor)
 
-    async def _op_arrow_release(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_arrow_release(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Release and unlink an active VTBARROW SHM segment referenced by request."""
         if request.arrow_shm_name:
             await self._release_arrow_buffer(request.arrow_shm_name, key=key)
         return self._ok_response(request, in_tx=self._tx_state_for(key, request.in_tx))
 
-    async def _op_acquire(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_acquire(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Acquire a lease slot and check out an upstream session asynchronously."""
         slot_idx, generation = await self._acquire_slot(request)
         lease_key = (slot_idx, generation)
@@ -131,12 +131,12 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
             raise
         return self._ok_response(request, slot_idx=slot_idx, generation=generation, in_tx=False)
 
-    async def _op_release(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_release(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Release the pinned session and associated resources for key asynchronously."""
         await self._release_session(key, request.in_tx)
         return self._ok_response(request, in_tx=False)
 
-    async def _op_commit(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_commit(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Commit an active transaction on the leased session for key asynchronously."""
         session: AsyncDriverAdapterBase | None = self.get_leased_session(key[0], key[1])
         if session is None:
@@ -146,7 +146,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         self._clear_tx_state_if_leased(key)
         return self._ok_response(request, in_tx=False)
 
-    async def _op_rollback(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_rollback(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Roll back an active transaction and close open streams for key asynchronously."""
         await self._close_lease_streams(key)
         session: AsyncDriverAdapterBase | None = self.get_leased_session(key[0], key[1])
@@ -156,7 +156,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         await self._exec_rollback(session, key)
         return self._ok_response(request, in_tx=False)
 
-    async def _op_stream_close(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_stream_close(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Close and unregister a specific stream for key asynchronously."""
         stream = self._remove_stream(key, request.stream_id)
         if stream is not None:
@@ -168,7 +168,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
             has_more=False,
         )
 
-    async def _op_stream_fetch(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_stream_fetch(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Fetch the next chunk from an active stream asynchronously, closing on exhaustion or error."""
         if request.chunk_rows < 0:
             msg = "chunk_rows must be greater than 0"
@@ -196,14 +196,14 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
             has_more=has_more,
         )
 
-    async def _op_begin(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_begin(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Begin a transaction on the leased session for key asynchronously."""
         session = await self._ensure_session(key, request.pool_name)
         await session.begin()
         self._set_tx_state(key, True)
         return self._ok_response(request, in_tx=True)
 
-    async def _op_execute(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_execute(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute a SQL statement asynchronously and return rows, columns, and rowcount."""
         session = await self._ensure_session(key, request.pool_name)
         raw_res = await session.execute(*self._prepare_sql_args(request.sql, request.params))
@@ -216,7 +216,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
             rowcount=rowcount,
         )
 
-    async def _op_execute_many(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_execute_many(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute a batch DML operation asynchronously and return the affected row count."""
         session = await self._ensure_session(key, request.pool_name)
         res = await session.execute_many(request.sql, list(request.many_params))
@@ -224,38 +224,38 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         rowcount = affected if affected >= 0 else len(request.many_params)
         return self._ok_response(request, in_tx=self._tx_state_for(key, request.in_tx), rowcount=rowcount)
 
-    async def _op_select(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_select(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute a select query asynchronously, offloading Arrow SHM spills when thresholds are met."""
         session = await self._ensure_session(key, request.pool_name)
         raw_res = await session.execute(*self._prepare_sql_args(request.sql, request.params))
         rows, columns, _ = self._extract_sql_result(raw_res)
         return await self._build_select_response(request, key, rows, columns)
 
-    async def _op_select_one(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_select_one(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute select_one asynchronously and return the single row."""
         session = await self._ensure_session(key, request.pool_name)
         row = await session.select_one(*self._prepare_sql_args(request.sql, request.params))
         return self._ok_select_one_response(request, key, row)
 
-    async def _op_select_one_or_none(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_select_one_or_none(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute select_one_or_none asynchronously and return zero or one row."""
         session = await self._ensure_session(key, request.pool_name)
         row = await session.select_one_or_none(*self._prepare_sql_args(request.sql, request.params))
         return self._ok_select_one_response(request, key, row)
 
-    async def _op_select_value(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_select_value(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute select_value asynchronously and return a scalar value."""
         session = await self._ensure_session(key, request.pool_name)
         scalar = await session.select_value(*self._prepare_sql_args(request.sql, request.params))
         return self._ok_select_value_response(request, key, scalar)
 
-    async def _op_select_value_or_none(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_select_value_or_none(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute select_value_or_none asynchronously and return an optional scalar value."""
         session = await self._ensure_session(key, request.pool_name)
         scalar = await session.select_value_or_none(*self._prepare_sql_args(request.sql, request.params))
         return self._ok_select_value_response(request, key, scalar)
 
-    async def _op_select_to_arrow(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_select_to_arrow(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute select_to_arrow asynchronously and spill the result table into a VTBARROW ArrowCursor."""
         session = await self._ensure_session(key, request.pool_name)
         arrow_res = await session.select_to_arrow(*self._prepare_sql_args(request.sql, request.params))
@@ -273,7 +273,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
             arrow_byte_len=byte_len,
         )
 
-    async def _op_stream_open(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    async def _op_stream_open(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Validate chunk_rows, open a paged asynchronous stream, and return the first chunk."""
         if request.chunk_rows <= 0:
             msg = "chunk_rows must be greater than 0"
@@ -292,7 +292,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
             has_more=has_more,
         )
 
-    async def _acquire_slot(self, request: BrokerRpcRequest) -> tuple[int, int]:
+    async def _acquire_slot(self, request: BrokerRPCRequest) -> tuple[int, int]:
         """Acquire a (slot_idx, generation) pair asynchronously from broker or internal counter."""
         if request.generation > 0:
             return request.slot_idx, request.generation
@@ -379,12 +379,12 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
 
     async def _build_select_response(
         self,
-        request: BrokerRpcRequest,
+        request: BrokerRPCRequest,
         key: tuple[int, int],
         rows: list[dict[str, Any] | list[Any]],
         columns: list[str],
-    ) -> BrokerRpcResponse:
-        """Construct a select BrokerRpcResponse inline when small, offloading only VTBARROW Arrow spills."""
+    ) -> BrokerRPCResponse:
+        """Construct a select BrokerRPCResponse inline when small, offloading only VTBARROW Arrow spills."""
         in_tx = self._tx_state_for(key, request.in_tx)
         row_count = len(rows)
         if rows and self._should_spill_select(rows):

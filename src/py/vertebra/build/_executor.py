@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
+from vertebra.build._config import BuildConfig
 from vertebra.utils.serializers import decode_json
 
 __all__ = (
@@ -65,7 +66,8 @@ def detect_package_manager(
             raise ValueError(msg)
         return preferred
 
-    declared = _detect_from_project_files(project_dir)
+    frontend_dir = _resolve_frontend_dir(project_dir)
+    declared = _detect_from_project_files(frontend_dir)
     if declared is not None:
         return declared
 
@@ -82,7 +84,8 @@ def resolve_local_bin(project_dir: Path, command: str) -> Path | None:
     if not clean or "/" in clean or "\\" in clean or ".." in clean:
         return None
 
-    bin_dir = project_dir / "node_modules" / ".bin"
+    frontend_dir = _resolve_frontend_dir(project_dir)
+    bin_dir = frontend_dir / "node_modules" / ".bin"
     if not bin_dir.is_dir():
         return None
 
@@ -121,11 +124,12 @@ def build_exec_argv(
     command = parts[0]
     rest = parts[1:]
 
-    local_bin = resolve_local_bin(project_dir, command)
+    frontend_dir = _resolve_frontend_dir(project_dir)
+    local_bin = resolve_local_bin(frontend_dir, command)
     if local_bin is not None:
         return [str(local_bin), *rest]
 
-    selected = detect_package_manager(project_dir, preferred=manager)
+    selected = detect_package_manager(frontend_dir, preferred=manager)
     argv = _manager_exec_argv(selected, command, rest)
     if argv is not None:
         return argv
@@ -164,11 +168,12 @@ def build_vite_argv(
     Raises:
         RuntimeError: If Vite and all supported package-manager executors are unavailable.
     """
-    local_bin = resolve_local_bin(project_dir, "vite")
+    frontend_dir = _resolve_frontend_dir(project_dir)
+    local_bin = resolve_local_bin(frontend_dir, "vite")
     if local_bin is not None:
         return [str(local_bin), *args]
 
-    declared_manager = manager if manager is not None else _detect_from_project_files(project_dir)
+    declared_manager = manager if manager is not None else _detect_from_project_files(frontend_dir)
     if declared_manager is not None:
         if declared_manager not in _VALID_MANAGERS:
             valid = ", ".join(sorted(_VALID_MANAGERS))
@@ -189,6 +194,14 @@ def build_vite_argv(
 
     msg = "Neither 'vite' nor a supported package-manager executor (bunx, pnpm, yarn, deno, npx) found on PATH (Vite not found)"
     raise RuntimeError(msg)
+
+
+def _resolve_frontend_dir(project_dir: Path) -> Path:
+    """Resolve the frontend root directory from ``pyproject.toml`` when present, else *project_dir*."""
+    root = project_dir.resolve()
+    if (root / "pyproject.toml").is_file():
+        return BuildConfig.load(root).resolve_frontend_root(root)
+    return root
 
 
 def _detect_from_project_files(project_dir: Path) -> PackageManager | None:

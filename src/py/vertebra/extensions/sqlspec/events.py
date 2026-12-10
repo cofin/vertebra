@@ -41,14 +41,14 @@ if TYPE_CHECKING:
     from vertebra.db.driver.capabilities import AsyncNotificationSource, SyncNotificationSource
 
 __all__ = (
-    "ChangeFeedAsyncEventBackend",
-    "ChangeFeedSyncEventBackend",
+    "ChangeFeedAsyncEventsBackend",
+    "ChangeFeedSyncEventsBackend",
 )
 
 _logger = logging.getLogger(__name__)
 
 
-class ChangeFeedSyncEventBackend:
+class ChangeFeedSyncEventsBackend:
     """Synchronous SQLSpec event backend wrapping ``vertebra.db.cdc.ChangeFeed``.
 
     Supports optional durable checkpoint persistence via a configured
@@ -108,7 +108,7 @@ class ChangeFeedSyncEventBackend:
         if queue_store is not None:
             resolved_queue = build_queue_backend(queue_store._config, queue_store.settings)
             if not isinstance(resolved_queue, SyncTableEventQueue):
-                msg = "ChangeFeedSyncEventBackend requires a synchronous BaseEventQueueStore configuration"
+                msg = "ChangeFeedSyncEventsBackend requires a synchronous BaseEventQueueStore configuration"
                 raise ImproperConfigurationError(msg)
             table_queue = resolved_queue
         self._table_queue = table_queue
@@ -463,7 +463,7 @@ class ChangeFeedSyncEventBackend:
                 self._cond.notify_all()
 
 
-class ChangeFeedAsyncEventBackend:
+class ChangeFeedAsyncEventsBackend:
     """Asynchronous SQLSpec event backend wrapping ``vertebra.db.cdc.ChangeFeed``.
 
     Supports optional durable checkpoint persistence via a configured
@@ -523,7 +523,7 @@ class ChangeFeedAsyncEventBackend:
         if queue_store is not None:
             resolved_queue = build_queue_backend(queue_store._config, queue_store.settings)
             if not isinstance(resolved_queue, AsyncTableEventQueue):
-                msg = "ChangeFeedAsyncEventBackend requires an asynchronous BaseEventQueueStore configuration"
+                msg = "ChangeFeedAsyncEventsBackend requires an asynchronous BaseEventQueueStore configuration"
                 raise ImproperConfigurationError(msg)
             table_queue = resolved_queue
         self._table_queue = table_queue

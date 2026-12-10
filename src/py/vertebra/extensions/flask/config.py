@@ -21,13 +21,13 @@ class VertebraConfig(msgspec.Struct, frozen=True, gc=False):
     """Whether to compile ``app.url_map`` entries into a ``RouteCompiler``."""
 
     enable_fastpath: bool = True
-    """Whether opt-in ``@vertebra_route`` views dispatch through ``FastPath``."""
+    """Whether opt-in ``@vertebra_route`` views dispatch through ``DirectRouteDispatcher``."""
 
     offload_middlewares: bool = True
     """Whether to extract static mounts, compression, CORS, and OpenAPI offload specs."""
 
     use_msgspec_json: bool = True
-    """Whether to install ``MsgspecJSONProvider`` on Flask applications exposing ``app.json``."""
+    """Whether to install ``JSONProvider`` on Flask applications exposing ``app.json``."""
 
     session_store: Any | None = None
     """Optional ``SyncCacheStore`` or ``CacheBackend`` used to install ``CacheSessionInterface``."""

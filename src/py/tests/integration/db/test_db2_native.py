@@ -14,11 +14,11 @@ from typing import Any
 import pytest
 
 from vertebra.db.adapters.db2 import (
-    AsyncDb2Driver,
-    AsyncDb2Pool,
-    Db2Config,
-    SyncDb2Driver,
-    SyncDb2Pool,
+    AsyncDB2Driver,
+    AsyncDB2Pool,
+    DB2Config,
+    SyncDB2Driver,
+    SyncDB2Pool,
 )
 from vertebra.db.driver import NotSupportedError, OperationalError, QueryCancelledError
 from vertebra.utils.module_loader import ensure_module
@@ -41,7 +41,7 @@ def _is_missing_table_error(exc: BaseException) -> bool:
     return "42704" in str(exc) or "-204" in str(exc)
 
 
-def _drop_table_sync(driver: SyncDb2Driver, table: str) -> None:
+def _drop_table_sync(driver: SyncDB2Driver, table: str) -> None:
     """Drop ``table`` synchronously, ignoring SQLSTATE ``42704`` when it does not exist."""
     try:
         driver.execute(f"DROP TABLE {table}")
@@ -50,7 +50,7 @@ def _drop_table_sync(driver: SyncDb2Driver, table: str) -> None:
             raise
 
 
-async def _drop_table_async(driver: AsyncDb2Driver, table: str) -> None:
+async def _drop_table_async(driver: AsyncDB2Driver, table: str) -> None:
     """Drop ``table`` asynchronously, ignoring SQLSTATE ``42704`` when it does not exist."""
     try:
         await driver.execute(f"DROP TABLE {table}")
@@ -60,12 +60,12 @@ async def _drop_table_async(driver: AsyncDb2Driver, table: str) -> None:
 
 
 @pytest.fixture
-def db2_config(request: pytest.FixtureRequest) -> Db2Config:
-    """Resolve a live ``Db2Config`` from ``VERTEBRA_CONFORMANCE_DB2_DSN`` or ``vtb_db2_config``."""
+def db2_config(request: pytest.FixtureRequest) -> DB2Config:
+    """Resolve a live ``DB2Config`` from ``VERTEBRA_CONFORMANCE_DB2_DSN`` or ``vtb_db2_config``."""
     dsn = os.environ.get("VERTEBRA_CONFORMANCE_DB2_DSN", "").strip()
     if dsn:
         ensure_module("vertebra._db2", package="vertebra-core[db2]", install_package="vertebra-core[db2]", extra="db2")
-        return Db2Config.from_url(dsn)
+        return DB2Config.from_url(dsn)
     machine = platform.machine().lower()
     if machine not in _AMD64_MACHINES:
         pytest.skip(
@@ -80,7 +80,7 @@ def db2_config(request: pytest.FixtureRequest) -> Db2Config:
     if os.environ.get("VERTEBRA_CONFORMANCE_DOCKER") == "1" or "db2" in selected_engines:
         ensure_module("vertebra._db2", package="vertebra-core[db2]", install_package="vertebra-core[db2]", extra="db2")
         fixture_cfg = request.getfixturevalue("vtb_db2_config")
-        assert isinstance(fixture_cfg, Db2Config)
+        assert isinstance(fixture_cfg, DB2Config)
         return fixture_cfg
     pytest.skip("Db2 live integration suite requires VERTEBRA_CONFORMANCE_DB2_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
 
@@ -99,12 +99,12 @@ def db2_tls_config() -> tuple[str, bytes]:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_db2_prepared_sql_and_savepoints(db2_config: Db2Config, mode: str) -> None:
+async def test_db2_prepared_sql_and_savepoints(db2_config: DB2Config, mode: str) -> None:
     """Verify prepared ``SELECT``/``INSERT``/``VALUES`` with ``?`` and savepoint partial rollback."""
     table = f"VTB_LIVE_DB2_SQL_{mode.upper()}"
     ddl = f"CREATE TABLE {table} (ID BIGINT NOT NULL PRIMARY KEY, LABEL VARCHAR(128) NOT NULL)"
     if mode == "sync":
-        with SyncDb2Driver(db2_config) as driver:
+        with SyncDB2Driver(db2_config) as driver:
             _drop_table_sync(driver, table)
             driver.execute(ddl)
             try:
@@ -126,7 +126,7 @@ async def test_db2_prepared_sql_and_savepoints(db2_config: Db2Config, mode: str)
             finally:
                 _drop_table_sync(driver, table)
     else:
-        async with AsyncDb2Driver(db2_config) as driver:
+        async with AsyncDB2Driver(db2_config) as driver:
             await _drop_table_async(driver, table)
             await driver.execute(ddl)
             try:
@@ -153,7 +153,7 @@ async def test_db2_prepared_sql_and_savepoints(db2_config: Db2Config, mode: str)
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(db2_config: Db2Config, mode: str) -> None:
+async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(db2_config: DB2Config, mode: str) -> None:
     """Verify zero-row Arrow schema preservation and streaming above 32 MiB via ``stream_arrow_batches``."""
     table = f"VTB_LIVE_DB2_ARROW_{mode.upper()}"
     ddl = f"CREATE TABLE {table} (ID BIGINT NOT NULL PRIMARY KEY, PAYLOAD VARCHAR(1024))"
@@ -165,7 +165,7 @@ async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(db2_config: Db2C
         ") SELECT n, payload FROM gen"
     )
     if mode == "sync":
-        with SyncDb2Driver(db2_config) as driver:
+        with SyncDB2Driver(db2_config) as driver:
             _drop_table_sync(driver, table)
             driver.execute(ddl)
             try:
@@ -189,7 +189,7 @@ async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(db2_config: Db2C
             finally:
                 _drop_table_sync(driver, table)
     else:
-        async with AsyncDb2Driver(db2_config) as driver:
+        async with AsyncDB2Driver(db2_config) as driver:
             await _drop_table_async(driver, table)
             await driver.execute(ddl)
             try:
@@ -216,7 +216,7 @@ async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(db2_config: Db2C
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_db2_progressive_blob_and_clob_streaming(db2_config: Db2Config, mode: str) -> None:
+async def test_db2_progressive_blob_and_clob_streaming(db2_config: DB2Config, mode: str) -> None:
     """Verify multi-chunk progressive ``BLOB`` and ``CLOB`` reads reassemble exact payloads."""
     table = f"VTB_LIVE_DB2_LOB_{mode.upper()}"
     ddl = f"CREATE TABLE {table} (ID BIGINT NOT NULL PRIMARY KEY, BIN_DATA BLOB(1M), TXT_DATA CLOB(1M))"
@@ -226,7 +226,7 @@ async def test_db2_progressive_blob_and_clob_streaming(db2_config: Db2Config, mo
     assert len(clob_payload.encode("utf-8")) > 128_000
 
     if mode == "sync":
-        with SyncDb2Driver(db2_config) as driver:
+        with SyncDB2Driver(db2_config) as driver:
             _drop_table_sync(driver, table)
             driver.execute(ddl)
             try:
@@ -254,7 +254,7 @@ async def test_db2_progressive_blob_and_clob_streaming(db2_config: Db2Config, mo
             finally:
                 _drop_table_sync(driver, table)
     else:
-        async with AsyncDb2Driver(db2_config) as driver:
+        async with AsyncDB2Driver(db2_config) as driver:
             await _drop_table_async(driver, table)
             await driver.execute(ddl)
             try:
@@ -283,7 +283,7 @@ async def test_db2_progressive_blob_and_clob_streaming(db2_config: Db2Config, mo
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_db2_query_interrupt(db2_config: Db2Config, mode: str) -> None:
+async def test_db2_query_interrupt(db2_config: DB2Config, mode: str) -> None:
     """Verify DRDA ``cancel()`` interrupts a long query or skips when the server sent no interrupt token."""
     long_query = (
         "WITH RECURSIVE spin(n) AS ("
@@ -291,7 +291,7 @@ async def test_db2_query_interrupt(db2_config: Db2Config, mode: str) -> None:
         ") SELECT COUNT(*) FROM spin"
     )
     if mode == "sync":
-        with SyncDb2Driver(db2_config) as driver:
+        with SyncDB2Driver(db2_config) as driver:
             if not driver.cancel_supported:
                 with pytest.raises(NotSupportedError):
                     driver.cancel()
@@ -310,7 +310,7 @@ async def test_db2_query_interrupt(db2_config: Db2Config, mode: str) -> None:
                 except NotSupportedError:
                     pytest.skip("Db2 server did not provide a DRDA interrupt token")
     else:
-        async with AsyncDb2Driver(db2_config) as async_driver:
+        async with AsyncDB2Driver(db2_config) as async_driver:
             if not async_driver.cancel_supported:
                 with pytest.raises(NotSupportedError):
                     await async_driver.cancel()
@@ -332,8 +332,8 @@ async def test_db2_query_interrupt(db2_config: Db2Config, mode: str) -> None:
 def test_db2_tls_custom_ca_and_cancel_after_tls_handshake(db2_tls_config: tuple[str, bytes]) -> None:
     """Verify matching custom ``ca_pem`` connects, wrong CA fails with ``OperationalError``, and TLS cancel works."""
     tls_dsn, ca_pem = db2_tls_config
-    good_cfg = Db2Config.from_url(tls_dsn, ca_pem=ca_pem)
-    with SyncDb2Driver(good_cfg) as driver:
+    good_cfg = DB2Config.from_url(tls_dsn, ca_pem=ca_pem)
+    with SyncDB2Driver(good_cfg) as driver:
         assert driver.select_value("VALUES (1)", value_type=int) == 1
         if driver.cancel_supported:
             long_query = (
@@ -352,15 +352,15 @@ def test_db2_tls_custom_ca_and_cancel_after_tls_handshake(db2_tls_config: tuple[
                     driver.select_value(long_query)
                 cancel_future.result(timeout=10.0)
 
-    bad_cfg = Db2Config.from_url(tls_dsn, ca_pem=_UNTRUSTED_CA_PEM)
-    with pytest.raises(OperationalError), SyncDb2Driver(bad_cfg) as bad_driver:
+    bad_cfg = DB2Config.from_url(tls_dsn, ca_pem=_UNTRUSTED_CA_PEM)
+    with pytest.raises(OperationalError), SyncDB2Driver(bad_cfg) as bad_driver:
         bad_driver.select_value("VALUES (1)")
 
 
 @pytest.mark.anyio
-async def test_db2_pool_concurrent_checkout_sync_and_async(db2_config: Db2Config) -> None:
+async def test_db2_pool_concurrent_checkout_sync_and_async(db2_config: DB2Config) -> None:
     """Verify concurrent sync and async pool checkouts return exact values and leave ``borrowed_size == 0``."""
-    with SyncDb2Pool(db2_config) as sync_pool:
+    with SyncDB2Pool(db2_config) as sync_pool:
 
         def _sync_worker(val: int) -> int:
             drv = sync_pool.acquire()
@@ -375,7 +375,7 @@ async def test_db2_pool_concurrent_checkout_sync_and_async(db2_config: Db2Config
         assert sorted(results) == [1, 2, 3, 4]
         assert sync_pool.borrowed_size == 0
 
-    async with AsyncDb2Pool(db2_config) as async_pool:
+    async with AsyncDB2Pool(db2_config) as async_pool:
 
         async def _async_worker(val: int) -> Any:
             drv = await async_pool.acquire()

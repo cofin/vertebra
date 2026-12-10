@@ -16,7 +16,7 @@ __all__ = [
     "PgBitString",
     "PgComposite",
     "PgInterval",
-    "PgJson",
+    "PgJSON",
     "PgParameter",
     "PgTemporal",
     "PgUnchangedToast",
@@ -317,7 +317,7 @@ class PgTemporal(msgspec.Struct, frozen=True, gc=False):
                 raise ValueError(msg)
 
 
-class PgJson(msgspec.Struct, frozen=True, gc=False):
+class PgJSON(msgspec.Struct, frozen=True, gc=False):
     """Explicit PostgreSQL JSON/JSONB wrapper distinguishing JSON null from SQL NULL."""
 
     value: PostgresJsonValue
@@ -328,7 +328,7 @@ class PgJson(msgspec.Struct, frozen=True, gc=False):
 
     @staticmethod
     def _validate_json_tree(root: object) -> None:
-        """Validate that a PgJson value is a cycle-free RFC 8259 JSON tree with finite floats."""
+        """Validate that a PgJSON value is a cycle-free RFC 8259 JSON tree with finite floats."""
         stack: list[tuple[object, frozenset[int]]] = [(root, frozenset())]
         while stack:
             node, ancestors = stack.pop()
@@ -336,13 +336,13 @@ class PgJson(msgspec.Struct, frozen=True, gc=False):
                 continue
             if isinstance(node, float):
                 if not math.isfinite(node):
-                    msg = "PgJson float values must be finite"
+                    msg = "PgJSON float values must be finite"
                     raise ValueError(msg)
                 continue
             if isinstance(node, list):
                 node_id = id(node)
                 if node_id in ancestors:
-                    msg = "PgJson does not allow cyclic containers"
+                    msg = "PgJSON does not allow cyclic containers"
                     raise ValueError(msg)
                 next_ancestors = ancestors | {node_id}
                 stack.extend((item, next_ancestors) for item in node)
@@ -350,16 +350,16 @@ class PgJson(msgspec.Struct, frozen=True, gc=False):
             if isinstance(node, dict):
                 node_id = id(node)
                 if node_id in ancestors:
-                    msg = "PgJson does not allow cyclic containers"
+                    msg = "PgJSON does not allow cyclic containers"
                     raise ValueError(msg)
                 next_ancestors = ancestors | {node_id}
                 for key, val in node.items():
                     if not isinstance(key, str):
-                        msg = "PgJson object keys must be str"
+                        msg = "PgJSON object keys must be str"
                         raise TypeError(msg)
                     stack.append((val, next_ancestors))
                 continue
-            msg = f"Unsupported PgJson value type: {type(node).__name__}"
+            msg = f"Unsupported PgJSON value type: {type(node).__name__}"
             raise TypeError(msg)
 
 
@@ -608,7 +608,7 @@ type PostgresValue = (
     | PgArray
     | PgComposite
     | PgTemporal
-    | PgJson
+    | PgJSON
     | PgBitString
     | PgVector
     | list[PostgresValue]
@@ -738,7 +738,7 @@ def _reject_nested_parameter(value: object) -> None:
             raise TypeError(msg)
         if isinstance(current, (PgArray, PgComposite)):
             stack.extend(current.values)
-        elif isinstance(current, PgJson):
+        elif isinstance(current, PgJSON):
             stack.append(current.value)
         elif isinstance(current, (list, tuple)):
             obj_id = id(current)

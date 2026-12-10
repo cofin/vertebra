@@ -20,7 +20,7 @@ from vertebra.extensions.fastapi import responses as fastapi_responses
 from vertebra.extensions.fastapi.config import VertebraConfig
 from vertebra.extensions.fastapi.fastpath import (
     CompiledRoute,
-    FastPath,
+    DirectRouteDispatcher,
     compile_fastpath_routes,
 )
 from vertebra.extensions.fastapi.mcp import mount_mcp_routes
@@ -52,7 +52,7 @@ _WRAPPED_LIFESPANS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 class FastAPIOffloadMiddleware:
-    """Outer ASGI middleware executing CORS/OpenAPI offload and FastPath dispatch for FastAPI."""
+    """Outer ASGI middleware executing CORS/OpenAPI offload and DirectRouteDispatcher dispatch for FastAPI."""
 
     __slots__ = ("_app_ref", "_next_app", "_plugin")
 
@@ -68,7 +68,7 @@ class FastAPIOffloadMiddleware:
         self._app_ref = app_ref
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        """Handle HTTP offload and FastPath dispatch before falling back to FastAPI's router."""
+        """Handle HTTP offload and DirectRouteDispatcher dispatch before falling back to FastAPI's router."""
         scope_type = scope.get("type")
         if scope_type != "http":
             await self._next_app(scope, receive, send)
@@ -173,7 +173,7 @@ class VertebraPlugin:
         self._offload_plan: OffloadPlan | None = None
         self._compiled_routes: dict[int, CompiledRoute] = {}
         self._router_table: RouterTable | None = None
-        self._fastpath: FastPath | None = None
+        self._fastpath: DirectRouteDispatcher | None = None
         self._finalized_app: Any = None
         self._finalized_routes_sig: tuple[int, ...] = ()
         self._generated_openapi_schema: Any = None
@@ -201,8 +201,8 @@ class VertebraPlugin:
         return self._router_table
 
     @property
-    def fastpath(self) -> FastPath | None:
-        """Active FastPath dispatcher when bypass is enabled."""
+    def fastpath(self) -> DirectRouteDispatcher | None:
+        """Active DirectRouteDispatcher when bypass is enabled."""
         return self._fastpath
 
     def init_app(self, app: Any) -> Any:
@@ -214,7 +214,7 @@ class VertebraPlugin:
 
         if self._config.use_msgspec_json_response and hasattr(app, "router"):
             with contextlib.suppress(AttributeError, TypeError):
-                app.router.default_response_class = fastapi_responses.MsgspecJSONResponse
+                app.router.default_response_class = fastapi_responses.JSONResponse
 
         if self._config.enable_health_endpoint:
             mount_starlette_health_endpoint(app, self._config.health_path)
@@ -305,7 +305,7 @@ class VertebraPlugin:
 
         if self._config.enable_fastpath_bypass:
             prev_prefix = self._fastpath._mount_prefix if self._fastpath is not None else ""
-            bypass = FastPath(
+            bypass = DirectRouteDispatcher(
                 self._router_table,
                 app=app,
                 compiled_routes=self._compiled_routes or None,

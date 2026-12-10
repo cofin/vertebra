@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import sys
 import threading
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+
+import msgspec
 
 from vertebra.utils.module_loader import ensure_module
 
@@ -18,8 +19,7 @@ __all__ = (
 )
 
 
-@dataclass(frozen=True, slots=True)
-class HostBindingSpec:
+class HostBindingSpec(msgspec.Struct, frozen=True):
     """Declarative specification for lazily binding a Vertebra mixin to a host base class.
 
     Args:

@@ -188,14 +188,21 @@ impl RequestBatcher {
         while let Some(req) = self.rx.recv().await {
             pending.push(req);
 
+            let mut disconnected = false;
             while pending.len() < max_size {
                 match self.rx.try_recv() {
                     Ok(r) => pending.push(r),
-                    Err(_) => break,
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
 
-            if pending.len() < max_size && (self.dispatcher.in_flight() > 0 || !self.rx.is_empty())
+            if !disconnected
+                && pending.len() < max_size
+                && (!self.rx.is_empty() || self.rx.capacity() < self.rx.max_capacity())
             {
                 tokio::task::yield_now().await;
                 while pending.len() < max_size {
@@ -228,5 +235,141 @@ impl RequestBatcher {
             shm_scratch,
         );
         draining.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use bytes::Bytes;
+    use http::uri::PathAndQuery;
+    use vertebra_core::transport::BatchSnapshot;
+    use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+
+    use super::*;
+    use crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH;
+
+    fn make_pending(path: &'static str) -> (PendingRequest, oneshot::Receiver<PendingResponse>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            PendingRequest {
+                handler_id: 1,
+                method_tag: 0,
+                http_version_tag: 1,
+                flags: 0,
+                path_and_query: PathAndQuery::from_static(path),
+                headers_mp: Bytes::new(),
+                body: Bytes::from_static(b"payload"),
+                path_params: Bytes::new(),
+                peer_addr: None,
+                reply: tx,
+            },
+            rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn drains_immediately_without_yield_when_channel_empty_and_in_flight_nonzero() {
+        let rp = Arc::new(RingPair::create(RingPairConfig::default()).expect("ring pair"));
+        let dispatcher = Arc::new(Dispatcher::new_shm(
+            vec![Arc::clone(&rp)],
+            64,
+            DEFAULT_STREAM_QUEUE_DEPTH,
+        ));
+        let (batcher, tx) = RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::new(8), 16);
+        let mut run_fut = pin!(batcher.run());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let (r1, _rx1) = make_pending("/first");
+        tx.try_send(r1).expect("send first");
+        assert!(matches!(run_fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(dispatcher.in_flight(), 1);
+        let snap1 =
+            BatchSnapshot::from_mpmc_slot(rp.request_ring.try_recv_view().expect("batch 1"))
+                .expect("snap 1");
+        assert_eq!(snap1.len(), 1);
+        assert_eq!(snap1.path(0), "/first");
+
+        let (r2, _rx2) = make_pending("/second");
+        tx.try_send(r2).expect("send second");
+        assert!(matches!(run_fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(
+            dispatcher.in_flight(),
+            2,
+            "second request must drain in a single poll without yielding even while in_flight > 0"
+        );
+        let snap2 =
+            BatchSnapshot::from_mpmc_slot(rp.request_ring.try_recv_view().expect("batch 2"))
+                .expect("snap 2");
+        assert_eq!(snap2.len(), 1);
+        assert_eq!(snap2.path(0), "/second");
+
+        drop(tx);
+        assert!(matches!(run_fut.as_mut().poll(&mut cx), Poll::Ready(())));
+    }
+
+    #[tokio::test]
+    async fn coalesces_buffered_requests_up_to_batch_limit_and_flushes_on_close() {
+        let (dispatcher, mut batch_rx) = Dispatcher::new_direct(16);
+        let (batcher, tx) = RequestBatcher::new(Arc::new(dispatcher), BatchLimit::new(4), 16);
+
+        let mut reply_rxs = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let (req, rx) = make_pending("/coalesce");
+            tx.try_send(req).expect("buffer request");
+            reply_rxs.push(rx);
+        }
+        drop(tx);
+
+        let handle = tokio::spawn(batcher.run());
+        let first = batch_rx.recv().await.expect("first batch");
+        let second = batch_rx.recv().await.expect("second batch");
+        assert_eq!(first.requests.len(), 4);
+        assert_eq!(second.requests.len(), 2);
+        handle.await.expect("batcher exited cleanly");
+        assert!(batch_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn yields_once_when_permit_reserved_in_channel_and_coalesces_on_next_poll() {
+        let (dispatcher, mut batch_rx) = Dispatcher::new_direct(16);
+        let (batcher, tx) = RequestBatcher::new(Arc::new(dispatcher), BatchLimit::new(8), 16);
+        let mut run_fut = pin!(batcher.run());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let (r1, _rx1) = make_pending("/first");
+        tx.try_send(r1).expect("send first");
+        // Reserve a channel permit without committing the value yet: `try_recv()` sees `Empty`
+        // while `rx.capacity() < rx.max_capacity()`, deterministically exercising the yield branch.
+        let permit = tx.try_reserve().expect("reserve second slot");
+
+        assert!(matches!(run_fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(
+            batch_rx.try_recv().is_err(),
+            "batcher must yield before draining while a reserved channel permit is uncommitted"
+        );
+
+        let (r2, _rx2) = make_pending("/reserved");
+        permit.send(r2);
+        let (r3, _rx3) = make_pending("/third");
+        tx.try_send(r3).expect("send third");
+
+        assert!(matches!(run_fut.as_mut().poll(&mut cx), Poll::Pending));
+        let coalesced = batch_rx
+            .try_recv()
+            .expect("coalesced batch must drain on the post-yield poll");
+        let paths: Vec<&str> = coalesced
+            .requests
+            .iter()
+            .map(|req| req.path_and_query.as_str())
+            .collect();
+        assert_eq!(paths, vec!["/first", "/reserved", "/third"]);
+        assert!(batch_rx.try_recv().is_err());
+
+        drop(tx);
+        assert!(matches!(run_fut.as_mut().poll(&mut cx), Poll::Ready(())));
     }
 }

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
+from litestar.config.app import AppConfig
+from litestar_autowire import AutowireConfig
+from litestar_autowire.integrations import AutowireContext
 
 from vertebra.extensions.litestar.autowire import (
     AutowireBridgeIntegration,
@@ -21,19 +22,24 @@ def test_autowire_bridge_integration_name_and_on_autowire() -> None:
     bridge = AutowireBridgeIntegration()
     assert bridge.name == "vertebra"
 
-    context = MagicMock()
-    context.app_config.state = {}
+    app_config = AppConfig()
+    context = AutowireContext(
+        app_config=app_config,
+        config=AutowireConfig(domain_packages="app.domain"),
+        feature_packages=(),
+        controllers=[],
+        listeners=[],
+    )
     bridge.on_autowire(context)
-    assert context.app_config.state.get("vertebra_autowired") is True
+    assert app_config.state.get("vertebra_autowired") is True
 
 
 def test_ensure_autowire_before_route_compiler_reordering() -> None:
     """Verify ensure_autowire_before_route_compiler places AutowirePlugin before VertebraPlugin."""
-    app_config = MagicMock()
     autowire_plugin = create_autowire_plugin(domain_packages="app.domain")
     vertebra_plugin = VertebraPlugin()
+    app_config = AppConfig(plugins=[vertebra_plugin, autowire_plugin])
 
-    app_config.plugins = [vertebra_plugin, autowire_plugin]
     reordered = ensure_autowire_before_route_compiler(app_config)
 
     assert reordered.plugins[0] is autowire_plugin

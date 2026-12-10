@@ -6,7 +6,7 @@ from typing import Any, Literal, cast
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
-from vertebra._vertebra import AsyncHttpClient, GcpTokenSnapshot, ProviderHTTPError
+from vertebra._vertebra import AsyncHttpClient, GcpTokenSnapshot, ProviderHttpError
 from vertebra.agent import (
     Agent,
     AgentMessage,
@@ -542,7 +542,7 @@ async def test_google_unauthorized_invalidates_token_generation() -> None:
             client=AsyncHttpClient(),
             token_cache=cast("Any", cache),
         )
-        with pytest.raises(ProviderHTTPError):
+        with pytest.raises(ProviderHttpError):
             async for _ in provider.stream_chat((AgentMessage(role="user", content="Hi"),), (), ""):
                 pass
     assert cache.invalidated == [1]

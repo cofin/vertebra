@@ -155,28 +155,41 @@ class DIContext:
             resolved_index = scope_index
 
         declared_seeds = registry.scope_seeds(resolved_index)
+        missing_seeds: set[DependencyKey] | None = None
         if declared_seeds:
-            missing_seeds: set[DependencyKey] = {key for key in declared_seeds if key not in seed_dict}
-            if missing_seeds and not allow_lazy_seeds:
-                raise MissingSeedError(tuple(missing_seeds), scope=resolved_scope)
-        else:
-            missing_seeds = set()
+            missing_set = {key for key in declared_seeds if key not in seed_dict}
+            if missing_set:
+                if not allow_lazy_seeds:
+                    raise MissingSeedError(tuple(missing_set), scope=resolved_scope)
+                missing_seeds = missing_set
 
         self._registry: DIRegistry = registry
         self._scope: str = resolved_scope
         self._scope_index: int = resolved_index
         self._parent: DIContext | None = parent
         self._declared_seeds: frozenset[DependencyKey] = declared_seeds
-        self._missing_seeds: set[DependencyKey] = missing_seeds
+        self._missing_seeds: set[DependencyKey] | None = missing_seeds
         self._seeds: dict[DependencyKey, Any] = seed_dict
         self._seeds_view: MappingProxyType[DependencyKey, Any] = (
             MappingProxyType(seed_dict) if seed_dict is not _EMPTY_SEEDS_MAP else _EMPTY_SEEDS_VIEW
         )
         self._request_params: Mapping[ParamKey, Any] = request_params if request_params is not None else _EMPTY_PARAMS
-        self._lock: threading.Lock = threading.Lock()
-        self._cells: dict[DependencyKey, _ProviderCell] = {}
-        self._teardown: list[_TeardownEntry] = []
+        self._lock: threading.Lock | None = threading.Lock() if parent is None else None
+        self._cells: dict[DependencyKey, _ProviderCell] | None = None
+        self._teardown: list[_TeardownEntry] | None = None
         self._closed: bool = False
+
+    def _ensure_lock(self) -> threading.Lock:
+        """Return this context's lock, initializing it lazily under a striped guard for child scopes."""
+        lock = self._lock
+        if lock is not None:
+            return lock
+        with _LOCK_INIT_GUARDS[(id(self) >> 4) & 63]:
+            lock = self._lock
+            if lock is None:
+                lock = threading.Lock()
+                self._lock = lock
+            return lock
 
     @property
     def scope(self) -> str:
@@ -211,14 +224,14 @@ class DIContext:
     @property
     def missing_seeds(self) -> frozenset[DependencyKey]:
         """Declared seed keys for this scope not yet supplied."""
-        return frozenset(self._missing_seeds)
+        return frozenset(self._missing_seeds) if self._missing_seeds else _EMPTY_FROZEN_SEEDS
 
     def seed(self, seeds: Mapping[DependencyKey, Any]) -> None:
         """Atomically supply lazy seed values declared for this context's scope.
 
         Validates every key before mutating state so undeclared or duplicate seeds leave the context unchanged.
         """
-        with self._lock:
+        with self._ensure_lock():
             if self._closed:
                 msg = f"Cannot seed closed DIContext for scope {self._scope!r}"
                 raise DIContextClosedError(msg)
@@ -236,13 +249,16 @@ class DIContext:
                 self._seeds_view = MappingProxyType(self._seeds)
             else:
                 self._seeds.update(seeds)
-            self._missing_seeds.difference_update(seeds.keys())
+            if self._missing_seeds is not None:
+                self._missing_seeds.difference_update(seeds.keys())
+                if not self._missing_seeds:
+                    self._missing_seeds = None
 
     def update_request_params(self, params: Mapping[ParamKey, Any]) -> None:
         """Merge additional validated request parameters into this context after deferred extraction."""
         if not params:
             return
-        with self._lock:
+        with self._ensure_lock():
             if self._closed:
                 msg = f"Cannot update request parameters on closed DIContext for scope {self._scope!r}"
                 raise DIContextClosedError(msg)
@@ -401,7 +417,8 @@ class DIContext:
                 return False
             if key in ctx._seeds:
                 return True
-            cell = ctx._cells.get(key)
+            cells = ctx._cells
+            cell = cells.get(key) if cells is not None else None
             if cell is not None and cell._state == _CELL_READY:
                 return True
             ctx = ctx._parent
@@ -421,7 +438,8 @@ class DIContext:
                 raise DIContextClosedError(msg)
             if key in ctx._seeds:
                 return ctx._seeds[key]
-            cell = ctx._cells.get(key)
+            cells = ctx._cells
+            cell = cells.get(key) if cells is not None else None
             if cell is not None and cell._state == _CELL_READY:
                 return cell._value
             ctx = ctx._parent
@@ -431,7 +449,7 @@ class DIContext:
 
     def rebind_registry(self, registry: DIRegistry) -> None:
         """Rebind this context to a compatible frozen registry while preserving cache and teardowns."""
-        with self._lock:
+        with self._ensure_lock():
             if self._closed:
                 msg = f"Cannot rebind registry on closed DIContext for scope {self._scope!r}"
                 raise DIContextClosedError(msg)
@@ -447,7 +465,8 @@ class DIContext:
             self._registry = registry
             self._scope_index = new_scope_index
             self._declared_seeds = new_declared
-            self._missing_seeds = {key for key in new_declared if key not in self._seeds}
+            missing = {key for key in new_declared if key not in self._seeds}
+            self._missing_seeds = missing or None
 
     def solve_sync(self, key: DependencyKey) -> Any:
         """Resolve ``key`` synchronously within this context or its owning enclosing scope."""
@@ -671,17 +690,34 @@ class DIContext:
 
     def _get_or_create_cell(self, key: DependencyKey) -> _ProviderCell:
         """Return or atomically allocate the synchronization cell for ``key`` on this context."""
-        with self._lock:
-            cell = self._cells.get(key)
+        with self._ensure_lock():
+            if self._closed:
+                msg = (
+                    f"Cannot resolve dependency {format_dependency_key(key)} "
+                    f"in closed DIContext for scope {self._scope!r}"
+                )
+                raise DIContextClosedError(msg)
+            cells = self._cells
+            if cells is None:
+                cells = {}
+                self._cells = cells
+            cell = cells.get(key)
             if cell is None:
                 cell = _ProviderCell()
-                self._cells[key] = cell
+                cells[key] = cell
             return cell
 
     def _append_teardown(self, entry: _TeardownEntry) -> None:
         """Append an entered generator teardown entry to this context under its lock."""
-        with self._lock:
-            self._teardown.append(entry)
+        with self._ensure_lock():
+            if self._closed:
+                msg = f"Cannot register teardown on closed DIContext for scope {self._scope!r}"
+                raise DIContextClosedError(msg)
+            teardown = self._teardown
+            if teardown is None:
+                teardown = []
+                self._teardown = teardown
+            teardown.append(entry)
 
     def _resolve_plan_sync(self, plan: ProviderPlan, registry: DIRegistry) -> Any:
         """Resolve a compiled ``ProviderPlan`` synchronously in its owning scope context."""
@@ -697,7 +733,8 @@ class DIContext:
             msg = f"Cannot resolve async dependency {format_dependency_key(plan.key)} synchronously"
             raise DIScopeError(msg)
 
-        cell = owner._cells.get(plan.key)
+        cells = owner._cells
+        cell = cells.get(plan.key) if cells is not None else None
         if cell is not None and cell._state == _CELL_READY:
             return cell._value
 
@@ -715,7 +752,8 @@ class DIContext:
                 return owner._seeds[plan.key]
             raise MissingSeedError(plan.key, scope=owner._scope)
 
-        cell = owner._cells.get(plan.key)
+        cells = owner._cells
+        cell = cells.get(plan.key) if cells is not None else None
         if cell is not None and cell._state == _CELL_READY:
             return cell._value
 
@@ -761,6 +799,12 @@ class DIContext:
 
     def _instantiate_sync(self, plan: ProviderPlan, registry: DIRegistry) -> Any:
         """Invoke a synchronous provider callable or generator and register any teardown on ``self``."""
+        if self._closed:
+            msg = (
+                f"Cannot resolve dependency {format_dependency_key(plan.key)} "
+                f"in closed DIContext for scope {self._scope!r}"
+            )
+            raise DIContextClosedError(msg)
         provider = plan.provider
         dep = provider.fn
         if dep is None:
@@ -776,13 +820,23 @@ class DIContext:
 
         if provider.is_generator:
             gen, value = _enter_sync_generator(plan.key, dep, kwargs)
-            self._append_teardown(_TeardownEntry(generator=gen, is_async=False))
+            try:
+                self._append_teardown(_TeardownEntry(generator=gen, is_async=False))
+            except DIContextClosedError:
+                _step_sync_teardown(gen, None)
+                raise
             return value
 
         return dep(**kwargs) if kwargs else dep()
 
     async def _instantiate_async(self, plan: ProviderPlan, registry: DIRegistry) -> Any:
         """Invoke a sync, async, generator, or threaded provider and register any teardown on ``self``."""
+        if self._closed:
+            msg = (
+                f"Cannot resolve dependency {format_dependency_key(plan.key)} "
+                f"in closed DIContext for scope {self._scope!r}"
+            )
+            raise DIContextClosedError(msg)
         provider = plan.provider
         dep = provider.fn
         if dep is None:
@@ -803,7 +857,11 @@ class DIContext:
             except StopAsyncIteration as exc:
                 msg = f"Generator provider {format_dependency_key(plan.key)} did not yield a value"
                 raise DIException(msg) from exc
-            self._append_teardown(_TeardownEntry(generator=agen, is_async=True))
+            try:
+                self._append_teardown(_TeardownEntry(generator=agen, is_async=True))
+            except DIContextClosedError:
+                await _await_shielded(_step_async_teardown(agen, None))
+                raise
             return value
 
         if provider.is_async:
@@ -813,18 +871,26 @@ class DIContext:
             if provider.sync_to_thread:
                 gen_ctx = contextvars.copy_context()
                 gen, value = await asyncio.to_thread(gen_ctx.run, _enter_sync_generator, plan.key, dep, kwargs)
-                self._append_teardown(
-                    _TeardownEntry(
-                        generator=gen,
-                        is_async=False,
-                        sync_to_thread=True,
-                        context=gen_ctx,
+                try:
+                    self._append_teardown(
+                        _TeardownEntry(
+                            generator=gen,
+                            is_async=False,
+                            sync_to_thread=True,
+                            context=gen_ctx,
+                        )
                     )
-                )
+                except DIContextClosedError:
+                    await _await_shielded(asyncio.to_thread(gen_ctx.run, _step_sync_teardown, gen, None))
+                    raise
                 return value
 
             gen, value = _enter_sync_generator(plan.key, dep, kwargs)
-            self._append_teardown(_TeardownEntry(generator=gen, is_async=False))
+            try:
+                self._append_teardown(_TeardownEntry(generator=gen, is_async=False))
+            except DIContextClosedError:
+                _step_sync_teardown(gen, None)
+                raise
             return value
 
         if provider.sync_to_thread:
@@ -836,13 +902,28 @@ class DIContext:
 
     def _close_sync(self, exc: BaseException | None) -> None:
         """Unwind all entered sync generators independently in LIFO order, grouping multiple errors."""
-        with self._lock:
+        lock = self._lock
+        if lock is None:
+            with _LOCK_INIT_GUARDS[(id(self) >> 4) & 63]:
+                lock = self._lock
+                if lock is None:
+                    self._closed = True
+                    return
+        with lock:
             if self._closed:
                 return
             self._closed = True
-            entries = self._teardown[:]
-            self._teardown.clear()
-            self._cells.clear()
+            teardown = self._teardown
+            if teardown is not None:
+                entries = teardown[:]
+                teardown.clear()
+            else:
+                entries = []
+            cells = self._cells
+            if cells is not None:
+                cells.clear()
+        if not entries:
+            return
 
         errors: list[BaseException] = []
         for entry in reversed(entries):
@@ -862,13 +943,28 @@ class DIContext:
 
     async def _close_async(self, exc: BaseException | None) -> None:
         """Unwind all entered generators independently in LIFO order, shielded from mid-teardown cancellation."""
-        with self._lock:
+        lock = self._lock
+        if lock is None:
+            with _LOCK_INIT_GUARDS[(id(self) >> 4) & 63]:
+                lock = self._lock
+                if lock is None:
+                    self._closed = True
+                    return
+        with lock:
             if self._closed:
                 return
             self._closed = True
-            entries = self._teardown[:]
-            self._teardown.clear()
-            self._cells.clear()
+            teardown = self._teardown
+            if teardown is not None:
+                entries = teardown[:]
+                teardown.clear()
+            else:
+                entries = []
+            cells = self._cells
+            if cells is not None:
+                cells.clear()
+        if not entries:
+            return
 
         errors: list[BaseException] = []
         deferred_cancel: asyncio.CancelledError | None = None
@@ -902,6 +998,8 @@ class DIContext:
         _raise_teardown_errors(errors)
 
 
+_LOCK_INIT_GUARDS: Final[tuple[threading.Lock, ...]] = tuple(threading.Lock() for _ in range(64))
+_EMPTY_FROZEN_SEEDS: Final[frozenset[DependencyKey]] = frozenset()
 _CELL_UNSET: Final[int] = 0
 _CELL_RESOLVING: Final[int] = 1
 _CELL_READY: Final[int] = 2

@@ -12,6 +12,7 @@ from vertebra.build import (
     discover_js_test_files,
     run_js_test_suite,
 )
+from vertebra.utils.serializers import decode_json, encode_json
 
 
 def _make_fake_runner(path: Path, body: str) -> Path:
@@ -144,3 +145,164 @@ def test_run_js_test_suite_validates_runner_and_empty_discovery(tmp_path: Path) 
     assert empty.ok is True
     assert empty.files == ()
     assert empty.total == 0
+
+
+def test_discover_js_test_files_respects_frontend_root_and_explicit_fallbacks(tmp_path: Path) -> None:
+    """Verify default discovery scans only frontend_root while explicit paths resolve frontend then project_dir."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.vertebra]\nfrontend_root = "frontend"\n',
+        encoding="utf-8",
+    )
+    stray = tmp_path / "stray.test.ts"
+    stray.write_text("export {};\n", encoding="utf-8")
+
+    assert discover_js_test_files(tmp_path) == []
+    assert discover_js_test_files(tmp_path, ["stray.test.ts"]) == [stray.resolve()]
+
+    fe_src = tmp_path / "frontend" / "src"
+    fe_src.mkdir(parents=True)
+    fe_test = fe_src / "app.test.ts"
+    fe_test.write_text("export {};\n", encoding="utf-8")
+
+    assert discover_js_test_files(tmp_path) == [fe_test.resolve()]
+    assert discover_js_test_files(tmp_path, ["src/app.test.ts"]) == [fe_test.resolve()]
+    assert discover_js_test_files(tmp_path, ["frontend/src/app.test.ts"]) == [fe_test.resolve()]
+    assert discover_js_test_files(tmp_path, ["src"]) == [fe_test.resolve()]
+    assert discover_js_test_files(tmp_path, ["stray.test.ts"]) == [stray.resolve()]
+
+    with pytest.raises(FileNotFoundError, match="not found"):
+        discover_js_test_files(tmp_path, ["src/missing.test.ts"])
+
+
+@pytest.mark.parametrize(
+    ("runner_kind", "create_frontend_dir"),
+    [
+        ("bun", True),
+        ("bun", False),
+        ("node", True),
+        ("node", False),
+    ],
+)
+def test_run_js_test_suite_subprocess_cwd_tracks_frontend_root(
+    tmp_path: Path,
+    runner_kind: str,
+    create_frontend_dir: bool,
+) -> None:
+    """Verify bun and node runners receive cwd=frontend_root when present and project_dir when absent."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.vertebra]\nfrontend_root = "frontend"\n',
+        encoding="utf-8",
+    )
+    frontend = tmp_path / "frontend"
+    if create_frontend_dir:
+        frontend.mkdir()
+        test_file = frontend / "app.test.ts"
+        explicit_paths: tuple[str, ...] = ()
+        expected_cwd = frontend.resolve()
+    else:
+        test_file = tmp_path / "root.test.ts"
+        explicit_paths = ("root.test.ts",)
+        expected_cwd = tmp_path.resolve()
+    test_file.write_text("export {};\n", encoding="utf-8")
+
+    fake_bin = _make_fake_runner(
+        tmp_path / f"fake-{runner_kind}",
+        "import json, os, sys\nprint(json.dumps({'cwd': os.getcwd(), 'argv': sys.argv[1:]}))\nsys.exit(0)\n",
+    )
+    with patch("shutil.which", side_effect=lambda name: str(fake_bin) if name == runner_kind else None):
+        outcome = run_js_test_suite(
+            tmp_path,
+            paths=explicit_paths,
+            runner=cast("Any", runner_kind),
+        )
+
+    assert outcome.ok is True
+    payload = decode_json(outcome.stdout)
+    assert Path(payload["cwd"]).resolve() == expected_cwd
+    assert str(test_file.resolve()) in payload["argv"]
+
+
+@pytest.mark.parametrize("create_frontend_dir", [True, False])
+def test_run_js_test_suite_native_frontend_root_cwd_and_project_client_aliases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    create_frontend_dir: bool,
+) -> None:
+    """Verify native runner uses frontend_root cwd with fallback while resolving .vertebra/client at project_dir."""
+    bundler_mod = pytest.importorskip("vertebra._bundler")
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.vertebra]\nfrontend_root = "frontend"\n',
+        encoding="utf-8",
+    )
+    project_client = tmp_path / ".vertebra" / "client"
+    project_client.mkdir(parents=True)
+    (project_client / "package.json").write_text(
+        encode_json({"name": "@vertebra/client", "exports": {".": {"import": "./index.js"}}}),
+        encoding="utf-8",
+    )
+    (project_client / "index.js").write_text('export const CLIENT_ORIGIN = "project-root";\n', encoding="utf-8")
+
+    frontend = tmp_path / "frontend"
+    test_source = """\
+import { CLIENT_ORIGIN } from "@vertebra/client";
+
+describe("frontend root client resolution", () => {
+  it("loads @vertebra/client from project_dir/.vertebra/client", () => {
+    expect(CLIENT_ORIGIN).toBe("project-root");
+  });
+});
+"""
+    if create_frontend_dir:
+        (frontend / "src").mkdir(parents=True)
+        decoy_client = frontend / ".vertebra" / "client"
+        decoy_client.mkdir(parents=True)
+        (decoy_client / "package.json").write_text(
+            encode_json({"name": "@vertebra/client", "exports": {".": {"import": "./index.js"}}}),
+            encoding="utf-8",
+        )
+        (decoy_client / "index.js").write_text('export const CLIENT_ORIGIN = "wrong-frontend";\n', encoding="utf-8")
+        (frontend / "src" / "client.test.ts").write_text(test_source, encoding="utf-8")
+        explicit_paths: tuple[str, ...] = ()
+        expected_cwd = frontend.resolve()
+    else:
+        (tmp_path / "client.test.ts").write_text(test_source, encoding="utf-8")
+        explicit_paths = ("client.test.ts",)
+        expected_cwd = tmp_path.resolve()
+
+    recorded_roots: list[str] = []
+    real_run_js_tests = bundler_mod.run_js_tests
+
+    def _spy_run_js_tests(files: list[str], root_dir: str, **kwargs: Any) -> Any:
+        recorded_roots.append(root_dir)
+        return real_run_js_tests(files, root_dir, **kwargs)
+
+    monkeypatch.setattr(bundler_mod, "run_js_tests", _spy_run_js_tests)
+    outcome = run_js_test_suite(tmp_path, paths=explicit_paths, runner="native")
+    assert outcome.ok is True
+    assert outcome.passed == 1
+    assert recorded_roots == [str(expected_cwd)]
+
+
+@pytest.mark.parametrize("kind", ["escaping", "symlink"])
+def test_js_test_runner_rejects_invalid_frontend_root(tmp_path: Path, kind: str) -> None:
+    """Verify escaping or symlinked frontend_root raises ValueError across JS test runner helpers."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    if kind == "escaping":
+        (project / "pyproject.toml").write_text(
+            '[tool.vertebra]\nfrontend_root = "../outside"\n',
+            encoding="utf-8",
+        )
+    else:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (project / "frontend").symlink_to(outside, target_is_directory=True)
+        (project / "pyproject.toml").write_text(
+            '[tool.vertebra]\nfrontend_root = "frontend"\n',
+            encoding="utf-8",
+        )
+
+    with pytest.raises(ValueError):
+        discover_js_test_files(project)
+    with pytest.raises(ValueError):
+        run_js_test_suite(project, runner="auto")

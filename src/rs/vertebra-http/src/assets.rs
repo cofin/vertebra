@@ -1,5 +1,6 @@
 //! Asset serving, Vite manifest resolution, pre-compressed sidecars (`.zst`/`.br`/`.gz`), `ETag`/`304`, and HTTP `Range` (`206`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::io::{Read, Seek, SeekFrom};
@@ -774,7 +775,7 @@ struct ResolvedAsset {
 /// The representation chosen for one request, from the index or the live filesystem.
 struct Target<'a> {
     mime: &'static str,
-    read_path: PathBuf,
+    read_path: Cow<'a, Path>,
     len: u64,
     representation_len: u64,
     etag: HeaderValue,
@@ -955,7 +956,7 @@ impl AssetManager {
         confine_to_root: bool,
         head_only: bool,
     ) -> Option<StaticAssetResponse> {
-        let clean = path.trim_start_matches('/');
+        let clean = path.trim_matches('/');
         if has_parent_segment(clean) {
             return None;
         }
@@ -998,7 +999,7 @@ impl AssetManager {
                 .and_then(|v| v.to_str().ok())
             && (inm.trim() == "*" || inm.split(',').any(|tag| tag.trim() == target.etag))
         {
-            let mut headers = HeaderMap::new();
+            let mut headers = HeaderMap::with_capacity(4);
             headers.insert(header::ETAG, target.etag);
             headers.insert(header::CACHE_CONTROL, target.cache_control);
             if self.config.precompressed {
@@ -1054,15 +1055,18 @@ impl AssetManager {
         } else {
             STREAM_THRESHOLD_BYTES
         };
-        let read_path = target.read_path.clone();
+        let mut target = target;
+        let read_path =
+            std::mem::replace(&mut target.read_path, Cow::Borrowed(Path::new(""))).into_owned();
         let owned_range = range.map(str::to_owned);
-        let opened = tokio::task::spawn_blocking(move || {
-            open_and_read(&read_path, owned_range.as_deref(), inline_limit)
+        let (opened, read_path) = tokio::task::spawn_blocking(move || {
+            let opened = open_and_read(&read_path, owned_range.as_deref(), inline_limit);
+            (opened, read_path)
         })
         .await
-        .ok()??;
+        .ok()?;
+        let opened = opened?;
 
-        let mut target = target;
         let mut etag = target.etag.clone();
         if let Some((_, asset, None)) = target.indexed {
             etag = asset.refresh(opened.len, opened.mtime_secs)?;
@@ -1091,12 +1095,12 @@ impl AssetManager {
             (RangePlan::Unsatisfiable, _) => AssetBody::Empty,
             (_, Some(body)) => AssetBody::Bytes(body),
             (RangePlan::Partial(start, end), None) => AssetBody::File {
-                path: target.read_path.clone(),
+                path: read_path,
                 start,
                 len: end - start + 1,
             },
             (RangePlan::Full, None) => AssetBody::File {
-                path: target.read_path.clone(),
+                path: read_path,
                 start: 0,
                 len: opened.len,
             },
@@ -1117,7 +1121,7 @@ impl AssetManager {
         body: AssetBody,
     ) -> Option<StaticAssetResponse> {
         let mime = target.mime;
-        let mut headers = HeaderMap::new();
+        let mut headers = HeaderMap::with_capacity(8);
         let status = match plan {
             RangePlan::Unsatisfiable => {
                 headers.insert(
@@ -1183,15 +1187,20 @@ impl AssetManager {
         accept_encoding: &str,
         want_sidecar: bool,
     ) -> Option<Target<'a>> {
-        let key = if clean.is_empty() {
-            "index.html"
+        let asset = if clean.is_empty() {
+            if self.config.spa_fallback && allow_spa_fallback {
+                index.get("index.html").or(index.spa_index.as_ref())?
+            } else {
+                return None;
+            }
         } else {
-            clean
-        };
-        let asset = match index.get(key) {
-            Some(asset) => asset,
-            None if self.config.spa_fallback && allow_spa_fallback => index.spa_index.as_ref()?,
-            None => return None,
+            match index.get(clean) {
+                Some(asset) => asset,
+                None if self.config.spa_fallback && allow_spa_fallback => {
+                    index.spa_index.as_ref()?
+                }
+                None => return None,
+            }
         };
         let sidecar = if want_sidecar {
             asset
@@ -1206,13 +1215,18 @@ impl AssetManager {
             Some(position) => {
                 let chosen = &asset.sidecars[position];
                 (
-                    chosen.path.clone(),
+                    Cow::Borrowed(chosen.path.as_path()),
                     chosen.len,
                     meta.sidecar_etags[position].clone(),
                     Some(chosen.encoding),
                 )
             }
-            None => (asset.path.clone(), meta.len, meta.etag.clone(), None),
+            None => (
+                Cow::Borrowed(asset.path.as_path()),
+                meta.len,
+                meta.etag.clone(),
+                None,
+            ),
         };
         Some(Target {
             mime: asset.mime,
@@ -1254,7 +1268,7 @@ impl AssetManager {
         };
         Some(Target {
             mime: mime_for_path(&resolved.effective),
-            read_path,
+            read_path: Cow::Owned(read_path),
             len: resolved.len,
             representation_len,
             etag: weak_etag(resolved.len, resolved.mtime_secs, encoding)?,
@@ -1387,11 +1401,14 @@ fn resolve_live(
         let resolved = std::fs::canonicalize(path).ok()?;
         resolved.starts_with(canonical_root?).then_some(resolved)
     };
-    let requested = root.join(if clean.is_empty() {
-        "index.html"
+    let requested = if clean.is_empty() {
+        if !allow_spa_fallback {
+            return None;
+        }
+        root.join("index.html")
     } else {
-        clean
-    });
+        root.join(clean)
+    };
     let (effective, meta, spa_fallback) = match std::fs::metadata(&requested) {
         Ok(meta) if meta.is_file() => (requested, meta, false),
         _ if allow_spa_fallback => {
@@ -1482,7 +1499,9 @@ pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
         "hot",
         ".vertebra/importmap.json",
         ".litestar.json",
+        "tauri.conf.json",
     ];
+    let clean_path = clean_path.trim_matches('/');
     if clean_path.is_empty() {
         return false;
     }
@@ -1498,6 +1517,7 @@ pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
         if segment.is_empty()
             || segment == "."
             || segment == ".."
+            || segment.eq_ignore_ascii_case(".vertebra")
             || segment.contains(':')
             || is_windows_reserved_device_name(segment)
         {
@@ -2400,6 +2420,213 @@ mod tests {
                 .collect();
             actual.sort();
             assert_eq!(actual, expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn protected_build_metadata_blocks_tauri_and_vertebra_and_allows_trailing_slash() {
+        for blocked in [
+            "tauri.conf.json",
+            "TAURI.CONF.JSON",
+            "sub/tauri.conf.json.gz",
+            "sub/tauri.conf.json.br",
+            ".vertebra",
+            ".vertebra/foo.json",
+            ".vertebra/foo.zst",
+            "nested/.vertebra/bar",
+            ".VERTEBRA/x",
+            ".VERTEBRA/ownership.json",
+            "a//b",
+        ] {
+            assert!(
+                is_protected_build_metadata(blocked),
+                "expected blocked: {blocked}"
+            );
+        }
+        for allowed in ["assets/app-12345678.wasm", "/dashboard/", "dashboard/", "/"] {
+            assert!(
+                !is_protected_build_metadata(allowed),
+                "expected allowed: {allowed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_spa_manager_never_serves_index_html_on_root() {
+        let dir = tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            Some(HASHED_MANIFEST),
+            &["index.html", "assets/app-12345678.js"],
+        );
+        let headers = HeaderMap::new();
+        for directory_mode in [AssetDirectoryMode::Live, AssetDirectoryMode::Indexed] {
+            let mgr = AssetManager::with_config(
+                Some(dir.path().to_str().unwrap()),
+                None,
+                StaticAssetServeConfig {
+                    spa_fallback: false,
+                    directory_mode,
+                    ..StaticAssetServeConfig::default()
+                },
+            );
+            assert!(
+                mgr.serve_static_representation("/", &headers, true, true, false)
+                    .await
+                    .is_none(),
+                "root must return None when spa_fallback is false ({directory_mode:?})"
+            );
+            let asset = mgr
+                .serve_static_representation("/assets/app-12345678.js", &headers, true, true, false)
+                .await
+                .expect("direct asset still served");
+            assert_eq!(asset.response.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn indexed_select_borrows_cow_paths_and_serves_all_response_paths() {
+        let dir = tempdir().unwrap();
+        let small = "assets/app-12345678.js";
+        let large = "large.bin";
+        let large_len = (STREAM_THRESHOLD_BYTES as usize) + 128;
+        hashed_tree(dir.path(), &[(small, 64)]);
+        fs::write(dir.path().join(large), vec![b'z'; large_len]).unwrap();
+        fs::write(dir.path().join(format!("{small}.br")), b"brotli-bytes").unwrap();
+        fs::write(dir.path().join("tauri.conf.json"), b"{}").unwrap();
+        fs::create_dir_all(dir.path().join(".vertebra")).unwrap();
+        fs::write(dir.path().join(".vertebra/ownership.json"), b"{}").unwrap();
+
+        let mgr = manager(dir.path(), AssetDirectoryMode::Indexed);
+        let index = mgr.index.as_ref().expect("indexed mode builds index");
+
+        let base_target = mgr
+            .select_indexed(index, small, false, "", true)
+            .expect("base indexed target");
+        assert!(matches!(base_target.read_path, Cow::Borrowed(_)));
+        assert_eq!(base_target.read_path.as_ref(), dir.path().join(small));
+
+        let sidecar_target = mgr
+            .select_indexed(index, small, false, "br, gzip", true)
+            .expect("sidecar indexed target");
+        assert!(matches!(sidecar_target.read_path, Cow::Borrowed(_)));
+        assert_eq!(
+            sidecar_target.read_path.as_ref(),
+            dir.path().join(format!("{small}.br"))
+        );
+        assert_eq!(sidecar_target.encoding, Some("br"));
+
+        let live_mgr = manager(dir.path(), AssetDirectoryMode::Live);
+        let live_target = live_mgr
+            .select_live(small, false, true, "", true)
+            .await
+            .expect("live target");
+        assert!(matches!(live_target.read_path, Cow::Owned(_)));
+
+        let first = request(&mgr, &format!("/{small}"), &[], false)
+            .await
+            .expect("initial 200");
+        assert_eq!(first.response.status(), StatusCode::OK);
+        assert_eq!(
+            header_text(&first, header::CONTENT_TYPE).as_deref(),
+            Some("application/javascript")
+        );
+        assert_eq!(
+            header_text(&first, header::ACCEPT_RANGES).as_deref(),
+            Some("bytes")
+        );
+        assert_eq!(
+            header_text(&first, header::VARY).as_deref(),
+            Some("Accept-Encoding")
+        );
+        assert_eq!(
+            header_text(&first, header::CONTENT_LENGTH).as_deref(),
+            Some("64")
+        );
+        let etag = header_text(&first, header::ETAG).expect("etag header");
+        assert_eq!(body_bytes(&first).len(), 64);
+
+        let cached = request(&mgr, &format!("/{small}"), &[], false)
+            .await
+            .expect("cached 200");
+        assert_eq!(cached.response.status(), StatusCode::OK);
+        assert_eq!(
+            header_text(&cached, header::ETAG).as_deref(),
+            Some(etag.as_str())
+        );
+        assert_eq!(body_bytes(&cached).len(), 64);
+
+        let head = request(&mgr, &format!("/{small}"), &[], true)
+            .await
+            .expect("HEAD 200");
+        assert_eq!(head.response.status(), StatusCode::OK);
+        assert_eq!(
+            header_text(&head, header::CONTENT_LENGTH).as_deref(),
+            Some("64")
+        );
+        assert!(matches!(head.response.body(), AssetBody::Empty));
+
+        let not_modified = request(
+            &mgr,
+            &format!("/{small}"),
+            &[(header::IF_NONE_MATCH, &etag)],
+            false,
+        )
+        .await
+        .expect("304 response");
+        assert_eq!(not_modified.response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            header_text(&not_modified, header::ETAG).as_deref(),
+            Some(etag.as_str())
+        );
+        assert!(header_text(&not_modified, header::CACHE_CONTROL).is_some());
+        assert_eq!(
+            header_text(&not_modified, header::VARY).as_deref(),
+            Some("Accept-Encoding")
+        );
+        assert!(matches!(not_modified.response.body(), AssetBody::Empty));
+
+        let partial = request(
+            &mgr,
+            &format!("/{small}"),
+            &[(header::RANGE, "bytes=0-9")],
+            false,
+        )
+        .await
+        .expect("206 range response");
+        assert_eq!(partial.response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_text(&partial, header::CONTENT_RANGE).as_deref(),
+            Some("bytes 0-9/64")
+        );
+        assert_eq!(
+            header_text(&partial, header::CONTENT_LENGTH).as_deref(),
+            Some("10")
+        );
+        assert_eq!(body_bytes(&partial).len(), 10);
+
+        let streaming = request(&mgr, &format!("/{large}"), &[], false)
+            .await
+            .expect("streaming 200");
+        assert_eq!(streaming.response.status(), StatusCode::OK);
+        let expected_large_len = large_len.to_string();
+        assert_eq!(
+            header_text(&streaming, header::CONTENT_LENGTH).as_deref(),
+            Some(expected_large_len.as_str())
+        );
+        match streaming.response.body() {
+            AssetBody::File { path, start, len } => {
+                assert_eq!(path, &dir.path().join(large));
+                assert_eq!((*start, *len), (0, large_len as u64));
+            }
+            _ => panic!("expected streaming AssetBody::File"),
+        }
+
+        for blocked in ["/tauri.conf.json", "/.vertebra/ownership.json"] {
+            let denied = request(&mgr, blocked, &[], false)
+                .await
+                .expect("protected metadata returns explicit 404");
+            assert_eq!(denied.response.status(), StatusCode::NOT_FOUND);
         }
     }
 }

@@ -24,8 +24,8 @@ if TYPE_CHECKING:
 __all__ = (
     "GRPC_LPM_HEADER_LEN",
     "TypeAdapterKind",
-    "TypeAdapterPlan",
-    "ZeroCopyCodecRegistry",
+    "TypeCodecPlan",
+    "TypeCodecRegistry",
     "decode_grpc_frame",
     "decode_grpc_frames",
     "encode_grpc_frame_bytes",
@@ -165,7 +165,7 @@ def decode_grpc_frame(
         if flag <= 1 and GRPC_LPM_HEADER_LEN + msg_len <= len(mv):
             mv = mv[GRPC_LPM_HEADER_LEN : GRPC_LPM_HEADER_LEN + msg_len]
 
-    plan = ZeroCopyCodecRegistry.compile(target_type)
+    plan = TypeCodecRegistry.compile(target_type)
     return plan.decode_buffer(mv, format=format)
 
 
@@ -184,7 +184,7 @@ def decode_grpc_frames(
     if len(mv) == 0:
         return []
 
-    plan = ZeroCopyCodecRegistry.compile(target_type)
+    plan = TypeCodecRegistry.compile(target_type)
     items: list[Any] = []
     offset = 0
     while offset + GRPC_LPM_HEADER_LEN <= len(mv):
@@ -199,7 +199,7 @@ def decode_grpc_frames(
     return items
 
 
-class TypeAdapterPlan(msgspec.Struct, frozen=True, gc=False):
+class TypeCodecPlan(msgspec.Struct, frozen=True, gc=False):
     """Pre-compiled zero-copy decode, encode, and row-hydration plan for a target type."""
 
     target_type: Any
@@ -283,15 +283,15 @@ class TypeAdapterPlan(msgspec.Struct, frozen=True, gc=False):
         return orm_to_struct_vectorcall(self.target_type, orm_obj, fields)
 
 
-class ZeroCopyCodecRegistry:
-    """Thread-safe registry compiling and caching TypeAdapterPlan instances per Python type."""
+class TypeCodecRegistry:
+    """Thread-safe registry compiling and caching TypeCodecPlan instances per Python type."""
 
-    _cache: dict[Any, TypeAdapterPlan] = {}
+    _cache: dict[Any, TypeCodecPlan] = {}
     _lock = threading.Lock()
 
     @classmethod
-    def compile(cls, target_type: Any = Any) -> TypeAdapterPlan:
-        """Return a cached or newly compiled TypeAdapterPlan for target_type."""
+    def compile(cls, target_type: Any = Any) -> TypeCodecPlan:
+        """Return a cached or newly compiled TypeCodecPlan for target_type."""
         key = Any if target_type is None else target_type
         cached = cls._cache.get(key)
         if cached is not None:
@@ -308,10 +308,10 @@ class ZeroCopyCodecRegistry:
         return instantiate_struct_vectorcall(target_cls, args or None, kwargs or None)
 
     @classmethod
-    def _build_plan(cls, target_type: Any) -> TypeAdapterPlan:
-        """Inspect target_type and construct a specialized zero-copy TypeAdapterPlan."""
+    def _build_plan(cls, target_type: Any) -> TypeCodecPlan:
+        """Inspect target_type and construct a specialized zero-copy TypeCodecPlan."""
         if target_type in (bytes, bytearray, memoryview):
-            return TypeAdapterPlan(
+            return TypeCodecPlan(
                 target_type=target_type,
                 kind="raw_buffer",
                 json_decoder=lambda b: memoryview(b) if target_type is memoryview else bytes(b),
@@ -329,7 +329,7 @@ class ZeroCopyCodecRegistry:
             mp_dec = msgspec.msgpack.Decoder(target_type).decode
             json_enc = msgspec.json.Encoder(enc_hook=_default_zero_copy_enc_hook).encode
             mp_enc = msgspec.msgpack.Encoder(enc_hook=_default_zero_copy_enc_hook).encode
-            return TypeAdapterPlan(
+            return TypeCodecPlan(
                 target_type=target_type,
                 kind="msgspec",
                 json_decoder=json_dec,
@@ -359,7 +359,7 @@ class ZeroCopyCodecRegistry:
             def _pyd_mp_enc(v: Any, _ps: Any = pyd_serializer, _me: Any = mp_enc) -> bytes:
                 return cast("bytes", _me(_ps.to_python(v, mode="json")))
 
-            return TypeAdapterPlan(
+            return TypeCodecPlan(
                 target_type=target_type,
                 kind="pydantic",
                 json_decoder=_pyd_json_dec,
@@ -378,7 +378,7 @@ class ZeroCopyCodecRegistry:
                 except TypeError:
                     return _fs(bytes(buf))
 
-            return TypeAdapterPlan(
+            return TypeCodecPlan(
                 target_type=target_type,
                 kind="protobuf",
                 json_decoder=_proto_dec,
@@ -412,7 +412,7 @@ class ZeroCopyCodecRegistry:
 
             json_enc = msgspec.json.Encoder(enc_hook=_attrs_enc_hook).encode
             mp_enc = msgspec.msgpack.Encoder(enc_hook=_attrs_enc_hook).encode
-            return TypeAdapterPlan(
+            return TypeCodecPlan(
                 target_type=target_type,
                 kind="attrs",
                 json_decoder=json_dec,
@@ -426,7 +426,7 @@ class ZeroCopyCodecRegistry:
             mp_dec = msgspec.msgpack.Decoder(target_type).decode
             json_enc = msgspec.json.Encoder(enc_hook=_default_zero_copy_enc_hook).encode
             mp_enc = msgspec.msgpack.Encoder(enc_hook=_default_zero_copy_enc_hook).encode
-            return TypeAdapterPlan(
+            return TypeCodecPlan(
                 target_type=target_type,
                 kind="dataclass",
                 json_decoder=json_dec,
@@ -436,7 +436,7 @@ class ZeroCopyCodecRegistry:
             )
 
         if target_type is Any:
-            return TypeAdapterPlan(
+            return TypeCodecPlan(
                 target_type=Any,
                 kind="generic",
                 json_decoder=msgspec.json.decode,
@@ -459,7 +459,7 @@ class ZeroCopyCodecRegistry:
             json_dec = _generic_json_dec
             mp_dec = _generic_mp_dec
 
-        return TypeAdapterPlan(
+        return TypeCodecPlan(
             target_type=target_type,
             kind="generic",
             json_decoder=json_dec,

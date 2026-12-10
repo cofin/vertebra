@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from vertebra.cli.workers import workers
+from vertebra.cli.run import run
 from vertebra.server.lanes import LaneConfig, LaneMetrics, WorkerRunner
 from vertebra.server.platform import HealthProbeServer, LameDuckController, ZPagesRegistry
 
@@ -70,18 +70,18 @@ async def test_health_probe_prometheus_metrics_with_sync_provider_and_real_runne
 @pytest.mark.parametrize(
     ("extra_args", "expected_probe"),
     [
-        ([], None),
-        (["--health-probe-port", "9100"], ("127.0.0.1", 9100)),
-        (["--health-probe-host", "0.0.0.0", "--health-probe-port", "9101"], ("0.0.0.0", 9101)),
-        (["--health-probe-host", "0.0.0.0"], ("0.0.0.0", 8000)),
+        ([], ("127.0.0.1", 8000)),
+        (["--health-port", "9100"], ("127.0.0.1", 9100)),
+        (["--health-host", "0.0.0.0", "--health-port", "9101"], ("0.0.0.0", 9101)),
+        (["--health-host", "0.0.0.0"], ("0.0.0.0", 8000)),
     ],
 )
-def test_workers_run_cli_wires_health_probe_options(
+def test_run_worker_only_cli_wires_health_probe_options(
     monkeypatch: pytest.MonkeyPatch,
     extra_args: list[str],
-    expected_probe: tuple[str, int] | None,
+    expected_probe: tuple[str, int],
 ) -> None:
-    """vtb workers run forwards --health-probe-host and --health-probe-port to execute_worker_cli."""
+    """vtb run --worker-only forwards --health-host and --health-port to execute_worker_cli."""
     captured: dict[str, Any] = {}
 
     def fake_execute(app_path: str, **kwargs: Any) -> int:
@@ -89,9 +89,8 @@ def test_workers_run_cli_wires_health_probe_options(
         captured.update(kwargs)
         return 0
 
-    monkeypatch.setattr("vertebra.cli.workers.resolve_cli_app_path", lambda arg: arg or "demo:app")
     monkeypatch.setattr("vertebra.cli.workers.execute_worker_cli", fake_execute)
 
-    result = CliRunner().invoke(workers, ["run", "demo:app", *extra_args])
+    result = CliRunner().invoke(run, ["demo:app", "--worker-only", "--no-banner", *extra_args])
     assert result.exit_code == 0, result.output
     assert captured["health_probe"] == expected_probe

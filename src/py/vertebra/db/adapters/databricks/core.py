@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from vertebra._databricks import AsyncDatabricksClient, SyncDatabricksClient
 
-    class _DatabricksNativeModule(Protocol):
+    class _DatabricksModule(Protocol):
         """Typed view of the lazily imported ``vertebra._databricks`` native extension module."""
 
         SyncDatabricksClient: type[SyncDatabricksClient]
@@ -77,7 +77,7 @@ class DatabricksCore:
     @classmethod
     def create_sync_rust_client(cls, config: DatabricksConfig) -> SyncDatabricksClient:
         """Instantiate the native ``SyncDatabricksClient`` from ``config``."""
-        native_mod = cast("_DatabricksNativeModule", cls.load_native_module())
+        native_mod = cast("_DatabricksModule", cls.load_native_module())
         host, http_path = config.effective_host_and_path()
         static_token, callback = cls._resolve_native_auth(config)
         if static_token is not None:
@@ -113,7 +113,7 @@ class DatabricksCore:
     @classmethod
     def create_async_rust_client(cls, config: DatabricksConfig) -> AsyncDatabricksClient:
         """Instantiate the native ``AsyncDatabricksClient`` from ``config``."""
-        native_mod = cast("_DatabricksNativeModule", cls.load_native_module())
+        native_mod = cast("_DatabricksModule", cls.load_native_module())
         host, http_path = config.effective_host_and_path()
         static_token, callback = cls._resolve_native_auth(config)
         if static_token is not None:

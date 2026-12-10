@@ -8,8 +8,8 @@
 //! The outbound HTTP hierarchy roots `HttpClientError(VertebraError)` and maps each
 //! `OutboundError` and provider stream failure to a subclass that also inherits the matching
 //! builtin (`ConnectionError`, `TimeoutError`, `ValueError`), so callers can catch either the
-//! Vertebra type or the standard one. `HttpStatusError` and `ProviderHTTPError` carry a
-//! `status_code` attribute set in `__init__`, and `ProviderHTTPError` builds its redacted message
+//! Vertebra type or the standard one. `HttpStatusError` and `ProviderHttpError` carry a
+//! `status_code` attribute set in `__init__`, and `ProviderHttpError` builds its redacted message
 //! there. Those custom initializers are why this hierarchy is defined as Python source and
 //! executed once with `py.run` instead of through `type(name, bases, dict)`: a `type()` call
 //! cannot attach a Python `__init__` without writing it as a native function.
@@ -312,11 +312,6 @@ fn all_exception_types(py: Python<'_>) -> PyResult<&'static AllExceptionTypes> {
     })
 }
 
-/// Resolve or initialize the cached `DatabaseError` hierarchy rooted at `VertebraError`.
-pub fn db_exception_types(py: Python<'_>) -> PyResult<&'static DbExceptionTypes> {
-    Ok(&all_exception_types(py)?.db)
-}
-
 /// Resolve or initialize the cached Google Cloud exception hierarchy rooted at `VertebraError`.
 pub fn exception_types(py: Python<'_>) -> PyResult<&'static GcpExceptionTypes> {
     Ok(&all_exception_types(py)?.gcp)
@@ -372,7 +367,7 @@ class HttpStatusError(HttpClientError):
         self.status_code = status_code
 
 
-class ProviderHTTPError(HttpClientError):
+class ProviderHttpError(HttpClientError):
     """Provider HTTP failure with an observable retry status and redacted message."""
 
     status_code: int
@@ -410,7 +405,7 @@ pub(crate) fn build_http_exception_types(
         address_denied: get("HttpAddressDeniedError")?,
         too_large: get("HttpResponseTooLargeError")?,
         status: get("HttpStatusError")?,
-        provider_http: get("ProviderHTTPError")?,
+        provider_http: get("ProviderHttpError")?,
         provider_stream: get("ProviderStreamError")?,
     })
 }
@@ -486,7 +481,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("HttpAddressDeniedError", http.address_denied.bind(py))?;
     m.add("HttpResponseTooLargeError", http.too_large.bind(py))?;
     m.add("HttpStatusError", http.status.bind(py))?;
-    m.add("ProviderHTTPError", http.provider_http.bind(py))?;
+    m.add("ProviderHttpError", http.provider_http.bind(py))?;
     m.add("ProviderStreamError", http.provider_stream.bind(py))?;
     Ok(())
 }

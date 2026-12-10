@@ -35,6 +35,7 @@ from vertebra.agent.mcp.client import MCPStreamableHttpClient
 from vertebra.agent.mcp.controllers import PromptController, SkillController, mcp_tool, prompt
 from vertebra.agent.mcp.models import UI_MIME_TYPE, MCPConfig, MCPHttpRequest, PromptMessage, ResourceEntry, TextContent
 from vertebra.agent.mcp.skills import Skill, SkillCatalog
+from vertebra.agent.runtime import ToolApprovalHandler
 
 
 class _StaticModelProvider:
@@ -73,7 +74,10 @@ class _StubRuntime(AgentRuntime):
         request: TurnRequest,
         *,
         context: AgentContext | None = None,
+        extra_tools: Sequence[Tool] = (),
+        approval_handler: ToolApprovalHandler | None = None,
     ) -> TurnResponse:
+        del extra_tools, approval_handler
         self.requests.append(request)
         self.contexts.append(context)
         return self._response

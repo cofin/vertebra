@@ -18,7 +18,7 @@ from vertebra.db.adapters.bigquery import (
 )
 from vertebra.db.adapters.datafusion import DataFusionEngine
 from vertebra.db.driver import DataError
-from vertebra.embeddings import PushdownEmbedder
+from vertebra.embeddings import DatabaseEmbedder
 from vertebra.typing import (
     MissingDependencyError,
     reset_dependency_cache,
@@ -87,7 +87,7 @@ async def test_bigquery_embedder_and_datafusion_registration(monkeypatch: pytest
             dimensions=3,
             normalize=False,
         )
-        vec = PushdownEmbedder(embedder_sync, dimensions=3, normalize=False).embed_query_sync("hello world")
+        vec = DatabaseEmbedder(embedder_sync, dimensions=3, normalize=False).embed_query_sync("hello world")
         assert vec.to_list() == [0.25, 0.5, 0.75]
 
         embedder_async = BigQueryEmbeddingPushdown(

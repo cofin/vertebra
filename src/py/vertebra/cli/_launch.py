@@ -3,13 +3,15 @@
 import os
 import sys
 import sysconfig
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
+import click
 import msgspec
 
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
+from vertebra.server._loops import LOOP_BACKEND_CHOICES
 from vertebra.server._mounts import MountSpec, serialize_mount_specs
 from vertebra.server.platform import CgroupQuota
 from vertebra.utils.config_tools import read_pyproject_section
@@ -22,6 +24,8 @@ __all__ = (
     "load_logging_pyproject_config",
     "load_workers_pyproject_config",
     "parse_lane_concurrency_map",
+    "resolve_worker_lanes",
+    "server_options",
 )
 
 TLS_PROFILE_CHOICES: Final = ("compatible", "strict")
@@ -82,6 +86,78 @@ def parse_lane_concurrency_map(raw: str | None) -> dict[str, int]:
         except ValueError:
             continue
     return result
+
+
+def server_options[F: Callable[..., Any]](func: F) -> F:
+    """Attach the server, logging, protocol, and worker options shared by ``vtb run`` and ``vtb dev``."""
+    options = (
+        click.option(
+            "--lane-concurrency",
+            "lane_concurrency",
+            default=None,
+            help="Comma-separated lane=limit assignments (e.g. default=4,embeddings=1)",
+        ),
+        click.option(
+            "--queues",
+            "worker_queues",
+            default=None,
+            help="Comma-separated queue lane names for co-located workers (e.g. default,embeddings)",
+        ),
+        click.option(
+            "--with-workers/--no-workers",
+            default=None,
+            help="Co-locate background WorkerRunner lanes inside the server process",
+        ),
+        click.option(
+            "--loop",
+            type=click.Choice(LOOP_BACKEND_CHOICES, case_sensitive=False),
+            default="auto",
+            help="Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio)",
+        ),
+        click.option(
+            "--interface",
+            type=click.Choice(["auto", "asgi", "rsgi", "wsgi"], case_sensitive=False),
+            default="auto",
+            help="Gateway protocol interface (auto, asgi, rsgi, or wsgi)",
+        ),
+        click.option("--asgi", is_flag=True, default=False, help="Run in ASGI mode (disable native pipeline)"),
+        click.option("--access-log-format", default=None, help="HTTP access log format"),
+        click.option("--access-log/--no-access-log", default=None, help="Enable or disable HTTP access logs"),
+        click.option(
+            "--log-format",
+            type=click.Choice(["auto", "plain", "json", "rich"], case_sensitive=False),
+            default=None,
+            help="Log output format (auto, plain, json, or rich)",
+        ),
+        click.option("--log-level", default=None, help="Log level (default: info)"),
+        click.option("--port", type=int, default=8000, help="Port to bind to"),
+        click.option("--host", default="127.0.0.1", help="Host to bind to"),
+    )
+    decorated: Any = func
+    for opt in options:
+        decorated = opt(decorated)
+    return cast("F", decorated)
+
+
+def resolve_worker_lanes(
+    *,
+    with_workers: bool | None,
+    worker_queues: str | None,
+    lane_concurrency: str | None,
+    concurrency: int | None = None,
+    project_dir: Path | None = None,
+) -> tuple[bool, tuple[str, ...], dict[str, int]]:
+    """Merge CLI worker flags with ``[tool.vertebra.workers]`` configuration."""
+    cfg_enabled, cfg_queues, cfg_lanes = load_workers_pyproject_config(project_dir or Path.cwd())
+    effective_with_workers = cfg_enabled if with_workers is None else with_workers
+    effective_queues = tuple(q.strip() for q in worker_queues.split(",") if q.strip()) if worker_queues else cfg_queues
+    resolved_queues = effective_queues or ("default",)
+    effective_lanes = dict(cfg_lanes)
+    if lane_concurrency:
+        effective_lanes.update(parse_lane_concurrency_map(lane_concurrency))
+    if concurrency is not None:
+        effective_lanes = {**dict.fromkeys(resolved_queues, concurrency), **effective_lanes}
+    return effective_with_workers, resolved_queues, effective_lanes
 
 
 def load_workers_pyproject_config(

@@ -193,7 +193,7 @@ class _DrainerController:
         orig_add_reader = loop.add_reader
 
         def _wrapped_add_reader(fd: Any, callback: Callable[..., Any], *args: Any) -> None:
-            if type(callback).__name__ in ("_DbCompletionDrainer", "_RustCompletionDrainer") and self._fd is None:
+            if type(callback).__name__ in ("_DbCompletionDrainer", "_CompletionDrainer") and self._fd is None:
                 self._fd = int(fd)
                 self._callback = callback
                 self._args = args

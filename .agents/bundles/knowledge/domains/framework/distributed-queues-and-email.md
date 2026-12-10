@@ -64,10 +64,10 @@ sources:
     resource: src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend
     title: "PostgreSQL queue backend over Sync/AsyncPostgresQueueStore"
   - id: src-framework-queues-backends-py
-    resource: src/py/vertebra/framework/queues/backends.py::SHMQueueBackend
-    title: "Cross-process SHMQueueBackend over Rust ShmQueueRing"
+    resource: src/py/vertebra/framework/queues/backends.py::SharedQueueBackend
+    title: "Cross-process SharedQueueBackend over Rust SharedQueue"
   - id: src-rs-queue-ring-rs
-    resource: src/rs/vertebra-py/src/queue_ring.rs::ShmQueueRing
+    resource: src/rs/vertebra-py/src/queue_ring.rs::SharedQueue
     title: "POSIX shared-memory queue ring and CAS record store"
   - id: src-framework-queues-resp-py
     resource: src/py/vertebra/framework/queues/_resp.py
@@ -102,14 +102,14 @@ sources:
 
 <!-- truth: start -->
 - `capabilities.py` defines `@runtime_checkable SyncQueueStore` and `@runtime_checkable AsyncQueueStore` (`QueueEntry` with priority/expiry/heartbeat/result/error fields, `QueueReservation`, `cleanup_terminal`, `get_entry_by_key`, `reserve_identity`/`get_reservation`/`reset_identity`, `assign_worker`, `touch_heartbeats`/`null_heartbeats`, `interrupt_task`, `expire_overdue`, `next_due_delay`) implemented by PostgreSQL (`FOR UPDATE OF q SKIP LOCKED`, `pg_notify`), Oracle (`FOR UPDATE SKIP LOCKED`, TxEventQ), Spanner (interactive `ReadWrite` `SELECT ... FOR UPDATE`), Redis, and Valkey (`SyncRESPQueueStore` / `AsyncRESPQueueStore` in `framework/queues/_resp.py`) [^src-db-capabilities-py] [^src-db-pg-queue-py] [^src-db-ora-queue-py] [^src-db-spn-queue-py] [^src-framework-queues-resp-py].
-- `SHMQueueBackend` (`framework/queues/backends.py`) persists tasks and CAS records across Unix processes in Rust [`ShmQueueRing`](../../../../../src/rs/vertebra-py/src/queue_ring.rs)[^src-rs-queue-ring-rs] with macOS-safe 22-byte `/vtbq_<16-hex>` hashed segment paths, producer-exit persistence, and futex/ulock wakeups [^src-framework-queues-backends-py].
-- `QueueService` (`QueueBackendSettings`, `TaskResultRecord`) and `@task` execute priority, delayed, sync (`enqueue_sync`), and dead-letter jobs across `MemoryQueueBackend`, `SHMQueueBackend`, `PostgreSQLQueueBackend`, `OracleQueueBackend`, `RedisQueueBackend` (`vertebra._redis`), `ValkeyQueueBackend` (`vertebra._valkey`), and `SpannerQueueBackend` (`vertebra._spanner`) [^src-framework-queues-service-py] [^src-framework-queues-redis-py] [^src-framework-queues-valkey-py] [^src-framework-queues-spanner-py].
+- `SharedQueueBackend` (`framework/queues/backends.py`) persists tasks and CAS records across Unix processes in Rust [`SharedQueue`](../../../../../src/rs/vertebra-py/src/queue_ring.rs)[^src-rs-queue-ring-rs] with macOS-safe 22-byte `/vtbq_<16-hex>` hashed segment paths, producer-exit persistence, and futex/ulock wakeups [^src-framework-queues-backends-py].
+- `QueueService` (`QueueBackendSettings`, `TaskResultRecord`) and `@task` execute priority, delayed, sync (`enqueue_sync`), and dead-letter jobs across `MemoryQueueBackend`, `SharedQueueBackend`, `PostgreSQLQueueBackend`, `OracleQueueBackend`, `RedisQueueBackend` (`vertebra._redis`), `ValkeyQueueBackend` (`vertebra._valkey`), and `SpannerQueueBackend` (`vertebra._spanner`) [^src-framework-queues-service-py] [^src-framework-queues-redis-py] [^src-framework-queues-valkey-py] [^src-framework-queues-spanner-py].
 - `WorkerRunner` (`server/lanes.py`) enters `Container.scope()` per task attempt, maintains lease heartbeats using each backend's per-instance `claim_id`, invokes idempotent timeout-bounded `on_drain` hooks once on shutdown, and handles `TaskReleasedError` / `TASK_RELEASED` plus `asyncio.CancelledError` claim release alongside `CronScheduler` slot-keyed leader election [^src-server-lanes-py] [^src-framework-queues-service-py].
 - `ChannelsBackend` (`create_channels_backend`) bridges `SyncNotificationSource`/`AsyncNotificationSource` across Memory, Redis, Valkey, PostgreSQL, and Oracle with origin-node deduplication, while `ValkeyStore` (`vertebra._valkey`) and `RedisStore` (`vertebra._redis`) provide RESP3 `CLIENT TRACKING` L1 invalidation and prefix-scoped `SCAN` + `UNLINK` [^src-framework-channels-py] [^src-framework-stores-py].
 - `EmailService` sends transactional email across `MemoryEmailTransport`, `SMTPEmailTransport`, `ResendEmailTransport`, `SendGridEmailTransport`, `MailgunEmailTransport`, and `SESEmailTransport` behind the `EmailTransport` protocol [^src-framework-email-init-py].
 <!-- truth: end -->
 
-Vertebra provides pluggable distributed background task queues, multi-process cron scheduling, worker execution lanes, distributed channels, RESP3 key-value stores, and transactional email dispatch through [`vertebra.framework.queues`](../../../../../src/py/vertebra/framework/queues/__init__.py)[^src-framework-queues-init-py], [`vertebra.server.lanes`](../../../../../src/py/vertebra/server/lanes.py)[^src-server-lanes-py], [`vertebra.framework.channels`](../../../../../src/py/vertebra/framework/channels.py)[^src-framework-channels-py], [`vertebra.framework.stores`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py], and [`vertebra.framework.email`](../../../../../src/py/vertebra/framework/email/__init__.py)[^src-framework-email-init-py]. See [Framework Extension Limitations](framework-extension-limitations.md) for `ShmQueueRing` capacity and host extra boundaries.
+Vertebra provides pluggable distributed background task queues, multi-process cron scheduling, worker execution lanes, distributed channels, RESP3 key-value stores, and transactional email dispatch through [`vertebra.framework.queues`](../../../../../src/py/vertebra/framework/queues/__init__.py)[^src-framework-queues-init-py], [`vertebra.server.lanes`](../../../../../src/py/vertebra/server/lanes.py)[^src-server-lanes-py], [`vertebra.framework.channels`](../../../../../src/py/vertebra/framework/channels.py)[^src-framework-channels-py], [`vertebra.framework.stores`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py], and [`vertebra.framework.email`](../../../../../src/py/vertebra/framework/email/__init__.py)[^src-framework-email-init-py]. See [Framework Extension Limitations](framework-extension-limitations.md) for `SharedQueue` capacity and host extra boundaries.
 
 ## 1. Distributed Queue Backends (`framework/queues/` & `db/adapters/*/queue.py`)
 
@@ -118,7 +118,7 @@ Vertebra provides pluggable distributed background task queues, multi-process cr
 | Backend | Implementation & Storage Mechanics |
 | :--- | :--- |
 | `MemoryQueueBackend` | In-process priority queue with monotonic sequence tracking for hermetic unit testing and single-process servers. |
-| `SHMQueueBackend` | Cross-process Unix POSIX shared-memory queue over Rust `ShmQueueRing` (`capacity=4096`, `slot_bytes=8192` default) with macOS-safe `/vtbq_<16-hex>` hashed paths, producer-exit survival, futex/ulock `wait`/`wake`, and atomic CAS record updates[^src-framework-queues-backends-py] [^src-rs-queue-ring-rs]. |
+| `SharedQueueBackend` | Cross-process Unix POSIX shared-memory queue over Rust `SharedQueue` (`capacity=4096`, `slot_bytes=8192` default) with macOS-safe `/vtbq_<16-hex>` hashed paths, producer-exit survival, futex/ulock `wait`/`wake`, and atomic CAS record updates[^src-framework-queues-backends-py] [^src-rs-queue-ring-rs]. |
 | `PostgreSQLQueueBackend` | Auto-constructs `SyncPostgresQueueStore` / `AsyncPostgresQueueStore` (`vertebra-core[postgres]`) executing `FOR UPDATE OF q SKIP LOCKED ... RETURNING`, heartbeats, DLQ, cron leases, and `pg_notify` wakeups (or accepts an explicit `store=`)[^src-framework-queues-postgres-py] [^src-db-pg-queue-py]. |
 | `OracleQueueBackend` | Auto-constructs `SyncOracleQueueStore` / `AsyncOracleQueueStore` (`vertebra-core[oracle]`) executing `FOR UPDATE SKIP LOCKED`, `MERGE INTO vertebra_queue_leases`, heartbeats, DLQ, and TxEventQ wakeups (or accepts an explicit `store=`)[^src-framework-queues-oracle-py] [^src-db-ora-queue-py]. |
 | `RedisQueueBackend` | Thin driver binding over shared `RESPStreamQueueBackend` (`_resp.py`) and `vertebra._redis` (`vertebra-core[redis]`): per-lane Redis Streams (`XADD`, `XREADGROUP`, `XAUTOCLAIM`, `XACK`), sorted-set delayed scheduling (`ZADD`), `TaskResultRecord` persistence, and `SyncRedisQueueStore` / `AsyncRedisQueueStore` (`SyncRESPQueueStore` / `AsyncRESPQueueStore`)[^src-framework-queues-resp-py] [^src-framework-queues-redis-py] [^src-db-redis-queue-py]. |
@@ -160,8 +160,8 @@ Provenance sources: [^src-vertebra-storage-src-lib-rs], [^src-tests-unit-framewo
 [^src-db-ora-queue-py]: `src/py/vertebra/db/adapters/oracle/queue.py` — `SyncOracleQueueStore` and `AsyncOracleQueueStore`.
 [^src-db-spn-queue-py]: `src/py/vertebra/db/adapters/spanner/queue.py` — `SyncSpannerQueueStore` and `AsyncSpannerQueueStore`.
 [^src-framework-queues-service-py]: `src/py/vertebra/framework/queues/service.py::QueueService._build_backend` — Queue URL scheme routing and `QueueBackendSettings` construction.
-[^src-framework-queues-backends-py]: `src/py/vertebra/framework/queues/backends.py::SHMQueueBackend` — Cross-process `SHMQueueBackend` over Rust `ShmQueueRing`.
-[^src-rs-queue-ring-rs]: `src/rs/vertebra-py/src/queue_ring.rs::ShmQueueRing` — POSIX shared-memory queue ring and CAS record store.
+[^src-framework-queues-backends-py]: `src/py/vertebra/framework/queues/backends.py::SharedQueueBackend` — Cross-process `SharedQueueBackend` over Rust `SharedQueue`.
+[^src-rs-queue-ring-rs]: `src/rs/vertebra-py/src/queue_ring.rs::SharedQueue` — POSIX shared-memory queue ring and CAS record store.
 [^src-framework-queues-resp-py]: `src/py/vertebra/framework/queues/_resp.py` — Shared `RESPQueueDialect`, `RESPStreamQueueBackend`, and `RESPQueueStoreBase`.
 [^src-framework-queues-postgres-py]: `src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend` — PostgreSQL queue backend over `SyncPostgresQueueStore` and `AsyncPostgresQueueStore`.
 [^src-framework-queues-redis-py]: `src/py/vertebra/framework/queues/redis.py::RedisQueueBackend` — Redis Streams queue backend over `vertebra._redis`.

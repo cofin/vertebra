@@ -32,7 +32,7 @@ from vertebra.extensions.sqlspec.adapters.postgres import (
     PostgresAsyncEventsBackend,
 )
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteEventQueueStore, SQLiteSyncConfig
-from vertebra.extensions.sqlspec.events import ChangeFeedAsyncEventBackend, ChangeFeedSyncEventBackend
+from vertebra.extensions.sqlspec.events import ChangeFeedAsyncEventsBackend, ChangeFeedSyncEventsBackend
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import (
     ImproperConfigurationError,
@@ -102,8 +102,8 @@ class _LoopbackAsyncNotify:
 @pytest.mark.parametrize(
     ("backend_cls", "protocol_cls", "expected_sync", "expected_async"),
     [
-        (ChangeFeedSyncEventBackend, SyncEventBackendProtocol, True, False),
-        (ChangeFeedAsyncEventBackend, AsyncEventBackendProtocol, False, True),
+        (ChangeFeedSyncEventsBackend, SyncEventBackendProtocol, True, False),
+        (ChangeFeedAsyncEventsBackend, AsyncEventBackendProtocol, False, True),
     ],
 )
 def test_changefeed_event_backends_protocol(
@@ -123,10 +123,10 @@ def test_changefeed_event_backends_protocol(
 @pytest.mark.parametrize(
     ("backend_cls", "ceiling"),
     [
-        (ChangeFeedSyncEventBackend, 0),
-        (ChangeFeedSyncEventBackend, -16),
-        (ChangeFeedAsyncEventBackend, 0),
-        (ChangeFeedAsyncEventBackend, -16),
+        (ChangeFeedSyncEventsBackend, 0),
+        (ChangeFeedSyncEventsBackend, -16),
+        (ChangeFeedAsyncEventsBackend, 0),
+        (ChangeFeedAsyncEventsBackend, -16),
     ],
 )
 def test_changefeed_event_backend_rejects_invalid_notify_ceiling(backend_cls: type[Any], ceiling: int) -> None:
@@ -143,10 +143,10 @@ def test_changefeed_event_backend_rejects_mismatched_queue_store_mode(tmp_path: 
     sync_store = SQLiteEventQueueStore(SQLiteSyncConfig(connection_config={"database": str(tmp_path / "sync.db")}))
     async_store = SQLiteEventQueueStore(SQLiteAsyncConfig(connection_config={"database": str(tmp_path / "async.db")}))
 
-    with pytest.raises(ImproperConfigurationError, match="synchronous"):
-        ChangeFeedSyncEventBackend(queue_store=async_store)
-    with pytest.raises(ImproperConfigurationError, match="asynchronous"):
-        ChangeFeedAsyncEventBackend(queue_store=sync_store)
+    with pytest.raises(ImproperConfigurationError, match="ChangeFeedSyncEventsBackend requires a synchronous"):
+        ChangeFeedSyncEventsBackend(queue_store=async_store)
+    with pytest.raises(ImproperConfigurationError, match="ChangeFeedAsyncEventsBackend requires an asynchronous"):
+        ChangeFeedAsyncEventsBackend(queue_store=sync_store)
 
 
 @pytest.mark.anyio
@@ -154,7 +154,7 @@ async def test_changefeed_spilled_wakeup_without_queue_store_raises() -> None:
     """Receiving a spilled wakeup envelope without a configured queue store raises ImproperConfigurationError."""
 
     wakeup_frame = b'{"event_id": "spilled-1", "channel": "orders", "wakeup": true, "spilled_to_queue": true}'
-    sync_backend = ChangeFeedSyncEventBackend(
+    sync_backend = ChangeFeedSyncEventsBackend(
         notify_source=cast("Any", _LoopbackSyncNotify([("orders", wakeup_frame)])),
     )
     try:
@@ -163,7 +163,7 @@ async def test_changefeed_spilled_wakeup_without_queue_store_raises() -> None:
     finally:
         sync_backend.shutdown()
 
-    async_backend = ChangeFeedAsyncEventBackend(
+    async_backend = ChangeFeedAsyncEventsBackend(
         notify_source=cast("Any", _LoopbackAsyncNotify([("orders", wakeup_frame)])),
     )
     try:
@@ -239,8 +239,8 @@ async def test_changefeed_schema_reconciliation_and_publish_many_order(
         "async": _LoopbackAsyncNotify,
     }
     backend_cls: dict[Literal["sync", "async"], type[Any]] = {
-        "sync": ChangeFeedSyncEventBackend,
-        "async": ChangeFeedAsyncEventBackend,
+        "sync": ChangeFeedSyncEventsBackend,
+        "async": ChangeFeedAsyncEventsBackend,
     }
     table_name = f"vtb_cdc_{mode}_queue"
     db_path = tmp_path / f"{mode}_batch.db"
@@ -303,7 +303,7 @@ async def test_changefeed_table_queue_publish_many_preserves_order(tmp_path: Pat
     from vertebra.extensions.sqlspec.adapters.sqlite.events import SQLiteEventQueueStore
 
     sync_cfg = SQLiteSyncConfig(connection_config={"database": str(tmp_path / "tbl_sync.db")})
-    sync_backend = ChangeFeedSyncEventBackend(queue_store=SQLiteEventQueueStore(sync_cfg))
+    sync_backend = ChangeFeedSyncEventsBackend(queue_store=SQLiteEventQueueStore(sync_cfg))
     try:
         sync_ids = sync_backend.publish_many([("jobs", {"i": 1}, None), ("jobs", {"i": 2}, None)])
         assert len(sync_ids) == 2
@@ -315,7 +315,7 @@ async def test_changefeed_table_queue_publish_many_preserves_order(tmp_path: Pat
         sync_backend.shutdown()
 
     async_cfg = SQLiteAsyncConfig(connection_config={"database": str(tmp_path / "tbl_async.db")})
-    async_backend = ChangeFeedAsyncEventBackend(queue_store=SQLiteEventQueueStore(async_cfg))
+    async_backend = ChangeFeedAsyncEventsBackend(queue_store=SQLiteEventQueueStore(async_cfg))
     try:
         async_ids = await async_backend.publish_many([("jobs", {"i": 10}, None), ("jobs", {"i": 20}, None)])
         assert len(async_ids) == 2
@@ -399,7 +399,7 @@ async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and
         await ora_events.shutdown()
 
     cf_source = _PumpedAsyncNotifySource()
-    cf_async = ChangeFeedAsyncEventBackend(
+    cf_async = ChangeFeedAsyncEventsBackend(
         ChangeFeed(CDCConfig(channel="cdc_async")),
         notify_source=cast("Any", cf_source),
     )
@@ -416,7 +416,7 @@ async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and
     finally:
         await cf_async.shutdown()
 
-    cf_sync = ChangeFeedSyncEventBackend(ChangeFeed(CDCConfig(channel="cdc_sync")))
+    cf_sync = ChangeFeedSyncEventsBackend(ChangeFeed(CDCConfig(channel="cdc_sync")))
     try:
         t0 = time.monotonic()
         assert cf_sync.dequeue("jobs", poll_interval=0.03) is None
@@ -496,8 +496,8 @@ async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and
 async def test_changefeed_event_backend_lifecycle(mode: Literal["sync", "async"]) -> None:
     """SQLSpec sync and async ChangeFeed backends hydrate stored spills, redeliver nacks, and clear queued work on shutdown."""
     backend_cls: dict[Literal["sync", "async"], type[Any]] = {
-        "sync": ChangeFeedSyncEventBackend,
-        "async": ChangeFeedAsyncEventBackend,
+        "sync": ChangeFeedSyncEventsBackend,
+        "async": ChangeFeedAsyncEventsBackend,
     }
     store = SyncObjectStore("memory://")
     backend = backend_cls[mode](config=CDCConfig(spill_threshold_bytes=16), store=store)
@@ -584,7 +584,7 @@ def test_changefeed_sync_checkpoint_restart_and_notify_spill(tmp_path: Path) -> 
     queue_store = SQLiteEventQueueStore(cfg)
     notify = _InMemorySyncNotifySource()
 
-    backend = ChangeFeedSyncEventBackend(
+    backend = ChangeFeedSyncEventsBackend(
         queue_store=queue_store,
         notify_source=notify,
         checkpoint_key="worker-orders",
@@ -611,7 +611,7 @@ def test_changefeed_sync_checkpoint_restart_and_notify_spill(tmp_path: Path) -> 
     backend.shutdown()
 
     restarted_cfg = SQLiteSyncConfig(connection_config={"database": str(db_path)})
-    restarted_backend = ChangeFeedSyncEventBackend(
+    restarted_backend = ChangeFeedSyncEventsBackend(
         queue_store=SQLiteEventQueueStore(restarted_cfg),
         notify_source=_InMemorySyncNotifySource(),
         checkpoint_key="worker-orders",
@@ -627,7 +627,7 @@ async def test_changefeed_async_checkpoint_restart_and_notify_spill(tmp_path: Pa
     queue_store = SQLiteEventQueueStore(cfg)
     notify = _InMemoryAsyncNotifySource()
 
-    backend = ChangeFeedAsyncEventBackend(
+    backend = ChangeFeedAsyncEventsBackend(
         queue_store=queue_store,
         notify_source=notify,
         checkpoint_key="worker-orders-async",
@@ -654,7 +654,7 @@ async def test_changefeed_async_checkpoint_restart_and_notify_spill(tmp_path: Pa
     await backend.shutdown()
 
     restarted_cfg = SQLiteAsyncConfig(connection_config={"database": str(db_path)})
-    restarted_backend = ChangeFeedAsyncEventBackend(
+    restarted_backend = ChangeFeedAsyncEventsBackend(
         queue_store=SQLiteEventQueueStore(restarted_cfg),
         notify_source=_InMemoryAsyncNotifySource(),
         checkpoint_key="worker-orders-async",

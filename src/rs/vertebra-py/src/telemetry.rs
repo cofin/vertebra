@@ -548,14 +548,14 @@ pub fn new_trace_ids(py: Python<'_>) -> (Bound<'_, PyString>, Bound<'_, PyString
 ///
 /// Records are stored as the Python objects passed to `push`; the oldest record is dropped when the
 /// ring is full.
-#[pyclass(name = "SpanRing", frozen)]
-pub struct SpanRing {
+#[pyclass(name = "SpanBuffer", frozen)]
+pub struct SpanBuffer {
     capacity: usize,
     records: Mutex<std::collections::VecDeque<Py<PyAny>>>,
 }
 
 #[pymethods]
-impl SpanRing {
+impl SpanBuffer {
     #[new]
     #[pyo3(signature = (capacity=4096))]
     pub fn py_new(capacity: usize) -> Self {
@@ -609,7 +609,7 @@ impl SpanRing {
     }
 }
 
-impl SpanRing {
+impl SpanBuffer {
     fn lock(&self) -> PyResult<std::sync::MutexGuard<'_, std::collections::VecDeque<Py<PyAny>>>> {
         self.records
             .lock()

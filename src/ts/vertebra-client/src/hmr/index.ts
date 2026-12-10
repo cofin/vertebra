@@ -91,15 +91,31 @@ function hideErrorOverlay(): void {
 // HMR Client
 // ---------------------------------------------------------------------------
 
+export interface HotReloadOptions {
+  /**
+   * Enable verbose HMR console logging.
+   * @default false
+   */
+  debug?: boolean;
+}
+
 class HotReloadClient {
   private ws: WebSocket | null = null;
   private readonly reconnect = new ReconnectScheduler(RECONNECT_MAX_ATTEMPTS, RECONNECT_BASE_MS, RECONNECT_MAX_MS);
   private pingTimer: ReturnType<typeof setTimeout> | null = null;
   private _connected = false;
   private hmrPath: string;
+  private readonly debug: boolean;
 
-  constructor(hmrPath = DEFAULT_HMR_PATH) {
+  constructor(hmrPath = DEFAULT_HMR_PATH, options: HotReloadOptions = {}) {
     this.hmrPath = hmrPath;
+    this.debug = options.debug ?? false;
+  }
+
+  private log(message: string): void {
+    if (this.debug) {
+      console.log(message);
+    }
   }
 
   /** Whether the WebSocket is currently connected. */
@@ -141,7 +157,7 @@ class HotReloadClient {
   }
 
   private onOpen(): void {
-    console.log("[vertebra] HMR connected");
+    this.log("[vertebra] HMR connected");
     this.reconnect.opened();
     this._connected = true;
     this.resetPingTimer();
@@ -166,7 +182,7 @@ class HotReloadClient {
 
     switch (kind) {
       case "connected":
-        console.log("[vertebra] HMR server ready");
+        this.log("[vertebra] HMR server ready");
         break;
 
       case "update":
@@ -189,7 +205,7 @@ class HotReloadClient {
         break;
 
       case "full-reload":
-        console.log(`[vertebra] full reload: ${String(msg.reason ?? msg.path ?? "")}`);
+        this.log(`[vertebra] full reload: ${String(msg.reason ?? msg.path ?? "")}`);
         window.location.reload();
         break;
 
@@ -199,7 +215,7 @@ class HotReloadClient {
 
       case "types-update":
       case "vertebra:types-changed":
-        console.log(`[vertebra] types updated: ${String(msg.version ?? msg.generation ?? "")}`);
+        this.log(`[vertebra] types updated: ${String(msg.version ?? msg.generation ?? "")}`);
         window.dispatchEvent(new CustomEvent("vertebra:types-update", { detail: msg }));
         break;
 
@@ -228,7 +244,7 @@ class HotReloadClient {
         if (path.endsWith(".css")) {
           this.hotSwapCss(path);
         } else {
-          console.log(`[vertebra] file changed: ${path}`);
+          this.log(`[vertebra] file changed: ${path}`);
           window.location.reload();
           return;
         }
@@ -248,7 +264,7 @@ class HotReloadClient {
         const url = new URL(link.href);
         url.searchParams.set("t", String(Date.now()));
         link.href = url.toString();
-        console.log(`[vertebra] CSS hot-swapped: ${path}`);
+        this.log(`[vertebra] CSS hot-swapped: ${path}`);
         return;
       }
     }
@@ -258,7 +274,7 @@ class HotReloadClient {
   private resetPingTimer(): void {
     this.clearPingTimer();
     this.pingTimer = setTimeout(() => {
-      console.log("[vertebra] ping timeout, reconnecting");
+      this.log("[vertebra] ping timeout, reconnecting");
       this.ws?.close();
     }, PING_TIMEOUT_MS);
   }
@@ -289,8 +305,8 @@ declare global {
   }
 }
 
-export function initHotReload(hmrPath?: string): HotReloadClient {
-  const client = new HotReloadClient(hmrPath);
+export function initHotReload(hmrPath?: string, options?: HotReloadOptions): HotReloadClient {
+  const client = new HotReloadClient(hmrPath, options);
   client.connect();
   if (typeof window !== "undefined") {
     window.__vertebra_hmr = client;

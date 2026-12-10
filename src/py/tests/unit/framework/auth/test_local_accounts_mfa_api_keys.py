@@ -90,6 +90,7 @@ from vertebra.framework.security._principal import (
     Principal,
 )
 from vertebra.framework.security.events import MemorySecurityEventSink, SecurityEvent
+from vertebra.framework.security.jwt import JWTAuthGuard
 from vertebra.framework.security.operations import (
     LOGIN,
     MFA_TOTP_REMOVE,
@@ -1112,3 +1113,222 @@ async def test_api_key_mechanism_uses_service_deterministic_clock() -> None:
     assert isinstance(result, Authenticated)
     assert result.evidence is not None
     assert result.evidence.authenticated_at == fixed_now
+
+
+@pytest.mark.anyio
+async def test_local_access_token_issuer_from_principal_and_jwt_guard_roundtrip() -> None:
+    """Issue HS256 access tokens from a populated Principal and verify via issuer and JWTAuthGuard."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    ring = KeyRing(_PEPPER)
+    issuer = LocalAccessTokenIssuer(
+        ring,
+        issuer="https://auth.example.com",
+        audience="api",
+        clock=lambda: now,
+    )
+    principal: Principal[Any] = Principal(
+        subject="user-42",
+        email="alice@example.com",
+        tenant_id="tenant-acme",
+        roles=frozenset({"editor", "admin"}),
+        scopes=frozenset({"read", "write"}),
+        claims={"se": 3},
+    )
+
+    issued = await issuer.issue(principal)
+    assert isinstance(issued, LocalAccessToken)
+    claims = issuer.verify_token(issued.access_token, now=now)
+    assert claims is not None
+    assert claims["sub"] == "user-42"
+    assert claims["se"] == 3
+    assert claims["tenant_id"] == "tenant-acme"
+    assert claims["email"] == "alice@example.com"
+    assert claims["roles"] == ["admin", "editor"]
+    assert claims["scope"] == "read write"
+
+    guard = JWTAuthGuard(
+        _PEPPER,
+        issuer="https://auth.example.com",
+        audience="api",
+        require_jti=True,
+    )
+    authenticated = guard.verify_token(issued.access_token)
+    hydrated = Principal.from_jwt(authenticated)
+    assert hydrated.subject == "user-42"
+    assert hydrated.tenant_id == "tenant-acme"
+    assert hydrated.email == "alice@example.com"
+    assert hydrated.roles == frozenset({"admin", "editor"})
+    assert hydrated.scopes == frozenset({"read", "write"})
+
+    narrowed = await issuer.issue(
+        principal,
+        security_epoch=7,
+        scopes=frozenset({"admin"}),
+    )
+    assert isinstance(narrowed, LocalAccessToken)
+    narrowed_claims = issuer.verify_token(narrowed.access_token, now=now)
+    assert narrowed_claims is not None
+    assert narrowed_claims["se"] == 7
+    assert narrowed_claims["scope"] == "admin"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "principal",
+    [
+        Principal.anonymous(),
+        Principal(subject="   "),
+        Principal(subject="bad subject"),
+    ],
+)
+async def test_local_access_token_issuer_rejects_anonymous_or_invalid_principal(
+    principal: Principal[Any],
+) -> None:
+    """Anonymous or whitespace-subject Principals return InvalidCredentials without signing."""
+    issuer = LocalAccessTokenIssuer(
+        KeyRing(_PEPPER),
+        issuer="https://auth.example.com",
+        audience="api",
+        clock=lambda: _BASE_TIME,
+    )
+    result = await issuer.issue(principal)
+    assert isinstance(result, InvalidCredentials)
+
+
+@pytest.mark.anyio
+async def test_local_access_token_issuer_issue_claims_and_jwt_guard_roundtrip() -> None:
+    """issue_claims mints HS256 JWTs with explicit claims, merged traits, and JWTAuthGuard compatibility."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    issuer = LocalAccessTokenIssuer(
+        KeyRing(_PEPPER),
+        issuer="https://auth.example.com",
+        audience="api",
+        clock=lambda: now,
+    )
+    evidence = AuthenticationEvidence(
+        mechanism="passkey",
+        slot="primary",
+        authenticated_at=now - timedelta(seconds=10),
+        methods=frozenset({"webauthn"}),
+        traits=frozenset({AssuranceTrait.USER_VERIFIED}),
+        amr=("pwd",),
+    )
+
+    issued = await issuer.issue_claims(
+        subject="user-99",
+        security_epoch=4,
+        tenant_id="tenant-globex",
+        scopes=frozenset({"billing:read", "profile:read"}),
+        amr=("hwk", "uv"),
+        traits=frozenset({AssuranceTrait.PHISHING_RESISTANT}),
+        evidence=evidence,
+        extra_claims={"email": "bob@example.com", "roles": ["owner"], "plan": "enterprise"},
+    )
+    assert isinstance(issued, LocalAccessToken)
+    claims = issuer.verify_token(issued.access_token, now=now)
+    assert claims is not None
+    assert claims["sub"] == "user-99"
+    assert claims["se"] == 4
+    assert claims["tenant_id"] == "tenant-globex"
+    assert claims["scope"] == "billing:read profile:read"
+    assert claims["amr"] == ["hwk", "uv"]
+    assert claims["security_traits"] == [
+        AssuranceTrait.PHISHING_RESISTANT.value,
+        AssuranceTrait.USER_VERIFIED.value,
+    ]
+    assert claims["email"] == "bob@example.com"
+    assert claims["roles"] == ["owner"]
+    assert claims["plan"] == "enterprise"
+
+    guard = JWTAuthGuard(_PEPPER, issuer="https://auth.example.com", audience="api", require_jti=True)
+    hydrated = Principal.from_jwt(guard.verify_token(issued.access_token))
+    assert hydrated.subject == "user-99"
+    assert hydrated.tenant_id == "tenant-globex"
+    assert hydrated.email == "bob@example.com"
+    assert hydrated.roles == frozenset({"owner"})
+    assert hydrated.scopes == frozenset({"billing:read", "profile:read"})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"subject": ""},
+        {"subject": "   "},
+        {"subject": "user 1"},
+        {"subject": "user-1", "security_epoch": -1},
+        {"subject": "user-1", "security_epoch": 9_223_372_036_854_775_808},
+        {"subject": "user-1", "security_epoch": True},
+        {"subject": "user-1", "tenant_id": ""},
+        {"subject": "user-1", "tenant_id": "   "},
+        {"subject": "user-1", "tenant_id": "tenant 1"},
+        {"subject": "user-1", "amr": "hwk"},
+        {"subject": "user-1", "amr": ("",)},
+        {"subject": "user-1", "extra_claims": {"iss": "evil"}},
+        {"subject": "user-1", "extra_claims": {"aud": "other"}},
+        {"subject": "user-1", "extra_claims": {"sub": "other"}},
+        {"subject": "user-1", "extra_claims": {"client_id": "other"}},
+        {"subject": "user-1", "extra_claims": {"jti": "forged"}},
+        {"subject": "user-1", "extra_claims": {"iat": 0}},
+        {"subject": "user-1", "extra_claims": {"exp": 0}},
+        {"subject": "user-1", "extra_claims": {"se": 99}},
+        {"subject": "user-1", "extra_claims": {"scope": "admin"}},
+        {"subject": "user-1", "extra_claims": {"tenant_id": "other"}},
+        {"subject": "user-1", "extra_claims": {"auth_time": 0}},
+        {"subject": "user-1", "extra_claims": {"amr": ["hwk"]}},
+        {"subject": "user-1", "extra_claims": {"security_traits": ["phishing_resistant"]}},
+    ],
+)
+async def test_local_access_token_issuer_issue_claims_rejects_invalid_and_reserved(
+    kwargs: dict[str, Any],
+) -> None:
+    """issue_claims raises ValueError on invalid claim inputs or reserved claim overrides."""
+    issuer = LocalAccessTokenIssuer(
+        KeyRing(_PEPPER),
+        issuer="https://auth.example.com",
+        audience="api",
+        clock=lambda: _BASE_TIME,
+    )
+    with pytest.raises(ValueError):
+        await issuer.issue_claims(**kwargs)
+
+
+@pytest.mark.anyio
+async def test_local_bearer_identity_resolver_propagates_tenant_id() -> None:
+    """LocalBearerIdentityResolver propagates tenant_id from verified claims onto Principal."""
+    clock = _MutableClock()
+    store = MemoryAccountStore()
+    hasher = _fast_scrypt(n=1024)
+    account = store.add_account(
+        identifier="tenant-user@example.com",
+        password_hash=hasher.hash("strong-password-1234"),
+        display_name="Tenant User",
+        verified=True,
+        security_epoch=2,
+    )
+    issuer = LocalAccessTokenIssuer(
+        KeyRing(_PEPPER),
+        issuer="https://auth.example.com",
+        audience="api",
+        clock=clock,
+    )
+    resolver = LocalBearerIdentityResolver(issuer, store, epoch_store=store, clock=clock)
+
+    token_with_tenant = await issuer.issue_claims(
+        subject=account.account_id,
+        security_epoch=2,
+        tenant_id="tenant-north",
+        scopes=frozenset({"read"}),
+    )
+    assert isinstance(token_with_tenant, LocalAccessToken)
+    resolved = await resolver.resolve(token_with_tenant.access_token)
+    assert isinstance(resolved, Authenticated)
+    assert resolved.principal.subject == account.account_id
+    assert resolved.principal.tenant_id == "tenant-north"
+    assert resolved.principal.scopes == frozenset({"read"})
+
+    token_without_tenant = await issuer.issue(account, security_epoch=2)
+    assert isinstance(token_without_tenant, LocalAccessToken)
+    resolved_plain = await resolver.resolve(token_without_tenant.access_token)
+    assert isinstance(resolved_plain, Authenticated)
+    assert resolved_plain.principal.tenant_id is None

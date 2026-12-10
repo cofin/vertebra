@@ -196,7 +196,7 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             if lease is None:
                 raise self._lease_timeout_error(wait_ms)
             return lease
-        msg = "Async broker transport cannot acquire leases synchronously; use SyncSHMBrokerTransport"
+        msg = "Async broker transport cannot acquire leases synchronously; use SyncBrokerTransport"
         raise InterfaceError(msg)
 
     async def _acquire_broker_lease_async(self, timeout_ms: int | None = None, bind_key_hash: int = 0) -> Any:
@@ -326,10 +326,10 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             return _BROKER_NATIVE
         transport_mod = sys.modules.get("vertebra.extensions.broker.transport")
         if transport_mod is not None:
-            sync_transport_cls = getattr(transport_mod, "SyncSHMBrokerTransport", None)
+            sync_transport_cls = getattr(transport_mod, "SyncBrokerTransport", None)
             if sync_transport_cls is not None and isinstance(broker, sync_transport_cls):
                 return _BROKER_SYNC_TRANSPORT
-            async_transport_cls = getattr(transport_mod, "AsyncSHMBrokerTransport", None)
+            async_transport_cls = getattr(transport_mod, "AsyncBrokerTransport", None)
             if async_transport_cls is not None and isinstance(broker, async_transport_cls):
                 return _BROKER_ASYNC_TRANSPORT
         acquire = getattr(broker, "acquire", None)
@@ -340,7 +340,7 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             return _BROKER_SYNC_SOURCE
         msg = (
             f"Unsupported broker type {type(broker).__name__!r}: expected LeaseBroker, "
-            "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
+            "SyncBrokerTransport, AsyncBrokerTransport, SyncBrokerLeaseSource, "
             "or AsyncBrokerLeaseSource"
         )
         raise TypeError(msg)
@@ -437,7 +437,7 @@ class _DialerConfig(Protocol):
 
 
 class _SyncTransportShape(Protocol):
-    """Structural shape of ``SyncSHMBrokerTransport``."""
+    """Structural shape of ``SyncBrokerTransport``."""
 
     def acquire(self, worker_id: int = 0, timeout_ms: int = 30_000, /) -> Any:
         """Acquire a lease synchronously."""
@@ -447,7 +447,7 @@ class _SyncTransportShape(Protocol):
 
 
 class _AsyncTransportShape(Protocol):
-    """Structural shape of ``AsyncSHMBrokerTransport``."""
+    """Structural shape of ``AsyncBrokerTransport``."""
 
     def acquire(self, worker_id: int = 0, timeout_ms: int = 30_000, /) -> Awaitable[Any]:
         """Acquire a lease asynchronously."""

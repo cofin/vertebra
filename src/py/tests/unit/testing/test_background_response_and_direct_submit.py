@@ -20,7 +20,7 @@ from sqlalchemy.pool import StaticPool
 
 from vertebra import Provider, ProxyHeadersConfig, TypeDependency, Vertebra, get, post
 from vertebra._vertebra import Request, Response
-from vertebra.extensions.alchemy import AlchemyAsyncConfig, AlchemyPlugin
+from vertebra.extensions.alchemy import AlchemyPlugin, AsyncAlchemyConfig
 from vertebra.framework.middleware._types import NextHandler
 from vertebra.framework.queues import BackgroundResponse, QueueConfig, QueuePlugin, task
 from vertebra.server import _dispatch as dispatch_mod
@@ -41,7 +41,7 @@ from vertebra.server._responses import (
     _submit_with_before_send,
 )
 from vertebra.server.worker import Worker, _resolve_app_middlewares
-from vertebra.testing import AsyncTestClient, TestClient
+from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.utils.serializers import decode_json
 
 
@@ -204,13 +204,13 @@ def _build_multi_task_app(
 
 
 def test_background_response_defer_sync_and_async_handlers_via_test_client() -> None:
-    """Verify sync TestClient executes BackgroundResponse deferred enqueue and drains tasks with DI."""
+    """Verify sync SyncTestClient executes BackgroundResponse deferred enqueue and drains tasks with DI."""
     app, queue_plugin, delivered = _build_background_defer_app(
         task_name="bg_test.sync_client.send_welcome",
         sender="noreply@vertebra.dev",
     )
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         sync_res = client.post("/signup-sync")
         assert sync_res.status_code == 201
         assert sync_res.headers.get("x-enqueue-mode") == "sync"
@@ -285,14 +285,14 @@ async def test_background_response_multiple_tasks_and_exception_isolation(caplog
 
 
 def test_background_response_multiple_tasks_and_exception_isolation_sync(caplog: pytest.LogCaptureFixture) -> None:
-    """Verify sync TestClient runs mixed background tasks in order and logs failures without breaking response."""
+    """Verify sync SyncTestClient runs mixed background tasks in order and logs failures without breaking response."""
     app, queue_plugin, events = _build_multi_task_app(
         task_name="bg_test.multi.audit_sync",
         async_handler=False,
         tag="from-sync",
     )
 
-    with caplog.at_level(logging.ERROR, logger="vertebra.server._responses"), TestClient(app) as sync_client:
+    with caplog.at_level(logging.ERROR, logger="vertebra.server._responses"), SyncTestClient(app) as sync_client:
         res_sync = sync_client.post("/multi")
         assert res_sync.status_code == 202
         assert res_sync.headers.get("x-multi") == "from-sync"
@@ -479,7 +479,7 @@ async def test_async_on_direct_submit_hook_awaited_without_runtime_warnings() ->
 
 @pytest.mark.anyio
 async def test_test_clients_await_async_on_direct_submit_hooks_cleanly() -> None:
-    """Verify AsyncTestClient and TestClient await async on_direct_submit hooks with zero RuntimeWarnings."""
+    """Verify AsyncTestClient and SyncTestClient await async on_direct_submit hooks with zero RuntimeWarnings."""
     async_events: list[tuple[str, int, int]] = []
     async_hook = _AsyncDirectSubmitHook(async_events)
 
@@ -522,7 +522,7 @@ async def test_test_clients_await_async_on_direct_submit_hooks_cleanly() -> None
 
 
 def test_sync_test_client_runs_async_on_direct_submit_hook_without_warnings() -> None:
-    """Verify synchronous TestClient executes async on_direct_submit hooks via its runner with zero RuntimeWarnings."""
+    """Verify synchronous SyncTestClient executes async on_direct_submit hooks via its runner with zero RuntimeWarnings."""
     sync_events: list[tuple[str, int, int]] = []
     hook = _AsyncDirectSubmitHook(sync_events)
 
@@ -539,7 +539,7 @@ def test_sync_test_client_runs_async_on_direct_submit_hook_without_warnings() ->
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", RuntimeWarning)
-        with TestClient(app) as client:
+        with SyncTestClient(app) as client:
             r1 = client.get("/sync-gen")
             r2 = client.get("/sync-tuple")
             assert r1.content == b"part-1part-2"
@@ -556,7 +556,7 @@ async def test_alchemy_plugin_direct_response_and_background_response_commit_wit
     """Verify AlchemyPlugin finalizes async sessions cleanly for direct Response and BackgroundResponse handlers."""
     post_commit_counts: list[int] = []
 
-    config = AlchemyAsyncConfig(
+    config = AsyncAlchemyConfig(
         connection_string="sqlite+aiosqlite:///:memory:",
         create_all=True,
         metadata=_DirectSubmitBase.metadata,
@@ -849,7 +849,7 @@ async def test_background_response_route_middleware_without_app_middleware() -> 
 
 @pytest.mark.anyio
 async def test_background_response_preserved_when_proxy_headers_middleware_rebuilds_request() -> None:
-    """Verify ProxyHeadersMiddleware rebuilding Request preserves BackgroundResponse tasks in TestClient and Worker."""
+    """Verify ProxyHeadersMiddleware rebuilding Request preserves BackgroundResponse tasks in SyncTestClient and Worker."""
     executed: list[str] = []
 
     async def record_bg(label: str) -> None:

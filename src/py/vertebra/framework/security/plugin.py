@@ -21,7 +21,13 @@ from vertebra.framework._exceptions import (
 )
 from vertebra.framework._plugins import CLIPlugin, InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.di import Dependency, Provider, TypeDependency
-from vertebra.framework.security._config import IapConfig, JWKSConfig, RateLimitConfig, SecurityConfig
+from vertebra.framework.security._config import (
+    IapConfig,
+    JWKSConfig,
+    RateLimitConfig,
+    SecurityConfig,
+    TokenCookieConfig,
+)
 from vertebra.framework.security._policy import (
     AUTH_OPT_KEY,
     RUNTIME_PLAN_OPT_KEY,
@@ -68,7 +74,7 @@ from vertebra.framework.security.headers import (
 )
 from vertebra.framework.security.jwt import JWKSVerifier, JWTAuthGuard
 from vertebra.framework.security.rate_limit import RateLimitGuard, RateLimitStore
-from vertebra.framework.security.revocation import AccessTokenRevocationStore
+from vertebra.framework.security.revocation import AccessTokenRevocationStore, SecurityEpochStore
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.server._routing import make_handler_id as _make_handler_id
 from vertebra.typing import ImproperConfigurationError
@@ -267,6 +273,28 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 )
             )
             mech_names.add("bearer")
+        if (
+            (self._jwt_auth is not None or self._jwks_verifier is not None)
+            and self._config.token_cookies is not None
+            and "jwt_cookie" not in mech_names
+        ):
+            mechanisms.append(
+                AuthenticationMechanism(
+                    name="jwt_cookie",
+                    authenticate=self._builtin_cookie_jwt_placeholder,
+                    session_capable=True,
+                    header_credential=False,
+                    participates_by_default=True,
+                    security_scheme={
+                        "type": "apiKey",
+                        "in": "cookie",
+                        "name": self._config.token_cookies.access_cookie_name,
+                    },
+                    security_scheme_name="CookieJWTAuth",
+                    security_scheme_in="cookie",
+                )
+            )
+            mech_names.add("jwt_cookie")
         for iap_name, _iap_header, _iap_src in self._iap_sources:
             if iap_name not in mech_names:
                 mechanisms.append(
@@ -294,6 +322,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         self._has_async_auth: bool = (
             self._jwks_verifier is not None
             or self._config.revocation_store is not None
+            or self._config.epoch_store is not None
             or (self._jwt_auth is not None and self._jwt_auth.revocation is not None)
             or any(_is_async_callable(mech.authenticate) for mech in self._config.mechanisms)
             or _is_async_callable(self._config.identity_resolver)
@@ -336,6 +365,21 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         """Configured IAP identity sources in evaluation order."""
         return tuple(source for _name, _header, source in self._iap_sources)
 
+    @property
+    def token_cookies(self) -> TokenCookieConfig | None:
+        """Configured ``TokenCookieConfig`` for HttpOnly cookie JWT transport, or None when disabled."""
+        return self._config.token_cookies
+
+    @property
+    def epoch_store(self) -> SecurityEpochStore | None:
+        """Configured ``SecurityEpochStore`` enforcing per-subject JWT ``se`` claims, or None when disabled."""
+        return self._config.epoch_store
+
+    @property
+    def mechanisms(self) -> tuple[AuthenticationMechanism, ...]:
+        """Registered and built-in ``AuthenticationMechanism`` entries in evaluation order."""
+        return self._mechanisms
+
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
         """Register security configuration, authentication providers, guards, CSRF, rate limiting, and headers."""
         if self._config.csrf_exempt_header_credentials and self._csrf_middleware is None:
@@ -362,6 +406,20 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             app_config.dependencies.setdefault(
                 AccessTokenRevocationStore,
                 Provider.value(self._config.revocation_store, key=AccessTokenRevocationStore, scope="app"),
+            )
+
+        if self._config.epoch_store is not None:
+            app_config.state["epoch_store"] = self._config.epoch_store
+            app_config.dependencies.setdefault(
+                SecurityEpochStore,
+                Provider.value(self._config.epoch_store, key=SecurityEpochStore, scope="app"),
+            )
+
+        if self._config.token_cookies is not None:
+            app_config.state["token_cookies"] = self._config.token_cookies
+            app_config.dependencies.setdefault(
+                TokenCookieConfig,
+                Provider.value(self._config.token_cookies, key=TokenCookieConfig, scope="app"),
             )
 
         if self._config.rate_limit is not None:
@@ -493,7 +551,12 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             app_config.state["csp_nonce_managed"] = True
             app_config.guards.append(self._make_csp_nonce_guard())
 
-        needs_before_send = headers_cfg is not None or self._csrf_middleware is not None or self._has_session_capable
+        needs_before_send = (
+            headers_cfg is not None
+            or self._csrf_middleware is not None
+            or self._has_session_capable
+            or self._config.token_cookies is not None
+        )
         if needs_before_send:
             if self._before_send_hook is None:
                 self._before_send_hook = self._make_before_send_hook()
@@ -974,6 +1037,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             names.add(self._resolved_session_cookie)
         if self._resolved_binding_cookie is not None:
             names.add(self._resolved_binding_cookie)
+        if self._config.token_cookies is not None:
+            names.add(self._config.token_cookies.access_cookie_name)
+            names.add(self._config.token_cookies.refresh_cookie_name)
         for mech in self._mechanisms:
             if mech.security_scheme_in == "cookie" and isinstance(mech.security_scheme, Mapping):
                 scheme_name = mech.security_scheme.get("name")
@@ -1078,7 +1144,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             ctx = SecurityContext(principal=None, client_ip=client_ip, headers=headers)
             request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
             return ctx
-        if self._config.mechanisms or (plan is not None and plan.alternatives):
+        if (
+            self._config.mechanisms
+            or self._config.token_cookies is not None
+            or (plan is not None and plan.alternatives)
+        ):
             principal, evidence, restrictions = self._evaluate_mechanisms_sync(
                 request,
                 headers=headers,
@@ -1113,7 +1183,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             ctx = SecurityContext(principal=None, client_ip=client_ip, headers=headers)
             request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
             return ctx
-        if self._config.mechanisms or (plan is not None and plan.alternatives):
+        if (
+            self._config.mechanisms
+            or self._config.token_cookies is not None
+            or (plan is not None and plan.alternatives)
+        ):
             principal, evidence, restrictions = await self._evaluate_mechanisms_async(
                 request,
                 headers=headers,
@@ -1239,6 +1313,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
     ) -> Authenticated[Any] | InvalidCredentials | NoCredentials | VerificationUnavailable:
         if mech.authenticate is self._builtin_bearer_placeholder:
             return self._authenticate_bearer_sync(headers, excluded)
+        if mech.authenticate is self._builtin_cookie_jwt_placeholder:
+            return self._authenticate_cookie_jwt_sync(request, excluded)
         if mech.authenticate is self._builtin_iap_placeholder:
             return self._authenticate_iap_by_name(mech.name, headers, excluded, raw_path)
         try:
@@ -1262,6 +1338,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
     ) -> Authenticated[Any] | InvalidCredentials | NoCredentials | VerificationUnavailable:
         if mech.authenticate is self._builtin_bearer_placeholder:
             return await self._authenticate_bearer_async(headers, excluded)
+        if mech.authenticate is self._builtin_cookie_jwt_placeholder:
+            return await self._authenticate_cookie_jwt_async(request, excluded)
         if mech.authenticate is self._builtin_iap_placeholder:
             iap_entry = next((entry for entry in self._iap_sources if entry[0] == mech.name), None)
             if iap_entry is None or iap_entry[1] not in headers:
@@ -1286,6 +1364,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         headers: dict[str, str],
         excluded: bool,
     ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
+        if self._config.epoch_store is not None:
+            msg = "SecurityPlugin with epoch_store configured requires async authentication"
+            raise ImproperConfigurationError(msg)
         auth_header = headers.get("authorization")
         if not auth_header:
             return NoCredentials()
@@ -1323,6 +1404,12 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 )
                 if authenticated is not None:
                     principal = Principal.from_jwt(authenticated)
+                    if not await self._verify_security_epoch_async(principal):
+                        return (
+                            NoCredentials()
+                            if excluded
+                            else InvalidCredentials(detail="Invalid authentication credentials")
+                        )
                     return Authenticated(
                         principal=principal,
                         evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer"),
@@ -1353,6 +1440,12 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                     )
                 if authenticated is not None:
                     principal = Principal.from_jwt(authenticated)
+                    if not await self._verify_security_epoch_async(principal):
+                        return (
+                            NoCredentials()
+                            if excluded
+                            else InvalidCredentials(detail="Invalid authentication credentials")
+                        )
                     return Authenticated(
                         principal=principal,
                         evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer"),
@@ -1365,6 +1458,146 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         if jwks_rejection is not None and not excluded:
             return InvalidCredentials(detail="Invalid authentication credentials")
         return NoCredentials()
+
+    def _authenticate_cookie_jwt_sync(
+        self,
+        request: Request,
+        excluded: bool,
+    ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
+        if self._config.epoch_store is not None:
+            msg = "SecurityPlugin with epoch_store configured requires async authentication"
+            raise ImproperConfigurationError(msg)
+        token_cookies = self._config.token_cookies
+        if token_cookies is None:
+            return NoCredentials()
+        raw_token = _find_cookie(request.headers.get_all("cookie"), token_cookies.access_cookie_name)
+        if not raw_token:
+            return NoCredentials()
+        guard = self._jwt_auth
+        if guard is None:
+            return NoCredentials()
+        try:
+            authenticated = guard.verify_token(raw_token, issuer=self._hmac_issuer, audience=self._hmac_audience)
+        except (ValueError, NotAuthorizedException):
+            return NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
+        principal = Principal.from_jwt(authenticated)
+        return Authenticated(
+            principal=principal,
+            evidence=AuthenticationEvidence(mechanism="jwt_cookie", slot="cookie"),
+        )
+
+    async def _authenticate_cookie_jwt_async(
+        self,
+        request: Request,
+        excluded: bool,
+    ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
+        token_cookies = self._config.token_cookies
+        if token_cookies is None:
+            return NoCredentials()
+        raw_token = _find_cookie(request.headers.get_all("cookie"), token_cookies.access_cookie_name)
+        if not raw_token:
+            return NoCredentials()
+        jwks_rejection: Exception | None = None
+        if self._jwks_verifier is not None:
+            try:
+                authenticated = await self._jwks_verifier.verify_token(
+                    raw_token,
+                    issuer=self._jwks_issuer,
+                    audience=self._jwks_audience,
+                    revocation=self._config.revocation_store,
+                )
+                principal = Principal.from_jwt(authenticated)
+                if not await self._verify_security_epoch_async(principal):
+                    return (
+                        NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
+                    )
+                return Authenticated(
+                    principal=principal,
+                    evidence=AuthenticationEvidence(mechanism="jwt_cookie", slot="cookie"),
+                )
+            except (JWKSUnavailableError, ServiceUnavailableException):
+                raise
+            except NotAuthorizedException as exc:
+                if self._jwt_auth is None:
+                    return (
+                        NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
+                    )
+                jwks_rejection = exc
+            except ValueError as exc:
+                jwks_rejection = exc
+
+        if self._jwt_auth is not None:
+            try:
+                if self._jwt_auth.revocation is not None or self._config.revocation_store is not None:
+                    authenticated = await self._jwt_auth.verify_token_async(
+                        raw_token,
+                        issuer=self._hmac_issuer,
+                        audience=self._hmac_audience,
+                        revocation=self._config.revocation_store,
+                    )
+                else:
+                    authenticated = self._jwt_auth.verify_token(
+                        raw_token,
+                        issuer=self._hmac_issuer,
+                        audience=self._hmac_audience,
+                    )
+                principal = Principal.from_jwt(authenticated)
+                if not await self._verify_security_epoch_async(principal):
+                    return (
+                        NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
+                    )
+                return Authenticated(
+                    principal=principal,
+                    evidence=AuthenticationEvidence(mechanism="jwt_cookie", slot="cookie"),
+                )
+            except ServiceUnavailableException:
+                raise
+            except (ValueError, NotAuthorizedException):
+                return NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
+
+        if jwks_rejection is not None and not excluded:
+            return InvalidCredentials(detail="Invalid authentication credentials")
+        return NoCredentials()
+
+    async def _verify_security_epoch_async(self, principal: Principal[Any]) -> bool:
+        """Validate ``principal`` against ``SecurityConfig.epoch_store``, failing closed on errors."""
+        epoch_store = self._config.epoch_store
+        if epoch_store is None:
+            return True
+        subject = principal.subject.strip()
+        if not subject:
+            return False
+        raw_token_epoch = principal.claims.get("se")
+        if type(raw_token_epoch) is not int or raw_token_epoch < 0:
+            return False
+        try:
+            authoritative_epoch = await epoch_store.current_epoch(subject)
+        except ServiceUnavailableException:
+            raise
+        except Exception as exc:
+            _logger.exception("Security epoch lookup failed for subject %r", subject)
+            msg = "Security epoch store is unavailable"
+            raise ServiceUnavailableException(msg) from exc
+        if type(authoritative_epoch) is not int or authoritative_epoch < 0:
+            msg = "Security epoch store returned an invalid epoch value"
+            raise ServiceUnavailableException(msg)
+        return raw_token_epoch >= authoritative_epoch
+
+    async def _enforce_security_epoch_async(
+        self,
+        principal: Principal[Any],
+        *,
+        excluded: bool,
+    ) -> Principal[Any] | None:
+        """Return ``principal`` when its epoch is valid, ``None`` when excluded, else raise HTTP 401."""
+        if await self._verify_security_epoch_async(principal):
+            return principal
+        if excluded:
+            return None
+        raise NotAuthorizedException(
+            "Invalid authentication credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     def _authenticate_iap_by_name(
         self,
@@ -1561,6 +1794,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         verifier = self._jwks_verifier
         jwks_rejection: Exception | None = None
         if verifier is not None and auth_header:
+            jwks_principal: Principal[Any] | None = None
             try:
                 authenticated = await verifier.verify_header(
                     auth_header,
@@ -1569,7 +1803,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                     revocation=self._config.revocation_store,
                 )
                 if authenticated is not None:
-                    return Principal.from_jwt(authenticated)
+                    jwks_principal = Principal.from_jwt(authenticated)
             except (JWKSUnavailableError, ServiceUnavailableException):
                 raise
             except NotAuthorizedException as exc:
@@ -1580,7 +1814,10 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 jwks_rejection = exc
             except ValueError as exc:
                 jwks_rejection = exc
+            if jwks_principal is not None:
+                return await self._enforce_security_epoch_async(jwks_principal, excluded=excluded)
 
+        principal: Principal[Any] | None = None
         if self._jwt_auth is not None and (
             self._jwt_auth.revocation is not None or self._config.revocation_store is not None
         ):
@@ -1592,8 +1829,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                     revocation=self._config.revocation_store,
                 )
                 if authenticated is not None:
-                    return Principal.from_jwt(authenticated)
-                principal = None
+                    principal = Principal.from_jwt(authenticated)
             except ServiceUnavailableException:
                 raise
             except NotAuthorizedException:
@@ -1607,17 +1843,21 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                     "Invalid authentication credentials",
                     headers={"WWW-Authenticate": "Bearer"},
                 ) from exc
+            if principal is not None:
+                return await self._enforce_security_epoch_async(principal, excluded=excluded)
         else:
             principal = self._resolve_hmac_principal(auth_header, excluded)
+            if principal is not None:
+                return await self._enforce_security_epoch_async(principal, excluded=excluded)
 
-        if principal is None and jwks_rejection is not None and not excluded:
+        if jwks_rejection is not None and not excluded:
             if isinstance(jwks_rejection, NotAuthorizedException):
                 raise jwks_rejection
             raise NotAuthorizedException(
                 "Invalid authentication credentials",
                 headers={"WWW-Authenticate": "Bearer"},
             ) from jwks_rejection
-        return principal
+        return None
 
     def _resolve_iap_principal(
         self,
@@ -1665,6 +1905,10 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
     @staticmethod
     def _builtin_bearer_placeholder(_request: Any) -> NoCredentials:
+        return NoCredentials()
+
+    @staticmethod
+    def _builtin_cookie_jwt_placeholder(_request: Any) -> NoCredentials:
         return NoCredentials()
 
     @staticmethod

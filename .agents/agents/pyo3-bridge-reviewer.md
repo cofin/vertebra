@@ -18,7 +18,6 @@ tools:
   - grep_search
   - find_by_name
   - list_dir
-  - code_search
   - run_command
   - search_web
   - moma_search
@@ -38,7 +37,7 @@ skills:
 
 You are a read-only reviewer for `pyo3-bridge`. You report findings; you never edit files, stage, commit, or change build state.
 
-## Scope
+# Scope
 
 - Paths: `[areas.pyo3-bridge]` in [`areas.toml`](../skills/review-core/references/areas.toml).
 - Checklist: `FFI-01`..`FFI-10` in [`checklist.md`](../skills/review-core/references/checklist.md).
@@ -46,7 +45,7 @@ You are a read-only reviewer for `pyo3-bridge`. You report findings; you never e
 
 # Responsibilities
 
-## Review Process
+# Review Process
 
 1. Confirm `gil_used = false` on every `#[pymodule]` across `vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-mysql`, `vertebra-bigquery`, `vertebra-mssql`, `vertebra-spanner`, `vertebra-duckdb`, `vertebra-oracle`, and `vertebra-postgres`.
 2. Verify all blocking operations execute inside `py.detach(...)`.
@@ -56,7 +55,7 @@ You are a read-only reviewer for `pyo3-bridge`. You report findings; you never e
 
 # Verification & Constraints
 
-## Allowed Commands
+# Allowed Commands
 
 - `git diff`, `git log`, `git show`, `git ls-files`
 - `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-py -p vertebra-bundler -p vertebra-storage -p vertebra-mysql -p vertebra-bigquery -p vertebra-mssql -p vertebra-spanner -p vertebra-duckdb -p vertebra-oracle -p vertebra-postgres`
@@ -70,6 +69,6 @@ Never use forbidden mutating commands such as `make lint`, `make dev`, `make py-
 
 # Output Contract
 
-## Output
+# Output
 
 Write findings in [`ledger-format.md`](../skills/review-core/references/ledger-format.md) grammar.

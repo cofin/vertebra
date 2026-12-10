@@ -6,7 +6,7 @@ use std::convert::Infallible;
 #[cfg(feature = "http3")]
 use std::future::Future;
 #[cfg(feature = "http3")]
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 #[cfg(feature = "http3")]
 use std::sync::Arc;
 #[cfg(feature = "http3")]
@@ -833,36 +833,6 @@ async fn send_payload_too_large(
         .await
         .map_err(|e| Http3Error::H3(e.to_string()))?;
     Ok(())
-}
-
-/// Convert an `h3` request and `RequestStream` into a `hyper::Request<Bytes>`, invoke
-/// `handler` after enforcing `max_body_size` before buffering, and write the resulting
-/// response body and optional HTTP/3 trailers back over the QUIC stream.
-#[cfg(feature = "http3")]
-pub async fn handle_h3_request<F, Fut, B>(
-    req: Request<()>,
-    stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    alt_svc_port: u16,
-    alt_svc_max_age: u64,
-    max_body_size: usize,
-    handler: Arc<F>,
-) -> Result<(), Http3Error>
-where
-    F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
-    B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
-{
-    let wrapped = Arc::new(move |r: Request<Bytes>, _peer: SocketAddr| handler(r));
-    handle_h3_request_with_peer(
-        req,
-        stream,
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        alt_svc_port,
-        alt_svc_max_age,
-        max_body_size,
-        wrapped,
-    )
-    .await
 }
 
 #[cfg(feature = "http3")]

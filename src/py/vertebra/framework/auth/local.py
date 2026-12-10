@@ -10,7 +10,7 @@ import inspect
 import logging
 import secrets
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -493,15 +493,104 @@ class LocalAccessTokenIssuer:
 
     async def issue(
         self,
-        account: LocalAccountState[Any],
+        account: LocalAccountState[Any] | Principal[Any],
         *,
+        security_epoch: int | None = None,
         scopes: AbstractSet[str] = frozenset(),
         evidence: AuthenticationEvidence | None = None,
         now: datetime | None = None,
     ) -> LocalAccessToken | InvalidCredentials | VerificationUnavailable:
-        """Sign and return a short-lived HS256 access token carrying epoch, ``jti``, ``amr``, and traits."""
+        """Sign and return a short-lived HS256 access token for an account state or authenticated principal."""
+        if isinstance(account, Principal):
+            if not account.is_authenticated or not _is_strict_claim_text(account.subject):
+                return InvalidCredentials()
+            if security_epoch is not None:
+                effective_epoch = security_epoch
+            else:
+                raw_epoch = account.claims.get("se")
+                effective_epoch = raw_epoch if type(raw_epoch) is int and 0 <= raw_epoch <= _MAX_SECURITY_EPOCH else 0
+            effective_scopes = scopes or account.scopes
+            extra_claims: dict[str, Any] = {}
+            if account.email:
+                extra_claims["email"] = account.email
+            if account.roles:
+                extra_claims["roles"] = sorted(account.roles)
+            return await self.issue_claims(
+                subject=account.subject,
+                security_epoch=effective_epoch,
+                tenant_id=account.tenant_id,
+                scopes=effective_scopes,
+                evidence=evidence,
+                extra_claims=extra_claims or None,
+                now=now,
+            )
         if not account.active or not account.verified:
             return InvalidCredentials()
+        effective_epoch = account.security_epoch if security_epoch is None else security_epoch
+        _validate_security_epoch(effective_epoch)
+        amr_values = _resolve_amr(evidence)
+        trait_values = sorted(trait.value for trait in evidence.traits) if evidence is not None else []
+        return self._sign_claims_payload(
+            subject=account.account_id,
+            security_epoch=effective_epoch,
+            tenant_id=None,
+            scopes=scopes,
+            amr_values=amr_values,
+            trait_values=trait_values,
+            evidence=evidence,
+            extra_claims=None,
+            now=now,
+        )
+
+    async def issue_claims(
+        self,
+        *,
+        subject: str,
+        security_epoch: int = 0,
+        tenant_id: str | None = None,
+        scopes: AbstractSet[str] = frozenset(),
+        amr: Sequence[str] = (),
+        traits: AbstractSet[AssuranceTrait] = frozenset(),
+        evidence: AuthenticationEvidence | None = None,
+        extra_claims: Mapping[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> LocalAccessToken | InvalidCredentials | VerificationUnavailable:
+        """Sign and return a short-lived HS256 access token from explicit validated claims."""
+        if not _is_strict_claim_text(subject):
+            msg = "LocalAccessTokenIssuer.issue_claims requires a non-empty whitespace-free subject"
+            raise ValueError(msg)
+        _validate_security_epoch(security_epoch)
+        if tenant_id is not None and not _is_strict_claim_text(tenant_id):
+            msg = "LocalAccessTokenIssuer.issue_claims requires a non-empty whitespace-free tenant_id"
+            raise ValueError(msg)
+        validated_extra = _validate_extra_claims(extra_claims)
+        amr_values = _normalize_amr(amr, evidence)
+        trait_values = _merge_traits(traits, evidence)
+        return self._sign_claims_payload(
+            subject=subject,
+            security_epoch=security_epoch,
+            tenant_id=tenant_id,
+            scopes=scopes,
+            amr_values=amr_values,
+            trait_values=trait_values,
+            evidence=evidence,
+            extra_claims=validated_extra,
+            now=now,
+        )
+
+    def _sign_claims_payload(
+        self,
+        *,
+        subject: str,
+        security_epoch: int,
+        tenant_id: str | None,
+        scopes: AbstractSet[str],
+        amr_values: tuple[str, ...],
+        trait_values: list[str],
+        evidence: AuthenticationEvidence | None,
+        extra_claims: dict[str, Any] | None,
+        now: datetime | None,
+    ) -> LocalAccessToken | VerificationUnavailable:
         try:
             issued_at = _aware_utc(self._clock() if now is None else now)
             jti = self._token_ids()
@@ -512,23 +601,26 @@ class LocalAccessTokenIssuer:
             return VerificationUnavailable()
         expires_at = issued_at + self._lifetime
         auth_time = _resolve_auth_time(evidence, fallback=issued_at)
-        amr_values = _resolve_amr(evidence)
-        trait_values = sorted(trait.value for trait in evidence.traits) if evidence is not None else []
         payload: dict[str, Any] = {
             "iss": self._issuer,
             "aud": self._audience,
-            "sub": account.account_id,
+            "sub": subject,
             "client_id": self._client_id,
             "jti": jti,
             "iat": int(issued_at.timestamp()),
             "exp": int(expires_at.timestamp()),
-            "se": account.security_epoch,
+            "se": security_epoch,
             "auth_time": int(auth_time.timestamp()),
             "amr": list(amr_values),
             "security_traits": trait_values,
         }
-        if scopes:
-            payload["scope"] = " ".join(sorted(str(scope) for scope in scopes if str(scope).strip()))
+        if tenant_id is not None:
+            payload["tenant_id"] = tenant_id
+        normalized_scopes = sorted(str(scope) for scope in scopes if str(scope).strip())
+        if normalized_scopes:
+            payload["scope"] = " ".join(normalized_scopes)
+        if extra_claims:
+            payload.update(extra_claims)
         try:
             token = self._sign_hs256(payload)
         except Exception:
@@ -669,6 +761,8 @@ class LocalBearerIdentityResolver:
                 return VerificationUnavailable()
         raw_scope = claims.get("scope", "")
         scopes = frozenset(raw_scope.split()) if isinstance(raw_scope, str) and raw_scope else frozenset()
+        raw_tenant = claims.get("tenant_id")
+        tenant_id = raw_tenant if isinstance(raw_tenant, str) and _is_strict_claim_text(raw_tenant) else None
         raw_amr = claims.get("amr")
         amr = tuple(str(item) for item in raw_amr) if isinstance(raw_amr, list) else ()
         raw_traits = claims.get("security_traits")
@@ -679,6 +773,7 @@ class LocalBearerIdentityResolver:
         principal = Principal(
             subject=account.account_id,
             display_name=account.display_name,
+            tenant_id=tenant_id,
             scopes=scopes,
             claims=dict(claims),
             user=account.user,
@@ -1131,6 +1226,24 @@ _SCRYPT_MAX_MEMORY_BYTES = 256 * 1024 * 1024
 _SCRYPT_MIN_MAXMEM = 32 * 1024 * 1024
 _MIN_TOKEN_LIFETIME_SECONDS = 30
 _MAX_TOKEN_LIFETIME_SECONDS = 3600
+_MAX_SECURITY_EPOCH = 9_223_372_036_854_775_807
+_RESERVED_ACCESS_TOKEN_CLAIMS: frozenset[str] = frozenset(
+    {
+        "iss",
+        "aud",
+        "sub",
+        "client_id",
+        "jti",
+        "iat",
+        "exp",
+        "se",
+        "scope",
+        "tenant_id",
+        "auth_time",
+        "amr",
+        "security_traits",
+    }
+)
 _ASCII_CONTROL_LIMIT = 32
 _ASCII_DELETE = 127
 _logger = logging.getLogger(__name__)
@@ -1178,6 +1291,47 @@ def _validate_access_token_lifetime(lifetime: timedelta) -> None:
     ):
         msg = "Local access token lifetime must be whole seconds between 30s and 1h"
         raise ImproperConfigurationError(msg)
+
+
+def _validate_security_epoch(value: int) -> None:
+    if type(value) is not int or not 0 <= value <= _MAX_SECURITY_EPOCH:
+        msg = f"security_epoch must be an integer between 0 and {_MAX_SECURITY_EPOCH}"
+        raise ValueError(msg)
+
+
+def _validate_extra_claims(extra_claims: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if extra_claims is None:
+        return None
+    validated: dict[str, Any] = {}
+    for key, value in extra_claims.items():
+        if not _is_strict_claim_text(key):
+            msg = "extra_claims keys must be non-empty whitespace-free text"
+            raise ValueError(msg)
+        if key in _RESERVED_ACCESS_TOKEN_CLAIMS:
+            msg = f"extra_claims cannot override reserved claim {key!r}"
+            raise ValueError(msg)
+        validated[key] = value
+    return validated
+
+
+def _normalize_amr(amr: Sequence[str], evidence: AuthenticationEvidence | None) -> tuple[str, ...]:
+    if isinstance(amr, str):
+        msg = "amr must be a sequence of non-empty claim strings"
+        raise ValueError(msg)
+    if amr:
+        items = tuple(amr)
+        if any(not _is_strict_claim_text(item) for item in items):
+            msg = "amr entries must be non-empty whitespace-free text"
+            raise ValueError(msg)
+        return items
+    return _resolve_amr(evidence)
+
+
+def _merge_traits(traits: AbstractSet[AssuranceTrait], evidence: AuthenticationEvidence | None) -> list[str]:
+    merged: set[AssuranceTrait] = set(traits)
+    if evidence is not None:
+        merged.update(evidence.traits)
+    return sorted(trait.value for trait in merged)
 
 
 def _validate_scrypt_params(

@@ -65,17 +65,17 @@ if TYPE_CHECKING:
     from litestar_queues.config import QueueConfig
 
     from vertebra.extensions.litestar.queues.shm_backend import (
-        SHMExecutionBackend,
-        SHMQueueBackend,
-        SHMQueueBackendConfig,
+        SharedExecutionBackend,
+        SharedQueueBackend,
+        SharedQueueBackendConfig,
     )
     from vertebra.framework.di import DependencyBinding, DependencyKey
 
 __all__ = (
     "DITaskDependencyProvider",
-    "SHMExecutionBackend",
-    "SHMQueueBackend",
-    "SHMQueueBackendConfig",
+    "SharedExecutionBackend",
+    "SharedQueueBackend",
+    "SharedQueueBackendConfig",
     "StoreQueueBackend",
     "StoreQueueBackendConfig",
 )
@@ -99,10 +99,10 @@ _TASK_STATUS_TO_STORE_STATUS: Final[dict[TaskStatus, str]] = {
     "cancelled": "cancelled",
     "expired": "expired",
 }
-_SHM_EXPORT_MAP: dict[str, tuple[str, str]] = {
-    "SHMExecutionBackend": ("vertebra.extensions.litestar.queues.shm_backend", "SHMExecutionBackend"),
-    "SHMQueueBackend": ("vertebra.extensions.litestar.queues.shm_backend", "SHMQueueBackend"),
-    "SHMQueueBackendConfig": ("vertebra.extensions.litestar.queues.shm_backend", "SHMQueueBackendConfig"),
+_SHARED_EXPORT_MAP: dict[str, tuple[str, str]] = {
+    "SharedExecutionBackend": ("vertebra.extensions.litestar.queues.shm_backend", "SharedExecutionBackend"),
+    "SharedQueueBackend": ("vertebra.extensions.litestar.queues.shm_backend", "SharedQueueBackend"),
+    "SharedQueueBackendConfig": ("vertebra.extensions.litestar.queues.shm_backend", "SharedQueueBackendConfig"),
 }
 
 
@@ -1378,4 +1378,4 @@ async def _resolve_task_dependencies(
 
 queue_backend("vertebra_store")(StoreQueueBackend)
 
-__getattr__, __dir__ = lazy_exports(__name__, __all__, _SHM_EXPORT_MAP)
+__getattr__, __dir__ = lazy_exports(__name__, __all__, _SHARED_EXPORT_MAP)

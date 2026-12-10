@@ -31,9 +31,11 @@ PROTECTED_METADATA_FILENAMES: frozenset[str] = frozenset(
         "hot",
         ".vertebra/importmap.json",
         ".litestar.json",
+        "tauri.conf.json",
     }
 )
 
+_COMPRESSION_SUFFIXES: tuple[str, ...] = (".zst", ".br", ".gz")
 _FINGERPRINTED_RE = re.compile(r"-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
 
 
@@ -49,11 +51,30 @@ def escape_html_json(raw_json: str) -> str:
 
 
 def is_protected_build_metadata_path(path: str) -> bool:
-    """Return True when path targets a protected build metadata or dev-server state file."""
-    cleaned = path.strip("/").replace("\\", "/")
-    if cleaned in PROTECTED_METADATA_FILENAMES:
+    """Return True when path targets a protected build metadata, unsafe traversal, or dev-server state file."""
+    if not path:
+        return False
+    if "\x00" in path or "\\" in path:
         return True
-    return any(cleaned.endswith(f"/{suffix}") for suffix in PROTECTED_METADATA_FILENAMES)
+    cleaned = path.strip("/")
+    if not cleaned:
+        return False
+    if len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":":
+        return True
+    for segment in cleaned.split("/"):
+        if not segment or segment in (".", "..") or ":" in segment or segment.lower() == ".vertebra":
+            return True
+    normalized = cleaned.lower()
+    while True:
+        for suffix in _COMPRESSION_SUFFIXES:
+            if normalized.endswith(suffix):
+                normalized = normalized[: -len(suffix)]
+                break
+        else:
+            break
+    if normalized in PROTECTED_METADATA_FILENAMES:
+        return True
+    return any(normalized.endswith(f"/{suffix}") for suffix in PROTECTED_METADATA_FILENAMES)
 
 
 def is_fingerprinted_asset(path: str) -> bool:
