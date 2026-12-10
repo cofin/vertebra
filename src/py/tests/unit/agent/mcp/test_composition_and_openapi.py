@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import socket
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Buffer, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, cast
 
@@ -35,6 +35,7 @@ from vertebra.agent.mcp.transforms import (
     ResourcesAsTools,
     ToolTransform,
 )
+from vertebra.utils.http_client import HttpResponse
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -1047,12 +1048,12 @@ async def test_openapi_reads_content_attribute_from_native_http_response() -> No
             method: str,
             url: str,
             *,
-            headers: Mapping[str, str] | None = None,
-            body: bytes | None = None,
-            timeout_s: float = 30.0,
-        ) -> _ContentOnlyResponse:
+            headers: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+            body: Buffer | None = None,
+            timeout_s: float | None = None,
+        ) -> HttpResponse:
             del method, url, headers, body, timeout_s
-            return _ContentOnlyResponse()
+            return cast("HttpResponse", _ContentOnlyResponse())
 
     minimal_spec = {
         "openapi": "3.1.0",
