@@ -12,6 +12,7 @@ import msgspec
 
 from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
 from vertebra.server._asgi._websocket import WebSocketHandshakeResult, run_asgi_websocket
+from vertebra.server._native_websocket import NativeWebSocketApp, NativeWebSocketRouter
 
 __all__ = (
     "CHUNK_FLAG_FINAL",
@@ -100,6 +101,7 @@ class AsgiWebSocketRegistry:
     __slots__ = (
         "_max_message_bytes",
         "_mounted_targets",
+        "_native_router",
         "_root_target",
         "_sessions",
         "_submit_raw",
@@ -122,6 +124,7 @@ class AsgiWebSocketRegistry:
         max_message_bytes: int = _MAX_PENDING_CLIENT_BYTES,
         ws_security_config: WebSocketSecurityConfig | None = None,
         ws_route_name: str | None = None,
+        native_router: NativeWebSocketRouter | None = None,
     ) -> None:
         """Initialize the registry with WebSocket targets and transport response callbacks.
 
@@ -136,7 +139,10 @@ class AsgiWebSocketRegistry:
             max_message_bytes: Largest reassembled client message.
             ws_security_config: Handshake security applied when a target sets none.
             ws_route_name: Route name passed to handshake security when a target sets none.
+            native_router: Native WebSocket routes, matched before any mount or the root
+                target; their handlers apply their own handshake security.
         """
+        self._native_router = native_router
         self._root_target = root_target
         normalized: list[tuple[str, AsgiWebSocketTarget | None]] = []
         for prefix, target in mounted_targets:
@@ -197,8 +203,15 @@ class AsgiWebSocketRegistry:
             await asyncio.gather(*pending, return_exceptions=True)
 
     def _resolve_target(self, raw_path: bytes) -> tuple[AsgiWebSocketTarget, str, bytes, str] | None:
-        """Match the longest mount prefix on a segment boundary or fall back to root."""
+        """Match a native route first, then the longest mount prefix on a segment boundary, then root."""
         raw_str = raw_path.decode("latin-1")
+        if self._native_router is not None:
+            matched = self._native_router.match(unquote(raw_str or "/"))
+            if matched is not None:
+                prefix = matched.root_path
+                stripped_raw = (raw_str[len(prefix) :] if prefix and raw_str.startswith(prefix) else raw_str) or "/"
+                native_target = AsgiWebSocketTarget(app=NativeWebSocketApp(matched), root_path=prefix)
+                return native_target, matched.path, stripped_raw.encode("latin-1"), prefix
         for prefix, target in self._mounted_targets:
             if raw_str == prefix or raw_str.startswith(prefix + "/"):
                 if target is None:
@@ -227,9 +240,12 @@ class AsgiWebSocketRegistry:
             self._submit_rejection(req.request_id, 404, [], b"Not Found")
             return
         target, decoded_path, scoped_raw_path, root_path = resolved
-        security_config = (
-            target.ws_security_config if target.ws_security_config is not None else self._ws_security_config
-        )
+        if isinstance(target.app, NativeWebSocketApp):
+            security_config = None
+        else:
+            security_config = (
+                target.ws_security_config if target.ws_security_config is not None else self._ws_security_config
+            )
         authorization = None
         if security_config is not None:
             route_name = target.ws_route_name or self._ws_route_name or decoded_path
