@@ -2,7 +2,7 @@
 
 `vertebra._vertebra` exposes the request and response views, ASGI, RSGI, and WSGI protocol scopes, and the
 shared-memory cache that the server hands to Python workers. Applications reach these through
-[`vertebra`](../vertebra.md) and [`vertebra.server`](../server.md).
+[`vertebra`](../vertebra.md) and [`vertebra.server`](../server/index.md).
 
 ## Request & Response Views
 
