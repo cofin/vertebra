@@ -303,7 +303,7 @@ Host and port comparison never compares the raw scheme:
 
 - The origin normalizes to `host[:port]`, dropping the port when it is the default for the origin's scheme.
 - The `Host` header drops `:80` or `:443` when that port is the default for the effective request scheme.
-- The effective scheme is `scope["scheme"]`, and the effective host is the `Host` header. When `proxy_headers_config` is set and the peer IP is in `trusted_hosts`, `x-forwarded-proto` and `x-forwarded-host` replace them.
+- The effective scheme is `scope["scheme"]`, and the effective host is the `Host` header, both after trusted proxy headers are applied. The ingress applies them (`CompiledProxyHeaders::apply`) before the upgrade reaches the worker, and the test clients apply the same hop-aware resolution in process; the origin check itself never reads forwarded headers.
 - When the public origin differs from what the proxy forwards, set `allowed_origins`.
 - Hosts compare case-insensitively.
 
@@ -393,7 +393,7 @@ Host and port comparison never compares the raw scheme:
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/9 files documented]
+[6/9 files documented]
 
 - [x] `docs/usage/routing-and-handlers.md` — "WebSocket routes" (ch01:t16).
 - [ ] `docs/usage/testing.md` — native routes in "Testing WebSocket Endpoints" (ch01:t16); "Testing LiveState through the ingress path" (ch02:t09).
@@ -438,20 +438,20 @@ Changelog text, for the changelog owner:
 - [x] [ff02dbd7] ch01-native-routes — Native WebSocket routes and their docs (chapters/ch01-native-routes/spec.md)
   - [x] [43c1aa8f] native-websocket-routes:ch01:t01 — `WebSocket` connection object (chapters/ch01-native-routes/tasks/t01-websocket-connection.md)
   - [x] [8e450b4a] native-websocket-routes:ch01:t02 — Route model and module-level decorator (chapters/ch01-native-routes/tasks/t02-route-model.md)
-  - [x] [ad3c6e2e] native-websocket-routes:ch01:t03 — App registration and plugin notification (chapters/ch01-native-routes/tasks/t03-app-registration.md)
+  - [x] [15b488da] native-websocket-routes:ch01:t03 — App registration and plugin notification (chapters/ch01-native-routes/tasks/t03-app-registration.md)
   - [x] [b715b893] native-websocket-routes:ch01:t04 — Codegen collects WebSocket routes (chapters/ch01-native-routes/tasks/t04-codegen-collector.md)
-  - [x] [f81b406a] native-websocket-routes:ch01:t05 — Request seeds and WebSocket providers (chapters/ch01-native-routes/tasks/t05-request-seeds.md)
+  - [x] [b6df8b32] native-websocket-routes:ch01:t05 — Request seeds and WebSocket providers (chapters/ch01-native-routes/tasks/t05-request-seeds.md)
   - [x] [d8415131] native-websocket-routes:ch01:t06 — Native router with eager compilation (chapters/ch01-native-routes/tasks/t06-native-router.md)
   - [x] [6c258fc9] native-websocket-routes:ch01:t07 — Native adapter and close mapping (chapters/ch01-native-routes/tasks/t07-native-adapter.md)
-  - [x] [c9d67812] native-websocket-routes:ch01:t08 — Origin policy (chapters/ch01-native-routes/tasks/t08-origin-policy.md)
-  - [x] [779097d0] native-websocket-routes:ch01:t09 — Connect tokens and SecurityPlugin handshakes (chapters/ch01-native-routes/tasks/t09-connect-tokens.md)
+  - [x] [a78a02da] native-websocket-routes:ch01:t08 — Origin policy (chapters/ch01-native-routes/tasks/t08-origin-policy.md)
+  - [x] [8589acb8] native-websocket-routes:ch01:t09 — Connect tokens and SecurityPlugin handshakes (chapters/ch01-native-routes/tasks/t09-connect-tokens.md)
   - [x] [cee55c29] native-websocket-routes:ch01:t10 — Bridge resolves native routes first (chapters/ch01-native-routes/tasks/t10-bridge-native-first.md)
   - [x] [e19c9598] native-websocket-routes:ch01:t11 — Worker builds the router at startup (chapters/ch01-native-routes/tasks/t11-worker-startup.md)
   - [x] [65b68e35] native-websocket-routes:ch01:t12 — Reserved IDs leave batch fast paths (chapters/ch01-native-routes/tasks/t12-reserved-batch-filter.md)
-  - [x] [85f13cd2] native-websocket-routes:ch01:t13 — Test client reaches native routes (chapters/ch01-native-routes/tasks/t13-test-client-native.md)
-  - [x] [43b67e67] native-websocket-routes:ch01:t14 — AsyncAPI channels and OpenAPI exclusion (chapters/ch01-native-routes/tasks/t14-asyncapi-openapi.md)
+  - [x] [a78a02da] native-websocket-routes:ch01:t13 — Test client reaches native routes (chapters/ch01-native-routes/tasks/t13-test-client-native.md)
+  - [x] [86f7cd8b] native-websocket-routes:ch01:t14 — AsyncAPI channels and OpenAPI exclusion (chapters/ch01-native-routes/tasks/t14-asyncapi-openapi.md)
   - [x] [346fab62] native-websocket-routes:ch01:t15 — Public exports (chapters/ch01-native-routes/tasks/t15-public-exports.md)
-  - [x] [677dcf09] native-websocket-routes:ch01:t16 — Usage docs for native routes (chapters/ch01-native-routes/tasks/t16-usage-docs.md)
+  - [x] [a78a02da] native-websocket-routes:ch01:t16 — Usage docs for native routes (chapters/ch01-native-routes/tasks/t16-usage-docs.md)
   - [x] [5f60d582] native-websocket-routes:ch01:t17 — Reference docs (chapters/ch01-native-routes/tasks/t17-reference-docs.md)
   - [x] [ff02dbd7] native-websocket-routes:ch01:t18 — Runtime knowledge chapters (chapters/ch01-native-routes/tasks/t18-runtime-knowledge.md)
   - [x] [5d35d839] native-websocket-routes:ch01:t19 — SecurityPlugin index includes WebSocket routes (chapters/ch01-native-routes/tasks/t19-security-index-guard.md)

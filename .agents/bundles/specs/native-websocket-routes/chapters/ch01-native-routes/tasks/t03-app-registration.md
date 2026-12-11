@@ -27,10 +27,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: ad3c6e2ee
-last_verified_at: "2026-12-11T12:30:00Z"
-last_verified_commit: ff02dbd79
-verification_evidence: "test_websocket_routes.py, test_app.py, codegen, cli_js, AsyncAPI suites 209 passed, 1 skipped; ruff, mypy clean"
+commit: 15b488daa
+last_verified_at: "2026-12-11T15:00:00Z"
+last_verified_commit: 86f7cd8be
+verification_evidence: "test_websocket_routes.py, test_websocket_route_model.py, test_app.py 162 passed; ruff, mypy clean"
 sources:
   - id: app
     resource: repo:src/py/vertebra/framework/_app.py::Vertebra
@@ -64,6 +64,7 @@ Meet R1, R2, and the registration half of R6 [^app]. Nothing dispatches yet. The
   - Appends to `_websocket_routes`.
   - Stores the stamped `_wrap_registered_handler` wrapper, the same object HTTP routes keep in `_handlers`, in a new `_websocket_handlers: dict[int, Callable[..., Any]]` slot keyed by `handler_id("WEBSOCKET", path)`. ch01:t06 compiles that wrapper, never `route.handler`.
   - Rejects a duplicate WebSocket path on one app with `ImproperConfigurationError`.
+  - Runs `validate_websocket_options` when the route carries `WebSocketRouteOptions` and its handler is servable, so a directly constructed `Route(method="WEBSOCKET", websocket=...)` gets the same `ws_security` checks as the decorators.
 - `websocket_routes` returns `tuple[Route, ...]`. `websocket_handlers` returns a read-only `MappingProxyType` over `_websocket_handlers`.
 - Name collisions with any HTTP or WebSocket route raise `RouteNameCollisionError`; `route_reverse` resolves WebSocket names.
 - `SecurityPlugin.receive_route` sees each WebSocket route and stores its plan under `handler_id("WEBSOCKET", path)`. No `SecurityPlugin` edit.
@@ -78,6 +79,7 @@ Meet R1, R2, and the registration half of R6 [^app]. Nothing dispatches yet. The
 ## Test Matrix
 
 | Test | Asserts |
+| `test_direct_servable_route_validates_ws_security` | Direct servable route with `refresh_interval` or without a token store raises `ImproperConfigurationError`; a declaration with the same options registers |
 | --- | --- |
 | `test_app_websocket_registers_outside_http_indexes` | In `websocket_routes`; absent from `handler_index`, `routes`, `_handlers` |
 | `test_legacy_route_constructor_lands_in_websocket_routes` | `Route(method="WS", handler=sync_fn)` stored with default options |
@@ -107,6 +109,7 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_websocket_routes.py src
 ## Notes & Discoveries
 
 - WebSocket route layers stay in `_route_layers`, and `_refresh_bound_route_metadata` and `_register_plugin` replay cover `websocket_routes`, so application guards and plugins registered after construction reach WebSocket routes.
+- `add_route` validates `ws_security` for directly constructed servable routes (`15b488daa`); declarations stay unvalidated because they are never served. `ad3c6e2ee` added the registration branch.
 
 [^app]: repo:src/py/vertebra/framework/_app.py::Vertebra
 [^security-plugin]: repo:src/py/vertebra/framework/security/plugin.py::SecurityPlugin

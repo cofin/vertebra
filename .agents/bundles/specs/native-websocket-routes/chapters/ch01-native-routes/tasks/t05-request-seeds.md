@@ -20,6 +20,7 @@ read_set:
 files:
   - src/py/vertebra/server/_args.py
   - src/py/vertebra/framework/_app.py
+  - src/py/vertebra/framework/security/plugin.py
   - src/py/tests/unit/server/test_websocket_seeds.py
 tests:
   - src/py/tests/unit/server/test_websocket_seeds.py
@@ -28,10 +29,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: f81b406a6
-last_verified_at: "2026-12-11T12:30:00Z"
-last_verified_commit: ff02dbd79
-verification_evidence: "seed, router DI, Vertebra DI, WebSocket route suites 78 passed; dispatch, security, app, DI registry suites 923 passed; ruff, mypy clean"
+commit: b6df8b32c
+last_verified_at: "2026-12-11T15:00:00Z"
+last_verified_commit: 86f7cd8be
+verification_evidence: "test_native_websocket_security.py and framework/security 697 passed; ruff, mypy, pyright clean"
 sources:
   - id: args
     resource: repo:src/py/vertebra/server/_args.py
@@ -126,7 +127,7 @@ uv run --no-sync pytest src/py/tests/unit/server/test_websocket_seeds.py src/py/
 
 ## Notes & Discoveries
 
-- `_handler_spec.py` passes `bound_route=ctx.bound_route` to `_compile_handler_param_plans`; it is the only caller. `_app.py` imports `_SECURITY_CONTEXT_STATE_KEY` from `security.plugin`. A `SecurityPlugin` with no authentication source resolves its default context and ignores a cached connect-token context.
+- `_handler_spec.py` passes `bound_route=ctx.bound_route` to `_compile_handler_param_plans`; it is the only caller. `_app.py` imports `_SECURITY_CONTEXT_STATE_KEY` from `security.plugin`. A `SecurityPlugin` with no authentication source returns an authenticated `SecurityContext` cached on `request.state`, such as a consumed connect token with its restrictions and resolved authorization, and otherwise builds its default context from any DI-provided `Principal`; unauthenticated contexts cached by the plugin's policy guard are not reused, so they never add request headers or override a user `Principal` provider (`b6df8b32c`). `f81b406a6` added the seeds and providers.
 
 [^args]: repo:src/py/vertebra/server/_args.py
 [^registry]: repo:src/py/vertebra/framework/di/_registry.py

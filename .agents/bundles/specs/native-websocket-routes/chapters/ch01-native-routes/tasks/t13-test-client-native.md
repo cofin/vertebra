@@ -25,10 +25,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: 85f13cd2d
-last_verified_at: "2026-12-11T12:30:00Z"
-last_verified_commit: ff02dbd79
-verification_evidence: "tests/unit/testing 159 passed; ruff, mypy clean"
+commit: a78a02daf
+last_verified_at: "2026-12-11T15:00:00Z"
+last_verified_commit: 86f7cd8be
+verification_evidence: "tests/unit/testing 162 passed; ruff, mypy, pyright clean"
 sources:
   - id: test-client
     resource: repo:src/py/vertebra/testing/_client.py::_BaseTestClient
@@ -86,6 +86,7 @@ uv run --no-sync pytest src/py/tests/unit/testing/test_client_native_websocket.p
 ## Notes & Discoveries
 
 - The work spans `56efee0ce` (native routing in the test clients) and `85f13cd2d` (pre-accept denial). Without `raise_server_exceptions`, an exception before `accept()` now raises `WebSocketDenialError(500)` (close code `1011`, reason `Internal Server Error`) when the scope advertises `websocket.http.response`, and `WebSocketDisconnect(1011)` otherwise, for native routes and mounts alike (`testing/_websocket.py`). Reusing one `Vertebra` app across sequential test clients fails DI after the first client closes the app DI context; HTTP handlers with dependencies fail the same way, so tests build a fresh app per client.
+- Native handshakes apply trusted proxy headers the way the ingress does before reaching the route (`_apply_trusted_proxy_headers`, `a78a02daf`); see t08.
 
 [^test-client]: repo:src/py/vertebra/testing/_client.py::_BaseTestClient
 [^test-ws]: repo:src/py/vertebra/testing/_websocket.py::resolve_websocket_mount
