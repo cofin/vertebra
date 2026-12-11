@@ -623,12 +623,21 @@ The ingress closes a socket with these codes:
 | `1007` | The client sends a malformed binary frame |
 | `1008` | The session expired, or a recheck denied the socket |
 | `1012` | The worker no longer knows the socket |
-| `1013` | The socket has more than 1024 unread room publications |
+| `1013` | The socket fell more than 1024 room publications behind (see below) |
 
 The test transport runs no recheck timer. Call `recheck_realtime_sockets()`
 (awaited on `AsyncTestClient`) to run one recheck over every open socket; it
 returns the number of sockets it closed. Outside ingress mode, or outside the
-client context, it raises `RuntimeError`.
+client context, it raises `RuntimeError`. In ingress mode, `websocket_connect()`
+also raises `RuntimeError` until the client context is entered.
+
+Each socket applies the server's backpressure. Once the test holds 64 frames
+unread, the socket's sends wait for the test to receive one. Room publications
+then buffer behind the socket, up to 1024. One more publication makes the
+socket lag, and the test reads the queued frames followed by a close with
+`1013`. A test that keeps receiving while the room publishes never lags. A
+recheck or client exit does not wait on a socket whose queue is full; that
+socket closes after the test reads its queued frames.
 
 ```python
 import time
@@ -720,8 +729,10 @@ Limits of the test transport:
   the socket's next event or recheck.
 - The transport treats the server as bound to a loopback address. A plain
   `ws://` upgrade passes only when the mount sets `allow_insecure_loopback=True`.
-- It denies upgrades with HTTP statuses only, so `extensions={}` raises
-  `ValueError`.
+- It denies upgrades with HTTP statuses only and needs the
+  `websocket.http.response` extension. With `extensions={}`, opening a
+  LiveState socket raises `ValueError` when the client sets
+  `raise_server_exceptions=True`; otherwise the socket closes with `1011`.
 - Room publications reach sockets through `LiveStateTicketMount.publish` and
   the frames rooms return. Code that calls `pubsub_publish` directly is not
   delivered.
