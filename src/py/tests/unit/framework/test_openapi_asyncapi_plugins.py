@@ -17,7 +17,8 @@ from vertebra import (
 from vertebra._vertebra import Response
 from vertebra.framework._app import _make_handler_id
 from vertebra.framework._plugins import FieldDefinition
-from vertebra.framework._router import Controller, Route, Router, get, post
+from vertebra.framework._router import Controller, Route, Router, get, post, websocket
+from vertebra.framework._websocket import WebSocket
 from vertebra.framework.asyncapi import (
     AsyncAPIConfig,
     AsyncAPIPlugin,
@@ -38,6 +39,7 @@ from vertebra.framework.openapi import (
     render_elements_html,
     render_rapidoc_html,
 )
+from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 from vertebra.framework.ssr import SSRFrame
 
 
@@ -699,3 +701,87 @@ def test_asyncapi_3_0_servers_operations_bindings_params_and_handler_schemas() -
     assert "message_id" in sse_ch["messages"]["send"]["payload"]["properties"]
     assert "send_sse_topic" in plugin_doc["operations"]
     assert "receive_sse_topic" not in plugin_doc["operations"]
+
+
+class _RoomInbound(msgspec.Struct):
+    """Client-to-server room message."""
+
+    body: str
+
+
+class _RoomOutbound(msgspec.Struct):
+    """Server-to-client room message."""
+
+    sequence: int
+
+
+class _RoomService:
+    """Dependency that must never appear as a message payload."""
+
+    label: str = "rooms"
+
+
+def _asyncapi_doc(*route_handlers: Any) -> dict[str, Any]:
+    plugin = AsyncAPIPlugin(AsyncAPIConfig(title="Native Sockets"))
+    Vertebra(route_handlers=list(route_handlers), plugins=[plugin])
+    return plugin.builder.build()
+
+
+def test_asyncapi_documents_native_route_with_message_types() -> None:
+    """A native WebSocket route's receives and sends options become its message schemas."""
+
+    @websocket("/rooms/{room_id:int}", receives=_RoomInbound, sends=_RoomOutbound)
+    async def room(socket: WebSocket, room_id: int, service: TypeDependency[_RoomService]) -> None:
+        """Room socket."""
+        await socket.accept()
+
+    channel = _asyncapi_doc(room)["channels"]["rooms_room_id"]
+
+    assert channel["address"] == "/rooms/{room_id}"
+    assert channel["parameters"]["room_id"]["schema"] == {"type": "integer"}
+    assert set(channel["messages"]["receive"]["payload"]["properties"]) == {"body"}
+    assert set(channel["messages"]["send"]["payload"]["properties"]) == {"sequence"}
+
+
+def test_asyncapi_native_route_without_types_has_no_dependency_payload() -> None:
+    """Without message types, the connection, connect authorization, and dependencies are not payloads."""
+
+    @websocket("/feed")
+    async def feed(
+        socket: WebSocket,
+        auth: WebSocketConnectAuthorization,
+        service: TypeDependency[_RoomService],
+    ) -> None:
+        await socket.accept()
+
+    messages = _asyncapi_doc(feed)["channels"]["feed"]["messages"]
+
+    assert messages == {"default": {"payload": {"type": "object"}}}
+
+
+def test_asyncapi_skips_excluded_websocket_route() -> None:
+    """A WebSocket route excluded from the schema gets no channel."""
+
+    @websocket("/hidden", include_in_schema=False)
+    async def hidden(socket: WebSocket) -> None:
+        await socket.accept()
+
+    assert "hidden" not in _asyncapi_doc(hidden)["channels"]
+
+
+def test_openapi_omits_websocket_routes() -> None:
+    """OpenAPI documents HTTP routes and leaves WebSocket routes to AsyncAPI."""
+
+    @websocket("/rooms")
+    async def rooms(socket: WebSocket) -> None:
+        await socket.accept()
+
+    @get("/ping")
+    def ping() -> str:
+        return "pong"
+
+    app = Vertebra(route_handlers=[rooms, ping], openapi_config=OpenAPIConfig(title="API"))
+    spec = app._handlers[_make_handler_id("GET", "/openapi.json")]()
+
+    assert "/ping" in spec["paths"]
+    assert "/rooms" not in spec["paths"]

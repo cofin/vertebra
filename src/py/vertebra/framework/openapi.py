@@ -25,7 +25,7 @@ from vertebra.framework._plugins import (
     OpenAPISchemaPlugin,
     ReceiveRoutePlugin,
 )
-from vertebra.framework._router import Controller, ParamSpec, Route, Router, normalize_path
+from vertebra.framework._router import WEBSOCKET_METHOD, Controller, ParamSpec, Route, Router, normalize_path
 from vertebra.framework.di import (
     DEFAULT_SCOPES,
     DependencyKey,
@@ -1176,8 +1176,8 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         return app_config
 
     def receive_route(self, route: Route) -> None:
-        """Observe a registered route and incrementally record its OpenAPI operation."""
-        if not route.include_in_schema or route.opt.get("exclude_from_schema"):
+        """Observe a registered route and incrementally record its OpenAPI operation; WebSocket routes are skipped."""
+        if route.method == WEBSOCKET_METHOD or not route.include_in_schema or route.opt.get("exclude_from_schema"):
             return
         if normalize_path(route.path) in self._excluded_paths:
             return
