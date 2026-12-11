@@ -51,6 +51,7 @@ from vertebra.build._assets import AssetManifest, ManifestEntry
 from vertebra.framework._exceptions import WebSocketDisconnect
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode
 from vertebra.framework.realtime_auth import (
+    LiveStatePlugin,
     LiveStateTicketMount,
     MemoryRealtimeTicketStore,
     RealtimeSession,
@@ -2169,8 +2170,16 @@ async def test_async_client_websocket_close_code_preservation(close_code: int, s
                 assert ws.closed
 
 
-def _build_live_state_ws_app(*, epoch_state: dict[str, bool] | None = None) -> Vertebra:
-    """Build a ``Vertebra`` app mounting ``LiveStateTicketMount`` with explicit ``WebSocketCloseCodes``."""
+def _build_live_state_ws_app(*, epoch_state: dict[str, bool] | None = None, via_plugin: bool = False) -> Vertebra:
+    """Build a ``Vertebra`` app serving ``LiveStateTicketMount`` at ``/_live`` with explicit ``WebSocketCloseCodes``.
+
+    Args:
+        epoch_state: Mutable flag map; ``{"unavailable": True}`` makes the epoch lookup raise.
+        via_plugin: Register the mount through ``LiveStatePlugin`` instead of ``app.mount``.
+
+    Returns:
+        The configured application.
+    """
     room = LiveStateRoom("team:doc", _TicketLiveState())
 
     async def authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
@@ -2203,15 +2212,18 @@ def _build_live_state_ws_app(*, epoch_state: dict[str, bool] | None = None) -> V
         current_security_epoch=current_epoch,
         close_codes=WebSocketCloseCodes(),
     )
+    if via_plugin:
+        return Vertebra(plugins=[LiveStatePlugin(mount)])
     app = Vertebra()
     app.mount("/_live", mount)
     return app
 
 
-def test_sync_client_live_state_ticket_mount_websocket_end_to_end() -> None:
+@pytest.mark.parametrize("via_plugin", [False, True])
+def test_sync_client_live_state_ticket_mount_websocket_end_to_end(via_plugin: bool) -> None:
     """Verify end-to-end ``LiveStateTicketMount`` ticket exchange, ``SYNC_REQUEST``/``SYNC_RESPONSE``, and denials."""
     epoch_state = {"unavailable": False}
-    app = _build_live_state_ws_app(epoch_state=epoch_state)
+    app = _build_live_state_ws_app(epoch_state=epoch_state, via_plugin=via_plugin)
     auth_headers = {
         "origin": "https://app.example.test",
         "authorization": "Bearer test-token-placeholder",
@@ -2294,9 +2306,10 @@ def test_sync_client_live_state_ticket_mount_websocket_end_to_end() -> None:
 
 
 @pytest.mark.anyio
-async def test_async_client_live_state_ticket_mount_websocket_end_to_end() -> None:
+@pytest.mark.parametrize("via_plugin", [False, True])
+async def test_async_client_live_state_ticket_mount_websocket_end_to_end(via_plugin: bool) -> None:
     """Verify ``AsyncTestClient`` end-to-end ``LiveStateTicketMount`` handshake, sync frames, and denials."""
-    app = _build_live_state_ws_app()
+    app = _build_live_state_ws_app(via_plugin=via_plugin)
     auth_headers = {
         "origin": "https://app.example.test",
         "authorization": "Bearer test-token-placeholder",
@@ -2330,6 +2343,110 @@ async def test_async_client_live_state_ticket_mount_websocket_end_to_end() -> No
         assert unauth_close.value.code == 4401
 
         assert set(asyncio.all_tasks()) == before_tasks
+
+
+def test_sync_client_nested_live_state_plugin_mount() -> None:
+    """Verify a ``LiveStatePlugin`` app mounted under ``/api`` issues tickets and upgrades under the nested root."""
+    outer = Vertebra()
+    outer.mount("/api", _build_live_state_ws_app(via_plugin=True))
+    auth_headers = {
+        "origin": "https://app.example.test",
+        "authorization": "Bearer test-token-placeholder",
+    }
+    origin_headers = {"origin": "https://app.example.test"}
+
+    with SyncTestClient(outer, base_url="https://api.example.test") as client:
+        ticket_res = client.post("/api/_live/ticket", headers=auth_headers, json={"topic": "doc"})
+        assert ticket_res.status_code == 200
+        ticket_subprotocols = ("vertebra.livestate.v1", f"vertebra.ticket.{ticket_res.json()['ticket']}")
+
+        with client.websocket_connect("/api/_live/doc", headers=origin_headers, subprotocols=ticket_subprotocols) as ws:
+            assert ws.accepted_subprotocol == "vertebra.livestate.v1"
+            ws.send_bytes(StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=0).encode())
+            reply = StateDeltaFrame.decode(ws.receive_bytes())
+            assert reply.opcode == StateOpcode.SYNC_RESPONSE
+
+        with (
+            pytest.raises(WebSocketDenialError) as reused,
+            client.websocket_connect("/api/_live/doc", headers=origin_headers, subprotocols=ticket_subprotocols),
+        ):
+            pass
+        assert reused.value.status_code == 401
+
+
+async def _asgi_sse_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    """ASGI app streaming two SSE events across two ``http.response.body`` messages."""
+    if scope["type"] != "http":
+        return
+    await receive()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"text/event-stream")],
+        }
+    )
+    await send({"type": "http.response.body", "body": b"event: tick\ndata: 1\n\n", "more_body": True})
+    await send({"type": "http.response.body", "body": b"data: 2\n\n", "more_body": False})
+
+
+def _build_mounted_sse_app() -> Vertebra:
+    """Build a root app mounting an ASGI SSE app at ``/events`` and a nested ``Vertebra`` SSE app at ``/sub``."""
+
+    @get("/tick")
+    async def tick() -> tuple[int, list[tuple[str, str]], AsyncIterator[bytes]]:
+        async def gen() -> AsyncIterator[bytes]:
+            yield b"event: tick\ndata: 1\n\n"
+            yield b"data: 2\n\n"
+
+        return 200, [("content-type", "text/event-stream")], gen()
+
+    app = Vertebra()
+    app.mount("/events", _asgi_sse_app, protocol="asgi")
+    app.mount("/sub", Vertebra(route_handlers=[tick]))
+    return app
+
+
+_MOUNTED_SSE_EVENTS = [{"event": "tick", "data": "1"}, {"event": "message", "data": "2"}]
+
+
+def test_sync_client_mounted_sse_responses() -> None:
+    """Verify ``iter_sse()`` reads every event from mounted ASGI and nested ``Vertebra`` SSE responses."""
+    with SyncTestClient(_build_mounted_sse_app()) as client:
+        for path in ("/events/stream", "/sub/tick"):
+            res = client.get(path)
+            assert res.status_code == 200
+            assert res.headers["content-type"] == "text/event-stream"
+            assert list(res.iter_sse()) == _MOUNTED_SSE_EVENTS
+
+
+@pytest.mark.anyio
+async def test_async_client_mounted_sse_responses() -> None:
+    """Verify ``AsyncTestClient`` ``iter_sse()`` reads every event from mounted ASGI and nested ``Vertebra`` SSE."""
+    async with AsyncTestClient(_build_mounted_sse_app()) as client:
+        for path in ("/events/stream", "/sub/tick"):
+            res = await client.get(path)
+            assert res.status_code == 200
+            assert res.headers["content-type"] == "text/event-stream"
+            assert list(res.iter_sse()) == _MOUNTED_SSE_EVENTS
+
+
+def test_websocket_denies_wsgi_mount_and_native_route_with_404() -> None:
+    """Verify WebSocket URLs resolving to a WSGI mount or a native HTTP route raise ``WebSocketDenialError(404)``."""
+    app = Vertebra()
+
+    @app.get("/native")
+    def native() -> dict[str, str]:
+        return {"ok": "native"}
+
+    app.mount("/legacy", _make_wsgi_echo_app("legacy"), protocol="wsgi")
+
+    with SyncTestClient(app) as client:
+        assert client.get("/native").status_code == 200
+        for path in ("/native", "/legacy/socket"):
+            with pytest.raises(WebSocketDenialError) as denied, client.websocket_connect(path):
+                pass
+            assert denied.value.status_code == 404
 
 
 def test_websocket_cookie_forwarding_and_unmatched_404() -> None:
