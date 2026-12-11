@@ -156,3 +156,31 @@ def test_codegen_still_lists_websocket_routes() -> None:
 
     assert by_protocol["websocket"].path == _ROOM_PATH
     assert by_protocol["http"].path == "/health"
+
+
+def test_public_websocket_names_resolve() -> None:
+    import vertebra
+    import vertebra.framework
+
+    assert (vertebra.WebSocket, vertebra.WebSocketRouteOptions, vertebra.websocket) == (
+        WebSocket,
+        WebSocketRouteOptions,
+        websocket,
+    )
+    assert (
+        vertebra.framework.WebSocket,
+        vertebra.framework.WebSocketRouteOptions,
+        vertebra.framework.websocket,
+    ) == (WebSocket, WebSocketRouteOptions, websocket)
+
+
+def test_security_plugin_app_index_holds_websocket_route() -> None:
+    @websocket(_ROOM_PATH)
+    async def room(socket: WebSocket, room_id: int) -> None:
+        return None
+
+    plugin = SecurityPlugin()
+    app = Vertebra(route_handlers=[room], plugins=[plugin])
+    (route,) = app.websocket_routes
+
+    assert plugin._routes_by_app[id(app)][handler_id("WEBSOCKET", _ROOM_PATH)] is route

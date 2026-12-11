@@ -61,6 +61,7 @@ if TYPE_CHECKING:
         Controller,
         Route,
         Router,
+        WebSocketRouteOptions,
         delete,
         extract_path_params,
         get,
@@ -71,7 +72,9 @@ if TYPE_CHECKING:
         post,
         put,
         route,
+        websocket,
     )
+    from vertebra.framework._websocket import WebSocket
     from vertebra.framework.di import (
         Dependency,
         DIContext,
@@ -220,8 +223,10 @@ __all__ = (
     "VectorBatchView",
     "VectorView",
     "Vertebra",
+    "WebSocket",
     "WebSocketDisconnect",
     "WebSocketException",
+    "WebSocketRouteOptions",
     "__version__",
     "_make_handler_id",
     "compile_middleware_chain",
@@ -239,6 +244,7 @@ __all__ = (
     "query",
     "route",
     "subscription",
+    "websocket",
 )
 
 __version__ = "0.12.0"
@@ -326,8 +332,11 @@ _ROUTER_EXPORTS = frozenset(
         "post",
         "put",
         "route",
+        "websocket",
+        "WebSocketRouteOptions",
     }
 )
+_WEBSOCKET_EXPORTS = frozenset({"WebSocket"})
 _DI_EXPORTS = frozenset(
     {
         "DIContext",
@@ -426,6 +435,12 @@ def __getattr__(name: str) -> Any:
         from vertebra.framework import _router
 
         value = getattr(_router, name)
+        globals()[name] = value
+        return value
+    if name in _WEBSOCKET_EXPORTS:
+        from vertebra.framework import _websocket
+
+        value = getattr(_websocket, name)
         globals()[name] = value
         return value
     if name in _DI_EXPORTS:

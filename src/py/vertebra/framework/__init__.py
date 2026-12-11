@@ -85,6 +85,7 @@ if TYPE_CHECKING:
         Controller,
         Route,
         Router,
+        WebSocketRouteOptions,
         delete,
         get,
         head,
@@ -93,7 +94,9 @@ if TYPE_CHECKING:
         post,
         put,
         route,
+        websocket,
     )
+    from vertebra.framework._websocket import WebSocket
     from vertebra.framework._welcome import (
         WelcomePageRenderer,
         WelcomeRouteItem,
@@ -259,8 +262,10 @@ __all__ = (
     "UnsupportedMediaTypeException",
     "ValidationException",
     "Vertebra",
+    "WebSocket",
     "WebSocketDisconnect",
     "WebSocketException",
+    "WebSocketRouteOptions",
     "WelcomePageRenderer",
     "WelcomeRouteItem",
     "WelcomeSnapshot",
@@ -305,6 +310,7 @@ __all__ = (
     "stores",
     "subscription",
     "vite",
+    "websocket",
 )
 
 __lazy_modules__ = [
@@ -432,8 +438,10 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "UnsupportedMediaTypeException": ("vertebra.framework._exceptions", "UnsupportedMediaTypeException"),
     "ValidationException": ("vertebra.framework._exceptions", "ValidationException"),
     "Vertebra": ("vertebra.framework._app", "Vertebra"),
+    "WebSocket": ("vertebra.framework._websocket", "WebSocket"),
     "WebSocketDisconnect": ("vertebra.framework._exceptions", "WebSocketDisconnect"),
     "WebSocketException": ("vertebra.framework._exceptions", "WebSocketException"),
+    "WebSocketRouteOptions": ("vertebra.framework._router", "WebSocketRouteOptions"),
     "WelcomePageRenderer": ("vertebra.framework._welcome", "WelcomePageRenderer"),
     "WelcomeRouteItem": ("vertebra.framework._welcome", "WelcomeRouteItem"),
     "WelcomeSnapshot": ("vertebra.framework._welcome", "WelcomeSnapshot"),
@@ -454,6 +462,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "query": ("vertebra.framework.procedures", "query"),
     "route": ("vertebra.framework._router", "route"),
     "subscription": ("vertebra.framework.procedures", "subscription"),
+    "websocket": ("vertebra.framework._router", "websocket"),
     "ParamSpec": ("typing", "ParamSpec"),
     "asyncapi": ("vertebra.framework.asyncapi", ""),
     "auth": ("vertebra.framework.auth", ""),
