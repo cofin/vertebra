@@ -5,7 +5,7 @@ chapter_id: ch02-ingress-test-mode
 title: Rust test for shared vectors
 description: Load the shared admission vectors in a vertebra-http unit test and assert the extracted admit_upgrade gives the same outcome for every case.
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: tdd
 worksheet_format: compact
@@ -22,7 +22,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e97686c146d6b4bb0b6e5825d5826b42fcb5588c
+last_verified_at: 2026-12-11T16:08:32Z
+last_verified_commit: e97686c146d6b4bb0b6e5825d5826b42fcb5588c
+verification_evidence: "cargo test -p vertebra-http --no-default-features --lib realtime::tests: 13 passed, 1 ignored (admission_vectors included); clippy -D warnings and fmt --check clean"
 sources:
   - id: realtime-ingress
     resource: repo:src/rs/vertebra-http/src/realtime.rs

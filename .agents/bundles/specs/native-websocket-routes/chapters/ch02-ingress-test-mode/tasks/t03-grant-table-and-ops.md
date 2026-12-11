@@ -5,7 +5,7 @@ chapter_id: ch02-ingress-test-mode
 title: Grant table and operation codec
 description: Add the harness grant table that implements IngressSink.put_grant with the Rust expiry, validity, duplicate, and capacity rules, plus encoders for open, frame, recheck, and close operations and the reply decoder.
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: tdd
 worksheet_format: full
@@ -26,7 +26,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 27c89ae566e91ba137613c43a021e35de9d5ca64
+last_verified_at: 2026-12-11T16:08:32Z
+last_verified_commit: 27c89ae566e91ba137613c43a021e35de9d5ca64
+verification_evidence: "pytest test_ingress_ops.py: 13 passed; ruff, mypy, pyright clean"
 sources:
   - id: grant-table
     resource: repo:src/rs/vertebra-http/src/realtime.rs
@@ -111,7 +114,7 @@ uv run --no-sync pytest src/py/tests/unit/testing/test_ingress_ops.py -q --tb=sh
 
 ## Notes & Discoveries
 
-None yet.
+`decode_reply` also rejects an unknown record kind, as the Rust decoder does. Two extra tests cover duplicate refusal with expiry reclaim and the byte layout and clamping of every encoder.
 
 [^grant-table]: repo:src/rs/vertebra-http/src/realtime.rs
 [^grant-record]: repo:src/rs/vertebra-core/src/realtime.rs::GrantRecord

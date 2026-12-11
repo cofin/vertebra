@@ -5,7 +5,7 @@ chapter_id: ch02-ingress-test-mode
 title: LiveState ingress sink seam
 description: Route LiveStateTicketMount ingress grants and room publications through an IngressSink protocol whose default calls the native functions, and add detach_ingress so a test harness can attach and release mounts.
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: tdd
 worksheet_format: compact
@@ -24,7 +24,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: be638aa6c1a93e848f666ae8da93c840d819e5b7
+last_verified_at: 2026-12-11T16:08:32Z
+last_verified_commit: be638aa6c1a93e848f666ae8da93c840d819e5b7
+verification_evidence: "pytest test_realtime_auth.py test_realtime_dispatch.py test_realtime_grants.py: 57 passed; ruff, mypy, pyright clean"
 sources:
   - id: live-mount
     resource: repo:src/py/vertebra/framework/realtime_auth.py::LiveStateTicketMount

@@ -4,7 +4,7 @@ flow_id: native-websocket-routes
 title: Ingress Test Mode
 description: Let the test clients drive LiveState sockets through the ingress realtime path in process, with a Python admission port pinned by shared vectors that the extracted Rust admit_upgrade also runs.
 status: stable
-state: planned
+state: in_progress
 planning_quality: standard
 planning_degraded_reason: null
 parent_flow: native-websocket-routes
@@ -12,7 +12,7 @@ chapter_id: ch02-ingress-test-mode
 planning_status: complete
 depends_on_chapters: [ch01-native-routes]
 replan_trigger: null
-current_task: "native-websocket-routes:ch02:t01"
+current_task: "native-websocket-routes:ch02:t08"
 plan_revision: 3
 plan_commit: fca54f3a7
 last_verified_checkpoint: null
@@ -192,13 +192,13 @@ Root section 2.8 options B1 to B3 apply; B1 is adopted.
 
 Order: t01 and t02 are independent. t03 follows t02, t04 follows t03, and t05 follows t01 and t04. t06, t07, and t08 run in sequence after t04. t09 follows t08, and t10 follows t05 and t09.
 
-- [ ] native-websocket-routes:ch02:t01 — Extract Rust `admit_upgrade` (tasks/t01-rust-admit-upgrade.md)
-- [ ] native-websocket-routes:ch02:t02 — LiveState ingress sink seam (tasks/t02-ingress-sink-seam.md)
-- [ ] native-websocket-routes:ch02:t03 — Grant table and operation codec (tasks/t03-grant-table-and-ops.md)
-- [ ] native-websocket-routes:ch02:t04 — Admission port and shared vectors (tasks/t04-admission-port.md)
-- [ ] native-websocket-routes:ch02:t05 — Rust test for shared vectors (tasks/t05-rust-vector-test.md)
-- [ ] native-websocket-routes:ch02:t06 — Ingress connection driver (tasks/t06-connection-driver.md)
-- [ ] native-websocket-routes:ch02:t07 — Fan-out, recheck, expiry, and lag (tasks/t07-fanout-recheck.md)
+- [x] [a7a539df3] native-websocket-routes:ch02:t01 — Extract Rust `admit_upgrade` (tasks/t01-rust-admit-upgrade.md)
+- [x] [be638aa6c] native-websocket-routes:ch02:t02 — LiveState ingress sink seam (tasks/t02-ingress-sink-seam.md)
+- [x] [27c89ae56] native-websocket-routes:ch02:t03 — Grant table and operation codec (tasks/t03-grant-table-and-ops.md)
+- [x] [c7ad9da38] native-websocket-routes:ch02:t04 — Admission port and shared vectors (tasks/t04-admission-port.md)
+- [x] [e97686c14] native-websocket-routes:ch02:t05 — Rust test for shared vectors (tasks/t05-rust-vector-test.md)
+- [x] [4dc45635e] native-websocket-routes:ch02:t06 — Ingress connection driver (tasks/t06-connection-driver.md)
+- [x] [4dc45635e] native-websocket-routes:ch02:t07 — Fan-out, recheck, expiry, and lag (tasks/t07-fanout-recheck.md)
 - [ ] native-websocket-routes:ch02:t08 — Test client ingress mode (tasks/t08-client-ingress-mode.md)
 - [ ] native-websocket-routes:ch02:t09 — Usage docs for ingress mode (tasks/t09-ingress-docs.md)
 - [ ] native-websocket-routes:ch02:t10 — Testing and LiveState knowledge (tasks/t10-testing-knowledge.md)
@@ -222,8 +222,9 @@ Planning measured the Rust commands at the plan commit: the warm-up builds cold 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- State: planned. Starts after ch01 closes. Next task: `native-websocket-routes:ch02:t01`.
-- Remaining: 10 tasks.
+- State: in progress. t01 to t07 are complete: `admit_upgrade` is extracted and runs the shared vectors, and `vertebra.testing._ingress` drives LiveState sockets through the ingress grants, admission, operations, close codes, and room fan-out.
+- Next task: `native-websocket-routes:ch02:t08`, which needs ch01's test-client changes.
+- Remaining: 3 tasks (t08 to t10).
 
 [^realtime-ingress]: repo:src/rs/vertebra-http/src/realtime.rs
 [^grant-record]: repo:src/rs/vertebra-core/src/realtime.rs::GrantRecord

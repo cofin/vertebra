@@ -5,7 +5,7 @@ chapter_id: ch02-ingress-test-mode
 title: Ingress connection driver
 description: Add IngressRealtimeHarness setup and the per-connection IngressRealtimeApp ASGI callable that admits upgrades, sends the open operation, accepts, forwards frames, and maps replies and client messages to ingress close codes.
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: tdd
 worksheet_format: full
@@ -27,7 +27,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 4dc45635e62c4f3ae0dc4ae42169f32b40c18d49
+last_verified_at: 2026-12-11T16:08:32Z
+last_verified_commit: 4dc45635e62c4f3ae0dc4ae42169f32b40c18d49
+verification_evidence: "pytest test_ingress_connection.py test_ingress_admission.py: 43 passed; ruff, mypy, pyright clean"
 sources:
   - id: realtime-ingress
     resource: repo:src/rs/vertebra-http/src/realtime.rs
@@ -116,7 +119,7 @@ uv run --no-sync pytest src/py/tests/unit/testing/test_ingress_connection.py src
 
 ## Notes & Discoveries
 
-None yet.
+`test_unusable_frames_close_the_socket` covers the text (`1003`) and malformed (`1007`) rows as one parametrized test. The expired-at-open case uses socket credentials with a session that ends inside the open's millisecond; on the ticket path the grant expires no later than the session, so the grant table refuses it first. t06 and t07 share one commit because both build `_ingress.py`.
 
 [^realtime-ingress]: repo:src/rs/vertebra-http/src/realtime.rs
 [^realtime-worker]: repo:src/py/vertebra/server/_realtime.py::RealtimeConnections

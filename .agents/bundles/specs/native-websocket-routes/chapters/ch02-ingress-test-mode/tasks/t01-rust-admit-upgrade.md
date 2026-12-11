@@ -5,7 +5,7 @@ chapter_id: ch02-ingress-test-mode
 title: Extract Rust admit_upgrade
 description: Move the transport, origin, ticket offer, grant consume, and socket-credential checks out of handle_realtime_upgrade into a pure admit_upgrade function without changing behaviour, and cover it with unit tests.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 worksheet_format: full
@@ -24,7 +24,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a7a539df30bf012b2099818d7e8e0c4861ea5faf
+last_verified_at: 2026-12-11T16:08:32Z
+last_verified_commit: a7a539df30bf012b2099818d7e8e0c4861ea5faf
+verification_evidence: "cargo test -p vertebra-http --no-default-features --lib realtime::tests: 13 passed, 1 ignored; clippy -D warnings and fmt --check clean"
 sources:
   - id: realtime-ingress
     resource: repo:src/rs/vertebra-http/src/realtime.rs
@@ -93,7 +96,7 @@ Planning ran this check at the plan commit: the `--no-default-features` warm-up 
 
 ## Notes & Discoveries
 
-None yet.
+`AdmittedUpgrade` derives `Debug`, `PartialEq`, and `Eq` so the tests compare whole outcomes.
 
 [^realtime-ingress]: repo:src/rs/vertebra-http/src/realtime.rs
 [^makefile]: repo:Makefile
