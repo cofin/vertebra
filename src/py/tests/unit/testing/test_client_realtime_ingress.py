@@ -236,3 +236,21 @@ def test_failed_ingress_open_leaves_mount_usable_over_asgi() -> None:
         with client.websocket_connect("/a/document", subprotocols=_offer(ticket), headers={"Origin": ORIGIN}) as ws:
             ws.send_bytes(_sync_request())
             assert StateDeltaFrame.decode(ws.receive_bytes()).opcode == StateOpcode.SYNC_RESPONSE
+
+
+def test_ingress_websocket_needs_entered_client() -> None:
+    """A sync ingress-mode client opens no socket before its context is entered."""
+    app, _mount = _app(Policy())
+    client = SyncTestClient(app, base_url="https://testserver", realtime_transport="ingress")
+    with pytest.raises(RuntimeError, match="ingress"), client.websocket_connect("/_live/document"):
+        pass
+
+
+@pytest.mark.anyio
+async def test_async_ingress_websocket_needs_entered_client() -> None:
+    """An async ingress-mode client opens no socket before its context is entered."""
+    app, _mount = _app(Policy())
+    client = AsyncTestClient(app, base_url="https://testserver", realtime_transport="ingress")
+    with pytest.raises(RuntimeError, match="ingress"):
+        async with client.websocket_connect("/_live/document"):
+            pass

@@ -329,15 +329,15 @@ class _BaseTestClient:
         if harness is not None:
             await harness.aclose()
 
-    def _require_ingress(self) -> IngressRealtimeHarness:
-        """Return the running ingress harness.
+    def _require_ingress(self, operation: str) -> IngressRealtimeHarness:
+        """Return the running ingress harness for ``operation``.
 
         Raises:
             RuntimeError: Outside ``"ingress"`` mode or outside the client context.
         """
         harness = self._ingress_harness
         if harness is None:
-            msg = 'recheck_realtime_sockets() needs realtime_transport="ingress" inside the client context'
+            msg = f'{operation} needs realtime_transport="ingress" inside the client context'
             raise RuntimeError(msg)
         return harness
 
@@ -445,7 +445,8 @@ class _BaseTestClient:
         """
         self._refresh_tables_if_changed()
         scheme, netloc, path, path_with_query = self._resolve_url(url, params=params)
-        ingress = self._ingress_harness.match(path) if self._ingress_harness is not None else None
+        harness = self._require_ingress("websocket_connect()") if self._realtime_transport == "ingress" else None
+        ingress = harness.match(path) if harness is not None else None
         native = self._refresh_websocket_router().match(path) if ingress is None else None
         target: Any
         lifespan_state: Mapping[str, Any]
@@ -1750,7 +1751,7 @@ class SyncTestClient(_BaseTestClient):
         Raises:
             RuntimeError: Outside ``realtime_transport="ingress"`` or outside the ``with`` block.
         """
-        harness = self._require_ingress()
+        harness = self._require_ingress("recheck_realtime_sockets()")
         runner = self._runner
         if runner is None:
             msg = "recheck_realtime_sockets() runs inside the client context"
@@ -1966,7 +1967,8 @@ class SyncTestClient(_BaseTestClient):
                 (code ``1011``).
             Exception: The application raised before accepting with ``raise_server_exceptions=True``;
                 the original exception propagates unchanged.
-            RuntimeError: Called inside a running event loop.
+            RuntimeError: Called inside a running event loop, or with ``realtime_transport="ingress"`` outside
+                the client context.
             TimeoutError: The handshake did not finish within ``handshake_timeout``.
             ValueError: An ingress LiveState socket was opened with ``extensions`` lacking
                 ``websocket.http.response`` (raised when ``raise_server_exceptions=True``).
@@ -2075,7 +2077,7 @@ class AsyncTestClient(_BaseTestClient):
         Raises:
             RuntimeError: Outside ``realtime_transport="ingress"`` or outside the ``async with`` block.
         """
-        return await self._require_ingress().recheck()
+        return await self._require_ingress("recheck_realtime_sockets()").recheck()
 
     async def request(
         self,
@@ -2285,6 +2287,7 @@ class AsyncTestClient(_BaseTestClient):
                 (code ``1011``).
             Exception: The application raised before accepting with ``raise_server_exceptions=True``;
                 the original exception propagates unchanged.
+            RuntimeError: Called with ``realtime_transport="ingress"`` outside the client context.
             TimeoutError: The handshake did not finish within ``handshake_timeout``.
             ValueError: An ingress LiveState socket was opened with ``extensions`` lacking
                 ``websocket.http.response`` (raised when ``raise_server_exceptions=True``).
