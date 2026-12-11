@@ -68,6 +68,10 @@ class WASMSandboxPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     host process environment. Keys must be non-empty and contain neither ``=`` nor NUL, and values
     must not contain NUL.
 
+    Each ``allowed_preopen_dirs`` entry must be an absolute path. Registration replaces it with its
+    fully resolved path, and each call refuses to preopen a directory that no longer resolves to
+    that path.
+
     ``max_fuel``, ``max_memory_bytes``, and ``epoch_timeout_ms`` bound resources and never grant
     privilege. A Wasmtime guest module enforces ``epoch_timeout_ms`` through epoch interruption, so
     a guest that runs past the budget traps. A Python callable registered through ``exports`` is
@@ -92,6 +96,10 @@ class WASMSandboxPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if self.epoch_timeout_ms <= 0:
             msg = "epoch_timeout_ms must be > 0"
             raise ValueError(msg)
+        for directory in self.allowed_preopen_dirs:
+            if not Path(directory).is_absolute():
+                msg = f"allowed_preopen_dirs entry {directory!r} must be an absolute path"
+                raise ValueError(msg)
         for key, value in self.env_vars.items():
             if not key or "=" in key or "\0" in key:
                 msg = f"env_vars key {key!r} must be non-empty and contain neither '=' nor NUL"
@@ -230,6 +238,10 @@ class WASMPluginHost:
         """
         if policy is not None:
             _require_wasi_support(policy)
+            policy = msgspec.structs.replace(
+                policy,
+                allowed_preopen_dirs=tuple(str(Path(directory).resolve()) for directory in policy.allowed_preopen_dirs),
+            )
         self._ceiling = policy
         self._default_policy = policy if policy is not None else WASMSandboxPolicy()
         self._modules: dict[str, WASMModuleConfig] = {}
@@ -320,24 +332,39 @@ class WASMPluginHost:
     def _effective_policy(self, config: WASMModuleConfig) -> WASMSandboxPolicy:
         """Resolve the policy a module runs under and reject one that widens the host policy.
 
+        Each preopen directory is replaced with its fully resolved path, so the path checked
+        against the host ceiling is the path that ``call_export`` preopens. An inherited host
+        policy is checked too, which catches a host directory swapped for a symlink after the
+        host was created.
+
         Args:
             config: Module configuration being registered.
 
         Returns:
-            The module's own policy, or the host default when it has none.
+            The module's own policy, or the host default when it has none, with resolved
+            preopen directories.
 
         Raises:
-            ImproperConfigurationError: If the module policy widens the host policy.
+            ImproperConfigurationError: If a preopen directory does not exist, or the module
+                policy widens the host policy.
         """
-        if config.policy is None:
-            return self._default_policy
+        policy = config.policy if config.policy is not None else self._default_policy
+        if policy.allowed_preopen_dirs:
+            resolved: list[str] = []
+            for directory in policy.allowed_preopen_dirs:
+                try:
+                    resolved.append(str(Path(directory).resolve(strict=True)))
+                except OSError as exc:
+                    msg = f"Wasm module {config.name!r} preopen directory {directory!r} does not exist"
+                    raise ImproperConfigurationError(msg) from exc
+            policy = msgspec.structs.replace(policy, allowed_preopen_dirs=tuple(resolved))
         if self._ceiling is not None:
-            widened = _widened_fields(config.policy, self._ceiling)
+            widened = _widened_fields(policy, self._ceiling)
             if widened:
                 fields = ", ".join(f"WASMSandboxPolicy.{name}" for name in widened)
                 msg = f"Wasm module {config.name!r} policy widens the host policy: {fields}"
                 raise ImproperConfigurationError(msg)
-        return config.policy
+        return policy
 
     def _store_module(self, config: WASMModuleConfig, policy: WASMSandboxPolicy) -> None:
         """Record a registered module with the policy it runs under.
@@ -398,6 +425,7 @@ class WASMPluginHost:
                 if policy.env_vars:
                     wasi_cfg.env = list(policy.env_vars.items())
                 for preopen_dir in policy.allowed_preopen_dirs:
+                    self._check_preopen_dir(module_name, preopen_dir)
                     wasi_cfg.preopen_dir(preopen_dir, preopen_dir)
                 store.set_wasi(wasi_cfg)
                 linker = _wasmtime.Linker(engine)
@@ -519,6 +547,36 @@ class WASMPluginHost:
         )
         return res
 
+    def _check_preopen_dir(self, module_name: str, preopen_dir: str) -> None:
+        """Refuse a preopen directory that moved since registration.
+
+        ``preopen_dir`` is the fully resolved path stored at registration. It must still resolve
+        to itself and, when the host has a ceiling, sit inside a host directory. wasmtime-py opens
+        preopens by path only, so this check narrows the window for a symlink swap to the time
+        between the check and wasmtime opening the directory.
+
+        Args:
+            module_name: Registered module name, used in error messages.
+            preopen_dir: Resolved preopen directory of the module.
+
+        Raises:
+            WASMExecutionError: If the directory is gone, resolves elsewhere, or leaves the ceiling.
+        """
+        stored = Path(preopen_dir)
+        try:
+            current = stored.resolve(strict=True)
+        except OSError:
+            current = None
+        contained = self._ceiling is None or any(
+            stored.is_relative_to(allowed) for allowed in self._ceiling.allowed_preopen_dirs
+        )
+        if current != stored or not contained:
+            msg = (
+                f"Wasm module {module_name!r} preopen directory {preopen_dir!r} no longer resolves "
+                "to a directory inside its policy"
+            )
+            raise WASMExecutionError(msg)
+
     @staticmethod
     def _invoke_host_export(
         policy: WASMSandboxPolicy,
@@ -626,18 +684,17 @@ def _widened_fields(policy: WASMSandboxPolicy, ceiling: WASMSandboxPolicy) -> li
     """Return the names of the fields in which ``policy`` grants more than ``ceiling``.
 
     A numeric limit widens when it is larger. ``allow_network`` widens when the ceiling forbids
-    it. ``allowed_preopen_dirs`` widens when a resolved directory is not inside a resolved
-    ceiling directory. ``env_vars`` widens when it holds a key the ceiling does not; values of
-    allowed keys may differ.
+    it. ``allowed_preopen_dirs`` widens when a directory is not inside a ceiling directory; both
+    policies hold resolved paths by the time this runs. ``env_vars`` widens when it holds a key
+    the ceiling does not; values of allowed keys may differ.
 
     Args:
-        policy: Module policy being registered.
-        ceiling: Host policy.
+        policy: Module policy being registered, with resolved preopen directories.
+        ceiling: Host policy, with resolved preopen directories.
 
     Returns:
         Widened field names in declaration order.
     """
-    ceiling_dirs = [Path(directory).resolve() for directory in ceiling.allowed_preopen_dirs]
     checks = (
         ("max_memory_bytes", policy.max_memory_bytes > ceiling.max_memory_bytes),
         ("max_fuel", policy.max_fuel > ceiling.max_fuel),
@@ -646,7 +703,7 @@ def _widened_fields(policy: WASMSandboxPolicy, ceiling: WASMSandboxPolicy) -> li
         (
             "allowed_preopen_dirs",
             any(
-                not any(Path(directory).resolve().is_relative_to(allowed) for allowed in ceiling_dirs)
+                not any(Path(directory).is_relative_to(allowed) for allowed in ceiling.allowed_preopen_dirs)
                 for directory in policy.allowed_preopen_dirs
             ),
         ),

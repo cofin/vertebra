@@ -82,6 +82,9 @@ def test_wasm_module_config_and_litestar_mcp_optional_dependency(
         WASMSandboxPolicy(max_fuel=0)
     with pytest.raises(ValueError, match="epoch_timeout_ms must be > 0"):
         WASMSandboxPolicy(epoch_timeout_ms=0)
+    for relative_dir in ("plugins", "./plugins", "../plugins", ""):
+        with pytest.raises(ValueError, match="must be an absolute path"):
+            WASMSandboxPolicy(allowed_preopen_dirs=(relative_dir,))
 
     wasm_bytes = WASM_MAGIC_HEADER + b"\x00\x00\x00\x00"
     wasm_file = tmp_path / "validator.wasm"
@@ -329,6 +332,7 @@ def test_wasm_exports_mode_accepts_custom_epoch_timeout_ms(
 
 def test_wasm_host_enforces_wasi_limits_and_epoch_ticker_idle_exit(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Verify WASMPluginHost configures fuel, limits, and WASI, and its epoch ticker exits once idle."""
     events: list[tuple[str, Any]] = []
@@ -428,7 +432,7 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_ticker_idle_exit(
         max_fuel=5000,
         epoch_timeout_ms=150,
         allow_network=True,
-        allowed_preopen_dirs=("/sandbox/in",),
+        allowed_preopen_dirs=(str(tmp_path),),
         env_vars={"APP_ENV": "test-token-placeholder"},
     )
     host = WASMPluginHost(policy=policy)
@@ -459,7 +463,8 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_ticker_idle_exit(
     assert ("set_epoch_deadline", 16) in events
     assert ("inherit_network", True) in events
     assert ("env", [("APP_ENV", "test-token-placeholder")]) in events
-    assert ("preopen_dir", ("/sandbox/in", "/sandbox/in")) in events
+    resolved_dir = str(tmp_path.resolve())
+    assert ("preopen_dir", (resolved_dir, resolved_dir)) in events
     assert ("set_wasi", False) in events
     assert ("define_wasi", None) in events
     assert ("linker_instantiate", None) in events
@@ -583,6 +588,79 @@ def test_wasm_module_inherits_host_policy() -> None:
     assert _read_guest_environ(host, "env_guest") == (2, b"APP_MODE=edge\x00REGION=eu-west\x00")
 
 
+@pytest.mark.parametrize("with_ceiling", [False, True])
+def test_wasm_preopen_dirs_are_stored_resolved(tmp_path: Path, with_ceiling: bool) -> None:
+    """Verify registration stores each preopen as a resolved absolute path, following symlinks."""
+    wasm_source = pytest.importorskip("wasmtime").wat2wasm(_ENV_READER_WAT)
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    (tmp_path / "link").symlink_to(real_dir, target_is_directory=True)
+    host = WASMPluginHost(policy=WASMSandboxPolicy(allowed_preopen_dirs=(str(tmp_path),)) if with_ceiling else None)
+    policy = WASMSandboxPolicy(allowed_preopen_dirs=(f"{tmp_path}/link/../real/../link",))
+    host.register_module(WASMModuleConfig(name="dir_guest", wasm_source=wasm_source, policy=policy))
+    stored = host.get_module("dir_guest").policy
+    assert stored is not None
+    assert stored.allowed_preopen_dirs == (str(real_dir.resolve()),)
+    assert host.call_export("dir_guest", "env_count") == 0
+
+
+@pytest.mark.parametrize(
+    ("host_dir", "module_dir"),
+    [(None, "missing"), (".", "missing"), ("missing", None)],
+    ids=["no-ceiling", "within-ceiling", "inherited"],
+)
+def test_wasm_missing_preopen_dir_is_rejected(tmp_path: Path, host_dir: str | None, module_dir: str | None) -> None:
+    """Verify registration rejects a preopen directory that does not exist, whether its own or inherited."""
+    pytest.importorskip("wasmtime")
+    host = WASMPluginHost(
+        policy=None if host_dir is None else WASMSandboxPolicy(allowed_preopen_dirs=(str(tmp_path / host_dir),))
+    )
+    policy = None if module_dir is None else WASMSandboxPolicy(allowed_preopen_dirs=(str(tmp_path / module_dir),))
+    with pytest.raises(ImproperConfigurationError, match="does not exist"):
+        host.register_module(WASMModuleConfig(name="dir_guest", wasm_source=_ADD_WASM, policy=policy))
+    assert "dir_guest" not in host.registered_modules
+
+
+def test_wasm_inherited_preopen_swapped_before_registration_is_rejected(tmp_path: Path) -> None:
+    """Verify an inherited host directory replaced by an outside symlink before registration is rejected."""
+    pytest.importorskip("wasmtime")
+    host_dir = tmp_path / "host"
+    outside_dir = tmp_path / "outside"
+    host_dir.mkdir()
+    outside_dir.mkdir()
+    host = WASMPluginHost(policy=WASMSandboxPolicy(allowed_preopen_dirs=(str(host_dir),)))
+    host_dir.rmdir()
+    host_dir.symlink_to(outside_dir, target_is_directory=True)
+    with pytest.raises(ImproperConfigurationError, match=r"WASMSandboxPolicy\.allowed_preopen_dirs"):
+        host.register_module(WASMModuleConfig(name="dir_guest", wasm_source=_ADD_WASM))
+    assert "dir_guest" not in host.registered_modules
+
+
+@pytest.mark.parametrize("with_ceiling", [False, True])
+def test_wasm_preopen_swapped_for_symlink_after_registration_is_refused(tmp_path: Path, with_ceiling: bool) -> None:
+    """Verify a preopen directory replaced by a symlink pointing outside the host directory is refused at call time."""
+    wasm_source = pytest.importorskip("wasmtime").wat2wasm(_ENV_READER_WAT)
+    host_dir = tmp_path / "host"
+    outside_dir = tmp_path / "outside"
+    plugin_dir = host_dir / "plugins"
+    plugin_dir.mkdir(parents=True)
+    outside_dir.mkdir()
+    (host_dir / "link").symlink_to(plugin_dir, target_is_directory=True)
+    host = WASMPluginHost(policy=WASMSandboxPolicy(allowed_preopen_dirs=(str(host_dir),)) if with_ceiling else None)
+    policy = WASMSandboxPolicy(allowed_preopen_dirs=(str(host_dir / "link"),))
+    host.register_module(WASMModuleConfig(name="dir_guest", wasm_source=wasm_source, policy=policy))
+    assert host.call_export("dir_guest", "env_count") == 0
+
+    plugin_dir.rmdir()
+    plugin_dir.symlink_to(outside_dir, target_is_directory=True)
+    with pytest.raises(WASMExecutionError, match="no longer resolves"):
+        host.call_export("dir_guest", "env_count")
+
+    plugin_dir.unlink()
+    with pytest.raises(WASMExecutionError, match="no longer resolves"):
+        host.call_export("dir_guest", "env_count")
+
+
 def test_wasm_module_narrows_host_policy(tmp_path: Path) -> None:
     """Verify a guest policy that stays within the host policy registers and applies its own values."""
     wasm_source = pytest.importorskip("wasmtime").wat2wasm(_ENV_READER_WAT)
@@ -628,7 +706,7 @@ _CEILING_POLICY = WASMSandboxPolicy(
         (WASMSandboxPolicy(max_fuel=100, epoch_timeout_ms=1_000), {"epoch_timeout_ms"}),
         (WASMSandboxPolicy(max_fuel=100, epoch_timeout_ms=100, allow_network=True), {"allow_network"}),
         (
-            WASMSandboxPolicy(max_fuel=100, epoch_timeout_ms=100, allowed_preopen_dirs=("/srv/data/../../etc",)),
+            WASMSandboxPolicy(max_fuel=100, epoch_timeout_ms=100, allowed_preopen_dirs=("/usr/../etc",)),
             {"allowed_preopen_dirs"},
         ),
         (
