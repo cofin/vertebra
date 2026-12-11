@@ -123,7 +123,6 @@ class _BaseTestClient:
         "_router",
         "_run_lifespan",
         "_table_signature",
-        "_websocket_route_count",
         "_websocket_router",
     )
 
@@ -171,9 +170,8 @@ class _BaseTestClient:
         self._nested_clients: dict[int, _BaseTestClient]
         self._app_middleware_pipeline: NextHandler | None
         self._router: TestRouter
-        self._table_signature: tuple[int, int, int, bool]
+        self._table_signature: tuple[int, int, int, int, bool]
         self._websocket_router: WebSocketRouter | None = None
-        self._websocket_route_count: int = -1
         self._compile_tables()
 
     @property
@@ -206,6 +204,7 @@ class _BaseTestClient:
             raise_server_exceptions=self._raise_server_exceptions,
         )
         self._router = TestRouter.from_app(self._app)
+        self._websocket_router = None
         if self._precompiled_mounts is not None:
             self._compiled_mounts = self._precompiled_mounts
         else:
@@ -244,8 +243,12 @@ class _BaseTestClient:
         self._app_middleware_pipeline = (
             compile_middleware_chain(all_app_mw, self._dispatch_middleware_endpoint) if all_app_mw else None
         )
-        self._table_signature = (
+        self._table_signature = self._current_table_signature(offload_active)
+
+    def _current_table_signature(self, offload_active: bool) -> tuple[int, int, int, int, bool]:
+        return (
             len(self._app._handlers),
+            len(self._app.websocket_routes),
             len(self._app.discovery_documents),
             len(self._app.mounts),
             offload_active,
@@ -253,27 +256,18 @@ class _BaseTestClient:
 
     def _refresh_tables_if_changed(self) -> None:
         """Recompile dispatch tables if routes, discovery documents, mounts, or Rust offload state changed."""
-        current_signature = (
-            len(self._app._handlers),
-            len(self._app.discovery_documents),
-            len(self._app.mounts),
-            is_rust_offload_active(),
-        )
-        if current_signature != self._table_signature:
+        if self._current_table_signature(is_rust_offload_active()) != self._table_signature:
             self._compile_tables()
 
     def _refresh_websocket_router(self) -> WebSocketRouter:
-        """Build the native WebSocket router, again whenever the WebSocket route count changes.
+        """Return the native WebSocket router, building it after each table compile.
 
         Raises:
             ImproperConfigurationError: Native WebSocket routes conflict or fail to compile.
         """
-        route_count = len(self._app.websocket_routes)
         router = self._websocket_router
-        if router is None or route_count != self._websocket_route_count:
-            router = WebSocketRouter.from_app(self._app)
-            self._websocket_router = router
-            self._websocket_route_count = route_count
+        if router is None:
+            router = self._websocket_router = WebSocketRouter.from_app(self._app)
         return router
 
     async def _startup_lifespans(self) -> None:
