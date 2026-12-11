@@ -1640,21 +1640,41 @@ fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
 }
 
 fn mime_for_path(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("html") => "text/html",
-        Some("js" | "mjs") => "application/javascript",
-        Some("css") => "text/css",
-        Some("json") => "application/json",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("svg") => "image/svg+xml",
-        Some("woff2") => "font/woff2",
-        Some("woff") => "font/woff",
-        Some("ico") => "image/x-icon",
-        Some("map") => "application/json",
-        Some("mp4") => "video/mp4",
-        Some("wasm") => "application/wasm",
-        _ => "application/octet-stream",
+    const FALLBACK: &str = "application/octet-stream";
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return FALLBACK;
+    };
+    let mut buf = [0u8; 16];
+    let Some(lower) = buf.get_mut(..ext.len()) else {
+        return FALLBACK;
+    };
+    lower.copy_from_slice(ext.as_bytes());
+    lower.make_ascii_lowercase();
+    match &*lower {
+        b"html" | b"htm" => "text/html",
+        b"js" | b"mjs" => "application/javascript",
+        b"css" => "text/css",
+        b"json" | b"map" => "application/json",
+        b"webmanifest" => "application/manifest+json",
+        b"wasm" => "application/wasm",
+        b"txt" => "text/plain; charset=utf-8",
+        b"xml" => "application/xml",
+        b"svg" => "image/svg+xml",
+        b"png" => "image/png",
+        b"jpg" | b"jpeg" => "image/jpeg",
+        b"gif" => "image/gif",
+        b"webp" => "image/webp",
+        b"avif" => "image/avif",
+        b"ico" => "image/x-icon",
+        b"woff2" => "font/woff2",
+        b"woff" => "font/woff",
+        b"ttf" => "font/ttf",
+        b"otf" => "font/otf",
+        b"mp4" => "video/mp4",
+        b"webm" => "video/webm",
+        b"mp3" => "audio/mpeg",
+        b"pdf" => "application/pdf",
+        _ => FALLBACK,
     }
 }
 
@@ -1713,15 +1733,46 @@ mod tests {
 
     #[test]
     fn test_mime_types() {
-        assert_eq!(mime_for_path(Path::new("app.js")), "application/javascript");
-        assert_eq!(mime_for_path(Path::new("style.css")), "text/css");
-        assert_eq!(mime_for_path(Path::new("index.html")), "text/html");
-        assert_eq!(mime_for_path(Path::new("image.png")), "image/png");
-        assert_eq!(mime_for_path(Path::new("font.woff2")), "font/woff2");
-        assert_eq!(
-            mime_for_path(Path::new("data.bin")),
-            "application/octet-stream"
-        );
+        let cases = [
+            ("index.html", "text/html"),
+            ("page.htm", "text/html"),
+            ("app.js", "application/javascript"),
+            ("module.mjs", "application/javascript"),
+            ("style.css", "text/css"),
+            ("data.json", "application/json"),
+            ("app.js.map", "application/json"),
+            ("site.webmanifest", "application/manifest+json"),
+            ("module.wasm", "application/wasm"),
+            ("robots.txt", "text/plain; charset=utf-8"),
+            ("sitemap.xml", "application/xml"),
+            ("logo.svg", "image/svg+xml"),
+            ("image.png", "image/png"),
+            ("photo.jpg", "image/jpeg"),
+            ("photo.jpeg", "image/jpeg"),
+            ("anim.gif", "image/gif"),
+            ("image.webp", "image/webp"),
+            ("image.avif", "image/avif"),
+            ("favicon.ico", "image/x-icon"),
+            ("font.woff2", "font/woff2"),
+            ("font.woff", "font/woff"),
+            ("font.ttf", "font/ttf"),
+            ("font.otf", "font/otf"),
+            ("clip.mp4", "video/mp4"),
+            ("clip.webm", "video/webm"),
+            ("track.mp3", "audio/mpeg"),
+            ("doc.pdf", "application/pdf"),
+            ("APP.JS", "application/javascript"),
+            ("Index.HTML", "text/html"),
+            ("app.js.br", "application/octet-stream"),
+            ("app.js.gz", "application/octet-stream"),
+            ("app.js.zst", "application/octet-stream"),
+            ("README", "application/octet-stream"),
+            ("data.bin", "application/octet-stream"),
+            ("archive.verylongextension", "application/octet-stream"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(mime_for_path(Path::new(path)), expected, "{path}");
+        }
     }
 
     #[tokio::test]
