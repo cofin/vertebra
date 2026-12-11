@@ -834,7 +834,7 @@ class _GatedSignupStore(MemoryPasskeyStore):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("stage", ["persist", "discard"])
-@pytest.mark.parametrize("cancel_style", ["task_cancel", "scope_cancel"])
+@pytest.mark.parametrize("cancel_style", ["task_cancel", "task_cancel_twice", "scope_cancel"])
 async def test_signup_persistence_and_discard_survive_cancellation(stage: str, cancel_style: str) -> None:
     """Cancelling the caller after create_account still finishes the store write or the account discard."""
     store = _GatedSignupStore()
@@ -846,7 +846,10 @@ async def test_signup_persistence_and_discard_survive_cancellation(stage: str, c
     discard_release = anyio.Event()
     discarded: list[Principal] = []
     entered = store.entered if stage == "persist" else discard_entered
-    release = store.release if stage == "persist" else discard_release
+
+    def release_gates() -> None:
+        store.release.set()
+        discard_release.set()
 
     def create_account(_handle: bytes, _credential: PasskeyCredential) -> Principal:
         return created
@@ -866,26 +869,41 @@ async def test_signup_persistence_and_discard_survive_cancellation(stage: str, c
             tenant_id="company",
         )
 
-    if cancel_style == "task_cancel":
+    if cancel_style in {"task_cancel", "task_cancel_twice"}:
         task = asyncio.ensure_future(finish())
         with anyio.fail_after(5):
             await entered.wait()
-        task.cancel()
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+            try:
+                for _ in range(2 if cancel_style == "task_cancel_twice" else 1):
+                    task.cancel()
+                    await anyio.wait_all_tasks_blocked()
+                assert not task.done()
+            finally:
+                release_gates()
+            with pytest.raises(asyncio.CancelledError):
+                await task
     else:
+        finish_exited = False
 
         async def finish_ignoring_rejection() -> None:
-            with contextlib.suppress(PasskeyError):
-                await finish()
+            nonlocal finish_exited
+            try:
+                with contextlib.suppress(PasskeyError):
+                    await finish()
+            finally:
+                finish_exited = True
 
-        async with anyio.create_task_group() as tasks:
-            tasks.start_soon(finish_ignoring_rejection)
-            with anyio.fail_after(5):
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(finish_ignoring_rejection)
                 await entered.wait()
-            tasks.cancel_scope.cancel()
-            release.set()
+                tasks.cancel_scope.cancel()
+                try:
+                    with anyio.CancelScope(shield=True):
+                        await anyio.wait_all_tasks_blocked()
+                        assert not finish_exited
+                finally:
+                    release_gates()
 
     stored = await store.get_credential(RP_ID, CREDENTIAL)
     if stage == "persist":
