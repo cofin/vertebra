@@ -490,7 +490,7 @@ def _bundle(
     *,
     minify: bool,
     workers: Mapping[str, str] | None = None,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None,
 ) -> tuple[AssetManifest, frozenset[str]]:
     request = {
         "entry": str(source),
@@ -527,7 +527,7 @@ def _compile_worker(
     *,
     minify: bool,
     index: int,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None,
 ) -> _CompiledWorker:
     use_hash = worker_cfg.hash if worker_cfg.hash is not None else (worker_cfg.output is None)
     base_rel = PurePosixPath(_relative_artifact(worker_cfg.resolved_output))
@@ -627,7 +627,7 @@ def _bundle_service_worker(
     *,
     minify: bool,
     index: int,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None,
 ) -> tuple[str, ManifestEntry]:
     rel_path = _relative_artifact(sw_cfg.resolved_output)
     if rel_path in _RESERVED or rel_path == _HMR_FILE:
@@ -717,7 +717,7 @@ def _manifest(stage: Path, metadata: Mapping[str, Any]) -> AssetManifest:
     return AssetManifest(entries=entries)
 
 
-def _copy_public(public: Path, stage: Path, *, exclude: Path | None = None) -> None:
+def _copy_public(public: Path, stage: Path, *, exclude: Path | None) -> None:
     """Copy public files into *stage*, skipping the resolved *exclude* file."""
     if public.is_symlink():
         raise ValueError("The static public directory cannot be a symlink")
@@ -764,14 +764,6 @@ def _precompress(stage: Path) -> list[str]:
 def _integrity(file: Path) -> str:
     digest = hashlib.sha384(file.read_bytes()).digest()
     return "sha384-" + base64.b64encode(digest).decode("ascii")
-
-
-def _comment_spans(template_html: str) -> list[tuple[int, int]]:
-    return [match.span("comment") for match in _COMMENT_OR_RAW_TEXT_RE.finditer(template_html) if match["comment"]]
-
-
-def _in_spans(position: int, spans: Sequence[tuple[int, int]]) -> bool:
-    return any(start <= position < end for start, end in spans)
 
 
 def _head_close_match(template_html: str) -> re.Match[str] | None:
@@ -823,6 +815,14 @@ def _strip_entry_scripts(
         return "" if candidate.resolve() == entry_source else match[0]
 
     return _SCRIPT_SRC_RE.sub(replace, template_html)
+
+
+def _comment_spans(template_html: str) -> list[tuple[int, int]]:
+    return [match.span("comment") for match in _COMMENT_OR_RAW_TEXT_RE.finditer(template_html) if match["comment"]]
+
+
+def _in_spans(position: int, spans: Sequence[tuple[int, int]]) -> bool:
+    return any(start <= position < end for start, end in spans)
 
 
 def _render_index_html(

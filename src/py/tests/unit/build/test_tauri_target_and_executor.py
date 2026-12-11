@@ -308,40 +308,6 @@ def test_export_tauri_spa_with_frontend_root_exports_sources_and_public(tmp_path
 
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static SPA export uses Bun's browser bundler")
-def test_export_tauri_spa_vite_template_uses_relative_bundle_tags(tmp_path: Path) -> None:
-    """A Vite index.html template exports relative bundle tags for Tauri without the entry source script."""
-    fe_root = tmp_path / "frontend"
-    (fe_root / "src").mkdir(parents=True)
-    (fe_root / "src" / "main.ts").write_text('document.body.dataset.app = "tauri-vite";\n', encoding="utf-8")
-    (fe_root / "index.html").write_text(
-        "<!doctype html>\n<html>\n  <head>\n    <title>Desktop</title>\n  </head>\n  <body>\n"
-        '    <div id="app"></div>\n    <script type="module" src="/src/main.ts"></script>\n  </body>\n</html>\n',
-        encoding="utf-8",
-    )
-    (tmp_path / "src-tauri").mkdir()
-    (tmp_path / "src-tauri" / "tauri.conf.json").write_text(
-        encode_json({"productName": "VertebraDesktop", "build": {"frontendDist": "../native-dist"}}),
-        encoding="utf-8",
-    )
-    (tmp_path / "pyproject.toml").write_text(
-        "[tool.vertebra]\n"
-        'frontend_root = "frontend"\n'
-        'entry = "src/main.ts"\n'
-        'html_template = "index.html"\n'
-        "precompress = false\n\n"
-        "[tool.vertebra.tauri]\n",
-        encoding="utf-8",
-    )
-
-    plan = export_tauri_spa(tmp_path)
-
-    index_html = (plan.frontend_dist / "index.html").read_text(encoding="utf-8")
-    assert '<script src="./vertebra-config.js"></script>' in index_html
-    assert re.search(r'<script type="module" src="\./main-[a-z0-9]{8}\.js" integrity="sha384-', index_html)
-    assert "src/main.ts" not in index_html
-
-
-@pytest.mark.skipif(shutil.which("bun") is None, reason="Static SPA export uses Bun's browser bundler")
 def test_export_tauri_spa_emits_worker_bundle_with_manifest_target(tmp_path: Path) -> None:
     """A Tauri export emits worker bundles with SRI and a worker target, kept out of index.html."""
     _write_tauri_project(tmp_path)
@@ -410,16 +376,17 @@ def test_resolve_tauri_target_resolves_public_dir_frontend_first_with_project_fa
     plan = resolve_tauri_target(tmp_path)
 
     assert plan.public_dir == (tmp_path / expected).resolve()
+    assert TauriConfig().resolve_public_dir(tmp_path.resolve(), BuildConfig.load(tmp_path)) is None
 
 
 @pytest.mark.parametrize(
     ("public_dir", "match"),
     [
-        (".", None),
+        (".", "must name a file path"),
         ("src/js", "dedicated directory outside frontend sources"),
         ("src", "dedicated directory outside frontend sources"),
-        ("assets/../desktop", None),
-        ("../outside", None),
+        ("assets/../desktop", "must not escape the project"),
+        ("../outside", "must not escape the project"),
         ("linked/desktop", "symbolic link"),
         ("src/py", "overlaps protected directory"),
         (".git", "overlaps protected directory"),
@@ -431,11 +398,10 @@ def test_resolve_tauri_target_resolves_public_dir_frontend_first_with_project_fa
 def test_resolve_tauri_target_rejects_public_dir_naming_roots_or_escaping(
     tmp_path: Path,
     public_dir: str,
-    match: str | None,
+    match: str,
 ) -> None:
     """The Tauri public_dir rejects roots, frontend sources, protected project directories, escapes, and symlinks."""
     _write_polyglot_tauri_project(tmp_path, public_dir)
-    (tmp_path / "src" / "js" / "src" / "nested").mkdir()
     (tmp_path / "assets").mkdir()
     (tmp_path / "desktop").mkdir()
     real = tmp_path / "real"
@@ -456,7 +422,6 @@ def test_resolve_public_dir_rejects_project_ancestor_of_frontend_root(tmp_path: 
 
     with pytest.raises(ValueError, match="'src' must name a dedicated directory"):
         TauriConfig(public_dir="src").resolve_public_dir(tmp_path.resolve(), config)
-    assert TauriConfig().resolve_public_dir(tmp_path.resolve(), config) is None
 
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static SPA export uses Bun's browser bundler")

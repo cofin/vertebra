@@ -52,7 +52,7 @@ tags: [build, frontend, spa, html, tauri]
 - Fix: `_copy_public` skips the resolved template file. A stock Create React App `public/manifest.json` still collides with the generated `manifest.json`, and `%PUBLIC_URL%` stays a non-goal.
 - Gap: the `</head>` lookup matches inside `<!-- -->`. Fix: `_head_close_match` ignores matches inside comments, in both validation and rendering.
 - Errors raise before Bun runs, so the previous output stays published.
-- `export_tauri_spa` delegates to `export_static_spa`, so it gets every fix. A Tauri test proves parity.
+- `export_tauri_spa` delegates to `export_static_spa`, so it gets every fix without its own template tests.
 - Check: Ruff and Mypy on `spa.py`, plus `test_spa_export.py` and `test_tauri_target_and_executor.py`. It runs in under 5 seconds.
 <!-- truth: end -->
 
@@ -80,7 +80,7 @@ After this chapter, a Vite `index.html` works unchanged. A Create React App `pub
 | --- | --- | --- | --- |
 | Template handling | `src/py/vertebra/build/spa.py::export_static_spa`, `::_render_index_html` | Public behavior of `html_template`. Private helpers. | `docs/usage/frontend-and-ssr.md` |
 | Public copy | `src/py/vertebra/build/spa.py::_copy_public` | Private helper | `docs/usage/frontend-and-ssr.md` |
-| Tauri | `src/py/vertebra/build/tauri.py::export_tauri_spa` | Unchanged. Covered by a test. | none |
+| Tauri | `src/py/vertebra/build/tauri.py::export_tauri_spa` | Unchanged. Delegates to `export_static_spa`. | none |
 
 ### 1.4 Relevant OKF Knowledge Chapters & Skills
 
@@ -129,7 +129,7 @@ def _strip_entry_scripts(
     """
 
 
-def _copy_public(public: Path, stage: Path, *, exclude: Path | None = None) -> None:
+def _copy_public(public: Path, stage: Path, *, exclude: Path | None) -> None:
     """Copy public files into *stage*, skipping the resolved *exclude* file."""
 ```
 

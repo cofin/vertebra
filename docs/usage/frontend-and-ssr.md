@@ -53,9 +53,9 @@ Each configured path resolves from one of two bases:
 | Frontend-first | `[tool.vertebra.js].tsconfig` | Uses the same lookup order and also accepts an absolute path. |
 | Project root | `outdir`, `codegen_output`, `[tool.vertebra.tauri].conf_path`, `[tool.vertebra.tauri].frontend_dist` | Resolves from the directory that contains `pyproject.toml`. |
 
-Static and Tauri builds resolve npm packages from `<frontend_root>/node_modules`
-for every source file, including generated code under `.vertebra/generated` and
-shared modules elsewhere in the project, without setting `NODE_PATH`.
+Static and Tauri builds put `<frontend_root>/node_modules` first on the Bun
+`NODE_PATH`, so sources outside `frontend_root` resolve frontend packages when no
+closer `node_modules/` provides them; no `NODE_PATH` configuration is needed.
 
 Static SPA exports (`vtb js build --target static`) generate `index.html` using:
 
