@@ -52,6 +52,7 @@ from vertebra.server._responses import (
     _stream_sync_iterable,
     _to_str_header_pairs,
 )
+from vertebra.server._rsgi._websocket import RsgiWebSocketApp
 from vertebra.server.worker import _build_exception_context
 from vertebra.testing._mounts import (
     CompiledTestMount,
@@ -367,7 +368,7 @@ class _BaseTestClient:
         client: tuple[str, int] | None,
         extensions: Mapping[str, Mapping[str, Any]] | None,
     ) -> tuple[Any, dict[str, Any]]:
-        """Resolve a mounted ASGI WebSocket target and build its ASGI 3.0 scope."""
+        """Resolve a mounted ASGI or RSGI WebSocket target and build its ASGI 3.0 scope."""
         self._refresh_tables_if_changed()
         scheme, netloc, path, path_with_query = self._resolve_url(url, params=params)
         match = resolve_websocket_mount(self._compiled_mounts, path)
@@ -394,7 +395,8 @@ class _BaseTestClient:
             lifespan_state=mount.lifespan_state,
             extensions=extensions,
         )
-        return mount.target, scope
+        target = RsgiWebSocketApp(mount.target) if mount.protocol == "rsgi" else mount.target
+        return target, scope
 
     def _prepare_nested_request(
         self,

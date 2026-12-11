@@ -1,7 +1,5 @@
 """In-process ASGI WebSocket test sessions, denial errors, and mount resolution for test clients."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -91,13 +89,13 @@ def _resolve_websocket_mount_recursive(
     path: str,
     parent_root_path: str,
 ) -> tuple[CompiledTestMount, str, str] | None:
-    """Walk precompiled mounts recursively to locate a leaf ASGI mount and accumulated root path."""
+    """Walk precompiled mounts recursively to locate a leaf ASGI or RSGI mount and accumulated root path."""
     for mount in mounts:
         stripped = match_mount_prefix(path, mount.prefix)
         if stripped is None:
             continue
         full_root_path = f"{parent_root_path}{mount.prefix}"
-        if mount.protocol == "asgi":
+        if mount.protocol in {"asgi", "rsgi"}:
             return mount, full_root_path, stripped
         if mount.protocol == "vertebra":
             if not mount.children:
@@ -111,7 +109,7 @@ def resolve_websocket_mount(
     mounts: Sequence[CompiledTestMount],
     path: str,
 ) -> tuple[CompiledTestMount, str, str] | None:
-    """Resolve ``path`` against precompiled mounts to find a leaf ASGI WebSocket target.
+    """Resolve ``path`` against precompiled mounts to find a leaf ASGI or RSGI WebSocket target.
 
     Walks ``mount.children`` on nested ``"vertebra"`` mounts without recompiling ``target.mounts``
     or re-invoking lazy factories, preserving each mount's started ``lifespan_state``.
@@ -121,7 +119,7 @@ def resolve_websocket_mount(
         path: Normalized request path beginning with ``"/"``.
 
     Returns:
-        Tuple of ``(leaf_mount, full_root_path, stripped_path)``, or ``None`` if no ASGI mount matches.
+        Tuple of ``(leaf_mount, full_root_path, stripped_path)``, or ``None`` if no ASGI or RSGI mount matches.
     """
     return _resolve_websocket_mount_recursive(mounts, path, "")
 

@@ -1,7 +1,5 @@
 """Worker-side bridge for general ASGI 3.0 WebSocket ingress over reserved handler IDs."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import struct
@@ -92,7 +90,11 @@ type SubmitStreamFn = Callable[[int, int, int, Sequence[tuple[bytes | str, bytes
 
 
 class AsgiWebSocketRegistry:
-    """Routes ingress WebSocket operations to root or mounted ASGI 3.0 applications."""
+    """Routes ingress WebSocket operations to root or mounted ASGI 3.0 applications.
+
+    RSGI mounts register as `RsgiWebSocketApp` targets, which serve the RSGI WebSocket
+    protocol through the same ASGI session.
+    """
 
     __slots__ = (
         "_max_message_bytes",
@@ -176,7 +178,7 @@ class AsgiWebSocketRegistry:
             await asyncio.gather(*pending, return_exceptions=True)
 
     def _resolve_target(self, raw_path: bytes) -> tuple[AsgiWebSocketTarget, str, bytes, str] | None:
-        """Match the longest ASGI mount prefix on a segment boundary or fall back to root."""
+        """Match the longest mount prefix on a segment boundary or fall back to root."""
         raw_str = raw_path.decode("latin-1")
         for prefix, target in self._mounted_targets:
             if raw_str == prefix or raw_str.startswith(prefix + "/"):
@@ -337,7 +339,7 @@ class AsgiWebSocketRegistry:
         finally:
             await outgoing.put(_SENTINEL)
 
-    async def _pump_outgoing(self, session: _ActiveSession) -> None:
+    async def _pump_outgoing(self, session: "_ActiveSession") -> None:
         """Forward outbound ASGI WebSocket messages onto the open response stream."""
         sent_final = False
         try:
@@ -494,7 +496,7 @@ class AsgiWebSocketRegistry:
             self._enqueue_disconnect_nowait(session, code, reason)
         self._submit_raw(request_id, 204, b"")
 
-    def _enqueue_disconnect_nowait(self, session: _ActiveSession, code: int, reason: str) -> None:
+    def _enqueue_disconnect_nowait(self, session: "_ActiveSession", code: int, reason: str) -> None:
         """Enqueue a disconnect event without blocking, evicting one stale item if full."""
         event: dict[str, Any] = {"type": "websocket.disconnect", "code": code, "reason": reason}
         try:

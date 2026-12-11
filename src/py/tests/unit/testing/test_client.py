@@ -2599,27 +2599,173 @@ async def test_websocket_post_accept_server_close_sets_state_before_receive() ->
     assert ws.close_reason == "session-revoked"
 
 
-@pytest.mark.parametrize("shadow_protocol", ["wsgi", "rsgi"])
-def test_websocket_mount_resolution_blocks_fallback_past_longer_non_asgi_mount(shadow_protocol: str) -> None:
-    """Verify a longer non-ASGI mount denies WebSocket upgrades with 404 instead of falling through to shorter ASGI."""
+def test_websocket_mount_resolution_blocks_fallback_past_longer_wsgi_mount() -> None:
+    """Verify a longer WSGI mount denies WebSocket upgrades with 404 instead of falling through to shorter ASGI."""
 
     def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
         del environ
         start_response("200 OK", [("Content-Type", "text/plain")])
         return [b"wsgi"]
 
-    async def rsgi_app(scope: Any, proto: Any) -> None:
-        del scope
-        proto.response_str(200, [("content-type", "text/plain")], "rsgi")
-
     app = Vertebra()
     app.mount("/api", _make_asgi_echo_app("ws-api"), protocol="asgi")
-    app.mount("/api/legacy", wsgi_app if shadow_protocol == "wsgi" else rsgi_app, protocol=shadow_protocol)
+    app.mount("/api/legacy", wsgi_app, protocol="wsgi")
 
     with SyncTestClient(app) as client:
         with pytest.raises(WebSocketDenialError) as exc_info, client.websocket_connect("/api/legacy/ws"):
             pass
         assert exc_info.value.status_code == 404
+
+
+class _RsgiWebSocketEchoApp:
+    """RSGI app answering HTTP with a label and echoing WebSocket frames.
+
+    WebSocket paths: ``/deny`` closes before accepting with HTTP 401, ``/ignore`` returns
+    without accepting, and every other path sends its scope as JSON, upper-cases text,
+    echoes bytes, and closes with ``4001`` after ``"bye"``.
+    """
+
+    def __init__(self, label: str) -> None:
+        self._label = label
+
+    async def __rsgi__(self, scope: Any, protocol: Any) -> None:
+        if scope.proto != "ws":
+            protocol.response_str(200, [("content-type", "text/plain")], self._label)
+            return
+        if scope.path == "/deny":
+            protocol.close(401)
+            return
+        if scope.path == "/ignore":
+            return
+        transport = await protocol.accept()
+        scope_fields = {
+            "label": self._label,
+            "proto": scope.proto,
+            "rsgi_version": scope.rsgi_version,
+            "path": scope.path,
+            "root_path": scope.root_path,
+            "query_string": scope.query_string,
+            "scheme": scope.scheme,
+            "client": scope.client,
+            "authority": scope.authority,
+        }
+        await transport.send_str(encode_json_bytes(scope_fields).decode())
+        while True:
+            message = await transport.receive()
+            if message.kind == 0:
+                return
+            if message.kind == 1:
+                await transport.send_bytes(message.data)
+                continue
+            if message.data == "bye":
+                protocol.close(4001)
+                return
+            await transport.send_str(message.data.upper())
+
+
+def _build_rsgi_websocket_app(layout: str) -> Vertebra:
+    """Build an app serving ``_RsgiWebSocketEchoApp`` under ``layout``.
+
+    Args:
+        layout: ``"prefix"`` mounts at ``/rsgi``, ``"nested"`` at ``/outer`` + ``/rsgi``,
+            ``"shadow"`` at ``/api/rsgi`` over an ASGI mount at ``/api``, and ``"root"`` at ``/``.
+
+    Returns:
+        The configured application.
+    """
+    app = Vertebra()
+    if layout == "prefix":
+        app.mount("/rsgi", _RsgiWebSocketEchoApp("rsgi"), protocol="rsgi")
+    elif layout == "nested":
+        inner = Vertebra()
+        inner.mount("/rsgi", _RsgiWebSocketEchoApp("rsgi"), protocol="rsgi")
+        app.mount("/outer", inner)
+    elif layout == "shadow":
+        app.mount("/api", _make_asgi_echo_app("ws-api"), protocol="asgi")
+        app.mount("/api/rsgi", _RsgiWebSocketEchoApp("rsgi"), protocol="rsgi")
+    else:
+        app.mount("/", _RsgiWebSocketEchoApp("rsgi"), protocol="rsgi")
+    return app
+
+
+_RSGI_WS_LAYOUTS = [("prefix", "/rsgi"), ("nested", "/outer/rsgi"), ("shadow", "/api/rsgi"), ("root", "")]
+
+
+@pytest.mark.parametrize(("layout", "root_path"), _RSGI_WS_LAYOUTS)
+def test_sync_client_rsgi_mount_websocket(layout: str, root_path: str) -> None:
+    """Verify ``websocket_connect`` reaches RSGI mounts with an RSGI ``ws`` scope, frame echo, and close codes."""
+    app = _build_rsgi_websocket_app(layout)
+    with SyncTestClient(app, base_url="https://api.example.test", client=("10.1.2.3", 4567)) as client:
+        assert client.get(f"{root_path}/plain").text == "rsgi"
+        with client.websocket_connect(f"{root_path}/room?x=1") as ws:
+            assert ws.receive_json() == {
+                "label": "rsgi",
+                "proto": "ws",
+                "rsgi_version": "1.6",
+                "path": "/room",
+                "root_path": root_path,
+                "query_string": "x=1",
+                "scheme": "wss",
+                "client": "10.1.2.3:4567",
+                "authority": "api.example.test",
+            }
+            ws.send_text("hello")
+            assert ws.receive_text() == "HELLO"
+            ws.send_bytes(b"\x00\x01")
+            assert ws.receive_bytes() == b"\x00\x01"
+            ws.send_text("bye")
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_text()
+            assert closed.value.code == 4001
+
+        with client.websocket_connect(f"{root_path}/room") as ws:
+            ws.receive_json()
+            ws.close()
+
+        for denied_path, status in (("/deny", 401), ("/ignore", 403)):
+            with pytest.raises(WebSocketDenialError) as denial, client.websocket_connect(f"{root_path}{denied_path}"):
+                pass
+            assert denial.value.status_code == status
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("layout", "root_path"), _RSGI_WS_LAYOUTS)
+async def test_async_client_rsgi_mount_websocket(layout: str, root_path: str) -> None:
+    """Verify ``AsyncTestClient.websocket_connect`` reaches RSGI mounts and preserves pre-accept rejection."""
+    app = _build_rsgi_websocket_app(layout)
+    async with AsyncTestClient(app) as client:
+        async with client.websocket_connect(f"{root_path}/room") as ws:
+            scope_fields = await ws.receive_json()
+            assert (scope_fields["path"], scope_fields["root_path"], scope_fields["scheme"]) == (
+                "/room",
+                root_path,
+                "ws",
+            )
+            await ws.send_text("hi")
+            assert await ws.receive_text() == "HI"
+        with pytest.raises(WebSocketDenialError) as denial:
+            async with client.websocket_connect(f"{root_path}/deny"):
+                pass
+        assert denial.value.status_code == 401
+
+
+@pytest.mark.parametrize("prefix", ["/", "/api"])
+def test_native_route_serves_http_while_covering_rsgi_mount_serves_websocket(prefix: str) -> None:
+    """Verify a native ``GET`` route wins over an RSGI mount for HTTP while the mount receives the WebSocket."""
+    native_path = prefix.rstrip("/") + "/status"
+    app = Vertebra()
+
+    @app.get(native_path)
+    def native_status() -> dict[str, str]:
+        return {"served_by": "native"}
+
+    app.mount(prefix, _RsgiWebSocketEchoApp("rsgi"), protocol="rsgi")
+
+    with SyncTestClient(app) as client:
+        res = client.get(native_path)
+        assert res.json() == {"served_by": "native"}
+        with client.websocket_connect(native_path) as ws:
+            assert ws.receive_json()["path"] == "/status"
 
 
 @pytest.mark.anyio

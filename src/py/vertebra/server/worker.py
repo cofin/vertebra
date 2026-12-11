@@ -98,6 +98,7 @@ from vertebra.server._responses import (
     _submit_with_before_send,
 )
 from vertebra.server._rsgi._adapter import RsgiAdapter
+from vertebra.server._rsgi._websocket import RsgiWebSocketApp
 from vertebra.server._wsgi._adapter import WsgiAdapter
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
 from vertebra.server.platform import (
@@ -1109,20 +1110,23 @@ class Worker:
             self._handle_zpage_request(req, loop_pool)
 
     def _build_asgi_websocket_registry(self, mount_runners: Sequence[tuple[str, Any, str]]) -> AsgiWebSocketRegistry:
-        """Construct the worker's ASGI WebSocket bridge registry from active mounts."""
+        """Construct the worker's WebSocket bridge registry from active ASGI and RSGI mounts."""
         root_target: AsgiWebSocketTarget | None = None
         mounted_targets: list[tuple[str, AsgiWebSocketTarget]] = []
         for prefix, adapter, proto in mount_runners:
-            if proto != "asgi":
+            if proto == "rsgi" and isinstance(adapter, RsgiAdapter):
+                target = AsgiWebSocketTarget(app=RsgiWebSocketApp(adapter._target), root_path=prefix)
+            elif proto == "asgi":
+                runner = adapter._runner if isinstance(adapter, _AsgiMountRunner) else adapter
+                if not isinstance(runner, AsgiRunner):
+                    continue
+                target = AsgiWebSocketTarget(
+                    app=runner.dispatch_app,
+                    root_path=prefix,
+                    lifespan_state=runner.lifespan_state,
+                )
+            else:
                 continue
-            runner = adapter._runner if isinstance(adapter, _AsgiMountRunner) else adapter
-            if not isinstance(runner, AsgiRunner):
-                continue
-            target = AsgiWebSocketTarget(
-                app=runner.dispatch_app,
-                root_path=prefix,
-                lifespan_state=runner.lifespan_state,
-            )
             if prefix == "":
                 root_target = target
             else:
@@ -1149,7 +1153,7 @@ class Worker:
         )
 
     def _handle_websocket_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
-        """Schedule an ASGI WebSocket bridge operation on the worker's primary event loop."""
+        """Schedule a WebSocket bridge operation on the worker's primary event loop."""
         req_id = req.request_id
         bridge = self._ws_bridge
         if bridge is None:
