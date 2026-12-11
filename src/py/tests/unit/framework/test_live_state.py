@@ -1132,19 +1132,35 @@ async def test_snapshot_projector_failure_sends_no_snapshot() -> None:
         msg = "snapshot projector down"
         raise RuntimeError(msg)
 
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
     state = SecretDocState(title="v1", secret_note="s1")
-    room = LiveStateRoom("doc:snap", state, project_snapshot=broken_snapshot, viewer_key=_role_viewer_key)
+    room = LiveStateRoom(
+        "doc:snap",
+        state,
+        publish_fn=publish_fn,
+        project_snapshot=broken_snapshot,
+        viewer_key=_role_viewer_key,
+    )
+    admin = Principal(subject="adm", roles=frozenset({"admin"}))
+    room.attach_viewer(admin)
     sync_req = StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id).encode()
 
-    replies: list[bytes] = []
     with pytest.raises(RuntimeError, match="snapshot projector down"):
-        replies = await room.handle_client_frame(sync_req, principal=Principal(subject="adm"))
-    assert replies == []
+        await room.handle_client_frame(sync_req, principal=admin)
+    assert published == []
 
 
 @pytest.mark.anyio
 async def test_projected_broadcast_delivers_each_group_its_own_temporary_projection() -> None:
-    """Verify fresh per-group projected frames, including discarded temporaries, never reuse another group's bytes."""
+    """Verify fresh per-group projected frames, including discarded temporaries, never reuse another group's bytes.
+
+    This is a best-effort guard: it relies on CPython's allocator reusing the address of a discarded
+    frame, which is likely but not guaranteed.
+    """
     published: list[tuple[str, bytes]] = []
     subjects = [f"viewer-{index}" for index in range(8)]
 
@@ -1196,35 +1212,101 @@ async def test_projected_broadcast_delivers_each_group_its_own_temporary_project
 
 
 @pytest.mark.anyio
-async def test_projector_returning_its_input_frame_sends_the_canonical_encoding() -> None:
-    """Verify returning the input frame means 'send unchanged': in-place edits to its value never reach the wire."""
+async def test_projected_broadcast_encodes_each_distinct_projected_object_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify distinct projected objects get one encode each and every group receives its own payload content."""
     published: list[tuple[str, bytes]] = []
+    returned: list[StateDeltaFrame] = []
+    encoded_objects: list[int] = []
+    original_encode = StateDeltaFrame.encode
+    subjects = [f"viewer-{index}" for index in range(4)]
+
+    def counting_encode(self: StateDeltaFrame) -> bytes:
+        encoded_objects.append(id(self))
+        return original_encode(self)
 
     async def publish_fn(channel: str, payload: bytes) -> None:
         published.append((channel, payload))
 
-    def mutating_projector(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
-        if principal is not None and principal.subject == "guest" and isinstance(frame.value, dict):
-            frame.value["secret"] = "***"
-        return frame
+    def per_subject_projection(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        subject = "anonymous" if principal is None else principal.subject
+        projected = StateDeltaFrame(
+            opcode=frame.opcode,
+            state_id=frame.state_id,
+            field_id=frame.field_id,
+            timestamp_ns=frame.timestamp_ns,
+            value=f"{subject}:{frame.value}",
+        )
+        returned.append(projected)
+        return projected
 
-    class Ledger(LiveState):
-        entry: dict[str, str] | None = None
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom(
+        "doc:count",
+        state,
+        publish_fn=publish_fn,
+        project_delta=per_subject_projection,
+        viewer_key=_subject_viewer_key,
+    )
+    for subject in subjects:
+        room.attach_viewer(Principal(subject=subject))
+    monkeypatch.setattr(StateDeltaFrame, "encode", counting_encode)
+
+    state.title = "v2"
+    state.secret_note = "s2"
+    canonical = await room.broadcast_pending()
+
+    assert len(returned) == 8
+    assert len(encoded_objects) == len(canonical) + len(returned)
+    assert set(encoded_objects[len(canonical) :]) == {id(frame) for frame in returned}
+    received: dict[str, list[str]] = {}
+    for channel, payload in published:
+        received.setdefault(channel, []).append(StateDeltaFrame.decode(payload).value)
+    assert received == {f"doc:count#{subject}": [f"{subject}:v2", f"{subject}:s2"] for subject in subjects}
+
+
+class Ledger(LiveState):
+    """Test LiveState whose dict field a misbehaving projector redacts in place."""
+
+    entry: dict[str, str] | None = None
+
+
+def _redact_ledger_in_place(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+    if principal is not None and principal.subject == "guest" and isinstance(frame.value, dict):
+        frame.value["secret"] = "***"
+    return frame
+
+
+@pytest.mark.anyio
+async def test_projector_mutating_its_input_frame_is_withheld_from_every_group(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify an in-place edit to the input frame withholds that frame from every group and from the caller."""
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
 
     state = Ledger()
     room = LiveStateRoom(
         "ledger",
         state,
         publish_fn=publish_fn,
-        project_delta=mutating_projector,
+        project_delta=_redact_ledger_in_place,
         viewer_key=_subject_viewer_key,
     )
     room.attach_viewer(Principal(subject="owner"))
-    room.attach_viewer(Principal(subject="guest"))
+    guest = Principal(subject="guest")
+    room.attach_viewer(guest)
 
     state.entry = {"secret": "s1"}
-    await room.broadcast_pending()
+    with caplog.at_level("ERROR", logger="vertebra.framework.live"), pytest.raises(RuntimeError, match="in place"):
+        await room.broadcast_pending()
+    assert published == []
+    assert StateDeltaFrame.decode(room.published_frames[-1]).value == {"secret": "s1"}
+    assert "'ledger'" in caplog.text
 
-    canonical = room.published_frames[-1]
-    assert dict(published) == {"ledger#owner": canonical, "ledger#guest": canonical}
-    assert StateDeltaFrame.decode(canonical).value == {"secret": "s1"}
+    caplog.clear()
+    with caplog.at_level("ERROR", logger="vertebra.framework.live"), pytest.raises(RuntimeError, match="in place"):
+        await room.handle_client_frame(_field_set(state, "entry", {"secret": "s2"}), principal=guest)
+    assert published == []
+    assert "'ledger'" in caplog.text

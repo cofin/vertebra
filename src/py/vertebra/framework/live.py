@@ -444,10 +444,13 @@ class LiveStateRoom:
     roles, scopes, capabilities, or claims) that ``project_snapshot`` or ``project_delta``
     depends on, so sessions with distinct visibility never share a viewer channel bucket.
 
-    ``project_delta`` must treat its input frame as read-only. Returning the input frame means
-    "send unchanged", and the room delivers the canonical encoding made before projection, so
-    in-place edits to ``frame.value`` never reach the wire and also corrupt the shared state.
-    To redact, return a new ``StateDeltaFrame`` with a new value.
+    ``project_delta`` must treat its input frame as read-only and return a new ``StateDeltaFrame``
+    with a new value to redact. Returning the input frame means "send unchanged" and delivers the
+    canonical encoding made before projection. When the input frame is returned, the room checks
+    once per frame that its encoding still matches; an in-place edit withholds that frame from
+    every viewer group and fails the caller's reply, but the edit has already changed the shared
+    state. A frame returned from ``project_delta``, and its value, must not be mutated afterwards;
+    returning one object for several groups sends them identical bytes.
     """
 
     __slots__ = (
@@ -618,6 +621,8 @@ class LiveStateRoom:
             frames: Canonical frames paired with their canonical encodings.
             publish_fn: Callback that publishes encoded bytes to a viewer channel.
             raise_projection_errors: Whether to raise the first projector error after publishing.
+                A frame whose projector edited it in place counts as a projector error and is
+                withheld from every viewer channel.
 
         Raises:
             Exception: The first projector error when ``raise_projection_errors`` is set, otherwise
@@ -633,6 +638,8 @@ class LiveStateRoom:
         projection_error: Exception | None = None
         for frame, canonical in frames:
             memo: dict[int, tuple[StateDeltaFrame, bytes]] = {id(frame): (frame, canonical)}
+            frame_deliveries: list[tuple[str, bytes]] = []
+            reuses_canonical = False
             for vkey, bucket in viewers:
                 topic = f"{self.channel}#{vkey}"
                 try:
@@ -642,6 +649,7 @@ class LiveStateRoom:
                     entry = memo.get(id(projected))
                     if entry is not None and entry[0] is projected:
                         encoded = entry[1]
+                        reuses_canonical = reuses_canonical or projected is frame
                     else:
                         encoded = projected.encode()
                         memo[id(projected)] = (projected, encoded)
@@ -650,7 +658,13 @@ class LiveStateRoom:
                     if projection_error is None:
                         projection_error = exc
                     continue
-                deliveries.append((topic, encoded))
+                frame_deliveries.append((topic, encoded))
+            if reuses_canonical and frame.encode() != canonical:
+                _logger.error(_MUTATED_FRAME_LOG, self.channel)
+                if projection_error is None:
+                    projection_error = RuntimeError(_MUTATED_FRAME_MSG)
+                continue
+            deliveries.extend(frame_deliveries)
         publish_error: Exception | None = None
         for channel_topic, encoded in deliveries:
             try:
@@ -706,6 +720,7 @@ class LiveStateRoom:
 
         Raises:
             ValueError: When the frame is malformed.
+            RuntimeError: When a projector edited a frame in place that the caller would receive.
             Exception: The first publisher error, or an error from the caller's own projection.
         """
         effective_publish_fn = publish_fn if publish_fn is not None else self._publish_fn
@@ -726,6 +741,8 @@ class LiveStateRoom:
             for delta, payload in pairs:
                 projected = self.project_frame(delta, principal)
                 if projected is delta:
+                    if delta.encode() != payload:
+                        raise RuntimeError(_MUTATED_FRAME_MSG)
                     caller_outbound.append(payload)
                 elif projected is not None:
                     caller_outbound.append(projected.encode())
@@ -744,12 +761,19 @@ class LiveStateRoom:
                 )
             caller_projected = self.project_frame(frame, principal)
             if caller_projected is frame:
+                if frame.encode() != encoded:
+                    raise RuntimeError(_MUTATED_FRAME_MSG)
                 return [encoded]
             if caller_projected is None:
                 return []
             return [caller_projected.encode()]
         return []
 
+
+_MUTATED_FRAME_MSG = "project_delta edited a delta frame in place; the frame is withheld"
+_MUTATED_FRAME_LOG = (
+    "LiveStateRoom project_delta edited a delta frame in place on room %r; withholding it from every viewer channel"
+)
 
 _FNV64_OFFSET = 0xCBF29CE484222325
 _FNV64_PRIME = 0x100000001B3
