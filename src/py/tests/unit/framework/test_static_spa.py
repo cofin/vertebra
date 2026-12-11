@@ -259,6 +259,8 @@ def test_static_precompressed_sidecar_negotiation_and_q_values(
         "/static/sub\\secret.txt",
         "/static/CON",
         "/static/nul.txt",
+        "/static/COM%C2%B9.js",
+        "/static/CONIN$",
     ],
 )
 def test_static_fail_closed_protected_metadata_and_traversal(tmp_path: Path, blocked_url: str) -> None:
@@ -277,6 +279,8 @@ def test_static_fail_closed_protected_metadata_and_traversal(tmp_path: Path, blo
     (static_dir / ".vertebra" / "any.txt").write_bytes(b"internal")
     (static_dir / "CON").write_bytes(b"device")
     (static_dir / "nul.txt").write_bytes(b"device")
+    (static_dir / "COM\u00b9.js").write_bytes(b"device")
+    (static_dir / "CONIN$").write_bytes(b"device")
 
     app = Vertebra(
         plugins=[
@@ -332,6 +336,34 @@ def test_static_blocked_path_matches_unmatched_route(tmp_path: Path) -> None:
     assert blocked.status_code == unmatched.status_code == 404
     assert blocked.headers["content-type"] == unmatched.headers["content-type"]
     assert blocked.content == unmatched.content
+
+
+@pytest.mark.parametrize("blocked_url", ["/static/.litestar.json", "/static/CON", "/static/COM%C2%B9.js"])
+def test_static_blocked_path_does_not_reach_catch_all_route(tmp_path: Path, blocked_url: str) -> None:
+    """Verify blocked static paths raise 404 before routing instead of falling through to a user catch-all."""
+    (tmp_path / ".litestar.json").write_bytes(b"{}")
+    (tmp_path / "CON").write_bytes(b"device")
+    (tmp_path / "COM\u00b9.js").write_bytes(b"device")
+    handled: list[str] = []
+
+    @get("/static/{rest:path}")
+    def catch_all(rest: str) -> dict[str, str]:
+        handled.append(rest)
+        return {"caught": rest}
+
+    app = Vertebra(
+        route_handlers=[catch_all],
+        plugins=[StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(tmp_path,)))],
+    )
+
+    with SyncTestClient(app) as client:
+        blocked = client.get(blocked_url)
+        assert blocked.status_code == 404
+        assert handled == []
+
+        missing = client.get("/static/missing.txt")
+        assert missing.status_code == 200
+        assert missing.json() == {"caught": "missing.txt"}
 
 
 def test_static_direct_sidecar_request_is_octet_stream_without_encoding(tmp_path: Path) -> None:
