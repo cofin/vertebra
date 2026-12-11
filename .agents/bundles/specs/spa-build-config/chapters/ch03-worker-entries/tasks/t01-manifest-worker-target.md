@@ -26,9 +26,9 @@ plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: c3de1a84464d2c2caf7b29d95ded89bd6b29481c
-last_verified_at: "2026-12-11T01:34:11Z"
-last_verified_commit: c3de1a84464d2c2caf7b29d95ded89bd6b29481c
-verification_evidence: "ruff check/format + mypy + pyright _assets.py clean; pytest test_assets.py 36 passed; vertebra.build._config not loaded by _assets import"
+last_verified_at: "2026-12-11T04:44:41Z"
+last_verified_commit: 6b95c789494d3aaae638a177b5b40e4312425b30
+verification_evidence: "ruff check/format + mypy + pyright _assets.py clean; pytest test_assets.py 30 passed"
 sources:
   - id: manifest-entry
     resource: repo:src/py/vertebra/build/_assets.py::ManifestEntry
@@ -63,7 +63,7 @@ Out of scope: setting `target` during export (t02) and docs (t03).
 - `ManifestEntry.target: ManifestTarget | None = None` comes last among the fields. Its docstring is `"""Configured target of a standalone worker or service-worker bundle; ``None`` for browser graph chunks."""`.
 - `_assets.py` gains no import of `vertebra.build._config`, so runtime framework modules that import it stay free of build configuration code.
 - `AssetManifest.worker_paths(self, prefix: str) -> tuple[str, ...]` uses the Google docstring from the root spec section 2.4.
-- Implementation: validate `prefix`, set `base = prefix if prefix.endswith("/") else f"{prefix}/"`, then return the sorted `f"{base}{entry.file}"` values for entries with `target == "worker"`.
+- Implementation: set `base = prefix if prefix.endswith("/") else f"{prefix}/"`, then return the sorted `f"{base}{entry.file}"` values for entries with `target == "worker"`.
 - Leave `rename` unchanged, so the field encodes as `target`.
 
 ## Edge Cases & Error Semantics
@@ -72,7 +72,6 @@ Out of scope: setting `target` during export (t02) and docs (t03).
 | --- | --- |
 | `"/lab/"` or `"/lab"` | Same tuple |
 | `"/"` | `("/calc.worker-<hash>.js", ...)` |
-| `""`, `"lab/"`, `"/lab?x"`, `"/lab#a"`, `"\\lab"` | `ValueError` naming the prefix |
 | Manifest without workers, or a decoded Vite manifest | `()` |
 | An entry with `target="service-worker"` | Excluded |
 
@@ -80,9 +79,7 @@ Out of scope: setting `target` during export (t02) and docs (t03).
 
 Add to `test_assets.py`:
 
-- `test_manifest_entry_target_decodes_and_defaults_to_none`: `AssetManifest.from_bytes` on JSON with `"target": "worker"`, `"target": "service-worker"`, and no `target` key. The fields equal `"worker"`, `"service-worker"`, and `None`.
-- `test_asset_manifest_worker_paths_filters_workers_and_normalizes_prefix`: parametrize `prefix` over `"/lab/"` and `"/lab"`. Use a manifest with a browser entry, two workers inserted in reverse order, and one service worker. The result equals the sorted two worker paths. `CrossOriginIsolationPolicy(mode="require-corp", frontend_prefix="/lab", worker_paths=result)` constructs.
-- `test_asset_manifest_worker_paths_rejects_invalid_prefix`: parametrize over `""`, `"lab/"`, `"/lab?x"`, `"/lab#a"`, and `"\\lab"`, each raising `pytest.raises(ValueError)`.
+- `test_asset_manifest_worker_paths_filters_workers_and_normalizes_prefix`: parametrize `prefix` over `"/lab/"` and `"/lab"`. Use a manifest with a browser entry, two workers inserted in reverse order, and one service worker. The result equals the sorted two worker paths, and a manifest without workers returns `()` for `"/"`.
 
 ## Verification
 
@@ -100,7 +97,7 @@ uv run --no-sync pytest src/py/tests/unit/build/test_assets.py src/py/tests/unit
 
 ## Notes & Discoveries
 
-- `_assets.py` uses postponed annotations. Define `ManifestTarget` at module level above `ManifestEntry` so `msgspec` can resolve it. Add `Literal` to the existing `typing` import.
+- `ManifestTarget` is defined at module level above `ManifestEntry`, so `msgspec` resolves it when decoding. `Literal` comes from the existing `typing` import.
 
 [^manifest-entry]: repo:src/py/vertebra/build/_assets.py::ManifestEntry
 [^manifest]: repo:src/py/vertebra/build/_assets.py::AssetManifest

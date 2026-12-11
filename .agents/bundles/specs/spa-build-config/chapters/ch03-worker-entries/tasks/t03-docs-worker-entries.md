@@ -29,9 +29,9 @@ plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: 62616f14d961fb3ccaa8716287041696d5e59899
-last_verified_at: "2026-12-11T01:34:11Z"
-last_verified_commit: 62616f14d961fb3ccaa8716287041696d5e59899
-verification_evidence: "flow okf validate .agents/bundles 0 errors; changelog top-section diff empty"
+last_verified_at: "2026-12-11T04:44:41Z"
+last_verified_commit: 6b95c789494d3aaae638a177b5b40e4312425b30
+verification_evidence: "flow okf validate .agents/bundles 0 errors"
 sources:
   - id: frontend-docs
     resource: repo:docs/usage/frontend-and-ssr.md

@@ -107,7 +107,7 @@ TypeScript projects often write `.js` specifiers for `.ts` sources, and the rewr
 
 - `_assets.py` declares `type ManifestTarget = Literal["worker", "service-worker"]` and does not import `vertebra.build._config`. Runtime modules that import `_assets.py` (`framework/static.py`, `vite.py`, `fragments.py`, `openapi.py`, Inertia, and SSR) therefore do not load build configuration code. The literal also rules out a never-emitted `"browser"` value.
 - Add `ManifestTarget` to `_assets.py` `__all__`. Do not add it to the `vertebra.build` facade.
-- `worker_paths` raises `ValueError` when `prefix` does not start with `/` or contains `?`, `#`, or `\`.
+- `worker_paths` trusts the caller's `prefix`; it is application configuration, not request input.
 - It appends `/` when missing and returns `tuple(sorted(f"{base}{entry.file}" for entry in self.entries.values() if entry.target == "worker"))`.
 - `_stage_worker` passes `target="worker"`. `_bundle_service_worker` passes `target="service-worker"`.
 - In `_BUN_DRIVER`, a `candidatesFor(spec)` helper returns the exact `spec + ext` candidates first. Then come TypeScript swaps: `.js` to `.ts`, `.tsx`; `.mjs` to `.mts`; `.jsx` to `.tsx`. The first candidate that is a configured worker key wins.

@@ -246,9 +246,6 @@ class AssetManifest(msgspec.Struct, frozen=True, gc=False):
         Returns:
             Sorted URL paths of entries whose ``target`` is ``"worker"``, ready for
             ``CrossOriginIsolationPolicy.worker_paths``.
-
-        Raises:
-            ValueError: If *prefix* does not start with ``"/"`` or contains ``"?"``, ``"#"``, or ``"\\"``.
         """
 ```
 

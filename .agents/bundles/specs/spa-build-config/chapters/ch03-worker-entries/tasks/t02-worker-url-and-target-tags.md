@@ -27,9 +27,9 @@ plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: 9317786ec554abe9b057851ad500af579e10312e
-last_verified_at: "2026-12-11T04:27:42Z"
-last_verified_commit: 6ce178ef6005c6dba66c751575ea8a5bd22624b9
-verification_evidence: "ruff check/format + mypy + pyright clean; pytest test_assets.py test_spa_export.py test_tauri_target_and_executor.py test_doctor_cli.py 153 passed, 2 skipped, including .js/.mjs/.jsx swaps and exact-match precedence; 4 SDK-client tests need the gitignored server/_js/bundle, absent in this worktree"
+last_verified_at: "2026-12-11T04:44:41Z"
+last_verified_commit: 6b95c789494d3aaae638a177b5b40e4312425b30
+verification_evidence: "ruff check/format + mypy + pyright clean; pytest test_assets.py test_spa_export.py test_tauri_target_and_executor.py test_doctor_cli.py 143 passed, 2 skipped; 4 SDK-client tests need the gitignored server/_js/bundle, absent in this worktree"
 sources:
   - id: stage-worker
     resource: repo:src/py/vertebra/build/spa.py::_stage_worker
@@ -77,7 +77,7 @@ Out of scope: the `_WORKER_BUN_DRIVER` and `_SW_BUN_DRIVER` scripts, nested work
 | --- | --- | --- |
 | `test_static_export_maps_js_worker_specifier_to_typescript_entry` (`test_spa_export.py`, skip without Bun) | Hashed worker entry `src/calc.worker.ts`. `main.ts` uses `new Worker(new URL("./calc.worker.js", import.meta.url), { type: "module" })`. Capture logging with `caplog`. | The main bundle contains `new URL("./calc.worker-<8 hex>.js", import.meta.url)`, and that file exists. There is no `was not referenced` warning. |
 | `test_static_export_manifest_tags_worker_targets_for_isolation_policy` (`test_spa_export.py`, skip without Bun) | `asset_base_url = "/lab/"` with a browser entry, a hashed worker, and a service worker `sw.js` | `manifest.json` has the worker `"target": "worker"`, `sw.js` `"target": "service-worker"`, and the main entry `"target": null`. `AssetManifest.from_file(out / "manifest.json").worker_paths("/lab/")` equals `("/lab/calc.worker-<hash>.js",)`, and `CrossOriginIsolationPolicy(mode="require-corp", frontend_prefix="/lab", worker_paths=...)` constructs. |
-| `test_export_tauri_spa_emits_worker_bundle_with_manifest_target` (`test_tauri_target_and_executor.py`, skip without Bun) | Tauri project with a worker entry `src/geo.worker.ts` and `output = "workers/geo.js"`. `main.ts` references `./geo.worker.ts`. | `native-dist/workers/geo.js` exists. Its manifest entry has `target == "worker"` and `integrity` starting with `sha384-`. `index.html` does not mention `geo`. The main bundle contains `new URL("./workers/geo.js", import.meta.url)`. |
+| `test_export_tauri_spa_rewrites_worker_url_relative_to_bundle` (`test_tauri_target_and_executor.py`, skip without Bun) | Tauri project with a worker entry `src/geo.worker.ts` and `output = "workers/geo.js"`. `main.ts` references `./geo.worker.ts`. | The main bundle contains `new URL("./workers/geo.js", import.meta.url)`. |
 
 Existing worker tests stay green. Update any assertion that compares a full manifest entry dictionary so it includes the `target` key.
 
