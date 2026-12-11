@@ -139,7 +139,9 @@ from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
 
 app = Vertebra(
     plugins=[
-        StaticFilesPlugin(StaticFilesConfig(path="/assets", directories=("static/dist",))),
+        StaticFilesPlugin(
+            StaticFilesConfig(path="/assets", directories=("static/dist",))
+        ),
     ],
 )
 ```
@@ -152,7 +154,10 @@ build directory and list the prefixes your API owns in `exclude_prefixes`:
 
 ```python
 from vertebra import Vertebra, get
-from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
+from vertebra.framework.problem_details import (
+    ProblemDetailsConfig,
+    ProblemDetailsPlugin,
+)
 from vertebra.framework.static import SPAConfig, SPAPlugin
 
 
@@ -167,10 +172,19 @@ app = Vertebra(
         SPAPlugin(
             SPAConfig(
                 directory="dist",
-                exclude_prefixes=("/api", "/ws", "/_live", "/mcp", "/a2a", "/.well-known"),
+                exclude_prefixes=(
+                    "/api",
+                    "/ws",
+                    "/_live",
+                    "/mcp",
+                    "/a2a",
+                    "/.well-known",
+                ),
             )
         ),
-        ProblemDetailsPlugin(ProblemDetailsConfig(enable_for_all_http_exceptions=True)),
+        ProblemDetailsPlugin(
+            ProblemDetailsConfig(enable_for_all_http_exceptions=True)
+        ),
     ],
 )
 ```
@@ -208,7 +222,9 @@ csp = ContentSecurityPolicy(
 
 app = Vertebra(
     plugins=[
-        SecurityPlugin(SecurityConfig(headers=SecurityHeadersConfig.hardened(csp=csp))),
+        SecurityPlugin(
+            SecurityConfig(headers=SecurityHeadersConfig.hardened(csp=csp))
+        ),
         SPAPlugin(
             SPAConfig(
                 directory="dist",

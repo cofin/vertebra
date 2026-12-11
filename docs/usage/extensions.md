@@ -181,7 +181,9 @@ async def ship_order(
     order_id: int,
     db_routing: NamedDependency[AsyncRoutingSession[PostgresAsyncDriver]],
 ) -> dict[str, str]:
-    await db_routing.execute("UPDATE orders SET status = 'shipped' WHERE id = $1", order_id)
+    await db_routing.execute(
+        "UPDATE orders SET status = 'shipped' WHERE id = $1", order_id
+    )
     return {"status": "shipped"}
 
 
