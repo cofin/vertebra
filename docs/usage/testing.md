@@ -243,6 +243,11 @@ same rules as the server runtime:
 - **Shared cookie jar**: `Set-Cookie` headers returned by mounted
   sub-applications update the client cookie jar and are sent on follow-up
   requests to both native and mounted routes.
+- **Proxy headers**: With `proxy_headers_config`, a client address (`client=`)
+  in `trusted_hosts` gets the forwarded `Host`, scheme, and client address on
+  every request and WebSocket handshake, mounted ones included, as it would
+  behind the server. Other peers keep the raw values and lose forwarding
+  headers when `strip_untrusted` is set.
 - **Mounted streams and SSE**: Streamed and SSE responses from mounted ASGI
   apps and nested `Vertebra` apps are buffered into `TestResponse`, and
   `iter_sse()` reads every event. The client waits for the app to finish the
