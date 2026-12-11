@@ -42,7 +42,7 @@ sources:
 <!-- truth: start -->
 - `WASMPluginHost`, `WASMModuleConfig`, and `WASMSandboxPolicy` validate the 8-byte WebAssembly magic header (`\x00asm\x01\x00\x00\x00`) and enforce per-call fuel, memory, and epoch-deadline budgets (`WASMExecutionError`), optionally executing guest modules via the `[wasmtime]` extra (`wasmtime>=25.0`, raising `MissingDependencyError` when absent).
 - `_validate_policy_support` splits policy fields into widening fields and resource bounds. `exports` mode rejects every widening field (`allow_network=True`, `allowed_preopen_dirs`, `env_vars`) with `ImproperConfigurationError`, and Wasmtime mode rejects each one the runtime cannot enforce. Resource bounds (`max_fuel`, `max_memory_bytes`, `epoch_timeout_ms`) are never rejected for being stricter.
-- `exports` mode enforces any positive `epoch_timeout_ms` as a post-return deadline: an overrunning Python callable raises `WASMExecutionError` after it returns. Wasmtime mode enables epoch interruption through the validator's predicate, which counts the write-only `Config.epoch_interruption` property of wasmtime 51, and a per-module `_EpochTicker` traps each call no earlier than its own budget.
+- `exports` mode enforces any positive `epoch_timeout_ms` as a post-return deadline: an overrunning Python callable raises `WASMExecutionError` after it returns. Wasmtime mode detects `Config.epoch_interruption` on the class, so the write-only property in wasmtime 51 enables it, and a per-module `_EpochTicker` traps each call no earlier than its own budget.
 - `@vertebra/client/wasm` exports `WASMClient` and `WASM_MAGIC_BYTES` for validated browser and worker module instantiation under bounded memory page limits.
 <!-- truth: end -->
 
