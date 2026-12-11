@@ -26,6 +26,7 @@ __all__ = (
     "RequestPathAudience",
     "SecurityConfig",
     "TokenCookieConfig",
+    "TokenRouteConfig",
 )
 
 type CsrfSameSite = Literal["lax", "strict", "none"]
@@ -563,6 +564,25 @@ class TokenCookieConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         parts.append("HttpOnly")
         parts.append(f"SameSite={_SAMESITE_WIRE[self.same_site]}")
         return "; ".join(parts)
+
+
+class TokenRouteConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Paths and metadata for the built-in refresh and logout endpoints."""
+
+    refresh_path: str = "/auth/refresh"
+    logout_path: str | None = "/auth/logout"
+    tags: tuple[str, ...] = ("auth",)
+    include_in_schema: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate that endpoint paths are absolute, free of whitespace and control characters, and distinct."""
+        for field_name, value in (("refresh_path", self.refresh_path), ("logout_path", self.logout_path)):
+            if value is not None and (not value.startswith("/") or contains_control_or_whitespace(value)):
+                msg = f"TokenRouteConfig.{field_name} must be an absolute path without whitespace or control characters"
+                raise ImproperConfigurationError(msg)
+        if self.logout_path is not None and self.logout_path.rstrip("/") == self.refresh_path.rstrip("/"):
+            msg = "TokenRouteConfig.refresh_path and logout_path must differ"
+            raise ImproperConfigurationError(msg)
 
 
 _COOKIE_TOKEN_FORBIDDEN: Final[frozenset[str]] = frozenset(";= \t\r\n")
