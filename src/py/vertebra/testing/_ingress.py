@@ -7,6 +7,7 @@ admission rules, and drives each socket by sending the ingress realtime operatio
 """
 
 import asyncio
+import contextlib
 import itertools
 import time
 from collections import deque
@@ -100,7 +101,7 @@ class IngressRealtimeHarness:
     table and room publications fan out to its sockets.
     """
 
-    __slots__ = ("_app", "_clock", "_configs", "_conn_ids", "_connections", "_grants", "_live", "_mounts")
+    __slots__ = ("_app", "_clock", "_configs", "_conn_ids", "_connections", "_grants", "_live", "_loop", "_mounts")
 
     def __init__(self, app: Vertebra) -> None:
         """Prepare a harness for the LiveState mounts of ``app``; call ``open`` before use."""
@@ -112,13 +113,17 @@ class IngressRealtimeHarness:
         self._connections = RealtimeConnections([])
         self._live: dict[int, _Connection] = {}
         self._conn_ids = itertools.count(1)
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     def open(self) -> None:
         """Attach every ingress-eligible LiveState mount and build the grant table and worker registry.
 
         Root-prefixed mounts keep their ASGI path, as on the Vertebra server. The harness reads
-        time from the first mount's clock.
+        time from the first mount's clock. Called inside a running event loop, the harness keeps
+        that loop and serves its sockets there.
         """
+        with contextlib.suppress(RuntimeError):
+            self._loop = asyncio.get_running_loop()
         mounts = ingress_eligible_mounts(collect_realtime_mounts(self._app.mounts))
         self._configs = [msgspec.convert(mount.ingress_config(prefix), IngressMountConfig) for prefix, mount in mounts]
         self._clock = mounts[0][1]._clock if mounts else time.time
@@ -160,8 +165,16 @@ class IngressRealtimeHarness:
         """Queue ``payload`` for every open socket of the private room ``topic``.
 
         A socket holding ``ROOM_BROADCAST_CAPACITY`` unread publications lags instead and closes
-        ``1013`` at its next turn.
+        ``1013`` at its next turn. A call from another thread or event loop hands the delivery to
+        the harness loop with ``call_soon_threadsafe``.
         """
+        loop = self._loop
+        if loop is None or _running_loop() is loop:
+            self._deliver(topic, payload)
+        elif not loop.is_closed():
+            loop.call_soon_threadsafe(self._deliver, topic, payload)
+
+    def _deliver(self, topic: str, payload: bytes) -> None:
         for connection in self._live.values():
             if connection.room_topic != topic:
                 continue
@@ -345,6 +358,13 @@ class IngressRealtimeApp:
                 await send({"type": "websocket.send", "bytes": value})
             elif kind == REPLY_PUBLISH:
                 self._harness.publish(connection.room_topic, value)
+        return None
+
+
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
         return None
 
 
