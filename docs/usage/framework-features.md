@@ -174,7 +174,7 @@ request-scoped `Principal`, `CurrentUser[T]`, `AuthorizationSnapshot`, and
 `SecurityContext` injection. See the
 [guarded inventory example](../examples/index.md#controllers-routers-guards)
 for a custom bearer-token provider, and
-[Identity, Local Accounts, Passkeys & OAuth](native-webview-identity.md) for
+[Identity, Local Accounts, Passkeys & OAuth](native-webview-identity/index.md) for
 first-party auth sessions, local accounts, MFA, API keys, passkeys, OAuth
 account linking, and WebSocket connect tokens.
 

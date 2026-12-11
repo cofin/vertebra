@@ -283,13 +283,13 @@ The browser passkey integration fixture uses a Chromium virtual authenticator fo
 
 [^passkeys]: `src/py/vertebra/framework/auth/passkeys.py` and `src/py/tests/unit/framework/test_passkeys.py`.
 [^oauth]: `src/py/vertebra/framework/auth/oauth.py` and `src/py/tests/unit/framework/test_oauth_pkce.py`.
-[^associations]: `src/py/vertebra/framework/auth/associations.py` and `docs/usage/native-webview-identity.md`.
+[^associations]: `src/py/vertebra/framework/auth/associations.py` and `docs/usage/native-webview-identity/native-apps.md`.
 [^refresh-tokens]: `src/py/vertebra/framework/security/refresh_tokens.py` — `RefreshTokenService`, `TokenPairService`, and the refresh-token stores in `_refresh_stores.py`.
 [^token-cookies]: `src/py/vertebra/framework/security/_config.py::TokenCookieConfig` — HttpOnly access and refresh token cookies; `jwt_cookie` mechanism in `security/plugin.py`.
 [^token-endpoints]: `src/py/vertebra/framework/security/_token_endpoints.py` — `register_token_endpoints`, the refresh and logout handlers built from client-key and access-verification callables, and the outcome-to-status mapping; startup checks in `SecurityPlugin._validate_token_pairs`.
 [^test-builtin-token-endpoints]: `src/py/tests/unit/framework/security/test_security_platform_e2e.py::test_e2e_builtin_token_endpoints_browser_native_logout_and_cli` — browser cookie and native Bearer refresh, CSRF enforcement, device-scoped logout, and the CLI route report for the built-in endpoints.
 [^test-token-endpoints]: `src/py/tests/unit/framework/security/test_token_endpoints.py` — every refresh failure in cookie and Bearer mode, body-token versus cookie clearing, logout store failure, cross-subject logout, route metadata, and late route collisions.
-[^identity-verification]: `src/py/tests/integration/framework/test_passkey_browser.py`, `src/py/tests/unit/framework/test_oauth_pkce.py`, and `docs/usage/native-webview-identity.md`.
+[^identity-verification]: `src/py/tests/integration/framework/test_passkey_browser.py`, `src/py/tests/unit/framework/test_oauth_pkce.py`, `docs/usage/native-webview-identity/passkeys.md`, and `docs/usage/native-webview-identity/oauth.md`.
 
 [^src-framework-init-py]: `src/py/vertebra/framework/__init__.py` — Python implementation module (src/py/vertebra/framework/__init__.py).
 [^src-framework-plugins-py]: `src/py/vertebra/framework/_plugins.py` — Python implementation module (src/py/vertebra/framework/_plugins.py).
