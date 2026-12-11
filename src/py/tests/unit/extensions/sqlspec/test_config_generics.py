@@ -852,6 +852,33 @@ def test_create_sqlspec_plugin_rejects_unsupported_framework(invalid_framework: 
         create_sqlspec_plugin(cfg, framework=cast("Any", invalid_framework))
 
 
+@pytest.mark.parametrize("framework", ["vertebra", "litestar"])
+def test_create_sqlspec_plugin_rejects_unknown_plugin_option(framework: str) -> None:
+    """Verify create_sqlspec_plugin forwards unknown options so the selected plugin raises TypeError."""
+    cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    with pytest.raises(TypeError, match="unknown_option"):
+        create_sqlspec_plugin(cfg, framework=cast("Any", framework), unknown_option=1)
+
+
+def test_create_sqlspec_plugin_forwards_litestar_plugin_options() -> None:
+    """Verify create_sqlspec_plugin passes upstream Litestar plugin options to the upstream constructor."""
+    secret = "s" * 32
+    plugin = create_sqlspec_plugin(
+        SQLiteSyncConfig(path=":memory:", share_pool=False),
+        framework="litestar",
+        pagination_cursor_secret=secret,
+    )
+    assert isinstance(plugin, LitestarSQLSpecPlugin)
+    assert plugin.pagination_cursor_secret == secret
+
+    with pytest.raises(TypeError):
+        create_sqlspec_plugin(
+            SQLiteSyncConfig(path=":memory:", share_pool=False),
+            framework="litestar",
+            pagination_cursor_secret=123,
+        )
+
+
 def test_create_sqlspec_plugin_vertebra_empty_config_raises() -> None:
     """Verify create_sqlspec_plugin(framework='vertebra') with no configs raises ImproperConfigurationError."""
     with pytest.raises(ImproperConfigurationError, match="at least one database configuration"):
