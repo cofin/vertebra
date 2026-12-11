@@ -49,9 +49,12 @@ connect();
 """
 _JAVASCRIPT = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
 _HEAD_CLOSE_RE = re.compile(r"</head\s*>", re.IGNORECASE)
-_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_COMMENT_OR_RAW_TEXT_RE = re.compile(
+    r"<(script|style)\b[^>]*>.*?</\1\s*>|(?P<comment><!--.*?-->)",
+    re.DOTALL | re.IGNORECASE,
+)
 _SCRIPT_SRC_RE = re.compile(
-    r"<script\b[^>]*?(?<![\w:-])src\s*=\s*([\"'])(.*?)\1[^>]*>\s*</script\s*>",
+    r"<script\b[^>]*?\ssrc\s*=\s*(?:\"([^\"]*)\"|'([^']*)')[^>]*>\s*</script\s*>",
     re.IGNORECASE,
 )
 _CROSS_DEVICE_ERRNOS = frozenset({errno.EXDEV, errno.EBUSY})
@@ -751,7 +754,7 @@ def _integrity(file: Path) -> str:
 
 
 def _comment_spans(template_html: str) -> list[tuple[int, int]]:
-    return [match.span() for match in _COMMENT_RE.finditer(template_html)]
+    return [match.span("comment") for match in _COMMENT_OR_RAW_TEXT_RE.finditer(template_html) if match["comment"]]
 
 
 def _in_spans(position: int, spans: Sequence[tuple[int, int]]) -> bool:
@@ -797,7 +800,7 @@ def _strip_entry_scripts(
     def replace(match: re.Match[str]) -> str:
         if _in_spans(match.start(), spans):
             return match[0]
-        raw = match[2]
+        raw = match[1] if match[1] is not None else match[2]
         if ":" in raw.split("/", 1)[0] or raw.startswith("//") or "?" in raw or "#" in raw:
             return match[0]
         decoded = unquote(raw)

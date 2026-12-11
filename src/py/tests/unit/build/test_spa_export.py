@@ -1107,6 +1107,75 @@ def test_static_export_template_head_lookup_ignores_comments(tmp_path: Path) -> 
     assert (output / "index.html").read_bytes() == index_bytes
 
 
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_template_head_lookup_ignores_comment_markers_in_script_bodies(tmp_path: Path) -> None:
+    """A comment opener inside an inline script body does not hide the real </head>."""
+    _project(tmp_path)
+    (tmp_path / "inline.html").write_text(
+        '<html><head><script>const m="<!--";</script></head><body><!-- note --><div id="app"></div></body></html>\n',
+        encoding="utf-8",
+    )
+
+    output = export_static_spa(
+        tmp_path, BuildConfig(entry="src/main.ts", html_template="inline.html", precompress=False)
+    )
+
+    index = (output / "index.html").read_text(encoding="utf-8")
+    assert index.index('const m="<!--";</script>') < index.index("./vertebra-config.js") < index.index("</head>")
+
+
+_ANALYTICS_AND_ENTRY = '<script src="/analytics.js">init()</script><script type="module" src="/src/main.ts"></script>'
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+@pytest.mark.parametrize(
+    ("template", "markup", "kept", "removed"),
+    [
+        ("web/index.html", '<script type="module" src="src/main.ts"></script>', ('src="src/main.ts"',), ()),
+        ("web/index.html", '<script type="module" src="../src/main.ts"></script>', (), ('src="../src/main.ts"',)),
+        ("web/index.html", '<script type="module" src="/src/main.ts"></script>', (), ('src="/src/main.ts"',)),
+        ("index.html", "<script type='module' src='/src/main.ts'></script>", (), ("src='/src/main.ts'",)),
+        ("index.html", '<script type="module" SRC="/src/main.ts"></script>', (), ('SRC="/src/main.ts"',)),
+        ("index.html", '<script type="module" srcset="/src/main.ts"></script>', ('srcset="/src/main.ts"',), ()),
+        ("index.html", '<script type="module" x-src="/src/main.ts"></script>', ('x-src="/src/main.ts"',), ()),
+        ("index.html", '<script type="module" @src="/src/main.ts"></script>', ('@src="/src/main.ts"',), ()),
+        (
+            "index.html",
+            _ANALYTICS_AND_ENTRY,
+            ('<script src="/analytics.js">init()</script>',),
+            ('<script type="module" src="/src/main.ts"></script>',),
+        ),
+    ],
+)
+def test_static_export_template_entry_script_matching(
+    tmp_path: Path,
+    template: str,
+    markup: str,
+    kept: tuple[str, ...],
+    removed: tuple[str, ...],
+) -> None:
+    """Only a whitespace-separated, quoted src attribute naming the entry source removes its script element."""
+    frontend = tmp_path / "frontend"
+    (frontend / "src").mkdir(parents=True)
+    (frontend / "src" / "main.ts").write_text('document.body.dataset.entry = "ok";\n', encoding="utf-8")
+    template_path = frontend / template
+    template_path.parent.mkdir(parents=True, exist_ok=True)
+    template_path.write_text(
+        f'<!doctype html>\n<html>\n<head>\n<title>T</title>\n</head>\n<body>\n<div id="app"></div>\n{markup}\n</body>\n</html>\n',
+        encoding="utf-8",
+    )
+    config = BuildConfig(frontend_root="frontend", entry="src/main.ts", html_template=template, precompress=False)
+
+    output = export_static_spa(tmp_path, config)
+    index = (output / "index.html").read_text(encoding="utf-8")
+
+    for fragment in kept:
+        assert fragment in index
+    for fragment in removed:
+        assert fragment not in index
+    assert len(_ENTRY_TAG_RE.findall(index)) == 1
+
+
 @pytest.mark.parametrize(
     ("outdir", "html_template"),
     [
