@@ -182,7 +182,9 @@ Root `spec.md` section 2.6 lists every case with its task. Chapter-specific addi
 | App-level `TypeDependency` and app guard on a WebSocket route | Both apply, because the router compiles the stamped wrapper | t06 |
 | Generator dependency on a WebSocket route | Set up before the handler, torn down when the connection ends | t07 |
 | `SecurityPlugin` app with a custom `SecurityContext` provider | The plugin provider stays; the cached context still wins | t05 |
-| Connect-token context | Bypasses `identity_resolver` and `authorization_resolver` | t09 |
+| Connect-token context with a `SecurityPlugin` | Runs `identity_resolver` and `authorization_resolver`, or `security_context_provider`, before caching; rejection closes `close_codes.unauthorized` | t09 |
+| Connect-token context without a `SecurityPlugin` | Claims-derived principal | t09 |
+| Connect token presented at another route | Tokens bind to the full mounted path; mismatch closes `4403` | t09 |
 | Connect token with restrictions | `SecurityContext.restrictions` narrows `effective_authorization` | t09 |
 
 ### 2.6 Alternatives Considered

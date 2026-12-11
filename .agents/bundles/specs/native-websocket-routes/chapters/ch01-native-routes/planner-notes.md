@@ -35,7 +35,7 @@
 - `native-websocket-routes:ch01:t06`: `NativeWebSocketRouter` compiling stamped wrappers eagerly, with conflict checks. About 205 LOC.
 - `native-websocket-routes:ch01:t07`: `NativeWebSocketApp` and close mapping. About 230 LOC.
 - `native-websocket-routes:ch01:t08`: Origin policy with default-port normalization and trusted forwarded proto and host. About 175 LOC.
-- `native-websocket-routes:ch01:t09`: Connect tokens, accept-then-close failures, `from_jwt` principal, restrictions, fingerprint, `SecurityPlugin` 401 test. About 230 LOC.
+- `native-websocket-routes:ch01:t09`: Connect tokens bound to the full mounted path, accept-then-close failures, `from_jwt` principal re-resolved through the `SecurityPlugin` identity hooks, restrictions, fingerprint, `SecurityPlugin` 401 test. About 300 LOC.
 - `native-websocket-routes:ch01:t10`: Bridge resolves native routes before mounts and the WSGI block, and drains native sessions. About 110 LOC.
 - `native-websocket-routes:ch01:t11`: Worker builds the router after lifespans, `websocket` startup phase with lifespan unwind, nested probe. About 170 LOC.
 - `native-websocket-routes:ch01:t12`: Defensive reserved-ID split for multi-request batches. About 70 LOC.

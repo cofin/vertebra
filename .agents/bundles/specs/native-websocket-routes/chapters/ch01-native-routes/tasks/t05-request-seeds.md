@@ -88,7 +88,7 @@ Fix the injection gap: a bare `socket: WebSocket` parameter falls through `_matc
 | No `SecurityPlugin`, `principal: Principal` | Token principal or anonymous |
 | HTTP routes without these annotations | Plans unchanged |
 
-Connect-token contexts are built by ch01:t09 and do not pass through `SecurityConfig.identity_resolver` or `authorization_resolver`.
+Connect-token contexts are built by ch01:t09. With a `SecurityPlugin` plan they pass through its `identity_resolver` and `authorization_resolver`, or its `security_context_provider`, before they are cached.
 
 ## Public-Seam Test Blueprint
 

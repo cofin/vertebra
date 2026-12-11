@@ -148,7 +148,7 @@ Objectives:
 - **R2**: WebSocket routes live in `Vertebra.websocket_routes`, never in `handler_index`, `_handlers`, or `routes`. `Route(method="WEBSOCKET"|"WS")` keeps working without options.
 - **R3**: Handlers receive `WebSocket` and `WebSocketConnectAuthorization` by bare annotation, plus typed path, query, header, and cookie params and DI providers. App, router, controller, and route guards run before the handler.
 - **R4**: Origin policy follows section 2.5.
-- **R5**: Under `ws_security`, a consumed connect token seeds `SecurityContext` before guards run. The principal matches `Principal.from_jwt`.
+- **R5**: Under `ws_security`, a consumed connect token seeds `SecurityContext` before guards run. The principal matches `Principal.from_jwt` and, with a `SecurityPlugin`, passes through its identity and authorization hooks. Tokens bind to the route's full mounted path.
 - **R6**: `SecurityPlugin` policies apply to WebSocket handshakes, through `receive_route`.
 - **R7**: The worker and the test client both call `NativeWebSocketRouter.from_app(root).match(path)` before mount resolution, so a native route beats any covering mount.
 - **R8**: A native route under an ingress-served LiveState prefix or `/__vertebra/ws/` fails at registration or startup.
@@ -347,7 +347,8 @@ Host and port comparison never compares the raw scheme:
 | --- | --- |
 | Denial style | Hybrid (section 2.4): HTTP status for origin and guards, accept-then-close for connect tokens |
 | Default origin policy | Section 2.5 |
-| Connect token and `SecurityPlugin` | A consumed token satisfies `required()` and feeds `requires_*` guards, with the principal built like `Principal.from_jwt`, restrictions mapped, and the plan's `policy_fingerprint` passed |
+| Connect token and `SecurityPlugin` | A consumed token satisfies `required()` and feeds `requires_*` guards. The principal is built like `Principal.from_jwt`, then passes through the plugin's `identity_resolver` and `authorization_resolver`, or its `security_context_provider`, before it is cached; a rejection closes with `close_codes.unauthorized`. Restrictions are mapped and the plan's `policy_fingerprint` is passed |
+| Connect-token route name | The full mounted path (mount prefix joined with the route template), unique across the application tree; `NativeWebSocketRouter.from_app` rejects duplicates |
 | `refresh_interval` and `snapshot_refresher` | Fail at registration on native routes |
 | HTTP hooks | `middleware`, `exception_handlers`, `before_send`, and `after_exception` do not apply; docs say so |
 | Ingress fidelity | Python port pinned by shared vectors, plus one behaviour-preserving Rust extraction |
