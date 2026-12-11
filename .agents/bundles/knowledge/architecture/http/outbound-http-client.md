@@ -9,9 +9,11 @@ tags:
   - providers
   - rust
 generated:
-  by: flow/0.35.0
-  at: "2026-11-29T06:00:00Z"
-verified: []
+  by: flow/0.39.0
+  at: "2026-12-11T18:54:05Z"
+verified:
+  - by: agent:flow-learn
+    at: "2026-12-11T18:54:05Z"
 sources:
   - id: core-client
     resource: repo:src/rs/vertebra-core/src/outbound/client.rs::OutboundClient
@@ -32,9 +34,9 @@ sources:
 # Native Outbound HTTP Client and Provider Streams
 
 <!-- truth: start -->
-- `vertebra._vertebra` exposes `AsyncHttpClient`, `SyncHttpClient`, `HttpResponse`, `HttpResponseStream`, `AWSSigV4`, `ProviderStream`, `ProviderDeltaBatch`, `ProviderStreamSummary`, and `ProviderToolCall`; `vertebra.utils.http_client` re-exports them with the `AsyncHttpRequester` and `SyncHttpRequester` protocols.
+- `vertebra._vertebra` exposes `AsyncHttpClient`, `SyncHttpClient`, `HttpResponse`, `HttpResponseStream`, `AWSSigV4`, `ProviderStream`, `ProviderDeltaBatch`, `ProviderStreamSummary`, and `ProviderToolCall`; `vertebra.utils.http_client` re-exports them with the HTTP exception types and the `AsyncHttpRequester` and `SyncHttpRequester` protocols.
 - GIL-free code lives in `vertebra_core::outbound` behind the `outbound-http` feature; PyO3 classes live in `vertebra-py`.
-- Every model adapter runs on one provider stream per request and implements `BatchedModelProvider.stream_chat_batches`.
+- Every model adapter in `vertebra.agent.providers` runs on one provider stream per request and implements `BatchedModelProvider.stream_chat_batches`.
 - Pool exhaustion raises `HttpPoolTimeoutError`, which is neither `TimeoutError` nor `ConnectionError`, so `AgentRuntime` does not retry it.
 <!-- truth: end -->
 
@@ -42,7 +44,7 @@ sources:
 
 | Layer | Path | Holds |
 | --- | --- | --- |
-| Client | `vertebra-core/src/outbound/client.rs` | One `reqwest::Client` (HTTP/2, rustls, keep-alive), a `Semaphore` of in-flight permits, timeouts, redirect policy, address policy, `BodyChunks` prefetch reader [^core-client] |
+| Client | `vertebra-core/src/outbound/client.rs`, `outbound/resolve.rs` | One `reqwest::Client` (HTTP/2, rustls, keep-alive), a `Semaphore` of in-flight permits, timeouts, redirect policy, address policy and its DNS resolver, `BodyChunks` prefetch reader [^core-client] |
 | Framing | `outbound/lines.rs`, `outbound/eventstream.rs` | Incremental WHATWG line splitter, SSE decoder, AWS event-stream decoder with CRC checks |
 | Signing | `sigv4.rs`, `util.rs`, `outbound/sigv4.rs` | Shared ungated SigV4 primitives (`sigv4.rs`), HMAC/SHA-256/clock helpers (`util.rs`), and the `outbound-http` SigV4 header signer (`outbound/sigv4.rs`); `vertebra-storage` delegates to them |
 | Provider streams | `outbound/provider/` | Driver, queue, and seven dialect state machines [^core-provider] |
@@ -55,7 +57,7 @@ Both Rust layers ship in the `vertebra-core` wheel, which already links `reqwest
 
 - `request` and `stream` spawn one Tokio task through `async_bridge::spawn_rust_db_task`; the result resolves on the caller's loop. Clients hold only `Arc<OutboundClient>`, so one client serves any number of loops and free-threaded threads.
 - `ProviderStream.next_batch`, `HttpResponseStream.next_chunk`, and `next_events` return a ready awaitable when data is queued and spawn one waiter otherwise. A second concurrent await raises `RuntimeError`.
-- The provider reader locks the queue once per network chunk. Python receives every delta that arrived since the last wake as one `ProviderDeltaBatch`, then one `ProviderStreamSummary`.
+- The provider reader publishes decoded deltas to the queue once per network chunk. Python receives every delta queued since the last wake as one `ProviderDeltaBatch`; the final batch carries the `ProviderStreamSummary` in `summary`.
 - `SyncHttpClient.request` blocks on the shared runtime with the GIL released.
 
 ## Bounds
@@ -70,7 +72,7 @@ Both Rust layers ship in the `vertebra-core` wheel, which already links `reqwest
 | `max_frame_bytes` | 16 MiB per line, SSE event, or event-stream message |
 | `max_buffered_bytes` | 1 MiB of undrained delta text before the reader pauses |
 
-`address_policy` filters literal-IP hosts, resolved addresses, and redirect targets at connect time: `"any"` (default) allows every address, `"public"` allows only globally routable ones, and `"private"` also allows private and loopback addresses but refuses link-local (such as `169.254.169.254`), multicast, unspecified, and broadcast. Under `"public"` and `"private"` the client ignores `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` even with `trust_env`, because a proxy would resolve the target outside the policy. `close()` on a stream aborts the reader, drops the response, and releases its permit; dropping the object does the same.
+`address_policy` checks literal-IP request and redirect hosts before each send and every address the DNS resolver returns: `"any"` (default) allows every address, `"public"` allows only globally routable ones, and `"private"` also allows private, loopback, and unique-local addresses but refuses link-local (such as `169.254.169.254` and `fe80::/10`), multicast, unspecified, and broadcast. Under `"public"` and `"private"` the client ignores `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` even with `trust_env`, because a proxy would resolve the target outside the policy. `close()` on a stream aborts the reader, drops the response, and releases its permit; dropping the object does the same.
 
 ## Dialects
 
@@ -91,12 +93,12 @@ Text deltas keep upstream fragment boundaries. Tool-call arguments are joined in
 | Condition | Python exception |
 | --- | --- |
 | Non-2xx provider status, or a mapped provider error event | `ProviderHttpError(status)` |
-| Protocol violation or frame bound exceeded | `ProviderStreamError` |
-| DNS, connect, TLS, reset | `HttpConnectError` (`ConnectionError`) |
+| Provider protocol violation or frame bound exceeded | `ProviderStreamError` |
+| DNS, connect, TLS, reset, refused redirect, or body decode failure | `HttpConnectError` (`ConnectionError`) |
 | Connect, read, or total timeout | `HttpTimeoutError` (`TimeoutError`) |
 | No permit within `pool_timeout_s` | `HttpPoolTimeoutError` |
-| Address rejected by policy | `HttpAddressDeniedError` |
-| Buffered body over the limit | `HttpResponseTooLargeError` |
+| Address rejected by policy | `HttpAddressDeniedError` (`ValueError`) |
+| Buffered body over the limit | `HttpResponseTooLargeError` (`ValueError`) |
 | Closed client or stream | `HttpClientError` |
 
 [^core-client]: [`client.rs`](../../../../../src/rs/vertebra-core/src/outbound/client.rs)

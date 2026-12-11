@@ -8,6 +8,7 @@ import inspect
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -443,6 +444,15 @@ class LiveStateRoom:
     Custom ``viewer_key`` functions must encode every authorization attribute (such as tenant,
     roles, scopes, capabilities, or claims) that ``project_snapshot`` or ``project_delta``
     depends on, so sessions with distinct visibility never share a viewer channel bucket.
+
+    ``project_delta`` must treat its input frame as read-only and return a new ``StateDeltaFrame``
+    with a new value to redact. Returning the input frame means "send unchanged" and delivers the
+    canonical encoding made before projection. When a group's projection returns the input frame,
+    the room re-encodes that frame once; if the bytes differ or encoding fails, the projector
+    edited it in place, so the room withholds the frame from every viewer group and fails the
+    caller's reply. The edit has still changed the shared state. A frame returned from
+    ``project_delta``, and its value, must not be mutated afterwards; returning one object for
+    several groups sends them identical bytes.
     """
 
     __slots__ = (
@@ -450,6 +460,7 @@ class LiveStateRoom:
         "_project_delta",
         "_project_snapshot",
         "_publish_fn",
+        "_sequence",
         "_viewer_key",
         "_viewer_lock",
         "_viewers",
@@ -466,12 +477,24 @@ class LiveStateRoom:
         project_snapshot: SnapshotProjector | None = None,
         project_delta: DeltaProjector | None = None,
         viewer_key: ViewerKeyFn | None = None,
+        max_history_size: int = 1024,
     ) -> None:
-        """Initialize live state room for channel and backing state instance."""
+        """Initialize live state room for channel and backing state instance.
+
+        Args:
+            channel: Pub/sub channel the room broadcasts on.
+            state: Backing ``LiveState`` instance.
+            publish_fn: Optional async callback that publishes encoded frames to a channel.
+            project_snapshot: Optional per-viewer snapshot projector.
+            project_delta: Optional per-viewer delta projector.
+            viewer_key: Optional function grouping principals into visibility groups.
+            max_history_size: Maximum number of recent canonical frames kept for ``replay_since``.
+        """
         self.channel = channel
         self.state = state
         self._publish_fn = publish_fn
-        self._history: list[bytes] = []
+        self._history: deque[bytes] = deque(maxlen=max_history_size)
+        self._sequence = 0
         self._project_snapshot = project_snapshot
         self._project_delta = project_delta
         self._viewer_key = viewer_key
@@ -502,8 +525,18 @@ class LiveStateRoom:
 
     @property
     def published_frames(self) -> list[bytes]:
-        """Shallow copy of encoded MessagePack delta frames broadcast to the room."""
+        """Retained canonical MessagePack delta frames, oldest first, at most ``max_history_size``."""
         return list(self._history)
+
+    @property
+    def history_sequence(self) -> int:
+        """Sequence number of the latest canonical frame, counting every frame the room has recorded."""
+        return self._sequence
+
+    @property
+    def max_history_size(self) -> int:
+        """Maximum number of canonical frames retained for ``replay_since``."""
+        return self._history.maxlen or 0
 
     def resolve_viewer_key(self, principal: Principal | None = None) -> str:
         """Resolve and validate the visibility-group key for a viewer principal.
@@ -590,6 +623,35 @@ class LiveStateRoom:
             value=projected,
         ).encode()
 
+    def replay_since(self, last_sequence: int, principal: Principal | None = None) -> list[tuple[int, bytes]]:
+        """Return the frames a viewer missed after ``last_sequence``, projected for ``principal``.
+
+        A resume older than the retained window, or ahead of ``history_sequence``, gets one
+        ``SYNC_RESPONSE`` snapshot tagged with ``history_sequence`` instead, so the viewer never
+        skips a frame. Frames the projection suppresses are left out without renumbering the rest.
+
+        Args:
+            last_sequence: Sequence number of the last frame the viewer applied.
+            principal: Viewer principal used for projection.
+
+        Returns:
+            ``(sequence, frame)`` pairs in order, or a single ``(history_sequence, snapshot)`` pair.
+        """
+        missing = self._sequence - last_sequence
+        if missing < 0 or missing > len(self._history):
+            return [(self._sequence, self.encode_sync_response(principal=principal))]
+        if missing == 0:
+            return []
+        frames = enumerate(list(self._history)[-missing:], start=self._sequence - missing + 1)
+        if not self.is_projected:
+            return list(frames)
+        replayed: list[tuple[int, bytes]] = []
+        for sequence, raw in frames:
+            encoded = self._encode_for_caller(StateDeltaFrame.decode(raw), raw, principal)
+            if encoded is not None:
+                replayed.append((sequence, encoded))
+        return replayed
+
     def project_frame(
         self,
         frame: StateDeltaFrame,
@@ -602,9 +664,24 @@ class LiveStateRoom:
 
     async def _publish_projected_frames(
         self,
-        frames: list[StateDeltaFrame],
+        frames: list[tuple[StateDeltaFrame, bytes]],
         publish_fn: Callable[[str, bytes], Awaitable[None]],
+        *,
+        raise_projection_errors: bool,
     ) -> None:
+        """Project, encode once per distinct projected frame, and publish to each viewer channel.
+
+        Args:
+            frames: Canonical frames paired with their canonical encodings.
+            publish_fn: Callback that publishes encoded bytes to a viewer channel.
+            raise_projection_errors: Whether to raise the first projector error after publishing.
+                A frame whose projector edited it in place counts as a projector error and is
+                withheld from every viewer channel.
+
+        Raises:
+            Exception: The first projector error when ``raise_projection_errors`` is set, otherwise
+                the first publisher error.
+        """
         if self._viewers is None or self._viewer_lock is None:
             return
         with self._viewer_lock:
@@ -612,45 +689,101 @@ class LiveStateRoom:
         if not viewers:
             return
         deliveries: list[tuple[str, bytes]] = []
-        for frame in frames:
+        projection_error: Exception | None = None
+        for frame, canonical in frames:
+            memo: dict[int, tuple[StateDeltaFrame, bytes]] = {id(frame): (frame, canonical)}
+            frame_deliveries: list[tuple[str, bytes]] = []
+            reuses_canonical = False
             for vkey, bucket in viewers:
-                projected = self.project_frame(frame, bucket.principal)
-                if projected is None:
+                topic = f"{self.channel}#{vkey}"
+                try:
+                    projected = self.project_frame(frame, bucket.principal)
+                    if projected is None:
+                        continue
+                    entry = memo.get(id(projected))
+                    if entry is not None:
+                        encoded = entry[1]
+                        reuses_canonical = reuses_canonical or projected is frame
+                    else:
+                        encoded = projected.encode()
+                        memo[id(projected)] = (projected, encoded)
+                except Exception as exc:
+                    _logger.exception("LiveStateRoom projection failed for viewer channel %r", topic)
+                    if projection_error is None:
+                        projection_error = exc
                     continue
-                deliveries.append((f"{self.channel}#{vkey}", projected.encode()))
-        first_error: Exception | None = None
+                frame_deliveries.append((topic, encoded))
+            if reuses_canonical and self._project_delta is not None and _encoding_changed(frame, canonical):
+                _logger.error(_MUTATED_FRAME_LOG, self.channel)
+                if projection_error is None:
+                    projection_error = RuntimeError(_MUTATED_FRAME_MSG)
+                continue
+            deliveries.extend(frame_deliveries)
+        publish_error: Exception | None = None
         for channel_topic, encoded in deliveries:
             try:
                 await publish_fn(channel_topic, encoded)
             except Exception as exc:
                 _logger.exception("LiveStateRoom publish failed for viewer channel %r", channel_topic)
-                if first_error is None:
-                    first_error = exc
-        if first_error is not None:
-            raise first_error
+                if publish_error is None:
+                    publish_error = exc
+        if raise_projection_errors and projection_error is not None:
+            raise projection_error
+        if publish_error is not None:
+            raise publish_error
+
+    def _encode_for_caller(
+        self,
+        frame: StateDeltaFrame,
+        canonical: bytes,
+        principal: Principal | None,
+    ) -> bytes | None:
+        """Encode the caller's projection of a frame, reusing the canonical bytes when unchanged.
+
+        Returns:
+            The caller's encoded frame, or ``None`` when the projection suppresses it.
+
+        Raises:
+            RuntimeError: When the projector returned the input frame after editing it in place.
+        """
+        projected = self.project_frame(frame, principal)
+        if projected is None:
+            return None
+        if projected is not frame:
+            return projected.encode()
+        if self._project_delta is not None and _encoding_changed(frame, canonical):
+            raise RuntimeError(_MUTATED_FRAME_MSG)
+        return canonical
 
     async def broadcast_pending(
         self,
         *,
         publish_fn: Callable[[str, bytes], Awaitable[None]] | None = None,
     ) -> list[bytes]:
-        """Drain pending mutations from state and broadcast them to channel or attached viewer channels."""
+        """Drain pending mutations from state and broadcast them to channel or attached viewer channels.
+
+        Returns:
+            Canonical encoded frames, in drain order.
+
+        Raises:
+            Exception: The first projector or publisher error, raised after every other
+                viewer channel receives its frames.
+        """
         effective_publish_fn = publish_fn if publish_fn is not None else self._publish_fn
         if not self.is_projected:
             frames = self.state.drain_encoded_deltas()
             for payload in frames:
                 self._history.append(payload)
+                self._sequence += 1
                 if effective_publish_fn is not None:
                     await effective_publish_fn(self.channel, payload)
             return frames
-        drained = self.state.drain_deltas()
-        canonical: list[bytes] = []
-        for frame in drained:
-            payload = frame.encode()
-            canonical.append(payload)
-            self._history.append(payload)
-        if drained and effective_publish_fn is not None:
-            await self._publish_projected_frames(drained, effective_publish_fn)
+        pairs = [(frame, frame.encode()) for frame in self.state.drain_deltas()]
+        canonical = [payload for _, payload in pairs]
+        self._history.extend(canonical)
+        self._sequence += len(canonical)
+        if pairs and effective_publish_fn is not None:
+            await self._publish_projected_frames(pairs, effective_publish_fn, raise_projection_errors=True)
         return canonical
 
     async def handle_client_frame(
@@ -660,7 +793,15 @@ class LiveStateRoom:
         principal: Principal | None = None,
         publish_fn: Callable[[str, bytes], Awaitable[None]] | None = None,
     ) -> list[bytes]:
-        """Process an incoming client delta or action frame and return outbound response frames."""
+        """Process an incoming client delta or action frame and return outbound response frames.
+
+        Projector errors for other viewer groups are logged and never raised here.
+
+        Raises:
+            ValueError: When the frame is malformed.
+            RuntimeError: When a projector edited a frame in place that the caller would receive.
+            Exception: The first publisher error, or an error from the caller's own projection.
+        """
         effective_publish_fn = publish_fn if publish_fn is not None else self._publish_fn
         frame = StateDeltaFrame.decode(raw_bytes)
         if frame.opcode == StateOpcode.SYNC_REQUEST:
@@ -671,32 +812,47 @@ class LiveStateRoom:
                 outbound = await self.broadcast_pending(publish_fn=effective_publish_fn)
                 outbound.append(result_frame.encode())
                 return outbound
-            drained = self.state.drain_deltas()
-            for delta in drained:
-                self._history.append(delta.encode())
-            if drained and effective_publish_fn is not None:
-                await self._publish_projected_frames(drained, effective_publish_fn)
+            pairs = [(delta, delta.encode()) for delta in self.state.drain_deltas()]
+            self._history.extend(payload for _, payload in pairs)
+            self._sequence += len(pairs)
+            if pairs and effective_publish_fn is not None:
+                await self._publish_projected_frames(pairs, effective_publish_fn, raise_projection_errors=False)
             caller_outbound: list[bytes] = []
-            for delta in drained:
-                projected = self.project_frame(delta, principal)
-                if projected is not None:
-                    caller_outbound.append(projected.encode())
+            for delta, payload in pairs:
+                caller_frame = self._encode_for_caller(delta, payload, principal)
+                if caller_frame is not None:
+                    caller_outbound.append(caller_frame)
             caller_outbound.append(result_frame.encode())
             return caller_outbound
         if self.state.apply_delta(frame):
             encoded = frame.encode()
             self._history.append(encoded)
+            self._sequence += 1
             if not self.is_projected:
                 if effective_publish_fn is not None:
                     await effective_publish_fn(self.channel, encoded)
                 return [encoded]
             if effective_publish_fn is not None:
-                await self._publish_projected_frames([frame], effective_publish_fn)
-            caller_projected = self.project_frame(frame, principal)
-            if caller_projected is None:
-                return []
-            return [caller_projected.encode()]
+                await self._publish_projected_frames(
+                    [(frame, encoded)], effective_publish_fn, raise_projection_errors=False
+                )
+            caller_frame = self._encode_for_caller(frame, encoded, principal)
+            return [] if caller_frame is None else [caller_frame]
         return []
+
+
+_MUTATED_FRAME_MSG = "project_delta edited a delta frame in place; the frame is withheld"
+_MUTATED_FRAME_LOG = (
+    "LiveStateRoom project_delta edited a delta frame in place on room %r; withholding it from every viewer channel"
+)
+
+
+def _encoding_changed(frame: StateDeltaFrame, canonical: bytes) -> bool:
+    try:
+        return frame.encode() != canonical
+    except Exception:
+        _logger.exception("LiveStateRoom could not re-encode a delta frame that project_delta returned unchanged")
+        return True
 
 
 _FNV64_OFFSET = 0xCBF29CE484222325

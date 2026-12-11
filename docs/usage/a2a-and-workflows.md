@@ -170,7 +170,7 @@ and closes the client the dispatcher built. `A2AService.aclose` closes a dispatc
 
 ## Browser WebMCP & Protocol Bridges
 
-- **Browser WebMCP**: Use `@vertebra/client/webmcp` to register client-side tools on `document.modelContext` (falling back to `navigator.modelContext`) via `registerWebMCPTools`. Mark server tools with `@mcp_tool(webmcp=True)` to publish them in `/.well-known/webmcp.json`, including confirmation hints when `requires_confirmation=True`.
+- **Browser WebMCP**: Use `@vertebra/client/webmcp` to register client-side tools on `document.modelContext` (falling back to `navigator.modelContext`) via `registerWebMCPTools`. Mark server tools with `@mcp_tool(webmcp=True)` to publish them in `/.well-known/webmcp.json`, including confirmation hints when `requires_confirmation=True`. The manifest also advertises the route the browser uses to approve or reject a confirmation challenge: `AgentPlugin` sets it to `{agent_base_path}/confirmations/{token}`, and `MCPConfig(webmcp=WebMCPConfig(confirmation_endpoint="/assist/confirmations/{token}"))` overrides it. The browser accepts a manifest-advertised route only on the manifest's own origin.
 - **Protocol bridges**: Expose any `Agent` or `AgentGroup` directly as an A2A service or MCP server with `agent_to_a2a` and `agent_to_mcp`, import MCP tools onto an agent with `mcp_to_tools` or `discover_mcp_tools`, or bridge remote A2A cards with `a2a_card_to_mcp_tools` (`dialect="0.3"` for 0.3 endpoints):
 
 ```python

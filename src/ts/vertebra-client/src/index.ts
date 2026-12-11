@@ -184,6 +184,7 @@ export {
   registerWebMCPTools,
   type WebMCPConfirmationApprover,
   type WebMCPConfirmationDecisionContext,
+  WebMCPConfirmationDeclinedError,
   type WebMCPConfirmationHandler,
   type WebMCPConfirmationMode,
   type WebMCPConfirmationRequest,
