@@ -1460,19 +1460,22 @@ fn resolve_live(
 }
 
 fn is_windows_reserved_device_name(segment: &str) -> bool {
+    const NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
     let base = segment
         .split('.')
         .next()
         .unwrap_or(segment)
         .trim_end_matches(' ');
-    base.eq_ignore_ascii_case("CON")
-        || base.eq_ignore_ascii_case("PRN")
-        || base.eq_ignore_ascii_case("AUX")
-        || base.eq_ignore_ascii_case("NUL")
-        || matches!(
-            base.as_bytes(),
-            [b'C' | b'c', b'O' | b'o', b'M' | b'm', b'1'..=b'9']
-                | [b'L' | b'l', b'P' | b'p', b'T' | b't', b'1'..=b'9']
+    if NAMES.iter().any(|name| base.eq_ignore_ascii_case(name)) {
+        return true;
+    }
+    let (Some(prefix), Some(digit)) = (base.get(..3), base.get(3..)) else {
+        return false;
+    };
+    (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+        && matches!(
+            digit,
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"
         )
 }
 
@@ -2471,6 +2474,39 @@ mod tests {
                 .collect();
             actual.sort();
             assert_eq!(actual, expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn protected_build_metadata_blocks_windows_device_names() {
+        for blocked in [
+            "CON",
+            "assets/nul.txt",
+            "com1.js",
+            "LPT9",
+            "aux ",
+            "COM\u{b9}.js",
+            "lpt\u{b2}",
+            "LPT\u{b3}.txt",
+            "CONIN$",
+            "conout$.log",
+        ] {
+            assert!(
+                is_protected_build_metadata(blocked),
+                "expected blocked: {blocked}"
+            );
+        }
+        for allowed in [
+            "com0.js",
+            "com10.js",
+            "console.js",
+            "com\u{2074}.js",
+            "conin.js",
+        ] {
+            assert!(
+                !is_protected_build_metadata(allowed),
+                "expected allowed: {allowed}"
+            );
         }
     }
 
