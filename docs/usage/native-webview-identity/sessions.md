@@ -100,7 +100,9 @@ from vertebra.framework.security import (
     public,
 )
 
-signing_key = os.environ.get("JWT_SIGNING_KEY", "dev-only-jwt-signing-key-32-bytes").encode()
+signing_key = os.environ.get(
+    "JWT_SIGNING_KEY", "dev-only-jwt-signing-key-32-bytes"
+).encode()
 issuer = "https://auth.example.com"
 audience = "example-api"
 epoch_store = MemorySecurityEpochStore()
@@ -131,7 +133,9 @@ app = Vertebra(
     plugins=[
         SecurityPlugin(
             SecurityConfig(
-                csrf=CsrfConfig(secret=os.environ.get("CSRF_SECRET", "dev-only-csrf-secret")),
+                csrf=CsrfConfig(
+                    secret=os.environ.get("CSRF_SECRET", "dev-only-csrf-secret")
+                ),
                 token_cookies=token_cookies,
                 revocation_store=revocation_store,
                 epoch_store=epoch_store,
