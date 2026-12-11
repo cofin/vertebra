@@ -45,8 +45,17 @@ root_id = "app"
 html_template = "index.html"
 ```
 
-Relative `entry`, `[[tool.vertebra.entries]]`, and `html_template` paths resolve
-within `frontend_root` (falling back to project-root paths when already prefixed).
+Each configured path resolves from one of two bases:
+
+| Base | Keys | Rule |
+| --- | --- | --- |
+| Frontend-first | `entry`, `[[tool.vertebra.entries]].src`, `html_template`, `[tool.vertebra.tauri].public_dir` | Resolves under `frontend_root`. When that path is missing, a project-prefixed path such as `frontend/src/main.tsx` is used if it exists. Absolute paths, `..` segments, backslashes, and symbolic links are rejected. |
+| Frontend-first | `[tool.vertebra.js].tsconfig` | Uses the same lookup order and also accepts an absolute path. |
+| Project root | `outdir`, `codegen_output`, `[tool.vertebra.tauri].conf_path`, `[tool.vertebra.tauri].frontend_dist` | Resolves from the directory that contains `pyproject.toml`. |
+
+Static and Tauri builds resolve npm packages from `<frontend_root>/node_modules`
+for every source file, including generated code under `.vertebra/generated` and
+shared modules elsewhere in the project, without setting `NODE_PATH`.
 
 Static SPA exports (`vtb js build --target static`) generate `index.html` using:
 
