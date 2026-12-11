@@ -534,6 +534,49 @@ def test_rebind_registry_preserves_cache_and_teardowns_and_rejects_divergence() 
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("async_close", [False, True])
+async def test_reopen_closed_root_context_builds_fresh_instances_and_keeps_seeds(async_close: bool) -> None:
+    """Verify reopen() lets a closed root context serve child scopes again with fresh app instances and kept seeds."""
+    events: list[str] = []
+    calls = 0
+
+    def make_config() -> Generator[AppConfig, None, None]:
+        nonlocal calls
+        calls += 1
+        label = f"A-{calls}"
+        events.append(f"enter:{label}")
+        try:
+            yield AppConfig(label)
+        finally:
+            events.append(f"exit:{label}")
+
+    registry = DIRegistry(
+        [Provider(make_config, scope="app"), Provider(lambda: "req", key="req_value", scope="request")]
+    ).freeze()
+    app_ctx = DIContext(registry, "app", seeds={"tenant": "acme"})
+    app_ctx.reopen()
+    assert app_ctx.solve_sync(AppConfig).label == "A-1"
+
+    for expected in ("A-1", "A-2", "A-3"):
+        if expected != "A-1":
+            app_ctx.reopen()
+            assert not app_ctx.closed
+        with DIContext(registry, "request", parent=app_ctx) as req_ctx:
+            assert req_ctx.solve_sync(AppConfig).label == expected
+            assert req_ctx.solve_sync("req_value") == "req"
+        assert app_ctx.seeds["tenant"] == "acme"
+        if async_close:
+            await app_ctx.aclose()
+        else:
+            app_ctx.close()
+        assert app_ctx.closed
+        with pytest.raises(DIContextClosedError):
+            DIContext(registry, "request", parent=app_ctx)
+
+    assert events == ["enter:A-1", "exit:A-1", "enter:A-2", "exit:A-2", "enter:A-3", "exit:A-3"]
+
+
+@pytest.mark.anyio
 async def test_solve_sync_rejects_async_subgraph_and_sync_close_rejects_async_gen() -> None:
     """Verify solve_sync rejects direct or transitive async subgraphs and sync close rejects async generators."""
 
