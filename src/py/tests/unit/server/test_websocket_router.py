@@ -15,7 +15,7 @@ from vertebra.framework._websocket import WEBSOCKET_STATE_KEY, WebSocket
 from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
 from vertebra.framework.security import SecurityContext
-from vertebra.server._native_websocket import NativeWebSocketRouter
+from vertebra.server._websocket_routes import WebSocketRouter
 from vertebra.typing import ImproperConfigurationError
 
 
@@ -35,13 +35,13 @@ def test_from_app_compiles_servable_routes_only() -> None:
 
     app.register(Route(method="WS", path="/legacy", handler=legacy))
 
-    assert not NativeWebSocketRouter.from_app(app)
+    assert not WebSocketRouter.from_app(app)
 
     @app.websocket("/rooms/{room_id:int}")
     async def room(socket: WebSocket, room_id: int) -> None:
         return None
 
-    router = NativeWebSocketRouter.from_app(app)
+    router = WebSocketRouter.from_app(app)
     matched = router.match("/rooms/12")
 
     assert router
@@ -63,7 +63,7 @@ def test_static_segments_beat_params() -> None:
     async def lobby(socket: WebSocket) -> None:
         return None
 
-    router = NativeWebSocketRouter.from_app(app)
+    router = WebSocketRouter.from_app(app)
     lobby_match = router.match("/rooms/lobby")
     named_match = router.match("/rooms/kitchen")
 
@@ -81,7 +81,7 @@ def test_typed_param_mismatch_is_not_a_match(path: str) -> None:
     async def room(socket: WebSocket, room_id: int) -> None:
         return None
 
-    assert NativeWebSocketRouter.from_app(app).match(path) is None
+    assert WebSocketRouter.from_app(app).match(path) is None
 
 
 def test_nested_vertebra_route_root_path() -> None:
@@ -93,7 +93,7 @@ def test_nested_vertebra_route_root_path() -> None:
 
     root = Vertebra()
     root.mount("/api", api)
-    matched = NativeWebSocketRouter.from_app(root).match("/api/chat")
+    matched = WebSocketRouter.from_app(root).match("/api/chat")
 
     assert matched is not None
     assert (matched.root_path, matched.path, matched.app) == ("/api", "/chat", api)
@@ -124,7 +124,7 @@ def test_ingress_live_state_prefix_conflict_raises() -> None:
         return None
 
     with pytest.raises(ImproperConfigurationError, match="LiveState prefix '/live'"):
-        NativeWebSocketRouter.from_app(app)
+        WebSocketRouter.from_app(app)
 
 
 def test_duplicate_full_path_across_apps_raises() -> None:
@@ -143,7 +143,7 @@ def test_duplicate_full_path_across_apps_raises() -> None:
     root.mount("/api", api)
 
     with pytest.raises(ImproperConfigurationError, match="more than one application"):
-        NativeWebSocketRouter.from_app(root)
+        WebSocketRouter.from_app(root)
 
 
 class _Unresolvable:
@@ -158,7 +158,7 @@ def test_compile_error_raises_at_construction() -> None:
         return None
 
     with pytest.raises(ImproperConfigurationError, match="'/broken' failed to compile"):
-        NativeWebSocketRouter.from_app(app)
+        WebSocketRouter.from_app(app)
 
 
 class _Greeting:
@@ -166,7 +166,7 @@ class _Greeting:
         self.text = text
 
 
-def _invoke(router: NativeWebSocketRouter, path: str, route_path: str) -> Any:
+def _invoke(router: WebSocketRouter, path: str, route_path: str) -> Any:
     matched = router.match(path)
     assert matched is not None
     request = Request.from_parts("GET", path, handler_id=handler_id("WEBSOCKET", route_path))
@@ -204,7 +204,7 @@ def test_app_dependency_and_app_guard_reach_websocket_handler() -> None:
     async def greet(socket: WebSocket, greeting: TypeDependency[_Greeting]) -> None:
         seen.append(greeting.text)
 
-    router = NativeWebSocketRouter.from_app(app)
+    router = WebSocketRouter.from_app(app)
     _invoke(router, "/greet", "/greet")
     blocked[0] = True
     with pytest.raises(PermissionDeniedException):

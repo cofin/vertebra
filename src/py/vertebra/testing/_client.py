@@ -43,7 +43,6 @@ from vertebra.server._exception_policy import (
 )
 from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server._handler_spec import HandlerSpec, compile_handler_table
-from vertebra.server._native_websocket import NativeWebSocketApp, NativeWebSocketRouter
 from vertebra.server._offload import is_rust_offload_active
 from vertebra.server._responses import (
     _RAW_BUFFER_TYPES,
@@ -62,6 +61,7 @@ from vertebra.server._responses import (
     _to_str_header_pairs,
 )
 from vertebra.server._rsgi._websocket import RsgiWebSocketApp
+from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
 from vertebra.server.worker import _build_exception_context
 from vertebra.testing._mounts import (
     CompiledTestMount,
@@ -180,7 +180,7 @@ class _BaseTestClient:
         self._app_middleware_pipeline: NextHandler | None
         self._router: TestRouter
         self._table_signature: tuple[int, int, int, bool]
-        self._websocket_router: NativeWebSocketRouter | None = None
+        self._websocket_router: WebSocketRouter | None = None
         self._websocket_route_count: int = -1
         self._compile_tables()
 
@@ -270,7 +270,7 @@ class _BaseTestClient:
         if current_signature != self._table_signature:
             self._compile_tables()
 
-    def _refresh_websocket_router(self) -> NativeWebSocketRouter:
+    def _refresh_websocket_router(self) -> WebSocketRouter:
         """Build the native WebSocket router, again whenever the WebSocket route count changes.
 
         Raises:
@@ -279,7 +279,7 @@ class _BaseTestClient:
         route_count = len(self._app.websocket_routes)
         router = self._websocket_router
         if router is None or route_count != self._websocket_route_count:
-            router = NativeWebSocketRouter.from_app(self._app)
+            router = WebSocketRouter.from_app(self._app)
             self._websocket_router = router
             self._websocket_route_count = route_count
         return router
@@ -399,12 +399,12 @@ class _BaseTestClient:
         """Resolve a native WebSocket route or a mounted ASGI or RSGI target and build its ASGI 3.0 scope."""
         self._refresh_tables_if_changed()
         scheme, netloc, path, path_with_query = self._resolve_url(url, params=params)
-        native = self._refresh_websocket_router().match(path)
+        route_match = self._refresh_websocket_router().match(path)
         target: Any
         lifespan_state: Mapping[str, Any]
-        if native is not None:
-            target = NativeWebSocketApp(native)
-            full_root_path, stripped_path, lifespan_state = native.root_path, native.path, {}
+        if route_match is not None:
+            target = WebSocketRouteApp(route_match)
+            full_root_path, stripped_path, lifespan_state = route_match.root_path, route_match.path, {}
         else:
             match = resolve_websocket_mount(self._compiled_mounts, path)
             if match is None:

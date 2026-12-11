@@ -940,7 +940,7 @@ def _websocket_route_metadata(app: Vertebra) -> RouteMetadata:
     return meta
 
 
-def test_native_websocket_route_uses_receives_and_sends() -> None:
+def test_websocket_routes_route_uses_receives_and_sends() -> None:
     app = Vertebra()
 
     @app.websocket("/rooms/{room_id:int}", receives=CreateUserInput, sends=User)
@@ -956,7 +956,7 @@ def test_native_websocket_route_uses_receives_and_sends() -> None:
     assert set(meta.params) == {"room_id", "data"}
 
 
-def test_native_websocket_route_excludes_socket_and_dependencies() -> None:
+def test_websocket_routes_route_excludes_socket_and_dependencies() -> None:
     app = Vertebra(dependencies={_RoomService: Provider(_RoomService, key=_RoomService)})
 
     @app.websocket("/rooms/{room_id:int}")

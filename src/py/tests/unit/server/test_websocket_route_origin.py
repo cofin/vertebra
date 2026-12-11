@@ -8,7 +8,7 @@ from tests.unit.server._server_doubles import AsgiWebSocketPeer
 from vertebra.framework._app import Vertebra
 from vertebra.framework._websocket import WebSocket
 from vertebra.framework.middleware._config import ProxyHeadersConfig
-from vertebra.server._native_websocket import NativeWebSocketApp, NativeWebSocketRouter
+from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
 
 pytestmark = pytest.mark.anyio
 
@@ -34,10 +34,10 @@ async def _connect(
     http_response: bool = True,
     client: tuple[str, int] = _UNTRUSTED_PEER,
 ) -> AsgiWebSocketPeer:
-    matched = NativeWebSocketRouter.from_app(app).match("/chat")
+    matched = WebSocketRouter.from_app(app).match("/chat")
     assert matched is not None
     peer = AsgiWebSocketPeer("/chat", headers=headers, scheme=scheme, http_response=http_response, client=client)
-    await peer.run(NativeWebSocketApp(matched))
+    await peer.run(WebSocketRouteApp(matched))
     return peer
 
 

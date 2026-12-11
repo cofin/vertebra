@@ -35,14 +35,14 @@ def _room_app(greeter: type[Greeter] = Greeter) -> Vertebra:
     return app
 
 
-def test_native_websocket_echo_with_path_param_and_di() -> None:
+def test_websocket_routes_echo_with_path_param_and_di() -> None:
     with SyncTestClient(_room_app()) as client, client.websocket_connect("/rooms/7") as ws:
         ws.send_json({"name": "ada"})
         assert ws.receive_json() == {"room_id": 7, "greeting": "hello ada"}
 
 
 @pytest.mark.anyio
-async def test_async_native_websocket_echo() -> None:
+async def test_async_websocket_routes_echo() -> None:
     async with AsyncTestClient(_room_app()) as client, client.websocket_connect("/rooms/9") as ws:
         await ws.send_json({"name": "grace"})
         assert await ws.receive_json() == {"room_id": 9, "greeting": "hello grace"}

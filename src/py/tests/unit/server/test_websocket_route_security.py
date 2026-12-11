@@ -24,7 +24,7 @@ from vertebra.framework.security.websocket import (
     WebSocketConnectTokenIssuer,
     WebSocketSecurityConfig,
 )
-from vertebra.server._native_websocket import NativeWebSocketApp, NativeWebSocketRouter
+from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
 from vertebra.typing import ImproperConfigurationError
 
 pytestmark = pytest.mark.anyio
@@ -83,7 +83,7 @@ async def _connect(
     headers: Sequence[tuple[str, str]] = (),
     path: str = "/rooms",
 ) -> AsgiWebSocketPeer:
-    matched = NativeWebSocketRouter.from_app(app).match(path)
+    matched = WebSocketRouter.from_app(app).match(path)
     assert matched is not None
     peer = AsgiWebSocketPeer(
         path,
@@ -91,7 +91,7 @@ async def _connect(
         headers=[("origin", origin), ("host", "api.test"), *headers],
         http_response=http_response,
     )
-    await peer.run(NativeWebSocketApp(matched))
+    await peer.run(WebSocketRouteApp(matched))
     return peer
 
 
@@ -291,7 +291,7 @@ def test_secured_routes_sharing_a_token_route_name_fail_at_build() -> None:
     root.mount("/a", child)
 
     with pytest.raises(ImproperConfigurationError, match="/a/chat"):
-        NativeWebSocketRouter.from_app(root)
+        WebSocketRouter.from_app(root)
 
 
 def _fingerprint(app: Vertebra) -> str:

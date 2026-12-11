@@ -33,9 +33,9 @@ from vertebra.server._realtime import _join_prefix, collect_realtime_mounts, ing
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
-    "NativeWebSocketApp",
-    "NativeWebSocketMatch",
-    "NativeWebSocketRouter",
+    "WebSocketRouteApp",
+    "WebSocketRouteMatch",
+    "WebSocketRouter",
 )
 
 type AsgiReceive = Callable[[], Awaitable[dict[str, Any]]]
@@ -56,7 +56,7 @@ _DEFAULT_PORTS: Final = {"http": "80", "https": "443", "ws": "80", "wss": "443"}
 _SCHEME_FOR_WEBSOCKET: Final = {"ws": "http", "wss": "https"}
 
 
-class NativeWebSocketMatch(msgspec.Struct, frozen=True, gc=False):
+class WebSocketRouteMatch(msgspec.Struct, frozen=True, gc=False):
     """A native WebSocket route matched for one request path."""
 
     route: Route
@@ -79,7 +79,7 @@ class NativeWebSocketMatch(msgspec.Struct, frozen=True, gc=False):
     """Security plan the plugin compiled for the route; its fingerprint binds connect tokens."""
 
 
-class NativeWebSocketRouter:
+class WebSocketRouter:
     """Matches request paths to the native WebSocket routes of an application tree.
 
     Construction collects every servable ``WEBSOCKET`` route of the application and of
@@ -98,7 +98,7 @@ class NativeWebSocketRouter:
         self._entries = entries
 
     @classmethod
-    def from_app(cls, app: Vertebra) -> "NativeWebSocketRouter":
+    def from_app(cls, app: Vertebra) -> "WebSocketRouter":
         """Collect, check, and compile the servable WebSocket routes under ``app``.
 
         Args:
@@ -149,7 +149,7 @@ class NativeWebSocketRouter:
         """Return whether the router holds any route."""
         return bool(self._entries)
 
-    def match(self, path: str) -> NativeWebSocketMatch | None:
+    def match(self, path: str) -> WebSocketRouteMatch | None:
         """Return the most specific route matching ``path``.
 
         A typed path parameter that does not convert is not a match.
@@ -166,7 +166,7 @@ class NativeWebSocketRouter:
             if raw is None:
                 continue
             stripped = path[len(entry.root_path) :] if entry.root_path else path
-            return NativeWebSocketMatch(
+            return WebSocketRouteMatch(
                 route=entry.route,
                 app=entry.app,
                 spec=entry.spec,
@@ -180,7 +180,7 @@ class NativeWebSocketRouter:
         return None
 
 
-class NativeWebSocketApp:
+class WebSocketRouteApp:
     """ASGI WebSocket application that runs one matched native route handler.
 
     It reads `websocket.connect`, builds the handshake `Request`, runs the admission
@@ -192,11 +192,11 @@ class NativeWebSocketApp:
 
     __slots__ = ("_match",)
 
-    def __init__(self, match: NativeWebSocketMatch) -> None:
+    def __init__(self, match: WebSocketRouteMatch) -> None:
         """Bind the adapter to a matched route.
 
         Args:
-            match: Route match from `NativeWebSocketRouter.match`.
+            match: Route match from `WebSocketRouter.match`.
         """
         self._match = match
 
