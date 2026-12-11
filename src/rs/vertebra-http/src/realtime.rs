@@ -1616,6 +1616,89 @@ mod tests {
         );
     }
 
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn admission_vectors() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/realtime_admission.json"))
+                .unwrap();
+        assert!(cases.len() >= 16);
+        for case in &cases {
+            let name = case["name"].as_str().unwrap();
+            let config: RealtimeMountConfig =
+                serde_json::from_value(case["mount"].clone()).unwrap();
+            let now_ms = case["now_ms"].as_u64().unwrap();
+            let ingress = RealtimeIngress::new(
+                std::slice::from_ref(&config),
+                Arc::new(GrantStore::Local(LocalGrantTable::new(config.max_pending))),
+            );
+            for grant in case["grants"].as_array().unwrap() {
+                let text = |key: &str| grant[key].as_str().unwrap().to_owned();
+                let record = GrantRecord {
+                    digest: ticket_digest(&text("ticket")),
+                    mount: text("mount"),
+                    audience: text("audience"),
+                    origin: text("origin"),
+                    topic: text("topic"),
+                    session: hex_bytes(&text("session_hex")),
+                    expires_at_ms: grant["expires_at_ms"].as_u64().unwrap(),
+                    session_expires_at_ms: grant["session_expires_at_ms"].as_u64().unwrap(),
+                };
+                ingress.grants.put(record, now_ms);
+            }
+            let expect = &case["expect"];
+            let matched = ingress.match_mount(case["path"].as_str().unwrap());
+            if expect.get("match").and_then(serde_json::Value::as_bool) == Some(false) {
+                assert!(matched.is_none(), "{name}: a mount matched");
+                continue;
+            }
+            let (mount, topic) = matched.unwrap_or_else(|| panic!("{name}: no mount matched"));
+            let mut headers = HeaderMap::new();
+            for pair in case["headers"].as_array().unwrap() {
+                headers.append(
+                    HeaderName::from_bytes(pair[0].as_str().unwrap().as_bytes()).unwrap(),
+                    HeaderValue::from_str(pair[1].as_str().unwrap()).unwrap(),
+                );
+            }
+            let outcome = admit_upgrade(
+                &mount.config,
+                &headers,
+                topic,
+                case["secure"].as_bool().unwrap(),
+                case["bind_is_loopback"].as_bool().unwrap(),
+                &ingress.grants,
+                now_ms,
+            );
+            if let Some(status) = expect.get("status").and_then(serde_json::Value::as_u64) {
+                let status = StatusCode::from_u16(u16::try_from(status).unwrap()).unwrap();
+                assert_eq!(outcome.map(|_| ()), Err(status), "{name}");
+                continue;
+            }
+            let admitted =
+                outcome.unwrap_or_else(|status| panic!("{name}: rejected with {status}"));
+            let session_hex = admitted.session.map(|session| {
+                session
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            });
+            assert_eq!(topic, expect["topic"].as_str().unwrap(), "{name}");
+            assert_eq!(admitted.origin, expect["origin"].as_str(), "{name}");
+            assert_eq!(admitted.selected, expect["selected"].as_str(), "{name}");
+            assert_eq!(
+                session_hex.as_deref(),
+                expect["session_hex"].as_str(),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn capacity_sums_and_saturates() {
         assert_eq!(RealtimeIngress::capacity(&[]), 0);
