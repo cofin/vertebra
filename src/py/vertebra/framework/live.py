@@ -443,6 +443,11 @@ class LiveStateRoom:
     Custom ``viewer_key`` functions must encode every authorization attribute (such as tenant,
     roles, scopes, capabilities, or claims) that ``project_snapshot`` or ``project_delta``
     depends on, so sessions with distinct visibility never share a viewer channel bucket.
+
+    ``project_delta`` must treat its input frame as read-only. Returning the input frame means
+    "send unchanged", and the room delivers the canonical encoding made before projection, so
+    in-place edits to ``frame.value`` never reach the wire and also corrupt the shared state.
+    To redact, return a new ``StateDeltaFrame`` with a new value.
     """
 
     __slots__ = (
@@ -627,19 +632,19 @@ class LiveStateRoom:
         deliveries: list[tuple[str, bytes]] = []
         projection_error: Exception | None = None
         for frame, canonical in frames:
-            memo: dict[int, bytes] = {id(frame): canonical}
-            held: list[StateDeltaFrame] = [frame]
+            memo: dict[int, tuple[StateDeltaFrame, bytes]] = {id(frame): (frame, canonical)}
             for vkey, bucket in viewers:
                 topic = f"{self.channel}#{vkey}"
                 try:
                     projected = self.project_frame(frame, bucket.principal)
                     if projected is None:
                         continue
-                    encoded = memo.get(id(projected))
-                    if encoded is None:
+                    entry = memo.get(id(projected))
+                    if entry is not None and entry[0] is projected:
+                        encoded = entry[1]
+                    else:
                         encoded = projected.encode()
-                        memo[id(projected)] = encoded
-                        held.append(projected)
+                        memo[id(projected)] = (projected, encoded)
                 except Exception as exc:
                     _logger.exception("LiveStateRoom projection failed for viewer channel %r", topic)
                     if projection_error is None:

@@ -448,7 +448,10 @@ to `LiveStateRoom`:
 - **`project_delta(frame, principal)`**: Transforms or redacts outbound delta
   frames (`FIELD_SET`, `FIELD_DELETE`, `OBJECT_REPLACE`, `BATCH_PATCH`). Return
   `None` to suppress delivery of a delta to that viewer group while keeping the
-  canonical state update intact.
+  canonical state update intact. Treat the input frame as read-only: returning
+  it means "send unchanged" and delivers the canonical encoding, so editing
+  `frame.value` in place never redacts anything and corrupts the shared state.
+  To redact, return a new `StateDeltaFrame` with a new value.
 - **`viewer_key(principal)`**: Maps principals that share identical visibility
   to one visibility group (for example, `"admin"` versus `"member"`). When
   omitted, the key is the principal's `subject` (`"anonymous"` without a

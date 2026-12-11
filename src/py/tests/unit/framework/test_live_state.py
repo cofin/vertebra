@@ -1140,3 +1140,91 @@ async def test_snapshot_projector_failure_sends_no_snapshot() -> None:
     with pytest.raises(RuntimeError, match="snapshot projector down"):
         replies = await room.handle_client_frame(sync_req, principal=Principal(subject="adm"))
     assert replies == []
+
+
+@pytest.mark.anyio
+async def test_projected_broadcast_delivers_each_group_its_own_temporary_projection() -> None:
+    """Verify fresh per-group projected frames, including discarded temporaries, never reuse another group's bytes."""
+    published: list[tuple[str, bytes]] = []
+    subjects = [f"viewer-{index}" for index in range(8)]
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    def fresh_projection(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        subject = "anonymous" if principal is None else principal.subject
+        discarded = StateDeltaFrame(
+            opcode=frame.opcode,
+            state_id=frame.state_id,
+            field_id=frame.field_id,
+            timestamp_ns=frame.timestamp_ns,
+            value=f"discarded:{subject}",
+        )
+        del discarded
+        if subject == "viewer-3":
+            return None
+        return StateDeltaFrame(
+            opcode=frame.opcode,
+            state_id=frame.state_id,
+            field_id=frame.field_id,
+            timestamp_ns=frame.timestamp_ns,
+            value=f"{subject}:{frame.value}",
+        )
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom(
+        "doc:temps",
+        state,
+        publish_fn=publish_fn,
+        project_delta=fresh_projection,
+        viewer_key=_subject_viewer_key,
+    )
+    for subject in subjects:
+        room.attach_viewer(Principal(subject=subject))
+
+    state.title = "v2"
+    state.secret_note = "s2"
+    await room.broadcast_pending()
+
+    received: dict[str, list[str]] = {}
+    for channel, payload in published:
+        received.setdefault(channel, []).append(StateDeltaFrame.decode(payload).value)
+    assert received == {
+        f"doc:temps#{subject}": [f"{subject}:v2", f"{subject}:s2"] for subject in subjects if subject != "viewer-3"
+    }
+    assert all(payload not in room.published_frames for _, payload in published)
+
+
+@pytest.mark.anyio
+async def test_projector_returning_its_input_frame_sends_the_canonical_encoding() -> None:
+    """Verify returning the input frame means 'send unchanged': in-place edits to its value never reach the wire."""
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    def mutating_projector(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        if principal is not None and principal.subject == "guest" and isinstance(frame.value, dict):
+            frame.value["secret"] = "***"
+        return frame
+
+    class Ledger(LiveState):
+        entry: dict[str, str] | None = None
+
+    state = Ledger()
+    room = LiveStateRoom(
+        "ledger",
+        state,
+        publish_fn=publish_fn,
+        project_delta=mutating_projector,
+        viewer_key=_subject_viewer_key,
+    )
+    room.attach_viewer(Principal(subject="owner"))
+    room.attach_viewer(Principal(subject="guest"))
+
+    state.entry = {"secret": "s1"}
+    await room.broadcast_pending()
+
+    canonical = room.published_frames[-1]
+    assert dict(published) == {"ledger#owner": canonical, "ledger#guest": canonical}
+    assert StateDeltaFrame.decode(canonical).value == {"secret": "s1"}
