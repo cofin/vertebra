@@ -110,18 +110,18 @@ class WASMSandboxPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class WASMModuleConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Configuration for a registered WebAssembly guest module.
-
-    Attributes:
-        name: Registered module name.
-        wasm_source: Path to a ``.wasm`` file, or the module bytes.
-        policy: Sandbox policy of the module. ``None`` runs the module under the host policy. A
-            policy of its own may only narrow the host policy when the host was given one.
-    """
+    """Configuration for a registered WebAssembly guest module."""
 
     name: str
+    """Registered module name."""
     wasm_source: str | Path | bytes
+    """Path to a ``.wasm`` file, or the module bytes."""
     policy: WASMSandboxPolicy | None = None
+    """Sandbox policy of the module.
+
+    ``None`` runs the module under the host policy. A policy of its own may only narrow the host
+    policy when the host was given one.
+    """
 
     def __post_init__(self) -> None:
         if isinstance(self.wasm_source, str):
