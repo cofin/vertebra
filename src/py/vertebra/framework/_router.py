@@ -29,7 +29,7 @@ from vertebra.framework.di import (
 from vertebra.framework.di._core import unwrap_optional_type
 from vertebra.framework.params import LayerParameters, ParameterKwarg, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure
-from vertebra.server._routing import PARAM_CONVERTERS
+from vertebra.server._routing import PARAM_CONVERTERS, normalize_path
 from vertebra.server._routing import make_handler_id as _make_handler_id
 from vertebra.typing import ImproperConfigurationError
 
@@ -1177,17 +1177,6 @@ def normalize_prefix(prefix: str) -> str:
     if not prefix.startswith("/"):
         prefix = f"/{prefix}"
     return prefix.rstrip("/")
-
-
-def normalize_path(path: str, *, preserve_trailing_slash: bool = False) -> str:
-    """Normalize a route path to start with '/'."""
-    if not path:
-        return "/"
-    if not path.startswith("/"):
-        return f"/{path}"
-    if len(path) > 1 and path.endswith("/") and not preserve_trailing_slash:
-        return path.rstrip("/")
-    return path
 
 
 _SUPPORTED_PARAM_TYPES = {"str", "string", "int", "i64", "u64", "float", "f64", "bool", "uuid", "path"}

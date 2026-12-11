@@ -1,7 +1,5 @@
 """Frontend and project configuration diagnostics for ``vtb doctor``."""
 
-from __future__ import annotations
-
 import shutil
 from pathlib import Path
 from typing import Literal
@@ -101,7 +99,7 @@ class FrontendDoctor:
         tauri_config = self._check_tauri_target(build_config, issues)
         self._check_lockfile_runtime_alignment(frontend_root, issues)
         self._check_manifest_presence(build_config, issues)
-        self._check_protected_metadata_exposure(frontend_root, tauri_config, issues)
+        self._check_protected_metadata_exposure(build_config, frontend_root, tauri_config, issues)
         self._check_ssr_config(raw_section, issues)
         self._check_codegen_output_freshness(build_config, issues)
 
@@ -225,6 +223,7 @@ class FrontendDoctor:
 
     def _check_protected_metadata_exposure(
         self,
+        build_config: BuildConfig,
         frontend_root: Path,
         tauri_config: TauriConfig | None,
         issues: list[DoctorIssue],
@@ -234,23 +233,24 @@ class FrontendDoctor:
         project_public = self.project_dir / "public"
         if project_public not in candidate_dirs:
             candidate_dirs.append(project_public)
-        if tauri_config is not None and tauri_config.public_dir:
-            extra_public = (self.project_dir / tauri_config.public_dir).resolve()
-            if extra_public.is_relative_to(self.project_dir):
-                if extra_public not in candidate_dirs:
-                    candidate_dirs.append(extra_public)
-            else:
+        if tauri_config is not None:
+            try:
+                extra_public = tauri_config.resolve_public_dir(self.project_dir, build_config)
+            except ValueError as exc:
                 issues.append(
                     DoctorIssue(
                         check="protected_metadata_exposure",
                         severity="warning",
-                        message=(
-                            f"Configured Tauri public_dir {tauri_config.public_dir!r} resolves outside "
-                            "the project root and was not scanned."
+                        message=f"Tauri public_dir was not scanned: {exc}",
+                        fix_hint=(
+                            "Set [tool.vertebra.tauri].public_dir to a dedicated directory inside the project "
+                            "root, outside frontend_root/src and frontend_root/node_modules."
                         ),
-                        fix_hint="Set [tool.vertebra.tauri].public_dir to a directory inside the project root.",
                     )
                 )
+            else:
+                if extra_public is not None and extra_public not in candidate_dirs:
+                    candidate_dirs.append(extra_public)
 
         seen: set[Path] = set()
         for pub_dir in candidate_dirs:

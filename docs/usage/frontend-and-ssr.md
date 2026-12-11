@@ -45,17 +45,43 @@ root_id = "app"
 html_template = "index.html"
 ```
 
-Relative `entry`, `[[tool.vertebra.entries]]`, and `html_template` paths resolve
-within `frontend_root` (falling back to project-root paths when already prefixed).
+Each configured path resolves from one of two bases:
+
+| Base | Keys | Rule |
+| --- | --- | --- |
+| Frontend-first | `entry`, `[[tool.vertebra.entries]].src`, `html_template`, `[tool.vertebra.tauri].public_dir` | Resolves under `frontend_root`. When that path is missing, a project-prefixed path such as `frontend/src/main.tsx` is used if it exists. Absolute paths, `..` segments, backslashes, and symbolic links are rejected. |
+| Frontend-first | `[tool.vertebra.js].tsconfig` | Uses the same lookup order and also accepts an absolute path. |
+| Project root | `outdir`, `codegen_output`, `[tool.vertebra.tauri].conf_path`, `[tool.vertebra.tauri].frontend_dist` | Resolves from the directory that contains `pyproject.toml`. |
+
+Static and Tauri builds put `<frontend_root>/node_modules` first on the Bun
+`NODE_PATH`, so sources outside `frontend_root` resolve frontend packages when no
+closer `node_modules/` provides them; no `NODE_PATH` configuration is needed.
 
 Static SPA exports (`vtb js build --target static`) generate `index.html` using:
 
 - `title`: document `<title>` in the generated shell (default `"Vertebra"`).
 - `root_id` (or `root-id`): mount container element ID (`<div id="...">`, default `"app"`).
 - `html_template` (or `html-template`): optional relative path to a custom HTML
-  shell containing a closing `</head>` tag. Vertebra injects `vertebra-config.js`,
-  bundled entry stylesheet and script tags, and the development HMR script
-  immediately before `</head>`.
+  shell containing a closing `</head>` tag outside HTML comments. Vertebra injects
+  `vertebra-config.js`, bundled entry stylesheet and script tags, and the
+  development HMR script immediately before `</head>`.
+
+A template keeps its own `<title>` and mount element; `title` and `root_id` apply
+only to the generated default shell.
+
+A Vite-style `index.html` works as `html_template` unchanged. The template script
+that loads the configured entry source, such as
+`<script type="module" src="/src/main.tsx"></script>`, is dropped and replaced by
+the hashed bundle tags. A `src` that starts with `/` resolves from
+`frontend_root`, and any other relative `src` resolves from the template's
+directory. Only a quoted `src` attribute (`src="..."` or `src='...'`) is
+recognized. Scripts that load other files or URLs stay as written.
+
+A template stored under `public/` is used as the shell and is not copied as a
+static file. A Create React App `public/index.html` works once `%PUBLIC_URL%` is
+replaced and `public/manifest.json` is renamed, for example to
+`manifest.webmanifest` with an updated `<link rel="manifest">`, because the build
+writes its own `manifest.json`.
 
 ### Multi-entry builds, JS toolchain & package managers
 
@@ -98,6 +124,146 @@ vtb doctor
 - `vtb js typecheck` runs a managed, SHA-256-verified `tsgo` binary.
 - `vtb js test` executes unit tests with the embedded Oxc + QuickJS runner.
 - `vtb doctor` audits lockfile alignment, manifests, Tauri config, and codegen.
+
+## Serving static files and SPAs
+
+`StaticFilesPlugin` serves one URL prefix from one or more directories.
+`SPAPlugin` serves one build directory with history fallback for client-side
+routes. Under `vtb run`, the Rust server answers both before route dispatch.
+In-process test clients and apps running without the native server use a
+Python fallback with the same rules.
+
+```python
+from vertebra import Vertebra
+from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
+
+app = Vertebra(
+    plugins=[
+        StaticFilesPlugin(StaticFilesConfig(path="/assets", directories=("static/dist",))),
+    ],
+)
+```
+
+`directories` are searched in order and the first match wins. Add another
+plugin instance for each extra prefix.
+
+To serve the output of `vtb js build --target static`, point `SPAPlugin` at the
+build directory and list the prefixes your API owns in `exclude_prefixes`:
+
+```python
+from vertebra import Vertebra, get
+from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
+from vertebra.framework.static import SPAConfig, SPAPlugin
+
+
+@get("/api/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+app = Vertebra(
+    route_handlers=[health],
+    plugins=[
+        SPAPlugin(
+            SPAConfig(
+                directory="dist",
+                exclude_prefixes=("/api", "/ws", "/_live", "/mcp", "/a2a", "/.well-known"),
+            )
+        ),
+        ProblemDetailsPlugin(ProblemDetailsConfig(enable_for_all_http_exceptions=True)),
+    ],
+)
+```
+
+A request for an existing file serves that file. An unmatched request falls
+back to `index.html` only when it is a browser navigation: the last path
+segment has no extension, and the request sends `Accept: text/html` or
+`Sec-Fetch-Dest: document`. JSON clients get the app's normal 404. Requests
+under an excluded prefix never fall back, so `GET /api/missing` from a browser
+returns the API's 404. With `ProblemDetailsPlugin`, that 404 is
+`application/problem+json`. `exclude_prefixes` defaults to `()`. The example
+lists the recommended prefixes for an app that also serves an API, WebSockets,
+live state, agents, or well-known files. Prefixes match at path-segment
+boundaries, so `/api` excludes `/api/users` but not `/apiary`.
+
+To render the HTML shell from a build manifest instead of a disk
+`index.html`, pass `manifest`. The plugin injects the entry's script and
+stylesheet tags, stamps a CSP nonce on them, and sends the entry's preloads as
+a `Link` header for `103 Early Hints`:
+
+```python
+from vertebra import Vertebra
+from vertebra.framework.security import (
+    ContentSecurityPolicy,
+    SecurityConfig,
+    SecurityHeadersConfig,
+    SecurityPlugin,
+)
+from vertebra.framework.static import SPAConfig, SPAPlugin
+
+csp = ContentSecurityPolicy(
+    directives={"default-src": ("'self'",), "script-src": ("'self'",)},
+    nonce_directives=("script-src",),
+)
+
+app = Vertebra(
+    plugins=[
+        SecurityPlugin(SecurityConfig(headers=SecurityHeadersConfig.hardened(csp=csp))),
+        SPAPlugin(
+            SPAConfig(
+                directory="dist",
+                manifest="dist",
+                entry="src/main.ts",
+                title="Dashboard",
+                root_id="app",
+                csp_nonce=lambda request: request.state.get("csp_nonce"),
+                emit_early_hints=True,
+            )
+        ),
+    ],
+)
+```
+
+The nonce comes from request state. When the CSP has `nonce_directives`,
+`SecurityPlugin` generates one nonce per request and stores it in
+`request.state["csp_nonce"]` before the shell renders. It then writes the same
+nonce into the `Content-Security-Policy` header, so the shell's tags and the
+header always agree. Never take the nonce from a request header: a client
+could choose the value, and the header would not match.
+
+`manifest` accepts an `AssetManifest`, a manifest file, or a directory that
+holds `.vite/manifest.json` or `manifest.json`. `entry` is optional when the
+manifest has one entry point. `csp_nonce` takes a fixed string or a callable
+that receives the request.
+
+Both plugins share these rules:
+
+- **Precompressed sidecars.** With `precompressed=True` (the default), a request
+  for `app.js` serves `app.js.zst`, `app.js.br`, or `app.js.gz` when the
+  client's `Accept-Encoding` allows it, keeps the `Content-Type` of `app.js`,
+  and sends `Vary: Accept-Encoding`. A direct request for `app.js.br` returns
+  the compressed bytes as `application/octet-stream` with no
+  `Content-Encoding`.
+- **Caching.** Fingerprinted file names such as `main-3f9a1c2b.js` get
+  `Cache-Control: public, max-age=31536000, immutable`. Other files get
+  `max-age=0, must-revalidate` unless you set `default_max_age`. Every file
+  carries a weak `ETag`, and a matching `If-None-Match` returns `304`.
+- **Content types.** One extension table, matched case-insensitively, sets
+  `Content-Type` in both the Rust server and the Python fallback. It covers
+  HTML, JavaScript, CSS, JSON, source maps, web manifests, text, XML, SVG,
+  common image, font, audio, and video formats, and PDF. `.wasm` is always
+  `application/wasm`, which streaming WebAssembly compilation requires. Other
+  extensions are `application/octet-stream`.
+- **Blocked paths.** Build metadata (`manifest.json`, `.vite/manifest.json`,
+  `ssr-manifest.json`, `hot`, `.litestar.json`, `tauri.conf.json`), anything
+  under `.vertebra/`, Windows device names such as `CON`, `nul.txt`, or
+  `com1.js`, and traversal attempts such as `%2e%2e` return 404 and are never
+  read from disk. Under a plugin mounted at `/`, those names also hide native
+  routes with a matching segment, so list route prefixes in
+  `exclude_prefixes`.
+
+The Python fallback raises `NotFoundException` for these 404s, so the app's
+exception handlers render them like any other missing route.
 
 ## Threaded WebAssembly
 
@@ -174,14 +340,39 @@ Declare dedicated ESM Web Workers with `target = "worker"` under
 `new Worker(new URL("./worker.ts", import.meta.url), { type: "module" })`. The
 static build bundles the worker (including TypeScript imports and WASM assets),
 rewrites the `new URL(...)` specifier to the emitted artifact URL, and records
-the worker's SRI hash in the asset manifest. Omitting `output` emits a
-content-hashed worker filename; setting a fixed `output` such as `worker.js`
-keeps a stable URL (`/lab/worker.js`) that matches
-`CrossOriginIsolationPolicy.worker_paths`. In the network inspector, the WASM URL
-should return `application/wasm` for identity and precompressed
-representations. `WASMClient.instantiateStreaming()` uses the browser's
-streaming API with this MIME type. It reads the existing response as bytes
-when the MIME type or browser makes streaming unavailable.
+the worker's SRI hash in the asset manifest. A `.js`, `.mjs`, or `.jsx`
+specifier also matches a configured worker whose source uses the matching
+TypeScript extension, so `new URL("./worker.js", import.meta.url)` loads the
+`src/worker.ts` entry. Setting a fixed `output` such as `worker.js` keeps a
+stable URL (`/lab/worker.js`) that matches `CrossOriginIsolationPolicy.worker_paths`.
+
+Omitting `output` emits a content-hashed worker filename. `manifest.json` marks
+each worker bundle with `"target": "worker"` and each service worker with
+`"target": "service-worker"`, so the application can list the hashed worker URLs
+at startup:
+
+```python
+from vertebra import CrossOriginIsolationPolicy, Vertebra
+from vertebra.build import AssetManifest
+
+manifest = AssetManifest.from_file("dist/manifest.json")
+app = Vertebra(
+    cross_origin_isolation=CrossOriginIsolationPolicy(
+        mode="require-corp",
+        frontend_prefix="/lab",
+        worker_paths=manifest.worker_paths("/lab/"),
+    ),
+)
+```
+
+Browsers that send `Sec-Fetch-Dest: worker` already receive the embedder header
+for any worker script under the frontend prefix. `worker_paths` lists the
+workers explicitly for clients that do not send that header.
+
+In the network inspector, the WASM URL should return `application/wasm` for
+identity and precompressed representations. `WASMClient.instantiateStreaming()`
+uses the browser's streaming API with this MIME type. It reads the existing
+response as bytes when the MIME type or browser makes streaming unavailable.
 [Vite asset URLs](https://vite.dev/guide/assets.html) · [WebAssembly streaming](https://www.w3.org/TR/wasm-web-api-2/#dom-webassembly-instantiatestreaming)
 
 Save the following module as `src/counter.wat`. It imports a shared memory and

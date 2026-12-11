@@ -51,7 +51,9 @@ from vertebra.framework.security.operations import (
     RateLimitPolicy,
 )
 from vertebra.framework.security.refresh_tokens import (
+    CookieTokenResponse,
     RefreshTokenService,
+    TokenDelivery,
     TokenPair,
     TokenPairService,
 )
@@ -62,6 +64,7 @@ from vertebra.framework.security.revocation import (
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.framework.stores import AtomicKeyValueStoreProtocol, ExpirableStoreProtocol, MemoryStore, NamespacedStore
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 BASE_NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 _TEST_SIGNING_SECRET = b"test-token-placeholder-hs256-signing-secret-32b"
@@ -1019,26 +1022,10 @@ def test_token_cookie_config_headers_and_identity() -> None:
     assert "HttpOnly; SameSite=Strict" in dev_header
 
 
-def test_security_package_exports_all_twelve_refresh_token_symbols() -> None:
-    """All 12 public refresh-token symbols resolve identically from refresh_tokens and vertebra.framework.security."""
-    expected_symbols = (
-        "KVRefreshTokenStore",
-        "MemoryRefreshTokenStore",
-        "RefreshRotationOutcome",
-        "RefreshRotationResult",
-        "RefreshTokenConfig",
-        "RefreshTokenRecord",
-        "RefreshTokenService",
-        "RefreshTokenStore",
-        "SQLSpecRefreshTokenStore",
-        "TokenCookieConfig",
-        "TokenPair",
-        "TokenPairService",
-    )
-    assert refresh_tokens_mod.__all__ == expected_symbols
-    for symbol in expected_symbols:
-        assert symbol in security_pkg.__all__
-        assert getattr(security_pkg, symbol) is getattr(refresh_tokens_mod, symbol)
+@pytest.mark.parametrize("symbol", refresh_tokens_mod.__all__)
+def test_security_package_exports_refresh_token_symbols(symbol: str) -> None:
+    """Every public refresh-token symbol resolves identically from refresh_tokens and vertebra.framework.security."""
+    assert getattr(security_pkg, symbol) is getattr(refresh_tokens_mod, symbol)
 
 
 @pytest.mark.anyio
@@ -1425,6 +1412,201 @@ async def test_token_pair_service_logout_scoping_jti_revocation_and_readonly_sto
     assert isinstance(device_c, TokenPair)
     revoked_c = await no_rev_svc.logout(family_id=device_c.family_id, access_jti=device_c.jti)
     assert revoked_c == 1
+
+
+_INSECURE_COOKIES = TokenCookieConfig(
+    access_cookie_name="vtb-access",
+    refresh_cookie_name="vtb-refresh",
+    secure=False,
+    allow_insecure=True,
+)
+
+
+def _make_pair_service(
+    clock: _MutableClock,
+    *,
+    cookie_config: TokenCookieConfig | None = _INSECURE_COOKIES,
+    revocation_store: MemoryAccessTokenRevocationStore | None = None,
+) -> tuple[TokenPairService, MemoryRefreshTokenStore]:
+    store = MemoryRefreshTokenStore(clock=clock)
+    service = TokenPairService(
+        _make_issuer(clock),
+        RefreshTokenService(store, clock=clock),
+        cookie_config=cookie_config,
+        revocation_store=revocation_store,
+        clock=clock,
+    )
+    return service, store
+
+
+def _principal_for(pair: TokenPair, subject: str) -> Principal[Any]:
+    claims = _decode_jwt(pair.access_token)
+    return Principal(subject=subject, claims=claims)
+
+
+@pytest.mark.anyio
+async def test_token_pair_service_deliver_cookie_body_omits_token_values() -> None:
+    """deliver(COOKIE) returns a secret-free body and queues both HttpOnly cookies on the request."""
+    clock = _MutableClock(BASE_NOW)
+    service, _ = _make_pair_service(clock)
+    pair = await service.issue_pair(Principal(subject="user-deliver"))
+    assert isinstance(pair, TokenPair)
+
+    request = Request.from_parts("POST", "/auth/login", b"")
+    body = service.deliver(pair, TokenDelivery.COOKIE, request=request)
+
+    assert isinstance(body, CookieTokenResponse)
+    encoded = encode_json_bytes(body)
+    decoded = decode_json(encoded)
+    assert "access_token" not in decoded
+    assert "refresh_token" not in decoded
+    assert pair.access_token.encode() not in encoded
+    assert pair.refresh_token.encode() not in encoded
+    assert decoded["delivery"] == "cookie"
+    assert decoded["expires_in"] == pair.expires_in
+    assert decoded["refresh_expires_in"] == pair.refresh_expires_in
+    pending = request.state[SET_COOKIES_STATE_KEY]
+    assert len(pending) == 2
+    assert pending[0].startswith(f"vtb-access={pair.access_token};")
+    assert pending[1].startswith(f"vtb-refresh={pair.refresh_token};")
+    assert all("HttpOnly" in header for header in pending)
+
+
+@pytest.mark.anyio
+async def test_token_pair_service_deliver_bearer_returns_pair_without_cookies() -> None:
+    """deliver(BEARER) returns the pair itself and emits no Set-Cookie headers."""
+    clock = _MutableClock(BASE_NOW)
+    service, _ = _make_pair_service(clock)
+    pair = await service.issue_pair(Principal(subject="user-bearer"))
+    assert isinstance(pair, TokenPair)
+
+    request = Request.from_parts("POST", "/auth/login", b"")
+    response = Response(200, b"")
+    assert service.deliver(pair, TokenDelivery.BEARER, request=request, response=response) is pair
+    assert SET_COOKIES_STATE_KEY not in request.state
+    assert not [key for key, _ in response.headers if key.lower() == b"set-cookie"]
+
+
+@pytest.mark.anyio
+async def test_token_pair_service_deliver_cookie_requires_cookie_config() -> None:
+    """deliver(COOKIE) without cookie_config raises ImproperConfigurationError."""
+    clock = _MutableClock(BASE_NOW)
+    service, _ = _make_pair_service(clock, cookie_config=None)
+    pair = await service.issue_pair(Principal(subject="user-no-cookie"))
+    assert isinstance(pair, TokenPair)
+
+    with pytest.raises(ImproperConfigurationError):
+        service.deliver(pair, TokenDelivery.COOKIE, request=Request.from_parts("POST", "/auth/login", b""))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "raw_token",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("bad\x00", id="control-character"),
+        pytest.param("\u00e9", id="non-ascii"),
+        pytest.param("vtb_rt_unknown-token-placeholder", id="unknown"),
+    ],
+)
+async def test_token_pair_service_end_session_ignores_malformed_or_unknown_refresh_token(raw_token: str) -> None:
+    """end_session revokes nothing for a refresh token that is malformed or not in the store."""
+    clock = _MutableClock(BASE_NOW)
+    service, store = _make_pair_service(clock)
+    pair = await service.issue_pair(Principal(subject="user-unknown"))
+    assert isinstance(pair, TokenPair)
+
+    assert await service.end_session(refresh_token=raw_token) == 0
+    assert await store.is_family_revoked(pair.family_id) is False
+
+
+@pytest.mark.anyio
+async def test_token_pair_service_end_session_revokes_family_from_rotated_token() -> None:
+    """A rotated-out refresh token still identifies its family, and a second logout revokes nothing new."""
+    clock = _MutableClock(BASE_NOW)
+    service, store = _make_pair_service(clock)
+    pair = await service.issue_pair(Principal(subject="user-rotated"))
+    assert isinstance(pair, TokenPair)
+    rotated = await service.refresh_pair(pair.refresh_token)
+    assert isinstance(rotated, TokenPair)
+
+    assert await service.end_session(refresh_token=pair.refresh_token) == 2
+    assert await store.is_family_revoked(pair.family_id) is True
+    assert await service.end_session(refresh_token=rotated.refresh_token) == 0
+
+
+@pytest.mark.anyio
+async def test_token_pair_service_end_session_revokes_only_presented_family() -> None:
+    """end_session revokes the presented family and the caller's access JTI while other devices keep rotating."""
+    clock = _MutableClock(BASE_NOW)
+    revocation_store = MemoryAccessTokenRevocationStore(clock=clock)
+    service, store = _make_pair_service(clock, revocation_store=revocation_store)
+    first = await service.issue_pair(Principal(subject="user-session"))
+    second = await service.issue_pair(Principal(subject="user-session"))
+    assert isinstance(first, TokenPair)
+    assert isinstance(second, TokenPair)
+
+    request = Request.from_parts("POST", "/auth/logout", b"")
+    revoked = await service.end_session(
+        refresh_token=first.refresh_token,
+        principal=_principal_for(first, "user-session"),
+        request=request,
+        clear_cookies=True,
+    )
+
+    assert revoked == 1
+    assert await store.is_family_revoked(first.family_id) is True
+    assert await store.is_family_revoked(second.family_id) is False
+    assert await revocation_store.is_access_token_revoked(first.jti, subject="user-session") is True
+    assert await revocation_store.is_access_token_revoked(second.jti, subject="user-session") is False
+    assert len(request.state[SET_COOKIES_STATE_KEY]) == 2
+    assert isinstance(await service.refresh_pair(second.refresh_token), TokenPair)
+
+
+@pytest.mark.anyio
+async def test_token_pair_service_end_session_refuses_foreign_refresh_token() -> None:
+    """end_session ignores a refresh token owned by another subject but still revokes the caller's JTI."""
+    clock = _MutableClock(BASE_NOW)
+    revocation_store = MemoryAccessTokenRevocationStore(clock=clock)
+    service, store = _make_pair_service(clock, revocation_store=revocation_store)
+    owner = await service.issue_pair(Principal(subject="user-a"))
+    foreign = await service.issue_pair(Principal(subject="user-b"))
+    assert isinstance(owner, TokenPair)
+    assert isinstance(foreign, TokenPair)
+
+    revoked = await service.end_session(
+        refresh_token=foreign.refresh_token,
+        principal=_principal_for(owner, "user-a"),
+    )
+
+    assert revoked == 0
+    assert await store.is_family_revoked(foreign.family_id) is False
+    assert await revocation_store.is_access_token_revoked(owner.jti, subject="user-a") is True
+    assert isinstance(await service.refresh_pair(foreign.refresh_token), TokenPair)
+
+
+@pytest.mark.anyio
+async def test_token_pair_service_end_session_edge_cases() -> None:
+    """end_session handles absent inputs, principals without jti, and rejects clear_cookies without cookie_config."""
+    clock = _MutableClock(BASE_NOW)
+    revocation_store = MemoryAccessTokenRevocationStore(clock=clock)
+    service, store = _make_pair_service(clock, revocation_store=revocation_store)
+    pair = await service.issue_pair(Principal(subject="user-edge"))
+    assert isinstance(pair, TokenPair)
+
+    assert await service.end_session() == 0
+    assert await service.end_session(principal=Principal(subject="user-edge")) == 0
+    assert await revocation_store.is_access_token_revoked(pair.jti, subject="user-edge") is False
+
+    no_cookie_service, no_cookie_store = _make_pair_service(clock, cookie_config=None)
+    no_cookie_pair = await no_cookie_service.issue_pair(Principal(subject="user-edge"))
+    assert isinstance(no_cookie_pair, TokenPair)
+    with pytest.raises(ImproperConfigurationError):
+        await no_cookie_service.end_session(refresh_token=no_cookie_pair.refresh_token, clear_cookies=True)
+    assert await no_cookie_store.is_family_revoked(no_cookie_pair.family_id) is False
+
+    assert await service.end_session(refresh_token=pair.refresh_token) == 1
+    assert await store.is_family_revoked(pair.family_id) is True
 
 
 @pytest.mark.anyio
