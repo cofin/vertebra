@@ -36,6 +36,8 @@ PROTECTED_METADATA_FILENAMES: frozenset[str] = frozenset(
 )
 
 _COMPRESSION_SUFFIXES: tuple[str, ...] = (".zst", ".br", ".gz")
+_WINDOWS_DEVICE_NAMES: frozenset[str] = frozenset({"CON", "PRN", "AUX", "NUL"})
+_WINDOWS_NUMBERED_DEVICE_PREFIXES: frozenset[str] = frozenset({"COM", "LPT"})
 _FINGERPRINTED_RE = re.compile(r"-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
 
 
@@ -50,8 +52,23 @@ def escape_html_json(raw_json: str) -> str:
     )
 
 
+def _is_windows_device_name(segment: str) -> bool:
+    """Return True when the segment's base name before the first dot is a Windows reserved device name."""
+    base = segment.split(".", 1)[0].rstrip(" ").upper()
+    if base in _WINDOWS_DEVICE_NAMES:
+        return True
+    return len(base) == 4 and base[:3] in _WINDOWS_NUMBERED_DEVICE_PREFIXES and base[3] in "123456789"
+
+
 def is_protected_build_metadata_path(path: str) -> bool:
-    """Return True when path targets a protected build metadata, unsafe traversal, or dev-server state file."""
+    """Return True when path targets protected build metadata, unsafe traversal, a Windows device name, or dev-server state.
+
+    Args:
+        path: URL-relative or filesystem-relative path to check.
+
+    Returns:
+        True when the path must never be served.
+    """
     if not path:
         return False
     if "\x00" in path or "\\" in path:
@@ -62,7 +79,13 @@ def is_protected_build_metadata_path(path: str) -> bool:
     if len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":":
         return True
     for segment in cleaned.split("/"):
-        if not segment or segment in (".", "..") or ":" in segment or segment.lower() == ".vertebra":
+        if (
+            not segment
+            or segment in (".", "..")
+            or ":" in segment
+            or segment.lower() == ".vertebra"
+            or _is_windows_device_name(segment)
+        ):
             return True
     normalized = cleaned.lower()
     while True:
