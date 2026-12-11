@@ -448,14 +448,11 @@ to `LiveStateRoom`:
 - **`project_delta(frame, principal)`**: Transforms or redacts outbound delta
   frames (`FIELD_SET`, `FIELD_DELETE`, `OBJECT_REPLACE`, `BATCH_PATCH`). Return
   `None` to suppress delivery of a delta to that viewer group while keeping the
-  canonical state update intact. Treat the input frame as read-only and return
-  a new `StateDeltaFrame` with a new value to redact. Returning the input frame
-  means "send unchanged" and delivers the canonical encoding. The room detects
-  an in-place edit of `frame.value` and withholds that frame from every group,
-  but the edit has already changed the shared state, so never mutate the input.
-  A frame returned from `project_delta`, and its value, must not be mutated
-  afterwards; returning one object for several groups sends them identical
-  bytes.
+  canonical state update intact. Treat the input frame as read-only: to redact,
+  return a new `StateDeltaFrame` with a new value, and return the input frame
+  only to send it unchanged. A frame returned from `project_delta`, and its
+  value, must not be mutated afterwards; returning one object for several
+  groups sends them identical bytes.
 - **`viewer_key(principal)`**: Maps principals that share identical visibility
   to one visibility group (for example, `"admin"` versus `"member"`). When
   omitted, the key is the principal's `subject` (`"anonymous"` without a
@@ -480,11 +477,13 @@ the error, and every other group still receives its frame. A viewer never gets
 the unprojected frame as a fallback. `broadcast_pending` raises the first
 projector error after the other groups receive the frame. A client frame only
 logs another group's projector error, so the sender's socket stays open; an
-error in the sender's own projection still fails that frame. An in-place edit
-of the input frame counts as a projector error for every group: the frame is
-withheld everywhere, `broadcast_pending` raises, and a client frame whose
-sender would receive the edited frame fails. A raising `project_snapshot` fails
-the `SYNC_REQUEST` and sends no snapshot.
+error in the sender's own projection still fails that frame. When a group's
+projection returns the input frame, the room re-encodes that frame once. If the
+bytes differ or encoding fails, the projector edited the frame in place, which
+counts as a projector error for every group: the frame is withheld everywhere,
+`broadcast_pending` raises, and a client frame whose sender would receive the
+edited frame fails. The edit has still changed the shared state. A raising
+`project_snapshot` fails the `SYNC_REQUEST` and sends no snapshot.
 
 Mounted through `LiveStateTicketMount`, each socket subscribes only to its own
 private viewer topic in the ingress hub, isolating projected broadcasts across
@@ -496,7 +495,7 @@ its new visibility group.
 from collections.abc import AsyncIterator
 from typing import Any
 
-from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame
+from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode
 from vertebra.framework.realtime_auth import LiveStateTicketMount
 from vertebra.framework.security import Principal
 
@@ -528,7 +527,10 @@ def project_board_delta(
     frame: StateDeltaFrame,
     principal: Principal | None,
 ) -> StateDeltaFrame | None:
-    if frame.field_id == INTERNAL_MARGIN_ID and viewer_group(principal) != "admin":
+    hides_margin = frame.field_id == INTERNAL_MARGIN_ID or (
+        frame.opcode == StateOpcode.BATCH_PATCH and "internal_margin" in frame.value
+    )
+    if hides_margin and viewer_group(principal) != "admin":
         return None
     return frame
 
@@ -567,9 +569,6 @@ every subject gets its own group, so both callbacks show the whisper only to
 the two subjects named in it:
 
 ```python
-from vertebra.framework.live import StateOpcode
-
-
 class Table(LiveState):
     whisper: dict[str, str] | None = None
 
@@ -614,12 +613,10 @@ table_room = LiveStateRoom(
 )
 ```
 
-The example covers `FIELD_SET` and `BATCH_PATCH` frames, and withholds a whole
-batch patch that carries a whisper from everyone else. A `FIELD_DELETE` of
-`whisper` carries no value, so this projector withholds it from everyone. To
-deliver deletes to the participants, record the participants of the current
-whisper (for example, in the projector when it sees a `FIELD_SET`) and return
-the delete frame to those subjects.
+The projector withholds a whole batch patch that carries a whisper from
+everyone else. A `FIELD_DELETE` of `whisper` carries no value, so it reaches no
+one unless the projector remembers the last whisper and returns the delete to
+its participants.
 
 ## Key-Value Stores & Email
 
