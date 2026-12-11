@@ -157,8 +157,8 @@ under an excluded prefix never fall back, so `GET /api/missing` from a browser
 returns the API's 404. With `ProblemDetailsPlugin`, that 404 is
 `application/problem+json`. `exclude_prefixes` defaults to `()`. The example
 lists the recommended prefixes for an app that also serves an API, WebSockets,
-live state, agents, or well-known files. Prefixes match at path-segment boundaries, so `/api` excludes
-`/api/users` but not `/apiary`.
+live state, agents, or well-known files. Prefixes match at path-segment
+boundaries, so `/api` excludes `/api/users` but not `/apiary`.
 
 To render the HTML shell from a build manifest instead of a disk
 `index.html`, pass `manifest`. The plugin injects the entry's script and
