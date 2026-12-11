@@ -638,6 +638,77 @@ fn accept_open(response: &PendingResponse) -> Result<OpenAccept, StatusCode> {
     }
 }
 
+/// The outcome of [`admit_upgrade`] for an admitted upgrade.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AdmittedUpgrade<'a> {
+    /// The single allowed `Origin`, when the request carried one.
+    pub origin: Option<&'a str>,
+    /// The application subprotocol selected in server order.
+    pub selected: Option<&'a str>,
+    /// The session bytes of the spent grant on the ticket path.
+    pub session: Option<Vec<u8>>,
+}
+
+/// Run the transport, origin, ticket offer, grant, and socket-credential checks, in that order.
+///
+/// The ticket path consumes the grant before comparing its bindings, so a mismatch spends the
+/// ticket. Each rejection returns the HTTP status the ingress answers with.
+pub(crate) fn admit_upgrade<'a>(
+    config: &'a RealtimeMountConfig,
+    headers: &'a HeaderMap,
+    topic: &str,
+    secure: bool,
+    bind_is_loopback: bool,
+    grants: &GrantStore,
+    now_ms: u64,
+) -> Result<AdmittedUpgrade<'a>, StatusCode> {
+    if !(secure || (config.allow_insecure_loopback && bind_is_loopback)) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin = match (origins.next(), origins.next()) {
+        (None, _) => None,
+        (Some(value), None) => match value.to_str() {
+            Ok(origin) if origin_allowed(&config.origins, origin) => Some(origin),
+            _ => return Err(StatusCode::FORBIDDEN),
+        },
+        (Some(_), Some(_)) => return Err(StatusCode::FORBIDDEN),
+    };
+    let (offer, selected) = parse_offer(headers, &config.protocols);
+    let session = match offer {
+        TicketOffer::Invalid => return Err(StatusCode::FORBIDDEN),
+        TicketOffer::One(ticket) => {
+            let (Some(origin), Some(_)) = (origin, selected) else {
+                return Err(StatusCode::FORBIDDEN);
+            };
+            let grant = grants
+                .consume(
+                    &ticket_digest(ticket),
+                    &config.path_prefix,
+                    &config.audience,
+                    origin,
+                    topic,
+                    now_ms,
+                )
+                .ok_or(StatusCode::UNAUTHORIZED)?;
+            Some(grant.session)
+        }
+        TicketOffer::None => {
+            if !config.socket_credentials
+                || (origin.is_none() && !has_bearer_authorization(headers))
+            {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            None
+        }
+    };
+    Ok(AdmittedUpgrade {
+        origin,
+        selected,
+        session,
+    })
+}
+
 /// Authorize and accept an upgrade to `{path_prefix}/{topic}` on an authorized realtime mount.
 ///
 /// Rust checks the transport, origin, ticket, and session expiry, then asks Python to open the
@@ -670,47 +741,22 @@ pub async fn handle_realtime_upgrade(
     let Some(on_upgrade) = on_upgrade else {
         return rejection(StatusCode::UPGRADE_REQUIRED);
     };
-    let transport_allowed =
-        secure || (config.allow_insecure_loopback && state.config.bind.ip().is_loopback());
-    if !transport_allowed {
-        return rejection(StatusCode::FORBIDDEN);
-    }
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    let origin = match (origins.next(), origins.next()) {
-        (None, _) => None,
-        (Some(value), None) => match value.to_str() {
-            Ok(origin) if origin_allowed(&config.origins, origin) => Some(origin),
-            _ => return rejection(StatusCode::FORBIDDEN),
-        },
-        (Some(_), Some(_)) => return rejection(StatusCode::FORBIDDEN),
-    };
-    let (offer, selected) = parse_offer(headers, &config.protocols);
-    let session = match offer {
-        TicketOffer::Invalid => return rejection(StatusCode::FORBIDDEN),
-        TicketOffer::One(ticket) => {
-            let (Some(origin), Some(_)) = (origin, selected) else {
-                return rejection(StatusCode::FORBIDDEN);
-            };
-            let Some(grant) = realtime.grants.consume(
-                &ticket_digest(ticket),
-                &config.path_prefix,
-                &config.audience,
-                origin,
-                topic,
-                unix_now_ms(),
-            ) else {
-                return rejection(StatusCode::UNAUTHORIZED);
-            };
-            Some(grant.session)
-        }
-        TicketOffer::None => {
-            if !config.socket_credentials
-                || (origin.is_none() && !has_bearer_authorization(headers))
-            {
-                return rejection(StatusCode::UNAUTHORIZED);
-            }
-            None
-        }
+    let bind_is_loopback = state.config.bind.ip().is_loopback();
+    let AdmittedUpgrade {
+        origin,
+        selected,
+        session,
+    } = match admit_upgrade(
+        config,
+        headers,
+        topic,
+        secure,
+        bind_is_loopback,
+        &realtime.grants,
+        unix_now_ms(),
+    ) {
+        Ok(admitted) => admitted,
+        Err(status) => return rejection(status),
     };
 
     let _handshake_permit = if let Some(controller) = state.dispatcher.backpressure() {
@@ -1360,6 +1406,214 @@ mod tests {
         assert_eq!(ingress.next_conn_id(), 1);
         assert_eq!(ingress.next_conn_id(), 2);
         assert_eq!(ingress.mounts[0].recheck, Duration::from_secs(1));
+    }
+
+    fn ticket_grant(ticket: &str, topic: &str) -> GrantRecord {
+        GrantRecord {
+            digest: ticket_digest(ticket),
+            topic: topic.to_owned(),
+            ..grant(0, 2_000)
+        }
+    }
+
+    fn upgrade_headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for &(name, value) in pairs {
+            headers.append(
+                HeaderName::from_static(name),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn ticket_offer() -> String {
+        format!("{LIVE_STATE}, {TICKET_PREFIX}{TICKET}")
+    }
+
+    #[test]
+    fn admit_upgrade_ticket_path_returns_session() {
+        let config = mount_config("/live", 4);
+        let store = GrantStore::Local(LocalGrantTable::new(4));
+        let record = ticket_grant(TICKET, "room-1");
+        assert_eq!(store.put(record.clone(), 1_000), GrantPut::Stored);
+        let offer = ticket_offer();
+        let headers = upgrade_headers(&[
+            ("origin", "https://app.test"),
+            ("sec-websocket-protocol", &offer),
+        ]);
+        let admitted = admit_upgrade(&config, &headers, "room-1", true, false, &store, 1_000);
+        assert_eq!(
+            admitted,
+            Ok(AdmittedUpgrade {
+                origin: Some("https://app.test"),
+                selected: Some(LIVE_STATE),
+                session: Some(record.session),
+            })
+        );
+    }
+
+    #[test]
+    fn admit_upgrade_rejections_keep_order() {
+        let offer = ticket_offer();
+        let short_offer = format!("{LIVE_STATE}, {TICKET_PREFIX}{}", &TICKET[1..]);
+        let insecure = RealtimeMountConfig {
+            allow_insecure_loopback: false,
+            ..mount_config("/live", 4)
+        };
+        let credentials = RealtimeMountConfig {
+            socket_credentials: true,
+            ..mount_config("/live", 4)
+        };
+        type Case<'h> = (
+            &'static str,
+            RealtimeMountConfig,
+            Vec<(&'static str, &'h str)>,
+            bool,
+            StatusCode,
+        );
+        let cases: Vec<Case<'_>> = vec![
+            (
+                "insecure transport without loopback opt-out",
+                insecure,
+                vec![
+                    ("origin", "https://evil.test"),
+                    ("sec-websocket-protocol", "x"),
+                ],
+                false,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "two origins",
+                mount_config("/live", 4),
+                vec![
+                    ("origin", "https://app.test"),
+                    ("origin", "https://app.test"),
+                    ("sec-websocket-protocol", &offer),
+                ],
+                true,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "disallowed origin",
+                mount_config("/live", 4),
+                vec![
+                    ("origin", "https://evil.test"),
+                    ("sec-websocket-protocol", &offer),
+                ],
+                true,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "invalid ticket offer",
+                mount_config("/live", 4),
+                vec![
+                    ("origin", "https://app.test"),
+                    ("sec-websocket-protocol", &short_offer),
+                ],
+                true,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "ticket without origin",
+                mount_config("/live", 4),
+                vec![("sec-websocket-protocol", &offer)],
+                true,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "ticket without a selected protocol",
+                mount_config("/live", 4),
+                vec![
+                    ("origin", "https://app.test"),
+                    ("sec-websocket-protocol", &offer[LIVE_STATE.len() + 2..]),
+                ],
+                true,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "ticket with no grant",
+                mount_config("/live", 4),
+                vec![
+                    ("origin", "https://app.test"),
+                    ("sec-websocket-protocol", &offer),
+                ],
+                true,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "no ticket and socket credentials off",
+                mount_config("/live", 4),
+                vec![
+                    ("origin", "https://app.test"),
+                    ("authorization", "Bearer token"),
+                ],
+                true,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "no ticket, no origin, and no bearer",
+                credentials,
+                vec![("authorization", "Basic dXNlcg==")],
+                true,
+                StatusCode::UNAUTHORIZED,
+            ),
+        ];
+        for (name, config, pairs, secure, status) in cases {
+            let store = GrantStore::Local(LocalGrantTable::new(4));
+            let headers = upgrade_headers(&pairs);
+            assert_eq!(
+                admit_upgrade(&config, &headers, "room-1", secure, false, &store, 1_000),
+                Err(status),
+                "{name}"
+            );
+        }
+
+        let credentials = RealtimeMountConfig {
+            socket_credentials: true,
+            ..mount_config("/live", 4)
+        };
+        let store = GrantStore::Local(LocalGrantTable::new(4));
+        let headers = upgrade_headers(&[("authorization", "bearer token")]);
+        assert_eq!(
+            admit_upgrade(&credentials, &headers, "room-1", false, true, &store, 1_000),
+            Err(StatusCode::FORBIDDEN)
+        );
+        let loopback = RealtimeMountConfig {
+            allow_insecure_loopback: true,
+            ..credentials
+        };
+        assert_eq!(
+            admit_upgrade(&loopback, &headers, "room-1", false, true, &store, 1_000),
+            Ok(AdmittedUpgrade {
+                origin: None,
+                selected: None,
+                session: None,
+            })
+        );
+    }
+
+    #[test]
+    fn admit_upgrade_spends_grant_on_mismatch() {
+        let config = mount_config("/live", 4);
+        let store = GrantStore::Local(LocalGrantTable::new(4));
+        assert_eq!(
+            store.put(ticket_grant(TICKET, "room-1"), 1_000),
+            GrantPut::Stored
+        );
+        let offer = ticket_offer();
+        let headers = upgrade_headers(&[
+            ("origin", "https://app.test"),
+            ("sec-websocket-protocol", &offer),
+        ]);
+        assert_eq!(
+            admit_upgrade(&config, &headers, "room-2", true, false, &store, 1_000),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            admit_upgrade(&config, &headers, "room-1", true, false, &store, 1_000),
+            Err(StatusCode::UNAUTHORIZED)
+        );
     }
 
     #[test]
