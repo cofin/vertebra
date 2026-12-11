@@ -8,6 +8,7 @@ from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import PermissionDeniedException, WebSocketDisconnect
 from vertebra.framework._websocket import WebSocket
 from vertebra.framework.di import Provider, TypeDependency
+from vertebra.framework.middleware._config import ProxyHeadersConfig
 from vertebra.testing import AsyncTestClient, SyncTestClient, WebSocketDenialError
 from vertebra.typing import ImproperConfigurationError
 
@@ -197,3 +198,42 @@ def test_route_added_after_entry_is_served() -> None:
 
         with client.websocket_connect("/late") as ws:
             assert ws.receive_text() == "late"
+
+
+def _origin_app(proxy: ProxyHeadersConfig | None) -> Vertebra:
+    app = Vertebra(proxy_headers_config=proxy)
+
+    @app.websocket("/chat")
+    async def chat(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.send_text("ok")
+
+    return app
+
+
+@pytest.mark.parametrize(
+    ("trusted_hosts", "forwarded_host", "accepted"),
+    [
+        pytest.param(("10.0.0.0/8",), "app.test, lb.internal", True, id="host-at-the-hop-past-trusted-proxies"),
+        pytest.param(("10.0.0.0/8",), "lb.internal, app.test", False, id="hop-selection-is-positional"),
+        pytest.param(("192.0.2.0/24",), "app.test, lb.internal", False, id="untrusted-peer"),
+    ],
+)
+def test_client_applies_trusted_proxy_headers_like_the_ingress(
+    trusted_hosts: tuple[str, ...], forwarded_host: str, accepted: bool
+) -> None:
+    app = _origin_app(ProxyHeadersConfig(trusted_hosts=trusted_hosts))
+    headers = {
+        "origin": "https://app.test",
+        "x-forwarded-for": "198.51.100.1, 10.0.0.2",
+        "x-forwarded-host": forwarded_host,
+        "x-forwarded-proto": "http, https",
+    }
+    with SyncTestClient(app, base_url="http://internal:8000", client=("10.0.0.5", 40000)) as client:
+        if accepted:
+            with client.websocket_connect("/chat", headers=headers) as socket:
+                assert socket.receive_text() == "ok"
+        else:
+            with pytest.raises(WebSocketDenialError) as denied, client.websocket_connect("/chat", headers=headers):
+                pass
+            assert denied.value.status_code == 403

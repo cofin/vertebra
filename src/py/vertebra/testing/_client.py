@@ -24,7 +24,13 @@ from vertebra.framework._exceptions import (
     MethodNotAllowedException,
     NotFoundException,
 )
-from vertebra.framework.middleware._builtin import build_builtin_middlewares
+from vertebra.framework.middleware._builtin import (
+    _ip_in_networks,
+    _parse_ip,
+    _parse_trusted_networks,
+    build_builtin_middlewares,
+    resolve_trusted_forwarding,
+)
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
@@ -412,6 +418,10 @@ class _BaseTestClient:
         )
         _, _, raw_query = path_with_query.partition("?")
         resolved_client = client if client is not None else self._client
+        if native is not None:
+            scheme, merged_headers, resolved_client = self._apply_trusted_proxy_headers(
+                scheme, merged_headers, resolved_client
+            )
         scope = build_websocket_scope(
             scheme=scheme,
             netloc=netloc,
@@ -425,6 +435,31 @@ class _BaseTestClient:
             extensions=extensions,
         )
         return target, scope
+
+    def _apply_trusted_proxy_headers(
+        self,
+        scheme: str,
+        headers: list[tuple[str, str]],
+        client: tuple[str, int] | None,
+    ) -> tuple[str, list[tuple[str, str]], tuple[str, int] | None]:
+        """Resolve scheme, ``Host``, and client from trusted proxy headers as the ingress does before an upgrade.
+
+        Native WebSocket routes read the resolved values, so in-process handshakes need the same
+        hop selection the Rust ingress applies (``CompiledProxyHeaders::apply``).
+        """
+        config = self._app.proxy_headers_config
+        if config is None or client is None or config.trusted_proxy_hops == 0:
+            return scheme, headers, client
+        networks = _parse_trusted_networks(config.trusted_hosts)
+        peer_ip = _parse_ip(client[0])
+        if peer_ip is None or not _ip_in_networks(peer_ip, networks):
+            return scheme, headers, client
+        request = Request.from_parts("GET", "/", headers=headers, tls=scheme == "https", client=client)
+        forwarded_client, tls, forwarded_host = resolve_trusted_forwarding(request, networks, config.trusted_proxy_hops)
+        if forwarded_host is not None:
+            headers = [(name, value) for name, value in headers if name.lower() != "host"]
+            headers.append(("host", forwarded_host))
+        return ("https" if tls else "http"), headers, forwarded_client
 
     def _prepare_nested_request(
         self,

@@ -506,9 +506,11 @@ HTTP denials carry `cache-control: no-store`.
 
 The same-origin check compares host and port, never the raw scheme. Default
 ports (`80` for `http`/`ws`, `443` for `https`/`wss`) drop out on both sides,
-and hosts compare case-insensitively. When `proxy_headers_config` is set and
-the peer is in its `trusted_hosts`, the last `x-forwarded-proto` and the last
-valid `x-forwarded-host` replace the scheme and host. When the public origin
+and hosts compare case-insensitively. The check uses the `Host` header and
+scheme after `proxy_headers_config` has been applied: for a peer in
+`trusted_hosts`, the server takes `x-forwarded-host` and `x-forwarded-proto`
+from the hop that `x-forwarded-for` resolves to, the same way it does for
+HTTP requests, and the test clients do the same. When the public origin
 differs from what your proxy forwards, set `allowed_origins`. A rejected origin
 gets HTTP 403, or close `4403` without HTTP denial support.
 

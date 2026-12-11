@@ -91,28 +91,22 @@ async def test_missing_origin_passes_and_duplicate_fails() -> None:
     assert duplicate.sent[0]["status"] == 403
 
 
-async def test_trusted_forwarded_proto_normalizes_443() -> None:
-    app = _app(proxy=ProxyHeadersConfig(trusted_hosts=("10.0.0.0/8",)))
-    headers = [("origin", "https://app.test"), ("host", "app.test:443"), ("x-forwarded-proto", "http, https")]
+@pytest.mark.parametrize("client", [_TRUSTED_PEER, _UNTRUSTED_PEER])
+async def test_resolved_host_and_scheme_decide_behind_proxies(client: tuple[str, int]) -> None:
+    app = _app(proxy=ProxyHeadersConfig(trusted_hosts=("*",)))
+    resolved = [
+        ("origin", "https://public.example.com"),
+        ("host", "public.example.com"),
+        ("x-forwarded-host", "public.example.com, lb.internal"),
+        ("x-forwarded-proto", "https"),
+    ]
+    unresolved = [("origin", "https://app.test"), ("host", "internal:8000"), ("x-forwarded-host", "app.test")]
 
-    trusted = await _connect(app, headers, client=_TRUSTED_PEER)
-    untrusted = await _connect(app, headers, client=_UNTRUSTED_PEER)
+    accepted = await _connect(app, resolved, scheme="wss", client=client)
+    refused = await _connect(app, unresolved, client=client)
 
-    assert _accepted(trusted)
-    assert untrusted.sent[0]["status"] == 403
-
-
-async def test_trusted_forwarded_host_replaces_host() -> None:
-    app = _app(proxy=ProxyHeadersConfig(trusted_hosts=("10.0.0.0/8",)))
-    headers = [("origin", "https://app.test"), ("host", "internal:8000"), ("x-forwarded-host", "app.test")]
-
-    trusted = await _connect(app, headers, client=_TRUSTED_PEER)
-    untrusted = await _connect(app, headers, client=_UNTRUSTED_PEER)
-    without_proxy_config = await _connect(_app(), headers, client=_TRUSTED_PEER)
-
-    assert _accepted(trusted)
-    assert untrusted.sent[0]["status"] == 403
-    assert without_proxy_config.sent[0]["status"] == 403
+    assert _accepted(accepted)
+    assert refused.sent[0]["status"] == 403
 
 
 async def test_allowed_origins_override() -> None:
