@@ -95,6 +95,12 @@ sources:
   - id: src-spanner-events
     resource: repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/events.py
     title: SpannerEventQueueStore DDL OPTIONS normalization across GoogleSQL and spangres
+  - id: src-sqlspec-native-plugin
+    resource: repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin
+    title: Native SQLSpecPlugin replica and routing session keys without routing middleware
+  - id: src-sqlspec-proxy-config
+    resource: repo:src/py/vertebra/extensions/sqlspec/plugin.py::ProxyAsyncConfig
+    title: Brokered proxy config forwarding the wrapped config's driver_type
 ---
 
 # SQLSpec Adapter, Proxy & Store Limitations
@@ -107,9 +113,17 @@ sources:
 - **Session Reset Bounds (`reset_session_on_release=True`)**: BigQuery skips stateless REST connections and calls `BQ.ABORT_SESSION` only when a `session_id` exists; Spanner clears only local transaction flags; DuckDB drops temporary objects/non-baseline catalogs and restores pragmas; MSSQL executes `EXEC sp_reset_connection` as a T-SQL batch rather than setting a TDS packet flag [^src-sqlspec-bigquery-typing] [^src-sqlspec-spanner-typing] [^src-sqlspec-duckdb-typing] [^src-sqlspec-mssql-typing].
 - **Storage Aliases, Direct Arrow Writes, Tenant Guards & Replica Cloud Auth**: `register_storage_alias` preserves pre-configured store instances across `clear_cache()` (rejecting extra kwargs on pre-configured `ObjectStoreBackend`) [^src-sqlspec-storage]. Under `sqlspec>=0.75.0`, `ObjectStoreBackend` implements `DirectStreamWriteProtocol` (`supports_direct_arrow_write`, `open_write_stream_sync`, `open_write_stream_async`) and direct `write_arrow_sync`/`write_arrow_async` streaming across `parquet`, `arrow-ipc`, and `csv` (`overwrite=False` -> `if_not_exists=True`) [^src-sqlspec-storage]. BigQuery and Spanner reject `tenant_predicate` / `tenant_id` with `NotSupportedError` [^src-sqlspec-bigquery-driver] [^src-sqlspec-spanner-driver]. `derive_pool` preserves `token_provider` and CA bundles across PostgreSQL/MySQL replicas, though AWS SigV4 providers bind one `endpoint_host` and need per-replica overrides [^src-sqlspec-postgres-config] [^src-sqlspec-mysql-config] [^src-dbapi-sync].
 - **Store & Event DDL Bounds**: Standalone `SQLSpecStore` emits SQLite schema-qualified indexes using `CREATE INDEX IF NOT EXISTS schema.idx ON bare_table` [^src-sqlspec-store]. `SpannerEventQueueStore._normalize_ddl_options` validates `table_options`/`index_options` string types on GoogleSQL and silently omits `OPTIONS` clauses on PostgreSQL-dialect Spanner (`spangres`) [^src-spanner-events].
+- **Native Plugin Read Routing Bounds**: The native `SQLSpecPlugin` registers replica and routing session keys but no routing middleware (routing headers, primary-pin cookies), no replica pool key, and no type keys for replica or routing sessions. A brokered `ProxyAsyncConfig` reports the wrapped config's `driver_type` while its sessions are `ProxyAsyncDriver` instances [^src-sqlspec-native-plugin] [^src-sqlspec-proxy-config].
 <!-- truth: end -->
 
 ## Operational Boundaries
+
+### Native `SQLSpecPlugin` Read Routing
+
+- **No Routing Middleware**: [`SQLSpecPlugin`](../../../../../src/py/vertebra/extensions/sqlspec/native.py)[^src-sqlspec-native-plugin] registers `db_replica_session`, `db_replica_connection`, and an opt-in `routing_session_key` session, but it reads no routing headers, sets no primary-pin cookies, and ignores `default_routing_mode`. Handlers choose the primary, replica, or routing session by dependency key.
+- **No Replica Pool or Type Keys**: There is no `db_replica_pool` key. Replica and routing sessions inject only by name, because a replica driver shares the primary's driver type and a type key would collide.
+- **Replica Fallback**: Vertebra adapter configs report `supports_read_routing=True` even without replicas, and upstream `provide_replica_session()` then returns a primary session. That session still only exits its context; it never commits or rolls back.
+- **Proxy Driver Type**: A brokered [`ProxyAsyncConfig`](../../../../../src/py/vertebra/extensions/sqlspec/plugin.py)[^src-sqlspec-proxy-config] forwards the wrapped config's `driver_type`, so the plugin keys its type provider by that driver class while the injected sessions are `ProxyAsyncDriver` instances. Inject brokered sessions by name when the concrete class matters.
 
 ### Cached-Statement Executor & Reconnect Caveats
 
@@ -160,3 +174,5 @@ sources:
 [^src-dbapi-sync]: `src/py/vertebra/db/dbapi/_sync.py` — PEP 249 `connect_args` allowlists and `+vtb` scheme normalization.
 [^src-sqlspec-store]: `src/py/vertebra/extensions/sqlspec/store.py` — Standalone `SQLSpecStore` key-value store and SQLite schema-qualified index DDL.
 [^src-spanner-events]: `src/py/vertebra/extensions/sqlspec/adapters/spanner/events.py` — `SpannerEventQueueStore` DDL `OPTIONS` normalization across GoogleSQL and `spangres`.
+[^src-sqlspec-native-plugin]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Native `SQLSpecPlugin` replica and routing session keys without routing middleware.
+[^src-sqlspec-proxy-config]: `src/py/vertebra/extensions/sqlspec/plugin.py::ProxyAsyncConfig` — Brokered proxy config forwarding the wrapped config's `driver_type`.

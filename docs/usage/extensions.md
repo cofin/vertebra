@@ -122,6 +122,8 @@ app = Litestar(
     ```
 
 - **Native Vertebra plugin**: `SQLSpecPlugin(config)` wires SQLSpec directly into `Vertebra` with zero `litestar` import. It manages pool creation on startup and shutdown teardown, reads per-config options from `extension_config["vertebra"]` (falling back to `extension_config["litestar"]` for shared configs), commits or rolls back request-scoped transactions (`manual`, `autocommit`, or `autocommit_include_redirect`), injects `SQLSpec`, driver, connection, and pool dependencies, and mounts the `vtb sqlspec` CLI group (and `vtb db` alias when unused) for migrations and ADK commands.
+- **Type injection**: Each driver or connection type held by one `SQLSpecPlugin` config injects by type, so a PostgreSQL config and a SQLite config both resolve through `TypeDependency`. A type shared by several configs injects by type only for the default binding (`bind_key` of `None`, `""`, `"default"`, or `"primary"`, else the first config of that sync/async kind); the others inject by name.
+- **Replica and routing sessions**: Every `SQLSpecPlugin` config registers a request-scoped replica session under `replica_session_key` (default `db_replica_session`, or `<session_key>_replica` for a named binding) and its connection under `replica_connection_key` (default `db_replica_connection`, or `<connection_key>_replica`). A replica session reads from the config's replicas, falls back to the primary when none are configured, and never commits or rolls back. Setting `routing_session_key` adds a session that sends safe reads to replicas and writes to the primary, and commits or rolls back under the config's `commit_mode`. Every session, connection, pool, replica, and routing key must be unique across all configs; a clash raises `ImproperConfigurationError` when the plugin is created.
 - **Per-engine adapters**: Dedicated subpackages cover PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, and Spangres, each paired with sync and async data dictionaries for schema introspection.
 - **ADK, Events, and Litestar stores**: Every engine config wires session, memory, artifact, event-queue, and Litestar stores. Binary ADK artifacts are stored in object storage via `ArtifactReference` instead of database columns.
 - **Shared-memory proxy**: `ProxySyncConfig` and `ProxyAsyncConfig` lease pooled connections from the parent process over shared memory so multi-worker deployments keep a bounded connection count.
@@ -133,7 +135,7 @@ app = Litestar(
 ```python
 from typing import Any
 
-from vertebra import TypeDependency, Vertebra, get
+from vertebra import NamedDependency, TypeDependency, Vertebra, get
 from vertebra.extensions.sqlspec import (
     PostgresAsyncConfig,
     PostgresAsyncDriver,
@@ -150,6 +152,8 @@ sqlite_cfg = SQLiteSyncConfig(
 )
 pg_cfg = PostgresAsyncConfig(
     dsn="postgresql://app_user:secret@localhost:5432/app",
+    replicas=["postgresql://app_user:secret@replica:5432/app"],
+    extension_config={"vertebra": {"routing_session_key": "db_routing"}},
 )
 
 
@@ -161,8 +165,16 @@ async def db_health(
     return dict(row)
 
 
+@get("/orders/count")
+async def order_count(
+    db_replica_session: NamedDependency[PostgresAsyncDriver],
+) -> dict[str, int]:
+    total = await db_replica_session.select_value("SELECT COUNT(*) FROM orders")
+    return {"total": int(total)}
+
+
 app = Vertebra(
-    route_handlers=[db_health],
+    route_handlers=[db_health, order_count],
     plugins=[SQLSpecPlugin([pg_cfg, sqlite_cfg])],
 )
 kv_store = SQLSpecStore(sqlite_cfg, table_name="app_kv_store")
