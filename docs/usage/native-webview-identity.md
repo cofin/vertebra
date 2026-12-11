@@ -357,6 +357,10 @@ from vertebra.framework.security import Principal
 
 
 class Accounts(Protocol):
+    async def save_pending_signup(self, signup_tx: str, *, user_name: str) -> None: ...
+
+    async def pending_user_name(self, signup_tx: str) -> str: ...
+
     async def insert(self, *, user_name: str, user_handle: bytes) -> str: ...
 
     async def delete(self, account_id: str) -> None: ...
@@ -369,16 +373,17 @@ class BeginSignup(msgspec.Struct, rename="camel"):
 
 class FinishSignup(msgspec.Struct, rename="camel"):
     challenge_id: str
-    user_name: str
     credential: PasskeyRegistrationCredential
 
 
 @post("/auth/passkeys/signup/begin")
 async def begin_signup(
     passkeys: TypeDependency[PasskeyService],
+    accounts: TypeDependency[Accounts],
     signup_tx: FromHeader[str],
     body: JSONBody[BeginSignup],
 ) -> PasskeyRegistrationStart:
+    await accounts.save_pending_signup(signup_tx, user_name=body.user_name)
     return await passkeys.begin_signup(
         "https://login.example.com",
         binding=signup_tx,
@@ -394,8 +399,10 @@ async def finish_signup(
     signup_tx: FromHeader[str],
     body: JSONBody[FinishSignup],
 ) -> dict[str, str]:
+    user_name = await accounts.pending_user_name(signup_tx)
+
     async def create_account(user_handle: bytes, credential: PasskeyCredential) -> Principal:
-        account_id = await accounts.insert(user_name=body.user_name, user_handle=user_handle)
+        account_id = await accounts.insert(user_name=user_name, user_handle=user_handle)
         return Principal(subject=account_id)
 
     async def discard_account(principal: Principal) -> None:
@@ -412,7 +419,9 @@ async def finish_signup(
 ```
 
 - No session exists yet, so bind both calls to an application-issued signup
-  transaction, the same way sign-in uses a login transaction.
+  transaction, the same way sign-in uses a login transaction. Keep the
+  requested user name with that transaction on the server, so the finish
+  request reads it back instead of trusting the client to send it again.
 - No account or credential exists until `finish_signup` succeeds. A cancelled
   browser prompt or a rejected attestation leaves nothing behind.
   `create_account` runs only after the attestation verifies and the credential
@@ -425,6 +434,11 @@ async def finish_signup(
 - Once `create_account` returns, the store write and `discard_account` finish
   even if the request task is cancelled, for example by a timeout or a client
   disconnect. `finish_signup` then re-raises the cancellation.
+- On asyncio, the store write and `discard_account` run in a separate task that
+  gets a copy of the request's context. Hand a shared transaction to the store
+  as an object or through a context variable. State keyed on the current task,
+  such as `async_scoped_session(scopefunc=asyncio.current_task)`, resolves to a
+  different session inside that task.
 - A server shutdown that cancels every task can still interrupt the store
   write. A single transaction covering the account and passkey rows is the
   reliable pattern.

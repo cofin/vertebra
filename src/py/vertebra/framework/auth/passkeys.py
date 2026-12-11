@@ -518,6 +518,10 @@ class PasskeyService:
         write or ``discard_account``: both run to completion, and the cancellation is then
         re-raised. A loop-wide cancellation that cancels every task, such as a forced shutdown
         drain, can still interrupt the store write, so the store's own atomicity decides the outcome.
+        On asyncio, the store write and ``discard_account`` run in a separate task that receives a
+        copy of the caller's context. Pass a shared transaction to the store as an object or through
+        a context variable, never through state keyed on the current task, such as
+        ``async_scoped_session(scopefunc=asyncio.current_task)``.
 
         For SQL-backed stores sharing a database with the application's account table, prefer
         executing account creation, handle binding, and credential insertion within a single
