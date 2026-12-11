@@ -8,6 +8,12 @@ from collections.abc import Callable
 
 import msgspec
 
+from vertebra.server._realtime import _OP_CLOSE, _OP_FRAME, _OP_OPEN, _OP_RECHECK
+from vertebra.server._realtime import _REPLY_EXPIRY as REPLY_EXPIRY
+from vertebra.server._realtime import _REPLY_PUBLISH as REPLY_PUBLISH
+from vertebra.server._realtime import _REPLY_SEND as REPLY_SEND
+from vertebra.server._realtime import _REPLY_TOPIC as REPLY_TOPIC
+
 __all__ = (
     "REPLY_EXPIRY",
     "REPLY_PUBLISH",
@@ -21,19 +27,6 @@ __all__ = (
     "encode_recheck_op",
 )
 
-REPLY_SEND = 1
-"""Reply record: bytes sent to the requesting socket."""
-REPLY_PUBLISH = 2
-"""Reply record: bytes published on the connection's room topic."""
-REPLY_TOPIC = 3
-"""Reply record: the private room topic of an accepted open."""
-REPLY_EXPIRY = 4
-"""Reply record: session expiry of an accepted open, Unix milliseconds as little-endian u64."""
-
-_OP_OPEN = 1
-_OP_FRAME = 2
-_OP_RECHECK = 3
-_OP_CLOSE = 4
 _DIGEST_BYTES = 32
 _MAX_FIELD_BYTES = 128
 _MAX_SESSION_BYTES = 4096
