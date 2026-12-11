@@ -282,7 +282,7 @@ class MemoryPasskeyStore:
             return True
 
     async def add_signup_credential(self, credential: PasskeyCredential) -> bool:
-        """Check the credential ID and both handle maps, then write all three under one lock."""
+        """Bind the handle and insert the credential atomically within this process."""
         credential_key = (credential.rp_id, credential.id)
         subject_key = (credential.rp_id, credential.tenant_id, credential.subject)
         owner_key = (credential.rp_id, credential.tenant_id, credential.user_handle)
@@ -518,15 +518,15 @@ class PasskeyService:
         write or ``discard_account``: both run to completion, and the cancellation is then
         re-raised. A loop-wide cancellation that cancels every task, such as a forced shutdown
         drain, can still interrupt the store write, so the store's own atomicity decides the outcome.
-        On asyncio, the store write and ``discard_account`` run in a separate task that receives a
-        copy of the caller's context. Pass a shared transaction to the store as an object or through
+        The store write and ``discard_account`` run in a separate task that receives a copy of the
+        caller's context. Pass a shared transaction to the store as an object or through
         a context variable, never through state keyed on the current task, such as
         ``async_scoped_session(scopefunc=asyncio.current_task)``.
 
-        For SQL-backed stores sharing a database with the application's account table, prefer
-        executing account creation, handle binding, and credential insertion within a single
-        database transaction so partial failures roll back atomically; use ``discard_account``
-        when account and passkey storage span separate backends.
+        For SQL-backed stores sharing a database with the application's account table, run account
+        creation and ``add_signup_credential`` in one database transaction so partial failures roll
+        back atomically; use ``discard_account`` when account and passkey storage span separate
+        backends.
 
         Args:
             challenge_id: Single-use signup transaction identifier returned by ``begin_signup``.
@@ -641,25 +641,21 @@ class PasskeyService:
         discard_account: Callable[[Principal], Awaitable[None] | None] | None,
     ) -> PasskeyCredential:
         """Run signup persistence and compensation to completion, then re-raise any caller cancellation."""
-        work = self._persist_signup(provisional, principal, discard_account)
+        task = asyncio.create_task(self._store_or_discard_signup(provisional, principal, discard_account))
+        cancelled: asyncio.CancelledError | None = None
         with CancelScope(shield=True):
-            if not self._running_on_asyncio():
-                return await work
-            task = asyncio.ensure_future(work)
-            cancelled: asyncio.CancelledError | None = None
             while not task.done():
                 try:
                     await asyncio.wait((task,))
                 except asyncio.CancelledError as error:
                     cancelled = error
-            if cancelled is not None:
-                if not task.cancelled():
-                    task.exception()
-                raise cancelled
-            return task.result()
-        raise RuntimeError("Passkey signup persistence scope exited without a result")
+        if cancelled is not None:
+            if not task.cancelled():
+                task.exception()
+            raise cancelled
+        return task.result()
 
-    async def _persist_signup(
+    async def _store_or_discard_signup(
         self,
         provisional: PasskeyCredential,
         principal: Principal,
@@ -667,14 +663,20 @@ class PasskeyService:
     ) -> PasskeyCredential:
         """Store the signup credential, or discard the new account when storing fails."""
         try:
-            return await self._finalize_signup_credential(provisional, principal)
+            return await self._store_signup_credential(provisional, principal)
         except BaseException:
-            await self._discard_signup_account(discard_account, principal)
+            if discard_account is not None:
+                try:
+                    cleanup = discard_account(principal)
+                    if inspect.isawaitable(cleanup):
+                        await cleanup
+                except Exception:
+                    _logger.warning(
+                        "Passkey signup account discard failed for subject %r", principal.subject, exc_info=True
+                    )
             raise
 
-    async def _finalize_signup_credential(
-        self, provisional: PasskeyCredential, principal: Principal
-    ) -> PasskeyCredential:
+    async def _store_signup_credential(self, provisional: PasskeyCredential, principal: Principal) -> PasskeyCredential:
         """Validate the created principal, then bind its handle and store its credential in one write."""
         if not principal.subject or principal.tenant_id != provisional.tenant_id:
             raise PasskeyError("Passkey signup account creation failed")
@@ -682,29 +684,6 @@ class PasskeyService:
         if not await self._store.add_signup_credential(saved):
             raise PasskeyError("Passkey registration proof is invalid")
         return saved
-
-    async def _discard_signup_account(
-        self,
-        discard_account: Callable[[Principal], Awaitable[None] | None] | None,
-        principal: Principal,
-    ) -> None:
-        """Run the application's compensating discard callback and log its failures."""
-        if discard_account is None:
-            return
-        try:
-            cleanup = discard_account(principal)
-            if inspect.isawaitable(cleanup):
-                await cleanup
-        except Exception:
-            _logger.warning("Passkey signup account discard failed for subject %r", principal.subject, exc_info=True)
-
-    @staticmethod
-    def _running_on_asyncio() -> bool:
-        """Report whether the current coroutine runs inside an asyncio task."""
-        try:
-            return asyncio.current_task() is not None
-        except RuntimeError:
-            return False
 
     def _build_creation_options(
         self, grant: PasskeyChallenge, user_handle: bytes, user_name: str, display_name: str | None
