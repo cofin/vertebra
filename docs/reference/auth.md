@@ -214,6 +214,18 @@ Authentication, layered policies, authorization guards, first-party sessions, ro
       members: false
       summary: false
 
+::: vertebra.framework.auth.passkeys.PasskeyStore
+    options:
+      heading_level: 4
+      members:
+        - get_or_create_user_handle
+        - put_challenge
+        - consume_challenge
+        - add_credential
+        - add_signup_credential
+        - get_credential
+        - update_credential
+
 ::: vertebra.framework.auth.passkeys.PasskeyService
     options:
       heading_level: 3
