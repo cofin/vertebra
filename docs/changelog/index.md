@@ -56,7 +56,7 @@ All notable changes to Vertebra are documented on this page.
 ### Fixed
 
 - `@vertebra/client` accepts `AbortSignal` and `Request` objects created in another JavaScript realm, such as an iframe or a test environment.
-- `MCPClient` hands a custom `transport` the caller's `AbortSignal`, so aborting a call, including a WebMCP tool call, still cancels the request after the internal `Request` object is garbage collected.
+- `MCPClient` keeps aborts attached after its internal `Request` object is garbage collected: the default transport passes the caller's `AbortSignal` to `fetch`, and a custom `transport` receives that signal, so aborting a call, including a WebMCP tool call, still cancels the request.
 - Static serving returns `404` for `tauri.conf.json` and paths under `.vertebra/`.
 
 ## 0.11.0

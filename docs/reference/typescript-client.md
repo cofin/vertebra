@@ -321,7 +321,7 @@ A declined client-side prompt for a `requiresConfirmation` tool also throws `Web
 The confirmation endpoint is chosen in this order:
 
 1. The `confirmationEndpoint` option. This is the only source that may point at another origin.
-2. The manifest's `confirmationEndpoint`, when it is a non-empty string. A relative value resolves against the manifest URL, or against the MCP endpoint for a manifest passed inline. The result must have the same origin as that URL; otherwise the call fails with an `MCPClientError` and no decision is posted.
+2. The manifest's `confirmationEndpoint`, when it is a non-empty string. A relative value resolves against the manifest URL, or against the MCP endpoint for a manifest passed inline. The result must have the same origin as that URL; otherwise the call fails with an `MCPClientError` and no decision is posted. When neither URL is an `http:` or `https:` URL, as on a `file:` page, only a path that starts with a single `/` is accepted.
 3. The default `"/agent/confirmations/{token}"`, relative to the page. When the MCP endpoint is on another origin, the default is refused with an `MCPClientError`, so set the option or advertise the route in the manifest.
 
 `csrfFetch` sends `x-csrf-token` only to the page origin or to an origin listed in `csrf.trustedOrigins`. A confirmation endpoint on another origin therefore needs `csrf: { trustedOrigins: ["https://api.example.com"] }`.
