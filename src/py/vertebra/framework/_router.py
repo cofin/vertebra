@@ -1124,21 +1124,16 @@ def is_servable_websocket_handler(handler: Callable[..., Any]) -> bool:
     return any(unwrap_optional_type(param.annotation) is WebSocket for param in signature.parameters.values())
 
 
-def validate_websocket_options(path: str, options: WebSocketRouteOptions) -> None:
+def validate_websocket_options(options: WebSocketRouteOptions) -> None:
     """Reject WebSocket route settings that native routes cannot honour.
 
     Args:
-        path: Normalized route path.
         options: Route WebSocket options.
 
     Raises:
-        ValueError: ``path`` is under the reserved ``/__vertebra/ws/`` prefix.
         ImproperConfigurationError: ``ws_security`` sets ``refresh_interval`` or
             ``snapshot_refresher``, or has no ``connect_token_store``.
     """
-    if path.startswith(_RESERVED_WEBSOCKET_PREFIX):
-        msg = f"WebSocket route path {path!r} is under the reserved {_RESERVED_WEBSOCKET_PREFIX!r} prefix"
-        raise ValueError(msg)
     security = options.ws_security
     if security is None:
         return
@@ -1283,7 +1278,7 @@ def _websocket_route_builder(
         sends=sends,
     )
     normalized_path = _normalize_path(path)
-    validate_websocket_options(normalized_path, options)
+    validate_websocket_options(options)
     coerced_deps = coerce_dependencies(dependencies)
     coerced_opt = _merge_layer_auth_opt(opt, auth, layer="websocket")
     coerced_params = coerce_layer_parameters(parameters)

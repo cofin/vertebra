@@ -618,7 +618,7 @@ class Vertebra:
             msg = f"Duplicate WebSocket route path {route.path!r}"
             raise ImproperConfigurationError(msg)
         if is_websocket and route.websocket is not None and is_servable_websocket_handler(route.handler):
-            validate_websocket_options(route.path, route.websocket)
+            validate_websocket_options(route.websocket)
         route_layers = _RouteLayers(
             exception_handlers=dict(route.exception_handlers),
             guards=route.guards,

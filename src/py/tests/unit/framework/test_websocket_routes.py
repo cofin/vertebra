@@ -5,6 +5,8 @@ from typing import Any
 
 import pytest
 
+import vertebra
+import vertebra.framework
 from vertebra._vertebra import Request
 from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.framework._app import Vertebra
@@ -38,7 +40,7 @@ def test_app_websocket_registers_outside_http_indexes() -> None:
     assert app.routes == ()
 
 
-def test_legacy_route_constructor_lands_in_websocket_routes() -> None:
+def test_direct_route_constructor_lands_in_websocket_routes() -> None:
     def on_message(data: dict[str, Any]) -> dict[str, Any]:
         return data
 
@@ -151,9 +153,6 @@ def test_codegen_still_lists_websocket_routes() -> None:
 
 
 def test_public_websocket_names_resolve() -> None:
-    import vertebra
-    import vertebra.framework
-
     assert (vertebra.WebSocket, vertebra.WebSocketRouteOptions, vertebra.websocket) == (
         WebSocket,
         WebSocketRouteOptions,
