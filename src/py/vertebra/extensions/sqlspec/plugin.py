@@ -581,7 +581,7 @@ class ProxyAsyncConfig[AsyncConfigT](_BaseProxyConfig, AsyncDatabaseConfig[Any, 
 def create_sqlspec_plugin(
     *configs: Any,
     config: Any = None,
-    framework: Literal["vertebra"],
+    framework: Literal["vertebra"] = "vertebra",
     store: SyncObjectStore | AsyncObjectStore | None = None,
     storage_alias: str = "vertebra",
     storage_base_path: str = "",
@@ -595,7 +595,7 @@ def create_sqlspec_plugin(
 def create_sqlspec_plugin(
     *configs: Any,
     config: Any = None,
-    framework: Literal["litestar"] = "litestar",
+    framework: Literal["litestar"],
     store: SyncObjectStore | AsyncObjectStore | None = None,
     storage_alias: str = "vertebra",
     storage_base_path: str = "",
@@ -609,7 +609,7 @@ def create_sqlspec_plugin(
 def create_sqlspec_plugin(
     *configs: Any,
     config: Any = None,
-    framework: Literal["vertebra", "litestar"] = "litestar",
+    framework: Literal["vertebra", "litestar"] = "vertebra",
     store: SyncObjectStore | AsyncObjectStore | None = None,
     storage_alias: str = "vertebra",
     storage_base_path: str = "",
@@ -622,7 +622,7 @@ def create_sqlspec_plugin(
 def create_sqlspec_plugin(
     *configs: Any,
     config: Any = None,
-    framework: Literal["vertebra", "litestar"] = "litestar",
+    framework: Literal["vertebra", "litestar"] = "vertebra",
     store: SyncObjectStore | AsyncObjectStore | None = None,
     storage_alias: str = "vertebra",
     storage_base_path: str = "",
@@ -630,12 +630,13 @@ def create_sqlspec_plugin(
     observability_config: Any = None,
     **kwargs: Any,
 ) -> SQLSpecPlugin | LitestarSQLSpecPlugin:
-    """Create a SQLSpec plugin for the requested framework host with registered configs.
+    """Create a SQLSpec plugin with registered configs for a Vertebra app, or for a Litestar app on request.
 
     Args:
         *configs: SQLSpec database configurations to register.
         config: One configuration or a list of configurations, merged with ``configs``.
-        framework: Host framework. ``"vertebra"`` returns the native plugin.
+        framework: Host framework. The default ``"vertebra"`` returns the native plugin; Litestar apps pass
+            ``"litestar"`` to get the upstream Litestar plugin.
         store: Optional object store registered as a SQLSpec storage alias.
         storage_alias: Alias name for ``store``.
         storage_base_path: Base path applied to ``store``.

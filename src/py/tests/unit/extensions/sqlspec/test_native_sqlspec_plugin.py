@@ -32,7 +32,7 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
 )
 from vertebra.extensions.sqlspec.cli import get_sqlspec_plugin, register_sqlspec_cli, sqlspec_group
 from vertebra.extensions.sqlspec.native import SQLSpecPlugin
-from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig
+from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, create_sqlspec_plugin
 from vertebra.framework._app import Vertebra
 from vertebra.framework._plugins import CLIPluginProtocol, InitPluginProtocol
 from vertebra.framework.di import Dependency, DIContext, NamedDependency, TypeDependency
@@ -40,7 +40,7 @@ from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator
+    from collections.abc import AsyncGenerator, Callable, Generator
     from pathlib import Path
 
 
@@ -1415,8 +1415,15 @@ async def test_after_exception_and_shutdown_lingering_session_cleanup() -> None:
     assert not any(bucket for bucket in plugin._active_sessions)
 
 
-def test_plugin_boots_and_serves_with_litestar_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify construction, a request, CLI registration, and shutdown with every Litestar module blocked."""
+@pytest.mark.parametrize("make_plugin", [SQLSpecPlugin, create_sqlspec_plugin], ids=["class", "factory-default"])
+def test_plugin_boots_and_serves_with_litestar_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+    make_plugin: Callable[[SQLiteSyncConfig], SQLSpecPlugin],
+) -> None:
+    """Verify construction, a request, CLI registration, and shutdown with every Litestar module blocked.
+
+    The factory case omits ``framework=``, so the default must build the native plugin without Litestar.
+    """
     blocked = [
         "litestar",
         "sqlspec.extensions.litestar",
@@ -1425,7 +1432,9 @@ def test_plugin_boots_and_serves_with_litestar_blocked(monkeypatch: pytest.Monke
     for key in blocked:
         monkeypatch.setitem(sys.modules, key, None)
 
-    app = Vertebra(plugins=[SQLSpecPlugin(SQLiteSyncConfig(path=":memory:", share_pool=False))])
+    plugin = make_plugin(SQLiteSyncConfig(path=":memory:", share_pool=False))
+    assert isinstance(plugin, SQLSpecPlugin)
+    app = Vertebra(plugins=[plugin])
 
     @app.get("/ping")
     def ping(session: TypeDependency[SQLiteSyncDriver]) -> dict[str, int]:
