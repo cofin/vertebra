@@ -2172,6 +2172,87 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
   );
 
   it.each([
+    { label: "a same-origin endpoint", toolEndpoint: "/mcp", trustedOrigins: undefined, authorization: "Bearer dev" },
+    {
+      label: "a cross-origin endpoint",
+      toolEndpoint: "https://mcp.example.com/mcp",
+      trustedOrigins: undefined,
+      authorization: null,
+    },
+    {
+      label: "a trusted cross-origin endpoint",
+      toolEndpoint: "https://mcp.example.com/mcp",
+      trustedOrigins: ["https://mcp.example.com"],
+      authorization: "Bearer dev",
+    },
+  ])("sends developer headers from a fetched manifest only to $label it trusts", (scenario) =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const toolCalls: Array<{ url: string; authorization: string | null }> = [];
+      const manifestAuthorization: Array<string | null> = [];
+      const handle = await registerWebMCPTools({
+        manifestUrl: "https://api.example.com/.well-known/webmcp.json",
+        modelContext: null,
+        headers: { Authorization: "Bearer dev" },
+        ...(scenario.trustedOrigins !== undefined ? { trustedOrigins: scenario.trustedOrigins } : {}),
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const authorization = new Headers(init?.headers).get("authorization");
+          if (url.endsWith("/.well-known/webmcp.json")) {
+            manifestAuthorization.push(authorization);
+            return Response.json({
+              protocolVersion: MCP_PROTOCOL_VERSION,
+              mcpEndpoint: "/mcp",
+              tools: [
+                {
+                  name: "ping",
+                  description: "Pings",
+                  inputSchema: { type: "object" },
+                  endpoint: scenario.toolEndpoint,
+                },
+              ],
+            });
+          }
+          toolCalls.push({ url, authorization });
+          const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+          return Response.json({ jsonrpc: "2.0", id, result: { pong: true } });
+        },
+      });
+
+      expect(await handle.tools[0]?.execute({})).toEqual({ pong: true });
+      expect(manifestAuthorization).toEqual(["Bearer dev"]);
+      expect(toolCalls).toEqual([
+        { url: new URL(scenario.toolEndpoint, "https://api.example.com/").href, authorization: scenario.authorization },
+      ]);
+      handle.dispose();
+    }),
+  );
+
+  it("sends developer headers to a cross-origin endpoint named by an inline manifest", () =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const authorizations: Array<string | null> = [];
+      const handle = await registerWebMCPTools(
+        {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          mcpEndpoint: "https://mcp.example.com/mcp",
+          tools: [{ name: "ping", description: "Pings", inputSchema: { type: "object" } }],
+        },
+        {
+          modelContext: null,
+          headers: { Authorization: "Bearer dev" },
+          fetchImpl: async (_input, init) => {
+            authorizations.push(new Headers(init?.headers).get("authorization"));
+            const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+            return Response.json({ jsonrpc: "2.0", id, result: { pong: true } });
+          },
+        },
+      );
+
+      expect(await handle.tools[0]?.execute({})).toEqual({ pong: true });
+      expect(authorizations).toEqual(["Bearer dev"]);
+      handle.dispose();
+    }));
+
+  it.each([
     { label: "manifest mcpEndpoint", toolEndpoint: undefined, expected: "https://app.example.com/mcp" },
     { label: "tool endpoint", toolEndpoint: "/tools/mcp", expected: "https://app.example.com/tools/mcp" },
   ])("resolves an inline manifest's relative $label against the page", (scenario) =>

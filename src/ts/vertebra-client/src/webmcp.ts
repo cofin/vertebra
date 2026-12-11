@@ -94,6 +94,7 @@ export interface RegisterWebMCPOptions {
   fetchImpl?: typeof fetch;
   modelContext?: BrowserModelContext | null;
   headers?: Record<string, string>;
+  trustedOrigins?: readonly string[];
   signal?: AbortSignal;
   onConfirm?: WebMCPConfirmationHandler;
   confirmationEndpoint?: string;
@@ -389,18 +390,37 @@ async function loadWebMCPManifest(
   return { manifest, manifestBase: resolveHttpEndpoint(url, getGlobalLocationOrigin()) };
 }
 
+function createHeaderTrust(
+  manifestBase: URL | null,
+  trustedOrigins: readonly string[] | undefined,
+): (endpoint: URL) => boolean {
+  if (manifestBase === null) {
+    return () => true;
+  }
+  const trusted = new Set([manifestBase.origin]);
+  for (const origin of trustedOrigins ?? []) {
+    const parsed = parseHttpUrl(origin);
+    if (parsed !== null) {
+      trusted.add(parsed.origin);
+    }
+  }
+  return (endpoint) => trusted.has(endpoint.origin);
+}
+
 function createMcpClientResolver(
   resolvedOptions: RegisterWebMCPOptions,
   fetchFn: typeof fetch,
+  sendsHeaders: (endpoint: URL) => boolean,
 ): { clientFor: (endpoint: string) => MCPClient; clear: () => void } {
   const clients = new Map<string, MCPClient>();
   const clientFor = (endpoint: string): MCPClient => {
-    const resolved = new URL(endpoint, globalThis.location?.href).href;
+    const resolvedUrl = new URL(endpoint, globalThis.location?.href);
+    const resolved = resolvedUrl.href;
     let client = clients.get(resolved);
     if (!client) {
       client = new MCPClient({
         endpoint: resolved,
-        headers: resolvedOptions.headers,
+        headers: sendsHeaders(resolvedUrl) ? resolvedOptions.headers : undefined,
         clientCapabilities: resolvedOptions.clientCapabilities,
         inputHandlers: resolvedOptions.inputHandlers,
         transport: async (request, signal) =>
@@ -749,7 +769,11 @@ export async function registerWebMCPTools(
     : undefined;
 
   const defaultEndpoint = manifest.mcpEndpoint || "/mcp";
-  const { clientFor, clear: clearClients } = createMcpClientResolver(resolvedOptions, fetchFn);
+  const { clientFor, clear: clearClients } = createMcpClientResolver(
+    resolvedOptions,
+    fetchFn,
+    createHeaderTrust(manifestBase, resolvedOptions.trustedOrigins),
+  );
   const shared: SharedToolContext = {
     resolvedOptions,
     confirmationMode,
