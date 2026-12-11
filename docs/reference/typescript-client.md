@@ -308,7 +308,7 @@ Import A2UI v1.0 surface helpers from `@vertebra/client` or `@vertebra/client/ag
 
 `AgentStreamClient.streamChat` reads the response as a WHATWG event stream: lines end with LF, CR, or CRLF, and consecutive `data:` lines join with a newline. Each event's data is parsed as JSON and passed to `onFrame`; data that is not JSON arrives as the raw string, and an event with an empty `data:` field arrives as `""`. A final event that the stream ends without terminating is still delivered. Aborting `signal` rejects the promise with `signal.reason`. The stream reader is released on every exit, including when `onFrame` throws.
 
-`registerWebMCPTools` keeps one `MCPClient` per resolved tool endpoint for the life of the registration. The signal that `fetchImpl` receives follows the caller's signal and is a different object, so compare its `aborted` state and not its identity.
+`registerWebMCPTools` keeps one `MCPClient` per resolved tool endpoint for the life of the registration. A relative `mcpEndpoint` or tool `endpoint` in a manifest fetched from `manifestUrl` resolves against the manifest URL, so a manifest served by `https://api.example.com` with `mcpEndpoint: "/mcp"` sends tool calls to `https://api.example.com/mcp`. Relative endpoints in a manifest passed inline resolve against the page. An absolute MCP endpoint on another origin is used as given. The signal that `fetchImpl` receives follows the caller's signal and is a different object, so compare its `aborted` state and not its identity.
 
 When `confirmationMode` is `"auto"` (default) or `"server"` and `MCPClient.callTool` raises an `MCPClientError` with JSON-RPC code `-32003` carrying `data.confirmationToken`, `registerWebMCPTools` handles the server confirmation challenge in a single retry:
 
