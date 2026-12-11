@@ -323,11 +323,11 @@ class _BaseTestClient:
                 await self._app.shutdown()
             raise
 
-    async def _open_ingress(self) -> None:
-        """Start the in-process ingress for LiveState sockets in ``"ingress"`` mode."""
+    def _open_ingress(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Start the in-process ingress for LiveState sockets in ``"ingress"`` mode, serving them on ``loop``."""
         if self._realtime_transport == "ingress" and self._ingress_harness is None:
             harness = IngressRealtimeHarness(self._app)
-            harness.open()
+            harness.open(loop)
             self._ingress_harness = harness
 
     async def _close_ingress(self) -> None:
@@ -1748,7 +1748,7 @@ class SyncTestClient(_BaseTestClient):
             self._lifespan_entered = True
         if self._realtime_transport == "ingress":
             try:
-                self._runner.run(self._open_ingress())
+                self._open_ingress(self._runner.get_loop())
             except BaseException:
                 self.close()
                 raise
@@ -1794,12 +1794,7 @@ class SyncTestClient(_BaseTestClient):
         Raises:
             RuntimeError: Outside ``realtime_transport="ingress"`` or outside the ``with`` block.
         """
-        harness = self._require_ingress("recheck_realtime_sockets()")
-        runner = self._runner
-        if runner is None:
-            msg = "recheck_realtime_sockets() runs inside the client context"
-            raise RuntimeError(msg)
-        return runner.run(harness.recheck())
+        return self._run_coro(self._require_ingress("recheck_realtime_sockets()").recheck())
 
     def request(
         self,
@@ -2086,7 +2081,7 @@ class AsyncTestClient(_BaseTestClient):
             self._lifespan_entered = True
         if self._realtime_transport == "ingress":
             try:
-                await self._open_ingress()
+                self._open_ingress(asyncio.get_running_loop())
             except BaseException:
                 await self.aclose()
                 raise

@@ -12,7 +12,6 @@ the test reads the queued frames.
 """
 
 import asyncio
-import contextlib
 import itertools
 import time
 from collections import deque
@@ -129,20 +128,22 @@ class IngressRealtimeHarness:
         self._conn_ids = itertools.count(1)
         self._loop: asyncio.AbstractEventLoop | None = None
 
-    def open(self) -> None:
+    def open(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
         """Attach every ingress-eligible LiveState mount and build the grant table and worker registry.
 
         Root-prefixed mounts keep their ASGI path, as on the Vertebra server. The harness reads
-        time from the first mount's clock. Called inside a running event loop, the harness keeps
-        that loop and serves its sockets there. Opening is all or nothing: when attaching any
+        time from the first mount's clock. Opening is all or nothing: when attaching any
         mount fails, every mount is detached and gets its native sink back before the error
         propagates.
+
+        Args:
+            loop: Event loop that serves the sockets and receives publications from other threads;
+                defaults to the running loop, if any.
 
         Raises:
             ValueError: When a mount cannot attach, such as one mount at two prefixes.
         """
-        with contextlib.suppress(RuntimeError):
-            self._loop = asyncio.get_running_loop()
+        self._loop = loop if loop is not None else _running_loop()
         mounts = ingress_eligible_mounts(collect_realtime_mounts(self._app.mounts))
         try:
             configs = [msgspec.convert(mount.ingress_config(prefix), IngressMountConfig) for prefix, mount in mounts]
