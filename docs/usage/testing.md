@@ -498,8 +498,11 @@ async def authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
     )
 
 
-async def resolve_room(context: SecurityContext, topic: str) -> LiveStateRoom | None:
-    if context.principal and context.principal.tenant_id == "team" and topic == "doc":
+async def resolve_room(
+    context: SecurityContext, topic: str
+) -> LiveStateRoom | None:
+    principal = context.principal
+    if principal and principal.tenant_id == "team" and topic == "doc":
         return room
     return None
 
