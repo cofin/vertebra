@@ -192,14 +192,13 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         app_config.on_startup.append(self._startup)
         app_config.on_shutdown.append(self._shutdown)
 
-        default_async_idx = _select_default_index(self._bindings, is_async=True)
-        default_sync_idx = _select_default_index(self._bindings, is_async=False)
+        driver_owners = _type_key_owners(self._bindings, "driver_type")
+        connection_owners = _type_key_owners(self._bindings, "connection_type")
 
         for idx, binding in enumerate(self._bindings):
             if binding.disable_di:
                 continue
 
-            is_default_kind = idx == (default_async_idx if binding.is_async else default_sync_idx)
             active_bucket = self._active_sessions[idx]
 
             app_config.dependencies.setdefault(
@@ -216,7 +215,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                 ),
             )
             driver_type = _resolve_concrete_type(binding.config, "driver_type")
-            if is_default_kind and driver_type is not None:
+            if driver_type is not None and driver_owners.get(driver_type) == idx:
                 app_config.dependencies.setdefault(
                     driver_type,
                     _make_type_alias(binding.session_key, driver_type, scope="request"),
@@ -227,7 +226,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                 _make_connection_provider(binding),
             )
             connection_type = _resolve_concrete_type(binding.config, "connection_type")
-            if is_default_kind and connection_type is not None:
+            if connection_type is not None and connection_owners.get(connection_type) == idx:
                 app_config.dependencies.setdefault(
                     connection_type,
                     _make_type_alias(binding.connection_key, connection_type, scope="request"),
@@ -444,6 +443,43 @@ def _select_default_index(bindings: tuple[_ConfigBinding, ...], *, is_async: boo
         if getattr(bindings[idx].config, "bind_key", None) in _DEFAULT_BIND_KEYS:
             return idx
     return matching[0]
+
+
+def _type_key_owners(
+    bindings: tuple[_ConfigBinding, ...],
+    attr: Literal["driver_type", "connection_type"],
+) -> dict[type[Any], int]:
+    """Map each concrete type on DI-enabled bindings to the index of the binding that owns its type key.
+
+    Args:
+        bindings: Resolved bindings in config order.
+        attr: Config attribute naming the type to key.
+
+    Returns:
+        A mapping from type to binding index. A type held by one binding maps to that binding.
+        A shared type maps to the first default binding of its kind that holds it.
+    """
+    holders: dict[type[Any], list[int]] = {}
+    for idx, binding in enumerate(bindings):
+        if binding.disable_di:
+            continue
+        concrete = _resolve_concrete_type(binding.config, attr)
+        if concrete is not None:
+            holders.setdefault(concrete, []).append(idx)
+
+    defaults = {
+        _select_default_index(bindings, is_async=True),
+        _select_default_index(bindings, is_async=False),
+    }
+    owners: dict[type[Any], int] = {}
+    for concrete, indices in holders.items():
+        if len(indices) == 1:
+            owners[concrete] = indices[0]
+            continue
+        owner = next((idx for idx in indices if idx in defaults), None)
+        if owner is not None:
+            owners[concrete] = owner
+    return owners
 
 
 def _resolve_concrete_type(cfg: Any, attr: str) -> type[Any] | None:

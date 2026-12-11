@@ -369,6 +369,89 @@ def test_extension_config_vertebra_overrides_litestar_per_key() -> None:
     assert "bg_connection" not in app.dependency_registry.providers
 
 
+@pytest.mark.anyio
+async def test_distinct_async_driver_types_inject_by_type(tmp_path: Path) -> None:
+    """Verify two async configs with distinct driver types both inject by type and commit on HTTP 200."""
+    primary_cfg = SQLiteAsyncConfig(path=str(tmp_path / "primary.db"), share_pool=False, bind_key="primary")
+    analytics_cfg = AiosqliteConfig(
+        connection_config={"database": str(tmp_path / "analytics.db")},
+        bind_key="analytics",
+    )
+    plugin = SQLSpecPlugin([primary_cfg, analytics_cfg])
+    app = Vertebra(plugins=[plugin])
+
+    @app.post("/write")
+    async def write(
+        primary: TypeDependency[SQLiteAsyncDriver],
+        analytics: TypeDependency[AiosqliteDriver],
+        db_session: NamedDependency[Any],
+        analytics_session: NamedDependency[Any],
+    ) -> dict[str, bool]:
+        await primary.begin()
+        await primary.execute("INSERT INTO items (name) VALUES (?)", ("primary_row",))
+        await analytics.execute("INSERT INTO items (name) VALUES (?)", ("analytics_row",))
+        return {"primary": primary is db_session, "analytics": analytics is analytics_session}
+
+    async with AsyncTestClient(app) as client:
+        async with primary_cfg.provide_session() as setup:
+            await setup.execute("CREATE TABLE items (name TEXT NOT NULL)")
+            await setup.commit()
+        async with analytics_cfg.provide_session() as setup:
+            await setup.execute("CREATE TABLE items (name TEXT NOT NULL)")
+            await setup.commit()
+
+        resp = await client.post("/write")
+        assert resp.status_code == 200
+        assert resp.json() == {"primary": True, "analytics": True}
+
+        async with primary_cfg.provide_session() as verify:
+            assert [row["name"] for row in await verify.select("SELECT name FROM items")] == ["primary_row"]
+        async with analytics_cfg.provide_session() as verify:
+            assert [row["name"] for row in await verify.select("SELECT name FROM items")] == ["analytics_row"]
+
+
+@pytest.mark.anyio
+async def test_shared_driver_type_keys_default_binding_only() -> None:
+    """Verify a driver type held by two configs injects by type only for the default binding."""
+    default_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False, bind_key="default")
+    analytics_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False, bind_key="analytics")
+    app = Vertebra(plugins=[SQLSpecPlugin([analytics_cfg, default_cfg])])
+
+    @app.get("/which")
+    async def which(
+        typed: TypeDependency[SQLiteAsyncDriver],
+        db_session: NamedDependency[Any],
+        analytics_session: NamedDependency[Any],
+    ) -> dict[str, bool]:
+        return {"default": typed is db_session, "analytics": typed is analytics_session}
+
+    async with AsyncTestClient(app) as client:
+        resp = await client.get("/which")
+        assert resp.status_code == 200
+        assert resp.json() == {"default": True, "analytics": False}
+
+
+def test_sync_and_async_driver_types_inject_by_type() -> None:
+    """Verify sync and async configs each keep their driver type key."""
+    sync_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False, bind_key="primary")
+    async_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False, bind_key="analytics")
+    app = Vertebra(plugins=[SQLSpecPlugin([sync_cfg, async_cfg])])
+
+    @app.get("/both")
+    async def both(
+        sync_typed: TypeDependency[SQLiteSyncDriver],
+        async_typed: TypeDependency[SQLiteAsyncDriver],
+        db_session: NamedDependency[Any],
+        analytics_session: NamedDependency[Any],
+    ) -> dict[str, bool]:
+        return {"sync": sync_typed is db_session, "async": async_typed is analytics_session}
+
+    with SyncTestClient(app) as client:
+        resp = client.get("/both")
+        assert resp.status_code == 200
+        assert resp.json() == {"sync": True, "async": True}
+
+
 @pytest.mark.parametrize("use_native_driver", [True, False])
 def test_sync_http_di_transactions_direct_submit_and_shutdown(use_native_driver: bool) -> None:
     """Verify sync HTTP DI, commit/rollback semantics, direct submit, and pool shutdown across native and upstream SQLite."""
