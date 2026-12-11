@@ -139,17 +139,17 @@ def test_sqlspec_generic_configs_and_pool_defaults() -> None:
     assert proxy_async.is_async is True
     assert proxy_async.provide_session() is async_driver
 
-    spec_plugin = create_sqlspec_plugin(proxy_sync, proxy_async)
-    assert isinstance(spec_plugin, LitestarSQLSpecPlugin)
-
-    native_plugin = create_sqlspec_plugin(proxy_sync, proxy_async, framework="vertebra")
+    native_plugin = create_sqlspec_plugin(proxy_sync, proxy_async)
     assert isinstance(native_plugin, SQLSpecPlugin)
+
+    litestar_plugin = create_sqlspec_plugin(proxy_sync, proxy_async, framework="litestar")
+    assert isinstance(litestar_plugin, LitestarSQLSpecPlugin)
 
     with pytest.raises(ValueError, match="Unsupported framework host"):
         create_sqlspec_plugin(proxy_sync, framework=cast("Any", "invalid"))
 
     app_config = AppConfig()
-    spec_plugin.on_app_init(app_config)
+    litestar_plugin.on_app_init(app_config)
     for startup_fn in app_config.on_startup:
         cast("Callable[[], Any]", startup_fn)()
     assert "sqlspec" in app_config.state
@@ -258,7 +258,7 @@ def test_sqlspec_native_adapter_configs_wire_litestar_di(
     assert cfg.driver_type is expected_driver_type
 
     app_config = AppConfig()
-    create_sqlspec_plugin(cfg).on_app_init(app_config)
+    create_sqlspec_plugin(cfg, framework="litestar").on_app_init(app_config)
     assert "db_session" in app_config.dependencies
     assert "db_connection" in app_config.dependencies
     assert expected_connection_type in app_config.signature_types
@@ -372,7 +372,7 @@ def test_sqlspec_sqlite_litestar_di_runtime_execution() -> None:
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        app = Litestar(route_handlers=[check_sqlite], plugins=[create_sqlspec_plugin(sqlite_cfg)])
+        app = Litestar(route_handlers=[check_sqlite], plugins=[create_sqlspec_plugin(sqlite_cfg, framework="litestar")])
         with TestClient(app) as client:
             response = client.get("/health-db")
             assert response.status_code == 200
@@ -825,7 +825,7 @@ def test_sqlspec_root_lazy_exports_canonical_names(export_name: str, expected_ob
 @pytest.mark.parametrize(
     ("framework", "expected_type"),
     [
-        (None, LitestarSQLSpecPlugin),
+        (None, SQLSpecPlugin),
         ("litestar", LitestarSQLSpecPlugin),
         ("vertebra", SQLSpecPlugin),
     ],
@@ -850,6 +850,26 @@ def test_create_sqlspec_plugin_rejects_unsupported_framework(invalid_framework: 
     cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
     with pytest.raises(ValueError, match="Unsupported framework host"):
         create_sqlspec_plugin(cfg, framework=cast("Any", invalid_framework))
+
+
+@pytest.mark.parametrize("framework", ["vertebra", "litestar"])
+def test_create_sqlspec_plugin_rejects_unknown_plugin_option(framework: str) -> None:
+    """Verify create_sqlspec_plugin forwards unknown options so the selected plugin raises TypeError."""
+    cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    with pytest.raises(TypeError, match="unknown_option"):
+        create_sqlspec_plugin(cfg, framework=cast("Any", framework), unknown_option=1)
+
+
+def test_create_sqlspec_plugin_forwards_litestar_plugin_options() -> None:
+    """Verify create_sqlspec_plugin passes upstream Litestar plugin options to the upstream constructor."""
+    secret = "s" * 32
+    plugin = create_sqlspec_plugin(
+        SQLiteSyncConfig(path=":memory:", share_pool=False),
+        framework="litestar",
+        pagination_cursor_secret=secret,
+    )
+    assert isinstance(plugin, LitestarSQLSpecPlugin)
+    assert plugin.pagination_cursor_secret == secret
 
 
 def test_create_sqlspec_plugin_vertebra_empty_config_raises() -> None:

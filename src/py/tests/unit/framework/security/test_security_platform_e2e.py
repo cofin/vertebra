@@ -16,6 +16,7 @@ import msgspec
 import pytest
 from click.testing import CliRunner
 
+from tests.unit.framework.security._security_doubles import _cleared_cookie_names
 from vertebra._vertebra import Request, Response
 from vertebra.cli import cli
 from vertebra.framework import NotAuthorizedException, Vertebra, get, post
@@ -72,6 +73,7 @@ from vertebra.framework.security import (
     AuthenticationMechanism,
     AuthorizationSnapshot,
     ContentSecurityPolicy,
+    CookieTokenResponse,
     CredentialRestrictions,
     CSPMode,
     CSPNonce,
@@ -104,8 +106,10 @@ from vertebra.framework.security import (
     SessionBindingConfig,
     StepUpService,
     TokenCookieConfig,
+    TokenDelivery,
     TokenPair,
     TokenPairService,
+    TokenRouteConfig,
     WebSocketConnectTokenIssuer,
     WebSocketSecurityConfig,
     any_of,
@@ -1489,6 +1493,162 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
     assert by_path["/auth/refresh"]["transports"] == []
     assert by_path["/auth/refresh"]["csrf"] == "required"
     assert by_path["/auth/logout"]["csrf"] == "required (header-exempt)"
+
+
+@pytest.mark.anyio
+async def test_e2e_builtin_token_endpoints_browser_native_logout_and_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Built-in refresh and logout endpoints serve cookie and Bearer clients, scope logout, and report in the CLI."""
+    token_issuer = LocalAccessTokenIssuer(KeyRing(_JWT_SECRET_BYTES), issuer=_ISSUER, audience=_AUDIENCE)
+    refresh_store = MemoryRefreshTokenStore()
+    epoch_store = MemorySecurityEpochStore()
+    revocation_store = MemoryAccessTokenRevocationStore()
+    token_cookies = TokenCookieConfig(
+        access_cookie_name="vtb_access",
+        refresh_cookie_name="vtb_refresh",
+        secure=False,
+        allow_insecure=True,
+    )
+    token_pair_service = TokenPairService(
+        token_issuer,
+        RefreshTokenService(refresh_store, epoch_store=epoch_store),
+        cookie_config=token_cookies,
+        revocation_store=revocation_store,
+    )
+
+    @get("/auth/csrf", auth=public(issue_csrf_cookie=True))
+    async def bootstrap_csrf() -> dict[str, bool]:
+        return {"csrf_bootstrapped": True}
+
+    @post("/auth/login", auth=public())
+    async def login(request: Request) -> TokenPair | CookieTokenResponse:
+        subject = request.headers.get("x-subject") or "anonymous-user"
+        delivery = TokenDelivery.BEARER if request.headers.get("x-client") == "native" else TokenDelivery.COOKIE
+        issued = await token_pair_service.issue_pair(Principal(subject=subject))
+        assert isinstance(issued, TokenPair)
+        return token_pair_service.deliver(issued, delivery, request=request)
+
+    @get("/api/me", auth=required())
+    async def get_me(principal: TypeDependency[Principal[Any] | None]) -> dict[str, str]:
+        assert principal is not None
+        return {"subject": principal.subject}
+
+    app = Vertebra(
+        route_handlers=[bootstrap_csrf, login, get_me],
+        plugins=[
+            SecurityPlugin(
+                SecurityConfig(
+                    csrf=CsrfConfig(secret=_CSRF_SECRET, secure=False, allow_insecure=True),
+                    token_cookies=token_cookies,
+                    revocation_store=revocation_store,
+                    epoch_store=epoch_store,
+                    require_default=True,
+                ),
+                jwt_auth=JWTAuthGuard(_JWT_SECRET_BYTES, issuer=_ISSUER, audience=_AUDIENCE),
+                token_pairs=token_pair_service,
+                token_routes=TokenRouteConfig(),
+            )
+        ],
+    )
+
+    async with (
+        AsyncTestClient(app) as browser,
+        AsyncTestClient(app) as native,
+        AsyncTestClient(app) as api,
+    ):
+        await browser.get("/auth/csrf")
+        csrf_headers = {"x-csrf-token": browser.cookies["vtb_csrf"]}
+
+        login_res = await browser.post("/auth/login", headers={"x-subject": "multi-device-user"})
+        assert login_res.status_code == 200
+        login_body = login_res.json()
+        assert "access_token" not in login_body
+        assert "refresh_token" not in login_body
+        assert login_body["delivery"] == "cookie"
+        first_access = browser.cookies["vtb_access"]
+        first_refresh = browser.cookies["vtb_refresh"]
+        assert first_access not in login_res.text
+        assert first_refresh not in login_res.text
+
+        assert (await browser.post("/auth/refresh")).status_code == 403
+
+        rotated_res = await browser.post("/auth/refresh", headers=csrf_headers)
+        assert rotated_res.status_code == 200
+        rotated_body = rotated_res.json()
+        assert rotated_body["delivery"] == "cookie"
+        assert "access_token" not in rotated_body
+        assert "refresh_token" not in rotated_body
+        assert rotated_res.headers["cache-control"] == "no-store"
+        assert rotated_res.headers["pragma"] == "no-cache"
+        browser_access = browser.cookies["vtb_access"]
+        browser_refresh = browser.cookies["vtb_refresh"]
+        assert browser_access != first_access
+        assert browser_refresh != first_refresh
+        assert browser_access not in rotated_res.text
+        assert browser_refresh not in rotated_res.text
+
+        native_login = await native.post(
+            "/auth/login", headers={"x-subject": "multi-device-user", "x-client": "native"}
+        )
+        assert native_login.status_code == 200
+        assert native_login.get_headers("set-cookie") == []
+        native_refresh_res = await native.post(
+            "/auth/refresh",
+            json={"refresh_token": native_login.json()["refresh_token"]},
+        )
+        assert native_refresh_res.status_code == 200
+        assert native_refresh_res.get_headers("set-cookie") == []
+        assert native_refresh_res.headers["cache-control"] == "no-store"
+        native_pair = native_refresh_res.json()
+        assert native_pair["token_type"] == "Bearer"
+        assert native_pair["access_token"]
+        assert native_pair["refresh_token"]
+
+        missing_res = await native.post("/auth/refresh")
+        assert missing_res.status_code == 400
+        assert missing_res.json() == {"error": "invalid_request", "outcome": None}
+        malformed_res = await native.post(
+            "/auth/refresh",
+            content=b"{not json",
+            headers={"content-type": "application/json"},
+        )
+        assert malformed_res.status_code == 400
+        assert malformed_res.headers["cache-control"] == "no-store"
+
+        assert (await browser.post("/auth/logout")).status_code == 403
+        logout_res = await browser.post("/auth/logout", headers=csrf_headers)
+        assert logout_res.status_code == 204
+        assert logout_res.headers["cache-control"] == "no-store"
+        assert _cleared_cookie_names(logout_res.get_headers("set-cookie")) == {"vtb_access", "vtb_refresh"}
+        assert (await api.get("/api/me", headers={"authorization": f"Bearer {browser_access}"})).status_code == 401
+        assert (await api.post("/auth/refresh", json={"refresh_token": browser_refresh})).status_code == 401
+
+        native_me = await api.get("/api/me", headers={"authorization": f"Bearer {native_pair['access_token']}"})
+        assert native_me.status_code == 200
+        native_second = await native.post("/auth/refresh", json={"refresh_token": native_pair["refresh_token"]})
+        assert native_second.status_code == 200
+
+        forged_logout = await native.post("/auth/logout", headers={"authorization": "Bearer forged.token.value"})
+        assert forged_logout.status_code == 204
+        assert (await native.post("/auth/logout")).status_code == 204
+
+    mod = types.ModuleType("_vtb_builtin_token_routes_app")
+    mod.__dict__["app"] = app
+    monkeypatch.setitem(sys.modules, "_vtb_builtin_token_routes_app", mod)
+    json_result = CliRunner().invoke(
+        cli, ["security", "routes", "--app", "_vtb_builtin_token_routes_app:app", "--json"]
+    )
+    assert json_result.exit_code == 0, json_result.output
+    postures = {
+        entry["path"]: (entry["policy"], entry["csrf"])
+        for entry in json.loads(json_result.output)["routes"]
+        if entry["path"] in {"/auth/refresh", "/auth/logout"}
+    }
+    assert postures == {
+        "/auth/refresh": ("public", "required (cookieless-exempt)"),
+        "/auth/logout": ("public", "required (cookieless-exempt)"),
+    }
 
 
 class _ToggleableEpochStore:

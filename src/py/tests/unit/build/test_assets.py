@@ -135,16 +135,32 @@ async def test_python_dev_route_serves_packaged_wasm_as_a_binary_asset(
         ("C:/secret", True),
         ("manifest.json.zst", True),
         ("manifest.json.br", True),
+        ("CON", True),
+        ("assets/nul.txt", True),
+        ("com1.js", True),
+        ("LPT9", True),
+        ("aux ", True),
+        ("COM\u00b9.js", True),
+        ("lpt\u00b2", True),
+        ("LPT\u00b3.txt", True),
+        ("CONIN$", True),
+        ("conout$.log", True),
         ("", False),
         ("/", False),
         ("/dashboard/", False),
         ("assets/main-abc12345.js", False),
         ("worker.wasm", False),
         ("index.html", False),
+        ("com0.js", False),
+        ("com10.js", False),
+        ("console.js", False),
+        ("com\u2074.js", False),
+        ("conin.js", False),
+        ("CON\u0131N$", False),
     ],
 )
 def test_is_protected_build_metadata_path_parity(path: str, expected: bool) -> None:
-    """Block protected metadata, traversal, and compressed metadata paths in parity with Rust."""
+    """Block protected metadata, traversal, Windows device names, and compressed metadata paths in parity with Rust."""
     assert "tauri.conf.json" in PROTECTED_METADATA_FILENAMES
     assert is_protected_build_metadata_path(path) is expected
 
