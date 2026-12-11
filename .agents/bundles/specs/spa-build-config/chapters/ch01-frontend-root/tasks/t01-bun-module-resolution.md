@@ -5,7 +5,7 @@ chapter_id: ch01-frontend-root
 title: Bun subprocess NODE_PATH from frontend_root
 description: Give the browser, worker, and service-worker Bun subprocesses an environment whose NODE_PATH starts with frontend_root/node_modules, so sources outside frontend_root resolve frontend packages.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -24,7 +24,10 @@ plan_revision: 2
 plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 0aa8a62799b58bf818deedff08aab019b05240fe
+last_verified_at: "2026-12-11T01:48:48Z"
+last_verified_commit: 78e64bdde5392b133ff8dfd3fee93d8d10d66f5c
+verification_evidence: "ruff check/format + mypy + pyright clean; pytest test_spa_export.py polyglot cases 2/2 pass, including frontend package shadowing a same-named caller NODE_PATH package; 4 SDK-client tests need the gitignored server/_js/bundle, absent in this worktree"
 sources:
   - id: static-export
     resource: repo:src/py/vertebra/build/spa.py::export_static_spa
