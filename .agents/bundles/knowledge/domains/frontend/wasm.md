@@ -41,7 +41,7 @@ sources:
 
 <!-- truth: start -->
 - `WASMPluginHost`, `WASMModuleConfig`, and `WASMSandboxPolicy` validate the 8-byte WebAssembly magic header (`\x00asm\x01\x00\x00\x00`) and enforce per-call fuel, memory, and epoch-deadline budgets (`WASMExecutionError`), optionally executing guest modules via the `[wasmtime]` extra (`wasmtime>=25.0`, raising `MissingDependencyError` when absent).
-- `_validate_policy_support` splits policy fields into widening fields and resource bounds. `exports` mode rejects every widening field (`allow_network=True`, `allowed_preopen_dirs`, `env_vars`) with `ImproperConfigurationError`, and Wasmtime mode rejects each one the runtime cannot enforce. Resource bounds (`max_fuel`, `max_memory_bytes`, `epoch_timeout_ms`) are never rejected for being stricter.
+- `_validate_policy_support` splits policy fields into widening fields and resource bounds. `exports` mode rejects every widening field (`allow_network=True`, `allowed_preopen_dirs`, `env_vars`) at registration with an `ImproperConfigurationError` that names each field, and Wasmtime mode rejects each one the runtime cannot enforce. Wasmtime mode passes `env_vars` through the `WasiConfig.env` setter, so a guest sees exactly those variables and none of the host environment. Resource bounds (`max_fuel`, `max_memory_bytes`, `epoch_timeout_ms`) are never rejected for being stricter.
 - `exports` mode enforces any positive `epoch_timeout_ms` as a post-return deadline: an overrunning Python callable raises `WASMExecutionError` after it returns. Wasmtime mode detects `Config.epoch_interruption` on the class, so the write-only property in wasmtime 51 enables it, and a per-module `_EpochTicker` traps each call no earlier than its own budget.
 - `@vertebra/client/wasm` exports `WASMClient` and `WASM_MAGIC_BYTES` for validated browser and worker module instantiation under bounded memory page limits.
 <!-- truth: end -->
@@ -53,7 +53,7 @@ Vertebra provides a capability-scoped WebAssembly plugin host in Python ([`verte
 | Symbol | Responsibility |
 |---|---|
 | [`WASM_MAGIC_HEADER`](../../../../../src/py/vertebra/wasm/__init__.py) | Canonical 8-byte WebAssembly binary magic + version header (`b"\x00asm\x01\x00\x00\x00"`). |
-| [`WASMSandboxPolicy`](../../../../../src/py/vertebra/wasm/__init__.py) | Frozen `msgspec.Struct(gc=False, kw_only=True)` specifying `max_memory_bytes` (default `64 MiB`), `max_fuel` (`10_000_000`), `epoch_timeout_ms` (`500`), `allow_network` (`False`), `allowed_preopen_dirs`, and `env_vars`; rejects non-positive limits with `ValueError`. |
+| [`WASMSandboxPolicy`](../../../../../src/py/vertebra/wasm/__init__.py) | Frozen `msgspec.Struct(gc=False, kw_only=True)` specifying `max_memory_bytes` (default `64 MiB`), `max_fuel` (`10_000_000`), `epoch_timeout_ms` (`500`), `allow_network` (`False`), `allowed_preopen_dirs`, and `env_vars`; rejects non-positive limits, and `env_vars` keys that are empty or contain `=` or NUL or values that contain NUL, with `ValueError`. |
 | [`WASMModuleConfig`](../../../../../src/py/vertebra/wasm/__init__.py) | Frozen `msgspec.Struct(gc=False, kw_only=True)` pairing `name: str`, `wasm_source: str \| Path \| bytes`, and `policy: WASMSandboxPolicy`. |
 | [`WASMPluginHost`](../../../../../src/py/vertebra/wasm/__init__.py) | Validates binaries via `validate_binary(wasm_bytes)`, enforces fail-closed policy support via `_validate_policy_support` on `__init__` and `register_module(config, exports=...)`, raises `MissingDependencyError("wasmtime", extra="wasmtime")` for guest Wasm registration when `[wasmtime]` is not installed, enforces fuel, memory limits, WASI capabilities (`WasiConfig`), and epoch deadlines on `call_export` through a per-module epoch ticker (10 ms tick, thread exits when the module is idle, a call never traps before its own budget), and provides zero-copy-buffered `call_json`, `call_msgpack`, and `dispatch_http` (`WASMHttpEnvelope` / `WASMHttpResponse`). |
 
@@ -63,7 +63,7 @@ Vertebra provides a capability-scoped WebAssembly plugin host in Python ([`verte
 |---|---|---|---|
 | `allow_network=True` | Widening | Rejected | Needs `WasiConfig.inherit_network`, `Linker.define_wasi`, `Store.set_wasi` |
 | `allowed_preopen_dirs` | Widening | Rejected | Needs `WasiConfig.preopen_dir`, `Linker.define_wasi`, `Store.set_wasi` |
-| `env_vars` | Widening | Rejected | Needs `WasiConfig.set_env`, `Linker.define_wasi`, `Store.set_wasi` |
+| `env_vars` | Widening | Rejected | Needs the `WasiConfig.env` setter, `Linker.define_wasi`, `Store.set_wasi`; the guest sees only these variables |
 | `epoch_timeout_ms` | Resource bound | Post-return deadline via `_invoke_host_export` | Epoch interruption; `set_epoch_deadline(ceil(T / 10) + 1)` per store |
 | `max_fuel` | Resource bound | `fuel_cost` checked before the call | `Store.set_fuel` |
 | `max_memory_bytes` | Resource bound | Encoded payload size checked in `call_json` and `call_msgpack` | `Store.set_limits` |
