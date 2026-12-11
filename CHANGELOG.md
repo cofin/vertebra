@@ -57,6 +57,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 - Static serving returns `404` for `tauri.conf.json` and paths under `.vertebra/`.
 - Static and Tauri SPA builds resolve npm packages from `<frontend_root>/node_modules` for sources outside `frontend_root`, such as generated schemas under `.vertebra/generated`, without setting `NODE_PATH` ([#314](https://github.com/cofin/vertebra/issues/314)).
 - `[tool.vertebra.tauri].public_dir` resolves under `frontend_root` first, with a project-prefixed fallback, in Tauri exports and `vtb doctor`. A value that contains `frontend_root`, overlaps its `src/` or `node_modules/` directories, overlaps the Tauri configuration directory, or overlaps a protected project directory such as `src`, `.git`, `node_modules`, `dist`, or `.vertebra` raises an error, as do values with `..` segments or backslashes such as `"assets/../desktop"`. `vtb doctor` reports a rejected value instead of scanning it ([#314](https://github.com/cofin/vertebra/issues/314)).
+- A Vite `index.html` works as `html_template` without edits: the script that loads the configured entry source is replaced by the hashed bundle tags. A template stored in the public directory, such as a Create React App `public/index.html`, is used as the shell instead of colliding with the generated `index.html`, and the `</head>` injection point ignores HTML comments ([#312](https://github.com/cofin/vertebra/issues/312)).
 
 ## 0.11.0
 
