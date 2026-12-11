@@ -24,15 +24,7 @@ from vertebra.framework._exceptions import (
     MethodNotAllowedException,
     NotFoundException,
 )
-from vertebra.framework.middleware._builtin import (
-    _PROXY_IDENTITY_HEADERS,
-    _PROXY_UNTRUSTED_ALL,
-    _ip_in_networks,
-    _parse_ip,
-    _parse_trusted_networks,
-    build_builtin_middlewares,
-    resolve_trusted_forwarding,
-)
+from vertebra.framework.middleware._builtin import ProxyHeadersMiddleware, build_builtin_middlewares
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
@@ -454,19 +446,12 @@ class _BaseTestClient:
         config = self._app.proxy_headers_config
         if config is None:
             return scheme, headers, client
-        networks = _parse_trusted_networks(config.trusted_hosts)
-        peer_ip = _parse_ip(client[0]) if client is not None else None
-        if peer_ip is None or not _ip_in_networks(peer_ip, networks):
-            stripped = _PROXY_UNTRUSTED_ALL if config.strip_untrusted else _PROXY_IDENTITY_HEADERS
-            return scheme, [(name, value) for name, value in headers if name.lower() not in stripped], client
-        if config.trusted_proxy_hops == 0:
-            return scheme, headers, client
         request = Request.from_parts("GET", "/", headers=headers, tls=scheme == "https", client=client)
-        forwarded_client, tls, forwarded_host = resolve_trusted_forwarding(request, networks, config.trusted_proxy_hops)
-        if forwarded_host is not None:
-            headers = [(name, value) for name, value in headers if name.lower() != "host"]
-            headers.append(("host", forwarded_host))
-        return ("https" if tls else "http"), headers, forwarded_client
+        resolved = ProxyHeadersMiddleware(config).resolve(request)
+        if resolved is None:
+            return scheme, headers, client
+        resolved_headers, resolved_client, tls, _host = resolved
+        return ("https" if tls else "http"), resolved_headers, resolved_client
 
     def _prepare_nested_request(
         self,
