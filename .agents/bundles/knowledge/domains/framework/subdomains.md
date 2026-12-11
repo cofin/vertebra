@@ -15,8 +15,8 @@ generated:
 x-last_reviewed_commit: 07a8a2fc
 verified:
   - by: agent:flow-executor
-    at: "2026-12-11T01:56:21Z"
-    commit: 8dc81c6c8
+    at: "2026-12-11T04:45:14Z"
+    commit: f4b34e016
   - by: agent:flow-learn
     at: "2026-12-10T22:36:00Z"
     commit: 045964f1
@@ -234,7 +234,8 @@ sources:
 - Passwordless signup issues a fresh random 32-byte user handle in `begin_signup` (which requires a non-empty `user_name`) and stores it on the `"signup"` challenge. `finish_signup` consumes the challenge once, verifies attestation, and rejects an already registered credential ID before calling the application's `create_account(user_handle, credential)`. It then calls `PasskeyStore.add_signup_credential` once, which binds the subject to that handle and inserts the credential atomically, and returns `PasskeySignupResult(principal, credential)`. The store writes nothing when the credential ID exists or the handle belongs to another subject, so a failed signup leaves no handle binding and a retry that yields the same subject succeeds. If principal validation or the store write fails after the account exists, the optional `discard_account(principal)` callback runs as compensation and the original error propagates. When account and passkey rows share one database, run account creation and the store write in one transaction instead. [^passkeys]
 - Once `create_account` returns, `finish_signup` runs the store write and `discard_account` to completion in a separate task when the calling task is cancelled, then re-raises the cancellation. [^passkeys]
 - That separate task gets a copy of the caller's context, so a shared transaction must reach the store as an object or through a context variable, not through state keyed on the current task such as `async_scoped_session(scopefunc=asyncio.current_task)`. [^passkeys]
-- A loop-wide drain that cancels every task can still interrupt the store write, so the store's atomicity decides the outcome. [^passkeys]
+- `PasskeyService` tracks each signup save task under a lock and exposes `pending_signup_count`. `PasskeyPlugin` registers `drain_signups` as an `on_shutdown` hook, which runs before the server's loop pool cancels every task. The drain groups saves by owning loop and waits on each loop, using `run_coroutine_threadsafe` for other loop shards. Saves still running after `PasskeyConfig.signup_drain_timeout_seconds` (default 10) are logged at WARNING and cancelled, and they get a one-second grace period for `discard_account` to run before shutdown closes databases. [^passkeys]
+- A cancelled save, or one on a loop that is not running or does not respond, falls back to the store's atomicity. [^passkeys]
 - `OAuthClient` uses explicit provider registrations, pinned HTTPS issuer discovery, S256 PKCE, and atomic expiring callback state bound to the exact redirect and trusted initiation context. OIDC verifies signature, issuer, audience, expiration, nonce, and applicable authorized party before returning a stable issuer and subject. Google, Apple, and custom OIDC use verified claims. GitHub and Discord read the authenticated provider user endpoint. Apps own account mapping and session issuance. [^oauth]
 - Native login accepts registered claimed HTTPS links, explicit desktop loopback redirects, and reverse-domain app schemes. The app handoff carries an opaque one-use code bound to the native redirect, context, and separate S256 proof. Apple uses a confidential HTTPS `form_post` provider callback and the separate native handoff. [^oauth]
 - App association routes are opt-in and serve deterministic Apple and Android association documents. OpenTelemetry auth counters use bounded ceremony and outcome labels. [^associations] [^passkeys] [^oauth]
