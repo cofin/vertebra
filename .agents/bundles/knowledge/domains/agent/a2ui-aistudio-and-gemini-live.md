@@ -16,8 +16,8 @@ generated:
   at: "2026-12-10T22:36:00Z"
 verified:
   - by: agent:flow-executor
-    at: "2026-12-11T01:42:56Z"
-    commit: 8cf2dffb
+    at: "2026-12-11T01:52:33Z"
+    commit: d4ef84a7
   - by: agent:flow-learn
     at: "2026-12-10T22:36:00Z"
     commit: 045964f1
@@ -103,7 +103,15 @@ AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0
 - **`metadata.json`**: `name`, `description`, `requestFramePermissions`, and `majorCapabilities` (default `["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]`).
 - **`--runtime python`**: `app.py` (a `Vertebra` app with `AgentPlugin` serving MCP and ACP at the source paths plus `/`, `/health`, `/api/tools`, and `/api/chat`, started through `vtb run` on `0.0.0.0:$PORT`, default 3000), `requirements.txt` (`vertebra-core>=0.12.0`), `static/index.html`, and `.env.example` (`GEMINI_API_KEY`, `GEMINI_MODEL`, `PORT`).
 - **`--runtime web`**: a Node 22 project (`package.json` with `engines.node >=22.0.0`, `@google/genai`, `@vertebra/client`, React, Vite, Tailwind v4 via `@tailwindcss/vite`), `server.ts`, `vite.config.ts`, `index.html`, and `src/{main.tsx,App.tsx,index.css}`. `server.ts` answers `/api/health`, `/api/tools`, and `/api/chat` (Gemini Interactions API through a lazily imported `@google/genai`, adding the upstream app as a remote `mcp_server` tool when `VERTEBRA_URL` is set). `.env.example` adds `VERTEBRA_URL`.
-  - **ACP WebSocket relay**: an `upgrade` listener tunnels `/api/acp` to `VERTEBRA_URL` plus the source ACP path and the original query string, byte for byte. It forwards `Origin`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and `User-Agent` unchanged, drops `Cookie` and every other client header, and takes `Host` from the target URL. The upstream `ACPMount` therefore sees the browser's real origin: operators list the AI Studio app origin in `ACPConfig.allowed_origins` or `ws_security.allowed_origins`, and `ws_security` connect tokens stay bound to that origin. Failures answer the handshake with `503` when `VERTEBRA_URL` is unset, `502` when it is not an `http(s)` URL, carries a query string or fragment, or the upstream is unreachable, `504` when no `101` arrives within 10 seconds of the upstream request, the upstream status when the upstream refuses (for example `403` for a disallowed `Origin`), `404` for any other upgrade path, and `400` for a request target that is not a valid URL. A client that disconnects before the `101` cancels the pending upstream request; after the `101`, either socket closing or erroring destroys the other.
+  - **ACP WebSocket relay**: an `upgrade` listener tunnels `/api/acp` to `VERTEBRA_URL` plus the source ACP path and the original query string. It forwards `Origin`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and `User-Agent` unchanged, drops `Cookie` and every other client header, and takes `Host` from the target URL. The upstream `ACPMount` therefore sees the browser's real origin: operators list the AI Studio app origin in `ACPConfig.allowed_origins` or `ws_security.allowed_origins`, and `ws_security` connect tokens stay bound to that origin. `server.ts` parses `VERTEBRA_URL` once at startup. Handshake failures map to these statuses:
+    - `503`: `VERTEBRA_URL` is unset.
+    - `502`: `VERTEBRA_URL` is not an `http(s)` URL or carries a query string or fragment, or the upstream is unreachable.
+    - `504`: no `101` arrives within 10 seconds of the upstream request.
+    - Upstream status: the upstream refuses, for example `403` for a disallowed `Origin`.
+    - `404`: the upgrade targets any other path.
+    - `400`: the request target is not a valid URL.
+
+    A client that disconnects, or sends data, before the `101` loses its connection and cancels the pending upstream request. After the `101`, either socket closing or erroring destroys the other.
   - **HTTP proxy**: `/api/mcp` and `/api/acp` HTTP requests forward to `VERTEBRA_URL` plus the source MCP or ACP path, or get a `502` JSON error when `VERTEBRA_URL` is invalid. The proxy passes `mcp-session-id`, `mcp-protocol-version`, `acp-session-id`, and `last-event-id` upstream, copies `mcp-session-id`, `mcp-protocol-version`, `acp-session-id`, and `cache-control` back, streams the response body (including SSE) as it arrives, and aborts the upstream fetch when the client disconnects. The frontend registers WebMCP tools with `mcpEndpoint: "/api/mcp"`.
   - **Mock mode**: with `VERTEBRA_URL` unset, `/api/mcp` and `/api/acp` HTTP requests return mock payloads, the relay rejects the upgrade with `503`, and the frontend shows `ACP: preview`.
 - **Mocks**: with `include_mocks`, `synthesize_schema_mock` writes deterministic JSON Schema 2020-12 fixtures (`mocks/tools.json` or `src/mocks/tools.json`), resolving local `$ref`s and stopping at depth 12 or on cycles, so the preview works before any secret is set.
