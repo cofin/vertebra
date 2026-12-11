@@ -433,11 +433,17 @@ class Rooms:
 app = Vertebra(dependencies={Rooms: Provider(Rooms, scope="app")})
 
 
-@app.websocket("/rooms/{room_id:int}", subprotocols=("chat.v1",), receives=ChatMessage)
-async def room(socket: WebSocket, room_id: int, rooms: TypeDependency[Rooms]) -> None:
+@app.websocket(
+    "/rooms/{room_id:int}", subprotocols=("chat.v1",), receives=ChatMessage
+)
+async def room(
+    socket: WebSocket, room_id: int, rooms: TypeDependency[Rooms]
+) -> None:
     await socket.accept()
     async for message in socket.iter_json():
-        await socket.send_json({"room": rooms.label(room_id), "echo": message["text"]})
+        await socket.send_json(
+            {"room": rooms.label(room_id), "echo": message["text"]}
+        )
 
 
 with SyncTestClient(app) as client:
@@ -563,7 +569,9 @@ async def feed(socket: WebSocket, principal: Principal) -> None:
 
 
 issued = asyncio.run(
-    issuer.issue("/feed", subject_id="user-1", origin=ORIGIN, claims={"roles": ["member"]})
+    issuer.issue(
+        "/feed", subject_id="user-1", origin=ORIGIN, claims={"roles": ["member"]}
+    )
 )
 
 with SyncTestClient(app) as client:
