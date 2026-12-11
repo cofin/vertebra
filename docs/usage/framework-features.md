@@ -502,8 +502,8 @@ Audit the compiled authentication policy, mechanism requirements, CSRF status,
 and guards of every registered route before deployment:
 
 ```bash
-vtb security routes app:app
-vtb security routes --json app:app
+vtb security routes --app app:app
+vtb security routes --app app:app --json
 ```
 
 The CSRF column reads `issue-cookie`, `required`, `required (header-exempt)`
