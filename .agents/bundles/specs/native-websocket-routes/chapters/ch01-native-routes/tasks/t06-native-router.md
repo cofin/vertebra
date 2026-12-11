@@ -26,7 +26,7 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: d8415131a
+commit: c81611738
 last_verified_at: "2026-12-11T12:30:00Z"
 last_verified_commit: ff02dbd79
 verification_evidence: "test_websocket_router.py 10 passed; ruff, mypy clean"
@@ -109,6 +109,8 @@ uv run --no-sync pytest src/py/tests/unit/server/test_websocket_router.py -q --t
 - `match` does no compilation and no allocation beyond the returned struct.
 
 ## Notes & Discoveries
+
+- The task's implementation landed in `d8415131a`; `c81611738` moves it to `server/_websocket_routes.py` and the renamed test file, so `commit` names the rename that holds the declared paths.
 
 - `WebSocket.path_params` holds converted values; `WebSocketRouteMatch.raw_path_params` keeps the matched strings. `WebSocketRouteMatch` also carries `full_path`, the connect-token route name, and the covering `SecurityPlugin`.
 
