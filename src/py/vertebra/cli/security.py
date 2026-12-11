@@ -90,6 +90,8 @@ def _csrf_label(plan: SecurityRuntimePlan | None) -> str:
         return "-"
     if plan.issue_csrf_cookie:
         return "issue-cookie"
+    if plan.csrf_required and plan.csrf_exempt_cookieless:
+        return "required (cookieless-exempt)"
     if plan.csrf_required and plan.csrf_exempt_header_credentials:
         return "required (header-exempt)"
     if plan.csrf_required:

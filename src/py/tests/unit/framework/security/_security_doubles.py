@@ -25,6 +25,15 @@ def _hs256_token(claims: dict[str, Any], secret: str = _JWT_SECRET, *, exp_delta
     return pyjwt.encode({**claims, "exp": int(time.time()) + exp_delta}, secret, algorithm="HS256")
 
 
+def _cleared_cookie_names(set_cookie_headers: list[str]) -> set[str]:
+    """Return the cookie names that ``Set-Cookie`` headers expire with an empty value and ``Max-Age=0``."""
+    return {
+        name
+        for name, _sep, rest in (header.partition("=") for header in set_cookie_headers)
+        if rest.startswith(";") and "Max-Age=0" in rest
+    }
+
+
 def _status_route(app: Vertebra, method: str, path: str) -> Any:
     """Register a route answering ``{"status": "ok"}`` and return its compiled handler spec."""
 

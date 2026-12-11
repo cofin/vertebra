@@ -1,7 +1,7 @@
 # Storage & Database Drivers
 
 Object storage and database clients from `vertebra._storage` and the per-engine driver extensions. Applications reach
-these through [`vertebra.storage`](../storage.md) and [`vertebra.db`](../db.md).
+these through [`vertebra.storage`](../storage/index.md) and [`vertebra.db`](../db/index.md).
 
 ## Object Storage
 

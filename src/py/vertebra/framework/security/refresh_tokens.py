@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
 
 import msgspec
@@ -46,16 +47,20 @@ if TYPE_CHECKING:
     from vertebra.framework.security.revocation import AccessTokenRevocationStore, SecurityEpochStore
 
 __all__ = (
+    "CookieTokenResponse",
     "KVRefreshTokenStore",
     "MemoryRefreshTokenStore",
     "RefreshRotationOutcome",
     "RefreshRotationResult",
     "RefreshTokenConfig",
     "RefreshTokenRecord",
+    "RefreshTokenRequest",
     "RefreshTokenService",
     "RefreshTokenStore",
     "SQLSpecRefreshTokenStore",
     "TokenCookieConfig",
+    "TokenDelivery",
+    "TokenErrorResponse",
     "TokenPair",
     "TokenPairService",
 )
@@ -119,6 +124,39 @@ class TokenPair(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             f"token_type={self.token_type!r}, jti={self.jti!r}, family_id={self.family_id!r}, "
             f"expires_at={self.expires_at!r}, refresh_expires_at={self.refresh_expires_at!r})"
         )
+
+
+class TokenDelivery(StrEnum):
+    """Transport used to hand a token pair to the client."""
+
+    COOKIE = "cookie"
+    BEARER = "bearer"
+
+
+class CookieTokenResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Secret-free JSON body returned when both tokens travel in HttpOnly cookies."""
+
+    expires_in: int
+    refresh_expires_in: int
+    expires_at: datetime | None = None
+    refresh_expires_at: datetime | None = None
+    delivery: Literal["cookie"] = "cookie"
+
+
+class RefreshTokenRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Optional JSON body carrying a refresh token from a native client."""
+
+    refresh_token: str | None = None
+
+
+type _TokenErrorCode = Literal["invalid_request", "invalid_grant", "rate_limited", "temporarily_unavailable"]
+
+
+class TokenErrorResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Error body returned by the built-in refresh and logout endpoints."""
+
+    error: _TokenErrorCode
+    outcome: RefreshRotationOutcome | None = None
 
 
 class RefreshTokenService:
@@ -354,6 +392,14 @@ class RefreshTokenService:
         current = _aware_utc(self._clock() if now is None else now)
         return await self._store.revoke_subject(subject, now=current)
 
+    async def _find_record(self, raw_token: str) -> RefreshTokenRecord | None:
+        """Return the stored record for ``raw_token``, or ``None`` when it is malformed or unknown."""
+        try:
+            digest = hash_refresh_token(raw_token)
+        except ValueError:
+            return None
+        return await self._store.get_by_hash(digest)
+
     def _generate_raw_token(self) -> str:
         raw_bytes = self._entropy(self._config.token_bytes)
         return f"{self._config.token_prefix}{_urlsafe_segment(raw_bytes)}"
@@ -464,6 +510,11 @@ class TokenPairService:
     def cookie_config(self) -> TokenCookieConfig | None:
         """Configured ``TokenCookieConfig``, or ``None`` when cookie delivery is disabled."""
         return self._cookie_config
+
+    @property
+    def refresh_service(self) -> RefreshTokenService:
+        """Configured ``RefreshTokenService``."""
+        return self._refresh_service
 
     async def issue_pair(
         self,
@@ -581,7 +632,7 @@ class TokenPairService:
             now=current,
         )
         if rotation.outcome is not RefreshRotationOutcome.ROTATED:
-            if set_cookies and rotation.outcome in _CLEAR_COOKIE_OUTCOMES:
+            if set_cookies and _clears_token_cookies(rotation):
                 self.clear_cookies(request=request, response=response)
             return rotation
 
@@ -622,7 +673,7 @@ class TokenPairService:
                     "Failed to revoke refresh-token family %r after access-token issuance failure",
                     record.family_id,
                 )
-            if set_cookies:
+            if set_cookies and _clears_token_cookies(access_result):
                 self.clear_cookies(request=request, response=response)
             return access_result
 
@@ -664,6 +715,38 @@ class TokenPairService:
         for header_value in (access_header, refresh_header):
             _emit_token_cookie(request=request, response=response, header_value=header_value)
         return (access_header, refresh_header)
+
+    def deliver(
+        self,
+        pair: TokenPair,
+        delivery: TokenDelivery,
+        *,
+        request: Request | None = None,
+        response: Response | None = None,
+    ) -> TokenPair | CookieTokenResponse:
+        """Return the client body for ``pair`` and attach cookies for cookie delivery.
+
+        Args:
+            pair: Token pair from ``issue_pair`` or ``refresh_pair``.
+            delivery: ``TokenDelivery.COOKIE`` for browsers or ``TokenDelivery.BEARER`` for native clients.
+            request: Request whose pending ``Set-Cookie`` list receives the cookies.
+            response: Response receiving ``Set-Cookie`` headers directly.
+
+        Returns:
+            ``CookieTokenResponse`` for cookie delivery, or ``pair`` for Bearer delivery.
+
+        Raises:
+            ImproperConfigurationError: When cookie delivery is requested without ``cookie_config``.
+        """
+        if delivery is TokenDelivery.BEARER:
+            return pair
+        self.attach_cookies(pair, request=request, response=response)
+        return CookieTokenResponse(
+            expires_in=pair.expires_in,
+            refresh_expires_in=pair.refresh_expires_in,
+            expires_at=pair.expires_at,
+            refresh_expires_at=pair.refresh_expires_at,
+        )
 
     def clear_cookies(
         self,
@@ -739,6 +822,58 @@ class TokenPairService:
             self.clear_cookies(request=request, response=response)
         return revoked_count
 
+    async def end_session(
+        self,
+        *,
+        refresh_token: str | None = None,
+        principal: Principal[Any] | None = None,
+        request: Request | None = None,
+        response: Response | None = None,
+        clear_cookies: bool = False,
+        now: datetime | None = None,
+    ) -> int:
+        """Revoke one session's refresh family and access token.
+
+        Args:
+            refresh_token: Raw refresh token identifying the family to revoke.
+            principal: Verified caller; its ``jti`` and ``exp`` claims drive access revocation.
+            request: Request whose pending ``Set-Cookie`` list receives cleared cookies.
+            response: Response receiving cleared ``Set-Cookie`` headers directly.
+            clear_cookies: Emit expired access and refresh cookies.
+            now: Timezone-aware override for the revocation timestamp.
+
+        Returns:
+            Number of refresh tokens newly revoked.
+
+        Raises:
+            ImproperConfigurationError: When ``clear_cookies`` is set without ``cookie_config``.
+        """
+        if clear_cookies and self._cookie_config is None:
+            msg = "TokenPairService requires cookie_config when clear_cookies=True"
+            raise ImproperConfigurationError(msg)
+
+        current = _aware_utc(self._clock() if now is None else now)
+        revoked_count = 0
+        if refresh_token is not None:
+            record = await self._refresh_service._find_record(refresh_token)
+            if record is not None and (principal is None or record.subject == principal.subject):
+                revoked_count = await self._refresh_service.revoke_family(record.family_id, now=current)
+
+        if principal is not None and self._revocation_store is not None:
+            access_jti = principal.claims.get("jti")
+            if isinstance(access_jti, str) and access_jti:
+                raw_exp = principal.claims.get("exp")
+                access_expires_at = datetime.fromtimestamp(raw_exp, tz=UTC) if type(raw_exp) is int else None
+                await self._revocation_store.revoke(
+                    access_jti,
+                    subject=principal.subject,
+                    expires_at=access_expires_at,
+                )
+
+        if clear_cookies:
+            self.clear_cookies(request=request, response=response)
+        return revoked_count
+
 
 _MAX_SECURITY_EPOCH: Final[int] = 9_223_372_036_854_775_807
 _OUTCOME_ROTATED: Final[str] = "rotated"
@@ -753,6 +888,14 @@ _CLEAR_COOKIE_OUTCOMES: Final[frozenset[RefreshRotationOutcome]] = frozenset(
     }
 )
 _logger = logging.getLogger(__name__)
+
+
+def _clears_token_cookies(result: RefreshRotationResult | InvalidCredentials | VerificationUnavailable) -> bool:
+    """Return True when a failed refresh ``result`` leaves the presented token permanently unusable.
+
+    Access-token issuance failures arrive only after a successful rotation whose family is then revoked.
+    """
+    return not isinstance(result, RefreshRotationResult) or result.outcome in _CLEAR_COOKIE_OUTCOMES
 
 
 def _utc_now() -> datetime:

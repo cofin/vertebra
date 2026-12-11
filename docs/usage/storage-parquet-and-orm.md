@@ -111,4 +111,4 @@ lake = ObjectStoreBackend(
 )
 ```
 
-See the [storage API reference](../reference/storage.md) for the full method list.
+See the [storage API reference](../reference/storage/index.md) for the full method list.
