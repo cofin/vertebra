@@ -84,6 +84,13 @@ def _ticket(client: SyncTestClient, url: str = "/_live/ticket") -> str:
     return ticket
 
 
+async def _async_ticket(client: AsyncTestClient) -> str:
+    response = await client.post("/_live/ticket", headers=TICKET_HEADERS, json={"topic": "document"})
+    assert response.status_code == 200
+    ticket: str = response.json()["ticket"]
+    return ticket
+
+
 def test_ingress_mode_ticket_socket_sync_exchange() -> None:
     """A ticket from the HTTP route opens an ingress socket that answers a sync request."""
     app, _mount = _app(Policy())
@@ -100,8 +107,7 @@ async def test_async_ingress_mode_ticket_socket_sync_exchange() -> None:
     """The async client opens the same ingress socket and exchanges a sync request."""
     app, _mount = _app(Policy())
     async with AsyncTestClient(app, base_url="https://testserver", realtime_transport="ingress") as client:
-        response = await client.post("/_live/ticket", headers=TICKET_HEADERS, json={"topic": "document"})
-        ticket = response.json()["ticket"]
+        ticket = await _async_ticket(client)
         async with client.websocket_connect(
             "/_live/document", subprotocols=_offer(ticket), headers={"Origin": ORIGIN}
         ) as ws:
@@ -279,13 +285,6 @@ def test_ingress_mode_root_mount_keeps_asgi_path() -> None:
             assert mount._ingress_prefix is None
             ws.send_bytes(_sync_request())
             assert StateDeltaFrame.decode(ws.receive_bytes()).opcode == StateOpcode.SYNC_RESPONSE
-
-
-async def _async_ticket(client: AsyncTestClient) -> str:
-    response = await client.post("/_live/ticket", headers=TICKET_HEADERS, json={"topic": "document"})
-    assert response.status_code == 200
-    ticket: str = response.json()["ticket"]
-    return ticket
 
 
 @pytest.mark.anyio

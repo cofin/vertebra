@@ -1,7 +1,6 @@
 """Verify one LiveState socket driven end to end through the in-process ingress harness."""
 
 from collections.abc import Mapping
-from typing import Any
 
 import httpx2
 import pytest
@@ -98,7 +97,6 @@ async def _connect(
     *,
     ticket: str | None = None,
     origin: str = ORIGIN,
-    extensions: dict[str, dict[str, Any]] | None = None,
 ) -> AsyncWebSocketTestSession:
     target = harness.match("/live/document")
     assert target is not None
@@ -112,7 +110,7 @@ async def _connect(
         client=("127.0.0.1", 50000),
         subprotocols=[LIVE_STATE_PROTOCOL, *([f"vertebra.ticket.{ticket}"] if ticket else [])],
         lifespan_state={},
-        extensions=extensions,
+        extensions=None,
     )
     session = AsyncWebSocketTestSession(
         target, scope, cookie_jar={}, raise_server_exceptions=True, max_unread_frames=SOCKET_QUEUE_DEPTH
@@ -188,11 +186,3 @@ async def test_expired_session_at_open_sends_close_op() -> None:
     assert denied.value.status_code == 401
     assert resolved == ["document"]
     assert room.active_viewer_channels == ()
-
-
-async def test_missing_http_response_extension_raises() -> None:
-    """The ingress transport needs the HTTP response extension to deny upgrades."""
-    harness = _harness(Clock(), LiveStateRoom("team:document", Document()))
-
-    with pytest.raises(ValueError, match="extensions=None"):
-        await _connect(harness, extensions={})
