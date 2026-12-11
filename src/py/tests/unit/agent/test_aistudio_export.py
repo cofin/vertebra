@@ -2,17 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import io
+import os
+import re
+import shutil
+import socket
+import subprocess
 import sys
 import tokenize
 import zipfile
+from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
+import httpx
 import pytest
+import uvicorn
 from click.testing import CliRunner
+from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidStatus
 
+from vertebra.agent.acp.client import ACPClient
+from vertebra.agent.acp.models import ACPConfig
+from vertebra.agent.agents import Agent, AgentMessage
 from vertebra.agent.aistudio import (
     MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API,
     AIStudioRuntime,
@@ -22,9 +37,18 @@ from vertebra.agent.aistudio import (
 from vertebra.agent.core.schema import Tool, ToolAnnotations, tool
 from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
+from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.cli import cli
 from vertebra.framework._app import Vertebra
-from vertebra.utils.serializers import decode_json
+from vertebra.framework.security.websocket import (
+    MemoryWebSocketConnectTokenStore,
+    WebSocketConnectTokenService,
+    WebSocketSecurityConfig,
+)
+from vertebra.utils.serializers import decode_json, encode_json
+
+_STUDIO_ORIGIN = "https://studio.example"
+_UPSTREAM_ACP_PATH = "/agent/acp"
 
 
 def _make_export_app() -> Vertebra:
@@ -251,7 +275,9 @@ def test_export_aistudio_app_directory_and_zip_both_runtimes(
         assert "@vertebra/client" in files["src/App.tsx"]
 
         server_ts = files["server.ts"]
-        assert "@google/genai" in server_ts
+        assert 'await import("@google/genai")' in server_ts
+        assert 'from "@google/genai"' not in server_ts
+        assert 'server.on("upgrade", relayAcpUpgrade)' in server_ts
         assert "mcp_server" in server_ts
         assert "/api/chat" in server_ts
         assert "/api/mcp" in server_ts
@@ -400,3 +426,228 @@ def test_vtb_ai_export_aistudio_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         ],
     )
     assert conflict_res.exit_code == 2
+
+
+@pytest.mark.anyio
+async def test_web_server_relays_acp_websocket_to_vertebra_url(tmp_path: Path) -> None:
+    """The generated server.ts tunnels /api/acp to the source ACP path and forwards the browser Origin."""
+    node = _require_node()
+    plugin = _make_acp_plugin(ACPConfig(path=_UPSTREAM_ACP_PATH, allowed_origins=(_STUDIO_ORIGIN,)))
+    bundle = _export_web_bundle(plugin, tmp_path)
+    assert plugin.acp_mount is not None
+    async with (
+        _serve_asgi(_relay_upstream_app(_UPSTREAM_ACP_PATH, plugin.acp_mount)) as upstream_port,
+        _run_generated_server(node, bundle, {"VERTEBRA_URL": f"http://127.0.0.1:{upstream_port}"}) as port,
+        ACPClient.from_websocket(
+            f"ws://127.0.0.1:{port}/api/acp", headers={"Origin": _STUDIO_ORIGIN}, timeout_s=10.0
+        ) as client,
+    ):
+        result = await client.initialize()
+    assert result["protocolVersion"] == 1
+
+
+@pytest.mark.anyio
+async def test_web_server_acp_relay_without_vertebra_url_rejects_upgrade_and_serves_mock(tmp_path: Path) -> None:
+    """Without VERTEBRA_URL the relay answers the upgrade with 503 and GET /api/acp keeps the mock payload."""
+    node = _require_node()
+    plugin = _make_acp_plugin(ACPConfig(path=_UPSTREAM_ACP_PATH, allowed_origins=(_STUDIO_ORIGIN,)))
+    bundle = _export_web_bundle(plugin, tmp_path)
+    async with _run_generated_server(node, bundle, {}) as port:
+        assert await _handshake_status(f"ws://127.0.0.1:{port}/api/acp", origin=_STUDIO_ORIGIN) == 503
+        async with httpx.AsyncClient(trust_env=False) as http:
+            response = await http.get(f"http://127.0.0.1:{port}/api/acp")
+    assert response.status_code == 200
+    assert response.json()["status"] == "mock"
+
+
+@pytest.mark.anyio
+async def test_web_server_acp_relay_forwards_origin_to_ws_security_upstream(tmp_path: Path) -> None:
+    """A ws_security upstream accepts an allowed Origin with a connect token and its 403 refusal reaches the client."""
+    node = _require_node()
+    ws_security = WebSocketSecurityConfig(
+        allowed_origins=(_STUDIO_ORIGIN,),
+        connect_token_store=MemoryWebSocketConnectTokenStore(),
+    )
+    issuer = WebSocketConnectTokenService(ws_security)
+    plugin = _make_acp_plugin(ACPConfig(path=_UPSTREAM_ACP_PATH, ws_security=ws_security))
+    bundle = _export_web_bundle(plugin, tmp_path)
+    assert plugin.acp_mount is not None
+    async with (
+        _serve_asgi(_relay_upstream_app(_UPSTREAM_ACP_PATH, plugin.acp_mount)) as upstream_port,
+        _run_generated_server(node, bundle, {"VERTEBRA_URL": f"http://127.0.0.1:{upstream_port}"}) as port,
+    ):
+        allowed = await issuer.issue(subject_id="alice", route_name="acp", origin=_STUDIO_ORIGIN)
+        async with connect(
+            f"ws://127.0.0.1:{port}/api/acp?connect_token={allowed.token}", origin=cast("Any", _STUDIO_ORIGIN)
+        ) as websocket:
+            await websocket.send(
+                encode_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+            )
+            reply = decode_json(await asyncio.wait_for(websocket.recv(), timeout=10.0))
+        assert reply["result"]["protocolVersion"] == 1
+
+        refused = await issuer.issue(subject_id="alice", route_name="acp", origin=_STUDIO_ORIGIN)
+        status = await _handshake_status(
+            f"ws://127.0.0.1:{port}/api/acp?connect_token={refused.token}", origin="https://evil.example"
+        )
+    assert status == 403
+
+
+@pytest.mark.anyio
+async def test_web_server_acp_relay_rejects_invalid_vertebra_url(tmp_path: Path) -> None:
+    """A VERTEBRA_URL that is not an http(s) URL fails the handshake with 502."""
+    node = _require_node()
+    bundle = _export_web_bundle(_make_acp_plugin(ACPConfig(path=_UPSTREAM_ACP_PATH)), tmp_path)
+    async with _run_generated_server(node, bundle, {"VERTEBRA_URL": "ftp://x"}) as port:
+        assert await _handshake_status(f"ws://127.0.0.1:{port}/api/acp", origin=_STUDIO_ORIGIN) == 502
+
+
+@pytest.mark.anyio
+async def test_web_server_acp_relay_reports_unreachable_upstream(tmp_path: Path) -> None:
+    """An unreachable VERTEBRA_URL fails the handshake with 502."""
+    node = _require_node()
+    bundle = _export_web_bundle(_make_acp_plugin(ACPConfig(path=_UPSTREAM_ACP_PATH)), tmp_path)
+    closed_port = _free_port()
+    async with _run_generated_server(node, bundle, {"VERTEBRA_URL": f"http://127.0.0.1:{closed_port}"}) as port:
+        assert await _handshake_status(f"ws://127.0.0.1:{port}/api/acp", origin=_STUDIO_ORIGIN) == 502
+
+
+@pytest.mark.anyio
+async def test_web_server_rejects_upgrade_on_unknown_path(tmp_path: Path) -> None:
+    """WebSocket upgrades on paths other than /api/acp fail with 404."""
+    node = _require_node()
+    plugin = _make_acp_plugin(ACPConfig(path=_UPSTREAM_ACP_PATH, allowed_origins=(_STUDIO_ORIGIN,)))
+    bundle = _export_web_bundle(plugin, tmp_path)
+    assert plugin.acp_mount is not None
+    async with (
+        _serve_asgi(_relay_upstream_app(_UPSTREAM_ACP_PATH, plugin.acp_mount)) as upstream_port,
+        _run_generated_server(node, bundle, {"VERTEBRA_URL": f"http://127.0.0.1:{upstream_port}"}) as port,
+    ):
+        assert await _handshake_status(f"ws://127.0.0.1:{port}/api/other", origin=_STUDIO_ORIGIN) == 404
+
+
+class _StaticProvider:
+    """Model provider that answers every turn with one fixed delta."""
+
+    async def stream_chat(
+        self,
+        messages: Sequence[AgentMessage],
+        tools: Sequence[Tool],
+        system_instruction: str,
+        *,
+        context: Any = None,
+    ) -> AsyncIterator[ModelDelta]:
+        _ = (messages, tools, system_instruction, context)
+        yield ModelDelta(event_type="delta", text="ok")
+
+
+def _make_acp_plugin(acp: ACPConfig) -> AgentPlugin:
+    return AgentPlugin(
+        AgentPluginConfig(
+            runtime=AgentRuntime(agent=Agent(name="relay-agent"), model_provider=_StaticProvider()),
+            acp=acp,
+        )
+    )
+
+
+def _export_web_bundle(plugin: AgentPlugin, tmp_path: Path) -> Path:
+    bundle = tmp_path / "web_bundle"
+    export_aistudio_app(Vertebra(plugins=[plugin]), bundle, runtime="web", app_name="Relay Studio")
+    return bundle
+
+
+def _require_node() -> list[str]:
+    command = _node_command()
+    if command is None:
+        pytest.skip("Node 22.6 or later is required to run the generated server.ts")
+    return command
+
+
+def _node_command() -> list[str] | None:
+    node = shutil.which("node")
+    if node is None:
+        return None
+    completed = subprocess.run([node, "--version"], capture_output=True, text=True, check=False, timeout=10)
+    match = re.fullmatch(r"v(\d+)\.(\d+)\.\d+", completed.stdout.strip())
+    if match is None:
+        return None
+    version = (int(match.group(1)), int(match.group(2)))
+    if version >= (23, 6):
+        return [node]
+    if version >= (22, 6):
+        return [node, "--experimental-strip-types"]
+    return None
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+async def _handshake_status(url: str, *, origin: str) -> int:
+    with pytest.raises(InvalidStatus) as refused:
+        async with connect(url, origin=cast("Any", origin), open_timeout=10.0):
+            pass
+    return refused.value.response.status_code
+
+
+@contextlib.asynccontextmanager
+async def _serve_asgi(app: Any) -> AsyncIterator[int]:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = int(listener.getsockname()[1])
+        server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
+        serving = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            yield port
+        finally:
+            server.should_exit = True
+            await serving
+
+
+@contextlib.asynccontextmanager
+async def _run_generated_server(command: list[str], bundle_dir: Path, env: Mapping[str, str]) -> AsyncIterator[int]:
+    port = _free_port()
+    inherited = {key: value for key, value in os.environ.items() if key not in {"VERTEBRA_URL", "GEMINI_API_KEY"}}
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        "server.ts",
+        cwd=bundle_dir,
+        env={**inherited, "NODE_ENV": "production", "PORT": str(port), **env},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    assert process.stdout is not None
+    output: list[str] = []
+    try:
+        async with asyncio.timeout(15.0):
+            while True:
+                line = (await process.stdout.readline()).decode("utf-8", "replace")
+                if not line:
+                    pytest.fail(f"server.ts exited before listening:\n{''.join(output)}")
+                output.append(line)
+                if "listening on" in line:
+                    break
+        yield port
+    finally:
+        if process.returncode is None:
+            process.terminate()
+        await process.wait()
+
+
+def _relay_upstream_app(acp_path: str, mount: Any) -> Any:
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["path"] == acp_path:
+            await mount(scope, receive, send)
+            return
+        if scope["type"] == "websocket":
+            await receive()
+            await send({"type": "websocket.close", "code": 4404})
+            return
+        await send({"type": "http.response.start", "status": 404, "headers": [(b"content-type", b"text/plain")]})
+        await send({"type": "http.response.body", "body": b"not found"})
+
+    return app
