@@ -40,7 +40,7 @@ def _socket(
     request = Request.from_parts(
         "GET",
         "/rooms/7?limit=5&flag=",
-        headers=[("cookie", "sid=abc; theme=dark"), ("host", "app.test")],
+        headers=[("cookie", "sid=abc"), ("cookie", 'theme="dark"; sid=other'), ("host", "app.test")],
         path_params={"room_id": "7"},
         client=("10.0.0.2", 4321),
     )

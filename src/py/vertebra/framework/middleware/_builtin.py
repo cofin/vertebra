@@ -166,58 +166,59 @@ class ProxyHeadersMiddleware:
 
     async def __call__(self, request: Request, call_next: NextHandler) -> Response:
         """Validate peer trust, walk forwarded chains right-to-left, or strip untrusted headers."""
+        resolved = self.resolve(request)
+        if resolved is None:
+            return await call_next(request)
+        headers, client, tls, host = resolved
+        if (
+            client != request.client
+            or tls != (request.scheme == "https")
+            or host != request.headers.get("host")
+            or len(headers) != len(request.headers)
+        ):
+            request = _rebuild_request(request, headers=headers, client=client, tls=tls, app=self._app)
+        request.state["proxy_client"] = client
+        request.state["proxy_scheme"] = "https" if tls else "http"
+        request.state["proxy_host"] = host
+        return await call_next(request)
+
+    def resolve(
+        self, request: Request
+    ) -> tuple[list[tuple[str, str]], tuple[str, int] | None, bool, str | None] | None:
+        """Apply the proxy-header rules to a request's headers, client, scheme, and Host.
+
+        An untrusted peer loses proxy identity headers, plus forwarding headers when
+        ``strip_untrusted`` is set. A trusted peer's client, TLS flag, and Host come from the
+        forwarded hop that ``trusted_proxy_hops`` selects.
+
+        Args:
+            request: Request as the peer sent it.
+
+        Returns:
+            The headers, client, TLS flag, and Host the application sees, or ``None`` when the
+            rules leave the request untouched.
+        """
+        raw_headers = request.headers.items()
+        if not raw_headers:
+            return None
         peer_client = request.client
         peer_ip = _parse_ip(peer_client[0]) if peer_client is not None else None
-        is_trusted = peer_ip is not None and _ip_in_networks(peer_ip, self._trusted_networks)
-
-        raw_headers = request.headers.items()
-        if not is_trusted:
-            if not raw_headers:
-                return await call_next(request)
+        if peer_ip is None or not _ip_in_networks(peer_ip, self._trusted_networks):
             strip_set = _PROXY_UNTRUSTED_ALL if self._strip_untrusted else _PROXY_IDENTITY_HEADERS
             filtered = [(k, v) for k, v in raw_headers if k.lower() not in strip_set]
-            if len(filtered) != len(raw_headers):
-                updated = _rebuild_request(
-                    request,
-                    headers=filtered,
-                    client=peer_client,
-                    tls=(request.scheme == "https"),
-                    app=self._app,
-                )
-                return await call_next(updated)
-            return await call_next(request)
-
-        if self._trusted_proxy_hops == 0 or not raw_headers:
-            return await call_next(request)
-
-        effective_client, effective_tls, forwarded_host = resolve_trusted_forwarding(
+            if len(filtered) == len(raw_headers):
+                return None
+            return filtered, peer_client, request.scheme == "https", request.headers.get("host")
+        if self._trusted_proxy_hops == 0:
+            return None
+        client, tls, forwarded_host = _resolve_trusted_forwarding(
             request, self._trusted_networks, self._trusted_proxy_hops
         )
-        effective_host = forwarded_host if forwarded_host is not None else request.headers.get("host")
-        new_headers = list(raw_headers)
-        host_changed = forwarded_host is not None
-        if forwarded_host is not None:
-            new_headers = [(k, v) for k, v in new_headers if k.lower() != "host"]
-            new_headers.append(("host", forwarded_host))
-
-        effective_scheme = "https" if effective_tls else "http"
-        if effective_client != peer_client or effective_tls != (request.scheme == "https") or host_changed:
-            updated = _rebuild_request(
-                request,
-                headers=new_headers,
-                client=effective_client,
-                tls=effective_tls,
-                app=self._app,
-            )
-            updated.state["proxy_client"] = effective_client
-            updated.state["proxy_scheme"] = effective_scheme
-            updated.state["proxy_host"] = effective_host
-            return await call_next(updated)
-
-        request.state["proxy_client"] = effective_client
-        request.state["proxy_scheme"] = effective_scheme
-        request.state["proxy_host"] = effective_host
-        return await call_next(request)
+        if forwarded_host is None:
+            return raw_headers, client, tls, request.headers.get("host")
+        headers = [(k, v) for k, v in raw_headers if k.lower() != "host"]
+        headers.append(("host", forwarded_host))
+        return headers, client, tls, forwarded_host
 
 
 class CORSMiddleware:
@@ -869,7 +870,7 @@ def _is_valid_forwarded_host(host: str) -> bool:
     return True
 
 
-def resolve_trusted_forwarding(
+def _resolve_trusted_forwarding(
     request: Request,
     trusted_networks: tuple[_IpNetwork, ...],
     trusted_proxy_hops: int | None,
@@ -935,9 +936,9 @@ def resolve_trusted_forwarding(
         resolved_host = xfh_entries[max(0, len(xfh_entries) - 1 - skipped)]
     else:
         resolved_host = _resolve_forwarded_param(forwarded_elements, forwarded_target_idx, "host")
-    forwarded_host: str | None = None
-    if resolved_host is not None and _is_valid_forwarded_host(resolved_host.strip()):
-        forwarded_host = resolved_host.strip()
+    forwarded_host = resolved_host.strip() if resolved_host is not None else None
+    if forwarded_host is not None and not _is_valid_forwarded_host(forwarded_host):
+        forwarded_host = None
     return effective_client, effective_tls, forwarded_host
 
 

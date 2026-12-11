@@ -125,15 +125,10 @@ def is_servable_websocket_handler(handler: Callable[..., Any]) -> bool: ...
 
 
 class WebSocketRouteMatch(msgspec.Struct, frozen=True, gc=False):
-    route: Route
-    app: Vertebra
-    spec: HandlerSpec
-    root_path: str
+    entry: _RouteEntry
     path: str
     raw_path_params: dict[str, str]
-    full_path: str
-    security_plugin: SecurityPlugin | None = None
-    security_plan: SecurityRuntimePlan | None = None
+    path_params: dict[str, Any]
 
 
 class WebSocketRouter:
@@ -150,9 +145,9 @@ class WebSocketRouteApp:
 
 - The two state keys live in `framework/_websocket.py` (t01).
 - `is_servable_websocket_handler` lives in `framework/_router.py` (t02). It returns true for a coroutine function with a parameter whose annotation, after unwrapping `X | None`, is Vertebra's `WebSocket` class by identity.
-- `Vertebra.websocket_handlers` (t03) maps `handler_id("WEBSOCKET", path)` to the stamped registration wrapper. The router compiles that wrapper.
-- `WebSocketRouter.from_app` compiles every servable route's wrapper into a `HandlerSpec`. Construction raises `ImproperConfigurationError` on any conflict or compile error.
-- `from_app` attaches the owning app's `SecurityPlugin` and the plan it compiled (`SecurityPlugin.runtime_plan(app, handler_id)`), independent of plugin registration order.
+- `Vertebra._websocket_handlers` (t03) maps `handler_id("WEBSOCKET", path)` to the stamped registration wrapper. The router compiles that wrapper.
+- `WebSocketRouter.from_app` compiles every servable route's wrapper into a `HandlerSpec` and stores it on a `_RouteEntry` with the bound route, its `WebSocketRouteOptions`, the mount `root_path`, the `full_path`, and the security plugin and plan. A match holds that entry, the stripped path, and the raw and converted path params. Construction raises `ImproperConfigurationError` on any conflict or compile error.
+- `from_app` attaches the owning app's `SecurityPlugin` and the plan it compiled (`SecurityPlugin._runtime_plan(app, handler_id)`), independent of plugin registration order.
 - `WebSocketRouteApp` checks `Origin` against the `Host` header and scope scheme that the ingress has already resolved from trusted proxy headers; the test clients apply the same resolution in process.
 - `WebSocketRouteApp` propagates unexpected exceptions. The bridge and the test session decide how to report them.
 
@@ -259,7 +254,7 @@ Order: t01, t02, t03, then t04, t05, t14, t15, and t19 are independent. t06 to t
 - [x] [8589acb8] native-websocket-routes:ch01:t09 — Connect tokens and SecurityPlugin handshakes (tasks/t09-connect-tokens.md)
 - [x] [cee55c29] native-websocket-routes:ch01:t10 — Bridge resolves native routes first (tasks/t10-bridge-native-first.md)
 - [x] [e19c9598] native-websocket-routes:ch01:t11 — Worker builds the router at startup (tasks/t11-worker-startup.md)
-- [x] [65b68e35] native-websocket-routes:ch01:t12 — Reserved IDs leave batch fast paths (tasks/t12-reserved-batch-filter.md)
+- [x] [004043d0] native-websocket-routes:ch01:t12 — Reserved operations bypass batch fast paths (tasks/t12-reserved-batch-filter.md)
 - [x] [6a59ad2b] native-websocket-routes:ch01:t13 — Test client reaches native routes (tasks/t13-test-client-native.md)
 - [x] [86f7cd8b] native-websocket-routes:ch01:t14 — AsyncAPI channels and OpenAPI exclusion (tasks/t14-asyncapi-openapi.md)
 - [x] [346fab62] native-websocket-routes:ch01:t15 — Public exports (tasks/t15-public-exports.md)

@@ -11,7 +11,6 @@ import functools
 import inspect
 import os
 from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
@@ -356,11 +355,6 @@ class Vertebra:
         return tuple(self._websocket_routes)
 
     @property
-    def websocket_handlers(self) -> Mapping[int, Callable[..., Any]]:
-        """Read-only map from WebSocket handler ID to the registered handler wrapper."""
-        return MappingProxyType(self._websocket_handlers)
-
-    @property
     def state(self) -> State:
         """Mutable application state shared across plugins, lifespan hooks, and worker runners."""
         return self._state
@@ -624,7 +618,7 @@ class Vertebra:
             msg = f"Duplicate WebSocket route path {route.path!r}"
             raise ImproperConfigurationError(msg)
         if is_websocket and route.websocket is not None and is_servable_websocket_handler(route.handler):
-            validate_websocket_options(route.path, route.websocket)
+            validate_websocket_options(route.websocket)
         route_layers = _RouteLayers(
             exception_handlers=dict(route.exception_handlers),
             guards=route.guards,
@@ -1802,8 +1796,8 @@ def _connect_authorization_from_state(request: Request) -> WebSocketConnectAutho
 
 def _websocket_security_context(request: Request) -> SecurityContext:
     """Return the handshake's cached SecurityContext, or an anonymous one."""
-    cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
-    return cached if isinstance(cached, SecurityContext) else SecurityContext()
+    cached: SecurityContext | None = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+    return cached if cached is not None else SecurityContext()
 
 
 def _websocket_principal(request: Request) -> Principal[Any]:

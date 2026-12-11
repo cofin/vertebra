@@ -606,6 +606,54 @@ def test_worker_process_batch_intercepts_zpages_before_single_root_fastpaths(
     assert decode_json(body)["service"] == f"single-root-{fastpath}"
 
 
+@pytest.mark.parametrize("fastpath", ["asgi", "rsgi", "wsgi"])
+def test_worker_single_websocket_op_bypasses_single_root_fastpaths(
+    monkeypatch: pytest.MonkeyPatch,
+    fastpath: str,
+) -> None:
+    """A WebSocket operation arrives alone in its batch and reaches the bridge, never a single-root driver."""
+
+    class _FakeRequestBatch(list[Any]):
+        pass
+
+    async def asgi_mount(scope: dict[str, Any], _receive: Any, _send: Any) -> None:
+        if scope["type"] == "lifespan":
+            msg = "lifespan not supported"
+            raise NotImplementedError(msg)
+
+    class _RsgiMount:
+        async def __rsgi__(self, _scope: Any, _proto: Any) -> None:
+            return None
+
+    def wsgi_mount(_environ: dict[str, Any], start_response: Any) -> list[bytes]:
+        start_response("200 OK", [])
+        return [b"ok"]
+
+    mount_targets: dict[str, Any] = {"asgi": asgi_mount, "rsgi": _RsgiMount(), "wsgi": wsgi_mount}
+    driver_calls: list[str] = []
+    websocket_ops: list[int] = []
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "resolve_loop_shards", lambda **_kwargs: 2 if fastpath == "wsgi" else 1)
+    monkeypatch.setattr(worker, "RequestBatch", _FakeRequestBatch)
+    monkeypatch.setattr(
+        worker,
+        "get_batch",
+        lambda _timeout: _FakeRequestBatch([_make_request(handler_id=_WEBSOCKET_HANDLER_ID, request_id=9, path="/ws")]),
+    )
+    for name in ("asgi", "rsgi", "wsgi"):
+        monkeypatch.setattr(
+            worker, f"drive_{name}_batch", lambda *_args, _name=name, **_kwargs: driver_calls.append(_name)
+        )
+    monkeypatch.setattr(
+        Worker, "_handle_websocket_request", lambda _self, req, _loop_pool: websocket_ops.append(req.request_id)
+    )
+
+    Worker({}, mounts=[("", mount_targets[fastpath], fastpath)], max_batches=1, batch_timeout_ms=10).run()
+
+    assert driver_calls == []
+    assert websocket_ops == [9]
+
+
 def test_worker_handle_zpage_taskz_background_shard_pool_uses_async(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1110,92 +1158,6 @@ def test_worker_websocket_registry_routes_rsgi_asgi_and_blocks_wsgi_mounts(
     text_record = stream_frames[1][1]
     assert text_record[0] == OUT_TEXT
     assert text_record[6:].decode() == first_text
-
-
-def _run_mixed_reserved_batch(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    handlers: dict[int, Any],
-    mounts: list[tuple[str, Any, str]],
-    http_request: Request,
-) -> list[int]:
-    class _FakeRequestBatch(list[Any]):
-        pass
-
-    websocket_ops: list[int] = []
-    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(worker, "resolve_loop_shards", lambda **_kwargs: 1)
-    monkeypatch.setattr(worker, "RequestBatch", _FakeRequestBatch)
-    monkeypatch.setattr(
-        worker,
-        "get_batch",
-        lambda _timeout: _FakeRequestBatch(
-            [http_request, _make_request(handler_id=_WEBSOCKET_HANDLER_ID, request_id=2, path="/ws")]
-        ),
-    )
-    monkeypatch.setattr(
-        Worker,
-        "_handle_websocket_request",
-        lambda _self, req, _loop_pool: websocket_ops.append(req.request_id),
-    )
-    monkeypatch.setattr(worker, "submit_response_raw", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(worker, "submit_batch_raw", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(worker, "submit_response", lambda *_args, **_kwargs: None)
-    Worker(handlers, mounts=mounts, max_batches=1, batch_timeout_ms=10).run()
-    return websocket_ops
-
-
-def test_mixed_batch_routes_reserved_websocket_op_separately(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A WebSocket operation batched with an HTTP request reaches the bridge while the HTTP request still runs."""
-    handled: list[str] = []
-
-    def ping() -> bytes:
-        handled.append("ping")
-        return b"pong"
-
-    async def api_mount(scope: dict[str, Any], _receive: Any, _send: Any) -> None:
-        if scope["type"] == "lifespan":
-            msg = "lifespan not supported"
-            raise NotImplementedError(msg)
-
-    websocket_ops = _run_mixed_reserved_batch(
-        monkeypatch,
-        handlers={7: ping},
-        mounts=[("/api", api_mount, "asgi")],
-        http_request=_make_request(handler_id=7, request_id=1, path="/ping"),
-    )
-
-    assert websocket_ops == [2]
-    assert handled == ["ping"]
-
-
-def test_mixed_batch_with_single_root_asgi_skips_fast_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A batch mixing a WebSocket operation with HTTP never hands the reserved request to a single-root ASGI app."""
-    seen_paths: list[str] = []
-    answered = threading.Event()
-    fast_path_calls: list[int] = []
-
-    async def root_asgi(scope: dict[str, Any], _receive: Any, send: Any) -> None:
-        if scope["type"] == "lifespan":
-            msg = "lifespan not supported"
-            raise NotImplementedError(msg)
-        seen_paths.append(scope["path"])
-        await send({"type": "http.response.start", "status": 200, "headers": []})
-        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
-        answered.set()
-
-    monkeypatch.setattr(worker, "drive_asgi_batch", lambda *_args, **_kwargs: fast_path_calls.append(1))
-    websocket_ops = _run_mixed_reserved_batch(
-        monkeypatch,
-        handlers={},
-        mounts=[("", root_asgi, "asgi")],
-        http_request=_make_request(handler_id=0xFFFF_0000_0000_0000, request_id=1, path="/page"),
-    )
-    answered.wait(timeout=2.0)
-
-    assert websocket_ops == [2]
-    assert fast_path_calls == []
-    assert seen_paths == ["/page"]
 
 
 class _EventZPages(ZPagesRegistry):

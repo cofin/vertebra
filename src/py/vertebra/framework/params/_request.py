@@ -20,6 +20,7 @@ from vertebra.framework.params._markers import (
     _constraint_signature,
     _parse_msgspec_error,
 )
+from vertebra.framework.security._surface import _parse_cookies
 from vertebra.utils.serializers import TypeCodecRegistry
 
 if TYPE_CHECKING:
@@ -188,7 +189,7 @@ class RequestParams:
 
         cookie_decls = self._cookie_decls
         if cookie_decls:
-            _assign_map(cookie_decls, _extract_cookies(request), raw, result)
+            _assign_map(cookie_decls, _parse_cookies(request.headers.get_all("cookie")), raw, result)
 
         if validation_struct is not None:
             try:
@@ -297,7 +298,7 @@ class RequestParams:
                             raw[field_name] = val
 
             if cookie_fields:
-                cookies = _extract_cookies(request)
+                cookies = _parse_cookies(request.headers.get_all("cookie"))
                 if cookies:
                     for wire_name, field_name in cookie_fields:
                         val = cookies.get(wire_name, _MISSING)
@@ -647,15 +648,3 @@ def _lookup_request_content_type(request: Request | None) -> str:
     if request is None:
         return _DEFAULT_BODY_MEDIA_TYPE
     return request.headers.get("content-type") or _DEFAULT_BODY_MEDIA_TYPE
-
-
-def _extract_cookies(request: Request) -> dict[str, str]:
-    """Extract cookies from the native request Cookie header."""
-    cookies: dict[str, str] = {}
-    cookie_header = request.headers.get("cookie")
-    if cookie_header:
-        for part in cookie_header.split(";"):
-            if "=" in part:
-                k, v = part.split("=", 1)
-                cookies[k.strip()] = v.strip()
-    return cookies

@@ -54,7 +54,7 @@ Meet R10 [^test-client]. The production router and adapter do the work. The clie
 ## Contracts & Edge Cases
 
 - Client entry builds `WebSocketRouter.from_app(app)` for `Vertebra` apps after lifespans start. `ImproperConfigurationError` propagates from `__enter__`/`__aenter__` after the started lifespans unwind.
-- `_refresh_tables_if_changed` rebuilds the router when `len(app.websocket_routes)` changes.
+- The table signature counts `app.websocket_routes` and `app.mounts`; `_compile_tables` clears the router, and the next handshake rebuilds it, so a route or `Vertebra` mount added after entry is served.
 - `_prepare_websocket_target` calls `router.match(path)` first. A match builds the scope with the match's stripped path and root path and returns `WebSocketRouteApp(match)`. No match falls through to `resolve_websocket_mount` unchanged.
 - `raise_server_exceptions=True` re-raises an unexpected handler exception from the session. With `False`, the session reports HTTP 500 before accept or close `1011` after, matching the bridge.
 - A native `GET` route at a path never claims a WebSocket; the existing test stays green.
@@ -71,6 +71,7 @@ Meet R10 [^test-client]. The production router and adapter do the work. The clie
 | `test_handler_exception_with_and_without_raise_server_exceptions` | Sync | Re-raised; then denial 500 or close 1011 |
 | `test_router_conflict_raises_at_entry` | Sync | `ImproperConfigurationError` from `with SyncTestClient(app)` |
 | `test_dependency_override_applies_to_websocket_route` | Sync | Override visible in the handler |
+| `test_route_added_after_entry_is_served` | Sync | Parametrized: a root route and a `Vertebra` mount added inside the `with` block both answer |
 
 ## Verification
 
@@ -88,8 +89,10 @@ uv run --no-sync pytest src/py/tests/unit/testing/test_client_websocket_routes.p
 
 ## Notes & Discoveries
 
-- The work spans `56efee0ce` (native routing in the test clients) and `85f13cd2d` (pre-accept denial). Without `raise_server_exceptions`, an exception before `accept()` now raises `WebSocketDenialError(500)` (close code `1011`, reason `Internal Server Error`) when the scope advertises `websocket.http.response`, and `WebSocketDisconnect(1011)` otherwise, for native routes and mounts alike (`testing/_websocket.py`). Reusing one `Vertebra` app across sequential test clients fails DI after the first client closes the app DI context; HTTP handlers with dependencies fail the same way, so tests build a fresh app per client.
-- Every WebSocket handshake, to a native route or an ASGI or RSGI mount, gets `proxy_headers_config` applied the way the server does before an upgrade (`_apply_trusted_proxy_headers`): a trusted peer's scheme, `Host`, and client come from the forwarded hop, and an untrusted peer loses proxy identity headers, plus forwarding headers under `strip_untrusted`, as in `ProxyHeadersMiddleware`. HTTP requests to mounts already pass through `ProxyHeadersMiddleware`; mounts now receive `request.scheme` instead of the URL scheme, so ASGI mounts see the forwarded scheme. `a78a02daf` added native-route forwarding and `6a59ad2b7` extended it to mounts.
+- Without `raise_server_exceptions`, an exception before `accept()` raises `WebSocketDenialError(500)` (close code `1011`, reason `Internal Server Error`) when the scope advertises `websocket.http.response`, and `WebSocketDisconnect(1011)` otherwise, for native routes and mounts alike (`testing/_websocket.py`).
+- Reusing one `Vertebra` app across sequential test clients fails DI after the first client closes the app DI context; HTTP handlers with dependencies fail the same way, so tests build a fresh app per client.
+- Every WebSocket handshake, to a native route or an ASGI or RSGI mount, gets `proxy_headers_config` applied the way the server applies it before an upgrade: `_apply_trusted_proxy_headers` calls `ProxyHeadersMiddleware.resolve`. A trusted peer's scheme, `Host`, and client come from the forwarded hop; an untrusted peer loses proxy identity headers, plus forwarding headers under `strip_untrusted`.
+- HTTP requests to mounts pass through `ProxyHeadersMiddleware`, and mounts receive `request.scheme` rather than the URL scheme, so ASGI mounts see the forwarded scheme.
 
 [^test-client]: repo:src/py/vertebra/testing/_client.py::_BaseTestClient
 [^test-ws]: repo:src/py/vertebra/testing/_websocket.py::resolve_websocket_mount

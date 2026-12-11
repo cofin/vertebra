@@ -53,7 +53,7 @@ def _handshake(path: str = "/chat", route_path: str = "/chat") -> tuple[Request,
 
 
 def _invoke(app: Vertebra, request: Request, route_path: str = "/chat") -> Any:
-    spec = compile_handler_spec(app.websocket_handlers[handler_id("WEBSOCKET", route_path)])
+    spec = compile_handler_spec(app._websocket_handlers[handler_id("WEBSOCKET", route_path)])
     result = spec.invoker(request)
     if inspect.isawaitable(result):
         return asyncio.run(_await(result))

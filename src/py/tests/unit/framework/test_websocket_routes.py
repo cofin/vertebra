@@ -1,10 +1,12 @@
 """Tests for registering WebSocket routes on Vertebra apps."""
 
 from datetime import timedelta
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
+import vertebra
+import vertebra.framework
 from vertebra._vertebra import Request
 from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.framework._app import Vertebra
@@ -38,7 +40,7 @@ def test_app_websocket_registers_outside_http_indexes() -> None:
     assert app.routes == ()
 
 
-def test_legacy_route_constructor_lands_in_websocket_routes() -> None:
+def test_direct_route_constructor_lands_in_websocket_routes() -> None:
     def on_message(data: dict[str, Any]) -> dict[str, Any]:
         return data
 
@@ -136,16 +138,6 @@ def test_route_reverse_resolves_websocket_route() -> None:
     assert _room_app().route_reverse("room", room_id=3) == "/rooms/3"
 
 
-def test_websocket_handler_wrapper_is_stored() -> None:
-    app = _room_app()
-    handlers = app.websocket_handlers
-    wrapper = handlers[handler_id("WEBSOCKET", _ROOM_PATH)]
-
-    assert cast("Any", wrapper).__vertebra_bound_route__.path == _ROOM_PATH
-    with pytest.raises(TypeError):
-        cast("Any", handlers)[1] = wrapper
-
-
 def test_codegen_still_lists_websocket_routes() -> None:
     app = _room_app()
 
@@ -161,9 +153,6 @@ def test_codegen_still_lists_websocket_routes() -> None:
 
 
 def test_public_websocket_names_resolve() -> None:
-    import vertebra
-    import vertebra.framework
-
     assert (vertebra.WebSocket, vertebra.WebSocketRouteOptions, vertebra.websocket) == (
         WebSocket,
         WebSocketRouteOptions,

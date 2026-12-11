@@ -565,7 +565,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
         return app_config
 
-    async def resolve_connect_token_context(self, context: SecurityContext, request: Request) -> SecurityContext:
+    async def _resolve_connect_token_context(self, context: SecurityContext, request: Request) -> SecurityContext:
         """Re-resolve a connect-token ``SecurityContext`` through this plugin's identity hooks.
 
         With a ``security_context_provider``, the provider runs on the handshake request
@@ -713,13 +713,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 close_fn()
 
     def _plan_for_request(self, request: Request) -> SecurityRuntimePlan | None:
-        route = self._route_for_request(request)
-        if route is None:
-            return None
-        raw_plan = route.opt.get(RUNTIME_PLAN_OPT_KEY)
-        return raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None
+        return self._runtime_plan(getattr(request, "app", None), request.handler_id)
 
-    def runtime_plan(self, app: Vertebra, route_handler_id: int) -> SecurityRuntimePlan | None:
+    def _runtime_plan(self, app: Vertebra | None, route_handler_id: int) -> SecurityRuntimePlan | None:
         """Return the security plan this plugin compiled for a route.
 
         Args:
@@ -2000,8 +1996,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         resolved authorization; unauthenticated contexts cached by policy guards are not reused.
         """
         if request is not None:
-            cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
-            if isinstance(cached, SecurityContext) and cached.is_authenticated:
+            cached: SecurityContext | None = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+            if cached is not None and cached.is_authenticated:
                 return cached
         return SecurityContext(principal=typed_principal if typed_principal is not None else named_principal)
 

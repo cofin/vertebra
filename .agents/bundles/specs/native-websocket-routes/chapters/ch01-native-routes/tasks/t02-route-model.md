@@ -61,8 +61,7 @@ Change the route model only [^router]. `Vertebra` storage is t03. Existing `Rout
   - Unwraps `X | None` and `Optional[X]` with `vertebra.framework.di._core.unwrap_optional_type`, the helper the DI registry's seed matching uses, so the framework layer imports nothing from `server`.
   - Compares the unwrapped annotation by identity with `vertebra.framework._websocket.WebSocket`, so Starlette and Litestar `WebSocket` annotations stay declarations.
 - Import `WebSocketSecurityConfig` only under `TYPE_CHECKING`.
-- Add `validate_websocket_options(path, options)`:
-  - Path starting with `/__vertebra/ws/` raises `ValueError`.
+- Add `validate_websocket_options(options)`:
   - `ws_security` with `refresh_interval` or `snapshot_refresher` raises `ImproperConfigurationError` naming the field.
   - `ws_security` with `connect_token_store=None` raises `ImproperConfigurationError`.
 - Module-level `websocket(path, **kwargs)`:
@@ -70,7 +69,7 @@ Change the route model only [^router]. `Vertebra` storage is t03. Existing `Rout
   - Appends it to `__vertebra_routes__` like `route()`.
   - Raises `TypeError` unless `is_servable_websocket_handler(handler)`.
   - Calls `validate_websocket_options`.
-- `Route(...)` built directly runs only the `__vertebra/ws` path check, so sync and message-shaped handlers stay valid declarations.
+- `Route.__post_init__` rejects a `WEBSOCKET` path under `/__vertebra/ws/` with `ValueError`, for the decorator and direct construction alike. A `Route(...)` built directly runs only that path check, so sync and message-shaped handlers stay valid declarations.
 - `Router.register` and `Controller.get_routes` pass WebSocket routes through with joined prefixes and merged guards and DI.
 
 ## Test Matrix

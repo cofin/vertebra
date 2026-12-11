@@ -47,9 +47,9 @@ def test_from_app_compiles_servable_routes_only() -> None:
     assert router
     assert router.match("/legacy") is None
     assert matched is not None
-    assert matched.raw_path_params == {"room_id": "12"}
-    assert matched.spec.is_async
-    assert (matched.root_path, matched.path, matched.app) == ("", "/rooms/12", app)
+    assert (matched.raw_path_params, matched.path_params) == ({"room_id": "12"}, {"room_id": 12})
+    assert matched.entry.spec.is_async
+    assert (matched.entry.root_path, matched.path) == ("", "/rooms/12")
 
 
 def test_static_segments_beat_params() -> None:
@@ -68,7 +68,7 @@ def test_static_segments_beat_params() -> None:
     named_match = router.match("/rooms/kitchen")
 
     assert lobby_match is not None
-    assert lobby_match.route.path == "/rooms/lobby"
+    assert lobby_match.entry.route.path == "/rooms/lobby"
     assert named_match is not None
     assert named_match.raw_path_params == {"name": "kitchen"}
 
@@ -96,7 +96,7 @@ def test_nested_vertebra_route_root_path() -> None:
     matched = WebSocketRouter.from_app(root).match("/api/chat")
 
     assert matched is not None
-    assert (matched.root_path, matched.path, matched.app) == ("/api", "/chat", api)
+    assert (matched.entry.root_path, matched.entry.full_path, matched.path) == ("/api", "/api/chat", "/chat")
 
 
 async def _no_session(headers: Mapping[str, str]) -> RealtimeSession | None:
@@ -175,9 +175,9 @@ def _invoke(router: WebSocketRouter, path: str, route_path: str) -> Any:
         _disconnected,
         _discard,
         request=request,
-        path_params=matched.raw_path_params,
+        path_params=matched.path_params,
     )
-    result = matched.spec.invoker(request)
+    result = matched.entry.spec.invoker(request)
     if inspect.isawaitable(result):
         return asyncio.run(_drain(result))
     return result

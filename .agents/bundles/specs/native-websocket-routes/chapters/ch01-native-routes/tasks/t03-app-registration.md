@@ -65,7 +65,7 @@ Meet R1, R2, and the registration half of R6 [^app]. Nothing dispatches yet. The
   - Stores the stamped `_wrap_registered_handler` wrapper, the same object HTTP routes keep in `_handlers`, in a new `_websocket_handlers: dict[int, Callable[..., Any]]` slot keyed by `handler_id("WEBSOCKET", path)`. ch01:t06 compiles that wrapper, never `route.handler`.
   - Rejects a duplicate WebSocket path on one app with `ImproperConfigurationError`.
   - Runs `validate_websocket_options` when the route carries `WebSocketRouteOptions` and its handler is servable, so a directly constructed `Route(method="WEBSOCKET", websocket=...)` gets the same `ws_security` checks as the decorators.
-- `websocket_routes` returns `tuple[Route, ...]`. `websocket_handlers` returns a read-only `MappingProxyType` over `_websocket_handlers`.
+- `websocket_routes` returns `tuple[Route, ...]`. `_websocket_handlers` stays private; the server router reads it directly.
 - Name collisions with any HTTP or WebSocket route raise `RouteNameCollisionError`; `route_reverse` resolves WebSocket names.
 - `SecurityPlugin.receive_route` sees each WebSocket route and stores its plan under `handler_id("WEBSOCKET", path)`. No `SecurityPlugin` edit.
 - Routes from `Router`, `Controller`, and `route_handlers=[...]` take the same branch.
@@ -82,14 +82,13 @@ Meet R1, R2, and the registration half of R6 [^app]. Nothing dispatches yet. The
 | `test_direct_servable_route_validates_ws_security` | Direct servable route with `refresh_interval` or without a token store raises `ImproperConfigurationError`; a declaration with the same options registers |
 | --- | --- |
 | `test_app_websocket_registers_outside_http_indexes` | In `websocket_routes`; absent from `handler_index`, `routes`, `_handlers` |
-| `test_legacy_route_constructor_lands_in_websocket_routes` | `Route(method="WS", handler=sync_fn)` stored with default options |
+| `test_direct_route_constructor_lands_in_websocket_routes` | `Route(method="WS", handler=sync_fn)` stored with default options |
 | `test_router_controller_and_route_handlers_join_app` | All three paths store WebSocket routes |
 | `test_websocket_route_reaches_receive_route_plugins` | A `ReceiveRoutePlugin` sees method `WEBSOCKET` |
 | `test_security_plugin_stores_plan_for_websocket_route` | `plugin._plan_for_request` on a handshake `Request` with the WebSocket handler ID returns a plan |
 | `test_duplicate_websocket_path_rejected` | `ImproperConfigurationError` |
 | `test_websocket_route_name_collides_with_http_name` | `RouteNameCollisionError` |
 | `test_route_reverse_resolves_websocket_route` | `app.route_reverse("room", room_id=3) == "/rooms/3"` |
-| `test_websocket_handler_wrapper_is_stored` | `app.websocket_handlers[handler_id("WEBSOCKET", "/rooms/{room_id:int}")]` carries `__vertebra_bound_route__`; the mapping rejects assignment |
 | `test_codegen_still_lists_websocket_routes` | `RouteCollector().collect(app)` returns the WebSocket route with protocol `websocket` |
 
 ## Verification

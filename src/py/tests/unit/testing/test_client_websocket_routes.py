@@ -186,17 +186,21 @@ def test_dependency_override_applies_to_websocket_route() -> None:
         assert ws.receive_json() == {"room_id": 1, "greeting": "stub lin"}
 
 
-def test_route_added_after_entry_is_served() -> None:
+@pytest.mark.parametrize(("mount_prefix", "path"), [(None, "/late"), ("/api", "/api/late")])
+def test_route_added_after_entry_is_served(mount_prefix: str | None, path: str) -> None:
     app = Vertebra()
+    target = app if mount_prefix is None else Vertebra()
 
     with SyncTestClient(app) as client:
 
-        @app.websocket("/late")
+        @target.websocket("/late")
         async def late(socket: WebSocket) -> None:
             await socket.accept()
             await socket.send_text("late")
 
-        with client.websocket_connect("/late") as ws:
+        if mount_prefix is not None:
+            app.mount(mount_prefix, target)
+        with client.websocket_connect(path) as ws:
             assert ws.receive_text() == "late"
 
 

@@ -24,15 +24,7 @@ from vertebra.framework._exceptions import (
     MethodNotAllowedException,
     NotFoundException,
 )
-from vertebra.framework.middleware._builtin import (
-    _PROXY_IDENTITY_HEADERS,
-    _PROXY_UNTRUSTED_ALL,
-    _ip_in_networks,
-    _parse_ip,
-    _parse_trusted_networks,
-    build_builtin_middlewares,
-    resolve_trusted_forwarding,
-)
+from vertebra.framework.middleware._builtin import ProxyHeadersMiddleware, build_builtin_middlewares
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
@@ -134,7 +126,6 @@ class _BaseTestClient:
         "_router",
         "_run_lifespan",
         "_table_signature",
-        "_websocket_route_count",
         "_websocket_router",
     )
 
@@ -204,9 +195,8 @@ class _BaseTestClient:
         self._nested_clients: dict[int, _BaseTestClient]
         self._app_middleware_pipeline: NextHandler | None
         self._router: TestRouter
-        self._table_signature: tuple[int, int, int, bool]
+        self._table_signature: tuple[int, int, int, int, bool]
         self._websocket_router: WebSocketRouter | None = None
-        self._websocket_route_count: int = -1
         self._compile_tables()
 
     @property
@@ -239,6 +229,7 @@ class _BaseTestClient:
             raise_server_exceptions=self._raise_server_exceptions,
         )
         self._router = TestRouter.from_app(self._app)
+        self._websocket_router = None
         if self._precompiled_mounts is not None:
             self._compiled_mounts = self._precompiled_mounts
         else:
@@ -277,8 +268,12 @@ class _BaseTestClient:
         self._app_middleware_pipeline = (
             compile_middleware_chain(all_app_mw, self._dispatch_middleware_endpoint) if all_app_mw else None
         )
-        self._table_signature = (
+        self._table_signature = self._current_table_signature(offload_active)
+
+    def _current_table_signature(self, offload_active: bool) -> tuple[int, int, int, int, bool]:
+        return (
             len(self._app._handlers),
+            len(self._app.websocket_routes),
             len(self._app.discovery_documents),
             len(self._app.mounts),
             offload_active,
@@ -286,27 +281,18 @@ class _BaseTestClient:
 
     def _refresh_tables_if_changed(self) -> None:
         """Recompile dispatch tables if routes, discovery documents, mounts, or Rust offload state changed."""
-        current_signature = (
-            len(self._app._handlers),
-            len(self._app.discovery_documents),
-            len(self._app.mounts),
-            is_rust_offload_active(),
-        )
-        if current_signature != self._table_signature:
+        if self._current_table_signature(is_rust_offload_active()) != self._table_signature:
             self._compile_tables()
 
     def _refresh_websocket_router(self) -> WebSocketRouter:
-        """Build the native WebSocket router, again whenever the WebSocket route count changes.
+        """Return the native WebSocket router, building it after each table compile.
 
         Raises:
             ImproperConfigurationError: Native WebSocket routes conflict or fail to compile.
         """
-        route_count = len(self._app.websocket_routes)
         router = self._websocket_router
-        if router is None or route_count != self._websocket_route_count:
-            router = WebSocketRouter.from_app(self._app)
-            self._websocket_router = router
-            self._websocket_route_count = route_count
+        if router is None:
+            router = self._websocket_router = WebSocketRouter.from_app(self._app)
         return router
 
     async def _startup_lifespans(self) -> None:
@@ -463,7 +449,7 @@ class _BaseTestClient:
             full_root_path, stripped_path, lifespan_state = "", path, {}
         elif route_match is not None:
             target = WebSocketRouteApp(route_match)
-            full_root_path, stripped_path, lifespan_state = route_match.root_path, route_match.path, {}
+            full_root_path, stripped_path, lifespan_state = route_match.entry.root_path, route_match.path, {}
         else:
             match = resolve_websocket_mount(self._compiled_mounts, path)
             if match is None:
@@ -513,19 +499,12 @@ class _BaseTestClient:
         config = self._app.proxy_headers_config
         if config is None:
             return scheme, headers, client
-        networks = _parse_trusted_networks(config.trusted_hosts)
-        peer_ip = _parse_ip(client[0]) if client is not None else None
-        if peer_ip is None or not _ip_in_networks(peer_ip, networks):
-            stripped = _PROXY_UNTRUSTED_ALL if config.strip_untrusted else _PROXY_IDENTITY_HEADERS
-            return scheme, [(name, value) for name, value in headers if name.lower() not in stripped], client
-        if config.trusted_proxy_hops == 0:
-            return scheme, headers, client
         request = Request.from_parts("GET", "/", headers=headers, tls=scheme == "https", client=client)
-        forwarded_client, tls, forwarded_host = resolve_trusted_forwarding(request, networks, config.trusted_proxy_hops)
-        if forwarded_host is not None:
-            headers = [(name, value) for name, value in headers if name.lower() != "host"]
-            headers.append(("host", forwarded_host))
-        return ("https" if tls else "http"), headers, forwarded_client
+        resolved = ProxyHeadersMiddleware(config).resolve(request)
+        if resolved is None:
+            return scheme, headers, client
+        resolved_headers, resolved_client, tls, _host = resolved
+        return ("https" if tls else "http"), resolved_headers, resolved_client
 
     def _prepare_nested_request(
         self,

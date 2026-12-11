@@ -40,7 +40,6 @@ __all__ = (
     "WebSocketHandshakeResult",
     "WebSocketSecurityConfig",
     "extract_websocket_handshake",
-    "security_context_from_connect_authorization",
     "validate_websocket_origin",
 )
 
