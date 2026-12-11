@@ -30,7 +30,7 @@ from vertebra.framework.middleware._builtin import (
     _split_host_and_port,
 )
 from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
-from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY
+from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY, SecurityPlugin
 from vertebra.framework.security.websocket import (
     extract_websocket_handshake,
     security_context_from_connect_authorization,
@@ -78,6 +78,10 @@ class NativeWebSocketMatch(msgspec.Struct, frozen=True, gc=False):
     """Request path with ``root_path`` removed."""
     raw_path_params: dict[str, str]
     """Path parameters as matched, before type conversion."""
+    full_path: str
+    """Route template with the mount prefix, the route name connect tokens are bound to."""
+    security_plugin: SecurityPlugin | None = None
+    """SecurityPlugin whose policy covers the route, if any."""
     trusted_proxies: tuple[_IpNetwork, ...] | None = None
     """Networks whose forwarded proto and host headers the Origin check honours; ``None`` without proxy config."""
 
@@ -117,9 +121,9 @@ class NativeWebSocketRouter:
             Router over every servable route.
 
         Raises:
-            ImproperConfigurationError: Two applications register the same full path, a
-                route sits under a LiveState prefix that the ingress serves, or a handler
-                fails to compile.
+            ImproperConfigurationError: Two applications register the same full path, and
+                so the same connect-token route name; a route sits under a LiveState
+                prefix that the ingress serves; or a handler fails to compile.
         """
         live_prefixes = tuple(
             prefix.rstrip("/") for prefix, _ in ingress_eligible_mounts(collect_realtime_mounts(app.mounts))
@@ -147,7 +151,12 @@ class NativeWebSocketRouter:
                     raise ImproperConfigurationError(msg) from exc
                 bound_route = cast("Route", cast("Any", wrapper).__vertebra_bound_route__)
                 segments = tuple(_parse_full_segments(root_path, bound_route))
-                entries.append(_RouteEntry(segments, bound_route, owner, spec, root_path))
+                plugin = (
+                    next((p for p in owner.plugins if isinstance(p, SecurityPlugin)), None)
+                    if RUNTIME_PLAN_OPT_KEY in bound_route.opt
+                    else None
+                )
+                entries.append(_RouteEntry(segments, bound_route, owner, spec, root_path, full_path, plugin))
         entries.sort(key=lambda entry: (-entry.static_count, -len(entry.segments)))
         proxy_config = app.proxy_headers_config
         trusted = _parse_trusted_networks(proxy_config.trusted_hosts) if proxy_config is not None else None
@@ -181,6 +190,8 @@ class NativeWebSocketRouter:
                 root_path=entry.root_path,
                 path=stripped or "/",
                 raw_path_params=raw,
+                full_path=entry.full_path,
+                security_plugin=entry.security_plugin,
                 trusted_proxies=self._trusted_proxies,
             )
         return None
@@ -296,7 +307,7 @@ class NativeWebSocketApp:
             scope.get("headers") or (),
             bytes(scope.get("query_string") or b""),
             security,
-            route_name=route.name or route.path,
+            route_name=self._match.full_path,
             policy_fingerprint=plan.policy_fingerprint if isinstance(plan, SecurityRuntimePlan) else None,
         )
         authorization = handshake.authorization
@@ -304,17 +315,23 @@ class NativeWebSocketApp:
             close_code = (
                 handshake.close_code if handshake.close_code is not None else security.close_codes.unauthenticated
             )
-            reason = (handshake.reason or "").encode("utf-8")[:_MAX_REASON_BYTES].decode("utf-8", errors="ignore")
-            await send({"type": "websocket.accept", "headers": []})
-            await send({"type": "websocket.close", "code": close_code, "reason": reason})
+            await _accept_and_close(send, close_code, handshake.reason or "")
             return False
         client = request.client
         request.state[WEBSOCKET_AUTHORIZATION_STATE_KEY] = authorization
-        request.state[_SECURITY_CONTEXT_STATE_KEY] = security_context_from_connect_authorization(
+        context = security_context_from_connect_authorization(
             authorization,
             client_ip=client[0] if client is not None else "",
             headers=request.headers_dict(),
         )
+        plugin = self._match.security_plugin
+        if plugin is not None:
+            try:
+                context = await plugin.resolve_connect_token_context(context, request)
+            except HTTPException as exc:
+                await _accept_and_close(send, security.close_codes.unauthorized, exc.detail)
+                return False
+        request.state[_SECURITY_CONTEXT_STATE_KEY] = context
         return True
 
     @staticmethod
@@ -339,7 +356,7 @@ class NativeWebSocketApp:
 class _RouteEntry:
     """One compiled route with its full-path segments."""
 
-    __slots__ = ("app", "root_path", "route", "segments", "spec", "static_count")
+    __slots__ = ("app", "full_path", "root_path", "route", "security_plugin", "segments", "spec", "static_count")
 
     def __init__(
         self,
@@ -348,7 +365,11 @@ class _RouteEntry:
         app: Vertebra,
         spec: HandlerSpec,
         root_path: str,
+        full_path: str,
+        security_plugin: SecurityPlugin | None,
     ) -> None:
+        self.full_path = full_path
+        self.security_plugin = security_plugin
         self.segments = segments
         self.route = route
         self.app = app
@@ -396,6 +417,13 @@ def _walk_apps(app: Vertebra, root_path: str) -> Iterator[tuple[str, Vertebra]]:
 def _parse_full_segments(root_path: str, route: Route) -> Iterator[str | ParamSpec]:
     yield from _split_path(root_path)
     yield from route.segments
+
+
+async def _accept_and_close(send: AsgiSend, code: int, reason: str) -> None:
+    """Complete the upgrade and close at once, so a browser client can read ``code``."""
+    truncated = reason.encode("utf-8")[:_MAX_REASON_BYTES].decode("utf-8", errors="ignore")
+    await send({"type": "websocket.accept", "headers": []})
+    await send({"type": "websocket.close", "code": code, "reason": truncated})
 
 
 def _close_code_for_status(status: int) -> int:

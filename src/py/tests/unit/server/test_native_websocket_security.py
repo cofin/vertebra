@@ -4,10 +4,12 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
+import msgspec
 import pytest
 
 from tests.unit.server._server_doubles import AsgiWebSocketPeer
 from vertebra.framework._app import Vertebra
+from vertebra.framework._exceptions import PermissionDeniedException
 from vertebra.framework._websocket import WebSocket
 from vertebra.framework.security import Principal, SecurityContext, requires_role
 from vertebra.framework.security._config import SecurityConfig
@@ -22,6 +24,7 @@ from vertebra.framework.security.websocket import (
     WebSocketSecurityConfig,
 )
 from vertebra.server._native_websocket import NativeWebSocketApp, NativeWebSocketRouter
+from vertebra.typing import ImproperConfigurationError
 
 pytestmark = pytest.mark.anyio
 
@@ -48,10 +51,15 @@ def _config(store: MemoryWebSocketConnectTokenStore | None = None) -> WebSocketS
     )
 
 
-def _secured_app(config: WebSocketSecurityConfig, *, plugins: Sequence[Any] = ()) -> Vertebra:
+def _secured_app(
+    config: WebSocketSecurityConfig,
+    *,
+    plugins: Sequence[Any] = (),
+    role: str = "member",
+) -> Vertebra:
     app = Vertebra(plugins=list(plugins))
 
-    @app.websocket("/rooms", name="rooms", ws_security=config, guards=[requires_role("member")])
+    @app.websocket("/rooms", name="rooms", ws_security=config, guards=[requires_role(role)])
     async def rooms(
         socket: WebSocket,
         auth: WebSocketConnectAuthorization,
@@ -89,7 +97,7 @@ async def _connect(
 async def _issue(
     config: WebSocketSecurityConfig,
     *,
-    route_name: str = "rooms",
+    route_name: str = "/rooms",
     origin: str = ORIGIN,
     claims: dict[str, Any] | None = None,
     restrictions: Any = None,
@@ -232,3 +240,156 @@ async def test_security_plugin_accepts_connect_token_principal() -> None:
     assert peer.types() == ["websocket.accept", "websocket.close"]
     assert peer.sent[1]["code"] == 1000
     assert _SEEN[0][2].subject == "user-1"
+
+
+def _mounted_chat_app(config: WebSocketSecurityConfig) -> Vertebra:
+    root = Vertebra()
+    for prefix in ("/a", "/b"):
+        child = Vertebra()
+
+        @child.websocket("/chat", name="chat", ws_security=config)
+        async def chat(socket: WebSocket) -> None:
+            await socket.accept()
+
+        root.mount(prefix, child)
+    return root
+
+
+async def test_token_for_one_mounted_route_is_refused_on_another() -> None:
+    config = _config()
+    app = _mounted_chat_app(config)
+    for_a = await _issue(config, route_name="/a/chat")
+    by_name = await _issue(config, route_name="chat")
+    by_path = await _issue(config, route_name="/chat")
+
+    on_a = await _connect(
+        app, path="/a/chat", query=f"connect_token={await _issue(config, route_name='/a/chat')}".encode()
+    )
+    refused = [
+        await _connect(app, path="/b/chat", query=f"connect_token={token}".encode())
+        for token in (for_a, by_name, by_path)
+    ]
+
+    assert on_a.sent[1]["code"] == 1000
+    assert [peer.sent[1]["code"] for peer in refused] == [4403, 4403, 4403]
+
+
+def test_secured_routes_sharing_a_token_route_name_fail_at_build() -> None:
+    config = _config()
+    root = Vertebra()
+    child = Vertebra()
+
+    @root.websocket("/a/chat", ws_security=config)
+    async def root_chat(socket: WebSocket) -> None:
+        await socket.accept()
+
+    @child.websocket("/chat", ws_security=config)
+    async def child_chat(socket: WebSocket) -> None:
+        await socket.accept()
+
+    root.mount("/a", child)
+
+    with pytest.raises(ImproperConfigurationError, match="/a/chat"):
+        NativeWebSocketRouter.from_app(root)
+
+
+def _fingerprint(app: Vertebra) -> str:
+    (route,) = app.websocket_routes
+    return str(route.opt[RUNTIME_PLAN_OPT_KEY].policy_fingerprint)
+
+
+def _resolver_plugin(**config: Any) -> SecurityPlugin:
+    return SecurityPlugin(SecurityConfig(**config), jwt_auth=JWTAuthGuard(secret="s" * 32))
+
+
+async def test_identity_resolver_rejecting_a_disabled_user_refuses_handshake() -> None:
+    _SEEN.clear()
+    disabled = {"user-1"}
+
+    def identity_resolver(principal: Principal[Any]) -> Principal[Any] | None:
+        return None if principal.subject in disabled else principal
+
+    config = _config()
+    app = _secured_app(config, plugins=[_resolver_plugin(identity_resolver=identity_resolver)])
+
+    peer = await _connect(
+        app, query=f"connect_token={await _issue(config, policy_fingerprint=_fingerprint(app))}".encode()
+    )
+
+    assert peer.sent[1] == {
+        "type": "websocket.close",
+        "code": 4403,
+        "reason": "Authentication identity could not be resolved",
+    }
+    assert _SEEN == []
+
+
+@pytest.mark.parametrize("hook", ["identity", "authorization"])
+async def test_resolved_roles_are_what_guards_see(hook: str) -> None:
+    _SEEN.clear()
+
+    def identity_resolver(principal: Principal[Any]) -> Principal[Any]:
+        return msgspec.structs.replace(principal, roles=frozenset({"admin"}))
+
+    def authorization_resolver(principal: Principal[Any]) -> AuthorizationSnapshot:
+        return AuthorizationSnapshot(roles=frozenset({"admin"}))
+
+    resolvers: dict[str, Any] = (
+        {"identity_resolver": identity_resolver}
+        if hook == "identity"
+        else {"authorization_resolver": authorization_resolver}
+    )
+    config = _config()
+    app = _secured_app(config, plugins=[_resolver_plugin(**resolvers)], role="admin")
+
+    peer = await _connect(
+        app, query=f"connect_token={await _issue(config, policy_fingerprint=_fingerprint(app))}".encode()
+    )
+
+    assert peer.sent[1]["code"] == 1000
+    assert _SEEN[0][3].roles == frozenset({"admin"})
+
+
+async def test_without_plugin_claims_drive_guards() -> None:
+    _SEEN.clear()
+    config = _config()
+    admin_only = _secured_app(config, role="admin")
+    member = _secured_app(config)
+
+    refused = await _connect(admin_only, query=f"connect_token={await _issue(config)}".encode())
+    allowed = await _connect(member, query=f"connect_token={await _issue(config)}".encode())
+
+    assert refused.sent[0]["status"] == 403
+    assert allowed.sent[1]["code"] == 1000
+    assert _SEEN[0][2].roles == frozenset({"member"})
+
+
+@pytest.mark.parametrize(("subject", "code"), [("user-1", 1000), ("someone-else", 4403)])
+async def test_custom_context_provider_must_confirm_token_subject(subject: str, code: int) -> None:
+    def provider() -> SecurityContext:
+        return SecurityContext(principal=Principal(subject=subject, roles=frozenset({"member"})))
+
+    config = _config()
+    plugin = SecurityPlugin(SecurityConfig(), security_context_provider=provider)
+    app = _secured_app(config, plugins=[plugin])
+
+    peer = await _connect(
+        app, query=f"connect_token={await _issue(config, policy_fingerprint=_fingerprint(app))}".encode()
+    )
+
+    assert peer.sent[1]["code"] == code
+
+
+async def test_resolver_permission_error_closes_unauthorized() -> None:
+    def identity_resolver(principal: Principal[Any]) -> Principal[Any]:
+        msg = "account locked"
+        raise PermissionDeniedException(msg)
+
+    config = _config()
+    app = _secured_app(config, plugins=[_resolver_plugin(identity_resolver=identity_resolver)])
+
+    peer = await _connect(
+        app, query=f"connect_token={await _issue(config, policy_fingerprint=_fingerprint(app))}".encode()
+    )
+
+    assert peer.sent[1] == {"type": "websocket.close", "code": 4403, "reason": "account locked"}
