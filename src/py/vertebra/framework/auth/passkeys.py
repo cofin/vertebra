@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -18,7 +19,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Concatenate, Literal, Protocol
 from urllib.parse import urlsplit
 
 import msgspec
-from anyio import to_thread
+from anyio import CancelScope, to_thread
 
 from vertebra.framework._expiry import ExpiringStore
 from vertebra.framework._plugins import InitPlugin
@@ -177,16 +178,6 @@ class PasskeyStore(Protocol):
         """Atomically return the stable random handle for an account in this relying party."""
         ...
 
-    async def bind_user_handle(
-        self,
-        rp_id: str,
-        tenant_id: str | None,
-        subject: str,
-        user_handle: bytes,
-    ) -> None:
-        """Bind a subject to the opaque user handle issued during passkey signup."""
-        ...
-
     async def put_challenge(self, challenge: PasskeyChallenge, *, now: float) -> None:
         """Store a grant without replacing an existing challenge ID."""
 
@@ -205,6 +196,22 @@ class PasskeyStore(Protocol):
 
     async def add_credential(self, credential: PasskeyCredential) -> bool:
         """Insert a credential only if its relying party and ID are unused."""
+        ...
+
+    async def add_signup_credential(self, credential: PasskeyCredential) -> bool:
+        """Bind a new account's user handle and insert its first credential in one atomic step.
+
+        Args:
+            credential: Verified credential whose subject, tenant, and user handle name the new account.
+
+        Returns:
+            ``True`` when the binding and credential are stored, or ``False`` without writing anything
+            when the relying party already stores the credential ID.
+
+        Raises:
+            PasskeyError: Without writing anything, when the subject already holds a different user
+                handle or another subject in the same relying party and tenant owns this handle.
+        """
         ...
 
     async def get_credential(self, rp_id: str, credential_id: bytes) -> PasskeyCredential | None:
@@ -226,6 +233,7 @@ class MemoryPasskeyStore:
         self._challenges = ExpiringStore[str, PasskeyChallenge](max_entries=max_pending)
         self._credentials: dict[tuple[str, bytes], PasskeyCredential] = {}
         self._user_handles: dict[tuple[str, str | None, str], bytes] = {}
+        self._handle_owners: dict[tuple[str, str | None, bytes], str] = {}
 
     async def get_or_create_user_handle(self, rp_id: str, tenant_id: str | None, subject: str) -> bytes:
         """Create a random handle once for each account and reuse it across credentials."""
@@ -235,33 +243,8 @@ class MemoryPasskeyStore:
             if handle is None:
                 handle = secrets.token_bytes(32)
                 self._user_handles[key] = handle
+                self._handle_owners[(rp_id, tenant_id, handle)] = subject
             return handle
-
-    async def bind_user_handle(
-        self,
-        rp_id: str,
-        tenant_id: str | None,
-        subject: str,
-        user_handle: bytes,
-    ) -> None:
-        """Bind a subject to the opaque user handle issued during passkey signup."""
-        if not subject or not (1 <= len(user_handle) <= 64):
-            raise PasskeyError("Passkey user handle is invalid")
-        key = (rp_id, tenant_id, subject)
-        with self._lock:
-            existing = self._user_handles.get(key)
-            if existing is not None:
-                if hmac.compare_digest(existing, user_handle):
-                    return
-                raise PasskeyError("Passkey user handle conflict")
-            for (stored_rp_id, stored_tenant_id, _stored_subject), stored_handle in self._user_handles.items():
-                if (
-                    stored_rp_id == rp_id
-                    and stored_tenant_id == tenant_id
-                    and hmac.compare_digest(stored_handle, user_handle)
-                ):
-                    raise PasskeyError("Passkey user handle conflict")
-            self._user_handles[key] = user_handle
 
     async def put_challenge(self, challenge: PasskeyChallenge, *, now: float) -> None:
         """Reserve a slot after expired grants leave in expiry order."""
@@ -298,6 +281,25 @@ class MemoryPasskeyStore:
             if key in self._credentials:
                 return False
             self._credentials[key] = credential
+            return True
+
+    async def add_signup_credential(self, credential: PasskeyCredential) -> bool:
+        """Check the credential ID and both handle maps, then write all three under one lock."""
+        credential_key = (credential.rp_id, credential.id)
+        subject_key = (credential.rp_id, credential.tenant_id, credential.subject)
+        owner_key = (credential.rp_id, credential.tenant_id, credential.user_handle)
+        with self._lock:
+            if credential_key in self._credentials:
+                return False
+            existing = self._user_handles.get(subject_key)
+            owner = self._handle_owners.get(owner_key)
+            if (existing is not None and not hmac.compare_digest(existing, credential.user_handle)) or (
+                owner is not None and owner != credential.subject
+            ):
+                raise PasskeyError("Passkey user handle conflict")
+            self._user_handles[subject_key] = credential.user_handle
+            self._handle_owners[owner_key] = credential.subject
+            self._credentials[credential_key] = credential
             return True
 
     async def get_credential(self, rp_id: str, credential_id: bytes) -> PasskeyCredential | None:
@@ -508,10 +510,16 @@ class PasskeyService:
     ) -> PasskeySignupResult:
         """Consume a signup grant, verify attestation, create the account, and persist the credential.
 
-        If ``principal`` validation, ``bind_user_handle``, or ``add_credential`` fails after
-        ``create_account`` returns a ``Principal``, ``discard_account(principal)`` is invoked
-        (awaiting if awaitable) as a compensating cleanup action. Exceptions raised by
-        ``discard_account`` are logged and never mask the original signup error.
+        After ``create_account`` returns a ``Principal``, the service validates it and calls
+        ``PasskeyStore.add_signup_credential`` once to bind the user handle and insert the
+        credential. If either step fails, ``discard_account(principal)`` is invoked (awaiting if
+        awaitable) as a compensating cleanup action. Exceptions raised by ``discard_account`` are
+        logged and never mask the original signup error.
+
+        Once ``create_account`` returns, cancelling the calling task does not interrupt the store
+        write or ``discard_account``: both run to completion, and the cancellation is then
+        re-raised. A loop-wide cancellation that cancels every task, such as a forced shutdown
+        drain, can still interrupt the store write, so the store's own atomicity decides the outcome.
 
         For SQL-backed stores sharing a database with the application's account table, prefer
         executing account creation, handle binding, and credential insertion within a single
@@ -524,7 +532,7 @@ class PasskeyService:
             binding: Session binding value matching the original ``begin_signup`` call.
             create_account: Sync or async callback creating the application account and returning its ``Principal``.
             discard_account: Optional sync or async compensating callback invoked to remove an orphaned account if
-                validation, handle binding, or credential persistence fails after ``create_account`` returns.
+                principal validation or ``add_signup_credential`` fails after ``create_account`` returns.
             tenant_id: Optional tenant scope matching the original ``begin_signup`` call.
 
         Returns:
@@ -552,21 +560,7 @@ class PasskeyService:
         )
         created = create_account(grant.user_handle, provisional)
         principal = await created if inspect.isawaitable(created) else created
-        try:
-            saved = await self._finalize_signup_credential(grant, provisional, principal)
-        except BaseException:
-            if discard_account is not None:
-                try:
-                    cleanup = discard_account(principal)
-                    if inspect.isawaitable(cleanup):
-                        await cleanup
-                except Exception:
-                    _logger.warning(
-                        "Passkey signup account discard failed for subject %r",
-                        principal.subject,
-                        exc_info=True,
-                    )
-            raise
+        saved = await self._persist_signup_to_completion(provisional, principal, discard_account)
         return PasskeySignupResult(principal=principal, credential=saved)
 
     @_record_ceremony("authentication_options")
@@ -638,21 +632,77 @@ class PasskeyService:
             raise PasskeyError("Passkey assertion is invalid")
         return Principal(subject=saved.subject, tenant_id=saved.tenant_id)
 
-    async def _finalize_signup_credential(
+    async def _persist_signup_to_completion(
         self,
-        grant: PasskeyChallenge,
         provisional: PasskeyCredential,
         principal: Principal,
+        discard_account: Callable[[Principal], Awaitable[None] | None] | None,
     ) -> PasskeyCredential:
-        if not principal.subject or principal.tenant_id != grant.tenant_id:
+        """Run signup persistence and compensation to completion, then re-raise any caller cancellation."""
+        work = self._persist_signup(provisional, principal, discard_account)
+        with CancelScope(shield=True):
+            if not self._running_on_asyncio():
+                return await work
+            task = asyncio.ensure_future(work)
+            cancelled: asyncio.CancelledError | None = None
+            while not task.done():
+                try:
+                    await asyncio.wait((task,))
+                except asyncio.CancelledError as error:
+                    cancelled = error
+            if cancelled is not None:
+                if not task.cancelled():
+                    task.exception()
+                raise cancelled
+            return task.result()
+        raise RuntimeError("Passkey signup persistence scope exited without a result")
+
+    async def _persist_signup(
+        self,
+        provisional: PasskeyCredential,
+        principal: Principal,
+        discard_account: Callable[[Principal], Awaitable[None] | None] | None,
+    ) -> PasskeyCredential:
+        """Store the signup credential, or discard the new account when storing fails."""
+        try:
+            return await self._finalize_signup_credential(provisional, principal)
+        except BaseException:
+            await self._discard_signup_account(discard_account, principal)
+            raise
+
+    async def _finalize_signup_credential(
+        self, provisional: PasskeyCredential, principal: Principal
+    ) -> PasskeyCredential:
+        """Validate the created principal, then bind its handle and store its credential in one write."""
+        if not principal.subject or principal.tenant_id != provisional.tenant_id:
             raise PasskeyError("Passkey signup account creation failed")
-        if grant.user_handle is None:
-            raise PasskeyError("Passkey challenge is invalid or expired")
         saved = msgspec.structs.replace(provisional, subject=principal.subject, tenant_id=principal.tenant_id)
-        await self._store.bind_user_handle(grant.rp_id, principal.tenant_id, principal.subject, grant.user_handle)
-        if not await self._store.add_credential(saved):
+        if not await self._store.add_signup_credential(saved):
             raise PasskeyError("Passkey registration proof is invalid")
         return saved
+
+    async def _discard_signup_account(
+        self,
+        discard_account: Callable[[Principal], Awaitable[None] | None] | None,
+        principal: Principal,
+    ) -> None:
+        """Run the application's compensating discard callback and log its failures."""
+        if discard_account is None:
+            return
+        try:
+            cleanup = discard_account(principal)
+            if inspect.isawaitable(cleanup):
+                await cleanup
+        except Exception:
+            _logger.warning("Passkey signup account discard failed for subject %r", principal.subject, exc_info=True)
+
+    @staticmethod
+    def _running_on_asyncio() -> bool:
+        """Report whether the current coroutine runs inside an asyncio task."""
+        try:
+            return asyncio.current_task() is not None
+        except RuntimeError:
+            return False
 
     def _build_creation_options(
         self, grant: PasskeyChallenge, user_handle: bytes, user_name: str, display_name: str | None

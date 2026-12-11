@@ -1,6 +1,8 @@
 """Exercise real WebAuthn key creation, assertions, and atomic replay protection."""
 
+import asyncio
 import base64
+import contextlib
 import hashlib
 import logging
 
@@ -93,6 +95,22 @@ def _registration(
             attestation_object=_b64(attestation),
             transports=("internal",),
         ),
+    )
+
+
+def _stored_credential(
+    credential_id: bytes, subject: str, user_handle: bytes, *, tenant_id: str = "company"
+) -> PasskeyCredential:
+    return PasskeyCredential(
+        id=credential_id,
+        rp_id=RP_ID,
+        tenant_id=tenant_id,
+        subject=subject,
+        user_handle=user_handle,
+        public_key=b"public-key",
+        sign_count=0,
+        device_type="single_device",
+        backed_up=False,
     )
 
 
@@ -537,7 +555,7 @@ async def test_signup_challenge_is_single_use_under_concurrency() -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize("async_discard", [False, True], ids=["sync-discard", "async-discard"])
 async def test_signup_rejects_concurrent_duplicate_credential_race(async_discard: bool) -> None:
-    """If the same credential ID is persisted concurrently during create_account, add_credential rejects and discards."""
+    """A credential ID stored during create_account rejects the signup, discards it, and leaves the subject reusable."""
     store = MemoryPasskeyStore()
     service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), store)
     key = ec.generate_private_key(ec.SECP256R1())
@@ -575,13 +593,30 @@ async def test_signup_rejects_concurrent_duplicate_credential_race(async_discard
     stored = await store.get_credential(RP_ID, CREDENTIAL)
     assert stored is not None and stored.subject == PRINCIPAL.subject
 
+    retry_start = await service.begin_signup(ORIGIN, binding="retry-session", user_name="bob", tenant_id="company")
+
+    def retry_create(_handle: bytes, _credential: PasskeyCredential) -> Principal:
+        return Principal(subject="bob-racer", tenant_id="company")
+
+    result = await service.finish_signup(
+        retry_start.challenge_id,
+        _registration(
+            ec.generate_private_key(ec.SECP256R1()), retry_start.public_key.challenge, credential_id=b"retry-cred"
+        ),
+        binding="retry-session",
+        create_account=retry_create,
+        tenant_id="company",
+    )
+    assert result.principal == Principal(subject="bob-racer", tenant_id="company")
+    assert result.credential.user_handle == _bytes(retry_start.public_key.user.id)
+
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("failure_stage", "expected_match", "expect_discard"),
     [
         pytest.param("mismatched_tenant", "account creation failed", True, id="invalid-principal"),
-        pytest.param("handle_conflict", "conflict", True, id="bind-user-handle-conflict"),
+        pytest.param("handle_conflict", "conflict", True, id="user-handle-conflict"),
         pytest.param("discard_raises", "account creation failed", True, id="discard-error-logged-not-masked"),
         pytest.param("create_raises", "account insert failed", False, id="create-account-exception"),
     ],
@@ -599,7 +634,7 @@ async def test_signup_discard_account_compensation_and_error_isolation(
     started = await service.begin_signup(ORIGIN, binding="signup-session", user_name="carol", tenant_id="company")
 
     if failure_stage == "handle_conflict":
-        await store.bind_user_handle(RP_ID, "company", "carol-1", b"x" * 32)
+        await store.get_or_create_user_handle(RP_ID, "company", "carol-1")
 
     discarded: list[Principal] = []
 
@@ -746,45 +781,124 @@ async def test_signup_callback_errors_and_invalid_principals_do_not_persist(case
             )
 
     assert await store.get_credential(RP_ID, CREDENTIAL) is None
-    await store.bind_user_handle(RP_ID, "company", "unrelated-subject", signup_handle)
+    assert await store.add_signup_credential(_stored_credential(b"unrelated-cred", "unrelated-subject", signup_handle))
 
 
 @pytest.mark.anyio
-async def test_memory_passkey_store_bind_user_handle_invariants() -> None:
-    """bind_user_handle is idempotent, enforces uniqueness per relying party and tenant, and validates bounds."""
+async def test_memory_passkey_store_add_signup_credential_invariants() -> None:
+    """add_signup_credential binds the handle with the credential and enforces handle ownership per tenant."""
     store = MemoryPasskeyStore()
     handle_a = b"a" * 32
     handle_b = b"b" * 32
+    handle_d = b"d" * 32
 
-    await store.bind_user_handle(RP_ID, "company", "alice", handle_a)
-    await store.bind_user_handle(RP_ID, "company", "alice", handle_a)
+    assert await store.add_signup_credential(_stored_credential(b"alice-1", "alice", handle_a))
+    assert await store.add_signup_credential(_stored_credential(b"alice-2", "alice", handle_a))
+    assert await store.get_or_create_user_handle(RP_ID, "company", "alice") == handle_a
+
+    assert not await store.add_signup_credential(_stored_credential(b"alice-1", "dave", handle_d))
+    original = await store.get_credential(RP_ID, b"alice-1")
+    assert original is not None and original.subject == "alice"
+    assert await store.add_signup_credential(_stored_credential(b"erin-1", "erin", handle_d))
+
+    with pytest.raises(PasskeyError, match="conflict"):
+        await store.add_signup_credential(_stored_credential(b"alice-3", "alice", handle_b))
+    assert await store.get_credential(RP_ID, b"alice-3") is None
     assert await store.get_or_create_user_handle(RP_ID, "company", "alice") == handle_a
 
     with pytest.raises(PasskeyError, match="conflict"):
-        await store.bind_user_handle(RP_ID, "company", "alice", handle_b)
+        await store.add_signup_credential(_stored_credential(b"bob-1", "bob", handle_a))
+    assert await store.get_credential(RP_ID, b"bob-1") is None
 
+    assert await store.add_signup_credential(_stored_credential(b"bob-2", "bob", handle_a, tenant_id="other-tenant"))
+
+    issued = await store.get_or_create_user_handle(RP_ID, "company", "frank")
     with pytest.raises(PasskeyError, match="conflict"):
-        await store.bind_user_handle(RP_ID, "company", "bob", handle_a)
+        await store.add_signup_credential(_stored_credential(b"grace-1", "grace", issued))
+    assert await store.get_credential(RP_ID, b"grace-1") is None
 
-    await store.bind_user_handle(RP_ID, "other-tenant", "bob", handle_a)
-    await store.bind_user_handle(RP_ID, "company", "min-handle", b"x")
-    await store.bind_user_handle(RP_ID, "company", "max-handle", b"y" * 64)
+
+class _GatedSignupStore(MemoryPasskeyStore):
+    """Memory store whose signup write waits for the test to release it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = anyio.Event()
+        self.release = anyio.Event()
+
+    async def add_signup_credential(self, credential: PasskeyCredential) -> bool:
+        self.entered.set()
+        await self.release.wait()
+        return await super().add_signup_credential(credential)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("subject", "user_handle"),
-    [
-        ("", b"a" * 32),
-        ("alice", b""),
-        ("alice", b"z" * 65),
-    ],
-)
-async def test_memory_passkey_store_bind_user_handle_rejects_invalid_values(subject: str, user_handle: bytes) -> None:
-    """Empty subjects and handles outside 1..64 bytes are rejected."""
-    store = MemoryPasskeyStore()
-    with pytest.raises(PasskeyError, match="invalid"):
-        await store.bind_user_handle(RP_ID, "company", subject, user_handle)
+@pytest.mark.parametrize("stage", ["persist", "discard"])
+@pytest.mark.parametrize("cancel_style", ["task_cancel", "scope_cancel"])
+async def test_signup_persistence_and_discard_survive_cancellation(stage: str, cancel_style: str) -> None:
+    """Cancelling the caller after create_account still finishes the store write or the account discard."""
+    store = _GatedSignupStore()
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), store)
+    key = ec.generate_private_key(ec.SECP256R1())
+    started = await service.begin_signup(ORIGIN, binding="signup-session", user_name="dana", tenant_id="company")
+    created = Principal(subject="dana-1", tenant_id="company" if stage == "persist" else "other")
+    discard_entered = anyio.Event()
+    discard_release = anyio.Event()
+    discarded: list[Principal] = []
+    entered = store.entered if stage == "persist" else discard_entered
+    release = store.release if stage == "persist" else discard_release
+
+    def create_account(_handle: bytes, _credential: PasskeyCredential) -> Principal:
+        return created
+
+    async def discard_account(principal: Principal) -> None:
+        discard_entered.set()
+        await discard_release.wait()
+        discarded.append(principal)
+
+    async def finish() -> PasskeySignupResult:
+        return await service.finish_signup(
+            started.challenge_id,
+            _registration(key, started.public_key.challenge),
+            binding="signup-session",
+            create_account=create_account,
+            discard_account=discard_account,
+            tenant_id="company",
+        )
+
+    if cancel_style == "task_cancel":
+        task = asyncio.ensure_future(finish())
+        with anyio.fail_after(5):
+            await entered.wait()
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+
+        async def finish_ignoring_rejection() -> None:
+            with contextlib.suppress(PasskeyError):
+                await finish()
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(finish_ignoring_rejection)
+            with anyio.fail_after(5):
+                await entered.wait()
+            tasks.cancel_scope.cancel()
+            release.set()
+
+    stored = await store.get_credential(RP_ID, CREDENTIAL)
+    if stage == "persist":
+        assert stored is not None and stored.subject == "dana-1"
+        auth_start = await service.begin_authentication(ORIGIN, binding="login", tenant_id="company")
+        proof = _assertion(key, auth_start.public_key.challenge, started.public_key.user.id, 1)
+        authenticated = await service.finish_authentication(
+            auth_start.challenge_id, proof, binding="login", tenant_id="company"
+        )
+        assert authenticated == created
+    else:
+        assert discarded == [created]
+        assert stored is None
 
 
 @pytest.mark.anyio
