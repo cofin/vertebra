@@ -359,6 +359,11 @@ def test_resolve_tauri_target_resolves_public_dir_frontend_first_with_project_fa
         ("assets/../desktop", None),
         ("../outside", None),
         ("linked/desktop", "symbolic link"),
+        ("src/py", "overlaps protected directory"),
+        (".git", "overlaps protected directory"),
+        ("src-tauri", "overlaps protected directory"),
+        (".vertebra", "overlaps protected directory"),
+        ("node_modules", "overlaps protected directory"),
     ],
 )
 def test_resolve_tauri_target_rejects_public_dir_naming_roots_or_escaping(
@@ -366,7 +371,7 @@ def test_resolve_tauri_target_rejects_public_dir_naming_roots_or_escaping(
     public_dir: str,
     match: str | None,
 ) -> None:
-    """The Tauri public_dir rejects roots, frontend sources, dot segments, escapes, and symlinked segments."""
+    """The Tauri public_dir rejects roots, frontend sources, protected project directories, escapes, and symlinks."""
     _write_polyglot_tauri_project(tmp_path, public_dir)
     (tmp_path / "src" / "js" / "src" / "nested").mkdir()
     (tmp_path / "assets").mkdir()
@@ -374,6 +379,8 @@ def test_resolve_tauri_target_rejects_public_dir_naming_roots_or_escaping(
     real = tmp_path / "real"
     (real / "desktop").mkdir(parents=True)
     (tmp_path / "src" / "js" / "linked").symlink_to(real, target_is_directory=True)
+    for protected in ("src/py", ".git", ".vertebra", "node_modules"):
+        (tmp_path / protected).mkdir()
 
     with pytest.raises(ValueError, match=match):
         resolve_tauri_target(tmp_path)

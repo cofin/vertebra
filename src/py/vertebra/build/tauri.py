@@ -98,7 +98,10 @@ class TauriConfig(msgspec.Struct, frozen=True, gc=False):
 
         Raises:
             ValueError: If the path is invalid, escapes, traverses a symlink, contains ``frontend_root``,
-                or overlaps ``<frontend_root>/src`` or ``<frontend_root>/node_modules``.
+                overlaps ``<frontend_root>/src`` or ``<frontend_root>/node_modules``, overlaps the Tauri
+                configuration directory, or overlaps a protected top-level project directory such as
+                ``src``, ``.git``, ``node_modules``, ``dist``, or ``.vertebra``. A directory inside
+                ``frontend_root`` may sit below a protected directory that contains ``frontend_root``.
         """
         if self.public_dir is None:
             return None
@@ -110,6 +113,17 @@ class TauriConfig(msgspec.Struct, frozen=True, gc=False):
         ):
             msg = f"Tauri public_dir {self.public_dir!r} must name a dedicated directory outside frontend sources"
             raise ValueError(msg)
+        inside_frontend = public_dir.is_relative_to(frontend_root)
+        protected_dirs = [
+            project_dir / name
+            for name in _PROTECTED_TOP_LEVEL_DIRS
+            if name != "public" and not (inside_frontend and frontend_root.is_relative_to(project_dir / name))
+        ]
+        protected_dirs.append((project_dir / self.conf_path).resolve().parent)
+        for protected in protected_dirs:
+            if _paths_overlap(public_dir, protected):
+                msg = f"Tauri public_dir {self.public_dir!r} overlaps protected directory {protected}"
+                raise ValueError(msg)
         return public_dir
 
 
