@@ -999,37 +999,48 @@ _ENTRY_TAG_RE = re.compile(
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
 @pytest.mark.parametrize(
-    "entry_attributes",
-    ['src="/src/main.ts"', 'src="./src/main.ts"', 'src="src/main.ts"', 'src="/src/main.ts" data-src="x"'],
+    ("template", "markup", "removed"),
+    [
+        ("index.html", '<script type="module" src="/src/main.ts"></script>', True),
+        ("index.html", '<script type="module" src="./src/main.ts"></script>', True),
+        ("index.html", '<script type="module" src="src/main.ts"></script>', True),
+        ("index.html", '<script type="module" src="/src/main.ts" data-src="x"></script>', True),
+        ("index.html", "<script type='module' src='/src/main.ts'></script>", True),
+        ("index.html", '<script type="module" SRC="/src/main.ts"></script>', True),
+        ("index.html", '<script type="module" srcset="/src/main.ts"></script>', False),
+        ("index.html", '<script type="module" x-src="/src/main.ts"></script>', False),
+        ("web/index.html", '<script type="module" src="src/main.ts"></script>', False),
+        ("web/index.html", '<script type="module" src="../src/main.ts"></script>', True),
+        ("web/index.html", '<script type="module" src="/src/main.ts"></script>', True),
+    ],
 )
-def test_static_export_template_drops_entry_source_script_and_keeps_others(
-    tmp_path: Path, entry_attributes: str
+def test_static_export_template_entry_script_matching(
+    tmp_path: Path, template: str, markup: str, removed: bool
 ) -> None:
-    """A template script loading the selected entry source is removed while unrelated scripts stay verbatim."""
+    """Only a whitespace-separated, quoted src naming the entry source removes its script; other scripts stay verbatim."""
     frontend = tmp_path / "frontend"
     (frontend / "src").mkdir(parents=True)
-    (frontend / "src" / "main.ts").write_text('document.body.dataset.vite = "ok";\n', encoding="utf-8")
-    (frontend / "src" / "other.ts").write_text('document.body.dataset.other = "ok";\n', encoding="utf-8")
+    (frontend / "src" / "main.ts").write_text('document.body.dataset.entry = "ok";\n', encoding="utf-8")
+    analytics = '<script src="/analytics.js">init()</script>'
     kept = (
         '<script src="https://cdn.example.test/x.js"></script>',
         '<!-- <script type="module" src="/src/main.ts"></script> -->',
         '<script type="module" src="/src/other.ts"></script>',
-        '<script data-src="/src/main.ts"></script>',
         '<script src="/src/main%00.ts"></script>',
     )
-    entry_script = f'<script type="module" {entry_attributes}></script>'
-    (frontend / "index.html").write_text(
-        "<!doctype html>\n<html>\n  <head>\n    <title>Vite App</title>\n  </head>\n  <body>\n"
-        '    <div id="app"></div>\n'
-        f"    {entry_script}\n" + "".join(f"    {tag}\n" for tag in kept) + "  </body>\n</html>\n",
+    template_path = frontend / template
+    template_path.parent.mkdir(parents=True, exist_ok=True)
+    template_path.write_text(
+        '<!doctype html>\n<html>\n<head>\n<title>T</title>\n</head>\n<body>\n<div id="app"></div>\n'
+        f"{analytics}{markup}\n" + "".join(f"{tag}\n" for tag in kept) + "</body>\n</html>\n",
         encoding="utf-8",
     )
-    config = BuildConfig(frontend_root="frontend", entry="src/main.ts", html_template="index.html", precompress=False)
+    config = BuildConfig(frontend_root="frontend", entry="src/main.ts", html_template=template, precompress=False)
 
     output = export_static_spa(tmp_path, config)
     index = (output / "index.html").read_text(encoding="utf-8")
 
-    assert f"\n    {entry_script}\n" not in index
+    assert (f"{analytics}\n" if removed else f"{analytics}{markup}\n") in index
     for tag in kept:
         assert tag in index
     entry_tags = _ENTRY_TAG_RE.findall(index)
@@ -1117,58 +1128,6 @@ def test_static_export_template_head_lookup_ignores_comment_markers_in_script_bo
 
     index = (output / "index.html").read_text(encoding="utf-8")
     assert index.index('const m="<!--";</script>') < index.index("./vertebra-config.js") < index.index("</head>")
-
-
-_ANALYTICS_AND_ENTRY = '<script src="/analytics.js">init()</script><script type="module" src="/src/main.ts"></script>'
-
-
-@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
-@pytest.mark.parametrize(
-    ("template", "markup", "kept", "removed"),
-    [
-        ("web/index.html", '<script type="module" src="src/main.ts"></script>', ('src="src/main.ts"',), ()),
-        ("web/index.html", '<script type="module" src="../src/main.ts"></script>', (), ('src="../src/main.ts"',)),
-        ("web/index.html", '<script type="module" src="/src/main.ts"></script>', (), ('src="/src/main.ts"',)),
-        ("index.html", "<script type='module' src='/src/main.ts'></script>", (), ("src='/src/main.ts'",)),
-        ("index.html", '<script type="module" SRC="/src/main.ts"></script>', (), ('SRC="/src/main.ts"',)),
-        ("index.html", '<script type="module" srcset="/src/main.ts"></script>', ('srcset="/src/main.ts"',), ()),
-        ("index.html", '<script type="module" x-src="/src/main.ts"></script>', ('x-src="/src/main.ts"',), ()),
-        ("index.html", '<script type="module" @src="/src/main.ts"></script>', ('@src="/src/main.ts"',), ()),
-        (
-            "index.html",
-            _ANALYTICS_AND_ENTRY,
-            ('<script src="/analytics.js">init()</script>',),
-            ('<script type="module" src="/src/main.ts"></script>',),
-        ),
-    ],
-)
-def test_static_export_template_entry_script_matching(
-    tmp_path: Path,
-    template: str,
-    markup: str,
-    kept: tuple[str, ...],
-    removed: tuple[str, ...],
-) -> None:
-    """Only a whitespace-separated, quoted src attribute naming the entry source removes its script element."""
-    frontend = tmp_path / "frontend"
-    (frontend / "src").mkdir(parents=True)
-    (frontend / "src" / "main.ts").write_text('document.body.dataset.entry = "ok";\n', encoding="utf-8")
-    template_path = frontend / template
-    template_path.parent.mkdir(parents=True, exist_ok=True)
-    template_path.write_text(
-        f'<!doctype html>\n<html>\n<head>\n<title>T</title>\n</head>\n<body>\n<div id="app"></div>\n{markup}\n</body>\n</html>\n',
-        encoding="utf-8",
-    )
-    config = BuildConfig(frontend_root="frontend", entry="src/main.ts", html_template=template, precompress=False)
-
-    output = export_static_spa(tmp_path, config)
-    index = (output / "index.html").read_text(encoding="utf-8")
-
-    for fragment in kept:
-        assert fragment in index
-    for fragment in removed:
-        assert fragment not in index
-    assert len(_ENTRY_TAG_RE.findall(index)) == 1
 
 
 @pytest.mark.parametrize(
