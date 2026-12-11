@@ -254,3 +254,17 @@ async def test_async_ingress_websocket_needs_entered_client() -> None:
     with pytest.raises(RuntimeError, match="ingress"):
         async with client.websocket_connect("/_live/document"):
             pass
+
+
+def test_ingress_mode_root_mount_keeps_asgi_path() -> None:
+    """A LiveState mount at the application root stays on its ASGI path in ingress mode."""
+    policy = Policy()
+    mount = _mount(policy)
+    app = Vertebra()
+    app.mount("/", mount)
+    with SyncTestClient(app, base_url="https://testserver", realtime_transport="ingress") as client:
+        ticket = _ticket(client, "/ticket")
+        with client.websocket_connect("/document", subprotocols=_offer(ticket), headers={"Origin": ORIGIN}) as ws:
+            assert mount._ingress_prefix is None
+            ws.send_bytes(_sync_request())
+            assert StateDeltaFrame.decode(ws.receive_bytes()).opcode == StateOpcode.SYNC_RESPONSE
