@@ -32,9 +32,9 @@
 - `native-websocket-routes:ch01:t03`: `websocket_routes` and stamped `websocket_handlers` outside HTTP indexes, `Vertebra.websocket`, `receive_route` notification, codegen iteration over both lists. About 235 LOC.
 - `native-websocket-routes:ch01:t04`: Codegen honours `receives`/`sends` and drops the connection, seeds, and DI markers from params. About 110 LOC.
 - `native-websocket-routes:ch01:t05`: Seed types, app-registry providers, compile-time `bound_route.method` check, request-scope check, fallback `SecurityContext`/`Principal`/`AuthorizationSnapshot`. About 245 LOC.
-- `native-websocket-routes:ch01:t06`: `NativeWebSocketRouter` compiling stamped wrappers eagerly, with conflict checks. About 205 LOC.
-- `native-websocket-routes:ch01:t07`: `NativeWebSocketApp` and close mapping. About 230 LOC.
-- `native-websocket-routes:ch01:t08`: Origin policy with default-port normalization and trusted forwarded proto and host. About 175 LOC.
+- `native-websocket-routes:ch01:t06`: `WebSocketRouter` compiling stamped wrappers eagerly, with conflict checks. About 205 LOC.
+- `native-websocket-routes:ch01:t07`: `WebSocketRouteApp` and close mapping. About 230 LOC.
+- `native-websocket-routes:ch01:t08`: Origin policy with default-port normalization against the proxy-resolved host and scheme. About 175 LOC.
 - `native-websocket-routes:ch01:t09`: Connect tokens bound to the full mounted path, accept-then-close failures, `from_jwt` principal re-resolved through the `SecurityPlugin` identity hooks, restrictions, fingerprint, `SecurityPlugin` 401 test. About 300 LOC.
 - `native-websocket-routes:ch01:t10`: Bridge resolves native routes before mounts and the WSGI block, and drains native sessions. About 110 LOC.
 - `native-websocket-routes:ch01:t11`: Worker builds the router after lifespans, `websocket` startup phase with lifespan unwind, nested probe. About 170 LOC.

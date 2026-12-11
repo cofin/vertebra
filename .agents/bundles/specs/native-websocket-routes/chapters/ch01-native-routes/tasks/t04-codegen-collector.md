@@ -58,8 +58,8 @@ Meet the codegen half of R11 [^codegen]. The TypeScript emitter (`_typescript.py
 
 | Test | Asserts |
 | --- | --- |
-| `test_native_websocket_route_uses_receives_and_sends` | `receive_schema` and `send_schema` match the option types |
-| `test_native_websocket_route_excludes_socket_and_dependencies` | `params` holds only `room_id` for `(socket: WebSocket, room_id: int, rooms: TypeDependency[RoomService])` |
+| `test_websocket_routes_route_uses_receives_and_sends` | `receive_schema` and `send_schema` match the option types |
+| `test_websocket_routes_route_excludes_socket_and_dependencies` | `params` holds only `room_id` for `(socket: WebSocket, room_id: int, rooms: TypeDependency[RoomService])` |
 | `test_message_shaped_websocket_route_keeps_inference` | Existing `data` and return-type inference unchanged |
 
 ## Verification

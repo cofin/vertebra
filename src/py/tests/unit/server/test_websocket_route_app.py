@@ -12,7 +12,7 @@ from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import HTTPException, NotAuthorizedException, WebSocketException
 from vertebra.framework._websocket import WebSocket
 from vertebra.framework.di import Provider, TypeDependency
-from vertebra.server._native_websocket import NativeWebSocketApp, NativeWebSocketRouter
+from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
 
 pytestmark = pytest.mark.anyio
 
@@ -22,10 +22,10 @@ class _Greeting:
         self.text = text
 
 
-def _adapter(app: Vertebra, path: str) -> NativeWebSocketApp:
-    matched = NativeWebSocketRouter.from_app(app).match(path)
+def _adapter(app: Vertebra, path: str) -> WebSocketRouteApp:
+    matched = WebSocketRouter.from_app(app).match(path)
     assert matched is not None
-    return NativeWebSocketApp(matched)
+    return WebSocketRouteApp(matched)
 
 
 async def test_handler_gets_socket_path_param_and_dependency() -> None:

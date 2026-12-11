@@ -190,62 +190,15 @@ class ProxyHeadersMiddleware:
         if self._trusted_proxy_hops == 0 or not raw_headers:
             return await call_next(request)
 
-        max_skips = max(0, self._trusted_proxy_hops - 1) if self._trusted_proxy_hops is not None else None
-        effective_client = peer_client
-        effective_tls = request.scheme == "https"
-        effective_host = request.headers.get("host")
-
-        xff_entries = _collect_csv_header_values(request, "x-forwarded-for")
-        xfp_entries = _collect_csv_header_values(request, "x-forwarded-proto")
-        xfh_entries = _collect_csv_header_values(request, "x-forwarded-host")
-        forwarded_elements = _parse_rfc7239_forwarded(request) if not xff_entries else []
-
-        skipped = 0
-        forwarded_target_idx: int | None = None
-        if xff_entries:
-            resolved_ip, skipped = _walk_forwarded_ip_chain(xff_entries, self._trusted_networks, max_skips)
-            if resolved_ip is not None:
-                effective_client = (str(resolved_ip), 0)
-        elif forwarded_elements:
-            for_indexed = [(i, elem["for"]) for i, elem in enumerate(forwarded_elements) if "for" in elem]
-            for_entries = [val for _, val in for_indexed]
-            resolved_ip, skipped = _walk_forwarded_ip_chain(for_entries, self._trusted_networks, max_skips)
-            if resolved_ip is not None:
-                effective_client = (str(resolved_ip), 0)
-            if for_indexed:
-                forwarded_target_idx = for_indexed[max(0, len(for_indexed) - 1 - skipped)][0]
-            else:
-                forwarded_target_idx = len(forwarded_elements) - 1
-
-        resolved_proto: str | None = None
-        if xfp_entries:
-            idx = max(0, len(xfp_entries) - 1 - skipped)
-            resolved_proto = xfp_entries[idx]
-        else:
-            resolved_proto = _resolve_forwarded_param(forwarded_elements, forwarded_target_idx, "proto")
-        if resolved_proto is not None:
-            proto_lower = resolved_proto.lower()
-            if proto_lower in {"https", "wss"}:
-                effective_tls = True
-            elif proto_lower in {"http", "ws"}:
-                effective_tls = False
-
-        resolved_host: str | None = None
-        if xfh_entries:
-            idx = max(0, len(xfh_entries) - 1 - skipped)
-            resolved_host = xfh_entries[idx]
-        else:
-            resolved_host = _resolve_forwarded_param(forwarded_elements, forwarded_target_idx, "host")
-
+        effective_client, effective_tls, forwarded_host = resolve_trusted_forwarding(
+            request, self._trusted_networks, self._trusted_proxy_hops
+        )
+        effective_host = forwarded_host if forwarded_host is not None else request.headers.get("host")
         new_headers = list(raw_headers)
-        host_changed = False
-        if resolved_host is not None:
-            trimmed_host = resolved_host.strip()
-            if _is_valid_forwarded_host(trimmed_host):
-                effective_host = trimmed_host
-                new_headers = [(k, v) for k, v in new_headers if k.lower() != "host"]
-                new_headers.append(("host", trimmed_host))
-                host_changed = True
+        host_changed = forwarded_host is not None
+        if forwarded_host is not None:
+            new_headers = [(k, v) for k, v in new_headers if k.lower() != "host"]
+            new_headers.append(("host", forwarded_host))
 
         effective_scheme = "https" if effective_tls else "http"
         if effective_client != peer_client or effective_tls != (request.scheme == "https") or host_changed:
@@ -914,6 +867,78 @@ def _is_valid_forwarded_host(host: str) -> bool:
         if code < 0x21 or code > 0x7E or ch in _INVALID_HOST_CHARS:
             return False
     return True
+
+
+def resolve_trusted_forwarding(
+    request: Request,
+    trusted_networks: tuple[_IpNetwork, ...],
+    trusted_proxy_hops: int | None,
+) -> tuple[tuple[str, int] | None, bool, str | None]:
+    """Resolve the client address, TLS flag, and host that a trusted proxy forwarded.
+
+    The caller has already checked that the peer is trusted and that ``trusted_proxy_hops`` is
+    not ``0``. Selection mirrors the trusted branch of ``CompiledProxyHeaders::apply`` in
+    ``src/rs/vertebra-http/src/tls.rs``: walk ``X-Forwarded-For`` (or the RFC 7239 ``for``
+    parameters when it is absent) right to left past trusted hops, then take
+    ``X-Forwarded-Proto`` and ``X-Forwarded-Host`` at the entry that many hops from the right,
+    falling back to the matching ``Forwarded`` element.
+
+    Args:
+        request: Request whose headers the proxy set.
+        trusted_networks: Networks whose forwarded headers are honoured.
+        trusted_proxy_hops: Maximum trusted hops to walk, or ``None`` for no limit.
+
+    Returns:
+        The effective client, whether the original request used TLS, and the forwarded host
+        when it is valid, else ``None``.
+    """
+    max_skips = max(0, trusted_proxy_hops - 1) if trusted_proxy_hops is not None else None
+    effective_client = request.client
+    effective_tls = request.scheme == "https"
+
+    xff_entries = _collect_csv_header_values(request, "x-forwarded-for")
+    xfp_entries = _collect_csv_header_values(request, "x-forwarded-proto")
+    xfh_entries = _collect_csv_header_values(request, "x-forwarded-host")
+    forwarded_elements = _parse_rfc7239_forwarded(request) if not xff_entries else []
+
+    skipped = 0
+    forwarded_target_idx: int | None = None
+    if xff_entries:
+        resolved_ip, skipped = _walk_forwarded_ip_chain(xff_entries, trusted_networks, max_skips)
+        if resolved_ip is not None:
+            effective_client = (str(resolved_ip), 0)
+    elif forwarded_elements:
+        for_indexed = [(i, elem["for"]) for i, elem in enumerate(forwarded_elements) if "for" in elem]
+        for_entries = [val for _, val in for_indexed]
+        resolved_ip, skipped = _walk_forwarded_ip_chain(for_entries, trusted_networks, max_skips)
+        if resolved_ip is not None:
+            effective_client = (str(resolved_ip), 0)
+        if for_indexed:
+            forwarded_target_idx = for_indexed[max(0, len(for_indexed) - 1 - skipped)][0]
+        else:
+            forwarded_target_idx = len(forwarded_elements) - 1
+
+    resolved_proto: str | None = None
+    if xfp_entries:
+        resolved_proto = xfp_entries[max(0, len(xfp_entries) - 1 - skipped)]
+    else:
+        resolved_proto = _resolve_forwarded_param(forwarded_elements, forwarded_target_idx, "proto")
+    if resolved_proto is not None:
+        proto_lower = resolved_proto.lower()
+        if proto_lower in {"https", "wss"}:
+            effective_tls = True
+        elif proto_lower in {"http", "ws"}:
+            effective_tls = False
+
+    resolved_host: str | None = None
+    if xfh_entries:
+        resolved_host = xfh_entries[max(0, len(xfh_entries) - 1 - skipped)]
+    else:
+        resolved_host = _resolve_forwarded_param(forwarded_elements, forwarded_target_idx, "host")
+    forwarded_host: str | None = None
+    if resolved_host is not None and _is_valid_forwarded_host(resolved_host.strip()):
+        forwarded_host = resolved_host.strip()
+    return effective_client, effective_tls, forwarded_host
 
 
 def _rebuild_request(

@@ -25,9 +25,9 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: 677dcf094
-last_verified_at: "2026-12-11T12:30:00Z"
-last_verified_commit: ff02dbd79
+commit: a78a02daf
+last_verified_at: "2026-12-11T15:00:00Z"
+last_verified_commit: 86f7cd8be
 verification_evidence: "routing, testing, and migration snippets run; scan_public_docstrings --check-leaks passed"
 sources:
   - id: routing-guide
@@ -58,7 +58,7 @@ Write the user-facing guide for ch01 [^routing-guide] [^testing-guide]. Public d
 - The decorator, handler signature, `WebSocket` API, and the root section 2.2 example.
 - DI and path params. Handlers take `socket: WebSocket` and `auth: WebSocketConnectAuthorization | None` by bare annotation. Providers take them with `TypeDependency[WebSocket]`; a bare provider parameter raises `MissingProviderError`. Using either type on an HTTP route fails at worker start or test-client entry. Generator dependencies stay open for the whole connection.
 - Guards and `SecurityPlugin` policies; route-level `exception_handlers` and HTTP middleware do not apply.
-- The origin policy table, including trusted `x-forwarded-proto` and `x-forwarded-host`. Deployments whose public origin differs from what the proxy forwards set `allowed_origins`.
+- The origin policy table. The check uses `Host` and the scheme after `proxy_headers_config` resolves the forwarding hop, as for HTTP requests and in the test clients. Deployments whose public origin differs from what the proxy forwards set `allowed_origins`.
 - Connect tokens: every `ws_security` denial, origin included, accepts then closes with `close_codes`. A token sent as a subprotocol (`wsct.` or `<query_param>.wsct.`) needs a route subprotocol the client also offers. Tokens bind to the route's full path, mount prefix included, passed as `route_name` when issuing. With a `SecurityPlugin`, the token principal goes through `identity_resolver` and `authorization_resolver`, or `security_context_provider`, and a rejection closes with `close_codes.unauthorized`; without one, the token claims are the identity.
 - Precedence over mounts, including direct `Route(method="WEBSOCKET")` handlers that declare Vertebra's `WebSocket`, and routes on nested apps as the nested probe settled.
 - Paths that never reach Python: ingress LiveState prefixes, `/__vertebra/ws/`, and `ws_mounts` paths [^upgrade-intercept].
@@ -80,7 +80,7 @@ Write the user-facing guide for ch01 [^routing-guide] [^testing-guide]. Public d
 
 ```bash
 uv run --no-sync python -m tools.docs.scan_public_docstrings --check-leaks
-uv run --no-sync pytest src/py/tests/unit/testing/test_client_native_websocket.py -q --tb=short
+uv run --no-sync pytest src/py/tests/unit/testing/test_client_websocket_routes.py -q --tb=short
 ```
 
 Run each new snippet once by piping it to `uv run --no-sync python -`.
@@ -93,6 +93,7 @@ Run each new snippet once by piping it to `uv run --no-sync python -`.
 ## Notes & Discoveries
 
 - The routing guide states the server limits from the ingress: 10 s handshake, 64 queued messages each way, 30 s per inbound message, 64 MiB default message size.
+- The origin paragraph describes hop-aware forwarding resolution (`a78a02daf`); `677dcf094` added the guides.
 
 [^routing-guide]: repo:docs/usage/routing-and-handlers.md
 [^testing-guide]: repo:docs/usage/testing.md

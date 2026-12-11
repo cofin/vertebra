@@ -30,8 +30,8 @@ from vertebra.server._asgi._ws_bridge import (
     AsgiWebSocketRequest,
     AsgiWebSocketTarget,
 )
-from vertebra.server._native_websocket import NativeWebSocketRouter
 from vertebra.server._rsgi import RsgiWebSocketApp
+from vertebra.server._websocket_routes import WebSocketRouter
 
 
 def test_websocket_disconnect_exception_attributes() -> None:
@@ -552,7 +552,7 @@ class _BridgeRecorder:
 
     def registry(self, app: Vertebra, **kwargs: Any) -> AsgiWebSocketRegistry:
         return AsgiWebSocketRegistry(
-            native_router=NativeWebSocketRouter.from_app(app),
+            websocket_router=WebSocketRouter.from_app(app),
             submit_raw=lambda _req_id, _status, _body: None,
             submit_rejection=lambda req_id, status, _hdrs, _body: self.rejections.append((req_id, status)),
             submit_stream=self._stream,

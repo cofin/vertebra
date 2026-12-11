@@ -21,15 +21,8 @@ from vertebra.framework._router import (
     is_servable_websocket_handler,
 )
 from vertebra.framework._websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
-from vertebra.framework.middleware._builtin import (
-    _ip_in_networks,
-    _IpNetwork,
-    _is_valid_forwarded_host,
-    _parse_ip,
-    _parse_trusted_networks,
-    _split_host_and_port,
-)
-from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
+from vertebra.framework.middleware._builtin import _split_host_and_port
+from vertebra.framework.security._policy import SecurityRuntimePlan
 from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY, SecurityPlugin
 from vertebra.framework.security.websocket import (
     extract_websocket_handshake,
@@ -40,9 +33,9 @@ from vertebra.server._realtime import _join_prefix, collect_realtime_mounts, ing
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
-    "NativeWebSocketApp",
-    "NativeWebSocketMatch",
-    "NativeWebSocketRouter",
+    "WebSocketRouteApp",
+    "WebSocketRouteMatch",
+    "WebSocketRouter",
 )
 
 type AsgiReceive = Callable[[], Awaitable[dict[str, Any]]]
@@ -63,7 +56,7 @@ _DEFAULT_PORTS: Final = {"http": "80", "https": "443", "ws": "80", "wss": "443"}
 _SCHEME_FOR_WEBSOCKET: Final = {"ws": "http", "wss": "https"}
 
 
-class NativeWebSocketMatch(msgspec.Struct, frozen=True, gc=False):
+class WebSocketRouteMatch(msgspec.Struct, frozen=True, gc=False):
     """A native WebSocket route matched for one request path."""
 
     route: Route
@@ -81,12 +74,12 @@ class NativeWebSocketMatch(msgspec.Struct, frozen=True, gc=False):
     full_path: str
     """Route template with the mount prefix, the route name connect tokens are bound to."""
     security_plugin: SecurityPlugin | None = None
-    """SecurityPlugin whose policy covers the route, if any."""
-    trusted_proxies: tuple[_IpNetwork, ...] | None = None
-    """Networks whose forwarded proto and host headers the Origin check honours; ``None`` without proxy config."""
+    """SecurityPlugin installed on the owning application, if any."""
+    security_plan: SecurityRuntimePlan | None = None
+    """Security plan the plugin compiled for the route; its fingerprint binds connect tokens."""
 
 
-class NativeWebSocketRouter:
+class WebSocketRouter:
     """Matches request paths to the native WebSocket routes of an application tree.
 
     Construction collects every servable ``WEBSOCKET`` route of the application and of
@@ -94,24 +87,18 @@ class NativeWebSocketRouter:
     each handler, so configuration errors surface before any connection arrives.
     """
 
-    __slots__ = ("_entries", "_trusted_proxies")
+    __slots__ = ("_entries",)
 
-    def __init__(
-        self,
-        entries: tuple["_RouteEntry", ...],
-        trusted_proxies: tuple[_IpNetwork, ...] | None = None,
-    ) -> None:
+    def __init__(self, entries: tuple["_RouteEntry", ...]) -> None:
         """Store pre-sorted route entries.
 
         Args:
             entries: Compiled entries, most specific first.
-            trusted_proxies: Parsed trusted proxy networks of the root application.
         """
         self._entries = entries
-        self._trusted_proxies = trusted_proxies
 
     @classmethod
-    def from_app(cls, app: Vertebra) -> "NativeWebSocketRouter":
+    def from_app(cls, app: Vertebra) -> "WebSocketRouter":
         """Collect, check, and compile the servable WebSocket routes under ``app``.
 
         Args:
@@ -143,7 +130,8 @@ class NativeWebSocketRouter:
                     if full_path == prefix or full_path.startswith(f"{prefix}/"):
                         msg = f"WebSocket route {full_path!r} is under the LiveState prefix {prefix!r}"
                         raise ImproperConfigurationError(msg)
-                wrapper = owner.websocket_handlers[handler_id(WEBSOCKET_METHOD, route.path)]
+                route_id = handler_id(WEBSOCKET_METHOD, route.path)
+                wrapper = owner.websocket_handlers[route_id]
                 try:
                     spec = compile_handler_spec(wrapper)
                 except Exception as exc:
@@ -151,22 +139,17 @@ class NativeWebSocketRouter:
                     raise ImproperConfigurationError(msg) from exc
                 bound_route = cast("Route", cast("Any", wrapper).__vertebra_bound_route__)
                 segments = tuple(_parse_full_segments(root_path, bound_route))
-                plugin = (
-                    next((p for p in owner.plugins if isinstance(p, SecurityPlugin)), None)
-                    if RUNTIME_PLAN_OPT_KEY in bound_route.opt
-                    else None
-                )
-                entries.append(_RouteEntry(segments, bound_route, owner, spec, root_path, full_path, plugin))
+                plugin = next((p for p in owner.plugins if isinstance(p, SecurityPlugin)), None)
+                plan = plugin.runtime_plan(owner, route_id) if plugin is not None else None
+                entries.append(_RouteEntry(segments, bound_route, owner, spec, root_path, full_path, plugin, plan))
         entries.sort(key=lambda entry: (-entry.static_count, -len(entry.segments)))
-        proxy_config = app.proxy_headers_config
-        trusted = _parse_trusted_networks(proxy_config.trusted_hosts) if proxy_config is not None else None
-        return cls(tuple(entries), trusted)
+        return cls(tuple(entries))
 
     def __bool__(self) -> bool:
         """Return whether the router holds any route."""
         return bool(self._entries)
 
-    def match(self, path: str) -> NativeWebSocketMatch | None:
+    def match(self, path: str) -> WebSocketRouteMatch | None:
         """Return the most specific route matching ``path``.
 
         A typed path parameter that does not convert is not a match.
@@ -183,7 +166,7 @@ class NativeWebSocketRouter:
             if raw is None:
                 continue
             stripped = path[len(entry.root_path) :] if entry.root_path else path
-            return NativeWebSocketMatch(
+            return WebSocketRouteMatch(
                 route=entry.route,
                 app=entry.app,
                 spec=entry.spec,
@@ -192,12 +175,12 @@ class NativeWebSocketRouter:
                 raw_path_params=raw,
                 full_path=entry.full_path,
                 security_plugin=entry.security_plugin,
-                trusted_proxies=self._trusted_proxies,
+                security_plan=entry.security_plan,
             )
         return None
 
 
-class NativeWebSocketApp:
+class WebSocketRouteApp:
     """ASGI WebSocket application that runs one matched native route handler.
 
     It reads `websocket.connect`, builds the handshake `Request`, runs the admission
@@ -209,11 +192,11 @@ class NativeWebSocketApp:
 
     __slots__ = ("_match",)
 
-    def __init__(self, match: NativeWebSocketMatch) -> None:
+    def __init__(self, match: WebSocketRouteMatch) -> None:
         """Bind the adapter to a matched route.
 
         Args:
-            match: Route match from `NativeWebSocketRouter.match`.
+            match: Route match from `WebSocketRouter.match`.
         """
         self._match = match
 
@@ -298,17 +281,17 @@ class NativeWebSocketApp:
         options = route.websocket or _DEFAULT_OPTIONS
         security = options.ws_security
         if security is None:
-            if _origin_allowed(scope, request, options, self._match.trusted_proxies):
+            if _origin_allowed(scope, request, options):
                 return True
             await self._deny(scope, send, _STATUS_FORBIDDEN, None, _CLOSE_FORBIDDEN)
             return False
-        plan = route.opt.get(RUNTIME_PLAN_OPT_KEY)
+        plan = self._match.security_plan
         handshake = await extract_websocket_handshake(
             scope.get("headers") or (),
             bytes(scope.get("query_string") or b""),
             security,
             route_name=self._match.full_path,
-            policy_fingerprint=plan.policy_fingerprint if isinstance(plan, SecurityRuntimePlan) else None,
+            policy_fingerprint=plan.policy_fingerprint if plan is not None else None,
         )
         authorization = handshake.authorization
         if not handshake.authorized or authorization is None:
@@ -356,7 +339,17 @@ class NativeWebSocketApp:
 class _RouteEntry:
     """One compiled route with its full-path segments."""
 
-    __slots__ = ("app", "full_path", "root_path", "route", "security_plugin", "segments", "spec", "static_count")
+    __slots__ = (
+        "app",
+        "full_path",
+        "root_path",
+        "route",
+        "security_plan",
+        "security_plugin",
+        "segments",
+        "spec",
+        "static_count",
+    )
 
     def __init__(
         self,
@@ -367,9 +360,11 @@ class _RouteEntry:
         root_path: str,
         full_path: str,
         security_plugin: SecurityPlugin | None,
+        security_plan: SecurityRuntimePlan | None,
     ) -> None:
         self.full_path = full_path
         self.security_plugin = security_plugin
+        self.security_plan = security_plan
         self.segments = segments
         self.route = route
         self.app = app
@@ -434,19 +429,14 @@ def _close_code_for_status(status: int) -> int:
     return _CLOSE_POLICY if status < 500 else _CLOSE_INTERNAL
 
 
-def _origin_allowed(
-    scope: Mapping[str, Any],
-    request: Request,
-    options: WebSocketRouteOptions,
-    trusted_proxies: tuple[_IpNetwork, ...] | None,
-) -> bool:
+def _origin_allowed(scope: Mapping[str, Any], request: Request, options: WebSocketRouteOptions) -> bool:
     """Apply the native route Origin policy to a handshake without ``ws_security``.
 
     A missing ``Origin`` passes and repeated ``Origin`` headers fail. With
     ``allowed_origins`` the origin must equal one entry exactly; otherwise its host and
-    port must match the request host, with default ports dropped on both sides.
-    Forwarded proto and host replace the request scheme and host when the peer is a
-    trusted proxy.
+    port must match the ``Host`` header, with default ports dropped on both sides. The
+    ingress applies trusted proxy headers to ``Host`` and the scope scheme before the
+    upgrade reaches the worker, so forwarded headers are not read here.
     """
     origins = request.headers.get_all("origin")
     if not origins:
@@ -457,24 +447,14 @@ def _origin_allowed(
     if options.allowed_origins is not None:
         return origin in options.allowed_origins
     origin_authority = _origin_authority(origin)
-    if origin_authority is None:
-        return False
-    scheme = _SCHEME_FOR_WEBSOCKET.get(str(scope.get("scheme") or "ws"), "http")
     host = request.headers.get("host")
-    if trusted_proxies is not None and _is_trusted_peer(request.client, trusted_proxies):
-        forwarded_proto = _last_csv_value(request.headers.get_all("x-forwarded-proto"))
-        if forwarded_proto is not None:
-            scheme = _SCHEME_FOR_WEBSOCKET.get(forwarded_proto.lower(), forwarded_proto.lower())
-        for candidate in reversed(_csv_values(request.headers.get_all("x-forwarded-host"))):
-            if _is_valid_forwarded_host(candidate):
-                host = candidate
-                break
-    if host is None:
+    if origin_authority is None or host is None:
         return False
     host_parts = _split_host_and_port(host)
     if host_parts is None:
         return False
     host_name, host_port = host_parts
+    scheme = _SCHEME_FOR_WEBSOCKET.get(str(scope.get("scheme") or "ws"), "http")
     return origin_authority == _authority(host_name, host_port, scheme)
 
 
@@ -495,19 +475,3 @@ def _authority(host: str, port: str | None, scheme: str) -> str:
     if port is None or _DEFAULT_PORTS.get(scheme) == port:
         return normalized
     return f"{normalized}:{port}"
-
-
-def _is_trusted_peer(client: tuple[str, int] | None, trusted_proxies: tuple[_IpNetwork, ...]) -> bool:
-    if client is None:
-        return False
-    peer_ip = _parse_ip(client[0])
-    return peer_ip is not None and _ip_in_networks(peer_ip, trusted_proxies)
-
-
-def _csv_values(lines: list[str]) -> list[str]:
-    return [part.strip() for line in lines for part in line.split(",") if part.strip()]
-
-
-def _last_csv_value(lines: list[str]) -> str | None:
-    values = _csv_values(lines)
-    return values[-1] if values else None

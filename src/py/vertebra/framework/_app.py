@@ -46,7 +46,9 @@ from vertebra.framework._router import (
     _merge_layer_auth_opt,
     _normalize_path,
     _websocket_route_builder,
+    is_servable_websocket_handler,
     normalize_prefix,
+    validate_websocket_options,
 )
 from vertebra.framework._websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
 from vertebra.framework.di import (
@@ -61,6 +63,7 @@ from vertebra.framework.di import (
 from vertebra.framework.params import LayerParameters, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security import Principal, SecurityContext
+from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY
 from vertebra.framework.security._principal import AuthorizationSnapshot
 from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization, WebSocketSecurityConfig
@@ -620,6 +623,8 @@ class Vertebra:
         if is_websocket and _make_handler_id(WEBSOCKET_METHOD, route.path) in self._websocket_handlers:
             msg = f"Duplicate WebSocket route path {route.path!r}"
             raise ImproperConfigurationError(msg)
+        if is_websocket and route.websocket is not None and is_servable_websocket_handler(route.handler):
+            validate_websocket_options(route.path, route.websocket)
         route_layers = _RouteLayers(
             exception_handlers=dict(route.exception_handlers),
             guards=route.guards,
@@ -1571,6 +1576,8 @@ class Vertebra:
             }
             merged_guards = (*self._guards, *layers.guards)
             merged_opt: dict[str, Any] = {**self._opt, **layers.opt}
+            if RUNTIME_PLAN_OPT_KEY in bound_route.opt:
+                merged_opt[RUNTIME_PLAN_OPT_KEY] = bound_route.opt[RUNTIME_PLAN_OPT_KEY]
             merged_params = layers.parameters.over(self._parameters)
             merged_encoders: dict[Any, Callable[[Any], Any]] = {**self._type_encoders, **layers.type_encoders}
             updated_route = msgspec.structs.replace(

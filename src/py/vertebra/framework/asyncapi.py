@@ -25,7 +25,7 @@ import msgspec
 
 from vertebra._vertebra import Request, Response
 from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
-from vertebra.framework._router import Controller, Route, Router, normalize_path
+from vertebra.framework._router import Controller, Route, Router, is_servable_websocket_handler, normalize_path
 from vertebra.framework.di import Provider
 from vertebra.framework.di._core import unwrap_optional_type
 from vertebra.utils.serializers import format_json, schema_components
@@ -332,9 +332,13 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         """Inspect a registered route and record realtime WebSocket, SSE, or channel endpoints.
 
         A WebSocket route's ``receives`` and ``sends`` options document its messages;
-        without them, the message schemas are inferred from the handler signature.
+        without them, the message schemas are inferred from the handler signature. A native
+        WebSocket route with ``include_in_schema=False`` gets no channel; other realtime
+        routes are documented regardless of that flag.
         """
-        if not route.include_in_schema or normalize_path(route.path) == self._schema_path:
+        if normalize_path(route.path) == self._schema_path:
+            return
+        if not route.include_in_schema and is_servable_websocket_handler(route.handler):
             return
         method_upper = route.method.upper()
         lowered_tags = {tag.lower() for tag in route.tags}

@@ -769,6 +769,24 @@ def test_asyncapi_skips_excluded_websocket_route() -> None:
     assert "hidden" not in _asyncapi_doc(hidden)["channels"]
 
 
+def test_asyncapi_keeps_schema_hidden_sse_and_declared_websocket_routes() -> None:
+    """Only native WebSocket routes drop out of AsyncAPI with include_in_schema=False."""
+
+    @get("/events", tags=("sse",), include_in_schema=False)
+    def events() -> str:
+        return "data: ok\\n\\n"
+
+    def declared(data: dict[str, Any]) -> dict[str, Any]:
+        return data
+
+    channels = _asyncapi_doc(events, Route(method="WS", path="/ws/raw", handler=declared, include_in_schema=False))[
+        "channels"
+    ]
+
+    assert channels["events"]["address"] == "/events"
+    assert channels["ws_raw"]["address"] == "/ws/raw"
+
+
 def test_openapi_omits_websocket_routes() -> None:
     """OpenAPI documents HTTP routes and leaves WebSocket routes to AsyncAPI."""
 

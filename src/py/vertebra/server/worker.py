@@ -74,7 +74,6 @@ from vertebra.server._mounts import (
     _resolve_configured_interface,
     resolve_mount_target,
 )
-from vertebra.server._native_websocket import NativeWebSocketRouter
 from vertebra.server._protocol import detect_interface
 from vertebra.server._realtime import (
     RealtimeConnections,
@@ -100,6 +99,7 @@ from vertebra.server._responses import (
 )
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server._rsgi._websocket import RsgiWebSocketApp
+from vertebra.server._websocket_routes import WebSocketRouter
 from vertebra.server._wsgi._adapter import WsgiAdapter
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
 from vertebra.server.platform import (
@@ -1131,10 +1131,10 @@ class Worker:
             WorkerStartupError: Native WebSocket routes conflict or fail to compile; the
                 phase is ``"websocket"``.
         """
-        native_router: NativeWebSocketRouter | None = None
+        websocket_router: WebSocketRouter | None = None
         if isinstance(self._app_obj, Vertebra):
             try:
-                native_router = NativeWebSocketRouter.from_app(self._app_obj) or None
+                websocket_router = WebSocketRouter.from_app(self._app_obj) or None
             except ImproperConfigurationError as exc:
                 raise WorkerStartupError("/", "websocket") from exc
         root_target: AsgiWebSocketTarget | None = None
@@ -1181,7 +1181,7 @@ class Worker:
             submit_raw=submit_response_raw,
             submit_rejection=_submit_rejection,
             submit_stream=submit_stream_frame,
-            native_router=native_router,
+            websocket_router=websocket_router,
         )
 
     def _handle_websocket_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:

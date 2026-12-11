@@ -3,7 +3,7 @@ type: Task
 id: "native-websocket-routes:ch01:t06"
 chapter_id: ch01-native-routes
 title: Native router with eager compilation
-description: Add NativeWebSocketRouter, which collects servable WebSocket routes from the root app and live nested Vertebra mounts, compiles every HandlerSpec at construction, rejects conflicts, and matches paths with typed params.
+description: Add WebSocketRouter, which collects servable WebSocket routes from the root app and live nested Vertebra mounts, compiles every HandlerSpec at construction, rejects conflicts, and matches paths with typed params.
 status: draft
 state: completed
 priority: P1
@@ -17,10 +17,10 @@ read_set:
   - src/py/vertebra/framework/_router.py
   - src/py/vertebra/framework/_app.py
 files:
-  - src/py/vertebra/server/_native_websocket.py
-  - src/py/tests/unit/server/test_native_websocket_router.py
+  - src/py/vertebra/server/_websocket_routes.py
+  - src/py/tests/unit/server/test_websocket_router.py
 tests:
-  - src/py/tests/unit/server/test_native_websocket_router.py
+  - src/py/tests/unit/server/test_websocket_router.py
 estimated_loc: 205
 plan_revision: 3
 plan_commit: fca54f3a7
@@ -29,7 +29,7 @@ claimed_at: null
 commit: d8415131a
 last_verified_at: "2026-12-11T12:30:00Z"
 last_verified_commit: ff02dbd79
-verification_evidence: "test_native_websocket_router.py 10 passed; ruff, mypy clean"
+verification_evidence: "test_websocket_router.py 10 passed; ruff, mypy clean"
 sources:
   - id: handler-spec
     resource: repo:src/py/vertebra/server/_handler_spec.py::compile_handler_spec
@@ -45,7 +45,7 @@ tags: [websocket, server, routing]
 
 ## Objective & Scope Boundary
 
-Create `vertebra.server._native_websocket` with `NativeWebSocketMatch` and `NativeWebSocketRouter` (chapter section 2.2). The adapter is t07. Nested mount scope follows chapter section 2.4.
+Create `vertebra.server._websocket_routes` with `WebSocketRouteMatch` and `WebSocketRouter` (chapter section 2.2). The adapter is t07. Nested mount scope follows chapter section 2.4.
 
 ## Bounded Read Manifest
 
@@ -97,10 +97,10 @@ Use real `Vertebra` apps and real handlers; do not mock `compile_handler_spec`.
 ## Verification
 
 ```bash
-uv run --no-sync ruff check src/py/vertebra/server/_native_websocket.py src/py/tests/unit/server/test_native_websocket_router.py
-uv run --no-sync ruff format --check src/py/vertebra/server/_native_websocket.py src/py/tests/unit/server/test_native_websocket_router.py
-uv run --no-sync mypy src/py/vertebra/server/_native_websocket.py
-uv run --no-sync pytest src/py/tests/unit/server/test_native_websocket_router.py -q --tb=short
+uv run --no-sync ruff check src/py/vertebra/server/_websocket_routes.py src/py/tests/unit/server/test_websocket_router.py
+uv run --no-sync ruff format --check src/py/vertebra/server/_websocket_routes.py src/py/tests/unit/server/test_websocket_router.py
+uv run --no-sync mypy src/py/vertebra/server/_websocket_routes.py
+uv run --no-sync pytest src/py/tests/unit/server/test_websocket_router.py -q --tb=short
 ```
 
 ## Acceptance Criteria
@@ -110,7 +110,7 @@ uv run --no-sync pytest src/py/tests/unit/server/test_native_websocket_router.py
 
 ## Notes & Discoveries
 
-- `WebSocket.path_params` holds converted values; `NativeWebSocketMatch.raw_path_params` keeps the matched strings. `NativeWebSocketMatch` also carries `full_path`, the connect-token route name, and the covering `SecurityPlugin`.
+- `WebSocket.path_params` holds converted values; `WebSocketRouteMatch.raw_path_params` keeps the matched strings. `WebSocketRouteMatch` also carries `full_path`, the connect-token route name, and the covering `SecurityPlugin`.
 
 [^handler-spec]: repo:src/py/vertebra/server/_handler_spec.py::compile_handler_spec
 [^realtime-collect]: repo:src/py/vertebra/server/_realtime.py::collect_realtime_mounts

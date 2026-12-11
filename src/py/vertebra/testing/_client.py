@@ -24,7 +24,15 @@ from vertebra.framework._exceptions import (
     MethodNotAllowedException,
     NotFoundException,
 )
-from vertebra.framework.middleware._builtin import build_builtin_middlewares
+from vertebra.framework.middleware._builtin import (
+    _PROXY_IDENTITY_HEADERS,
+    _PROXY_UNTRUSTED_ALL,
+    _ip_in_networks,
+    _parse_ip,
+    _parse_trusted_networks,
+    build_builtin_middlewares,
+    resolve_trusted_forwarding,
+)
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
@@ -35,7 +43,6 @@ from vertebra.server._exception_policy import (
 )
 from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server._handler_spec import HandlerSpec, compile_handler_table
-from vertebra.server._native_websocket import NativeWebSocketApp, NativeWebSocketRouter
 from vertebra.server._offload import is_rust_offload_active
 from vertebra.server._responses import (
     _RAW_BUFFER_TYPES,
@@ -54,6 +61,7 @@ from vertebra.server._responses import (
     _to_str_header_pairs,
 )
 from vertebra.server._rsgi._websocket import RsgiWebSocketApp
+from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
 from vertebra.server.worker import _build_exception_context
 from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeApp, IngressRealtimeHarness
 from vertebra.testing._mounts import (
@@ -197,7 +205,7 @@ class _BaseTestClient:
         self._app_middleware_pipeline: NextHandler | None
         self._router: TestRouter
         self._table_signature: tuple[int, int, int, bool]
-        self._websocket_router: NativeWebSocketRouter | None = None
+        self._websocket_router: WebSocketRouter | None = None
         self._websocket_route_count: int = -1
         self._compile_tables()
 
@@ -287,7 +295,7 @@ class _BaseTestClient:
         if current_signature != self._table_signature:
             self._compile_tables()
 
-    def _refresh_websocket_router(self) -> NativeWebSocketRouter:
+    def _refresh_websocket_router(self) -> WebSocketRouter:
         """Build the native WebSocket router, again whenever the WebSocket route count changes.
 
         Raises:
@@ -296,7 +304,7 @@ class _BaseTestClient:
         route_count = len(self._app.websocket_routes)
         router = self._websocket_router
         if router is None or route_count != self._websocket_route_count:
-            router = NativeWebSocketRouter.from_app(self._app)
+            router = WebSocketRouter.from_app(self._app)
             self._websocket_router = router
             self._websocket_route_count = route_count
         return router
@@ -447,15 +455,15 @@ class _BaseTestClient:
         scheme, netloc, path, path_with_query = self._resolve_url(url, params=params)
         harness = self._require_ingress("websocket_connect()") if self._realtime_transport == "ingress" else None
         ingress = harness.match(path) if harness is not None else None
-        native = self._refresh_websocket_router().match(path) if ingress is None else None
+        route_match = self._refresh_websocket_router().match(path) if ingress is None else None
         target: Any
         lifespan_state: Mapping[str, Any]
         if ingress is not None:
             target = ingress
             full_root_path, stripped_path, lifespan_state = "", path, {}
-        elif native is not None:
-            target = NativeWebSocketApp(native)
-            full_root_path, stripped_path, lifespan_state = native.root_path, native.path, {}
+        elif route_match is not None:
+            target = WebSocketRouteApp(route_match)
+            full_root_path, stripped_path, lifespan_state = route_match.root_path, route_match.path, {}
         else:
             match = resolve_websocket_mount(self._compiled_mounts, path)
             if match is None:
@@ -471,6 +479,9 @@ class _BaseTestClient:
         )
         _, _, raw_query = path_with_query.partition("?")
         resolved_client = client if client is not None else self._client
+        scheme, merged_headers, resolved_client = self._apply_trusted_proxy_headers(
+            scheme, merged_headers, resolved_client
+        )
         scope = build_websocket_scope(
             scheme=scheme,
             netloc=netloc,
@@ -484,6 +495,37 @@ class _BaseTestClient:
             extensions=extensions,
         )
         return target, scope
+
+    def _apply_trusted_proxy_headers(
+        self,
+        scheme: str,
+        headers: list[tuple[str, str]],
+        client: tuple[str, int] | None,
+    ) -> tuple[str, list[tuple[str, str]], tuple[str, int] | None]:
+        """Apply ``proxy_headers_config`` to a WebSocket handshake as the ingress does before an upgrade.
+
+        The server applies trusted proxy headers (``CompiledProxyHeaders::apply``) to every upgrade
+        before native routes and ASGI or RSGI mounts see it, and HTTP requests get the same rule from
+        ``ProxyHeadersMiddleware``. An untrusted peer loses proxy identity headers, and forwarding
+        headers too when ``strip_untrusted`` is set; a trusted peer's scheme, ``Host``, and client
+        come from the forwarded hop.
+        """
+        config = self._app.proxy_headers_config
+        if config is None:
+            return scheme, headers, client
+        networks = _parse_trusted_networks(config.trusted_hosts)
+        peer_ip = _parse_ip(client[0]) if client is not None else None
+        if peer_ip is None or not _ip_in_networks(peer_ip, networks):
+            stripped = _PROXY_UNTRUSTED_ALL if config.strip_untrusted else _PROXY_IDENTITY_HEADERS
+            return scheme, [(name, value) for name, value in headers if name.lower() not in stripped], client
+        if config.trusted_proxy_hops == 0:
+            return scheme, headers, client
+        request = Request.from_parts("GET", "/", headers=headers, tls=scheme == "https", client=client)
+        forwarded_client, tls, forwarded_host = resolve_trusted_forwarding(request, networks, config.trusted_proxy_hops)
+        if forwarded_host is not None:
+            headers = [(name, value) for name, value in headers if name.lower() != "host"]
+            headers.append(("host", forwarded_host))
+        return ("https" if tls else "http"), headers, forwarded_client
 
     def _prepare_nested_request(
         self,
@@ -637,10 +679,11 @@ class _BaseTestClient:
         matched_mount = self._resolve_mount_override(resolution, request.path)
         if matched_mount is not None:
             mount, stripped_path = matched_mount
-            scheme, netloc = self._request_authority.get(
+            _, netloc = self._request_authority.get(
                 request.request_id,
                 (self._base_scheme, self._base_netloc),
             )
+            scheme = request.scheme
             request.state["_vertebra_mount_matched"] = True
             if mount.protocol == "vertebra":
                 nested_client = self._nested_clients[id(mount)]

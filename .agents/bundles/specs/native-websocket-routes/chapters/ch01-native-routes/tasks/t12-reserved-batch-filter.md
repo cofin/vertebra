@@ -70,7 +70,7 @@ Harden the worker batch path [^worker]. Planning confirmed that the Rust ingress
 uv run --no-sync ruff check src/py/vertebra/server/worker.py src/py/tests/unit/server/test_worker.py
 uv run --no-sync ruff format --check src/py/vertebra/server/worker.py src/py/tests/unit/server/test_worker.py
 uv run --no-sync mypy src/py/vertebra/server/worker.py
-uv run --no-sync pytest src/py/tests/unit/server/test_worker.py src/py/tests/unit/server/test_worker_native_websocket.py -q --tb=short
+uv run --no-sync pytest src/py/tests/unit/server/test_worker.py src/py/tests/unit/server/test_worker_websocket_routes.py -q --tb=short
 ```
 
 ## Acceptance Criteria
