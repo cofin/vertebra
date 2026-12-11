@@ -623,32 +623,33 @@ class LiveStateRoom:
             value=projected,
         ).encode()
 
-    def replay_since(self, last_sequence: int, principal: Principal | None = None) -> list[bytes]:
+    def replay_since(self, last_sequence: int, principal: Principal | None = None) -> list[tuple[int, bytes]]:
         """Return the frames a viewer missed after ``last_sequence``, projected for ``principal``.
 
         A resume older than the retained window, or ahead of ``history_sequence``, gets one
-        ``SYNC_RESPONSE`` snapshot instead, so the viewer never skips a frame.
+        ``SYNC_RESPONSE`` snapshot tagged with ``history_sequence`` instead, so the viewer never
+        skips a frame. Frames the projection suppresses are left out without renumbering the rest.
 
         Args:
-            last_sequence: ``history_sequence`` value the viewer last applied.
+            last_sequence: Sequence number of the last frame the viewer applied.
             principal: Viewer principal used for projection.
 
         Returns:
-            The missed frames in order, or a single projected snapshot frame.
+            ``(sequence, frame)`` pairs in order, or a single ``(history_sequence, snapshot)`` pair.
         """
         missing = self._sequence - last_sequence
         if missing < 0 or missing > len(self._history):
-            return [self.encode_sync_response(principal=principal)]
+            return [(self._sequence, self.encode_sync_response(principal=principal))]
         if missing == 0:
             return []
-        frames = list(self._history)[-missing:]
+        frames = enumerate(list(self._history)[-missing:], start=self._sequence - missing + 1)
         if not self.is_projected:
-            return frames
-        replayed: list[bytes] = []
-        for raw in frames:
+            return list(frames)
+        replayed: list[tuple[int, bytes]] = []
+        for sequence, raw in frames:
             encoded = self._encode_for_caller(StateDeltaFrame.decode(raw), raw, principal)
             if encoded is not None:
-                replayed.append(encoded)
+                replayed.append((sequence, encoded))
         return replayed
 
     def project_frame(

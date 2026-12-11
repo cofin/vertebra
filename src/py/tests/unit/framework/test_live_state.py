@@ -1316,23 +1316,26 @@ async def test_history_keeps_only_the_newest_frames_within_max_history_size() ->
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("principal", "expected_titles"),
+    ("principal", "expected"),
     [
-        (None, ["t3", "t4"]),
-        (_ADMIN, ["t3", "t4"]),
-        (Principal(subject="mem", roles=frozenset({"member"})), ["member:t3", "member:t4"]),
+        (None, [(4, "t3"), (5, "t4")]),
+        (_ADMIN, [(4, "t3"), (5, "t4")]),
+        (Principal(subject="mem", roles=frozenset({"member"})), [(4, "member:t3"), (5, "member:t4")]),
+        (Principal(subject="gst"), [(5, "t4")]),
     ],
-    ids=["unprojected", "projected-identity", "projected-redacted"],
+    ids=["unprojected", "projected-identity", "projected-redacted", "projected-suppressed"],
 )
 async def test_replay_since_returns_only_the_missing_frames_inside_the_window(
     principal: Principal | None,
-    expected_titles: list[str],
+    expected: list[tuple[int, str]],
 ) -> None:
-    """Verify a resume inside the retained window replays exactly the missed frames, projected for the viewer."""
+    """Verify a resume inside the window replays exactly the missed frames, projected and numbered for the viewer."""
 
     def tag_members(frame: StateDeltaFrame, viewer: Principal | None) -> StateDeltaFrame | None:
         if viewer is not None and "member" in viewer.roles:
             return _with_value(frame, f"member:{frame.value}")
+        if viewer is not None and not viewer.roles and frame.value == "t3":
+            return None
         return frame
 
     state = SecretDocState(title="v1", secret_note="s1")
@@ -1342,9 +1345,9 @@ async def test_replay_since_returns_only_the_missing_frames_inside_the_window(
 
     replayed = room.replay_since(3, principal=principal)
 
-    assert [StateDeltaFrame.decode(raw).value for raw in replayed] == expected_titles
-    if principal is not None and "member" not in principal.roles:
-        assert replayed == frames[-2:]
+    assert [(sequence, StateDeltaFrame.decode(raw).value) for sequence, raw in replayed] == expected
+    if principal is _ADMIN:
+        assert replayed == list(enumerate(frames[-2:], start=4))
     assert room.replay_since(room.history_sequence, principal=principal) == []
 
 
@@ -1364,8 +1367,9 @@ async def test_replay_since_outside_the_window_returns_a_projected_snapshot(last
 
     replayed = room.replay_since(last_sequence, principal=Principal(subject="mem", roles=frozenset({"member"})))
 
-    (raw,) = replayed
+    ((sequence, raw),) = replayed
     snapshot = StateDeltaFrame.decode(raw)
+    assert sequence == room.history_sequence == 5
     assert snapshot.opcode == StateOpcode.SYNC_RESPONSE
     assert snapshot.value == {"title": "t4", "secret_note": "***"}
 
@@ -1381,5 +1385,5 @@ async def test_default_max_history_size_bounds_history() -> None:
 
     assert room.published_frames == frames[-bound:]
     assert room.history_sequence == bound + 2
-    assert room.replay_since(1) == [state.encode_sync_response()]
-    assert room.replay_since(2) == frames[2:]
+    assert room.replay_since(1) == [(bound + 2, state.encode_sync_response())]
+    assert room.replay_since(2) == list(enumerate(frames[2:], start=3))
