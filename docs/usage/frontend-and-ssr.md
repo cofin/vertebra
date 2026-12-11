@@ -99,6 +99,118 @@ vtb doctor
 - `vtb js test` executes unit tests with the embedded Oxc + QuickJS runner.
 - `vtb doctor` audits lockfile alignment, manifests, Tauri config, and codegen.
 
+## Serving static files and SPAs
+
+`StaticFilesPlugin` serves one URL prefix from one or more directories.
+`SPAPlugin` serves one build directory with history fallback for client-side
+routes. Under `vtb run`, the Rust server answers both before route dispatch.
+In-process test clients and apps running without the native server use a
+Python fallback with the same rules.
+
+```python
+from vertebra import Vertebra
+from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
+
+app = Vertebra(
+    plugins=[
+        StaticFilesPlugin(StaticFilesConfig(path="/assets", directories=("static/dist",))),
+    ],
+)
+```
+
+`directories` are searched in order and the first match wins. Add another
+plugin instance for each extra prefix.
+
+To serve the output of `vtb js build --target static`, point `SPAPlugin` at the
+build directory and list the prefixes your API owns in `exclude_prefixes`:
+
+```python
+from vertebra import Vertebra, get
+from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
+from vertebra.framework.static import SPAConfig, SPAPlugin
+
+
+@get("/api/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+app = Vertebra(
+    route_handlers=[health],
+    plugins=[
+        SPAPlugin(SPAConfig(directory="dist", exclude_prefixes=("/api", "/ws", "/mcp", "/.well-known"))),
+        ProblemDetailsPlugin(ProblemDetailsConfig(enable_for_all_http_exceptions=True)),
+    ],
+)
+```
+
+A request for an existing file serves that file. An unmatched request falls
+back to `index.html` only when it is a browser navigation: the last path
+segment has no extension, and the request sends `Accept: text/html` or
+`Sec-Fetch-Dest: document`. JSON clients get the app's normal 404. Requests
+under an excluded prefix never fall back, so `GET /api/missing` from a browser
+returns the API's 404. With `ProblemDetailsPlugin`, that 404 is
+`application/problem+json`. `exclude_prefixes` defaults to `()`. The
+recommended list for an app that also serves an API, WebSockets, agents, or
+well-known files is `/api`, `/ws`, `/_live`, `/mcp`, `/a2a`, and
+`/.well-known`. Prefixes match at path-segment boundaries, so `/api` excludes
+`/api/users` but not `/apiary`.
+
+To render the HTML shell from a build manifest instead of a disk
+`index.html`, pass `manifest`. The plugin injects the entry's script and
+stylesheet tags, stamps a CSP nonce on them, and sends the entry's preloads as
+a `Link` header for `103 Early Hints`:
+
+```python
+from vertebra.framework.static import SPAConfig, SPAPlugin
+
+spa = SPAPlugin(
+    SPAConfig(
+        directory="dist",
+        manifest="dist",
+        entry="src/main.ts",
+        title="Dashboard",
+        root_id="app",
+        csp_nonce=lambda request: request.headers.get("x-csp-nonce"),
+        emit_early_hints=True,
+    )
+)
+```
+
+`manifest` accepts an `AssetManifest`, a manifest file, or a directory that
+holds `.vite/manifest.json` or `manifest.json`. `entry` is optional when the
+manifest has one entry point. `csp_nonce` takes a fixed string or a callable
+that receives the request.
+
+Both plugins share these rules:
+
+- **Precompressed sidecars.** With `precompressed=True` (the default), a request
+  for `app.js` serves `app.js.zst`, `app.js.br`, or `app.js.gz` when the
+  client's `Accept-Encoding` allows it, keeps the `Content-Type` of `app.js`,
+  and sends `Vary: Accept-Encoding`. A direct request for `app.js.br` returns
+  the compressed bytes as `application/octet-stream` with no
+  `Content-Encoding`.
+- **Caching.** Fingerprinted file names such as `main-3f9a1c2b.js` get
+  `Cache-Control: public, max-age=31536000, immutable`. Other files get
+  `max-age=0, must-revalidate` unless you set `default_max_age`. Every file
+  carries a weak `ETag`, and a matching `If-None-Match` returns `304`.
+- **Content types.** One extension table, matched case-insensitively, sets
+  `Content-Type` in both the Rust server and the Python fallback. It covers
+  HTML, JavaScript, CSS, JSON, source maps, web manifests, text, XML, SVG,
+  common image, font, audio, and video formats, and PDF. `.wasm` is always
+  `application/wasm`, which streaming WebAssembly compilation requires. Other
+  extensions are `application/octet-stream`.
+- **Blocked paths.** Build metadata (`manifest.json`, `.vite/manifest.json`,
+  `ssr-manifest.json`, `hot`, `.litestar.json`, `tauri.conf.json`), anything
+  under `.vertebra/`, Windows device names such as `CON`, `nul.txt`, or
+  `com1.js`, and traversal attempts such as `%2e%2e` return 404 and are never
+  read from disk. Under a plugin mounted at `/`, those names also hide native
+  routes with a matching segment, so list route prefixes in
+  `exclude_prefixes`.
+
+The Python fallback raises `NotFoundException` for these 404s, so the app's
+exception handlers render them like any other missing route.
+
 ## Threaded WebAssembly
 
 Enable cross-origin isolation on the frontend served by Vertebra. The policy

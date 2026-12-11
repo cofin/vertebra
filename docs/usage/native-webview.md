@@ -19,6 +19,8 @@ api_base_url = "http://127.0.0.1:39479"
 vtb js build --target static
 ```
 
+To serve the build from a `Vertebra` app, see [Serving static files and SPAs](frontend-and-ssr.md#serving-static-files-and-spas).
+
 ### Tauri target configuration and diagnostics
 
 Use `vtb js build --target tauri` to export a Tauri-ready SPA bundle aligned

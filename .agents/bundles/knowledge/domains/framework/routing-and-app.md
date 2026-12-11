@@ -101,7 +101,7 @@ sources:
 - `HTTPException(detail, status_code, headers, extra)` and its `ClientException` / `ServerException` subclasses (400–504) fix one status each; `WebSocketException(code, reason)` and `WebSocketDisconnect` carry a close code. `vertebra.framework.security.PermissionDeniedError` subclasses `PermissionDeniedException` and `PermissionError`, so guard rejections resolve as 403 through the same handlers.
 - `exception_handlers` maps (`int | type[Exception]` to `(request, exc)` callables) merge from `Vertebra` through `Router`, `Controller`, and `Route`, with the inner layer replacing an outer entry on the same key. `get_exception_handler` checks the `HTTPException` status code first, then walks the exception MRO. `Vertebra` also takes `after_exception` hooks `(exc, request)`, `before_send` hooks `(response, request)`, and `debug`, which makes `create_exception_response` return `create_debug_response` tracebacks for non-`HTTPException` errors.
 - `ProblemDetailsPlugin(ProblemDetailsConfig(...))` is an `InitPlugin` that registers `application/problem+json` handlers with `setdefault`, so user handlers win. It covers `ProblemDetailsException`, optionally every `HTTPException` (`enable_for_all_http_exceptions`), and mapped domain exceptions (`exception_to_problem_detail_map`, with `log_traceback_for` opting classes into traceback logging through `log_traceback_opt_in`).
-- `StaticFilesPlugin(StaticFilesConfig(...))` and `SPAPlugin(SPAConfig(...))` register `AppConfig.static_mounts` specs emitted by `Vertebra.build_offload_plan()` (`exclude_prefixes`, `precompressed`, `immutable_max_age`, `default_max_age`) alongside Python fallback middleware. Disk SPAs offload HTML (`html_mode=True`, zero Python routes), while manifest or custom-index SPAs set `html_mode=False`, exclude `index_file` from Rust when a manifest is set, and register internal `on_app_ready` `GET`/`HEAD` routes; both Python and Rust block `tauri.conf.json` and `.vertebra/` metadata paths.
+- `StaticFilesPlugin(StaticFilesConfig(...))` and `SPAPlugin(SPAConfig(...))` register `AppConfig.static_mounts` specs emitted by `Vertebra.build_offload_plan()` (`exclude_prefixes`, `precompressed`, `immutable_max_age`, `default_max_age`) alongside Python fallback middleware. Disk SPAs offload HTML (`html_mode=True`, zero Python routes), while manifest or custom-index SPAs set `html_mode=False`, exclude `index_file` from Rust when a manifest is set, and register internal `on_app_ready` `GET`/`HEAD` routes. Both runtimes block protected build metadata, `.vertebra/` paths, and Windows reserved device names, and set `Content-Type` from one case-insensitive extension table. Python fallback 404s raise `NotFoundException`, so the app's exception policy (including `ProblemDetailsPlugin`) renders them.
 - `WelcomePageRenderer` loads externalized `src/py/vertebra/framework/assets/welcome.html` and `welcome.css` via `importlib.resources` and binds unclaimed `GET /` only in debug or `VERTEBRA_DEV=1` mode without mutating `app.routes`.
 - `vertebra/__init__.py` and `vertebra/framework/__init__.py` enforce PEP 810 `__lazy_modules__` + PEP 562 `__getattr__` lazy imports (including `di`, `params`, `auth`, `database`, `realtime_auth`, `storage`, and `vite`), and all JSON and MessagePack serialization routes through `JSONSerializer` and `MsgPackSerializer` in `vertebra.utils.serializers`.
 <!-- truth: end -->
@@ -136,7 +136,39 @@ sources:
 
 - **Offload emission**: `Vertebra.build_offload_plan()` emits `AppConfig.static_mounts` as `StaticMountOffloadSpec` entries carrying `exclude_prefixes`, `precompressed`, `immutable_max_age`, and `default_max_age` to Rust static serving.
 - **Disk SPA versus dynamic SPA**: When `manifest is None` and `index_file == "index.html"`, `SPAPlugin` operates in disk SPA mode (`html_mode=True`, zero Python routes registered, unmatched HTML navigation requests fall back to `index.html` after route lookup). When `manifest` is configured or `index_file != "index.html"`, `SPAConfig.to_offload_spec()` sets `html_mode=False`, appends the mounted `index_file` path to `exclude_prefixes` when `manifest` is set so Rust never serves a raw disk `index_file`, and `SPAPlugin` schedules an `on_app_ready` callback to register internal (`include_in_schema=False`) `GET` and `HEAD` mount/catch-all routes after user routes.
-- **Protected metadata blocking**: Both Python static/SPA resolution and Rust `vertebra-http/src/assets.rs` block `tauri.conf.json` and any path traversing a `.vertebra/` directory segment (including precompressed sidecars), returning `404`.
+- **Protected path blocking**: `is_protected_build_metadata_path` in `vertebra/build/_assets.py` and Rust `is_protected_build_metadata` in `vertebra-http/src/assets.rs` apply the same rules. They block the protected metadata names (`manifest.json`, `.vite/manifest.json`, `ssr-manifest.json`, `.vite/ssr-manifest.json`, `hot`, `.vertebra/importmap.json`, `.litestar.json`, `tauri.conf.json`) at any depth and with any stacked `.zst`/`.br`/`.gz` suffix, any `.vertebra` segment, empty, `.`, `..`, or `:`-bearing segments, backslashes, NUL bytes, drive letters, and Windows reserved device names. A segment is a device name when its part before the first `.`, with trailing spaces removed, is `CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, or `LPT1`-`LPT9` (case-insensitive), so `nul.txt` and `com1.js` are blocked while `COM0`, `COM10`, and `CONSOLE` are not. The Litestar Vite route guard calls the same helper.
+- **Fallback 404s**: `_StaticFilesMiddleware`, `_SPAMiddleware`, and the dynamic shell route raise `NotFoundException` for blocked paths, protected metadata, a blocked disk index, and a file that disappears between resolve and read. `static.py` builds no 404 response itself, so a blocked path returns the same body as an unmatched route, or `application/problem+json` under `ProblemDetailsPlugin(ProblemDetailsConfig(enable_for_all_http_exceptions=True))`. Both middlewares return `call_next(request)` first when `is_rust_offload_active()` is true.
+- **Content types**: `_mime_type_for` returns `_MIME_TYPES.get(path.suffix.lower(), "application/octet-stream")` and never consults the host `mimetypes` database. Sidecar negotiation keeps the logical path's type, so `app.js` served from `app.js.br` is `application/javascript` with `Content-Encoding: br`, while a direct request for `app.js.br` is `application/octet-stream` with no `Content-Encoding`. Rust `mime_for_path` lowercases the extension into a 16-byte stack buffer and matches the same table.
+
+### Static Extension Table
+
+Python `_MIME_TYPES` and Rust `mime_for_path` carry this table. Unlisted extensions, including `.br`, `.gz`, and `.zst`, are `application/octet-stream`.
+
+| Extensions | Content-Type |
+|---|---|
+| `.html`, `.htm` | `text/html; charset=utf-8` in Python, `text/html` in Rust (cross-origin isolation compares the exact string) |
+| `.js`, `.mjs` | `application/javascript` |
+| `.css` | `text/css` |
+| `.json`, `.map` | `application/json` |
+| `.webmanifest` | `application/manifest+json` |
+| `.wasm` | `application/wasm` |
+| `.txt` | `text/plain; charset=utf-8` |
+| `.xml` | `application/xml` |
+| `.svg` | `image/svg+xml` |
+| `.png` | `image/png` |
+| `.jpg`, `.jpeg` | `image/jpeg` |
+| `.gif` | `image/gif` |
+| `.webp` | `image/webp` |
+| `.avif` | `image/avif` |
+| `.ico` | `image/x-icon` |
+| `.woff2` | `font/woff2` |
+| `.woff` | `font/woff` |
+| `.ttf` | `font/ttf` |
+| `.otf` | `font/otf` |
+| `.mp4` | `video/mp4` |
+| `.webm` | `video/webm` |
+| `.mp3` | `audio/mpeg` |
+| `.pdf` | `application/pdf` |
 
 ## 3. Inertia.js v3 Protocol (`inertia/__init__.py`)
 
