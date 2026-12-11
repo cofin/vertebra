@@ -60,9 +60,9 @@ _DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS: float = 30.0
 
 
 class WorkerStartupError(VertebraError, RuntimeError):
-    """Raised when a lazy mount import, ASGI lifespan, or RSGI ``__rsgi_init__`` hook fails during worker startup."""
+    """Raised when a lazy mount import, ASGI lifespan, RSGI ``__rsgi_init__`` hook, or native WebSocket route setup fails during worker startup."""
 
-    def __init__(self, prefix: str, phase: Literal["import", "lifespan", "rsgi_init"]) -> None:
+    def __init__(self, prefix: str, phase: Literal["import", "lifespan", "rsgi_init", "websocket"]) -> None:
         self.prefix = prefix
         self.phase = phase
         super().__init__(f"Worker startup failed during {phase} for mount {prefix!r}")
