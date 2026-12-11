@@ -629,6 +629,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             msg = f"Route {route.method} {route.path} sets csrf_required=True without CsrfConfig"
             raise ImproperConfigurationError(msg)
 
+        cookieless_opt: Any = route.opt.get("csrf_exempt_cookieless")
+        if cookieless_opt is not None and type(cookieless_opt) is not bool:
+            msg = f"Route {route.method} {route.path} opt['csrf_exempt_cookieless'] must be a bool"
+            raise ImproperConfigurationError(msg)
+
         csrf_required, csrf_header_exempt = self._derive_csrf_plan(
             route,
             policy,
@@ -640,6 +645,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             csrf_required=csrf_required,
             issue_csrf_cookie=isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie,
             csrf_exempt_header_credentials=csrf_header_exempt,
+            csrf_exempt_cookieless=cookieless_opt is True and csrf_required,
             alternatives=alternatives,
             policy_fingerprint=_fingerprint_policy(policy, alternatives),
             is_public=isinstance(policy, PublicPolicy),
@@ -956,6 +962,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         find_cookie = _find_cookie
         plan_lookup = self._plan_for_request
         can_exempt = self._can_exempt_header_csrf
+        parse_cookie_names = _parse_cookie_names
+        has_security_cookie = self._request_has_any_security_cookie
 
         def enforce_csrf(request: Request | None = None) -> bool:
             if request is None or request.method.upper() in safe_methods:
@@ -969,6 +977,10 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                     return True
                 if plan.csrf_exempt_header_credentials and can_exempt(request):
                     return True
+                if plan.csrf_exempt_cookieless:
+                    cookie_lines = request.headers.get_all("cookie")
+                    if len(cookie_lines) <= 1 and not has_security_cookie(parse_cookie_names(cookie_lines)):
+                        return True
             headers = request.headers
             cookie_token = find_cookie(headers.get_all("cookie"), cookie_name)
             if not verify_tokens(headers.get(header_name), cookie_token):
