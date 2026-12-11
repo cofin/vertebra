@@ -199,7 +199,7 @@ class RouteCollector:
     def _collect_vertebra(self, app: Vertebra, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
         selected_routes: list[tuple[Route, bool, str | None]] = []
         seen_paths: dict[tuple[str, str], int] = {}
-        for route in app.routes:
+        for route in (*app.routes, *app.websocket_routes):
             if _is_type_gen_disabled(route.opt):
                 continue
             is_schema_hidden = (not route.include_in_schema) or bool(route.opt.get("exclude_from_schema"))

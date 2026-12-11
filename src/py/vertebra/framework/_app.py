@@ -10,7 +10,8 @@ import contextlib
 import functools
 import inspect
 import os
-from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
@@ -33,6 +34,7 @@ from vertebra.framework._plugins import (
     SerializationPlugin,
 )
 from vertebra.framework._router import (
+    WEBSOCKET_METHOD,
     Controller,
     DependencyInput,
     ParametersInput,
@@ -43,6 +45,7 @@ from vertebra.framework._router import (
     _make_handler_id,
     _merge_layer_auth_opt,
     _normalize_path,
+    _websocket_route_builder,
     normalize_prefix,
 )
 from vertebra.framework.di import (
@@ -58,7 +61,7 @@ from vertebra.framework.params import LayerParameters, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security._principal import AuthorizationSnapshot
-from vertebra.typing import LifecycleHook
+from vertebra.typing import ImproperConfigurationError, LifecycleHook
 from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import encode_grpc_frame_into
 
@@ -71,6 +74,7 @@ if TYPE_CHECKING:
     )
     from vertebra.framework.middleware._types import MiddlewareCallable, MiddlewareInput
     from vertebra.framework.security._policy import AuthenticationPolicy
+    from vertebra.framework.security.websocket import WebSocketSecurityConfig
     from vertebra.server._discovery import DiscoveryDocument
     from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
@@ -140,6 +144,8 @@ class Vertebra:
         "_stores",
         "_tags",
         "_type_encoders",
+        "_websocket_handlers",
+        "_websocket_routes",
         "_welcome_route_active",
     )
 
@@ -243,6 +249,8 @@ class Vertebra:
         self._routers: list[Router] = []
         self._controllers: list[type[Controller] | Controller] = []
         self._routes: list[Route] = []
+        self._websocket_routes: list[Route] = []
+        self._websocket_handlers: dict[int, Callable[..., Any]] = {}
         self._routes_by_name: dict[str, Route] = {}
         self._databases: list[Any] = []
         self._plugins: PluginRegistry = PluginRegistry(app_config.plugins)
@@ -334,8 +342,18 @@ class Vertebra:
 
     @property
     def routes(self) -> tuple[Route, ...]:
-        """Registered route definitions in registration order."""
+        """Registered HTTP route definitions in registration order."""
         return tuple(self._routes)
+
+    @property
+    def websocket_routes(self) -> tuple[Route, ...]:
+        """Registered ``WEBSOCKET`` route definitions in registration order."""
+        return tuple(self._websocket_routes)
+
+    @property
+    def websocket_handlers(self) -> Mapping[int, Callable[..., Any]]:
+        """Read-only map from WebSocket handler ID to the registered handler wrapper."""
+        return MappingProxyType(self._websocket_handlers)
 
     @property
     def state(self) -> State:
@@ -590,6 +608,10 @@ class Vertebra:
         if route.name is not None and route.name in self._routes_by_name:
             msg = f"Duplicate route name {route.name!r}"
             raise RouteNameCollisionError(msg)
+        is_websocket = route.method == WEBSOCKET_METHOD
+        if is_websocket and _make_handler_id(WEBSOCKET_METHOD, route.path) in self._websocket_handlers:
+            msg = f"Duplicate WebSocket route path {route.path!r}"
+            raise ImproperConfigurationError(msg)
         route_layers = _RouteLayers(
             exception_handlers=dict(route.exception_handlers),
             guards=route.guards,
@@ -652,25 +674,33 @@ class Vertebra:
             )
 
         method_upper = effective_route.method.upper()
-        if effective_route.path == "/" and method_upper in {"GET", "ANY"} and self._welcome_route_active:
+        if (
+            not is_websocket
+            and effective_route.path == "/"
+            and method_upper in {"GET", "ANY"}
+            and self._welcome_route_active
+        ):
             welcome_id = _make_handler_id("GET", "/")
             self._handler_index.pop(welcome_id, None)
             self._handlers.pop(welcome_id, None)
             self._route_layers.pop(welcome_id, None)
             self._welcome_route_active = False
         self._route_di_registries.append(route_registry)
-        self._routes.append(effective_route)
+        if is_websocket:
+            self._websocket_routes.append(effective_route)
+        else:
+            self._routes.append(effective_route)
         if effective_route.name is not None:
             self._routes_by_name[effective_route.name] = effective_route
         handler_id = _make_handler_id(effective_route.method, effective_route.path)
-        info = HandlerInfo(
-            handler_id=handler_id,
-            method=method_upper,
-            path=effective_route.path,
-            handler_name=getattr(effective_route.handler, "__qualname__", repr(effective_route.handler)),
-            sync_to_thread=effective_route.sync_to_thread,
-        )
-        self._handler_index[handler_id] = info
+        if not is_websocket:
+            self._handler_index[handler_id] = HandlerInfo(
+                handler_id=handler_id,
+                method=method_upper,
+                path=effective_route.path,
+                handler_name=getattr(effective_route.handler, "__qualname__", repr(effective_route.handler)),
+                sync_to_thread=effective_route.sync_to_thread,
+            )
         handler_fn = self._wrap_registered_handler(effective_route.handler)
         wrapped = cast("Any", handler_fn)
         wrapped.__vertebra_bound_route__ = effective_route
@@ -684,7 +714,10 @@ class Vertebra:
         wrapped.__vertebra_app_di_context__ = self._dependency_context
         wrapped.__vertebra_request_scope_index__ = req_scope_index
         wrapped.__vertebra_handler_scope_index__ = handler_scope_index
-        self._handlers[handler_id] = handler_fn
+        if is_websocket:
+            self._websocket_handlers[handler_id] = handler_fn
+        else:
+            self._handlers[handler_id] = handler_fn
         self._route_layers[handler_id] = route_layers
         for plugin in self._plugins.receive_route:
             plugin.receive_route(effective_route)
@@ -1117,6 +1150,75 @@ class Vertebra:
             auth=auth,
         )
 
+    def websocket(
+        self,
+        path: str,
+        *,
+        name: str | None = None,
+        include_in_schema: bool = True,
+        dependencies: DependencyInput = None,
+        guards: Sequence[Callable[..., Any]] | None = None,
+        tags: Sequence[str] = (),
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
+        auth: AuthenticationPolicy | None = None,
+        subprotocols: Sequence[str] = (),
+        allowed_origins: Sequence[str] | None = None,
+        ws_security: WebSocketSecurityConfig | None = None,
+        receives: Any = None,
+        sends: Any = None,
+    ) -> Callable[[Callable[..., Awaitable[None]]], Callable[..., Awaitable[None]]]:
+        """Register an async WebSocket handler at ``path``.
+
+        The handler must be a coroutine function with a parameter annotated as
+        ``WebSocket``. Path parameters, dependencies, and guards work as on HTTP routes;
+        HTTP middleware, exception handlers, and response hooks do not apply.
+
+        Args:
+            path: URL path template.
+            name: Unique route name for reverse URL resolution.
+            include_in_schema: Whether codegen and AsyncAPI list the route.
+            dependencies: Route-scoped dependency providers.
+            guards: Guards run before the handler.
+            tags: Documentation tags.
+            opt: Arbitrary route metadata.
+            parameters: Layer parameter declarations.
+            type_encoders: Custom JSON encoders used by ``WebSocket.send_json``.
+            auth: Route authentication policy.
+            subprotocols: Server-ordered subprotocols that ``WebSocket.accept()`` selects from.
+            allowed_origins: Exact ``Origin`` values allowed instead of the same-host check.
+            ws_security: Connect-token and origin security checked before the handler runs.
+            receives: Type of client messages, for codegen and AsyncAPI.
+            sends: Type of server messages, for codegen and AsyncAPI.
+
+        Returns:
+            Decorator that registers the handler and returns it unchanged.
+        """
+        build = _websocket_route_builder(
+            path,
+            name=name,
+            include_in_schema=include_in_schema,
+            dependencies=dependencies,
+            guards=guards,
+            tags=tags,
+            opt=opt,
+            parameters=parameters,
+            type_encoders=type_encoders,
+            auth=auth,
+            subprotocols=subprotocols,
+            allowed_origins=allowed_origins,
+            ws_security=ws_security,
+            receives=receives,
+            sends=sends,
+        )
+
+        def decorator(handler: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
+            self.add_route(build(handler))
+            return handler
+
+        return decorator
+
     def mount(
         self,
         prefix: str,
@@ -1428,7 +1530,7 @@ class Vertebra:
             plugin for plugin in self._plugins.receive_route if id(plugin) not in existing_plugin_ids
         ]
         if newly_added_receive_route:
-            for existing_route in list(self._routes):
+            for existing_route in (*self._routes, *self._websocket_routes):
                 for plugin in newly_added_receive_route:
                     plugin.receive_route(existing_route)
 
@@ -1445,7 +1547,7 @@ class Vertebra:
         """Rebind app guards, exception handlers, opt, parameters, and type_encoders around route-own values."""
         updated_routes_by_old_id: dict[int, Route] = {}
         for handler_id, layers in self._route_layers.items():
-            handler_fn = self._handlers.get(handler_id)
+            handler_fn = self._handlers.get(handler_id) or self._websocket_handlers.get(handler_id)
             if handler_fn is None:
                 continue
             wrapped = cast("Any", handler_fn)
@@ -1477,12 +1579,13 @@ class Vertebra:
             updated_routes_by_old_id[id(bound_route)] = updated_route
 
         if updated_routes_by_old_id:
-            for idx, existing_route in enumerate(self._routes):
-                replacement = updated_routes_by_old_id.get(id(existing_route))
-                if replacement is not None:
-                    self._routes[idx] = replacement
-                    if replacement.name is not None:
-                        self._routes_by_name[replacement.name] = replacement
+            for route_list in (self._routes, self._websocket_routes):
+                for idx, existing_route in enumerate(route_list):
+                    replacement = updated_routes_by_old_id.get(id(existing_route))
+                    if replacement is not None:
+                        route_list[idx] = replacement
+                        if replacement.name is not None:
+                            self._routes_by_name[replacement.name] = replacement
 
     def _register_procedure_and_mount(self, proc: Procedure, *, prefix: str) -> None:
         """Register a Procedure in the app's ProcedureRouter and mount its HTTP and gRPC endpoints."""

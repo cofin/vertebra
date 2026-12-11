@@ -1074,43 +1074,28 @@ def websocket(
         ValueError: `path` is under the reserved `/__vertebra/ws/` prefix.
         ImproperConfigurationError: `ws_security` sets an unsupported field or lacks a token store.
     """
-    options = WebSocketRouteOptions(
-        subprotocols=tuple(subprotocols),
-        allowed_origins=tuple(allowed_origins) if allowed_origins is not None else None,
+    build = _websocket_route_builder(
+        path,
+        name=name,
+        include_in_schema=include_in_schema,
+        dependencies=dependencies,
+        guards=guards,
+        tags=tags,
+        opt=opt,
+        parameters=parameters,
+        type_encoders=type_encoders,
+        auth=auth,
+        subprotocols=subprotocols,
+        allowed_origins=allowed_origins,
         ws_security=ws_security,
         receives=receives,
         sends=sends,
     )
-    normalized_path = _normalize_path(path)
-    validate_websocket_options(normalized_path, options)
-    coerced_deps = coerce_dependencies(dependencies)
-    coerced_opt = _merge_layer_auth_opt(opt, auth, layer="websocket")
-    coerced_params = coerce_layer_parameters(parameters)
-    coerced_encoders = dict(type_encoders) if type_encoders else {}
 
     def decorator(handler: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
-        if not is_servable_websocket_handler(handler):
-            label = getattr(handler, "__qualname__", repr(handler))
-            msg = f"WebSocket handler {label} must be an async function with a parameter annotated as WebSocket"
-            raise TypeError(msg)
-        routes_list: list[Route] = list(getattr(handler, "__vertebra_routes__", ()))
-        routes_list.append(
-            Route(
-                method=WEBSOCKET_METHOD,
-                path=normalized_path,
-                handler=handler,
-                dependencies=dict(coerced_deps),
-                guards=tuple(guards) if guards else (),
-                tags=tuple(tags),
-                opt=dict(coerced_opt),
-                parameters=coerced_params,
-                type_encoders=dict(coerced_encoders),
-                name=name,
-                include_in_schema=include_in_schema,
-                websocket=options,
-            )
-        )
-        cast("Any", handler).__vertebra_routes__ = routes_list
+        route = build(handler)
+        target = cast("Any", handler)
+        target.__vertebra_routes__ = [*getattr(handler, "__vertebra_routes__", ()), route]
         return handler
 
     return decorator
@@ -1269,6 +1254,62 @@ def _route(
         type_encoders=type_encoders,
         auth=auth,
     )
+
+
+def _websocket_route_builder(
+    path: str,
+    *,
+    name: str | None,
+    include_in_schema: bool,
+    dependencies: DependencyInput,
+    guards: Sequence[Callable[..., Any]] | None,
+    tags: Sequence[str],
+    opt: Mapping[str, Any] | None,
+    parameters: ParametersInput,
+    type_encoders: TypeEncodersInput,
+    auth: AuthenticationPolicy | None,
+    subprotocols: Sequence[str],
+    allowed_origins: Sequence[str] | None,
+    ws_security: WebSocketSecurityConfig | None,
+    receives: Any,
+    sends: Any,
+) -> Callable[[Callable[..., Awaitable[None]]], Route]:
+    """Validate WebSocket route settings and return a factory building the route for a handler."""
+    options = WebSocketRouteOptions(
+        subprotocols=tuple(subprotocols),
+        allowed_origins=tuple(allowed_origins) if allowed_origins is not None else None,
+        ws_security=ws_security,
+        receives=receives,
+        sends=sends,
+    )
+    normalized_path = _normalize_path(path)
+    validate_websocket_options(normalized_path, options)
+    coerced_deps = coerce_dependencies(dependencies)
+    coerced_opt = _merge_layer_auth_opt(opt, auth, layer="websocket")
+    coerced_params = coerce_layer_parameters(parameters)
+    coerced_encoders = dict(type_encoders) if type_encoders else {}
+
+    def build(handler: Callable[..., Awaitable[None]]) -> Route:
+        if not is_servable_websocket_handler(handler):
+            label = getattr(handler, "__qualname__", repr(handler))
+            msg = f"WebSocket handler {label} must be an async function with a parameter annotated as WebSocket"
+            raise TypeError(msg)
+        return Route(
+            method=WEBSOCKET_METHOD,
+            path=normalized_path,
+            handler=handler,
+            dependencies=dict(coerced_deps),
+            guards=tuple(guards) if guards else (),
+            tags=tuple(tags),
+            opt=dict(coerced_opt),
+            parameters=coerced_params,
+            type_encoders=dict(coerced_encoders),
+            name=name,
+            include_in_schema=include_in_schema,
+            websocket=options,
+        )
+
+    return build
 
 
 def _split_path(path: str) -> list[str]:
