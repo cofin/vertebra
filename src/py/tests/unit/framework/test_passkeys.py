@@ -5,7 +5,9 @@ import base64
 import contextlib
 import hashlib
 import logging
+import threading
 from collections.abc import Awaitable, Callable
+from functools import partial
 
 import anyio
 import cbor2
@@ -864,10 +866,11 @@ class _GatedSignup:
         self.discarded: list[Principal] = []
 
     @classmethod
-    async def begin(cls, *, invalid_principal: bool) -> "_GatedSignup":
-        service = PasskeyService(
-            PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), _GatedSignupStore()
+    async def begin(cls, *, invalid_principal: bool, drain_timeout: float = 10.0) -> "_GatedSignup":
+        config = PasskeyConfig(
+            rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), signup_drain_timeout_seconds=drain_timeout
         )
+        service = PasskeyService(config, _GatedSignupStore())
         started = await service.begin_signup(ORIGIN, binding="signup-session", user_name="dana", tenant_id="company")
         return cls(invalid_principal=invalid_principal, started=started, service=service)
 
@@ -966,6 +969,131 @@ async def test_signup_survives_scope_cancel(stage: str) -> None:
             finally:
                 signup.release()
     await signup.assert_completed()
+
+
+def _drain_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.getMessage().startswith("Passkey signup save")]
+
+
+@pytest.mark.anyio
+async def test_app_shutdown_waits_for_in_flight_signup_save(caplog: pytest.LogCaptureFixture) -> None:
+    """Application shutdown waits for a signup save that started before it and then stops tracking it."""
+    signup = await _GatedSignup.begin(invalid_principal=False)
+    app = Vertebra(plugins=[PasskeyPlugin(signup.service)])
+    request = asyncio.create_task(signup.finish())
+    with caplog.at_level(logging.WARNING, logger="vertebra.framework.auth.passkeys"), anyio.fail_after(5):
+        await signup.entered.wait()
+        assert signup.service.pending_signup_count == 1
+        shutdown = asyncio.create_task(app.shutdown())
+        try:
+            await anyio.wait_all_tasks_blocked()
+            assert not shutdown.done()
+        finally:
+            signup.release()
+        await shutdown
+        result = await request
+
+    assert result.principal == signup.created
+    assert signup.service.pending_signup_count == 0
+    assert _drain_warnings(caplog) == []
+    await signup.assert_completed()
+
+
+@pytest.mark.anyio
+async def test_app_shutdown_cancels_and_logs_signup_save_past_drain_timeout(caplog: pytest.LogCaptureFixture) -> None:
+    """A signup save that outlasts the drain timeout is logged, cancelled, and compensated by discard_account."""
+    signup = await _GatedSignup.begin(invalid_principal=False, drain_timeout=0.05)
+    signup.discard_release.set()
+    app = Vertebra(plugins=[PasskeyPlugin(signup.service)])
+    request = asyncio.create_task(signup.finish())
+    try:
+        with caplog.at_level(logging.WARNING, logger="vertebra.framework.auth.passkeys"), anyio.fail_after(5):
+            await signup.entered.wait()
+            await app.shutdown()
+            await anyio.wait_all_tasks_blocked()
+            assert request.done()
+    finally:
+        signup.release()
+    with anyio.fail_after(5), pytest.raises(asyncio.CancelledError):
+        await request
+
+    warnings = _drain_warnings(caplog)
+    assert len(warnings) == 1
+    assert "passkey-signup:dana-1" in warnings[0].getMessage()
+    assert signup.discarded == [signup.created]
+    assert await signup.store.get_credential(RP_ID, CREDENTIAL) is None
+    assert signup.service.pending_signup_count == 0
+
+
+@pytest.mark.anyio
+async def test_completed_signup_save_leaves_no_tracked_task(caplog: pytest.LogCaptureFixture) -> None:
+    """A signup save that finished is no longer tracked, so draining has nothing to wait for or log."""
+    signup = await _GatedSignup.begin(invalid_principal=False)
+    signup.release()
+    with caplog.at_level(logging.WARNING, logger="vertebra.framework.auth.passkeys"), anyio.fail_after(5):
+        result = await signup.finish()
+        assert signup.service.pending_signup_count == 0
+        await signup.service.drain_signups()
+
+    assert result.credential.subject == "dana-1"
+    assert _drain_warnings(caplog) == []
+
+
+class _ThreadGatedSignupStore(MemoryPasskeyStore):
+    """Memory store whose signup write waits on thread-safe events, for saves on another event loop."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    async def add_signup_credential(self, credential: PasskeyCredential) -> bool:
+        self.entered.set()
+        while not self.release.is_set():
+            await asyncio.sleep(0.001)
+        return await super().add_signup_credential(credential)
+
+
+@pytest.mark.anyio
+async def test_drain_signups_waits_for_save_on_another_event_loop() -> None:
+    """drain_signups awaits a signup save running on another loop thread, as with sharded server loops."""
+    store = _ThreadGatedSignupStore()
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), store)
+    key = ec.generate_private_key(ec.SECP256R1())
+    started = await service.begin_signup(ORIGIN, binding="signup-session", user_name="erin", tenant_id="company")
+
+    async def save_signup() -> PasskeySignupResult:
+        return await service.finish_signup(
+            started.challenge_id,
+            _registration(key, started.public_key.challenge),
+            binding="signup-session",
+            create_account=lambda _handle, _credential: Principal(subject="erin-1", tenant_id="company"),
+            tenant_id="company",
+        )
+
+    shard = asyncio.new_event_loop()
+    thread = threading.Thread(target=shard.run_forever, daemon=True)
+    thread.start()
+    try:
+        save = asyncio.run_coroutine_threadsafe(save_signup(), shard)
+        with anyio.fail_after(10):
+            assert await anyio.to_thread.run_sync(partial(store.entered.wait, 5))
+            assert service.pending_signup_count == 1
+            drain = asyncio.create_task(service.drain_signups())
+            try:
+                await asyncio.sleep(0.05)
+                assert not drain.done()
+            finally:
+                store.release.set()
+            await drain
+            result = await asyncio.wrap_future(save)
+        assert result.principal == Principal(subject="erin-1", tenant_id="company")
+        assert service.pending_signup_count == 0
+    finally:
+        store.release.set()
+        shard.call_soon_threadsafe(shard.stop)
+        await anyio.to_thread.run_sync(partial(thread.join, 5))
+        shard.close()
 
 
 @pytest.mark.anyio

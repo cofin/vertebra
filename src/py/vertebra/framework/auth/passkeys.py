@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import inspect
 import logging
+import math
 import re
 import secrets
 import threading
@@ -59,13 +60,16 @@ class PasskeyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     rp_name: str
     origins: tuple[str, ...]
     challenge_ttl_seconds: int = 300
+    signup_drain_timeout_seconds: float = 10.0
 
     def __post_init__(self) -> None:
-        """Reject an invalid relying party or origin before serving ceremonies."""
+        """Reject an invalid relying party, origin, or drain timeout before serving ceremonies."""
         if not self.rp_name.strip() or len(self.rp_id) > 253 or not _RP_ID.fullmatch(self.rp_id):
             raise ValueError("Passkeys require a relying party name and canonical domain")
         if self.challenge_ttl_seconds <= 0 or not self.origins or len(set(self.origins)) != len(self.origins):
             raise ValueError("Passkeys require a positive challenge lifetime and unique origins")
+        if not math.isfinite(self.signup_drain_timeout_seconds) or self.signup_drain_timeout_seconds <= 0:
+            raise ValueError("Passkey signup drain timeout must be a positive number of seconds")
         for origin in self.origins:
             if _ANDROID_ORIGIN.fullmatch(origin):
                 continue
@@ -318,7 +322,8 @@ class MemoryPasskeyStore:
 class PasskeyPlugin(InitPlugin):
     """Init plugin registering PasskeyService in application state and dependency injection.
 
-    The plugin never closes the store. A caller that passes a store with a close method closes it
+    On application shutdown the plugin awaits in-flight signup saves through
+    ``PasskeyService.drain_signups``. The plugin never closes the store. A caller that passes a store with a close method closes it
     after the applications that share it have shut down.
     """
 
@@ -376,6 +381,7 @@ class PasskeyPlugin(InitPlugin):
             self._dependency_key,
             Provider.value(self._service, key=self._dependency_key, scope="app"),
         )
+        app_config.on_shutdown.append(self._service.drain_signups)
         return app_config
 
 
@@ -419,6 +425,8 @@ class PasskeyService:
         self._config = config
         self._store = store
         self._clock = clock
+        self._signup_tasks: set[asyncio.Task[PasskeyCredential]] = set()
+        self._signup_tasks_lock = threading.Lock()
         metrics = import_optional("opentelemetry.metrics")
         self._counter = None
         if metrics is not None:
@@ -436,6 +444,12 @@ class PasskeyService:
     def store(self) -> PasskeyStore:
         """Backing passkey challenge and credential persistence store."""
         return self._store
+
+    @property
+    def pending_signup_count(self) -> int:
+        """Number of signup saves that ``finish_signup`` started and that are still running."""
+        with self._signup_tasks_lock:
+            return len(self._signup_tasks)
 
     @_record_ceremony("registration_options")
     async def begin_registration(
@@ -634,6 +648,34 @@ class PasskeyService:
             raise PasskeyError("Passkey assertion is invalid")
         return Principal(subject=saved.subject, tenant_id=saved.tenant_id)
 
+    async def drain_signups(self) -> None:
+        """Wait for in-flight signup saves, then cancel and log any that outlast the drain timeout.
+
+        ``PasskeyPlugin`` registers this method as an application shutdown hook. Call it from your
+        own shutdown hook when you build ``PasskeyService`` without the plugin. Each save is awaited
+        on the event loop that runs it, so saves started on other loop shards are drained too. A
+        save still running after ``PasskeyConfig.signup_drain_timeout_seconds`` is logged at WARNING
+        and cancelled, which runs ``discard_account`` as for any other failed store write.
+        """
+        with self._signup_tasks_lock:
+            pending = list(self._signup_tasks)
+        if not pending:
+            return
+        timeout = self._config.signup_drain_timeout_seconds
+        current = asyncio.get_running_loop()
+        by_loop: dict[asyncio.AbstractEventLoop, list[asyncio.Task[PasskeyCredential]]] = {}
+        for task in pending:
+            by_loop.setdefault(task.get_loop(), []).append(task)
+        settles: list[Awaitable[None]] = []
+        for loop, tasks in by_loop.items():
+            if loop is current:
+                settles.append(self._settle_signups(tasks, timeout))
+            elif loop.is_running():
+                settles.append(self._settle_signups_on(loop, tasks, timeout))
+            else:
+                self._abandon_signups(tasks, "its event loop is not running")
+        await asyncio.gather(*settles)
+
     async def _persist_signup_to_completion(
         self,
         provisional: PasskeyCredential,
@@ -641,7 +683,13 @@ class PasskeyService:
         discard_account: Callable[[Principal], Awaitable[None] | None] | None,
     ) -> PasskeyCredential:
         """Run signup persistence and compensation to completion, then re-raise any caller cancellation."""
-        task = asyncio.create_task(self._store_or_discard_signup(provisional, principal, discard_account))
+        task = asyncio.create_task(
+            self._store_or_discard_signup(provisional, principal, discard_account),
+            name=f"passkey-signup:{principal.subject}",
+        )
+        with self._signup_tasks_lock:
+            self._signup_tasks.add(task)
+        task.add_done_callback(self._forget_signup_task)
         cancelled: asyncio.CancelledError | None = None
         with CancelScope(shield=True):
             while not task.done():
@@ -675,6 +723,46 @@ class PasskeyService:
                         "Passkey signup account discard failed for subject %r", principal.subject, exc_info=True
                     )
             raise
+
+    def _forget_signup_task(self, task: asyncio.Task[PasskeyCredential]) -> None:
+        """Stop tracking a signup save that finished or was abandoned."""
+        with self._signup_tasks_lock:
+            self._signup_tasks.discard(task)
+
+    async def _settle_signups(self, tasks: list[asyncio.Task[PasskeyCredential]], timeout: float) -> None:
+        """Wait on the owning loop for signup saves, then cancel and log those still running.
+
+        Cancelled saves get a short grace period to run ``discard_account`` before shutdown moves on
+        to close databases and other resources.
+        """
+        _, unfinished = await asyncio.wait(tasks, timeout=timeout)
+        if not unfinished:
+            return
+        for task in unfinished:
+            _logger.warning(
+                "Passkey signup save %s did not finish within %.1f seconds of shutdown and is cancelled",
+                task.get_name(),
+                timeout,
+            )
+            task.cancel()
+            self._forget_signup_task(task)
+        await asyncio.wait(unfinished, timeout=_SIGNUP_DRAIN_GRACE_SECONDS)
+
+    async def _settle_signups_on(
+        self, loop: asyncio.AbstractEventLoop, tasks: list[asyncio.Task[PasskeyCredential]], timeout: float
+    ) -> None:
+        """Settle signup saves on another running loop, bounded by the drain timeout plus a grace period."""
+        future = asyncio.run_coroutine_threadsafe(self._settle_signups(tasks, timeout), loop)
+        try:
+            await asyncio.wait_for(asyncio.wrap_future(future), timeout + 2 * _SIGNUP_DRAIN_GRACE_SECONDS)
+        except TimeoutError:
+            self._abandon_signups(tasks, "its event loop did not respond")
+
+    def _abandon_signups(self, tasks: list[asyncio.Task[PasskeyCredential]], reason: str) -> None:
+        """Log and stop tracking signup saves that this loop cannot await."""
+        for task in tasks:
+            _logger.warning("Passkey signup save %s is not awaited at shutdown because %s", task.get_name(), reason)
+            self._forget_signup_task(task)
 
     async def _store_signup_credential(self, provisional: PasskeyCredential, principal: Principal) -> PasskeyCredential:
         """Validate the created principal, then bind its handle and store its credential in one write."""
@@ -850,6 +938,7 @@ class PasskeyService:
 
 
 _logger = logging.getLogger(__name__)
+_SIGNUP_DRAIN_GRACE_SECONDS = 1.0
 _RP_ID = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _ANDROID_ORIGIN = re.compile(r"android:apk-key-hash:[A-Za-z0-9_-]{43}")
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
