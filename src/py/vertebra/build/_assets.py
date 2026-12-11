@@ -36,9 +36,10 @@ PROTECTED_METADATA_FILENAMES: frozenset[str] = frozenset(
 )
 
 _COMPRESSION_SUFFIXES: tuple[str, ...] = (".zst", ".br", ".gz")
-_WINDOWS_DEVICE_NAMES: frozenset[str] = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"})
-_WINDOWS_NUMBERED_DEVICE_PREFIXES: frozenset[str] = frozenset({"COM", "LPT"})
-_WINDOWS_DEVICE_DIGITS: frozenset[str] = frozenset("123456789\u00b9\u00b2\u00b3")
+_WINDOWS_DEVICE_NAMES: frozenset[str] = frozenset(
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    | {f"{prefix}{digit}" for prefix in ("com", "lpt") for digit in "123456789\u00b9\u00b2\u00b3"}
+)
 _FINGERPRINTED_RE = re.compile(r"-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
 
 
@@ -51,14 +52,6 @@ def escape_html_json(raw_json: str) -> str:
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
-
-
-def _is_windows_device_name(segment: str) -> bool:
-    """Return True when the segment's base name before the first dot is a Windows reserved device name."""
-    base = segment.split(".", 1)[0].rstrip(" ").upper()
-    if base in _WINDOWS_DEVICE_NAMES:
-        return True
-    return len(base) == 4 and base[:3] in _WINDOWS_NUMBERED_DEVICE_PREFIXES and base[3] in _WINDOWS_DEVICE_DIGITS
 
 
 def is_protected_build_metadata_path(path: str) -> bool:
@@ -85,7 +78,7 @@ def is_protected_build_metadata_path(path: str) -> bool:
             or segment in (".", "..")
             or ":" in segment
             or segment.lower() == ".vertebra"
-            or _is_windows_device_name(segment)
+            or segment.split(".", 1)[0].rstrip(" ").lower() in _WINDOWS_DEVICE_NAMES
         ):
             return True
     normalized = cleaned.lower()

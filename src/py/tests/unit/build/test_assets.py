@@ -156,6 +156,7 @@ async def test_python_dev_route_serves_packaged_wasm_as_a_binary_asset(
         ("console.js", False),
         ("com\u2074.js", False),
         ("conin.js", False),
+        ("CON\u0131N$", False),
     ],
 )
 def test_is_protected_build_metadata_path_parity(path: str, expected: bool) -> None:
