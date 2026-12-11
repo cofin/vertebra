@@ -16,7 +16,7 @@ All notable changes to Vertebra are documented on this page.
 - `StaticFilesConfig` / `StaticFilesPlugin` and `SPAConfig` / `SPAPlugin` serve static directories and single-page applications from the Rust static file path, with `AppConfig.static_mounts` and `exclude_prefixes` to keep API prefixes out of the SPA fallback ([#308](https://github.com/cofin/vertebra/issues/308)).
 - `LiveStateRoom` takes `project_snapshot`, `project_delta`, and `viewer_key` to send each viewer its own projection of shared state ([#309](https://github.com/cofin/vertebra/issues/309)).
 - WebMCP confirmation flow in `@vertebra/client`: `confirmationEndpoint`, `confirmationMode`, `csrf`, and `approveConfirmation` complete tool calls that require approval, `MCPCallOptions.meta` passes request metadata, and the browser bundle ships the `./csrf` subpath ([#310](https://github.com/cofin/vertebra/issues/310)).
-- `WASMPluginHost` accepts a custom `epoch_timeout_ms` when `exports_mode=True` ([#311](https://github.com/cofin/vertebra/issues/311)).
+- `WASMPluginHost` modules registered with `exports=` accept and enforce any positive `epoch_timeout_ms`: a Python export that returns after the timeout raises `WASMExecutionError` ([#311](https://github.com/cofin/vertebra/issues/311)).
 - `BuildConfig` takes `title`, `root_id`, and `html_template` to control the generated SPA HTML shell ([#312](https://github.com/cofin/vertebra/issues/312)).
 - `[[tool.vertebra.entries]]` supports a `"worker"` target that bundles dedicated Web Workers ([#313](https://github.com/cofin/vertebra/issues/313)).
 - `BuildConfig.frontend_root` sets one frontend directory for `vtb js` commands, SPA and Tauri builds, type checking, tests, and `vtb doctor` ([#314](https://github.com/cofin/vertebra/issues/314)).
@@ -55,6 +55,7 @@ All notable changes to Vertebra are documented on this page.
 
 - `@vertebra/client` accepts `AbortSignal` and `Request` objects created in another JavaScript realm, such as an iframe or a test environment.
 - Static serving returns `404` for `tauri.conf.json` and paths under `.vertebra/`.
+- Wasmtime guest modules enforce `epoch_timeout_ms` on wasmtime releases that expose `Config.epoch_interruption` as a write-only setting, and concurrent calls on one module each keep their own timeout ([#311](https://github.com/cofin/vertebra/issues/311)).
 
 ## 0.11.0
 

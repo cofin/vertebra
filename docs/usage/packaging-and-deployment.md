@@ -158,3 +158,5 @@ module = WASMModuleConfig(
 )
 host = WASMPluginHost()
 ```
+
+The same policy works in unit tests that register plain Python functions with `host.register_module(module, exports={...})`. A Python export is never interrupted: the timeout is checked when it returns, and an overrun raises `WASMExecutionError`. Options that widen access (`allow_network=True`, `allowed_preopen_dirs`, and `env_vars`) raise `ImproperConfigurationError` for Python exports, and for guest modules when the installed wasmtime cannot enforce them.
