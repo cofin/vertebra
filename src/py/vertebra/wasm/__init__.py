@@ -123,19 +123,29 @@ class _EpochTicker:
 
     The ticker thread starts on the first in-flight call and exits on the first
     tick that finds no call in flight, so idle modules hold no thread.
+
+    ``deadline_ticks`` is ``ceil(epoch_timeout_ms / _EPOCH_TICK_MS) + 1``. The first
+    increment after a call starts can land almost at once, so the extra tick
+    guarantees a call never traps before its own budget, whatever other calls
+    share the engine. The trap lands at most two ticks after the budget.
+
+    Attributes:
+        deadline_ticks: Epoch deadline that each call sets on its own store.
     """
 
-    __slots__ = ("_active", "_engine", "_lock", "_name", "_thread")
+    __slots__ = ("_active", "_engine", "_lock", "_name", "_thread", "deadline_ticks")
 
-    def __init__(self, engine: Any, name: str) -> None:
-        """Bind the ticker to one engine.
+    def __init__(self, engine: Any, name: str, epoch_timeout_ms: int) -> None:
+        """Bind the ticker to one engine and one module's timeout.
 
         Args:
             engine: Wasmtime engine compiled with epoch interruption enabled.
             name: Thread name, ``vertebra-wasm-epoch-<module name>``.
+            epoch_timeout_ms: Per-call wall-clock budget of the module in milliseconds.
         """
         self._engine = engine
         self._name = name
+        self.deadline_ticks = math.ceil(epoch_timeout_ms / _EPOCH_TICK_MS) + 1
         self._lock = threading.Lock()
         self._active = 0
         self._thread: threading.Thread | None = None
@@ -153,18 +163,6 @@ class _EpochTicker:
         """Unregister an in-flight call."""
         with self._lock:
             self._active -= 1
-
-    @staticmethod
-    def deadline_ticks(epoch_timeout_ms: int) -> int:
-        """Return the epoch deadline that never traps before ``epoch_timeout_ms``.
-
-        Args:
-            epoch_timeout_ms: Per-call wall-clock budget in milliseconds.
-
-        Returns:
-            ``ceil(epoch_timeout_ms / _EPOCH_TICK_MS) + 1``.
-        """
-        return math.ceil(epoch_timeout_ms / _EPOCH_TICK_MS) + 1
 
     def _run(self) -> None:
         """Increment the engine epoch every tick until a tick finds no call in flight."""
@@ -232,8 +230,10 @@ class WASMPluginHost:
             msg = f"Failed to compile Wasm module {config.name!r}: {exc}"
             raise WASMExecutionError(msg) from exc
         ticker = (
-            _EpochTicker(engine, f"vertebra-wasm-epoch-{config.name}")
-            if epoch_interruption and hasattr(engine, "increment_epoch")
+            _EpochTicker(engine, f"vertebra-wasm-epoch-{config.name}", config.policy.epoch_timeout_ms)
+            if epoch_interruption
+            and hasattr(engine, "increment_epoch")
+            and _has_runtime_attr(_wasmtime.Store, "set_epoch_deadline")
             else None
         )
         self._modules[config.name] = config
@@ -269,10 +269,8 @@ class WASMPluginHost:
             store = _wasmtime.Store(engine)
             store.set_fuel(cfg.policy.max_fuel)
             store.set_limits(memory_size=cfg.policy.max_memory_bytes)
-            if ticker is not None and hasattr(store, "set_epoch_deadline"):
-                store.set_epoch_deadline(_EpochTicker.deadline_ticks(cfg.policy.epoch_timeout_ms))
-            else:
-                ticker = None
+            if ticker is not None:
+                store.set_epoch_deadline(ticker.deadline_ticks)
 
             linker = None
             if cfg.policy.allowed_preopen_dirs or cfg.policy.env_vars or cfg.policy.allow_network:
@@ -305,56 +303,6 @@ class WASMPluginHost:
         except Exception as exc:
             msg = f"Wasm execution failed in {module_name!r}.{export_name!r}: {exc}"
             raise WASMExecutionError(msg) from exc
-
-    @staticmethod
-    def _invoke_host_export(
-        policy: WASMSandboxPolicy,
-        module_name: str,
-        export_name: str,
-        fn: Callable[..., Any],
-        *args: Any,
-        fuel_cost: int,
-    ) -> Any:
-        """Run a Python host-export callable under the module's fuel and deadline budget.
-
-        The callable is never interrupted. The deadline is checked when it returns,
-        which matches how Wasmtime handles time spent inside host functions.
-
-        Args:
-            policy: Sandbox policy of the registered module.
-            module_name: Registered module name, used in error messages.
-            export_name: Export name, used in error messages.
-            fn: Python callable registered through ``exports``.
-            *args: Positional arguments forwarded to ``fn``.
-            fuel_cost: Declared fuel cost of the call.
-
-        Returns:
-            The callable's return value.
-
-        Raises:
-            WASMExecutionError: If ``fuel_cost`` exceeds ``policy.max_fuel`` or the
-                call runs longer than ``policy.epoch_timeout_ms``.
-        """
-        if fuel_cost > policy.max_fuel:
-            msg = f"Wasm module {module_name!r} exceeded max_fuel budget ({fuel_cost} > {policy.max_fuel})"
-            raise WASMExecutionError(msg)
-        started_ns = time.monotonic_ns()
-        result = fn(*args)
-        elapsed_ns = time.monotonic_ns() - started_ns
-        if elapsed_ns > policy.epoch_timeout_ms * 1_000_000:
-            msg = (
-                f"Wasm module {module_name!r} export {export_name!r} exceeded epoch_timeout_ms "
-                f"({elapsed_ns / 1_000_000:.1f} ms > {policy.epoch_timeout_ms} ms)"
-            )
-            raise WASMExecutionError(msg)
-        return result
-
-    @staticmethod
-    def _resolve_export(exports_map: Any, module_name: str, export_name: str) -> Any:
-        if export_name not in exports_map:
-            msg = f"Export {export_name!r} not found in Wasm module {module_name!r}"
-            raise WASMExecutionError(msg)
-        return exports_map[export_name]
 
     def call_json(
         self,
@@ -452,6 +400,56 @@ class WASMPluginHost:
             fuel_cost=fuel_cost,
         )
         return res
+
+    @staticmethod
+    def _invoke_host_export(
+        policy: WASMSandboxPolicy,
+        module_name: str,
+        export_name: str,
+        fn: Callable[..., Any],
+        *args: Any,
+        fuel_cost: int,
+    ) -> Any:
+        """Run a Python host-export callable under the module's fuel and deadline budget.
+
+        The callable is never interrupted. The deadline is checked when it returns,
+        which matches how Wasmtime handles time spent inside host functions.
+
+        Args:
+            policy: Sandbox policy of the registered module.
+            module_name: Registered module name, used in error messages.
+            export_name: Export name, used in error messages.
+            fn: Python callable registered through ``exports``.
+            *args: Positional arguments forwarded to ``fn``.
+            fuel_cost: Declared fuel cost of the call.
+
+        Returns:
+            The callable's return value.
+
+        Raises:
+            WASMExecutionError: If ``fuel_cost`` exceeds ``policy.max_fuel`` or the
+                call runs longer than ``policy.epoch_timeout_ms``.
+        """
+        if fuel_cost > policy.max_fuel:
+            msg = f"Wasm module {module_name!r} exceeded max_fuel budget ({fuel_cost} > {policy.max_fuel})"
+            raise WASMExecutionError(msg)
+        started_ns = time.monotonic_ns()
+        result = fn(*args)
+        elapsed_ns = time.monotonic_ns() - started_ns
+        if elapsed_ns > policy.epoch_timeout_ms * 1_000_000:
+            msg = (
+                f"Wasm module {module_name!r} export {export_name!r} exceeded epoch_timeout_ms "
+                f"({elapsed_ns / 1_000_000:.1f} ms > {policy.epoch_timeout_ms} ms)"
+            )
+            raise WASMExecutionError(msg)
+        return result
+
+    @staticmethod
+    def _resolve_export(exports_map: Any, module_name: str, export_name: str) -> Any:
+        if export_name not in exports_map:
+            msg = f"Export {export_name!r} not found in Wasm module {module_name!r}"
+            raise WASMExecutionError(msg)
+        return exports_map[export_name]
 
 
 def _has_runtime_attr(target: Any, attr: str, *, instantiate_if_missing: bool = False) -> bool:
