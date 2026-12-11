@@ -3,6 +3,7 @@
 import inspect
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import Any, Final, cast
+from urllib.parse import urlsplit
 
 import msgspec
 
@@ -20,6 +21,14 @@ from vertebra.framework._router import (
     is_servable_websocket_handler,
 )
 from vertebra.framework._websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
+from vertebra.framework.middleware._builtin import (
+    _ip_in_networks,
+    _IpNetwork,
+    _is_valid_forwarded_host,
+    _parse_ip,
+    _parse_trusted_networks,
+    _split_host_and_port,
+)
 from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
 from vertebra.server._realtime import _join_prefix, collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.typing import ImproperConfigurationError
@@ -43,6 +52,8 @@ _CLOSE_INTERNAL: Final = 1011
 _CLOSE_UNAUTHENTICATED: Final = 4401
 _CLOSE_FORBIDDEN: Final = 4403
 _STATUS_FORBIDDEN: Final = 403
+_DEFAULT_PORTS: Final = {"http": "80", "https": "443", "ws": "80", "wss": "443"}
+_SCHEME_FOR_WEBSOCKET: Final = {"ws": "http", "wss": "https"}
 
 
 class NativeWebSocketMatch(msgspec.Struct, frozen=True, gc=False):
@@ -60,6 +71,8 @@ class NativeWebSocketMatch(msgspec.Struct, frozen=True, gc=False):
     """Request path with ``root_path`` removed."""
     raw_path_params: dict[str, str]
     """Path parameters as matched, before type conversion."""
+    trusted_proxies: tuple[_IpNetwork, ...] | None = None
+    """Networks whose forwarded proto and host headers the Origin check honours; ``None`` without proxy config."""
 
 
 class NativeWebSocketRouter:
@@ -70,15 +83,21 @@ class NativeWebSocketRouter:
     each handler, so configuration errors surface before any connection arrives.
     """
 
-    __slots__ = ("_entries",)
+    __slots__ = ("_entries", "_trusted_proxies")
 
-    def __init__(self, entries: tuple["_RouteEntry", ...]) -> None:
+    def __init__(
+        self,
+        entries: tuple["_RouteEntry", ...],
+        trusted_proxies: tuple[_IpNetwork, ...] | None = None,
+    ) -> None:
         """Store pre-sorted route entries.
 
         Args:
             entries: Compiled entries, most specific first.
+            trusted_proxies: Parsed trusted proxy networks of the root application.
         """
         self._entries = entries
+        self._trusted_proxies = trusted_proxies
 
     @classmethod
     def from_app(cls, app: Vertebra) -> "NativeWebSocketRouter":
@@ -123,7 +142,9 @@ class NativeWebSocketRouter:
                 segments = tuple(_parse_full_segments(root_path, bound_route))
                 entries.append(_RouteEntry(segments, bound_route, owner, spec, root_path))
         entries.sort(key=lambda entry: (-entry.static_count, -len(entry.segments)))
-        return cls(tuple(entries))
+        proxy_config = app.proxy_headers_config
+        trusted = _parse_trusted_networks(proxy_config.trusted_hosts) if proxy_config is not None else None
+        return cls(tuple(entries), trusted)
 
     def __bool__(self) -> bool:
         """Return whether the router holds any route."""
@@ -153,6 +174,7 @@ class NativeWebSocketRouter:
                 root_path=entry.root_path,
                 path=stripped or "/",
                 raw_path_params=raw,
+                trusted_proxies=self._trusted_proxies,
             )
         return None
 
@@ -316,6 +338,10 @@ class NativeWebSocketApp:
         }
 
     async def _admit(self, scope: Mapping[str, Any], send: AsgiSend, request: Request) -> bool:
+        options = self._match.route.websocket or _DEFAULT_OPTIONS
+        if options.ws_security is None and not _origin_allowed(scope, request, options, self._match.trusted_proxies):
+            await self._deny(scope, send, _STATUS_FORBIDDEN, None, _CLOSE_FORBIDDEN)
+            return False
         return True
 
     @staticmethod
@@ -343,3 +369,82 @@ def _close_code_for_status(status: int) -> int:
     if status == _STATUS_FORBIDDEN:
         return _CLOSE_FORBIDDEN
     return _CLOSE_POLICY if status < 500 else _CLOSE_INTERNAL
+
+
+def _origin_allowed(
+    scope: Mapping[str, Any],
+    request: Request,
+    options: WebSocketRouteOptions,
+    trusted_proxies: tuple[_IpNetwork, ...] | None,
+) -> bool:
+    """Apply the native route Origin policy to a handshake without ``ws_security``.
+
+    A missing ``Origin`` passes and repeated ``Origin`` headers fail. With
+    ``allowed_origins`` the origin must equal one entry exactly; otherwise its host and
+    port must match the request host, with default ports dropped on both sides.
+    Forwarded proto and host replace the request scheme and host when the peer is a
+    trusted proxy.
+    """
+    origins = request.headers.get_all("origin")
+    if not origins:
+        return True
+    if len(origins) > 1:
+        return False
+    origin = origins[0]
+    if options.allowed_origins is not None:
+        return origin in options.allowed_origins
+    origin_authority = _origin_authority(origin)
+    if origin_authority is None:
+        return False
+    scheme = _SCHEME_FOR_WEBSOCKET.get(str(scope.get("scheme") or "ws"), "http")
+    host = request.headers.get("host")
+    if trusted_proxies is not None and _is_trusted_peer(request.client, trusted_proxies):
+        forwarded_proto = _last_csv_value(request.headers.get_all("x-forwarded-proto"))
+        if forwarded_proto is not None:
+            scheme = _SCHEME_FOR_WEBSOCKET.get(forwarded_proto.lower(), forwarded_proto.lower())
+        for candidate in reversed(_csv_values(request.headers.get_all("x-forwarded-host"))):
+            if _is_valid_forwarded_host(candidate):
+                host = candidate
+                break
+    if host is None:
+        return False
+    host_parts = _split_host_and_port(host)
+    if host_parts is None:
+        return False
+    host_name, host_port = host_parts
+    return origin_authority == _authority(host_name, host_port, scheme)
+
+
+def _origin_authority(origin: str) -> str | None:
+    try:
+        parts = urlsplit(origin)
+        port = parts.port
+    except ValueError:
+        return None
+    hostname = parts.hostname
+    if not parts.scheme or not hostname or parts.path or parts.query or parts.fragment:
+        return None
+    return _authority(hostname, str(port) if port is not None else None, parts.scheme.lower())
+
+
+def _authority(host: str, port: str | None, scheme: str) -> str:
+    normalized = host.lower()
+    if port is None or _DEFAULT_PORTS.get(scheme) == port:
+        return normalized
+    return f"{normalized}:{port}"
+
+
+def _is_trusted_peer(client: tuple[str, int] | None, trusted_proxies: tuple[_IpNetwork, ...]) -> bool:
+    if client is None:
+        return False
+    peer_ip = _parse_ip(client[0])
+    return peer_ip is not None and _ip_in_networks(peer_ip, trusted_proxies)
+
+
+def _csv_values(lines: list[str]) -> list[str]:
+    return [part.strip() for line in lines for part in line.split(",") if part.strip()]
+
+
+def _last_csv_value(lines: list[str]) -> str | None:
+    values = _csv_values(lines)
+    return values[-1] if values else None
