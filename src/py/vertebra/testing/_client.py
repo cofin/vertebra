@@ -25,6 +25,8 @@ from vertebra.framework._exceptions import (
     NotFoundException,
 )
 from vertebra.framework.middleware._builtin import (
+    _PROXY_IDENTITY_HEADERS,
+    _PROXY_UNTRUSTED_ALL,
     _ip_in_networks,
     _parse_ip,
     _parse_trusted_networks,
@@ -418,10 +420,9 @@ class _BaseTestClient:
         )
         _, _, raw_query = path_with_query.partition("?")
         resolved_client = client if client is not None else self._client
-        if native is not None:
-            scheme, merged_headers, resolved_client = self._apply_trusted_proxy_headers(
-                scheme, merged_headers, resolved_client
-            )
+        scheme, merged_headers, resolved_client = self._apply_trusted_proxy_headers(
+            scheme, merged_headers, resolved_client
+        )
         scope = build_websocket_scope(
             scheme=scheme,
             netloc=netloc,
@@ -442,17 +443,23 @@ class _BaseTestClient:
         headers: list[tuple[str, str]],
         client: tuple[str, int] | None,
     ) -> tuple[str, list[tuple[str, str]], tuple[str, int] | None]:
-        """Resolve scheme, ``Host``, and client from trusted proxy headers as the ingress does before an upgrade.
+        """Apply ``proxy_headers_config`` to a WebSocket handshake as the ingress does before an upgrade.
 
-        Native WebSocket routes read the resolved values, so in-process handshakes need the same
-        hop selection the Rust ingress applies (``CompiledProxyHeaders::apply``).
+        The server applies trusted proxy headers (``CompiledProxyHeaders::apply``) to every upgrade
+        before native routes and ASGI or RSGI mounts see it, and HTTP requests get the same rule from
+        ``ProxyHeadersMiddleware``. An untrusted peer loses proxy identity headers, and forwarding
+        headers too when ``strip_untrusted`` is set; a trusted peer's scheme, ``Host``, and client
+        come from the forwarded hop.
         """
         config = self._app.proxy_headers_config
-        if config is None or client is None or config.trusted_proxy_hops == 0:
+        if config is None:
             return scheme, headers, client
         networks = _parse_trusted_networks(config.trusted_hosts)
-        peer_ip = _parse_ip(client[0])
+        peer_ip = _parse_ip(client[0]) if client is not None else None
         if peer_ip is None or not _ip_in_networks(peer_ip, networks):
+            stripped = _PROXY_UNTRUSTED_ALL if config.strip_untrusted else _PROXY_IDENTITY_HEADERS
+            return scheme, [(name, value) for name, value in headers if name.lower() not in stripped], client
+        if config.trusted_proxy_hops == 0:
             return scheme, headers, client
         request = Request.from_parts("GET", "/", headers=headers, tls=scheme == "https", client=client)
         forwarded_client, tls, forwarded_host = resolve_trusted_forwarding(request, networks, config.trusted_proxy_hops)
@@ -613,10 +620,11 @@ class _BaseTestClient:
         matched_mount = self._resolve_mount_override(resolution, request.path)
         if matched_mount is not None:
             mount, stripped_path = matched_mount
-            scheme, netloc = self._request_authority.get(
+            _, netloc = self._request_authority.get(
                 request.request_id,
                 (self._base_scheme, self._base_netloc),
             )
+            scheme = request.scheme
             request.state["_vertebra_mount_matched"] = True
             if mount.protocol == "vertebra":
                 nested_client = self._nested_clients[id(mount)]
