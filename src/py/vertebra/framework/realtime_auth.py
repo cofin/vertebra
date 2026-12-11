@@ -221,7 +221,7 @@ class IngressSink(Protocol):
         ...
 
 
-class _NativeIngressSink:
+class _ServerIngressSink:
     """Sink that writes grants to the ingress store and publishes through the pub/sub broker."""
 
     def put_grant(
@@ -241,7 +241,7 @@ class _NativeIngressSink:
         pubsub_publish(topic, payload)
 
 
-_NATIVE_INGRESS_SINK = _NativeIngressSink()
+_SERVER_INGRESS_SINK = _ServerIngressSink()
 
 
 class RoomSocket(msgspec.Struct, frozen=True, gc=False):
@@ -330,7 +330,7 @@ class LiveStateTicketMount:
         )
         self._max_pending = max_pending
         self._ingress_prefix: str | None = None
-        self._ingress_sink: IngressSink = _NATIVE_INGRESS_SINK
+        self._ingress_sink: IngressSink = _SERVER_INGRESS_SINK
         self._grant_error_logged = False
         self._authenticate = authenticate
         self._socket_authenticate = socket_authenticate
@@ -643,7 +643,7 @@ class LiveStateTicketMount:
             return False
 
     def _bind_ingress_sink(self, sink: IngressSink | None) -> None:
-        self._ingress_sink = sink if sink is not None else _NATIVE_INGRESS_SINK
+        self._ingress_sink = sink if sink is not None else _SERVER_INGRESS_SINK
 
     def _room_topic(self, channel: str) -> str:
         if self._ingress_prefix is None:

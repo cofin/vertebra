@@ -571,7 +571,7 @@ async def test_publish_goes_to_bound_sink_topic(mount: LiveStateTicketMount) -> 
 
 
 @pytest.mark.anyio
-async def test_unbinding_restores_native_sink(monkeypatch: pytest.MonkeyPatch, mount: LiveStateTicketMount) -> None:
+async def test_unbinding_restores_server_sink(monkeypatch: pytest.MonkeyPatch, mount: LiveStateTicketMount) -> None:
     """Unbinding a sink sends grants to the native ingress store again."""
     native = _GrantRecorder(True)
     monkeypatch.setattr(realtime_auth, "realtime_grant_put", native)

@@ -231,7 +231,7 @@ async def test_session_expiry_while_open_closes_1008() -> None:
 
 
 async def test_aclose_sends_1001_and_detaches(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Shutdown closes sockets with 1001, closes them in the worker, and restores the native sink."""
+    """Shutdown closes sockets with 1001, closes them in the worker, and restores the server sink."""
     room = LiveStateRoom("team:document", Document(), project_snapshot=lambda snapshot, _principal: snapshot)
     harness, mount = _harness(Clock(), Policy(room))
     session = await _connect(mount, harness)

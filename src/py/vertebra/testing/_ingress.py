@@ -95,7 +95,7 @@ class IngressRealtimeHarness:
 
         Root-prefixed mounts keep their ASGI path, as on the Vertebra server. The harness reads
         time from the first mount's clock. Opening is all or nothing: when attaching any
-        mount fails, every mount is detached and gets its native sink back before the error
+        mount fails, every mount is detached and gets its server sink back before the error
         propagates.
 
         Args:
@@ -199,7 +199,7 @@ class IngressRealtimeHarness:
         return closed
 
     async def aclose(self) -> None:
-        """Close every open socket with ``1001``, then detach the mounts and restore their native sinks.
+        """Close every open socket with ``1001``, then detach the mounts and restore their server sinks.
 
         A socket whose queue is full closes after the test reads its queued frames; shutdown does not wait for it.
         """
