@@ -44,6 +44,10 @@ def test_order_endpoint() -> None:
         assert missing.status_code == 404
 ```
 
+One app can serve several clients in turn, and a client can be entered again
+after it exits: each entry starts a new lifespan with fresh app-scoped
+dependencies.
+
 ## Asynchronous Testing with AsyncTestClient
 
 Use `AsyncTestClient` (or `create_async_test_client`) inside `pytest` async
@@ -567,8 +571,11 @@ async def authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
     )
 
 
-async def resolve_room(context: SecurityContext, topic: str) -> LiveStateRoom | None:
-    if context.principal and context.principal.tenant_id == "team" and topic == "doc":
+async def resolve_room(
+    context: SecurityContext, topic: str
+) -> LiveStateRoom | None:
+    principal = context.principal
+    if principal and principal.tenant_id == "team" and topic == "doc":
         return room
     return None
 

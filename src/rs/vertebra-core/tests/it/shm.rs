@@ -275,6 +275,55 @@ fn open_or_create_named_multi_thread_single_creator_and_cleanup_hooks() {
     assert!(!std::path::Path::new(&format!("/dev/shm{sig_name}")).exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn deferred_signal_cleanup_keeps_process_running_and_segments_linked() {
+    use std::io::{BufRead, Write};
+
+    if let Ok(name) = std::env::var("VTB_SHM_DEFER_CHILD") {
+        let region = ShmRegion::create_named(&name, 4096).expect("child create_named");
+        vertebra_core::cleanup::install_signal_cleanup().expect("install_signal_cleanup");
+        vertebra_core::cleanup::defer_signal_cleanup();
+        std::mem::forget(region);
+        println!("READY");
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .expect("read release line");
+        return;
+    }
+
+    let name = crate::unique_shm_name("/vtb-defer");
+    let mut child = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .env("VTB_SHM_DEFER_CHILD", &name)
+        .arg("--exact")
+        .arg("shm::deferred_signal_cleanup_keeps_process_running_and_segments_linked")
+        .arg("--nocapture")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn deferred child");
+    let mut reader = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut line = String::new();
+    while !line.contains("READY") {
+        line.clear();
+        assert!(
+            reader.read_line(&mut line).expect("read child line") > 0,
+            "deferred child exited before READY"
+        );
+    }
+    let child_pid = child.id() as libc::pid_t;
+    // SAFETY: `child_pid` is our live child process spawned above.
+    assert_eq!(unsafe { libc::kill(child_pid, libc::SIGTERM) }, 0);
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    stdin.write_all(b"release\n").expect("release child");
+    drop(stdin);
+
+    assert!(child.wait().expect("wait deferred child").success());
+    assert!(ShmRegion::open_named(&name, 4096).is_ok());
+    drop(ShmRegion::create_named(&name, 4096).expect("reclaim dead owner segment"));
+}
+
 #[test]
 fn region_size_is_page_aligned() {
     // Request 1 byte; should get at least a page back.

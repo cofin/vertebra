@@ -636,6 +636,16 @@ class DIContext:
             return await result
         return result
 
+    def reopen(self) -> None:
+        """Reopen a closed root context so it can serve another lifecycle.
+
+        Closing already ran every teardown and dropped every cached instance, while seeds
+        stay bound, so resolutions after `reopen()` build fresh instances. An open context
+        is left unchanged. Child contexts get a new `DIContext` per scope instead.
+        """
+        with self._ensure_lock():
+            self._closed = False
+
     def close(self, exc: BaseException | None = None) -> None:
         """Close this context synchronously and unwind entered sync generators in LIFO order."""
         self._close_sync(exc)

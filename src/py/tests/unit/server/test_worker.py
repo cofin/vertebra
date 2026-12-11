@@ -4,6 +4,7 @@ import asyncio
 import gc
 import os
 import runpy
+import signal
 import struct
 import sys
 import threading
@@ -18,6 +19,7 @@ from tests.unit.server._server_doubles import _make_request
 from vertebra._vertebra import Request, Response
 from vertebra.framework._app import Vertebra
 from vertebra.framework._router import get, handler_id
+from vertebra.framework.di import Provider
 from vertebra.server import _responses, worker
 from vertebra.server import worker as server_worker_module
 from vertebra.server._asgi._ws_bridge import OP_OPEN, OUT_TEXT, AsgiWebSocketRequest
@@ -1194,3 +1196,191 @@ def test_mixed_batch_with_single_root_asgi_skips_fast_path(monkeypatch: pytest.M
     assert websocket_ops == [2]
     assert fast_path_calls == []
     assert seen_paths == ["/page"]
+
+
+class _EventZPages(ZPagesRegistry):
+    """Z-pages registry recording when a worker reports ready."""
+
+    def __init__(self, events: list[str]) -> None:
+        super().__init__()
+        self._events = events
+
+    def register_worker(self, name: str, lame_duck: Any, *, worker_id: int | None = None, state: str = "ready") -> None:
+        if state == "ready":
+            self._events.append(state)
+        super().register_worker(name, lame_duck, worker_id=worker_id, state=state)
+
+
+def _build_lifecycle_app(events: list[str], *, fail: str | None = None) -> Vertebra:
+    """Build a root app with an app-scoped generator and a nested ``Vertebra`` mount, both recording hooks.
+
+    Args:
+        events: Receives ``root:*``, ``sub:*``, and ``di:*`` lifecycle events.
+        fail: ``"root"`` or ``"sub"`` makes that app's startup hook raise.
+
+    Returns:
+        The root application.
+    """
+
+    def app_resource() -> Iterator[str]:
+        events.append("di:enter")
+        try:
+            yield "resource"
+        finally:
+            events.append("di:exit")
+
+    root = Vertebra(dependencies={"resource": Provider(app_resource, scope="app")})
+    sub = Vertebra()
+
+    def hooks(app: Vertebra, label: str) -> None:
+        def on_start() -> None:
+            events.append(f"{label}:startup")
+            if fail == label:
+                msg = f"{label} startup failed"
+                raise RuntimeError(msg)
+            if app is root:
+                assert root.dependency_context is not None
+                root.dependency_context.solve_sync("resource")
+
+        app.on_startup(on_start)
+        app.on_shutdown(lambda: events.append(f"{label}:shutdown"))
+
+    hooks(root, "root")
+    hooks(sub, "sub")
+    root.mount("/sub", sub)
+    return root
+
+
+def test_worker_runs_native_app_and_nested_mount_lifespans_around_serving(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Root and nested ``Vertebra`` startups run before ready and their shutdowns run on drain in reverse order."""
+    events: list[str] = []
+    stop_event = threading.Event()
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        events.append("serving")
+        stop_event.set()
+        return []
+
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "get_batch", fake_get_batch)
+
+    app = _build_lifecycle_app(events)
+    Worker(app, stop_event=stop_event, batch_timeout_ms=10, zpages=_EventZPages(events)).run()
+
+    assert events == [
+        "root:startup",
+        "di:enter",
+        "sub:startup",
+        "ready",
+        "serving",
+        "sub:shutdown",
+        "root:shutdown",
+        "di:exit",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fail", "prefix", "expected"),
+    [
+        ("root", "/", ["root:startup"]),
+        ("sub", "/sub", ["root:startup", "di:enter", "sub:startup", "root:shutdown", "di:exit"]),
+    ],
+)
+def test_worker_native_app_startup_failure_raises_and_unwinds(
+    monkeypatch: pytest.MonkeyPatch,
+    fail: str,
+    prefix: str,
+    expected: list[str],
+) -> None:
+    """A failing ``Vertebra`` startup raises ``WorkerStartupError`` after unwinding lifespans already started."""
+    events: list[str] = []
+    stop_event = threading.Event()
+    stop_event.set()
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "get_batch", lambda _timeout: [])
+
+    app = _build_lifecycle_app(events, fail=fail)
+    with pytest.raises(WorkerStartupError) as exc_info:
+        Worker(app, stop_event=stop_event, zpages=_EventZPages(events)).run()
+
+    assert (exc_info.value.prefix, exc_info.value.phase) == (prefix, "lifespan")
+    assert events == expected
+
+
+def test_worker_threads_sharing_one_app_start_and_stop_it_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Worker threads sharing one ``Vertebra`` app start it once and stop it once, even after the starter exits."""
+    events: list[str] = []
+    stop_event = threading.Event()
+    both_serving = threading.Barrier(2)
+    starter_done = threading.Event()
+    starter: list[int] = []
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        if threading.get_ident() in starter:
+            both_serving.wait(timeout=5.0)
+            stop_event.set()
+        elif not starter_done.is_set():
+            both_serving.wait(timeout=5.0)
+            starter_done.wait(timeout=5.0)
+        return []
+
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "get_batch", fake_get_batch)
+
+    app = Vertebra()
+
+    def on_start() -> None:
+        starter.append(threading.get_ident())
+        events.append("startup")
+
+    app.on_startup(on_start)
+    app.on_shutdown(lambda: events.append("shutdown"))
+
+    def run_one(index: int) -> None:
+        try:
+            Worker(
+                {},
+                app_obj=app,
+                stop_event=stop_event,
+                batch_timeout_ms=10,
+                loop_pool_name=f"lifecycle-{index}",
+            ).run()
+        finally:
+            if threading.get_ident() in starter:
+                starter_done.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for future in [pool.submit(run_one, index) for index in range(2)]:
+            future.result(timeout=10.0)
+
+    assert events == ["startup", "shutdown"]
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_worker_main_drains_and_runs_shutdown_hooks_on_signal(monkeypatch: pytest.MonkeyPatch, signum: int) -> None:
+    """A shared-memory worker process stops on ``SIGTERM`` or ``SIGINT``, runs shutdown hooks, and restores handlers."""
+    events: list[str] = []
+    app = Vertebra()
+    app.on_startup(lambda: events.append("startup"))
+    app.on_shutdown(lambda: events.append("shutdown"))
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        if "serving" not in events:
+            events.append("serving")
+            os.kill(os.getpid(), signum)
+        return []
+
+    monkeypatch.setattr(worker_module, "import_app", lambda _app_path: app)
+    monkeypatch.setattr(server_worker_module, "init_transport", lambda **_kwargs: None)
+    monkeypatch.setattr(server_worker_module, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(server_worker_module, "get_batch", fake_get_batch)
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "0")
+    monkeypatch.delenv("VERTEBRA_SERVER_ACTIVE")
+    monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
+    monkeypatch.setenv("VERTEBRA_APP", "fake.module:app")
+    previous_handler = signal.getsignal(signum)
+
+    worker_module.main()
+
+    assert events == ["startup", "serving", "shutdown"]
+    assert signal.getsignal(signum) is previous_handler

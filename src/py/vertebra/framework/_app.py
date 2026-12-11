@@ -1376,7 +1376,9 @@ class Vertebra:
         return fn
 
     async def startup(self) -> None:
-        """Execute all registered startup hooks sequentially and initialize database pools."""
+        """Reopen app-scoped DI after a previous shutdown, initialize database pools, and run startup hooks."""
+        if self._dependency_context is not None:
+            self._dependency_context.reopen()
         for db in self._databases:
             create_pool_fn = getattr(db, "_create_pool", None) or getattr(db, "create_pool", None)
             if callable(create_pool_fn):

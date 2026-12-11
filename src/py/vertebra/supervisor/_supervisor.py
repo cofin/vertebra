@@ -13,6 +13,7 @@ import sysconfig
 import threading
 from collections.abc import MutableMapping
 from pathlib import Path
+from typing import Any
 
 import msgspec
 
@@ -228,16 +229,34 @@ def run_supervisor(
         with contextlib.suppress(Exception):
             render_shutdown()
 
-        try:
-            return proc.wait(timeout=resolved_shutdown_ms / 1000)
-        except subprocess.TimeoutExpired:
-            logger.warning("Server did not exit after timeout, sending SIGTERM")
-            proc.send_signal(signal.SIGTERM)
-            return proc.wait(timeout=5)
+        return _wait_or_force_stop(proc, resolved_shutdown_ms / 1000)
     finally:
         if installed_sigterm and prev_sigterm is not None:
             with contextlib.suppress(OSError, ValueError):
                 signal.signal(signal.SIGTERM, prev_sigterm)
+
+
+def _wait_or_force_stop(proc: subprocess.Popen[Any], timeout_s: float, *, force_timeout_s: float = 5.0) -> int:
+    """Wait ``timeout_s`` for the server to drain, then make it exit.
+
+    A draining server ignores further ``SIGTERM`` signals, so on POSIX the follow-up is ``SIGINT``,
+    which makes it exit without draining. ``SIGKILL`` follows if it is still running
+    ``force_timeout_s`` later.
+
+    Returns:
+        The server's exit code.
+    """
+    try:
+        return proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        logger.warning("Server did not exit after timeout, stopping it without draining")
+        proc.send_signal(signal.SIGINT if os.name == "posix" else signal.SIGTERM)
+    try:
+        return proc.wait(timeout=force_timeout_s)
+    except subprocess.TimeoutExpired:
+        logger.warning("Server still running, killing it")
+        proc.kill()
+        return proc.wait()
 
 
 def find_repo_root(start: Path) -> Path | None:
@@ -344,11 +363,6 @@ def _run_with_tui(
         with contextlib.suppress(Exception):
             render_shutdown()
 
-        try:
-            exit_code = proc.wait(timeout=shutdown_timeout_ms / 1000)
-        except subprocess.TimeoutExpired:
-            logger.warning("Server did not exit after timeout, sending SIGTERM")
-            proc.send_signal(signal.SIGTERM)
-            exit_code = proc.wait(timeout=5)
+        exit_code = _wait_or_force_stop(proc, shutdown_timeout_ms / 1000)
 
     return exit_code
