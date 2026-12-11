@@ -9,9 +9,9 @@ OAuth 2.1 / OIDC ceremonies (`OAuthPlugin`) with encrypted provider token
 vaults (`OAuthAccountService`), single-use WebSocket connect tokens
 (`WebSocketConnectTokenService`), and Apple / Android well-known association
 manifests (`AppAssociationsPlugin`). `OAuthPlugin` closes its HTTP client on
-`Vertebra.shutdown()`. `PasskeyPlugin` leaves the passkey store open, so close
-a store that holds connections after the applications that share it have shut
-down. See [DI, Security & OpenAPI](framework-features.md) for layered `auth=`
+`Vertebra.shutdown()`. `PasskeyPlugin` waits for in-flight passkey signup saves
+on `Vertebra.shutdown()` and leaves the passkey store open, so close a store
+that holds connections after the applications that share it have shut down. See [DI, Security & OpenAPI](framework-features.md) for layered `auth=`
 policies, DI-in-Guards, CSRF, security headers, and rate limiting.
 
 Install the optional extras needed for WebAuthn and OIDC signature verification:
@@ -439,9 +439,15 @@ async def finish_signup(
   object or through a context variable. State keyed on the current task,
   such as `async_scoped_session(scopefunc=asyncio.current_task)`, resolves to a
   different session inside that task.
-- A server shutdown that cancels every task can still interrupt the store
-  write. A single transaction covering the account and passkey rows is the
-  reliable pattern.
+- On `Vertebra.shutdown()`, `PasskeyPlugin` calls `PasskeyService.drain_signups()`,
+  which waits for signup saves that are still running, including saves on other
+  event-loop shards. A save still running after
+  `PasskeyConfig(signup_drain_timeout_seconds=...)` (10 seconds by default) is
+  logged at WARNING and cancelled, which runs `discard_account`. Call
+  `drain_signups()` from your own shutdown hook when you build `PasskeyService`
+  without the plugin.
+- A cancelled save still depends on the store's atomicity, so a single
+  transaction covering the account and passkey rows is the reliable pattern.
 - Rate-limit both routes with `OperationRateLimitGuard.check`. Check
   `REGISTRATION` before `begin_signup` and `PASSKEY_REGISTER_VERIFY` before
   `finish_signup`.

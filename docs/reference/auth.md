@@ -228,6 +228,8 @@ Authentication, layered policies, authorization guards, first-party sessions, ro
         - finish_signup
         - begin_authentication
         - finish_authentication
+        - drain_signups
+        - pending_signup_count
 
 ## OAuth 2.1 & OpenID Connect
 
