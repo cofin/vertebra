@@ -922,8 +922,12 @@ def test_vtb_security_routes_cli_table_json_and_excluded_guards_warning(monkeypa
     def legacy_excluded() -> dict[str, bool]:
         return {"ok": True}
 
+    @post("/token-refresh", auth=public(), opt={"csrf_required": True, "csrf_exempt_cookieless": True})
+    def token_refresh() -> dict[str, bool]:
+        return {"ok": True}
+
     demo_app = Vertebra(
-        route_handlers=[public_csrf, create_item, healthz, legacy_excluded],
+        route_handlers=[public_csrf, create_item, healthz, legacy_excluded, token_refresh],
         plugins=[
             SecurityPlugin(
                 SecurityConfig(
@@ -948,13 +952,14 @@ def test_vtb_security_routes_cli_table_json_and_excluded_guards_warning(monkeypa
     assert "/public-csrf" in table_result.output
     assert "issue-cookie" in table_result.output
     assert "required (header-exempt)" in table_result.output
+    assert "required (cookieless-exempt)" in table_result.output
     assert "1 inherited (still denied)" in table_result.output
     assert "Warning: 1 excluded route carries inherited guards" in table_result.output
 
     json_result = runner.invoke(cli, ["security", "routes", "--app", "_vtb_sec_cli_test_app:app", "--json"])
     assert json_result.exit_code == 0, json_result.output
     payload = json.loads(json_result.output)
-    assert payload["total"] == 4
+    assert payload["total"] == 5
     assert payload["excluded"] == 2
     assert payload["excluded_with_guards"] == 1
     by_path = {entry["path"]: entry for entry in payload["routes"]}
@@ -963,6 +968,8 @@ def test_vtb_security_routes_cli_table_json_and_excluded_guards_warning(monkeypa
     assert by_path["/items"]["policy"] == "required"
     assert by_path["/items"]["csrf"] == "required (header-exempt)"
     assert by_path["/legacy-excluded"]["excluded_with_guards"] is True
+    assert by_path["/token-refresh"]["policy"] == "public"
+    assert by_path["/token-refresh"]["csrf"] == "required (cookieless-exempt)"
 
     env_result = runner.invoke(
         cli,

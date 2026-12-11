@@ -14,6 +14,7 @@ from vertebra import NotFoundException, Vertebra, get, post
 from vertebra._vertebra import Request, Response
 from vertebra.build._assets import AssetManifest, EarlyHintsSpec, ManifestEntry
 from vertebra.framework.middleware import NextHandler
+from vertebra.framework.problem_details import PROBLEM_DETAILS_MEDIA_TYPE, ProblemDetailsConfig, ProblemDetailsPlugin
 from vertebra.framework.static import SPAConfig, SPAPlugin, StaticFilesConfig, StaticFilesPlugin
 from vertebra.testing import AsyncTestClient, SyncTestClient
 
@@ -256,6 +257,8 @@ def test_static_precompressed_sidecar_negotiation_and_q_values(
         "/static/%2evertebra/importmap.json",
         "/static/../secret.txt",
         "/static/sub\\secret.txt",
+        "/static/CON",
+        "/static/COM%C2%B9.js",
     ],
 )
 def test_static_fail_closed_protected_metadata_and_traversal(tmp_path: Path, blocked_url: str) -> None:
@@ -272,6 +275,8 @@ def test_static_fail_closed_protected_metadata_and_traversal(tmp_path: Path, blo
     (static_dir / "tauri.conf.json").write_bytes(b"{}")
     (static_dir / ".vertebra" / "importmap.json").write_bytes(b"{}")
     (static_dir / ".vertebra" / "any.txt").write_bytes(b"internal")
+    (static_dir / "CON").write_bytes(b"device")
+    (static_dir / "COM\u00b9.js").write_bytes(b"device")
 
     app = Vertebra(
         plugins=[
@@ -287,6 +292,130 @@ def test_static_fail_closed_protected_metadata_and_traversal(tmp_path: Path, blo
     with SyncTestClient(app) as client:
         resp = client.get(blocked_url)
     assert resp.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_static_blocked_path_renders_problem_details(tmp_path: Path) -> None:
+    """Verify a blocked static path raises through the exception policy and renders RFC 9457 Problem Details."""
+    (tmp_path / ".litestar.json").write_bytes(b'{"secret": true}')
+
+    app = Vertebra(
+        plugins=[
+            StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(tmp_path,))),
+            ProblemDetailsPlugin(ProblemDetailsConfig(enable_for_all_http_exceptions=True)),
+        ]
+    )
+
+    async with AsyncTestClient(app) as client:
+        resp = await client.get("/static/.litestar.json")
+
+    assert resp.status_code == 404
+    assert resp.headers["content-type"].startswith(PROBLEM_DETAILS_MEDIA_TYPE)
+    assert resp.json()["status"] == 404
+
+
+def test_static_blocked_path_matches_unmatched_route(tmp_path: Path) -> None:
+    """Verify a blocked static path returns the same 404 status, content type, and body as an unmatched route."""
+    (tmp_path / "tauri.conf.json").write_bytes(b'{"secret": true}')
+
+    app = Vertebra(plugins=[StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(tmp_path,)))])
+
+    with SyncTestClient(app) as client:
+        blocked = client.get("/static/tauri.conf.json")
+        unmatched = client.get("/no-such-route")
+
+    assert blocked.status_code == unmatched.status_code == 404
+    assert blocked.headers["content-type"] == unmatched.headers["content-type"]
+    assert blocked.content == unmatched.content
+
+
+def test_static_blocked_path_does_not_reach_catch_all_route(tmp_path: Path) -> None:
+    """Verify a blocked static path raises 404 before routing instead of falling through to a user catch-all."""
+    (tmp_path / "CON").write_bytes(b"device")
+    handled: list[str] = []
+
+    @get("/static/{rest:path}")
+    def catch_all(rest: str) -> dict[str, str]:
+        handled.append(rest)
+        return {"caught": rest}
+
+    app = Vertebra(
+        route_handlers=[catch_all],
+        plugins=[StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(tmp_path,)))],
+    )
+
+    with SyncTestClient(app) as client:
+        blocked = client.get("/static/CON")
+        assert blocked.status_code == 404
+        assert handled == []
+
+        missing = client.get("/static/missing.txt")
+        assert missing.status_code == 200
+        assert missing.json() == {"caught": "missing.txt"}
+
+
+def test_static_direct_sidecar_request_is_octet_stream_without_encoding(tmp_path: Path) -> None:
+    """Verify a directly requested sidecar is served as opaque bytes without Content-Encoding."""
+    (tmp_path / "app.js").write_bytes(b"console.log('raw');")
+    (tmp_path / "app.js.br").write_bytes(b"br-payload")
+
+    app = Vertebra(plugins=[StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(tmp_path,)))])
+
+    with SyncTestClient(app) as client:
+        direct = client.get("/static/app.js.br", headers={"Accept-Encoding": "br"})
+
+    assert direct.status_code == 200
+    assert direct.headers["content-type"] == "application/octet-stream"
+    assert "content-encoding" not in direct.headers
+    assert direct.content == b"br-payload"
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected_type"),
+    [
+        ("index.html", "text/html; charset=utf-8"),
+        ("page.htm", "text/html; charset=utf-8"),
+        ("app.js", "application/javascript"),
+        ("module.mjs", "application/javascript"),
+        ("style.css", "text/css"),
+        ("data.json", "application/json"),
+        ("app.js.map", "application/json"),
+        ("site.webmanifest", "application/manifest+json"),
+        ("module.wasm", "application/wasm"),
+        ("robots.txt", "text/plain; charset=utf-8"),
+        ("sitemap.xml", "application/xml"),
+        ("logo.svg", "image/svg+xml"),
+        ("image.png", "image/png"),
+        ("photo.jpg", "image/jpeg"),
+        ("photo.jpeg", "image/jpeg"),
+        ("anim.gif", "image/gif"),
+        ("image.webp", "image/webp"),
+        ("image.avif", "image/avif"),
+        ("favicon.ico", "image/x-icon"),
+        ("font.woff2", "font/woff2"),
+        ("font.woff", "font/woff"),
+        ("font.ttf", "font/ttf"),
+        ("font.otf", "font/otf"),
+        ("clip.mp4", "video/mp4"),
+        ("clip.webm", "video/webm"),
+        ("track.mp3", "audio/mpeg"),
+        ("doc.pdf", "application/pdf"),
+        ("APP.JS", "application/javascript"),
+        ("blob.xyz", "application/octet-stream"),
+        ("archive.zst", "application/octet-stream"),
+    ],
+)
+def test_static_extension_table_content_types(tmp_path: Path, filename: str, expected_type: str) -> None:
+    """Verify static Content-Type comes from the explicit case-insensitive extension table."""
+    (tmp_path / filename).write_bytes(b"payload")
+
+    app = Vertebra(plugins=[StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(tmp_path,)))])
+
+    with SyncTestClient(app) as client:
+        resp = client.get(f"/static/{filename}")
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == expected_type
 
 
 def test_static_symlink_escape_blocked_by_default_and_allowed_when_enabled(tmp_path: Path) -> None:
@@ -650,6 +779,27 @@ def test_spa_missing_disk_index_file_returns_404(tmp_path: Path) -> None:
     with SyncTestClient(app) as client:
         assert client.get("/").status_code == 404
         assert client.get("/dashboard", headers={"Accept": "text/html"}).status_code == 404
+
+
+@pytest.mark.anyio
+async def test_spa_excluded_prefix_renders_problem_details(tmp_path: Path) -> None:
+    """Verify an excluded SPA prefix keeps an unknown HTML navigation as the app's Problem Details 404."""
+    (tmp_path / "index.html").write_bytes(b"<html>disk-spa-shell</html>")
+
+    app = Vertebra(
+        plugins=[
+            SPAPlugin(SPAConfig(directory=tmp_path, exclude_prefixes=("/api",))),
+            ProblemDetailsPlugin(ProblemDetailsConfig(enable_for_all_http_exceptions=True)),
+        ]
+    )
+
+    async with AsyncTestClient(app) as client:
+        resp = await client.get("/api/missing", headers={"Accept": "text/html"})
+
+    assert resp.status_code == 404
+    assert resp.headers["content-type"].startswith(PROBLEM_DETAILS_MEDIA_TYPE)
+    assert resp.json()["status"] == 404
+    assert b"disk-spa-shell" not in resp.content
 
 
 def test_spa_non_root_mount_prefix_boundary(tmp_path: Path) -> None:

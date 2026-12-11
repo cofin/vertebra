@@ -19,6 +19,7 @@ __all__ = (
     "RouterTable",
     "convert_path_params",
     "make_handler_id",
+    "normalize_path",
     "normalize_path_for_matchit",
     "parse_path_param",
     "parse_timedelta",
@@ -51,6 +52,17 @@ def parse_timedelta(raw: str) -> timedelta:
 def parse_path_param(raw: str) -> str:
     """Normalize a greedy path parameter by stripping any leading slash."""
     return raw.lstrip("/")
+
+
+def normalize_path(path: str, *, preserve_trailing_slash: bool = False) -> str:
+    """Normalize a route path to start with '/'."""
+    if not path:
+        return "/"
+    if not path.startswith("/"):
+        return f"/{path}"
+    if len(path) > 1 and path.endswith("/") and not preserve_trailing_slash:
+        return path.rstrip("/")
+    return path
 
 
 def make_handler_id(method: str, path: str, name: str | None = None) -> int:

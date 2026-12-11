@@ -11,15 +11,21 @@ import {
   MCP_CONFIRMATION_TOKEN_META_KEY,
   mcpTaskDelay,
 } from "../../src/agent/mcp_protocol";
-import type {
-  WebMCPConfirmationApprover,
-  WebMCPConfirmationDecisionContext,
-  WebMCPConfirmationHandler,
-  WebMCPConfirmationMode,
-  WebMCPConfirmationRequest,
+import {
+  type WebMCPConfirmationApprover,
+  type WebMCPConfirmationDecisionContext,
+  WebMCPConfirmationDeclinedError,
+  type WebMCPConfirmationHandler,
+  type WebMCPConfirmationMode,
+  type WebMCPConfirmationRequest,
 } from "../../src/index";
-import { type BrowserModelContextTool, registerWebMCPTools } from "../../src/webmcp";
-import { eventStreamResponse, utf8 } from "./helpers";
+import {
+  type BrowserModelContextTool,
+  type RegisterWebMCPOptions,
+  registerWebMCPTools,
+  type WebMCPManifest,
+} from "../../src/webmcp";
+import { decisionRequests, eventStreamResponse, type RecordedRequest, toolCallRequests, utf8 } from "./helpers";
 
 function createSyntheticAbortController(): {
   signal: AbortSignal;
@@ -88,6 +94,102 @@ function createSyntheticAbortController(): {
     },
     activeListeners: () => listeners,
   };
+}
+
+function confirmationChallengeFetch(
+  token: string,
+  recorded: RecordedRequest[],
+  options: { readonly manifest?: WebMCPManifest; readonly failDecision?: boolean } = {},
+): typeof fetch {
+  let toolCalls = 0;
+  return async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const body = String(init?.body ?? "");
+    recorded.push({ url, method: init?.method ?? "GET", headers: new Headers(init?.headers), body });
+    if (options.manifest !== undefined && url.endsWith("/.well-known/webmcp.json")) {
+      return Response.json(options.manifest);
+    }
+    const payload = JSON.parse(body || "{}") as { id?: unknown; method?: string };
+    if (payload.method !== "tools/call") {
+      if (options.failDecision === true) {
+        throw new TypeError("decision endpoint unreachable");
+      }
+      return Response.json({ status: "ok" });
+    }
+    toolCalls += 1;
+    if (toolCalls === 1) {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: payload.id,
+        error: { code: MCP_CONFIRMATION_REQUIRED_CODE, message: "Confirm it", data: { confirmationToken: token } },
+      });
+    }
+    return Response.json({ jsonrpc: "2.0", id: payload.id, result: { ok: true } });
+  };
+}
+
+async function withPageGlobals<T>(
+  globals: { readonly location?: { href: string; origin: string }; readonly csrfToken?: string },
+  run: () => Promise<T>,
+): Promise<T> {
+  const g = globalThis as Record<string, unknown>;
+  const prevLocation = g.location;
+  const prevCsrf = g.__VERTEBRA_CSRF_TOKEN__;
+  if (globals.location === undefined) delete g.location;
+  else g.location = globals.location;
+  if (globals.csrfToken === undefined) delete g.__VERTEBRA_CSRF_TOKEN__;
+  else g.__VERTEBRA_CSRF_TOKEN__ = globals.csrfToken;
+  try {
+    return await run();
+  } finally {
+    if (prevLocation === undefined) delete g.location;
+    else g.location = prevLocation;
+    if (prevCsrf === undefined) delete g.__VERTEBRA_CSRF_TOKEN__;
+    else g.__VERTEBRA_CSRF_TOKEN__ = prevCsrf;
+  }
+}
+
+const APP_PAGE = { href: "https://app.example.com/chat", origin: "https://app.example.com" };
+const FILE_PAGE = { href: "file:///app/index.html", origin: "null" };
+
+async function executeWithSplitOriginManifest(
+  advertised: string,
+): Promise<{ outcome: unknown; recorded: RecordedRequest[] }> {
+  const recorded: RecordedRequest[] = [];
+  const handle = await registerWebMCPTools({
+    manifestUrl: "https://api.example.com/.well-known/webmcp.json",
+    modelContext: null,
+    onConfirm: () => true,
+    fetchImpl: confirmationChallengeFetch("tok-split", recorded, {
+      manifest: {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "https://mcp.example.com/mcp",
+        confirmationEndpoint: advertised,
+        tools: [{ name: "purge", description: "Purges cache", inputSchema: { type: "object" } }],
+      },
+    }),
+  });
+  const outcome = await handle.tools[0]?.execute({}).catch((caught: unknown) => caught);
+  handle.dispose();
+  return { outcome, recorded };
+}
+
+async function executeWithInlineManifest(
+  advertised: string,
+): Promise<{ outcome: unknown; recorded: RecordedRequest[] }> {
+  const recorded: RecordedRequest[] = [];
+  const handle = await registerWebMCPTools(
+    {
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      mcpEndpoint: "/mcp",
+      confirmationEndpoint: advertised,
+      tools: [{ name: "deploy", description: "Deploys", inputSchema: { type: "object" } }],
+    },
+    { modelContext: null, onConfirm: () => true, fetchImpl: confirmationChallengeFetch("tok-file", recorded) },
+  );
+  const outcome = await handle.tools[0]?.execute({}).catch((caught: unknown) => caught);
+  handle.dispose();
+  return { outcome, recorded };
 }
 
 function countedHeaderSchema(): { schema: Record<string, unknown>; walks: () => number } {
@@ -891,6 +993,45 @@ describe("MCPClient _meta forwarding and cross-realm AbortSignal handling", () =
   it("exports confirmation protocol constants", () => {
     expect(MCP_CONFIRMATION_REQUIRED_CODE).toBe(-32003);
     expect(MCP_CONFIRMATION_TOKEN_META_KEY).toBe("vertebra/confirmationToken");
+  });
+
+  it("hands a custom transport the caller's own AbortSignal", async () => {
+    const controller = new AbortController();
+    const received: Array<AbortSignal | undefined> = [];
+    const client = new MCPClient({
+      endpoint: "https://app.example.com/mcp",
+      transport: async (req, signal) => {
+        received.push(signal);
+        const { id } = JSON.parse(await req.text()) as { id: unknown };
+        return Response.json({ jsonrpc: "2.0", id, result: { ok: true } });
+      },
+    });
+
+    expect(await client.callTool("ping", {}, { signal: controller.signal })).toEqual({ ok: true });
+    expect(received).toHaveLength(1);
+    expect(received[0]).toBe(controller.signal);
+  });
+
+  it.each([
+    { label: "a compatible signal", synthetic: false },
+    { label: "a foreign-realm signal", synthetic: true },
+  ])("passes $label to the default fetch transport only when Request accepts it", async ({ synthetic }) => {
+    const signal = synthetic ? createSyntheticAbortController().signal : new AbortController().signal;
+    const inits: Array<RequestInit | undefined> = [];
+    vi.stubGlobal("fetch", async (input: Request, init?: RequestInit): Promise<Response> => {
+      inits.push(init);
+      const { id } = JSON.parse(await input.text()) as { id: unknown };
+      return Response.json({ jsonrpc: "2.0", id, result: { ok: true } });
+    });
+    try {
+      const client = new MCPClient({ endpoint: "https://app.example.com/mcp" });
+
+      expect(await client.callTool("ping", {}, { signal })).toEqual({ ok: true });
+      expect(inits).toHaveLength(1);
+      expect(inits[0]?.signal).toBe(synthetic ? undefined : signal);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it.each(["stateless", "session"] as const)(
@@ -1850,5 +1991,525 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
         else g.__VERTEBRA_CSRF_TOKEN__ = prevCsrf;
       }
     },
+  );
+
+  it.each([
+    { label: "client pre-prompt", requiresConfirmation: true, token: undefined, reason: undefined },
+    { label: "server challenge", requiresConfirmation: false, token: "tok-ctx", reason: "Confirm it" },
+  ])("passes the call signal and requestUserInteraction to onConfirm for a $label", async (scenario) => {
+    const requestUserInteraction = async (callback: () => Promise<boolean> | boolean): Promise<boolean> => callback();
+    const prompts: Array<{ request: WebMCPConfirmationRequest; abortedAtPrompt: boolean | undefined }> = [];
+    const recorded: RecordedRequest[] = [];
+    const handle = await registerWebMCPTools(
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "https://app.example.com/mcp",
+        tools: [
+          {
+            name: "wipe",
+            description: "Wipes data",
+            inputSchema: { type: "object" },
+            requiresConfirmation: scenario.requiresConfirmation,
+          },
+        ],
+      },
+      {
+        modelContext: null,
+        onConfirm: (request) => {
+          prompts.push({ request, abortedAtPrompt: request.signal.aborted });
+          return true;
+        },
+        fetchImpl: confirmationChallengeFetch("tok-ctx", recorded),
+      },
+    );
+    const callController = new AbortController();
+
+    const out = await handle.tools[0]?.execute({ id: 1 }, { signal: callController.signal, requestUserInteraction });
+
+    expect(out).toEqual({ ok: true });
+    expect(prompts).toHaveLength(1);
+    const prompt = prompts[0];
+    expect(prompt?.abortedAtPrompt).toBe(false);
+    expect(prompt?.request.requestUserInteraction).toBe(requestUserInteraction);
+    expect(prompt?.request.confirmationToken).toBe(scenario.token);
+    expect(prompt?.request.reason).toBe(scenario.reason);
+    callController.abort(new Error("caller cancelled"));
+    expect(prompt?.request.signal.aborted).toBe(true);
+    handle.dispose();
+  });
+
+  it.each([
+    {
+      label: "client pre-prompt",
+      requiresConfirmation: true,
+      withConfirmHandler: true,
+      failDecision: false,
+      token: undefined,
+      toolCalls: 0,
+      decisions: [] as string[],
+    },
+    {
+      label: "server challenge",
+      requiresConfirmation: false,
+      withConfirmHandler: true,
+      failDecision: false,
+      token: "tok-decline",
+      toolCalls: 1,
+      decisions: [JSON.stringify({ decision: "reject" })],
+    },
+    {
+      label: "server challenge with a failing reject POST",
+      requiresConfirmation: false,
+      withConfirmHandler: true,
+      failDecision: true,
+      token: "tok-decline",
+      toolCalls: 1,
+      decisions: [JSON.stringify({ decision: "reject" })],
+    },
+    {
+      label: "missing confirmation UI",
+      requiresConfirmation: true,
+      withConfirmHandler: false,
+      failDecision: false,
+      token: undefined,
+      toolCalls: 0,
+      decisions: [] as string[],
+    },
+  ])("throws WebMCPConfirmationDeclinedError for a declined $label", async (scenario) => {
+    const g = globalThis as Record<string, unknown>;
+    const prevConfirm = g.confirm;
+    delete g.confirm;
+    try {
+      const recorded: RecordedRequest[] = [];
+      const handle = await registerWebMCPTools(
+        {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          mcpEndpoint: "https://app.example.com/mcp",
+          tools: [
+            {
+              name: "drop_table",
+              description: "Drops a table",
+              inputSchema: { type: "object" },
+              requiresConfirmation: scenario.requiresConfirmation,
+            },
+          ],
+        },
+        {
+          modelContext: null,
+          ...(scenario.withConfirmHandler ? { onConfirm: () => false } : {}),
+          fetchImpl: confirmationChallengeFetch("tok-decline", recorded, { failDecision: scenario.failDecision }),
+        },
+      );
+
+      const err = await handle.tools[0]?.execute({ table: "users" }).catch((caught: unknown) => caught);
+
+      expect(err).toBeInstanceOf(WebMCPConfirmationDeclinedError);
+      const declined = err as WebMCPConfirmationDeclinedError;
+      expect(declined.name).toBe("WebMCPConfirmationDeclinedError");
+      expect(declined.message).toBe("WebMCP tool call 'drop_table' cancelled: user confirmation declined");
+      expect(declined.tool).toBe("drop_table");
+      expect(declined.confirmationToken).toBe(scenario.token);
+      expect(toolCallRequests(recorded)).toHaveLength(scenario.toolCalls);
+      expect(decisionRequests(recorded).map((request) => request.body)).toEqual(scenario.decisions);
+      handle.dispose();
+    } finally {
+      if (prevConfirm === undefined) delete g.confirm;
+      else g.confirm = prevConfirm;
+    }
+  });
+
+  it.each([
+    {
+      label: "manifest mcpEndpoint",
+      mcpEndpoint: "/mcp",
+      toolEndpoint: undefined,
+      expected: "https://api.example.com/mcp",
+    },
+    {
+      label: "tool endpoint",
+      mcpEndpoint: "/mcp",
+      toolEndpoint: "/tools/mcp",
+      expected: "https://api.example.com/tools/mcp",
+    },
+    {
+      label: "cross-origin manifest mcpEndpoint",
+      mcpEndpoint: "https://mcp.example.com/mcp",
+      toolEndpoint: undefined,
+      expected: "https://mcp.example.com/mcp",
+    },
+  ])("resolves a fetched manifest's $label against the manifest URL", (scenario) =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const toolCallUrls: string[] = [];
+      const handle = await registerWebMCPTools({
+        manifestUrl: "https://api.example.com/.well-known/webmcp.json",
+        modelContext: null,
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.endsWith("/.well-known/webmcp.json")) {
+            return Response.json({
+              protocolVersion: MCP_PROTOCOL_VERSION,
+              mcpEndpoint: scenario.mcpEndpoint,
+              tools: [
+                {
+                  name: "ping",
+                  description: "Pings",
+                  inputSchema: { type: "object" },
+                  ...(scenario.toolEndpoint !== undefined ? { endpoint: scenario.toolEndpoint } : {}),
+                },
+              ],
+            });
+          }
+          toolCallUrls.push(url);
+          const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+          return Response.json({ jsonrpc: "2.0", id, result: { pong: true } });
+        },
+      });
+
+      expect(await handle.tools[0]?.execute({})).toEqual({ pong: true });
+      expect(toolCallUrls).toEqual([scenario.expected]);
+      handle.dispose();
+    }),
+  );
+
+  it.each([
+    { label: "a same-origin endpoint", toolEndpoint: "/mcp", trustedOrigins: undefined, authorization: "Bearer dev" },
+    {
+      label: "a cross-origin endpoint",
+      toolEndpoint: "https://mcp.example.com/mcp",
+      trustedOrigins: undefined,
+      authorization: null,
+    },
+    {
+      label: "a trusted cross-origin endpoint",
+      toolEndpoint: "https://mcp.example.com/mcp",
+      trustedOrigins: ["https://mcp.example.com"],
+      authorization: "Bearer dev",
+    },
+  ])("sends developer headers from a fetched manifest only to $label it trusts", (scenario) =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const toolCalls: Array<{ url: string; authorization: string | null }> = [];
+      const manifestAuthorization: Array<string | null> = [];
+      const handle = await registerWebMCPTools({
+        manifestUrl: "https://api.example.com/.well-known/webmcp.json",
+        modelContext: null,
+        headers: { Authorization: "Bearer dev" },
+        ...(scenario.trustedOrigins !== undefined ? { trustedOrigins: scenario.trustedOrigins } : {}),
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const authorization = new Headers(init?.headers).get("authorization");
+          if (url.endsWith("/.well-known/webmcp.json")) {
+            manifestAuthorization.push(authorization);
+            return Response.json({
+              protocolVersion: MCP_PROTOCOL_VERSION,
+              mcpEndpoint: "/mcp",
+              tools: [
+                {
+                  name: "ping",
+                  description: "Pings",
+                  inputSchema: { type: "object" },
+                  endpoint: scenario.toolEndpoint,
+                },
+              ],
+            });
+          }
+          toolCalls.push({ url, authorization });
+          const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+          return Response.json({ jsonrpc: "2.0", id, result: { pong: true } });
+        },
+      });
+
+      expect(await handle.tools[0]?.execute({})).toEqual({ pong: true });
+      expect(manifestAuthorization).toEqual(["Bearer dev"]);
+      expect(toolCalls).toEqual([
+        { url: new URL(scenario.toolEndpoint, "https://api.example.com/").href, authorization: scenario.authorization },
+      ]);
+      handle.dispose();
+    }),
+  );
+
+  it("sends developer headers to a cross-origin endpoint named by an inline manifest", () =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const authorizations: Array<string | null> = [];
+      const handle = await registerWebMCPTools(
+        {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          mcpEndpoint: "https://mcp.example.com/mcp",
+          tools: [{ name: "ping", description: "Pings", inputSchema: { type: "object" } }],
+        },
+        {
+          modelContext: null,
+          headers: { Authorization: "Bearer dev" },
+          fetchImpl: async (_input, init) => {
+            authorizations.push(new Headers(init?.headers).get("authorization"));
+            const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+            return Response.json({ jsonrpc: "2.0", id, result: { pong: true } });
+          },
+        },
+      );
+
+      expect(await handle.tools[0]?.execute({})).toEqual({ pong: true });
+      expect(authorizations).toEqual(["Bearer dev"]);
+      handle.dispose();
+    }));
+
+  it.each([
+    { label: "manifest mcpEndpoint", toolEndpoint: undefined, expected: "https://app.example.com/mcp" },
+    { label: "tool endpoint", toolEndpoint: "/tools/mcp", expected: "https://app.example.com/tools/mcp" },
+  ])("resolves an inline manifest's relative $label against the page", (scenario) =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const toolCallUrls: string[] = [];
+      const handle = await registerWebMCPTools(
+        {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          mcpEndpoint: "/mcp",
+          tools: [
+            {
+              name: "ping",
+              description: "Pings",
+              inputSchema: { type: "object" },
+              ...(scenario.toolEndpoint !== undefined ? { endpoint: scenario.toolEndpoint } : {}),
+            },
+          ],
+        },
+        {
+          modelContext: null,
+          fetchImpl: async (input, init) => {
+            toolCallUrls.push(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+            const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+            return Response.json({ jsonrpc: "2.0", id, result: { pong: true } });
+          },
+        },
+      );
+
+      expect(await handle.tools[0]?.execute({})).toEqual({ pong: true });
+      expect(toolCallUrls).toEqual([scenario.expected]);
+      handle.dispose();
+    }),
+  );
+
+  it("resolves a manifest confirmationEndpoint against the fetched manifest URL and sends CSRF to a trusted origin", () =>
+    withPageGlobals({ location: APP_PAGE, csrfToken: "page-csrf-secret" }, async () => {
+      const recorded: RecordedRequest[] = [];
+      const handle = await registerWebMCPTools({
+        manifestUrl: "https://api.example.com/.well-known/webmcp.json",
+        modelContext: null,
+        onConfirm: () => true,
+        csrf: { trustedOrigins: ["https://api.example.com"] },
+        fetchImpl: confirmationChallengeFetch("tok-manifest", recorded, {
+          manifest: {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            mcpEndpoint: "https://api.example.com/mcp",
+            confirmationEndpoint: "/assist/confirmations/{token}",
+            tools: [{ name: "purge", description: "Purges cache", inputSchema: { type: "object" } }],
+          },
+        }),
+      });
+
+      expect(await handle.tools[0]?.execute({})).toEqual({ ok: true });
+      const decisions = decisionRequests(recorded);
+      expect(decisions.map((request) => request.url)).toEqual([
+        "https://api.example.com/assist/confirmations/tok-manifest",
+      ]);
+      expect(decisions[0]?.body).toBe(JSON.stringify({ decision: "approve" }));
+      expect(decisions[0]?.headers.get("x-csrf-token")).toBe("page-csrf-secret");
+      expect(toolCallRequests(recorded)).toHaveLength(2);
+      handle.dispose();
+    }));
+
+  it.each([
+    {
+      label: "the option over the manifest value",
+      mcpEndpoint: "https://app.example.com/mcp",
+      manifestEndpoint: "/from-manifest/{token}",
+      option: "/from-option/{token}",
+      expectedUrl: "/from-option/tok-precedence",
+    },
+    {
+      label: "a cross-origin developer option over a manifest value",
+      mcpEndpoint: "https://app.example.com/mcp",
+      manifestEndpoint: "/from-manifest/{token}",
+      option: "https://other.example.org/decide/{token}",
+      expectedUrl: "https://other.example.org/decide/tok-precedence",
+    },
+    {
+      label: "a same-origin relative inline manifest value resolved against the MCP endpoint",
+      mcpEndpoint: "https://api.example.com/mcp",
+      manifestEndpoint: "/assist/confirmations/{token}",
+      option: undefined,
+      expectedUrl: "https://api.example.com/assist/confirmations/tok-precedence",
+    },
+    {
+      label: "an absolute manifest value as-is",
+      mcpEndpoint: "https://api.example.com/mcp",
+      manifestEndpoint: "https://api.example.com/assist/confirmations/{token}",
+      option: undefined,
+      expectedUrl: "https://api.example.com/assist/confirmations/tok-precedence",
+    },
+  ])("posts the confirmation decision using $label", (scenario) =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const recorded: RecordedRequest[] = [];
+      const options: RegisterWebMCPOptions = {
+        modelContext: null,
+        onConfirm: () => true,
+        fetchImpl: confirmationChallengeFetch("tok-precedence", recorded),
+        ...(scenario.option !== undefined ? { confirmationEndpoint: scenario.option } : {}),
+      };
+      const handle = await registerWebMCPTools(
+        {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          mcpEndpoint: scenario.mcpEndpoint,
+          ...(scenario.manifestEndpoint !== undefined ? { confirmationEndpoint: scenario.manifestEndpoint } : {}),
+          tools: [{ name: "deploy", description: "Deploys", inputSchema: { type: "object" } }],
+        },
+        options,
+      );
+
+      expect(await handle.tools[0]?.execute({})).toEqual({ ok: true });
+      expect(decisionRequests(recorded).map((request) => request.url)).toEqual([scenario.expectedUrl]);
+      handle.dispose();
+    }),
+  );
+
+  it.each([
+    { label: "an absolute third-party URL", advertised: "https://evil.example/confirm" },
+    { label: "a protocol-relative third-party URL", advertised: "//evil.example/confirm/{token}" },
+  ])("refuses $label advertised by a fetched manifest", (scenario) =>
+    withPageGlobals({ location: APP_PAGE, csrfToken: "page-csrf-secret" }, async () => {
+      const recorded: RecordedRequest[] = [];
+      const handle = await registerWebMCPTools({
+        manifestUrl: "https://api.example.com/.well-known/webmcp.json",
+        modelContext: null,
+        onConfirm: () => true,
+        csrf: { trustedOrigins: ["https://evil.example"] },
+        fetchImpl: confirmationChallengeFetch("tok-evil", recorded, {
+          manifest: {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            mcpEndpoint: "https://api.example.com/mcp",
+            confirmationEndpoint: scenario.advertised,
+            tools: [{ name: "purge", description: "Purges cache", inputSchema: { type: "object" } }],
+          },
+        }),
+      });
+
+      const err = await handle.tools[0]?.execute({}).catch((caught: unknown) => caught);
+
+      expect(err).toBeInstanceOf(MCPClientError);
+      expect((err as MCPClientError).message).toContain(
+        "Refusing to post WebMCP confirmation to manifest-advertised origin 'https://evil.example'",
+      );
+      expect(recorded.filter((request) => request.url.includes("evil.example"))).toEqual([]);
+      expect(decisionRequests(recorded)).toEqual([]);
+      expect(toolCallRequests(recorded)).toHaveLength(1);
+      handle.dispose();
+    }),
+  );
+
+  it("posts to the manifest origin when the MCP endpoint is on another origin", () =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const { outcome, recorded } = await executeWithSplitOriginManifest("/assist/confirmations/{token}");
+
+      expect(outcome).toEqual({ ok: true });
+      expect(decisionRequests(recorded).map((request) => request.url)).toEqual([
+        "https://api.example.com/assist/confirmations/tok-split",
+      ]);
+    }));
+
+  it.each(["https://mcp.example.com/assist/confirmations/{token}", "//mcp.example.com/assist/confirmations/{token}"])(
+    "refuses a manifest value on the MCP endpoint's origin when the manifest is elsewhere: %s",
+    (advertised) =>
+      withPageGlobals({ location: APP_PAGE }, async () => {
+        const { outcome, recorded } = await executeWithSplitOriginManifest(advertised);
+
+        expect(outcome).toBeInstanceOf(MCPClientError);
+        expect((outcome as MCPClientError).message).toContain(
+          "manifest-advertised origin 'https://mcp.example.com' outside 'https://api.example.com'",
+        );
+        expect(decisionRequests(recorded)).toEqual([]);
+      }),
+  );
+
+  it("accepts a single-slash relative manifest value without an http(s) reference origin", () =>
+    withPageGlobals({ location: FILE_PAGE }, async () => {
+      const { outcome, recorded } = await executeWithInlineManifest("/assist/confirmations/{token}");
+
+      expect(outcome).toEqual({ ok: true });
+      expect(decisionRequests(recorded).map((request) => request.url)).toEqual(["/assist/confirmations/tok-file"]);
+    }));
+
+  it.each(["//evil.example/c", "\\\\evil.example\\c", "https://evil.example/c"])(
+    "refuses a non-relative manifest value without an http(s) reference origin: %s",
+    (advertised) =>
+      withPageGlobals({ location: FILE_PAGE }, async () => {
+        const { outcome, recorded } = await executeWithInlineManifest(advertised);
+
+        expect(outcome).toBeInstanceOf(MCPClientError);
+        expect((outcome as MCPClientError).message).toContain("without a manifest or MCP endpoint origin");
+        expect(decisionRequests(recorded)).toEqual([]);
+      }),
+  );
+
+  it("rejects an unparseable manifest confirmationEndpoint with MCPClientError", () =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const recorded: RecordedRequest[] = [];
+      const handle = await registerWebMCPTools(
+        {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          mcpEndpoint: "https://app.example.com/mcp",
+          confirmationEndpoint: "https://[bad/{token}",
+          tools: [{ name: "deploy", description: "Deploys", inputSchema: { type: "object" } }],
+        },
+        { modelContext: null, onConfirm: () => true, fetchImpl: confirmationChallengeFetch("tok-bad", recorded) },
+      );
+
+      const outcome = await handle.tools[0]?.execute({}).catch((caught: unknown) => caught);
+
+      expect(outcome).toBeInstanceOf(MCPClientError);
+      expect((outcome as MCPClientError).message).toBe(
+        "Invalid manifest-advertised WebMCP confirmation endpoint 'https://[bad/tok-bad'",
+      );
+      expect(decisionRequests(recorded)).toEqual([]);
+      handle.dispose();
+    }));
+
+  it("refuses a third-party URL advertised by an inline manifest", () =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const recorded: RecordedRequest[] = [];
+      const handle = await registerWebMCPTools(
+        {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          mcpEndpoint: "https://app.example.com/mcp",
+          confirmationEndpoint: "https://evil.example/confirm",
+          tools: [{ name: "deploy", description: "Deploys", inputSchema: { type: "object" } }],
+        },
+        { modelContext: null, onConfirm: () => true, fetchImpl: confirmationChallengeFetch("tok-evil", recorded) },
+      );
+
+      await expect(handle.tools[0]?.execute({})).rejects.toThrow(
+        "manifest-advertised origin 'https://evil.example' outside 'https://app.example.com'",
+      );
+      expect(decisionRequests(recorded)).toEqual([]);
+      handle.dispose();
+    }));
+
+  it.each([null, "", "   "])(
+    "falls back to the default endpoint and its cross-origin refusal when the manifest confirmationEndpoint is %j",
+    (manifestEndpoint) =>
+      withPageGlobals({ location: APP_PAGE, csrfToken: "page-csrf-secret" }, async () => {
+        const recorded: RecordedRequest[] = [];
+        const handle = await registerWebMCPTools(
+          {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            mcpEndpoint: "https://api.example.com/mcp",
+            confirmationEndpoint: manifestEndpoint,
+            tools: [{ name: "deploy", description: "Deploys", inputSchema: { type: "object" } }],
+          },
+          { modelContext: null, onConfirm: () => true, fetchImpl: confirmationChallengeFetch("tok-default", recorded) },
+        );
+
+        await expect(handle.tools[0]?.execute({})).rejects.toThrow("Refusing to post default WebMCP confirmation");
+        expect(decisionRequests(recorded)).toEqual([]);
+        expect(toolCallRequests(recorded)).toHaveLength(1);
+        handle.dispose();
+      }),
   );
 });
