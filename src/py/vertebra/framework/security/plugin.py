@@ -1976,10 +1976,19 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
     @staticmethod
     def _default_security_context(
+        request: Request | None = None,
         typed_principal: TypeDependency[Principal | None] = None,
         named_principal: Annotated[Principal | None, Dependency(key="principal")] = None,
     ) -> SecurityContext:
-        """Return a SecurityContext holding any DI-provided Principal without reading the request."""
+        """Return an authenticated context cached on the request, else one holding any DI-provided Principal.
+
+        A consumed WebSocket connect token caches an authenticated context with its restrictions and
+        resolved authorization; unauthenticated contexts cached by policy guards are not reused.
+        """
+        if request is not None:
+            cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+            if isinstance(cached, SecurityContext) and cached.is_authenticated:
+                return cached
         return SecurityContext(principal=typed_principal if typed_principal is not None else named_principal)
 
 

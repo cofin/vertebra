@@ -11,7 +11,7 @@ from tests.unit.server._server_doubles import AsgiWebSocketPeer
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import PermissionDeniedException
 from vertebra.framework._websocket import WebSocket
-from vertebra.framework.security import Principal, SecurityContext, requires_role
+from vertebra.framework.security import Principal, SecurityContext, requires_capability, requires_role
 from vertebra.framework.security._config import SecurityConfig
 from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY, public
 from vertebra.framework.security._principal import AuthorizationSnapshot, CredentialRestrictions
@@ -393,3 +393,35 @@ async def test_resolver_permission_error_closes_unauthorized() -> None:
     )
 
     assert peer.sent[1] == {"type": "websocket.close", "code": 4403, "reason": "account locked"}
+
+
+@pytest.mark.parametrize("narrowing", ["restrictions", "authorization_resolver"])
+async def test_plugin_without_auth_source_keeps_the_handshake_context(narrowing: str) -> None:
+    def authorization_resolver(principal: Principal[Any]) -> AuthorizationSnapshot:
+        return AuthorizationSnapshot(capabilities=frozenset({"chat.read"}))
+
+    config = _config()
+    resolvers: dict[str, Any] = (
+        {"authorization_resolver": authorization_resolver} if narrowing == "authorization_resolver" else {}
+    )
+    app = Vertebra(plugins=[SecurityPlugin(SecurityConfig(**resolvers))])
+
+    @app.websocket("/rooms", ws_security=config, guards=[requires_capability("chat.admin")])
+    async def rooms(socket: WebSocket) -> None:
+        await socket.accept()
+
+    restrictions = (
+        CredentialRestrictions(capabilities=frozenset({"chat.read"})) if narrowing == "restrictions" else None
+    )
+    token = await _issue(
+        config,
+        claims={"capabilities": ["chat.read", "chat.admin"]},
+        restrictions=restrictions,
+        policy_fingerprint=_fingerprint(app),
+    )
+
+    peer = await _connect(app, query=f"connect_token={token}".encode())
+
+    assert peer.sent[0]["type"] == "websocket.http.response.start"
+    assert peer.sent[0]["status"] == 403
+
