@@ -141,6 +141,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         "_security_context_provider",
         "_security_context_provider_takes_request",
         "_state_key",
+        "_token_endpoint_paths",
         "_token_pairs",
         "_token_routes",
     )
@@ -179,6 +180,15 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         self._config = config or SecurityConfig()
         self._token_pairs = token_pairs
         self._token_routes = token_routes
+        self._token_endpoint_paths: frozenset[str] = (
+            frozenset(
+                _route_path_key(path)
+                for path in (token_routes.refresh_path, token_routes.logout_path)
+                if path is not None
+            )
+            if token_routes is not None
+            else frozenset()
+        )
         self._guards = tuple(guards)
         self._jwt_auth = jwt_auth
         self._security_context_provider = security_context_provider
@@ -603,6 +613,17 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
     def receive_route(self, route: Route) -> None:
         """Compile and validate the route-level ``SecurityRuntimePlan`` stored under ``RUNTIME_PLAN_OPT_KEY``."""
+        if (
+            self._token_endpoint_paths
+            and route.name not in _TOKEN_ENDPOINT_ROUTE_NAMES
+            and route.method.upper() in {"POST", "ANY"}
+            and _route_path_key(route.path) in self._token_endpoint_paths
+        ):
+            msg = (
+                f"Route {route.method} {route.path} collides with a SecurityPlugin token_routes endpoint; "
+                "change TokenRouteConfig or the route path"
+            )
+            raise ImproperConfigurationError(msg)
         handler_id = _make_handler_id(route.method, route.path)
         self._routes_by_handler_id[handler_id] = route
 
@@ -701,9 +722,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         if service.cookie_config is not None and config.token_cookies != service.cookie_config:
             msg = "SecurityPlugin token_pairs.cookie_config must equal SecurityConfig.token_cookies"
             raise ImproperConfigurationError(msg)
-        if routes is not None and service.cookie_config is not None and config.csrf is None:
-            msg = "SecurityPlugin token_routes with cookie delivery require SecurityConfig.csrf (CsrfConfig)"
-            raise ImproperConfigurationError(msg)
+        if routes is not None and config.token_cookies is not None:
+            self._validate_token_route_cookies(service, routes, config.token_cookies)
 
         service_store = service.revocation_store
         if service_store is not None:
@@ -737,6 +757,38 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
         if routes is not None and self._jwt_auth is None and self._jwks_verifier is None and not config.mechanisms:
             msg = "SecurityPlugin token_routes need an access-token verifier (jwt_auth, jwks, or mechanisms)"
+            raise ImproperConfigurationError(msg)
+
+    def _validate_token_route_cookies(
+        self,
+        service: TokenPairService,
+        routes: TokenRouteConfig,
+        cookies: TokenCookieConfig,
+    ) -> None:
+        """Reject cookie settings that keep token cookies away from the built-in endpoints or skip CSRF."""
+        if service.cookie_config is None:
+            msg = "SecurityPlugin token_pairs.cookie_config must equal SecurityConfig.token_cookies when token_routes is set"
+            raise ImproperConfigurationError(msg)
+        if self._config.csrf is None:
+            msg = (
+                "SecurityPlugin token_routes with SecurityConfig.token_cookies require SecurityConfig.csrf (CsrfConfig)"
+            )
+            raise ImproperConfigurationError(msg)
+        endpoint_paths = (
+            [routes.refresh_path] if routes.logout_path is None else [routes.refresh_path, routes.logout_path]
+        )
+        for endpoint_path in endpoint_paths:
+            if not _cookie_path_matches(cookies.effective_refresh_path, endpoint_path):
+                msg = (
+                    f"SecurityPlugin refresh cookie path {cookies.effective_refresh_path!r} does not cover "
+                    f"token_routes path {endpoint_path!r}"
+                )
+                raise ImproperConfigurationError(msg)
+        if routes.logout_path is not None and not _cookie_path_matches(cookies.path, routes.logout_path):
+            msg = (
+                f"SecurityPlugin access cookie path {cookies.path!r} does not cover "
+                f"token_routes logout path {routes.logout_path!r}"
+            )
             raise ImproperConfigurationError(msg)
 
     def _client_key_for(self, request: Request) -> str:
@@ -2068,6 +2120,9 @@ def collect_guard_security_keys(providers: Mapping[DependencyKey, Provider]) -> 
 _SECURITY_CONTEXT_STATE_KEY: Final[str] = "_vertebra_security_context"
 _PRESENTED_MECHANISMS_STATE_KEY: Final[str] = "_vertebra_presented_mechanisms"
 _SAFE_CSRF_COOKIE_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
+_TOKEN_REFRESH_ROUTE_NAME: Final[str] = "security.token_refresh"
+_TOKEN_LOGOUT_ROUTE_NAME: Final[str] = "security.token_logout"
+_TOKEN_ENDPOINT_ROUTE_NAMES: Final[frozenset[str]] = frozenset({_TOKEN_REFRESH_ROUTE_NAME, _TOKEN_LOGOUT_ROUTE_NAME})
 _logger = logging.getLogger(__name__)
 
 
@@ -2174,6 +2229,21 @@ def _coerce_authorization_snapshot(resolved: Any) -> AuthorizationSnapshot | Non
         return resolved
     msg = f"authorization_resolver must return AuthorizationSnapshot or None, got {type(resolved).__name__}"
     raise TypeError(msg)
+
+
+def _route_path_key(path: str) -> str:
+    """Return ``path`` with a leading slash and without trailing slashes, as route matching compares it."""
+    stripped = path.rstrip("/")
+    return stripped if stripped.startswith("/") else f"/{stripped}"
+
+
+def _cookie_path_matches(cookie_path: str, request_path: str) -> bool:
+    """Return True when ``cookie_path`` path-matches ``request_path`` per RFC 6265 section 5.1.4."""
+    if request_path == cookie_path:
+        return True
+    if not request_path.startswith(cookie_path):
+        return False
+    return cookie_path.endswith("/") or request_path[len(cookie_path)] == "/"
 
 
 def _parse_cookie_names(cookie_lines: Sequence[str]) -> frozenset[str]:

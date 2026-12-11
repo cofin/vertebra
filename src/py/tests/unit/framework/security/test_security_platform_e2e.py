@@ -1671,11 +1671,8 @@ async def test_e2e_builtin_token_endpoints_browser_native_logout_and_cli(
         await browser.post("/auth/login", headers={"x-subject": "replay-user"})
         replay_source = browser.cookies["vtb_refresh"]
         assert (await browser.post("/auth/refresh", headers=csrf_headers)).status_code == 200
-        replay_res = await browser.post(
-            "/auth/refresh",
-            headers=csrf_headers,
-            json={"refresh_token": replay_source},
-        )
+        browser.cookies["vtb_refresh"] = replay_source
+        replay_res = await browser.post("/auth/refresh", headers=csrf_headers)
         assert replay_res.status_code == 401
         assert replay_res.json() == {"error": "invalid_grant", "outcome": "replay_detected"}
         assert _is_cleared_cookie(replay_res.get_headers("set-cookie"), "vtb_access")

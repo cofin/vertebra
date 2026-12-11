@@ -1127,6 +1127,57 @@ def _inconsistent_epoch_store_differs() -> SecurityPlugin:
     )
 
 
+def _cookie_routes_plugin(cookies: TokenCookieConfig, routes: TokenRouteConfig | None = None) -> SecurityPlugin:
+    return SecurityPlugin(
+        SecurityConfig(token_cookies=cookies, csrf=CsrfConfig(secret=_CSRF_SECRET, secure=False, allow_insecure=True)),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET),
+        token_pairs=_token_pair_service(cookie_config=cookies),
+        token_routes=routes if routes is not None else TokenRouteConfig(),
+    )
+
+
+def _path_cookies(*, path: str = "/", refresh_path: str | None = None) -> TokenCookieConfig:
+    return TokenCookieConfig(
+        access_cookie_name="vtb_access",
+        refresh_cookie_name="vtb_refresh",
+        secure=False,
+        allow_insecure=True,
+        path=path,
+        refresh_path=refresh_path,
+    )
+
+
+def _inconsistent_routes_with_security_cookies_but_bearer_service() -> SecurityPlugin:
+    return SecurityPlugin(
+        SecurityConfig(
+            token_cookies=_TOKEN_COOKIES,
+            csrf=CsrfConfig(secret=_CSRF_SECRET, secure=False, allow_insecure=True),
+        ),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET),
+        token_pairs=_token_pair_service(),
+        token_routes=TokenRouteConfig(),
+    )
+
+
+def _inconsistent_refresh_cookie_scoped_to_refresh_path() -> SecurityPlugin:
+    return _cookie_routes_plugin(_path_cookies(refresh_path="/auth/refresh"))
+
+
+def _inconsistent_refresh_cookie_partial_segment() -> SecurityPlugin:
+    return _cookie_routes_plugin(_path_cookies(refresh_path="/auth/ref"))
+
+
+def _inconsistent_refresh_cookie_outside_custom_paths() -> SecurityPlugin:
+    return _cookie_routes_plugin(
+        _path_cookies(refresh_path="/auth"),
+        TokenRouteConfig(refresh_path="/session/refresh", logout_path="/session/logout"),
+    )
+
+
+def _inconsistent_access_cookie_misses_logout() -> SecurityPlugin:
+    return _cookie_routes_plugin(_path_cookies(path="/api", refresh_path="/auth"))
+
+
 def _inconsistent_routes_without_verifier() -> SecurityPlugin:
     return SecurityPlugin(token_pairs=_token_pair_service(), token_routes=TokenRouteConfig())
 
@@ -1154,6 +1205,31 @@ def _inconsistent_routes_without_verifier() -> SecurityPlugin:
         pytest.param(_inconsistent_epoch_store_without_config, "epoch store mismatch", id="epoch-store-without-config"),
         pytest.param(_inconsistent_epoch_store_differs, "epoch store mismatch", id="epoch-store-differs"),
         pytest.param(_inconsistent_routes_without_verifier, "access-token verifier", id="routes-without-verifier"),
+        pytest.param(
+            _inconsistent_routes_with_security_cookies_but_bearer_service,
+            "cookie_config must equal SecurityConfig.token_cookies",
+            id="routes-with-security-cookies-but-bearer-service",
+        ),
+        pytest.param(
+            _inconsistent_refresh_cookie_scoped_to_refresh_path,
+            "refresh cookie path '/auth/refresh' does not cover token_routes path '/auth/logout'",
+            id="refresh-cookie-misses-logout",
+        ),
+        pytest.param(
+            _inconsistent_refresh_cookie_partial_segment,
+            "refresh cookie path '/auth/ref' does not cover token_routes path '/auth/refresh'",
+            id="refresh-cookie-partial-segment",
+        ),
+        pytest.param(
+            _inconsistent_refresh_cookie_outside_custom_paths,
+            "refresh cookie path '/auth' does not cover token_routes path '/session/refresh'",
+            id="refresh-cookie-outside-custom-paths",
+        ),
+        pytest.param(
+            _inconsistent_access_cookie_misses_logout,
+            "access cookie path '/api' does not cover token_routes logout path '/auth/logout'",
+            id="access-cookie-misses-logout",
+        ),
     ],
 )
 def test_security_plugin_token_pairs_rejects_inconsistent_config(
@@ -1184,6 +1260,26 @@ def test_security_plugin_token_pairs_accepts_store_held_by_guard() -> None:
         token_routes=TokenRouteConfig(),
     )
     assert plugin.token_pairs is service
+
+
+@pytest.mark.parametrize(
+    ("cookies", "routes"),
+    [
+        pytest.param(_path_cookies(refresh_path="/auth"), TokenRouteConfig(), id="refresh-cookie-on-parent"),
+        pytest.param(_path_cookies(refresh_path="/auth/"), TokenRouteConfig(), id="refresh-cookie-on-parent-slash"),
+        pytest.param(
+            _path_cookies(refresh_path="/auth/refresh"),
+            TokenRouteConfig(logout_path=None),
+            id="refresh-cookie-on-endpoint-without-logout",
+        ),
+        pytest.param(_path_cookies(path="/auth"), TokenRouteConfig(), id="both-cookies-on-parent"),
+    ],
+)
+def test_security_plugin_token_routes_accept_cookie_paths_covering_endpoints(
+    cookies: TokenCookieConfig, routes: TokenRouteConfig
+) -> None:
+    """Cookie paths that path-match every endpoint that reads them pass construction."""
+    assert _cookie_routes_plugin(cookies, routes).token_pairs is not None
 
 
 def test_security_plugin_token_routes_reject_occupied_path() -> None:

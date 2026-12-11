@@ -1,18 +1,17 @@
 """Built-in refresh and logout endpoints and DI providers registered by ``SecurityPlugin(token_pairs=...)``."""
 
-from __future__ import annotations
-
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 import msgspec
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework._router import Controller, Route, Router, normalize_path
+from vertebra.framework._router import Route
 from vertebra.framework.di import Provider
 from vertebra.framework.security._policy import InvalidCredentials, public
 from vertebra.framework.security._surface import _find_cookie
+from vertebra.framework.security.plugin import _TOKEN_LOGOUT_ROUTE_NAME, _TOKEN_REFRESH_ROUTE_NAME
 from vertebra.framework.security.refresh_tokens import (
     RefreshRotationOutcome,
     RefreshRotationResult,
@@ -24,7 +23,6 @@ from vertebra.framework.security.refresh_tokens import (
     TokenPair,
     TokenPairService,
 )
-from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -38,11 +36,11 @@ type _TokenErrorCode = Literal["invalid_request", "invalid_grant", "rate_limited
 
 
 def register_token_endpoints(
-    app_config: AppConfig,
+    app_config: "AppConfig",
     *,
-    plugin: SecurityPlugin,
+    plugin: "SecurityPlugin",
     service: TokenPairService,
-    routes: TokenRouteConfig | None,
+    routes: "TokenRouteConfig | None",
 ) -> None:
     """Register token-pair DI providers and, when ``routes`` is set, the refresh and logout endpoints.
 
@@ -51,9 +49,6 @@ def register_token_endpoints(
         plugin: Owning plugin supplying client-key and best-effort access verification hooks.
         service: Token-pair service backing the endpoints.
         routes: Endpoint paths and metadata, or ``None`` to register providers only.
-
-    Raises:
-        ImproperConfigurationError: When an existing POST or ANY route occupies an endpoint path.
     """
     refresh_service = service.refresh_service
     app_config.state["token_pairs"] = service
@@ -74,17 +69,11 @@ def register_token_endpoints(
     if routes is None:
         return
 
-    occupied = _collect_occupied_post_paths(app_config.route_handlers)
     endpoints: list[tuple[str, str, Callable[[Request], Awaitable[Response]]]] = [
-        (routes.refresh_path, "security.token_refresh", _make_refresh_handler(plugin, service)),
+        (routes.refresh_path, _TOKEN_REFRESH_ROUTE_NAME, _make_refresh_handler(plugin, service)),
     ]
     if routes.logout_path is not None:
-        endpoints.append((routes.logout_path, "security.token_logout", _make_logout_handler(plugin, service)))
-    for path, _name, _handler in endpoints:
-        if normalize_path(path) in occupied:
-            msg = f"SecurityPlugin token_routes path {path!r} is already served by an application POST route"
-            raise ImproperConfigurationError(msg)
-
+        endpoints.append((routes.logout_path, _TOKEN_LOGOUT_ROUTE_NAME, _make_logout_handler(plugin, service)))
     for path, name, handler in endpoints:
         opt: dict[str, Any] = (
             {"csrf_required": True, "csrf_exempt_cookieless": True} if plugin.csrf_middleware is not None else {}
@@ -122,7 +111,7 @@ _logger = logging.getLogger(__name__)
 
 
 def _make_refresh_handler(
-    plugin: SecurityPlugin,
+    plugin: "SecurityPlugin",
     service: TokenPairService,
 ) -> Callable[[Request], Awaitable[Response]]:
     async def token_refresh(request: Request) -> Response:
@@ -130,10 +119,13 @@ def _make_refresh_handler(
         body = _decode_body(request)
         if body is None:
             return _error_response(400, "invalid_request")
-        raw_token = service.extract_refresh_token(request, body_token=body.refresh_token)
+        cookie_token = service.extract_refresh_token(request)
+        body_token = (body.refresh_token or "").strip() or None
+        raw_token = body_token or cookie_token
         if raw_token is None:
             return _error_response(400, "invalid_request")
-        delivery = TokenDelivery.COOKIE if service.extract_refresh_token(request) is not None else TokenDelivery.BEARER
+        delivery = TokenDelivery.COOKIE if cookie_token is not None else TokenDelivery.BEARER
+        token_from_cookie = body_token is None
 
         result = await service.refresh_pair(
             raw_token,
@@ -155,7 +147,7 @@ def _make_refresh_handler(
             status, error, clears_cookies = 401, "invalid_grant", True
         else:
             status, error, clears_cookies = 503, "temporarily_unavailable", True
-        if clears_cookies and delivery is TokenDelivery.COOKIE:
+        if clears_cookies and token_from_cookie:
             service.clear_cookies(request=request)
         return _error_response(status, error, outcome=outcome, retry_after=retry_after)
 
@@ -163,7 +155,7 @@ def _make_refresh_handler(
 
 
 def _make_logout_handler(
-    plugin: SecurityPlugin,
+    plugin: "SecurityPlugin",
     service: TokenPairService,
 ) -> Callable[[Request], Awaitable[Response]]:
     cookie_config = service.cookie_config
@@ -217,25 +209,3 @@ def _error_response(
         headers.append(("retry-after", str(retry_after)))
     body = encode_json_bytes(TokenErrorResponse(error=error, outcome=outcome))
     return Response(status, body, headers=headers)
-
-
-def _collect_occupied_post_paths(route_handlers: Sequence[Any]) -> set[str]:
-    occupied: set[str] = set()
-    for item in route_handlers:
-        routes: Sequence[Route] = ()
-        if isinstance(item, Route):
-            routes = (item,)
-        elif isinstance(item, Router):
-            routes = item.routes
-        elif isinstance(item, Controller):
-            routes = type(item).get_routes(item)
-        elif isinstance(item, type) and issubclass(item, Controller):
-            routes = item.get_routes(None)
-        elif callable(item):
-            attached = getattr(item, "__vertebra_routes__", None)
-            if attached:
-                routes = attached
-        for route in routes:
-            if route.method.upper() in {"POST", "ANY"}:
-                occupied.add(normalize_path(route.path))
-    return occupied
