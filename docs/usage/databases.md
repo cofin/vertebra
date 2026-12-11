@@ -189,7 +189,9 @@ app = Vertebra(
 )
 ```
 
-For Litestar applications, pass `framework="litestar"` to `create_sqlspec_plugin`:
+With several configs, each driver and connection type held by one config injects by type; a type shared by several configs injects by type only for the default binding, and the others inject by name (`<bind_key>_session`).
+
+`create_sqlspec_plugin(db_config)` returns the same native `SQLSpecPlugin`. For Litestar applications, pass `framework="litestar"`. Extra keyword arguments go to the selected plugin's constructor, such as `pagination_cursor_secret` for the Litestar plugin, and an option that plugin does not accept raises `TypeError`:
 
 ```python
 from litestar import Litestar
@@ -203,21 +205,21 @@ litestar_app = Litestar(route_handlers=[...], plugins=[plugin])
 
 <!-- logos:databases -->
 <div class="vtb-logo-grid">
-  <a class="vtb-logo-card" href="#postgresql"><img src="../../assets/logos/databases/postgresql.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">PostgreSQL</span><span class="vtb-logo-card__meta">postgres</span></span></a>
-  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/mysql.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">MySQL</span><span class="vtb-logo-card__meta">mysql</span></span></a>
-  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/mariadb.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">MariaDB</span><span class="vtb-logo-card__meta">mysql</span></span></a>
-  <a class="vtb-logo-card" href="#sqlite"><img src="../../assets/logos/databases/sqlite.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">SQLite</span><span class="vtb-logo-card__meta">sqlite</span></span></a>
-  <a class="vtb-logo-card" href="#oracle-26ai"><img src="../../assets/logos/databases/oracle.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Oracle</span><span class="vtb-logo-card__meta">oracle</span></span></a>
-  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/mssql.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">SQL Server</span><span class="vtb-logo-card__meta">mssql</span></span></a>
-  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/duckdb.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">DuckDB</span><span class="vtb-logo-card__meta">duckdb</span></span></a>
-  <a class="vtb-logo-card" href="#spanner-and-bigquery"><img src="../../assets/logos/databases/bigquery.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">BigQuery</span><span class="vtb-logo-card__meta">bigquery</span></span></a>
-  <a class="vtb-logo-card" href="#spanner-and-bigquery"><img src="../../assets/logos/databases/spanner.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Spanner</span><span class="vtb-logo-card__meta">spanner</span></span></a>
-  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/databricks.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Databricks</span><span class="vtb-logo-card__meta">databricks</span></span></a>
-  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/mongodb.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">MongoDB</span><span class="vtb-logo-card__meta">mongodb</span></span></a>
-  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/db2.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">IBM Db2</span><span class="vtb-logo-card__meta">db2</span></span></a>
-  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/sybase.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Sybase</span><span class="vtb-logo-card__meta">sybase</span></span></a>
-  <a class="vtb-logo-card" href="#redis-and-valkey"><img src="../../assets/logos/databases/redis.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Redis</span><span class="vtb-logo-card__meta">redis</span></span></a>
-  <a class="vtb-logo-card" href="#redis-and-valkey"><img src="../../assets/logos/databases/valkey.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Valkey</span><span class="vtb-logo-card__meta">valkey</span></span></a>
+  <a class="vtb-logo-card" href="#postgresql"><img src="../assets/logos/databases/postgresql.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">PostgreSQL</span><span class="vtb-logo-card__meta">postgres</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../assets/logos/databases/mysql.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">MySQL</span><span class="vtb-logo-card__meta">mysql</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../assets/logos/databases/mariadb.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">MariaDB</span><span class="vtb-logo-card__meta">mysql</span></span></a>
+  <a class="vtb-logo-card" href="#sqlite"><img src="../assets/logos/databases/sqlite.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">SQLite</span><span class="vtb-logo-card__meta">sqlite</span></span></a>
+  <a class="vtb-logo-card" href="#oracle-26ai"><img src="../assets/logos/databases/oracle.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Oracle</span><span class="vtb-logo-card__meta">oracle</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../assets/logos/databases/mssql.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">SQL Server</span><span class="vtb-logo-card__meta">mssql</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../assets/logos/databases/duckdb.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">DuckDB</span><span class="vtb-logo-card__meta">duckdb</span></span></a>
+  <a class="vtb-logo-card" href="#spanner-and-bigquery"><img src="../assets/logos/databases/bigquery.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">BigQuery</span><span class="vtb-logo-card__meta">bigquery</span></span></a>
+  <a class="vtb-logo-card" href="#spanner-and-bigquery"><img src="../assets/logos/databases/spanner.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Spanner</span><span class="vtb-logo-card__meta">spanner</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../assets/logos/databases/databricks.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Databricks</span><span class="vtb-logo-card__meta">databricks</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../assets/logos/databases/mongodb.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">MongoDB</span><span class="vtb-logo-card__meta">mongodb</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../assets/logos/databases/db2.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">IBM Db2</span><span class="vtb-logo-card__meta">db2</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../assets/logos/databases/sybase.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Sybase</span><span class="vtb-logo-card__meta">sybase</span></span></a>
+  <a class="vtb-logo-card" href="#redis-and-valkey"><img src="../assets/logos/databases/redis.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Redis</span><span class="vtb-logo-card__meta">redis</span></span></a>
+  <a class="vtb-logo-card" href="#redis-and-valkey"><img src="../assets/logos/databases/valkey.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Valkey</span><span class="vtb-logo-card__meta">valkey</span></span></a>
 </div>
 <!-- /logos:databases -->
 
@@ -476,7 +478,7 @@ async with AsyncValkeyDriver(config) as driver:
 
 All database drivers raise exceptions rooted at `DatabaseError`, carrying SQLSTATE, vendor code, and an `is_transient` retry flag:
 
-- **SQL errors**: Common subclasses include `NotFoundError`, `IntegrityError`, `OperationalError`, `ConnectionFailure`, `PoolExhaustedError`, `QueryCancelledError`, and `SerializationFailure`. See the [database API reference](../reference/db.md) for the full hierarchy.
+- **SQL errors**: Common subclasses include `NotFoundError`, `IntegrityError`, `OperationalError`, `ConnectionFailure`, `PoolExhaustedError`, `QueryCancelledError`, and `SerializationFailure`. See the [database API reference](../reference/db/core.md) for the full hierarchy.
 - **Google Cloud errors**: `GoogleCloudError` and `GoogleCloudAuthError` expose gRPC status codes, HTTP status, and server retry delays.
 - **Cloud DB dual inheritance**: `SpannerError` and `BigQueryError` inherit from both `GoogleCloudError` and `DatabaseError`. `SpannerAbortedError` also subclasses `SerializationFailure`, and `BigQueryRowError` subclasses `DataError` with per-row failure details on streaming writes.
 

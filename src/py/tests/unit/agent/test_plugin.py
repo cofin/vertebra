@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import msgspec
 import pytest
 from litestar.testing import create_test_client
 
@@ -159,6 +160,57 @@ def test_webmcp_manifest_uses_to_webmcp_dict_and_preserves_consequential_precede
     assert by_name["plain_action"].annotations == plain_spec.annotations.to_webmcp_dict(
         requires_confirmation=plain_spec.requires_confirmation
     )
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (WebMCPConfig(confirmation_endpoint="/x/confirm/{token}"), "/x/confirm/{token}"),
+        (WebMCPConfig(), None),
+    ],
+)
+def test_webmcp_manifest_emits_confirmation_endpoint(config: WebMCPConfig, expected: str | None) -> None:
+    """The WebMCP manifest serializes the configured confirmation route as ``confirmationEndpoint``."""
+    payload = msgspec.to_builtins(build_webmcp_manifest([], config))
+
+    assert payload["confirmationEndpoint"] == expected
+
+
+@pytest.mark.parametrize(
+    ("agent_base_path", "expected"),
+    [
+        ("/assist/", "/assist/confirmations/{token}"),
+        ("/agent", "/agent/confirmations/{token}"),
+    ],
+)
+def test_agent_plugin_advertises_confirmation_endpoint_from_base_path(agent_base_path: str, expected: str) -> None:
+    """AgentPlugin advertises its own confirmation decision route in the WebMCP manifest."""
+    plugin = AgentPlugin(AgentPluginConfig(agent_base_path=agent_base_path, mcp=MCPConfig(webmcp=WebMCPConfig())))
+
+    assert plugin.mcp_http_handler is not None
+    assert plugin.mcp_http_handler.webmcp()["confirmationEndpoint"] == expected
+
+
+def test_agent_plugin_keeps_explicit_confirmation_endpoint() -> None:
+    """An explicit ``WebMCPConfig.confirmation_endpoint`` reaches the manifest verbatim."""
+    endpoint = "https://api.example.com/c/{token}"
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            agent_base_path="/assist",
+            mcp=MCPConfig(webmcp=WebMCPConfig(confirmation_endpoint=endpoint)),
+        )
+    )
+
+    assert plugin.mcp_http_handler is not None
+    assert plugin.mcp_http_handler.webmcp()["confirmationEndpoint"] == endpoint
+
+
+def test_agent_plugin_without_webmcp_config_serves_no_manifest() -> None:
+    """AgentPlugin serves no WebMCP manifest when ``MCPConfig.webmcp`` is unset."""
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig()))
+
+    assert plugin.mcp_http_handler is not None
+    assert plugin.mcp_http_handler.webmcp_path is None
 
 
 def test_skill_catalog_from_config_uses_resolved_paths(

@@ -113,7 +113,10 @@ export class MCPClient {
     this.endpoint = options.endpoint
       ? new URL(options.endpoint, this.baseUrl ? `${this.baseUrl}/` : globalThis.location?.href).href
       : `${this.baseUrl}/mcp`;
-    this.transport = options.transport ?? ((req) => fetch(req));
+    this.transport =
+      options.transport ??
+      ((req, signal) =>
+        signal !== undefined && isRequestCompatibleSignal(signal) ? fetch(req, { signal }) : fetch(req));
     this.traceContext = options.traceContext;
     this.configuredHeaders = this.sanitizeConfiguredHeaders(options.headers);
     this.clientInfo = options.clientInfo === undefined ? MCP_CLIENT_INFO : options.clientInfo;
@@ -207,7 +210,7 @@ export class MCPClient {
       ...(attachSignal ? { signal } : {}),
       body,
     });
-    const responsePromise = this.transport(request, attachSignal ? request.signal : signal);
+    const responsePromise = this.transport(request, signal);
     return !attachSignal && signal !== undefined ? raceWithAbort(responsePromise, signal) : responsePromise;
   }
 
