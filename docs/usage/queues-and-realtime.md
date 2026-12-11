@@ -255,6 +255,26 @@ You can adapt the callback to `bus.publish(payload, [channel])` on a
 `create_channels_backend()` bus. The [TypeScript SDK guide](typescript-sdk.md#live-state)
 shows how to deliver decoded frames to the UI.
 
+A room keeps its newest canonical frames, up to `max_history_size` (default
+1024), and numbers every frame it records. `history_sequence` is the number of
+the latest one. A transport that reconnects with the last number it delivered,
+such as an SSE `Last-Event-ID`, calls `replay_since(last_sequence, principal)`.
+It returns `(sequence, frame)` pairs for the frames the viewer missed, projected
+for that viewer. A viewer further behind than the retained window, or ahead of
+the room, gets one `(history_sequence, snapshot)` pair instead, so a resumed
+viewer never skips a frame. Sockets served by `LiveStateTicketMount` resync with
+a full snapshot on every reconnect.
+
+```python
+frames = await room.broadcast_pending()
+first = room.history_sequence - len(frames) + 1
+for sequence, frame in enumerate(frames, start=first):
+    await send_event(event_id=sequence, data=frame)
+
+for sequence, frame in room.replay_since(int(last_event_id), principal):
+    await send_event(event_id=sequence, data=frame)
+```
+
 Inertia supplies page props on navigation. Live updates arrive through the
 application's event stream or another transport.
 
