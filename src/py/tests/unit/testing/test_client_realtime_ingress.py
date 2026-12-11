@@ -22,6 +22,7 @@ from vertebra.framework.realtime_auth import (
 )
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.testing import AsyncTestClient, SyncTestClient, WebSocketDenialError
+from vertebra.testing._ingress import IngressRealtimeHarness
 
 ORIGIN = "https://app.test"
 TICKET_HEADERS = {"Origin": ORIGIN, "Authorization": "Bearer verified"}
@@ -167,8 +168,16 @@ def test_ingress_mode_nested_plugin_mount() -> None:
             assert StateDeltaFrame.decode(ws.receive_bytes()).opcode == StateOpcode.SYNC_RESPONSE
 
 
-def test_publish_from_another_thread_reaches_waiting_socket() -> None:
-    """A room publication made on another thread's loop reaches a socket waiting on the client loop."""
+def test_publish_from_another_thread_reaches_waiting_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A publication made on another thread's loop is delivered on the client loop's thread."""
+    delivered_on: list[int] = []
+    deliver = IngressRealtimeHarness._deliver
+
+    def recording_deliver(harness: IngressRealtimeHarness, topic: str, payload: bytes) -> None:
+        delivered_on.append(threading.get_ident())
+        deliver(harness, topic, payload)
+
+    monkeypatch.setattr(IngressRealtimeHarness, "_deliver", recording_deliver)
     policy = Policy()
     app, mount = _app(policy)
     with SyncTestClient(app, base_url="https://testserver", realtime_transport="ingress") as client:
@@ -178,8 +187,10 @@ def test_publish_from_another_thread_reaches_waiting_socket() -> None:
             runner = client._runner
             assert runner is not None
             runner.get_loop().call_soon_threadsafe(publisher.start)
-            assert ws.receive_bytes() == b"elsewhere"
+            received = ws.receive_bytes(timeout=1.0)
             publisher.join()
+    assert delivered_on == [threading.get_ident()]
+    assert received == b"elsewhere"
 
 
 def test_recheck_requires_ingress_mode() -> None:
