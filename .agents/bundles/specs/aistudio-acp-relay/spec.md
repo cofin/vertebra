@@ -3,18 +3,18 @@ type: Spec
 flow_id: aistudio-acp-relay
 title: AI Studio Web Export ACP WebSocket Relay
 description: The generated Node 22 server relays the frontend's ACP WebSocket and MCP Streamable HTTP traffic to VERTEBRA_URL instead of falling back to preview mode.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 current_task: aistudio-acp-relay:t01
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.39.0, at: 2026-12-11T00:00:00Z }
-verified: []
+verified: [{ by: agent:code-reviewer, at: "2026-12-11T01:17:52Z", commit: 06acb8fb6 }]
 sources:
   - id: exporter
     resource: repo:src/py/vertebra/agent/aistudio/exporter.py::export_aistudio_app

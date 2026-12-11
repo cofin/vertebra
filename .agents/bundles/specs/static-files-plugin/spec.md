@@ -3,18 +3,18 @@ type: Spec
 flow_id: static-files-plugin
 title: Static Files and SPA Plugin Parity Fixes
 description: Close the remaining gaps in the native StaticFilesPlugin and SPAPlugin so fallback 404s follow the app's exception policy, MIME types match between Python and Rust, and the usage guide shows how to serve a built SPA.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 current_task: static-files-plugin:t01
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.39.0, at: 2026-12-11T00:00:00Z }
-verified: []
+verified: [{ by: agent:code-reviewer, at: "2026-12-11T01:17:52Z", commit: 06acb8fb6 }]
 sources:
   - id: issue-308
     resource: https://github.com/cofin/vertebra/issues/308

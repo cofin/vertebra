@@ -4,7 +4,7 @@ id: refresh-token-rotation:t02
 chapter_id: null
 title: Cookieless CSRF exemption plan flag and CLI label
 description: Add SecurityRuntimePlan.csrf_exempt_cookieless, compile it from route opt csrf_exempt_cookieless, skip CSRF for cookieless requests in the guard, and label it in vtb security routes.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -25,7 +25,7 @@ tests:
   - src/py/tests/unit/framework/security/test_security_platform_runtime.py
 estimated_loc: 130
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

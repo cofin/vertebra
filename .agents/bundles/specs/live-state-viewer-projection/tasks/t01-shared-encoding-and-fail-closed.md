@@ -4,7 +4,7 @@ id: "live-state-viewer-projection:t01"
 chapter_id: null
 title: Share projected encodings and isolate per-group projector failures
 description: Reuse canonical bytes and per-object encodings across visibility groups, and skip only the failing group when a delta projector raises, in LiveStateRoom.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -20,7 +20,7 @@ tests:
   - src/py/tests/unit/framework/test_live_state.py
 estimated_loc: 210
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

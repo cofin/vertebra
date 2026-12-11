@@ -4,7 +4,7 @@ id: testclient-mounts-websockets:t02
 chapter_id: null
 title: Testing docs, realtime docs, knowledge chapters, and websocket_connect docstrings
 description: Document the in-process WebSocket dispatch path, the LiveState testing recipe, and mounted SSE buffering, and complete the public websocket_connect docstrings.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -26,7 +26,7 @@ files:
 tests: []
 estimated_loc: 110
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

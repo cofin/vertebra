@@ -4,7 +4,7 @@ id: "spa-build-config:ch03:t02"
 chapter_id: ch03-worker-entries
 title: Tag staged bundles and map .js worker specifiers
 description: Set ManifestEntry.target for staged worker and service-worker bundles, and let the browser URL rewrite map .js, .mjs, and .jsx specifiers to TypeScript worker sources, with static and Tauri tests.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -23,7 +23,7 @@ tests:
   - src/py/tests/unit/build/test_tauri_target_and_executor.py
 estimated_loc: 160
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

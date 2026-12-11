@@ -4,7 +4,7 @@ id: "live-state-viewer-projection:t03"
 chapter_id: null
 title: Add no-projector and projected room broadcast micro-benchmarks
 description: Register live_room_broadcast_unprojected and live_room_broadcast_projected samples in make bench-micro so the no-projector fast path has a measured baseline.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: behavior_tdd
@@ -21,7 +21,7 @@ tests:
   - src/py/tests/unit/tools/test_benchmarks_cli.py
 estimated_loc: 90
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

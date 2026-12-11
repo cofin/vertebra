@@ -4,7 +4,7 @@ id: sqlspec-native-plugin:t01
 chapter_id: null
 title: Type keys for every distinct driver and connection type
 description: Register a request-scoped type provider for each driver or connection type held by exactly one DI-enabled config, keeping the default-binding rule for shared types.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -20,7 +20,7 @@ tests:
   - src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py
 estimated_loc: 110
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

@@ -4,7 +4,7 @@ id: "spa-build-config:ch03:t01"
 chapter_id: ch03-worker-entries
 title: ManifestEntry.target and AssetManifest.worker_paths
 description: Add an optional target field to ManifestEntry and an AssetManifest.worker_paths(prefix) query that returns dedicated worker URL paths for CrossOriginIsolationPolicy.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -22,7 +22,7 @@ tests:
   - src/py/tests/unit/build/test_assets.py
 estimated_loc: 110
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

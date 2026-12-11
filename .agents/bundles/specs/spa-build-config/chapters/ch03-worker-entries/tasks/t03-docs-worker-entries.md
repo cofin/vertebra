@@ -4,7 +4,7 @@ id: "spa-build-config:ch03:t03"
 chapter_id: ch03-worker-entries
 title: Worker docs and knowledge
 description: Document the manifest target field, the AssetManifest.worker_paths lookup for CrossOriginIsolationPolicy, and .js worker specifier mapping.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -25,7 +25,7 @@ files:
 tests: []
 estimated_loc: 55
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

@@ -4,7 +4,7 @@ id: aistudio-acp-relay:t01
 chapter_id: null
 title: Relay ACP WebSocket upgrades in the generated server.ts
 description: Add a Node built-in WebSocket upgrade tunnel from /api/acp to VERTEBRA_URL plus the ACP path, lazy-load @google/genai, and cover the relay with Node-driven tests against a real ACPMount.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: regression_tdd
@@ -26,7 +26,7 @@ tests:
   - src/py/tests/unit/agent/test_aistudio_export.py
 estimated_loc: 300
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

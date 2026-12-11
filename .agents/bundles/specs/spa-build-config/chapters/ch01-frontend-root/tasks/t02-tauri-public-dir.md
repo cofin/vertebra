@@ -4,7 +4,7 @@ id: "spa-build-config:ch01:t02"
 chapter_id: ch01-frontend-root
 title: Frontend-first Tauri public_dir and doctor scan
 description: Resolve [tool.vertebra.tauri].public_dir through one TauriConfig.resolve_public_dir method shared by Tauri exports and vtb doctor, reject directories that contain frontend_root or overlap its src and node_modules, and cover a src/py plus src/js Tauri export end to end.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -25,7 +25,7 @@ tests:
   - src/py/tests/unit/cli/test_doctor_cli.py
 estimated_loc: 195
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

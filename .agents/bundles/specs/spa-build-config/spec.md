@@ -3,7 +3,7 @@ type: Spec
 flow_id: spa-build-config
 title: SPA Build Configuration Gap Closure
 description: Close the verified gaps left in frontend_root module resolution, custom HTML shell templates, and dedicated worker entries for static and Tauri SPA exports.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
@@ -13,11 +13,11 @@ current_chapter: ch01-frontend-root
 last_reviewed_chapter: null
 current_task: "spa-build-config:ch01:t01"
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.39.0, at: 2026-12-11T00:00:00Z }
-verified: []
+verified: [{ by: agent:code-reviewer, at: "2026-12-11T01:17:52Z", commit: 06acb8fb6 }]
 sources:
   - id: issue-314
     resource: https://github.com/cofin/vertebra/issues/314

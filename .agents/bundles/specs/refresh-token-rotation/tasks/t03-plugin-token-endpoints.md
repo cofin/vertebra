@@ -4,7 +4,7 @@ id: refresh-token-rotation:t03
 chapter_id: null
 title: SecurityPlugin token-pair wiring and built-in refresh and logout endpoints
 description: Add TokenRouteConfig, SecurityPlugin(token_pairs=..., token_routes=...) with DI registration and startup validation, and a private _token_endpoints module serving refresh and logout.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -33,7 +33,7 @@ tests:
   - src/py/tests/unit/framework/security/test_principal.py
 estimated_loc: 480
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

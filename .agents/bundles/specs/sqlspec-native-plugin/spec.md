@@ -3,18 +3,18 @@ type: Spec
 flow_id: sqlspec-native-plugin
 title: Native SQLSpecPlugin Multi-Config Typing, Read Routing, and Litestar Isolation
 description: Close the remaining gaps in the native Vertebra SQLSpecPlugin so every distinct driver type injects by type, replica and routing sessions get request-scoped DI keys, create_sqlspec_plugin stops dropping plugin options, and the zero-litestar guarantee is proven without a subprocess.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 current_task: sqlspec-native-plugin:t01
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.39.0, at: 2026-12-11T00:00:00Z }
-verified: []
+verified: [{ by: agent:code-reviewer, at: "2026-12-11T01:17:52Z", commit: 06acb8fb6 }]
 sources:
   - id: issue-307
     resource: https://github.com/cofin/vertebra/issues/307

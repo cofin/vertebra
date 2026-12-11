@@ -4,7 +4,7 @@ id: static-files-plugin:t04
 chapter_id: null
 title: Document static and SPA serving and sync knowledge chapters
 description: Add a usage guide section for StaticFilesPlugin and SPAPlugin, link it from the static SPA export guide, update the framework reference and changelog line, and sync three knowledge chapters to current behavior.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -32,7 +32,7 @@ files:
 tests: []
 estimated_loc: 140
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

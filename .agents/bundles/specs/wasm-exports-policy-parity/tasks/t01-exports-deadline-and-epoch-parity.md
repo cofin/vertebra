@@ -4,7 +4,7 @@ id: wasm-exports-policy-parity:t01
 chapter_id: null
 title: Enforce exports-mode deadline, enable Wasmtime epoch interruption with a per-module ticker, add parity tests
 description: Add a post-return epoch_timeout_ms deadline to exports-mode calls, fix the write-only Config.epoch_interruption guard, replace the per-call epoch Timer with a per-module ticker, and test both modes from one policy constant.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -19,7 +19,7 @@ files: [src/py/vertebra/wasm/__init__.py]
 tests: [src/py/tests/unit/wasm/test_wasm.py]
 estimated_loc: 240
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

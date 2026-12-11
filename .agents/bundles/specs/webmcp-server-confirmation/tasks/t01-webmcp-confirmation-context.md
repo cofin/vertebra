@@ -4,7 +4,7 @@ id: webmcp-server-confirmation:t01
 chapter_id: null
 title: Handler context, typed decline error, and manifest endpoint precedence in WebMCP
 description: Pass signal and requestUserInteraction to onConfirm, throw WebMCPConfirmationDeclinedError on every decline, and resolve the confirmation endpoint from option, manifest, or default.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -23,7 +23,7 @@ tests:
   - src/ts/vertebra-client/tests/agent/mcp.test.ts
 estimated_loc: 230
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

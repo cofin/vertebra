@@ -4,7 +4,7 @@ id: testclient-mounts-websockets:t01
 chapter_id: null
 title: Regression tests for LiveStatePlugin, nested LiveState mounts, mounted SSE, and 404 WebSocket denials
 description: Pin shipped test-client behavior that has no coverage yet, through public seams in the canonical test-client module.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: characterization
@@ -22,7 +22,7 @@ tests:
   - src/py/tests/unit/testing/test_client.py
 estimated_loc: 150
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

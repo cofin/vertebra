@@ -4,7 +4,7 @@ id: webmcp-server-confirmation:t03
 chapter_id: null
 title: Manifest confirmationEndpoint field and AgentPlugin default
 description: Add WebMCPConfig.confirmation_endpoint, emit it as manifest confirmationEndpoint, and have AgentPlugin advertise its agent confirmation route.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -24,7 +24,7 @@ tests:
   - src/py/tests/unit/agent/test_plugin.py
 estimated_loc: 90
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

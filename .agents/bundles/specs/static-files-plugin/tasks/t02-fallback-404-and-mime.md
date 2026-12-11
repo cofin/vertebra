@@ -4,7 +4,7 @@ id: static-files-plugin:t02
 chapter_id: null
 title: Route fallback 404s through the exception policy and use one explicit MIME table
 description: Replace the hard-coded static 404 response with NotFoundException and replace the mimetypes lookup with the spec's extension table, with Problem Details and direct-sidecar tests.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -21,7 +21,7 @@ tests:
   - src/py/tests/unit/framework/test_static_spa.py
 estimated_loc: 150
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

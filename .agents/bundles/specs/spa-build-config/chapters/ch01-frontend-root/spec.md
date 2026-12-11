@@ -3,7 +3,7 @@ type: Spec
 flow_id: spa-build-config
 title: Frontend Root Resolution
 description: Bun subprocesses resolve packages from frontend_root/node_modules for every source, and the Tauri public_dir resolves frontend-first in exports and vtb doctor.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
@@ -14,11 +14,11 @@ depends_on_chapters: []
 replan_trigger: null
 current_task: "spa-build-config:ch01:t01"
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.39.0, at: 2026-12-11T00:00:00Z }
-verified: []
+verified: [{ by: agent:code-reviewer, at: "2026-12-11T01:17:52Z", commit: 06acb8fb6 }]
 sources:
   - id: issue-314
     resource: https://github.com/cofin/vertebra/issues/314

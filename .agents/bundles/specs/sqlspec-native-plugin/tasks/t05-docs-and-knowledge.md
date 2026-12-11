@@ -4,7 +4,7 @@ id: sqlspec-native-plugin:t05
 chapter_id: null
 title: Docs, changelog, and knowledge updates
 description: Describe distinct driver-type injection, replica and routing session keys, and factory option forwarding in the usage guides, both 0.12.0 changelog entries, and both SQLSpec knowledge chapters.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -30,7 +30,7 @@ files:
 tests: []
 estimated_loc: 75
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

@@ -4,7 +4,7 @@ id: "live-state-viewer-projection:t02"
 chapter_id: null
 title: Fog-of-war, whisper, and client-frame isolation tests through the ingress mount seam
 description: Prove fog-of-war redaction, whisper isolation, and that another group's projector error keeps the caller's socket open, for principals connected through RealtimeConnections and LiveStateTicketMount.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: integration_acceptance
@@ -21,7 +21,7 @@ tests:
   - src/py/tests/unit/server/test_realtime_dispatch.py
 estimated_loc: 190
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

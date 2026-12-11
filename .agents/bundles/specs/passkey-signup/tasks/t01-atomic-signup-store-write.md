@@ -4,7 +4,7 @@ id: passkey-signup:t01
 chapter_id: null
 title: Atomic signup credential write and cancellation-safe compensation
 description: Replace bind_user_handle plus add_credential with one atomic PasskeyStore.add_signup_credential call, index handle owners in MemoryPasskeyStore, and run persistence and discard_account to completion when the finish_signup caller is cancelled.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: regression_tdd
@@ -20,7 +20,7 @@ tests:
   - src/py/tests/unit/framework/test_passkeys.py
 estimated_loc: 230
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

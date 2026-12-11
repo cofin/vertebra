@@ -3,18 +3,18 @@ type: Spec
 flow_id: testclient-mounts-websockets
 title: TestClient Mount and WebSocket Coverage Closure
 description: Pin the shipped TestClient mount dispatch and websocket_connect behavior for LiveStatePlugin, nested mounts, and mounted SSE, and document the in-process WebSocket dispatch path.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
 current_task: testclient-mounts-websockets:t01
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.39.0, at: 2026-12-11T00:00:00Z }
-verified: []
+verified: [{ by: agent:code-reviewer, at: "2026-12-11T01:17:52Z", commit: 06acb8fb6 }]
 sources:
   - id: issue-315
     resource: https://github.com/cofin/vertebra/issues/315

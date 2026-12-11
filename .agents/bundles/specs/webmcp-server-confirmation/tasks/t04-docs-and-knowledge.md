@@ -4,7 +4,7 @@ id: webmcp-server-confirmation:t04
 chapter_id: null
 title: Docs and knowledge chapters for the confirmation loop
 description: Describe the onConfirm handler context, WebMCPConfirmationDeclinedError, and manifest-advertised confirmation endpoints in user docs and OKF knowledge chapters.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -28,7 +28,7 @@ files:
 tests: []
 estimated_loc: 60
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

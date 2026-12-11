@@ -4,7 +4,7 @@ id: static-files-plugin:t01
 chapter_id: null
 title: Block Windows reserved device names in the shared protected-path check
 description: Make is_protected_build_metadata_path reject CON, PRN, AUX, NUL, COM1-COM9, and LPT1-LPT9 segments with any extension, matching the Rust asset check.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: regression_tdd
@@ -21,7 +21,7 @@ tests:
   - src/py/tests/unit/build/test_assets.py
 estimated_loc: 30
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

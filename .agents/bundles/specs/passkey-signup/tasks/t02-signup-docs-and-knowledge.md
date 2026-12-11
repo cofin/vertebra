@@ -4,7 +4,7 @@ id: passkey-signup:t02
 chapter_id: null
 title: Signup usage guide, store reference, changelog, and knowledge sync
 description: Document the passwordless passkey signup ceremony and its rate-limit operations, list the PasskeyStore protocol in the auth reference, and replace bind_user_handle with add_signup_credential in both changelog copies and the knowledge chapter.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -28,7 +28,7 @@ files:
 tests: []
 estimated_loc: 120
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

@@ -3,18 +3,18 @@ type: Spec
 flow_id: passkey-signup
 title: Atomic Passwordless Passkey Signup Persistence
 description: Close the remaining gaps in PasskeyService passwordless signup so a failed or cancelled finish_signup never leaves a handle binding, credential, or account behind, and document the signup ceremony.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 current_task: passkey-signup:t01
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.39.0, at: 2026-12-11T00:00:00Z }
-verified: []
+verified: [{ by: agent:code-reviewer, at: "2026-12-11T01:17:52Z", commit: 06acb8fb6 }]
 sources:
   - id: issue-305
     resource: https://github.com/cofin/vertebra/issues/305

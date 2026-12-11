@@ -4,7 +4,7 @@ id: "spa-build-config:ch01:t01"
 chapter_id: ch01-frontend-root
 title: Bun subprocess NODE_PATH from frontend_root
 description: Give the browser, worker, and service-worker Bun subprocesses an environment whose NODE_PATH starts with frontend_root/node_modules, so sources outside frontend_root resolve frontend packages.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: regression_tdd
@@ -21,7 +21,7 @@ tests:
   - src/py/tests/unit/build/test_spa_export.py
 estimated_loc: 140
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

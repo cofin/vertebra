@@ -4,7 +4,7 @@ id: sqlspec-native-plugin:t02
 chapter_id: null
 title: Replica and routing session providers with shared finalization
 description: Add per-config replica session, replica connection, and opt-in routing session DI keys to the native SQLSpecPlugin, finalized by the existing per-binding hooks through a secondary bucket that costs one emptiness check when unused.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -23,7 +23,7 @@ tests:
   - src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py
 estimated_loc: 320
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

@@ -4,7 +4,7 @@ id: static-files-plugin:t03
 chapter_id: null
 title: Align the Rust static MIME table with Python
 description: Extend vertebra-http mime_for_path to the spec's extension table with case-insensitive matching and no allocation, keeping HTML as text/html.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: regression_tdd
@@ -18,7 +18,7 @@ tests:
   - src/rs/vertebra-http/src/assets.rs
 estimated_loc: 60
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

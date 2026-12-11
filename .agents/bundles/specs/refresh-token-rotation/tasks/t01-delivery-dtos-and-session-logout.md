@@ -4,7 +4,7 @@ id: refresh-token-rotation:t01
 chapter_id: null
 title: Cookie-safe delivery DTOs, find, deliver, and end_session
 description: Add TokenDelivery and the cookie, request, and error DTOs, plus RefreshTokenService.find, TokenPairService.deliver, end_session, and read-only properties.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -24,7 +24,7 @@ tests:
   - src/py/tests/unit/framework/security/test_principal.py
 estimated_loc: 300
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

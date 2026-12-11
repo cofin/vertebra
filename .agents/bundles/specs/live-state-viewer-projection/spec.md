@@ -3,18 +3,18 @@ type: Spec
 flow_id: live-state-viewer-projection
 title: LiveState Per-Viewer Projection Hardening
 description: Close the remaining per-viewer projection gaps in LiveStateRoom and LiveStateTicketMount with shared encodings, per-group fail-closed projection errors, a no-projector micro-benchmark, and fog-of-war and whisper acceptance tests.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 current_task: "live-state-viewer-projection:t01"
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.39.0, at: 2026-12-11T00:00:00Z }
-verified: []
+verified: [{ by: agent:code-reviewer, at: "2026-12-11T01:17:52Z", commit: 06acb8fb6 }]
 sources:
   - id: issue-309
     resource: https://github.com/cofin/vertebra/issues/309

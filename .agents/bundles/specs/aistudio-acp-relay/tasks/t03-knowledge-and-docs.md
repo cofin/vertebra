@@ -4,7 +4,7 @@ id: aistudio-acp-relay:t03
 chapter_id: null
 title: Update knowledge and usage docs and remove the limitation note
 description: Describe the AI Studio web export's ACP WebSocket relay and streaming MCP proxy in knowledge and usage docs, and delete the resolved limitation bullet.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -22,7 +22,7 @@ files:
 tests: []
 estimated_loc: 30
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

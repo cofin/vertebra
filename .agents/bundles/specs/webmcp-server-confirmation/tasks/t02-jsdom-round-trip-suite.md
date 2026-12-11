@@ -4,7 +4,7 @@ id: webmcp-server-confirmation:t02
 chapter_id: null
 title: jsdom-environment round-trip suite and jsdom dev dependency
 description: Add jsdom as a dev dependency and a per-file jsdom Vitest suite proving the WebMCP approve and reject loops run without cross-realm AbortSignal or Request errors.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: integration_acceptance
@@ -28,7 +28,7 @@ tests:
   - src/ts/vertebra-client/tests/webmcp.jsdom.test.ts
 estimated_loc: 170
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

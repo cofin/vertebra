@@ -4,7 +4,7 @@ id: aistudio-acp-relay:t02
 chapter_id: null
 title: Point WebMCP at /api/mcp and stream the HTTP proxy with session headers
 description: Route the generated frontend's WebMCP calls through the local /api/mcp proxy, forward MCP and ACP session headers both ways, stream upstream bodies, and abort upstream fetches on client disconnect.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: regression_tdd
@@ -21,7 +21,7 @@ tests:
   - src/py/tests/unit/agent/test_aistudio_export.py
 estimated_loc: 120
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

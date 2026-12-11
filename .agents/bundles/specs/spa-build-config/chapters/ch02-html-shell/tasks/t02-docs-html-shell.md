@@ -4,7 +4,7 @@ id: "spa-build-config:ch02:t02"
 chapter_id: ch02-html-shell
 title: HTML shell docs and knowledge
 description: Document template entry-script removal, public-directory templates, comment-safe injection, and template ownership of title and mount element.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -24,7 +24,7 @@ files:
 tests: []
 estimated_loc: 35
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

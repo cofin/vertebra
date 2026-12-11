@@ -3,7 +3,7 @@ type: Spec
 flow_id: spa-build-config
 title: Worker Entries
 description: Worker and service-worker bundles carry target in manifest.json, AssetManifest.worker_paths feeds CrossOriginIsolationPolicy, and .js worker specifiers map to TypeScript worker sources.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
@@ -14,11 +14,11 @@ depends_on_chapters: [ch02-html-shell]
 replan_trigger: null
 current_task: "spa-build-config:ch03:t01"
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.39.0, at: 2026-12-11T00:00:00Z }
-verified: []
+verified: [{ by: agent:code-reviewer, at: "2026-12-11T01:17:52Z", commit: 06acb8fb6 }]
 sources:
   - id: issue-313
     resource: https://github.com/cofin/vertebra/issues/313

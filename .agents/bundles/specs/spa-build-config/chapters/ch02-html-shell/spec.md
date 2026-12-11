@@ -3,7 +3,7 @@ type: Spec
 flow_id: spa-build-config
 title: HTML Shell Templates
 description: Vite index.html files work as html_template without edits, and a Create React App public/index.html works as the shell once %PUBLIC_URL% is replaced and the PWA manifest is renamed.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
@@ -14,11 +14,11 @@ depends_on_chapters: [ch01-frontend-root]
 replan_trigger: null
 current_task: "spa-build-config:ch02:t01"
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.39.0, at: 2026-12-11T00:00:00Z }
-verified: []
+verified: [{ by: agent:code-reviewer, at: "2026-12-11T01:17:52Z", commit: 06acb8fb6 }]
 sources:
   - id: issue-312
     resource: https://github.com/cofin/vertebra/issues/312

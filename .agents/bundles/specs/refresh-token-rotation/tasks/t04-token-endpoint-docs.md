@@ -4,7 +4,7 @@ id: refresh-token-rotation:t04
 chapter_id: null
 title: Usage, reference, and knowledge docs for token endpoints
 description: Document cookie-safe delivery, the built-in refresh and logout endpoints, the cookieless CSRF flag, and the new CLI label across usage docs, API reference, both changelog copies, and the framework subdomains chapter.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -30,7 +30,7 @@ files:
 tests: []
 estimated_loc: 160
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

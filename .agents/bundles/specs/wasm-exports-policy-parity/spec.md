@@ -3,18 +3,18 @@ type: Spec
 flow_id: wasm-exports-policy-parity
 title: WASM Exports-Mode Policy Parity
 description: Exports mode enforces epoch_timeout_ms as a post-return deadline, Wasmtime mode enables epoch interruption on current wasmtime, and widening policy fields keep failing closed.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 current_task: wasm-exports-policy-parity:t01
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.39.0, at: 2026-12-11T00:00:00Z }
-verified: []
+verified: [{ by: agent:code-reviewer, at: "2026-12-11T01:17:52Z", commit: 06acb8fb6 }]
 sources:
   - id: wasm-host
     resource: repo:src/py/vertebra/wasm/__init__.py::WASMPluginHost

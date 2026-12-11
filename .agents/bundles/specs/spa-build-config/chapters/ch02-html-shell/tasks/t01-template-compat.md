@@ -4,7 +4,7 @@ id: "spa-build-config:ch02:t01"
 chapter_id: ch02-html-shell
 title: Template entry-script removal, public skip, and comment-safe head
 description: Remove template scripts that load the selected entry source, skip a template that lives in the public directory, and ignore commented </head> tags, with static and Tauri tests.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -23,7 +23,7 @@ tests:
   - src/py/tests/unit/build/test_tauri_target_and_executor.py
 estimated_loc: 230
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

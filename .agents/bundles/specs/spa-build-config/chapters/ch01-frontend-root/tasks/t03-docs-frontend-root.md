@@ -4,7 +4,7 @@ id: "spa-build-config:ch01:t03"
 chapter_id: ch01-frontend-root
 title: Path resolution docs and knowledge
 description: Document the frontend-first and project-root path rules, the internal NODE_PATH handling, and the Tauri public_dir rule in the user guide, changelog, and frontend knowledge chapters.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -29,7 +29,7 @@ files:
 tests: []
 estimated_loc: 70
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

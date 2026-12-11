@@ -4,7 +4,7 @@ id: "live-state-viewer-projection:t04"
 chapter_id: null
 title: Update projection usage docs, changelog, and knowledge chapter
 description: Correct the default viewer key description, document shared encodings and per-group fail-closed projection errors, and add a whisper projector example.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -25,7 +25,7 @@ files:
 tests: []
 estimated_loc: 72
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

@@ -4,7 +4,7 @@ id: sqlspec-native-plugin:t04
 chapter_id: null
 title: Static import-closure gate and in-process Litestar-free boot
 description: Replace the subprocess Litestar check with a static gate over module-level imports and loader calls reachable from native.py and cli.py, plus an in-process boot, request, CLI registration, and shutdown with every Litestar sys.modules key blocked.
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: static_validation
@@ -22,7 +22,7 @@ tests:
   - src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py
 estimated_loc: 120
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null

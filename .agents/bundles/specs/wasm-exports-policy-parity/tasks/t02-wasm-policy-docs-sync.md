@@ -4,7 +4,7 @@ id: wasm-exports-policy-parity:t02
 chapter_id: null
 title: Sync WASM knowledge chapters, usage guide, and changelog
 description: Describe the policy field classification, the exports-mode post-return deadline, and Wasmtime epoch interruption in present tense across five documentation files.
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -27,7 +27,7 @@ files:
 tests: []
 estimated_loc: 35
 plan_revision: 2
-plan_commit: null
+plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
 commit: null
