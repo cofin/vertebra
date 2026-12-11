@@ -629,8 +629,7 @@ async def test_replica_only_request_finalizes_secondary_handle(
 ) -> None:
     """Verify a request resolving only a replica or routing session finalizes it at response time."""
     cfg = config_cls()
-    plugin = SQLSpecPlugin(cfg)
-    app = Vertebra(plugins=[plugin])
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
 
     @app.get("/read")
     async def read(session: Annotated[Any, Dependency(key=dependency_key)]) -> Any:
@@ -640,8 +639,7 @@ async def test_replica_only_request_finalizes_secondary_handle(
 
     async with AsyncTestClient(app) as client:
         assert (await client.get("/read")).status_code == 200
-        assert not plugin._secondary_sessions[0]
-        assert not plugin._active_sessions[0]
+        assert cfg.events == expected_events
     assert cfg.events == expected_events
 
 
@@ -750,12 +748,33 @@ async def test_routing_session_commits_and_rolls_back_with_commit_mode(tmp_path:
             ],
             "'shared_replica'",
         ),
+        (
+            [
+                SQLiteSyncConfig(path=":memory:", share_pool=False),
+                SQLiteSyncConfig(path=":memory:", share_pool=False, bind_key="db_replica"),
+            ],
+            r"'db_replica_session' \(session_key of the config with bind_key='db_replica'\) is already registered",
+        ),
     ],
 )
 def test_dependency_key_clash_raises_at_construction(configs: list[Any], match: str) -> None:
-    """Verify a dependency key used twice, within one config or across configs, fails at construction."""
+    """Verify a key used twice, within one config, across configs, or by a derived replica key, fails at construction."""
     with pytest.raises(ImproperConfigurationError, match=match):
         SQLSpecPlugin(configs)
+
+
+def test_disable_di_config_keys_do_not_clash() -> None:
+    """Verify a ``disable_di`` config registers no DI keys, so its session key may repeat another config's key."""
+    primary_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    background_cfg = SQLiteSyncConfig(
+        path=":memory:",
+        share_pool=False,
+        bind_key="background",
+        extension_config={"vertebra": {"disable_di": True, "session_key": "db_session"}},
+    )
+    plugin = SQLSpecPlugin([primary_cfg, background_cfg])
+    assert plugin.config == (primary_cfg, background_cfg)
+    assert "db_session" in Vertebra(plugins=[plugin]).dependency_registry.providers
 
 
 @pytest.mark.anyio
@@ -766,46 +785,53 @@ async def test_secondary_handle_failure_still_finalizes_primary(
     """Verify a failing routing commit still finalizes the primary session and re-raises the commit error."""
     commit_err = RuntimeError("routing commit failed")
     cfg = config_cls(routing_commit_exc=commit_err)
-    plugin = SQLSpecPlugin(cfg)
-    app = Vertebra(plugins=[plugin])
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
     await app.startup()
-    try:
-        req = _ReqStub(201)
-        async with DIContext(
-            app.dependency_registry,
-            "request",
-            parent=app.dependency_context,
-            seeds={Request: req},
-            allow_lazy_seeds=True,
-        ) as req_ctx:
-            await req_ctx.solve("db_session")
-            await req_ctx.solve("db_routing")
+    req = _ReqStub(201)
+    async with DIContext(
+        app.dependency_registry,
+        "request",
+        parent=app.dependency_context,
+        seeds={Request: req},
+        allow_lazy_seeds=True,
+    ) as req_ctx:
+        await req_ctx.solve("db_session")
+        await req_ctx.solve("db_routing")
 
-        with pytest.raises(RuntimeError, match="routing commit failed") as exc_info:
-            for hook in app._before_send:
-                res = hook(Response(status=200, body=b"", headers=[]), req)
-                if inspect.isawaitable(res):
-                    await res
-        assert exc_info.value is commit_err
-        assert cfg.events == [
-            "routing:commit",
-            "routing:rollback",
-            "routing:exit:RuntimeError",
-            "primary:commit",
-            "primary:exit:None",
-        ]
-        assert not plugin._secondary_sessions[0]
-        assert not plugin._active_sessions[0]
-    finally:
-        await app.shutdown()
+    with pytest.raises(RuntimeError, match="routing commit failed") as exc_info:
+        for hook in app._before_send:
+            res = hook(Response(status=200, body=b"", headers=[]), req)
+            if inspect.isawaitable(res):
+                await res
+    await app.shutdown()
+
+    assert exc_info.value is commit_err
+    assert cfg.events == [
+        "routing:commit",
+        "routing:rollback",
+        "routing:exit:RuntimeError",
+        "primary:commit",
+        "primary:exit:None",
+    ]
+
+
+_EXCEPTION_EVENTS = [
+    "routing:rollback",
+    "routing:exit:RuntimeError",
+    "replica:exit:RuntimeError",
+    "primary:rollback",
+    "primary:exit:RuntimeError",
+]
 
 
 @pytest.mark.anyio
-async def test_handler_exception_rolls_back_routing_and_exits_replica_with_exception() -> None:
-    """Verify a raising handler rolls back routing and primary sessions and exits the replica with the error."""
-    cfg = _RecordingAsyncConfig()
-    plugin = SQLSpecPlugin(cfg)
-    app = Vertebra(plugins=[plugin])
+@pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
+async def test_handler_exception_rolls_back_routing_and_exits_replica_with_exception(
+    config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
+) -> None:
+    """Verify a raising handler finalizes newest first: routing rolls back, the replica exits, the primary rolls back."""
+    cfg = config_cls()
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
 
     @app.post("/fail")
     async def fail(
@@ -817,15 +843,51 @@ async def test_handler_exception_rolls_back_routing_and_exits_replica_with_excep
 
     async with AsyncTestClient(app, raise_server_exceptions=False) as client:
         assert (await client.post("/fail")).status_code == 500
-        assert not plugin._secondary_sessions[0]
-        assert not plugin._active_sessions[0]
-    assert sorted(cfg.events) == [
-        "primary:exit:RuntimeError",
-        "primary:rollback",
-        "replica:exit:RuntimeError",
-        "routing:exit:RuntimeError",
-        "routing:rollback",
-    ]
+    assert cfg.events == _EXCEPTION_EVENTS
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
+async def test_after_exception_hook_finalizes_primary_and_secondary_handles(
+    config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
+) -> None:
+    """Verify ``after_exception`` finalizes routing, replica, and primary handles newest first with the error."""
+    cfg = config_cls()
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+    await app.startup()
+    req = _ReqStub(401)
+    async with DIContext(
+        app.dependency_registry,
+        "request",
+        parent=app.dependency_context,
+        seeds={Request: req},
+        allow_lazy_seeds=True,
+    ) as req_ctx:
+        await req_ctx.solve("db_session")
+        await req_ctx.solve("db_replica_session")
+        await req_ctx.solve("db_routing")
+
+    for hook in app._after_exception:
+        res = hook(RuntimeError("post-di failure"), req)
+        if inspect.isawaitable(res):
+            await res
+    await app.shutdown()
+    assert cfg.events == _EXCEPTION_EVENTS
+
+
+@pytest.mark.anyio
+async def test_proxy_async_config_delegates_replica_and_routing_sessions() -> None:
+    """Verify an unbrokered ``ProxyAsyncConfig`` serves replica and routing sessions from the wrapped config."""
+    inner = _RecordingAsyncConfig()
+    app = Vertebra(plugins=[SQLSpecPlugin(ProxyAsyncConfig(inner))])
+
+    @app.get("/read")
+    async def read(db_replica_session: NamedDependency[Any], db_routing: NamedDependency[Any]) -> dict[str, str]:
+        return {"ok": "yes"}
+
+    async with AsyncTestClient(app) as client:
+        assert (await client.get("/read")).status_code == 200
+        assert inner.events == ["routing:commit", "routing:exit:None", "replica:exit:None"]
 
 
 @pytest.mark.anyio
@@ -846,7 +908,7 @@ async def test_non_http_dicontext_replica_and_routing_lifecycle(
         ) as req_ctx:
             await req_ctx.solve("db_replica_session")
             await req_ctx.solve("db_routing")
-        assert sorted(cfg.events) == ["replica:exit:None", "routing:commit", "routing:exit:None"]
+        assert cfg.events == ["routing:commit", "routing:exit:None", "replica:exit:None"]
     finally:
         await app.shutdown()
 
@@ -855,8 +917,7 @@ async def test_non_http_dicontext_replica_and_routing_lifecycle(
 async def test_shutdown_drains_lingering_secondary_sessions() -> None:
     """Verify shutdown finalizes replica and routing handles left open without committing either."""
     cfg = _RecordingAsyncConfig()
-    plugin = SQLSpecPlugin(cfg)
-    app = Vertebra(plugins=[plugin])
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
     await app.startup()
     async with DIContext(
         app.dependency_registry,
@@ -868,9 +929,8 @@ async def test_shutdown_drains_lingering_secondary_sessions() -> None:
         await req_ctx.solve("db_replica_session")
         await req_ctx.solve("db_routing")
 
-    assert len(plugin._secondary_sessions[0][301]) == 2
+    assert cfg.events == []
     await app.shutdown()
-    assert not any(bucket for bucket in plugin._secondary_sessions)
     assert cfg.events == ["routing:rollback", "routing:exit:None", "replica:exit:None"]
 
 

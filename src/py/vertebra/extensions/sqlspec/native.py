@@ -489,18 +489,32 @@ def _resolve_binding(cfg: SQLSpecConfigInput) -> _ConfigBinding:
 
 
 def _validate_multi_config(bindings: tuple[_ConfigBinding, ...]) -> None:
-    """Ensure every dependency key of every binding is unique, within one config and across configs.
+    """Ensure every key the bindings register is unique, within one config and across configs.
+
+    A DI-enabled binding registers all of its dependency keys, so a ``bind_key`` or ``session_key`` that
+    produces another config's derived replica or routing key is rejected. A ``disable_di`` binding
+    registers no DI keys; only its ``pool_key`` counts, and only when it manages its pool in app state.
 
     Raises:
-        ImproperConfigurationError: If two dependency keys share a name. The message names the key
-            and the settings of the clashing config that produce it.
+        ImproperConfigurationError: If two keys share a name. The message names the key, the settings
+            that produce it, and the ``bind_key`` of the config that clashes.
     """
     seen: set[str] = set()
     for binding in bindings:
-        for key in binding.dependency_keys:
+        if not binding.disable_di:
+            keys = binding.dependency_keys
+        elif binding.manage_lifespan:
+            keys = (binding.pool_key,)
+        else:
+            keys = ()
+        for key in keys:
             if key in seen:
                 fields = ", ".join(field for field in _DEPENDENCY_KEY_FIELDS if getattr(binding, field) == key)
-                msg = f"SQLSpecPlugin dependency key {key!r} ({fields}) must be unique across all configs and keys"
+                bind_key = getattr(binding.config, "bind_key", None)
+                msg = (
+                    f"SQLSpecPlugin key {key!r} ({fields} of the config with bind_key={bind_key!r}) is already "
+                    "registered; session, connection, pool, replica, and routing keys must be unique across all configs"
+                )
                 raise ImproperConfigurationError(msg)
             seen.add(key)
 
