@@ -159,4 +159,6 @@ module = WASMModuleConfig(
 host = WASMPluginHost()
 ```
 
-The same policy works in unit tests that register plain Python functions with `host.register_module(module, exports={...})`. A Python export is never interrupted: the timeout is checked when it returns, and an overrun raises `WASMExecutionError`. Options that widen access (`allow_network=True`, `allowed_preopen_dirs`, and `env_vars`) raise `ImproperConfigurationError` for Python exports, and for guest modules when the installed wasmtime cannot enforce them.
+`env_vars={"APP_MODE": "edge"}` gives a WASI guest exactly those environment variables and none of the host's. Keys must be non-empty and contain neither `=` nor NUL, and values must not contain NUL.
+
+The same policy works in unit tests that register plain Python functions with `host.register_module(module, exports={...})`. A Python export is never interrupted: the timeout is checked when it returns, and an overrun raises `WASMExecutionError`. Python exports run in-process with no WASI sandbox, so registering one with an option that widens access (`allow_network=True`, `allowed_preopen_dirs`, or `env_vars`) raises `ImproperConfigurationError` naming the option. Guest modules raise the same error when the installed wasmtime cannot enforce an option; wasmtime 51 enforces `env_vars` and `allowed_preopen_dirs` but not `allow_network=True`.

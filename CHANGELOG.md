@@ -24,7 +24,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 ### Changed
 
-- Python functions registered with `WASMPluginHost.register_module(..., exports=...)` are held to the policy's `epoch_timeout_ms` (default 500 ms). A slower function raises `WASMExecutionError` after it returns, so its side effects have already run ([#311](https://github.com/cofin/vertebra/issues/311)).
+- Python functions registered with `WASMPluginHost.register_module(..., exports=...)` are held to the policy's `epoch_timeout_ms` (default 500 ms). A slower function raises `WASMExecutionError` after it returns, so its side effects have already run. The `ImproperConfigurationError` raised for registering them under a policy that sets `allow_network=True`, `allowed_preopen_dirs`, or `env_vars` names each option, and `WASMSandboxPolicy` raises `ValueError` for `env_vars` keys that are empty or contain `=` or NUL and for values that contain NUL ([#311](https://github.com/cofin/vertebra/issues/311)).
 - Public classes are named for what they are instead of how they are built. The old names are removed without aliases:
   - Shared-memory queues, caches, and brokers: `ShmCache` → `SharedCache`, `ShmCacheStats` → `SharedCacheStats`, `ShmQueueRing` → `SharedQueue`, `SpanRing` → `SpanBuffer`, `SHMQueueBackend` → `SharedQueueBackend`, `SHMQueueBackendConfig` → `SharedQueueBackendConfig`, `SHMExecutionBackend` → `SharedExecutionBackend`, `SyncSHMSessionBroker` / `AsyncSHMSessionBroker` → `SyncSessionBroker` / `AsyncSessionBroker`, and `SyncSHMBrokerTransport` / `AsyncSHMBrokerTransport` → `SyncBrokerTransport` / `AsyncBrokerTransport`.
   - Dispatch and codecs: `FastPath` → `DirectRouteDispatcher`, `AsgiFastPathBase` / `WsgiFastPathBase` → `AsgiDirectRouteBase` / `WsgiDirectRouteBase`, `FastPathProvider` → `RouteDispatchProvider`, `DirectPlan` → `CompiledHandlerPlan`, `ZeroCopyServiceMixin` → `SchemaServiceMixin`, `ZeroCopyCodecRegistry` → `TypeCodecRegistry`, `TypeAdapterPlan` → `TypeCodecPlan`, `JSONRPCFrameAccelerator` → `JSONRPCFrameClassifier`, `IsolatedDeclarationsGenerator` → `TypeDeclarationGenerator`, `ArrowStreamCapsuleProxy` / `ArrowArrayCapsuleProxy` → `ArrowStreamView` / `ArrowArrayView`, `ThreadOffloadAsyncDatabaseDriver` → `DelegatedAsyncDatabaseDriver`, `ObjectStoreLitestarStore` → `ObjectKVStore`, `PushdownEmbedder` → `DatabaseEmbedder`, and `StaticEmbedderCore` → `StaticTextEmbedder`.
@@ -56,7 +56,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 - `@vertebra/client` accepts `AbortSignal` and `Request` objects created in another JavaScript realm, such as an iframe or a test environment.
 - Static serving returns `404` for `tauri.conf.json` and paths under `.vertebra/`.
-- Wasmtime guest modules enforce `epoch_timeout_ms` on wasmtime releases that expose `Config.epoch_interruption` as a write-only setting, and concurrent calls on one module each keep their own timeout ([#311](https://github.com/cofin/vertebra/issues/311)).
+- Wasmtime guest modules enforce `epoch_timeout_ms` on wasmtime releases that expose `Config.epoch_interruption` as a write-only setting, and concurrent calls on one module each keep their own timeout. They also pass `WASMSandboxPolicy(env_vars=...)` to the guest instead of rejecting it, and the guest sees exactly those variables and none of the host's ([#311](https://github.com/cofin/vertebra/issues/311)).
 
 ## 0.11.0
 
