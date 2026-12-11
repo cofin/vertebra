@@ -18,7 +18,7 @@ Practical guides for building, scaling, testing, and deploying applications with
 | --- | --- |
 | **[Server & Workers](server-and-workers.md)** | Embedded and shared-memory topologies, worker lanes, CLI runner commands, ASGI/WSGI/RSGI adapters, and free-threaded Python execution. |
 | **[Packaging & Deployment](packaging-and-deployment.md)** | Standalone and single-file builds, TypeScript/Zod/OpenAPI/Protobuf codegen, container cgroups, and WebAssembly sandboxes. |
-| **[Testing](testing.md)** | In-process handler testing, dependency overrides, JSON/YAML fixture loaders, and in-memory object store, SQLite, and queue test backends. |
+| **[Testing](testing/index.md)** | In-process handler testing, dependency overrides, JSON/YAML fixture loaders, and in-memory object store, SQLite, and queue test backends. |
 
 ## Databases & Analytics
 

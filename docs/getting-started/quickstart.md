@@ -71,4 +71,4 @@ HTTP 201 with `{"id":1,"name":"Notebook","quantity":2}`. Open
 
 - Group handlers and configure guards in [Routing & Handlers](../usage/routing-and-handlers.md).
 - Set up worker modes and environment variables in [Configuration](configuration.md).
-- Exercise application routes from pytest in [Testing](../usage/testing.md).
+- Exercise application routes from pytest in [Testing](../usage/testing/index.md).
