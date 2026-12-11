@@ -11,4 +11,3 @@ Active specifications. Each closes the gaps left after the 0.12.0 release shippe
 * [webmcp-server-confirmation](webmcp-server-confirmation/spec.md) — [planned] Confirmation handler context, a typed decline error, manifest-advertised confirmation endpoints, and real jsdom coverage for WebMCP (#310).
 * [wasm-exports-policy-parity](wasm-exports-policy-parity/spec.md) — [planned] Enforced epoch timeouts in exports mode and Wasmtime mode, with a per-module epoch ticker so concurrent calls keep their own budgets (#311).
 * [spa-build-config](spa-build-config/spec.md) — [planned] Three chapters: `frontend_root` module resolution and Tauri `public_dir`, HTML shell template compatibility, and worker entry manifest targets (#314, #312, #313).
-* [testclient-mounts-websockets](testclient-mounts-websockets/spec.md) — [planned] Regression tests and docs for the shipped TestClient mount dispatch and `websocket_connect` paths (#315).
