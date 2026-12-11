@@ -687,19 +687,41 @@ def _project_skirmish_snapshot(snapshot: dict[str, Any], principal: Principal | 
     return projected
 
 
-def _project_skirmish_delta(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
-    viewer = _subject(principal)
-    if frame.field_id == BOARD_FID:
-        return StateDeltaFrame(
-            opcode=frame.opcode,
-            state_id=frame.state_id,
-            field_id=frame.field_id,
-            timestamp_ns=frame.timestamp_ns,
-            value=_mask_board(frame.value, viewer),
-        )
-    if frame.field_id == WHISPER_FID:
-        return frame if _whisper_involves(frame.value, viewer) else None
-    return frame
+def _with_value(frame: StateDeltaFrame, value: Any) -> StateDeltaFrame:
+    return StateDeltaFrame(
+        opcode=frame.opcode,
+        state_id=frame.state_id,
+        field_id=frame.field_id,
+        timestamp_ns=frame.timestamp_ns,
+        value=value,
+    )
+
+
+def _skirmish_delta_projector() -> Callable[[StateDeltaFrame, Principal | None], StateDeltaFrame | None]:
+    audience: set[str] = set()
+
+    def sees_whisper(whisper: Any, viewer: str | None) -> bool:
+        if isinstance(whisper, dict):
+            audience.clear()
+            audience.update(str(whisper.get(key)) for key in ("from", "to"))
+        return viewer in audience
+
+    def project(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        viewer = _subject(principal)
+        if frame.opcode == StateOpcode.BATCH_PATCH and isinstance(frame.value, dict):
+            patch = dict(frame.value)
+            if "board" in patch:
+                patch["board"] = _mask_board(patch["board"], viewer)
+            if "whisper" in patch and not sees_whisper(patch["whisper"], viewer):
+                del patch["whisper"]
+            return _with_value(frame, patch) if patch else None
+        if frame.field_id == BOARD_FID:
+            return _with_value(frame, _mask_board(frame.value, viewer))
+        if frame.field_id == WHISPER_FID:
+            return frame if sees_whisper(frame.value, viewer) else None
+        return frame
+
+    return project
 
 
 def _skirmish_connections() -> tuple[Skirmish, LiveStateRoom, RealtimeConnections]:
@@ -708,7 +730,7 @@ def _skirmish_connections() -> tuple[Skirmish, LiveStateRoom, RealtimeConnection
         "doc",
         state,
         project_snapshot=_project_skirmish_snapshot,
-        project_delta=_project_skirmish_delta,
+        project_delta=_skirmish_delta_projector(),
     )
     return state, room, RealtimeConnections([("/live", _mount(_fixed(room)))])
 
@@ -770,6 +792,45 @@ async def test_whisper_reaches_only_sender_and_recipient(published: list[tuple[s
     assert "whisper" not in green_snapshot
     assert green_snapshot == {"board": None}
     assert (await _sync_snapshot(connections, 2))["whisper"] == whisper
+
+
+async def test_whisper_batch_patch_and_delete_reach_only_participants(published: list[tuple[str, bytes]]) -> None:
+    """A batch patch hides the whisper key from a third player, and deleting the whisper reaches only its participants."""
+    state, _room, connections = _skirmish_connections()
+    await _open(connections, 1, _session(subject="red"))
+    await _open(connections, 2, _session(subject="blue"))
+    await _open(connections, 3, _session(subject="green"))
+
+    whisper = {"from": "red", "to": "blue", "text": "hold"}
+    base_ts = time.time_ns() + 1_000_000_000
+    patch = StateDeltaFrame(
+        opcode=StateOpcode.BATCH_PATCH,
+        state_id=state.state_id,
+        field_id=0,
+        timestamp_ns=base_ts,
+        value={"board": {"a1": "red", "b2": "green"}, "whisper": whisper},
+    ).encode()
+    status, body = await connections.handle(_request(_op(2, 1, patch)))
+    assert (status, _records(body)) == (200, [])
+    by_topic = {topic: StateDeltaFrame.decode(payload).value for topic, payload in published}
+    assert by_topic == {
+        "\x00rt:/live:doc#team:red": {"board": {"a1": "red", "b2": "fog"}, "whisper": whisper},
+        "\x00rt:/live:doc#team:blue": {"board": {"a1": "fog", "b2": "fog"}, "whisper": whisper},
+        "\x00rt:/live:doc#team:green": {"board": {"a1": "fog", "b2": "green"}},
+    }
+
+    published.clear()
+    delete = StateDeltaFrame(
+        opcode=StateOpcode.FIELD_DELETE,
+        state_id=state.state_id,
+        field_id=WHISPER_FID,
+        timestamp_ns=base_ts + 1,
+    ).encode()
+    status, body = await connections.handle(_request(_op(2, 1, delete)))
+    assert (status, _records(body)) == (200, [])
+    assert sorted(topic for topic, _ in published) == ["\x00rt:/live:doc#team:blue", "\x00rt:/live:doc#team:red"]
+    assert all(StateDeltaFrame.decode(payload).opcode == StateOpcode.FIELD_DELETE for _, payload in published)
+    assert "whisper" not in await _sync_snapshot(connections, 2)
 
 
 async def test_other_group_projector_failure_keeps_caller_socket_open(
