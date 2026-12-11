@@ -294,15 +294,54 @@ def test_mounted_vertebra_sub_app() -> None:
 ## Testing WebSocket Endpoints
 
 Vertebra apps do not declare WebSocket routes directly. `websocket_connect`
-drives mounted ASGI apps, including ones inside nested `Vertebra` mounts, and
-`LiveStateTicketMount` / `LiveStatePlugin`, by calling the mounted ASGI callable
-with an in-process `websocket` scope. A WebSocket URL raises
-`WebSocketDenialError` with status `404` when no ASGI mount covers it, or when
-the longest matching mount is a WSGI or RSGI app. Native HTTP routes are never
-WebSocket targets: a native route path under an ASGI mount prefix serves HTTP
-requests from the native route and WebSocket requests from that mount.
+drives mounted ASGI and RSGI apps, including ones inside nested `Vertebra`
+mounts, and `LiveStateTicketMount` / `LiveStatePlugin`. ASGI apps receive an
+in-process `websocket` scope; RSGI apps receive an RSGI 1.6 `ws` scope and
+WebSocket protocol, the same ones the server provides. A WebSocket URL raises
+`WebSocketDenialError` with status `404` when no ASGI or RSGI mount covers it,
+or when the longest matching mount is a WSGI app. Native HTTP routes are never
+WebSocket targets: a native route path under an ASGI or RSGI mount prefix serves
+HTTP requests from the native route and WebSocket requests from that mount.
 
-Open in-process ASGI WebSocket sessions with
+An RSGI app that calls `protocol.close(status)` before `accept()` rejects the
+upgrade with HTTP `status` (`403` unless it is a 4xx or 5xx code), and one that
+returns without accepting is rejected with `403`; both raise
+`WebSocketDenialError`. After `accept()`, `close(code)` closes with that
+WebSocket close code (default `1000`):
+
+```python
+import pytest
+
+from vertebra import Vertebra
+from vertebra.testing import SyncTestClient, WebSocketDenialError
+
+
+class EchoSocket:
+    async def __rsgi__(self, scope, protocol) -> None:
+        if scope.path == "/private":
+            protocol.close(401)
+            return
+        transport = await protocol.accept()
+        message = await transport.receive()
+        await transport.send_str(f"{scope.root_path}{scope.path}:{message.data}")
+        protocol.close()
+
+
+def test_rsgi_websocket_mount() -> None:
+    app = Vertebra()
+    app.mount("/rsgi", EchoSocket(), protocol="rsgi")
+
+    with SyncTestClient(app) as client:
+        with client.websocket_connect("/rsgi/room") as ws:
+            ws.send_text("hi")
+            assert ws.receive_text() == "/rsgi/room:hi"
+        with pytest.raises(WebSocketDenialError) as denied:
+            with client.websocket_connect("/rsgi/private"):
+                pass
+        assert denied.value.status_code == 401
+```
+
+Open in-process WebSocket sessions with
 `client.websocket_connect(...)`. `SyncTestClient.websocket_connect` yields a
 `SyncWebSocketTestSession`, and `AsyncTestClient.websocket_connect` yields an
 `AsyncWebSocketTestSession`:

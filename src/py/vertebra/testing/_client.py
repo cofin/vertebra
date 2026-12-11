@@ -1809,7 +1809,7 @@ class SyncTestClient(_BaseTestClient):
         extensions: Mapping[str, Mapping[str, Any]] | None = None,
         handshake_timeout: float | None = 5.0,
     ) -> Iterator[SyncWebSocketTestSession]:
-        """Open a synchronous in-process WebSocket session against a mounted ASGI application.
+        """Open a synchronous in-process WebSocket session against a mounted ASGI or RSGI application.
 
         Args:
             url: Absolute or base-relative URL; the scheme selects ``ws`` or ``wss``.
@@ -1826,7 +1826,7 @@ class SyncTestClient(_BaseTestClient):
             The accepted session, closed with code ``1000`` on exit.
 
         Raises:
-            WebSocketDenialError: The path matches no ASGI mount or the server denied the upgrade with an HTTP response.
+            WebSocketDenialError: The path matches no ASGI or RSGI mount or the server denied the upgrade with an HTTP response.
             WebSocketDisconnect: The server closed before accepting, or the application raised
                 before accepting with ``raise_server_exceptions=False`` (code ``1011``).
             Exception: The application raised before accepting with ``raise_server_exceptions=True``;
@@ -2101,7 +2101,7 @@ class AsyncTestClient(_BaseTestClient):
         extensions: Mapping[str, Mapping[str, Any]] | None = None,
         handshake_timeout: float | None = 5.0,
     ) -> AsyncIterator[AsyncWebSocketTestSession]:
-        """Open an asynchronous in-process WebSocket session against a mounted ASGI application.
+        """Open an asynchronous in-process WebSocket session against a mounted ASGI or RSGI application.
 
         Args:
             url: Absolute or base-relative URL; the scheme selects ``ws`` or ``wss``.
@@ -2118,7 +2118,7 @@ class AsyncTestClient(_BaseTestClient):
             The accepted ``AsyncWebSocketTestSession``, closed with code ``1000`` on exit.
 
         Raises:
-            WebSocketDenialError: The path matches no ASGI mount or the server denied the upgrade with an HTTP response.
+            WebSocketDenialError: The path matches no ASGI or RSGI mount or the server denied the upgrade with an HTTP response.
             WebSocketDisconnect: The server closed before accepting, or the application raised
                 before accepting with ``raise_server_exceptions=False`` (code ``1011``).
             Exception: The application raised before accepting with ``raise_server_exceptions=True``;
