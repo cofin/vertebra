@@ -333,7 +333,7 @@ Host and port comparison never compares the raw scheme:
 | Native route on a `ws_mounts` path | Rust serves the pub/sub socket; the route is unreachable, and the docs say so | docs |
 | Native route on a nested `Vertebra` mount | Served only if the ch01:t11 Worker probe passes; see ch01 spec | ch01:t06, t11 |
 | `required()` default policy, no credentials | HTTP 401 before the handler runs | ch01:t09 |
-| Multi-request batch holding a reserved ID | Reserved request goes to `_handle_reserved_request`; others dispatch normally | ch01:t12 |
+| Reserved WebSocket or realtime operation | Arrives as a one-request batch; the `batch_len == 1` check routes it to `_handle_reserved_request` ahead of the single-root drivers | ch01:t12 |
 | Handler slower than 10 s to accept | Rust answers 504; the handler's next receive raises `WebSocketDisconnect` | docs |
 | Handler stops reading; client keeps sending | Bridge queues 64 frames; the next frame op waits; after 30 s Rust stops forwarding and ends the connection | docs |
 | Handler sends faster than the client reads | `send_*` awaits once 64 messages are queued | ch01:t01 |
@@ -447,7 +447,7 @@ Changelog text, for the changelog owner:
   - [x] [8589acb8] native-websocket-routes:ch01:t09 — Connect tokens and SecurityPlugin handshakes (chapters/ch01-native-routes/tasks/t09-connect-tokens.md)
   - [x] [cee55c29] native-websocket-routes:ch01:t10 — Bridge resolves native routes first (chapters/ch01-native-routes/tasks/t10-bridge-native-first.md)
   - [x] [e19c9598] native-websocket-routes:ch01:t11 — Worker builds the router at startup (chapters/ch01-native-routes/tasks/t11-worker-startup.md)
-  - [x] [65b68e35] native-websocket-routes:ch01:t12 — Reserved IDs leave batch fast paths (chapters/ch01-native-routes/tasks/t12-reserved-batch-filter.md)
+  - [x] [004043d0] native-websocket-routes:ch01:t12 — Reserved operations bypass batch fast paths (chapters/ch01-native-routes/tasks/t12-reserved-batch-filter.md)
   - [x] [6a59ad2b] native-websocket-routes:ch01:t13 — Test client reaches native routes (chapters/ch01-native-routes/tasks/t13-test-client-native.md)
   - [x] [86f7cd8b] native-websocket-routes:ch01:t14 — AsyncAPI channels and OpenAPI exclusion (chapters/ch01-native-routes/tasks/t14-asyncapi-openapi.md)
   - [x] [346fab62] native-websocket-routes:ch01:t15 — Public exports (chapters/ch01-native-routes/tasks/t15-public-exports.md)

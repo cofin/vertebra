@@ -58,8 +58,8 @@ Add `WebSocketRouteApp` (chapter section 2.2) in the RSGI adapter pattern [^rsgi
 1. Read `websocket.connect`; any other first message returns without sending.
 2. Build the handshake `Request.from_parts("GET", path_with_query, headers=scope["headers"], handler_id=handler_id("WEBSOCKET", route.path), tls=scope["scheme"] == "wss", path_params=raw_path_params, client=scope["client"])`.
 3. Run `_admit(scope, send, request)`, an empty hook here; t08 and t09 fill it. A false return ends the call.
-4. Build `WebSocket` with `subprotocol_preference=route.websocket.subprotocols`, `connect_token_parameter` from `route.websocket.ws_security.connect_token_query_parameter` when `ws_security` is set (default `"connect_token"`), and the route's `type_encoders`. Store it in `request.state[WEBSOCKET_STATE_KEY]`.
-5. Await or call `match.spec.invoker(request)`. Guards and DI run inside it. Generator dependencies tear down when the invoker returns, which is when the connection ends.
+4. Build `WebSocket` with the match's converted `path_params`, `subprotocol_preference=entry.options.subprotocols`, `connect_token_parameter` from `entry.options.ws_security.connect_token_query_parameter` when `ws_security` is set (default `"connect_token"`), and the route's `type_encoders`. Store it in `request.state[WEBSOCKET_STATE_KEY]`.
+5. Await or call `match.entry.spec.invoker(request)`. Guards and DI run inside it. Generator dependencies tear down when the invoker returns, which is when the connection ends.
 6. Map outcomes with root `spec.md` section 2.4 through one private `_deny(scope, send, status, headers, close_code)` helper.
 
 - Unexpected exceptions propagate unchanged. Route-level `exception_handlers` never run.

@@ -57,7 +57,7 @@ Create `vertebra.framework._websocket` with `WebSocket` (root `spec.md` section 
 ## Contracts & Edge Cases
 
 - Constructor (keyword-only, internal callers): `WebSocket(scope, receive, send, *, request, path_params, subprotocol_preference=(), connect_token_parameter="connect_token", authorization=None, type_encoders=None)`. The adapter passes `ws_security.connect_token_query_parameter` when the route sets `ws_security`.
-- `headers`, `cookies`, `query_params`, `client`, and `path` read from `request`.
+- `headers`, `cookies`, `query_params`, `client`, and `path` read from `request`. `cookies` parses every `Cookie` line with `security/_surface.py::_parse_cookies`, the parser HTTP cookie parameters share; the first pair for a name wins and surrounding quotes are removed.
 - `subprotocols` reads `scope["subprotocols"]` and drops both connect-token forms: items that start with `wsct.` and items that start with `<connect_token_parameter>.wsct.`.
 - `accept(subprotocol=None, headers=())`:
   - With no explicit protocol and a non-empty preference, select the first preferred protocol the client offered, else none.
@@ -72,7 +72,8 @@ Create `vertebra.framework._websocket` with `WebSocket` (root `spec.md` section 
 - `iter_text`, `iter_bytes`, `iter_json` stop at `WebSocketDisconnect` without raising.
 - `send_json` encodes with `encode_json_bytes_with_encoders(data, type_encoders)` and sends text.
 - `send_*` after close raises `WebSocketDisconnect` with the recorded code, or `1006` when the client left.
-- `close(code, reason)` sends `websocket.close` before or after accept, truncates the reason to 123 UTF-8 bytes, and is a no-op the second time.
+- Receive and send calls share one `_ensure_open` check: before `accept()` it raises `RuntimeError`; after close it raises `WebSocketDisconnect` with the recorded close code.
+- `close(code, reason)` sends `websocket.close` before or after accept, truncates the reason to 123 UTF-8 bytes with `_truncate_close_reason` (the adapter's denial close uses the same helper), and is a no-op the second time.
 - Backpressure comes from the caller's bounded `send`; the class adds no buffer.
 
 ## Test Matrix

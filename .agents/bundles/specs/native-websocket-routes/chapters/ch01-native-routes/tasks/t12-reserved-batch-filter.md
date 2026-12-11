@@ -2,8 +2,8 @@
 type: Task
 id: "native-websocket-routes:ch01:t12"
 chapter_id: ch01-native-routes
-title: Reserved IDs leave batch fast paths
-description: Split reserved handler IDs out of multi-request batches before the single-root ASGI, RSGI, and WSGI fast paths and the partitioned dispatch, so a WebSocket or realtime operation never reaches an app as an HTTP request.
+title: Reserved operations bypass batch fast paths
+description: Confirm that every WebSocket and realtime operation reaches the worker as a one-request batch, and pin that the batch_len == 1 reserved check routes it ahead of the single-root ASGI, RSGI, and WSGI fast paths.
 status: draft
 state: completed
 priority: P2
@@ -20,15 +20,15 @@ files:
   - src/py/tests/unit/server/test_worker.py
 tests:
   - src/py/tests/unit/server/test_worker.py
-estimated_loc: 70
+estimated_loc: 45
 plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: 65b68e359
-last_verified_at: "2026-12-11T12:30:00Z"
-last_verified_commit: ff02dbd79
-verification_evidence: "test_worker.py with worker native WebSocket suite 48 passed; new tests fail without the change; ruff, mypy clean"
+commit: 004043d0a
+last_verified_at: "2026-12-11T18:00:00Z"
+last_verified_commit: 004043d0a
+verification_evidence: "test_worker.py 51 passed; ruff, mypy clean"
 sources:
   - id: worker
     resource: repo:src/py/vertebra/server/worker.py::Worker
@@ -36,33 +36,39 @@ sources:
   - id: ws-dispatch
     resource: repo:src/rs/vertebra-http/src/asgi_ws.rs
     title: "dispatch_ws_op sends each operation as a one-request batch"
+  - id: shm-dispatch
+    resource: repo:src/rs/vertebra-http/src/dispatcher/shm.rs
+    title: "dispatch_to_worker writes one node per ring slot"
+  - id: core-transport
+    resource: repo:src/rs/vertebra-core/src/transport/mod.rs
+    title: "poll_batch turns one ring slot or bridge submission into one BatchSnapshot"
 tags: [worker, websocket, dispatch]
 ---
 
 ## Objective & Scope Boundary
 
-Harden the worker batch path [^worker]. Planning confirmed that the Rust ingress sends every WebSocket and realtime operation as a one-request batch on the bridge, direct, and SHM backends [^ws-dispatch]. The existing `batch_len == 1` reserved check catches those. This filter is defensive: it keeps a future coalescing change from feeding a reserved ID to `drive_asgi_batch` or `partition_batch`, which would answer 404.
+Keep reserved operations off the worker's HTTP fast paths [^worker]. The ingress sends every WebSocket and realtime operation as its own one-request batch [^ws-dispatch], so the existing `batch_len == 1` reserved check in `_process_batch` routes it to `_handle_reserved_request` before the single-root drivers and `partition_batch`. This task records that guarantee and pins it with a worker test; no multi-request scan exists.
 
 ## Bounded Read Manifest
 
-- `worker.py`: the batch method around `_RESERVED_HANDLER_IDS`, the single-root fast paths, `partition_batch`, `_handle_reserved_request`.
-- `_dispatch.py`: `partition_batch` unmatched handling.
-- `test_worker.py`: batch fakes.
+- `worker.py`: `_process_batch`, `_RESERVED_HANDLER_IDS`, `_handle_reserved_request`.
+- `asgi_ws.rs::dispatch_ws_op` and `realtime.rs`: each operation is one `PendingRequest`.
+- `dispatcher/shm.rs::dispatch_to_worker` [^shm-dispatch] and `vertebra-core` `transport/mod.rs` [^core-transport].
 
 ## Contracts & Edge Cases
 
-- After the native-batch branch and before the single-root fast paths, when `batch_len > 1` and any request has a reserved ID:
-  - Hand each reserved request to `_handle_reserved_request`.
-  - Continue with the remaining requests as a plain list through `partition_batch` and `dispatch_batch`, skipping the single-root batch drivers, which need a `RequestBatch`.
-- The scan runs only when `batch_len > 1`, so single-request batches keep the existing check.
-- The lame-duck counters keep counting the original batch length.
+- One operation per batch on every backend:
+  - SHM: `dispatch_to_worker` writes a ring slot with exactly one node (`nodes: vec![node]`), and `Transport::poll_batch` / `poll_batch_async` turn one slot into one `BatchSnapshot` (`BatchSnapshot::from_mpmc_slot`).
+  - Bridge: `BridgeCorrelation::dispatch_single` submits `vec![inproc_req]` through `BatchBridge::submit_inprocess_batch`, one snapshot per submission.
+  - Direct: `dispatch_direct_vec` sends a one-element `Batch`; this backend only exists in Rust tests and benchmarks and never feeds the Python worker.
+- `_process_batch` checks `batch_len == 1` and a reserved ID before the single-root ASGI, RSGI, and WSGI drivers, so a WebSocket operation never reaches an app as an HTTP request.
 
 ## Test Matrix
 
 | Test | Asserts |
 | --- | --- |
-| `test_mixed_batch_routes_reserved_websocket_op_separately` | A two-request batch with one HTTP request and one WebSocket open: the open reaches the registry; the HTTP request gets its normal response |
-| `test_mixed_batch_with_single_root_asgi_skips_fast_path` | Same with a single-root ASGI app; the ASGI app never sees the reserved request |
+| `test_worker_single_websocket_op_bypasses_single_root_fastpaths` | Parametrized single-root ASGI, RSGI, WSGI: a one-request WebSocket batch reaches `_handle_websocket_request`; no batch driver runs |
+| `test_worker_process_batch_intercepts_zpages_before_single_root_fastpaths` | The same branch serves z-pages ahead of the drivers |
 
 ## Verification
 
@@ -77,5 +83,11 @@ uv run --no-sync pytest src/py/tests/unit/server/test_worker.py src/py/tests/uni
 
 - Matrix tests pass, and every existing worker test passes.
 
+## Notes & Discoveries
+
+- The single-op guarantee holds at the transport: SHM `dispatch_to_worker` (`dispatcher/shm.rs`, one node per slot), `Transport::poll_batch` (`vertebra-core/src/transport/mod.rs`, one slot per snapshot), and `BatchBridge::submit_inprocess_batch` (`vertebra-core/src/bridge.rs`, one snapshot per submission).
+
 [^worker]: repo:src/py/vertebra/server/worker.py::Worker
 [^ws-dispatch]: repo:src/rs/vertebra-http/src/asgi_ws.rs
+[^shm-dispatch]: repo:src/rs/vertebra-http/src/dispatcher/shm.rs
+[^core-transport]: repo:src/rs/vertebra-core/src/transport/mod.rs
