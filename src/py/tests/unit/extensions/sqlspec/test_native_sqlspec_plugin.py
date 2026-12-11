@@ -5,12 +5,12 @@ from __future__ import annotations
 import inspect
 import logging
 import sqlite3
-import subprocess
 import sys
 import types
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
+import click
 import pytest
 from click.testing import CliRunner
 from sqlspec import SQLSpec
@@ -1368,40 +1368,32 @@ async def test_after_exception_and_shutdown_lingering_session_cleanup() -> None:
     assert not any(bucket for bucket in plugin._active_sessions)
 
 
-def test_litestar_free_subprocess_boot_and_query() -> None:
-    """Verify ``SQLSpecPlugin`` boots and serves HTTP 200 queries when ``litestar`` is blocked in ``sys.modules``."""
-    script = "\n".join(
-        [
-            "import sys",
-            'sys.modules["litestar"] = None',
-            'sys.modules["sqlspec.extensions.litestar"] = None',
-            "from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig, SQLiteSyncDriver",
-            "from vertebra.extensions.sqlspec.native import SQLSpecPlugin",
-            "from vertebra.framework._app import Vertebra",
-            "from vertebra.framework.di import TypeDependency",
-            "from vertebra.testing import SyncTestClient",
-            'cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)',
-            "app = Vertebra(plugins=[SQLSpecPlugin(cfg)])",
-            '@app.get("/ping")',
-            "def ping(session: TypeDependency[SQLiteSyncDriver]) -> dict[str, int]:",
-            '    row = session.select_one("SELECT 42 AS answer")',
-            '    return {"answer": int(row["answer"])}',
-            "with SyncTestClient(app) as client:",
-            '    resp = client.get("/ping")',
-            "    assert resp.status_code == 200, resp.status_code",
-            '    assert resp.json() == {"answer": 42}, resp.json()',
-            'assert sys.modules["litestar"] is None',
-            'assert sys.modules["sqlspec.extensions.litestar"] is None',
-        ]
-    )
-    completed = subprocess.run(
-        [sys.executable, "-c", script],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert completed.returncode == 0, f"stdout={completed.stdout!r} stderr={completed.stderr!r}"
+def test_plugin_boots_and_serves_with_litestar_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify construction, a request, CLI registration, and shutdown with every Litestar module blocked."""
+    blocked = [
+        "litestar",
+        "sqlspec.extensions.litestar",
+        *(key for key in list(sys.modules) if key.startswith(("litestar.", "sqlspec.extensions.litestar."))),
+    ]
+    for key in blocked:
+        monkeypatch.setitem(sys.modules, key, None)
+
+    app = Vertebra(plugins=[SQLSpecPlugin(SQLiteSyncConfig(path=":memory:", share_pool=False))])
+
+    @app.get("/ping")
+    def ping(session: TypeDependency[SQLiteSyncDriver]) -> dict[str, int]:
+        row = session.select_one("SELECT 42 AS answer")
+        return {"answer": int(row["answer"])}
+
+    with SyncTestClient(app) as client:
+        resp = client.get("/ping")
+        assert resp.status_code == 200
+        assert resp.json() == {"answer": 42}
+        cli_group = click.Group("vtb")
+        register_sqlspec_cli(cli_group)
+        assert "sqlspec" in cli_group.commands
+
+    assert all(sys.modules[key] is None for key in blocked)
 
 
 def test_sqlspec_cli_group_mounts_upstream_commands_and_aliases() -> None:

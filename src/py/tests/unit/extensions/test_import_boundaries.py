@@ -10,11 +10,13 @@ Covers:
 - SQLSpec `provider/` zero-`sqlite3`-import gate
 - BigQuery SQLSpec adapter zero-top-level-`pyarrow` gate
 - Native SQLSpec plugin and CLI zero-`litestar` and zero-private-`sqlspec` import gate
+- Native SQLSpec plugin and CLI import-closure zero-`litestar` gate over module-level imports and loader calls
 """
 
 from __future__ import annotations
 
 import ast
+import functools
 import inspect
 from pathlib import Path
 
@@ -292,3 +294,175 @@ def test_native_sqlspec_plugin_and_cli_have_zero_litestar_imports(module_name: s
             )
 
     assert violations == [], f"Forbidden imports in {module_name}: {violations}"
+
+
+_NATIVE_SQLSPEC_ROOT_MODULES = ("vertebra.extensions.sqlspec.native", "vertebra.extensions.sqlspec.cli")
+_MODULE_LEVEL_LOADERS = frozenset({"import_optional", "ensure_module", "import_module"})
+
+
+def _vertebra_module_path(module: str) -> Path | None:
+    """Return the source file of a ``vertebra`` module, or ``None`` for modules outside the package."""
+    if module != "vertebra" and not module.startswith("vertebra."):
+        return None
+    base = _SRC_PY_ROOT.joinpath(*module.split("."))
+    for candidate in (base.with_suffix(".py"), base / "__init__.py"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+@functools.cache
+def _parse_source(path: Path) -> ast.Module:
+    """Parse a source file once per test session."""
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def _lazy_export_module(package: str, name: str) -> str | None:
+    """Return the module a package's lazy export map loads for ``name``, or ``None`` when it has no entry.
+
+    Packages built with ``lazy_exports`` map public names to ``"module"`` or ``("module", "attr")`` in a
+    module-level dict literal, so ``from package import name`` imports that module through ``__getattr__``.
+    Module paths may be string literals or module-level string constants.
+    """
+    path = _vertebra_module_path(package)
+    if path is None:
+        return None
+    statements = _module_level_statements(_parse_source(path).body)
+    constants = {
+        target.id: stmt.value.value
+        for stmt in statements
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)
+        for target in stmt.targets
+        if isinstance(target, ast.Name)
+    }
+    for stmt in statements:
+        for node in ast.walk(stmt):
+            if not isinstance(node, ast.Dict):
+                continue
+            for key, target in zip(node.keys, node.values, strict=True):
+                if not (isinstance(key, ast.Constant) and key.value == name):
+                    continue
+                first = target.elts[0] if isinstance(target, ast.Tuple) and target.elts else target
+                if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                    return first.value
+                if isinstance(first, ast.Name) and first.id in constants:
+                    return constants[first.id]
+    return None
+
+
+def _with_parent_packages(module: str) -> list[str]:
+    """Return ``module`` preceded by every parent package that importing it runs."""
+    parts = module.split(".")
+    return [".".join(parts[:end]) for end in range(1, len(parts) + 1)]
+
+
+def _is_type_checking_test(test: ast.expr) -> bool:
+    """Return True for an ``if TYPE_CHECKING:`` or ``if typing.TYPE_CHECKING:`` condition."""
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _module_level_statements(body: list[ast.stmt]) -> list[ast.stmt]:
+    """Return the simple statements that run at import time, skipping functions, classes, and TYPE_CHECKING bodies."""
+    statements: list[ast.stmt] = []
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.If):
+            if not _is_type_checking_test(node.test):
+                statements.extend(_module_level_statements(node.body))
+            statements.extend(_module_level_statements(node.orelse))
+        elif isinstance(node, (ast.Try, ast.TryStar)):
+            statements.extend(_module_level_statements(node.body))
+            for handler in node.handlers:
+                statements.extend(_module_level_statements(handler.body))
+            statements.extend(_module_level_statements(node.orelse))
+            statements.extend(_module_level_statements(node.finalbody))
+        else:
+            statements.append(node)
+    return statements
+
+
+def _eager_calls(node: ast.AST) -> list[ast.Call]:
+    """Return every call inside ``node`` that runs when ``node`` runs, skipping lambdas, functions, and classes."""
+    calls: list[ast.Call] = []
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(child, ast.Call):
+            calls.append(child)
+        calls.extend(_eager_calls(child))
+    return calls
+
+
+def _resolve_from_base(node: ast.ImportFrom, module: str, *, is_package: bool) -> str:
+    """Return the absolute module named by a possibly relative ``from ... import`` statement."""
+    if node.level == 0:
+        return node.module or ""
+    package_parts = module.split(".") if is_package else module.split(".")[:-1]
+    base_parts = package_parts[: len(package_parts) - (node.level - 1)]
+    if node.module:
+        base_parts = [*base_parts, node.module]
+    return ".".join(base_parts)
+
+
+def _module_level_targets(tree: ast.Module, module: str, *, is_package: bool) -> list[str]:
+    """Return every module that importing ``module`` names through module-level imports and loader calls."""
+    targets: list[str] = []
+    for stmt in _module_level_statements(tree.body):
+        if isinstance(stmt, ast.Import):
+            targets.extend(alias.name for alias in stmt.names)
+            continue
+        if isinstance(stmt, ast.ImportFrom):
+            base = _resolve_from_base(stmt, module, is_package=is_package)
+            targets.append(base)
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                targets.append(f"{base}.{alias.name}")
+                lazy_target = _lazy_export_module(base, alias.name)
+                if lazy_target is not None:
+                    targets.append(lazy_target)
+            continue
+        for call in _eager_calls(stmt):
+            callee = (
+                call.func.id
+                if isinstance(call.func, ast.Name)
+                else call.func.attr
+                if isinstance(call.func, ast.Attribute)
+                else None
+            )
+            if callee not in _MODULE_LEVEL_LOADERS:
+                continue
+            targets.extend(
+                arg.value
+                for arg in (*call.args, *(kw.value for kw in call.keywords))
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+            )
+    return targets
+
+
+def test_native_sqlspec_import_closure_has_no_litestar_modules() -> None:
+    """Verify no module-level import or loader call reachable from native.py or cli.py names Litestar."""
+    pending = [name for root in _NATIVE_SQLSPEC_ROOT_MODULES for name in _with_parent_packages(root)]
+    visited: set[str] = set()
+    violations: list[tuple[str, str]] = []
+    while pending:
+        module = pending.pop()
+        if module in visited:
+            continue
+        visited.add(module)
+        path = _vertebra_module_path(module)
+        if path is None:
+            continue
+        for target in _module_level_targets(_parse_source(path), module, is_package=path.name == "__init__.py"):
+            if _is_forbidden_native_sqlspec_target(target):
+                violations.append((target, module))
+            pending.extend(
+                name
+                for name in _with_parent_packages(target)
+                if name not in visited and _vertebra_module_path(name) is not None
+            )
+
+    assert sorted(set(violations)) == []
