@@ -42,7 +42,7 @@ from vertebra.testing._ingress_ops import (
     encode_recheck_op,
 )
 
-__all__ = ("ROOM_BROADCAST_CAPACITY", "SOCKET_QUEUE_DEPTH", "IngressRealtimeApp", "IngressRealtimeHarness")
+__all__ = ("SOCKET_QUEUE_DEPTH", "IngressRealtimeApp", "IngressRealtimeHarness")
 
 type AsgiReceive = Callable[[], Awaitable[dict[str, Any]]]
 type AsgiSend = Callable[[dict[str, Any]], Awaitable[None]]
@@ -67,44 +67,6 @@ _CLOSE_POLICY = 1008
 _CLOSE_INTERNAL = 1011
 _CLOSE_RESTART = 1012
 _CLOSE_TRY_AGAIN = 1013
-
-
-class _OpenAccept(msgspec.Struct, frozen=True, gc=False):
-    room_topic: str
-    expires_at_ms: int
-    sends: tuple[bytes, ...]
-
-
-class _Connection:
-    """State the ingress keeps for one accepted socket."""
-
-    __slots__ = (
-        "close_code",
-        "conn_id",
-        "done",
-        "expires_at_ms",
-        "incoming",
-        "lagged",
-        "path",
-        "publications",
-        "room_topic",
-        "settled",
-        "wake",
-    )
-
-    def __init__(self, conn_id: int, path: str, accepted: _OpenAccept) -> None:
-        self.conn_id = conn_id
-        self.path = path
-        self.room_topic = accepted.room_topic
-        self.expires_at_ms = accepted.expires_at_ms
-        self.publications: deque[bytes] = deque()
-        self.incoming: deque[dict[str, Any]] = deque()
-        self.lagged = False
-        self.close_code: int | None = None
-        self.wake = asyncio.Event()
-        self.done = asyncio.Event()
-        self.settled = asyncio.Event()
-        """Set while a send waits on a full socket queue and once the socket has finished."""
 
 
 class IngressRealtimeHarness:
@@ -253,7 +215,7 @@ class IngressRealtimeHarness:
     async def _send_op(self, path: str, body: bytes, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
         return await self._connections.handle(RealtimeRequest(path=path, body=body, headers=headers or {}))
 
-    async def _close(self, connection: _Connection, code: int) -> None:
+    async def _close(self, connection: "_Connection", code: int) -> None:
         if connection.close_code is None:
             connection.close_code = code
         connection.wake.set()
@@ -321,7 +283,7 @@ class IngressRealtimeApp:
             connection.done.set()
             connection.settled.set()
 
-    async def _open(self, conn_id: int, admission: Admission, scope: dict[str, Any]) -> _OpenAccept | int:
+    async def _open(self, conn_id: int, admission: Admission, scope: dict[str, Any]) -> "_OpenAccept | int":
         harness = self._harness
         client = scope.get("client")
         client_ip = str(client[0]) if client else "127.0.0.1"
@@ -339,7 +301,7 @@ class IngressRealtimeApp:
         return 401 if accepted is not None else 502
 
     async def _run(
-        self, connection: _Connection, sends: tuple[bytes, ...], receive: AsgiReceive, send: AsgiSend
+        self, connection: "_Connection", sends: tuple[bytes, ...], receive: AsgiReceive, send: AsgiSend
     ) -> int:
         for payload in sends:
             await send({"type": "websocket.send", "bytes": payload})
@@ -363,14 +325,14 @@ class IngressRealtimeApp:
         finally:
             pump.cancel()
 
-    def _server_close_code(self, connection: _Connection) -> int | None:
+    def _server_close_code(self, connection: "_Connection") -> int | None:
         if self._harness._now_ms() >= connection.expires_at_ms:
             return _CLOSE_POLICY
         if connection.close_code is not None:
             return connection.close_code
         return _CLOSE_TRY_AGAIN if connection.lagged else None
 
-    async def _client_message(self, connection: _Connection, message: dict[str, Any], send: AsgiSend) -> int | None:
+    async def _client_message(self, connection: "_Connection", message: dict[str, Any], send: AsgiSend) -> int | None:
         if message["type"] == "websocket.disconnect":
             return int(message.get("code", _CLOSE_NO_STATUS))
         payload = message.get("bytes")
@@ -379,7 +341,7 @@ class IngressRealtimeApp:
             await send({"type": "websocket.close", "code": code})
         return code
 
-    async def _frame(self, connection: _Connection, payload: bytes, send: AsgiSend) -> int | None:
+    async def _frame(self, connection: "_Connection", payload: bytes, send: AsgiSend) -> int | None:
         status, body = await self._harness._send_op(connection.path, encode_frame_op(connection.conn_id, payload))
         if status == 400:
             return _CLOSE_INVALID_PAYLOAD
@@ -397,6 +359,44 @@ class IngressRealtimeApp:
             elif kind == REPLY_PUBLISH:
                 self._harness.publish(connection.room_topic, value)
         return None
+
+
+class _OpenAccept(msgspec.Struct, frozen=True, gc=False):
+    room_topic: str
+    expires_at_ms: int
+    sends: tuple[bytes, ...]
+
+
+class _Connection:
+    """State the ingress keeps for one accepted socket."""
+
+    __slots__ = (
+        "close_code",
+        "conn_id",
+        "done",
+        "expires_at_ms",
+        "incoming",
+        "lagged",
+        "path",
+        "publications",
+        "room_topic",
+        "settled",
+        "wake",
+    )
+
+    def __init__(self, conn_id: int, path: str, accepted: _OpenAccept) -> None:
+        self.conn_id = conn_id
+        self.path = path
+        self.room_topic = accepted.room_topic
+        self.expires_at_ms = accepted.expires_at_ms
+        self.publications: deque[bytes] = deque()
+        self.incoming: deque[dict[str, Any]] = deque()
+        self.lagged = False
+        self.close_code: int | None = None
+        self.wake = asyncio.Event()
+        self.done = asyncio.Event()
+        self.settled = asyncio.Event()
+        """Set while a send waits on a full socket queue and once the socket has finished."""
 
 
 def _release(mounts: list[tuple[str, LiveStateTicketMount]]) -> None:

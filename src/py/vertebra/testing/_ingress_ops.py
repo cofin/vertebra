@@ -35,15 +35,6 @@ _MAX_U16 = 65_535
 _REPLY_KINDS = frozenset({REPLY_SEND, REPLY_PUBLISH, REPLY_TOPIC, REPLY_EXPIRY})
 
 
-class _Grant(msgspec.Struct, frozen=True, gc=False):
-    mount: str
-    audience: str
-    origin: str
-    topic: str
-    session: bytes
-    expires_at_ms: int
-
-
 class IngressGrantTable:
     """One-shot ticket grants bounded by the summed ``max_pending`` of the ingress mounts."""
 
@@ -177,3 +168,12 @@ def decode_reply(body: bytes) -> list[tuple[int, bytes]]:
         records.append((kind, bytes(body[offset + 5 : end])))
         offset = end
     return records
+
+
+class _Grant(msgspec.Struct, frozen=True, gc=False):
+    mount: str
+    audience: str
+    origin: str
+    topic: str
+    session: bytes
+    expires_at_ms: int
