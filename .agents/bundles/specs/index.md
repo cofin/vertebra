@@ -3,6 +3,7 @@
 Active specifications. Each closes the gaps left after the 0.12.0 release shipped the matching GitHub issue, except `aistudio-acp-relay`, which fixes a defect found during setup.
 
 * [aistudio-acp-relay](aistudio-acp-relay/spec.md) — [planned] The generated AI Studio Node server relays the frontend's ACP WebSocket and MCP traffic to `VERTEBRA_URL` instead of falling back to preview mode.
+* [passkey-signup](passkey-signup/spec.md) — [planned] Atomic signup credential writes and cancellation-safe save-or-discard in `PasskeyService` passwordless signup (#305).
 * [refresh-token-rotation](refresh-token-rotation/spec.md) — [planned] Secret-free cookie responses, per-session logout, cookieless CSRF exemption, and `SecurityPlugin` refresh and logout endpoints (#306).
 * [sqlspec-native-plugin](sqlspec-native-plugin/spec.md) — [planned] Type keys for every driver, replica and routing session keys, factory option forwarding, and a stronger Litestar-free check for the native `SQLSpecPlugin` (#307).
 * [static-files-plugin](static-files-plugin/spec.md) — [planned] Consistent fallback 404s, MIME types that match between Python and Rust, Windows device-name blocking, and a usage guide for `StaticFilesPlugin` and `SPAPlugin` (#308).
