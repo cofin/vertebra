@@ -4,7 +4,7 @@ flow_id: spa-build-config
 title: HTML Shell Templates
 description: Vite index.html files work as html_template without edits, and a Create React App public/index.html works as the shell once %PUBLIC_URL% is replaced and the PWA manifest is renamed.
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 parent_flow: spa-build-config
@@ -12,7 +12,7 @@ chapter_id: ch02-html-shell
 planning_status: complete
 depends_on_chapters: [ch01-frontend-root]
 replan_trigger: null
-current_task: "spa-build-config:ch02:t01"
+current_task: null
 plan_revision: 2
 plan_commit: 06acb8fb6
 last_verified_checkpoint: null
@@ -47,7 +47,7 @@ tags: [build, frontend, spa, html, tauri]
 - Gap: a Vite `index.html` keeps `<script type="module" src="/src/main.tsx">`. The export then requests a source file that does not exist in the output.
 - Fix: before rendering, remove every template `<script ... src=...></script>` element whose `src` resolves to the selected browser entry.
 - A `src` starting with `/` resolves against `frontend_root`, the Vite project root. Other relative values resolve against the template directory.
-- `src` values with a scheme, `//`, `?`, `#`, or control characters after decoding are never touched. Scripts inside HTML comments are left alone. `data-src` and other attributes ending in `src` never match.
+- `src` values with a scheme, `//`, `?`, `#`, or control characters after decoding are never touched. Scripts inside HTML comments are left alone. `data-src`, `x-src`, `@src`, `srcset`, and unquoted `src` values never match.
 - Gap: a template inside the public directory (Create React App `public/index.html`) collides with the generated `index.html` during the public copy.
 - Fix: `_copy_public` skips the resolved template file. A stock Create React App `public/manifest.json` still collides with the generated `manifest.json`, and `%PUBLIC_URL%` stays a non-goal.
 - Gap: the `</head>` lookup matches inside `<!-- -->`. Fix: `_head_close_match` ignores matches inside comments, in both validation and rendering.
@@ -133,7 +133,8 @@ def _copy_public(public: Path, stage: Path, *, exclude: Path | None = None) -> N
     """Copy public files into *stage*, skipping the resolved *exclude* file."""
 ```
 
-- A script element matches `<script\b[^>]*?(?<![\w:-])src\s*=\s*(["'])(.*?)\1[^>]*>\s*</script\s*>`, case-insensitive. The lookbehind keeps `data-src=` and similar attributes from matching, and the lazy prefix binds to the first real `src`. Matches that start inside a comment span are skipped.
+- A script element matches `<script\b[^>]*?\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>\s*</script\s*>`, case-insensitive. Requiring whitespace before `src` keeps `data-src=`, `x-src=`, and `@src=` from matching, `srcset=` never matches `src\s*=`, and the lazy prefix binds to the first real `src`. A quoted value cannot cross its closing quote, so a script on the same line as the entry script is never swallowed. Only quoted `src` values are recognized. Matches that start inside a comment span are skipped.
+- Comment spans come from `<!--.*?-->` matches found outside `<script>` and `<style>` bodies, so a comment opener inside inline script does not hide `</head>`.
 - `src` is percent-decoded once before resolving. A decoded value for which `_has_control` is true, such as one containing `%00`, is left untouched. The resolved path is compared with `entry_source`.
 - `export_static_spa` runs `_strip_entry_scripts` right after the `</head>` check, before `_output_directory` and before Bun.
 - `export_static_spa` passes `exclude=template_path` to `_copy_public`.
@@ -158,6 +159,11 @@ def _copy_public(public: Path, stage: Path, *, exclude: Path | None = None) -> N
 | `src="https://cdn.example.test/x.js"`, `src="//cdn/x.js"`, or `src="/src/main.tsx?v=1"` | Kept |
 | `<script type="module" src="/src/main.tsx" data-src="x"></script>` | The `src` value is `/src/main.tsx`, so the element is removed. |
 | `<script data-src="/src/main.tsx"></script>` with no `src` | Kept |
+| `src='/src/main.tsx'` or `SRC="/src/main.tsx"` | Removed |
+| `srcset=`, `x-src=`, or `@src=` naming the entry | Kept |
+| `<script src="/analytics.js">init()</script><script type="module" src="/src/main.tsx"></script>` on one line | Only the entry script is removed. |
+| `src="../src/main.tsx"` in `<frontend_root>/web/index.html` | Removed |
+| `<script>const m="<!--";</script>` in `<head>` with a later `<!-- note -->` | The real `</head>` is still found. |
 | `src="/src/main%00.tsx"` | Kept. No `ValueError` from path resolution. |
 | Entry script inside `<!-- -->` | Kept |
 | Template at `<public>/index.html` or `<public>/shell.html` | Used as the shell and not copied. Other public files are still copied. |
@@ -195,12 +201,12 @@ def _copy_public(public: Path, stage: Path, *, exclude: Path | None = None) -> N
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[0/4 files documented]`, owned by `spa-build-config:ch02:t02`:
+`[4/4 files documented]`, owned by `spa-build-config:ch02:t02`:
 
-- [ ] `docs/usage/frontend-and-ssr.md`: template rules (entry-script removal, `public/` templates, renaming `public/manifest.json`, the template owns title and mount element).
-- [ ] `docs/changelog/index.md`: fixes for Vite and Create React App templates.
-- [ ] `CHANGELOG.md`: the same bullets with identical text.
-- [ ] `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Static SPA export paragraph.
+- [x] `docs/usage/frontend-and-ssr.md`: template rules (entry-script removal, `public/` templates, renaming `public/manifest.json`, the template owns title and mount element).
+- [x] `docs/changelog/index.md`: fixes for Vite and Create React App templates.
+- [x] `CHANGELOG.md`: the same bullets with identical text.
+- [x] `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Static SPA export paragraph.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -211,8 +217,8 @@ def _copy_public(public: Path, stage: Path, *, exclude: Path | None = None) -> N
 
 ## 5. Implementation Plan
 
-- [ ] spa-build-config:ch02:t01 — Template entry-script removal, public skip, comment-safe head (tasks/t01-template-compat.md)
-- [ ] spa-build-config:ch02:t02 — HTML shell docs and knowledge (tasks/t02-docs-html-shell.md)
+- [x] [21214988a] spa-build-config:ch02:t01 — Template entry-script removal, public skip, comment-safe head (tasks/t01-template-compat.md)
+- [x] [030a9cb91] spa-build-config:ch02:t02 — HTML shell docs and knowledge (tasks/t02-docs-html-shell.md)
 
 **Chapter Recovery Checkpoint** (`< 60s`):
 
@@ -225,8 +231,8 @@ uv run --no-sync pytest src/py/tests/unit/build/test_spa_export.py src/py/tests/
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- State: planned. Waits on ch01-frontend-root.
-- Remaining: 2 tasks.
+- State: completed. Both tasks are implemented and verified; the chapter awaits independent review.
+- Next: ch03-worker-entries.
 
 [^issue-312]: https://github.com/cofin/vertebra/issues/312
 [^static-export]: repo:src/py/vertebra/build/spa.py::export_static_spa

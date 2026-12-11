@@ -5,7 +5,7 @@ chapter_id: ch02-html-shell
 title: Template entry-script removal, public skip, and comment-safe head
 description: Remove template scripts that load the selected entry source, skip a template that lives in the public directory, and ignore commented </head> tags, with static and Tauri tests.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -26,7 +26,10 @@ plan_revision: 2
 plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 21214988ac30479b159592eeda3487e72732b09f
+last_verified_at: "2026-12-11T01:51:54Z"
+last_verified_commit: 8e02c21057aac487c638cc0b571ba10f5fad76fe
+verification_evidence: "ruff check/format + mypy + pyright spa.py clean; pytest test_spa_export.py test_tauri_target_and_executor.py 99 passed, 2 skipped; 4 SDK-client tests need the gitignored server/_js/bundle, absent in this worktree"
 sources:
   - id: static-export
     resource: repo:src/py/vertebra/build/spa.py::export_static_spa
@@ -61,9 +64,9 @@ The task has no in-chapter dependency. The chapter itself starts only after ch01
 
 ## Contracts & Edge Cases
 
-- Add module constants `_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)` and `_SCRIPT_SRC_RE` as written in chapter spec section 2.2.
-- `_head_close_match` collects comment spans once and returns the first `_HEAD_CLOSE_RE` match whose start is outside every span.
-- `_SCRIPT_SRC_RE` uses the `(?<![\w:-])src\s*=` lookbehind and a lazy attribute prefix, so `data-src=` never matches and the first real `src` wins.
+- Add module constants `_COMMENT_OR_RAW_TEXT_RE` (script and style bodies or `<!--.*?-->` comments, `DOTALL` and case-insensitive) and `_SCRIPT_SRC_RE` as written in chapter spec section 2.2.
+- `_head_close_match` collects comment spans outside script and style bodies once and returns the first `_HEAD_CLOSE_RE` match whose start is outside every span.
+- `_SCRIPT_SRC_RE` requires whitespace before `src` and a double- or single-quoted value that cannot cross its closing quote, with a lazy attribute prefix, so `data-src=`, `x-src=`, and `@src=` never match, the first real `src` wins, and a neighboring script on the same line stays intact.
 - `_strip_entry_scripts` skips matches inside comment spans. It also skips `src` values containing `:` before the first `/`, starting with `//`, or containing `?` or `#`. After `unquote`, it skips values where `_has_control(...)` is true, so `%00` never reaches `Path.resolve()`.
 - A `src` starting with `/` resolves as `frontend_root / unquote(src.lstrip("/"))`. Any other value resolves as `template_dir / unquote(src)`. A match is removed when `.resolve()` equals `entry_source`.
 - Removal deletes the element only. Leave surrounding whitespace in place.

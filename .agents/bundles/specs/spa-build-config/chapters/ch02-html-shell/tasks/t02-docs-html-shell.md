@@ -5,7 +5,7 @@ chapter_id: ch02-html-shell
 title: HTML shell docs and knowledge
 description: Document template entry-script removal, public-directory templates, comment-safe injection, and template ownership of title and mount element.
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: documentation_validation
 worksheet_format: compact
@@ -27,7 +27,10 @@ plan_revision: 2
 plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 030a9cb91f6bf0c79e2a916e59762fb1023e92a6
+last_verified_at: "2026-12-11T01:51:54Z"
+last_verified_commit: dab67796d396f125d7aafc7e595acb2ee92b3da1
+verification_evidence: "flow okf validate .agents/bundles 0 errors; changelog 0.12.0 section diff empty"
 sources:
   - id: frontend-docs
     resource: repo:docs/usage/frontend-and-ssr.md

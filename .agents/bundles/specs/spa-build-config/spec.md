@@ -9,9 +9,9 @@ planning_quality: standard
 planning_degraded_reason: null
 has_chapters: true
 chapters: [ch01-frontend-root, ch02-html-shell, ch03-worker-entries]
-current_chapter: ch02-html-shell
+current_chapter: ch03-worker-entries
 last_reviewed_chapter: null
-current_task: "spa-build-config:ch02:t01"
+current_task: "spa-build-config:ch03:t01"
 plan_revision: 2
 plan_commit: 06acb8fb6
 last_verified_checkpoint: null
@@ -380,9 +380,9 @@ Private helpers and their contracts are defined in each chapter spec.
   - [x] [0aa8a6279] spa-build-config:ch01:t01 — Bun subprocess `NODE_PATH` from `frontend_root` (chapters/ch01-frontend-root/tasks/t01-bun-module-resolution.md)
   - [x] [209838d8d] spa-build-config:ch01:t02 — Frontend-first Tauri `public_dir` and doctor scan (chapters/ch01-frontend-root/tasks/t02-tauri-public-dir.md)
   - [x] [90b5a5388] spa-build-config:ch01:t03 — Path resolution docs and knowledge (chapters/ch01-frontend-root/tasks/t03-docs-frontend-root.md)
-- [ ] ch02-html-shell — Vite template compatibility and Create React App `public/` templates (chapters/ch02-html-shell/spec.md)
-  - [ ] spa-build-config:ch02:t01 — Template entry-script removal, public skip, comment-safe head (chapters/ch02-html-shell/tasks/t01-template-compat.md)
-  - [ ] spa-build-config:ch02:t02 — HTML shell docs and knowledge (chapters/ch02-html-shell/tasks/t02-docs-html-shell.md)
+- [x] ch02-html-shell — Vite template compatibility and Create React App `public/` templates (chapters/ch02-html-shell/spec.md)
+  - [x] [21214988a] spa-build-config:ch02:t01 — Template entry-script removal, public skip, comment-safe head (chapters/ch02-html-shell/tasks/t01-template-compat.md)
+  - [x] [030a9cb91] spa-build-config:ch02:t02 — HTML shell docs and knowledge (chapters/ch02-html-shell/tasks/t02-docs-html-shell.md)
 - [ ] ch03-worker-entries — Worker manifest targets, `worker_paths` lookup, and `.js` specifier mapping (chapters/ch03-worker-entries/spec.md)
   - [ ] spa-build-config:ch03:t01 — `ManifestEntry.target` and `AssetManifest.worker_paths` (chapters/ch03-worker-entries/tasks/t01-manifest-worker-target.md)
   - [ ] spa-build-config:ch03:t02 — Tag staged bundles and map `.js` worker specifiers (chapters/ch03-worker-entries/tasks/t02-worker-url-and-target-tags.md)
@@ -398,9 +398,9 @@ The targeted modules (`test_spa_export.py`, `test_tauri_target_and_executor.py`,
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- State: active. ch01-frontend-root is complete: Bun subprocesses resolve packages from `<frontend_root>/node_modules`, and the Tauri `public_dir` resolves frontend-first in exports and `vtb doctor`.
-- Next: `spa-build-config:ch02:t01`.
-- Remaining: 2 chapters and 5 tasks, run in order ch02, then ch03.
+- State: active. ch01-frontend-root and ch02-html-shell are complete: Bun subprocesses resolve packages from `<frontend_root>/node_modules`, the Tauri `public_dir` resolves frontend-first in exports and `vtb doctor`, and Vite and Create React App `index.html` templates work as `html_template`.
+- Next: `spa-build-config:ch03:t01`.
+- Remaining: 1 chapter and 3 tasks (ch03).
 - Open user decisions are listed under `## Open Questions` in each chapter's `planner-notes.md`.
 
 [^issue-314]: https://github.com/cofin/vertebra/issues/314
