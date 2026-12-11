@@ -226,8 +226,8 @@ function resolveHttpEndpoint(endpoint: string, locationInfo: { readonly href: st
 
 interface ConfirmationEndpoint {
   readonly template: string;
-  readonly explicit: boolean;
-  readonly base: string | null;
+  readonly source: "option" | "manifest" | "default";
+  readonly manifestBase: string | null;
 }
 
 function resolveConfirmationEndpoint(
@@ -236,13 +236,36 @@ function resolveConfirmationEndpoint(
   manifestBase: string | null,
 ): ConfirmationEndpoint {
   if (option !== undefined) {
-    return { template: option, explicit: true, base: null };
+    return { template: option, source: "option", manifestBase: null };
   }
   const advertised = manifest.confirmationEndpoint;
   if (typeof advertised === "string" && advertised.trim() !== "") {
-    return { template: advertised, explicit: true, base: manifestBase };
+    return { template: advertised, source: "manifest", manifestBase };
   }
-  return { template: DEFAULT_CONFIRMATION_ENDPOINT, explicit: false, base: null };
+  return { template: DEFAULT_CONFIRMATION_ENDPOINT, source: "default", manifestBase: null };
+}
+
+function resolveManifestConfirmationUrl(
+  expanded: string,
+  manifestBase: string | null,
+  resolvedMcp: URL | null,
+): string {
+  const reference = manifestBase !== null ? parseHttpUrl(manifestBase) : resolvedMcp;
+  if (reference === null) {
+    if (parseHttpUrl(expanded) === null) {
+      return expanded;
+    }
+    throw new MCPClientError(
+      `Refusing to post WebMCP confirmation to manifest-advertised endpoint '${new URL(expanded).origin}' without a manifest or MCP endpoint origin to verify it against; configure confirmationEndpoint explicitly`,
+    );
+  }
+  const resolved = new URL(expanded, reference);
+  if (resolved.origin !== reference.origin) {
+    throw new MCPClientError(
+      `Refusing to post WebMCP confirmation to manifest-advertised origin '${resolved.origin}' outside '${reference.origin}'; configure confirmationEndpoint explicitly`,
+    );
+  }
+  return resolved.href;
 }
 
 function resolveConfirmationUrl(endpoint: ConfirmationEndpoint, token: string, mcpEndpoint: string): string {
@@ -252,16 +275,16 @@ function resolveConfirmationUrl(endpoint: ConfirmationEndpoint, token: string, m
     ? template.replaceAll("{token}", encodedToken)
     : `${template.replace(/\/+$/, "")}/${encodedToken}`;
 
+  const locationInfo = getGlobalLocationOrigin();
+  const resolvedMcp = resolveHttpEndpoint(mcpEndpoint, locationInfo);
+  if (endpoint.source === "manifest") {
+    return resolveManifestConfirmationUrl(expanded, endpoint.manifestBase, resolvedMcp);
+  }
   if (parseHttpUrl(expanded) !== null) {
     return expanded;
   }
-  if (endpoint.base !== null) {
-    return new URL(expanded, endpoint.base).href;
-  }
-  const locationInfo = getGlobalLocationOrigin();
-  const resolvedMcp = resolveHttpEndpoint(mcpEndpoint, locationInfo);
   if (locationInfo !== null) {
-    if (!endpoint.explicit && resolvedMcp !== null && resolvedMcp.origin !== locationInfo.origin) {
+    if (endpoint.source === "default" && resolvedMcp !== null && resolvedMcp.origin !== locationInfo.origin) {
       throw new MCPClientError(
         `Refusing to post default WebMCP confirmation to page origin '${locationInfo.origin}' for cross-origin MCP endpoint '${resolvedMcp.origin}'; configure confirmationEndpoint explicitly`,
       );
