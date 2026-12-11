@@ -961,7 +961,7 @@ import {{
   type ServerResponse,
 }} from "node:http";
 import {{ request as httpsRequest }} from "node:https";
-import type {{ Socket }} from "node:net";
+import type {{ AddressInfo, Socket }} from "node:net";
 import {{ extname, join, resolve }} from "node:path";
 import {{ type Duplex, Readable }} from "node:stream";
 import type {{ ReadableStream as NodeReadableStream }} from "node:stream/web";
@@ -974,7 +974,6 @@ const DIST_DIR = resolve(process.cwd(), "dist");
 const MOCKS_PATH = resolve(process.cwd(), "src", "mocks", "tools.json");
 const ACP_RELAY_PATH = "/api/acp";
 const RELAY_CONNECT_TIMEOUT_MS = 10_000;
-const RELAY_EARLY_DATA_LIMIT = 65_536;
 const RELAY_REQUEST_HEADERS = [
   "origin",
   "sec-websocket-key",
@@ -1025,27 +1024,33 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }}
 
+type VertebraBase =
+  | {{ kind: "unset" }}
+  | {{ kind: "invalid"; message: string }}
+  | {{ kind: "ok"; origin: string; prefix: string }};
 type VertebraTarget = {{ kind: "unset" }} | {{ kind: "invalid"; message: string }} | {{ kind: "ok"; url: URL }};
 
-function vertebraTarget(path: string, search = ""): VertebraTarget {{
-  const raw = (process.env.VERTEBRA_URL ?? "").trim();
+const VERTEBRA_BASE = parseVertebraUrl((process.env.VERTEBRA_URL ?? "").trim());
+
+function parseVertebraUrl(raw: string): VertebraBase {{
   if (!raw) {{
     return {{ kind: "unset" }};
   }}
-  let base: URL;
-  try {{
-    base = new URL(raw);
-  }} catch {{
-    return {{ kind: "invalid", message: "VERTEBRA_URL must be an absolute http:// or https:// URL." }};
-  }}
-  if (base.protocol !== "http:" && base.protocol !== "https:") {{
+  const base = URL.canParse(raw) ? new URL(raw) : null;
+  if (!base || (base.protocol !== "http:" && base.protocol !== "https:")) {{
     return {{ kind: "invalid", message: "VERTEBRA_URL must be an absolute http:// or https:// URL." }};
   }}
   if (base.search || base.hash) {{
     return {{ kind: "invalid", message: "VERTEBRA_URL must not include a query string or fragment." }};
   }}
-  const prefix = base.pathname.replace(/\\/+$/, "");
-  return {{ kind: "ok", url: new URL(`${{base.origin}}${{prefix}}${{path}}${{search}}`) }};
+  return {{ kind: "ok", origin: base.origin, prefix: base.pathname.replace(/\\/+$/, "") }};
+}}
+
+function vertebraTarget(path: string, search = ""): VertebraTarget {{
+  if (VERTEBRA_BASE.kind !== "ok") {{
+    return VERTEBRA_BASE;
+  }}
+  return {{ kind: "ok", url: new URL(`${{VERTEBRA_BASE.origin}}${{VERTEBRA_BASE.prefix}}${{path}}${{search}}`) }};
 }}
 
 async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<void> {{
@@ -1171,28 +1176,26 @@ function relayAcpUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): vo
   let upstreamReq: ClientRequest | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let settled = false;
-  const abandon = (): void => {{
+  const settle = (): boolean => {{
     if (settled) {{
-      return;
+      return false;
     }}
     settled = true;
     clearTimeout(timer);
     upstreamReq?.destroy();
-    socket.destroy();
+    return true;
+  }};
+  const abandon = (): void => {{
+    if (settle()) {{
+      socket.destroy();
+    }}
   }};
   const fail = (status: number, message: string): void => {{
-    if (settled) {{
-      return;
+    if (settle()) {{
+      rejectUpgrade(socket, status, message);
     }}
-    settled = true;
-    clearTimeout(timer);
-    upstreamReq?.destroy();
-    rejectUpgrade(socket, status, message);
   }};
-  socket.on("error", () => {{
-    abandon();
-    socket.destroy();
-  }});
+  socket.on("error", abandon);
 
   let reqUrl: URL;
   try {{
@@ -1215,17 +1218,7 @@ function relayAcpUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): vo
     return;
   }}
 
-  const early: Buffer[] = [];
-  let earlyBytes = 0;
-  const bufferEarly = (chunk: Buffer): void => {{
-    earlyBytes += chunk.length;
-    if (earlyBytes > RELAY_EARLY_DATA_LIMIT) {{
-      abandon();
-      return;
-    }}
-    early.push(chunk);
-  }};
-  socket.on("data", bufferEarly);
+  socket.on("data", abandon);
   socket.on("end", abandon);
   socket.on("close", abandon);
 
@@ -1236,22 +1229,18 @@ function relayAcpUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): vo
       headers[name] = value;
     }}
   }}
-  const send = target.url.protocol === "https:" ? httpsRequest : httpRequest;
-  const pending = send(target.url, {{ method: "GET", headers }});
-  upstreamReq = pending;
+  upstreamReq = (target.url.protocol === "https:" ? httpsRequest : httpRequest)(target.url, {{ method: "GET", headers }});
   timer = setTimeout(() => {{
     fail(504, "Upstream ACP endpoint did not answer the WebSocket upgrade in time.");
   }}, RELAY_CONNECT_TIMEOUT_MS);
 
-  pending.on("upgrade", (upstreamRes: IncomingMessage, upstreamSocket: Socket, upstreamHead: Buffer) => {{
-    if (settled || socket.destroyed) {{
+  upstreamReq.on("upgrade", (upstreamRes: IncomingMessage, upstreamSocket: Socket, upstreamHead: Buffer) => {{
+    if (settled) {{
       upstreamSocket.destroy();
       return;
     }}
     settled = true;
     clearTimeout(timer);
-    socket.removeListener("data", bufferEarly);
-    socket.removeListener("end", abandon);
     const closeBoth = (): void => {{
       socket.destroy();
       upstreamSocket.destroy();
@@ -1272,22 +1261,21 @@ function relayAcpUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): vo
     if (head.length > 0) {{
       upstreamSocket.write(head);
     }}
-    for (const chunk of early) {{
-      upstreamSocket.write(chunk);
-    }}
     (socket as Socket).setNoDelay(true);
     upstreamSocket.setNoDelay(true);
+    socket.removeListener("data", abandon);
+    socket.removeListener("end", abandon);
     socket.pipe(upstreamSocket);
     upstreamSocket.pipe(socket);
   }});
-  pending.on("response", (upstreamRes: IncomingMessage) => {{
+  upstreamReq.on("response", (upstreamRes: IncomingMessage) => {{
     upstreamRes.resume();
     fail(upstreamRes.statusCode ?? 502, "Upstream ACP endpoint refused the WebSocket upgrade.");
   }});
-  pending.on("error", () => {{
+  upstreamReq.on("error", () => {{
     fail(502, "Upstream ACP endpoint is unreachable.");
   }});
-  pending.end();
+  upstreamReq.end();
 }}
 
 function serveStatic(reqPath: string, res: ServerResponse): void {{
@@ -1348,7 +1336,7 @@ async function start(): Promise<void> {{
         }});
         return;
       }}
-      if (reqUrl.pathname === "/api/acp") {{
+      if (reqUrl.pathname === ACP_RELAY_PATH) {{
         await proxyUpstream(req, res, ACP_PATH, {{
           protocolVersion: 1,
           status: "mock",
@@ -1368,7 +1356,8 @@ async function start(): Promise<void> {{
 
   server.on("upgrade", relayAcpUpgrade);
   server.listen(PORT, "0.0.0.0", () => {{
-    console.log(`${{APP_NAME}} listening on http://0.0.0.0:${{PORT}}`);
+    const {{ port }} = server.address() as AddressInfo;
+    console.log(`${{APP_NAME}} listening on http://0.0.0.0:${{port}}`);
   }});
 }}
 
