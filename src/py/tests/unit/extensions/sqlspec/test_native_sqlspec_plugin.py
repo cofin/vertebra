@@ -251,8 +251,15 @@ class _RecordingCtx:
 class _RecordingConfigMixin:
     """Primary, replica, and routing session factories recording every finalization step."""
 
-    events: list[str]
-    routing_commit_exc: Exception | None
+    supports_connection_pooling = False
+    supports_transactions = True
+    connection_type = Any
+    driver_type = Any
+
+    def __init__(self, *, routing_commit_exc: Exception | None = None) -> None:
+        cast("Any", super()).__init__(extension_config={"vertebra": {"routing_session_key": "db_routing"}})
+        self.events: list[str] = []
+        self.routing_commit_exc = routing_commit_exc
 
     def provide_session(self, *args: Any, **kwargs: Any) -> _RecordingCtx:
         return _RecordingCtx(_RecordingSession("primary", self.events))
@@ -266,16 +273,6 @@ class _RecordingConfigMixin:
 
 class _RecordingSyncConfig(_RecordingConfigMixin, SyncDatabaseConfig[Any, Any, Any]):
     """Sync config double whose sessions record commit, rollback, and exit events."""
-
-    supports_connection_pooling = False
-    supports_transactions = True
-    connection_type = Any
-    driver_type = Any
-
-    def __init__(self, *, routing_commit_exc: Exception | None = None) -> None:
-        super().__init__(extension_config={"vertebra": {"routing_session_key": "db_routing"}})
-        self.events = []
-        self.routing_commit_exc = routing_commit_exc
 
     def _create_pool(self) -> Any:
         return None
@@ -293,16 +290,6 @@ class _RecordingSyncConfig(_RecordingConfigMixin, SyncDatabaseConfig[Any, Any, A
 
 class _RecordingAsyncConfig(_RecordingConfigMixin, AsyncDatabaseConfig[Any, Any, Any]):
     """Async config double whose sessions record commit, rollback, and exit events."""
-
-    supports_connection_pooling = False
-    supports_transactions = True
-    connection_type = Any
-    driver_type = Any
-
-    def __init__(self, *, routing_commit_exc: Exception | None = None) -> None:
-        super().__init__(extension_config={"vertebra": {"routing_session_key": "db_routing"}})
-        self.events = []
-        self.routing_commit_exc = routing_commit_exc
 
     async def _create_pool(self) -> Any:
         return None
@@ -621,7 +608,7 @@ async def test_replica_session_reads_without_commit_or_rollback(tmp_path: Path) 
     ],
 )
 @pytest.mark.parametrize("direct_submit", [False, True])
-async def test_replica_only_request_finalizes_secondary_handle(
+async def test_secondary_only_request_finalizes_at_response(
     config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
     dependency_key: str,
     expected_events: list[str],
