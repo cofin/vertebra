@@ -15,7 +15,7 @@ replan_trigger: null
 current_task: null
 plan_revision: 3
 plan_commit: fca54f3a7
-last_verified_checkpoint: 86f7cd8be
+last_verified_checkpoint: 6a59ad2b7
 last_reviewed_commit: null
 generated: { by: flow/0.40.0, at: 2026-12-11T00:00:00Z }
 verified: []
@@ -260,7 +260,7 @@ Order: t01, t02, t03, then t04, t05, t14, t15, and t19 are independent. t06 to t
 - [x] [cee55c29] native-websocket-routes:ch01:t10 — Bridge resolves native routes first (tasks/t10-bridge-native-first.md)
 - [x] [e19c9598] native-websocket-routes:ch01:t11 — Worker builds the router at startup (tasks/t11-worker-startup.md)
 - [x] [65b68e35] native-websocket-routes:ch01:t12 — Reserved IDs leave batch fast paths (tasks/t12-reserved-batch-filter.md)
-- [x] [a78a02da] native-websocket-routes:ch01:t13 — Test client reaches native routes (tasks/t13-test-client-native.md)
+- [x] [6a59ad2b] native-websocket-routes:ch01:t13 — Test client reaches native routes (tasks/t13-test-client-native.md)
 - [x] [86f7cd8b] native-websocket-routes:ch01:t14 — AsyncAPI channels and OpenAPI exclusion (tasks/t14-asyncapi-openapi.md)
 - [x] [346fab62] native-websocket-routes:ch01:t15 — Public exports (tasks/t15-public-exports.md)
 - [x] [a78a02da] native-websocket-routes:ch01:t16 — Usage docs for native routes (tasks/t16-usage-docs.md)

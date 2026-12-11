@@ -66,7 +66,7 @@ Meet R4 with the rules in root `spec.md` section 2.5. The check runs first insid
 - Effective request scheme: `scope["scheme"]` mapped `ws`->`http`, `wss`->`https`.
 - Effective request host: the `Host` header.
 - `_origin_allowed` never reads forwarded headers. The ingress applies `CompiledProxyHeaders::apply` before the upgrade reaches the worker: it rewrites `Host` and passes the effective TLS flag that becomes `scope["scheme"]`. Re-applying forwarded headers would pick a different hop and refuse legitimate browsers.
-- The in-process test clients have no ingress, so `_apply_trusted_proxy_headers` in `testing/_client.py` applies the same resolution to native handshakes through `resolve_trusted_forwarding` (extracted from `ProxyHeadersMiddleware`). That function walks `x-forwarded-for` (or RFC 7239 `for`) right to left past trusted hops and takes `x-forwarded-proto` and `x-forwarded-host` at the same hop, as `tls.rs` does.
+- The in-process test clients have no ingress, so `_apply_trusted_proxy_headers` in `testing/_client.py` applies the same resolution to every WebSocket handshake, mounts included, through `resolve_trusted_forwarding` (extracted from `ProxyHeadersMiddleware`). That function walks `x-forwarded-for` (or RFC 7239 `for`) right to left past trusted hops and takes `x-forwarded-proto` and `x-forwarded-host` at the same hop, as `tls.rs` does.
 - A missing `Origin` passes; two or more `Origin` headers fail; an unparsable `Origin` fails.
 - Failure calls `_deny(403, close_code=4403)`.
 

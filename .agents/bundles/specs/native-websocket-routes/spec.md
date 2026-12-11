@@ -448,7 +448,7 @@ Changelog text, for the changelog owner:
   - [x] [cee55c29] native-websocket-routes:ch01:t10 — Bridge resolves native routes first (chapters/ch01-native-routes/tasks/t10-bridge-native-first.md)
   - [x] [e19c9598] native-websocket-routes:ch01:t11 — Worker builds the router at startup (chapters/ch01-native-routes/tasks/t11-worker-startup.md)
   - [x] [65b68e35] native-websocket-routes:ch01:t12 — Reserved IDs leave batch fast paths (chapters/ch01-native-routes/tasks/t12-reserved-batch-filter.md)
-  - [x] [a78a02da] native-websocket-routes:ch01:t13 — Test client reaches native routes (chapters/ch01-native-routes/tasks/t13-test-client-native.md)
+  - [x] [6a59ad2b] native-websocket-routes:ch01:t13 — Test client reaches native routes (chapters/ch01-native-routes/tasks/t13-test-client-native.md)
   - [x] [86f7cd8b] native-websocket-routes:ch01:t14 — AsyncAPI channels and OpenAPI exclusion (chapters/ch01-native-routes/tasks/t14-asyncapi-openapi.md)
   - [x] [346fab62] native-websocket-routes:ch01:t15 — Public exports (chapters/ch01-native-routes/tasks/t15-public-exports.md)
   - [x] [a78a02da] native-websocket-routes:ch01:t16 — Usage docs for native routes (chapters/ch01-native-routes/tasks/t16-usage-docs.md)
