@@ -213,7 +213,7 @@ class IngressRealtimeHarness:
         for connection in list(self._live.values()):
             await self._close(connection, _CLOSE_GOING_AWAY)
         for _prefix, mount in self._mounts:
-            mount.detach_ingress()
+            mount._detach_ingress()
             mount._bind_ingress_sink(None)
         self._mounts = []
         self._configs = []

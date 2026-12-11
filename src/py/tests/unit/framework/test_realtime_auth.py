@@ -17,7 +17,6 @@ from vertebra.framework.di import TypeDependency
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.realtime_auth import (
     LIVE_STATE_PROTOCOL,
-    IngressSink,
     LiveStatePlugin,
     LiveStateTicketMount,
     MemoryRealtimeTicketStore,
@@ -547,7 +546,6 @@ class _RecordingSink:
 async def test_ticket_grant_goes_to_bound_sink(mount: LiveStateTicketMount) -> None:
     """A bound sink receives the ingress grant with every binding and the MessagePack session."""
     sink = _RecordingSink()
-    assert isinstance(sink, IngressSink)
     mount._bind_ingress_sink(sink)
     mount.attach_ingress("/live")
     response = await _post_ticket(mount)
@@ -595,7 +593,7 @@ async def test_detach_ingress_returns_tickets_to_store() -> None:
     sink = _RecordingSink()
     mount._bind_ingress_sink(sink)
     mount.attach_ingress("/live")
-    mount.detach_ingress()
+    mount._detach_ingress()
     response = await _post_ticket(mount)
     assert response.status_code == 200
     digest = hashlib.sha256(response.json()["ticket"].encode("ascii")).digest()

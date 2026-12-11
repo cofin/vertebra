@@ -10,7 +10,7 @@ import re
 import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Any, Protocol, cast
 from urllib.parse import urlsplit
 
 import anyio
@@ -194,7 +194,6 @@ class MemoryRealtimeTicketStore:
         return self._tickets.take(digest, now=now, match=matches)
 
 
-@runtime_checkable
 class IngressSink(Protocol):
     """Destination of an ingress-attached mount's ticket grants and room publications."""
 
@@ -403,7 +402,7 @@ class LiveStateTicketMount:
             raise ValueError("A LiveState mount is attached to the ingress at one prefix only")
         self._ingress_prefix = normalized
 
-    def detach_ingress(self) -> None:
+    def _detach_ingress(self) -> None:
         """Stop serving through the ingress, so tickets go back to ``store`` and the mount can attach again."""
         self._ingress_prefix = None
 
