@@ -1,7 +1,5 @@
 """WebAuthn ceremonies with application-owned challenge and credential storage."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import hashlib
@@ -88,7 +86,7 @@ class PasskeyRegistrationResponse(
 ):
     """Browser or native registration response bytes encoded as base64url."""
 
-    client_data_json: _ClientData = msgspec.field(name="clientDataJSON")
+    client_data_json: "_ClientData" = msgspec.field(name="clientDataJSON")
     attestation_object: Annotated[str, msgspec.Meta(min_length=2, max_length=131072)]
     transports: tuple[str, ...] = ()
 
@@ -96,8 +94,8 @@ class PasskeyRegistrationResponse(
 class PasskeyRegistrationCredential(msgspec.Struct, frozen=True, gc=False, kw_only=True, rename="camel"):
     """Registration credential returned by a platform authenticator."""
 
-    id: _CredentialID
-    raw_id: _CredentialID
+    id: "_CredentialID"
+    raw_id: "_CredentialID"
     response: PasskeyRegistrationResponse
     type: Literal["public-key"] = "public-key"
 
@@ -105,7 +103,7 @@ class PasskeyRegistrationCredential(msgspec.Struct, frozen=True, gc=False, kw_on
 class PasskeyAssertionResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True, rename="camel", omit_defaults=True):
     """Authenticator assertion with the discoverable credential's opaque user handle."""
 
-    client_data_json: _ClientData = msgspec.field(name="clientDataJSON")
+    client_data_json: "_ClientData" = msgspec.field(name="clientDataJSON")
     authenticator_data: Annotated[str, msgspec.Meta(min_length=2, max_length=16384)]
     signature: Annotated[str, msgspec.Meta(min_length=2, max_length=4096)]
     user_handle: Annotated[str, msgspec.Meta(min_length=2, max_length=86)] | None = None
@@ -114,8 +112,8 @@ class PasskeyAssertionResponse(msgspec.Struct, frozen=True, gc=False, kw_only=Tr
 class PasskeyAssertion(msgspec.Struct, frozen=True, gc=False, kw_only=True, rename="camel"):
     """Assertion credential returned by a platform authenticator."""
 
-    id: _CredentialID
-    raw_id: _CredentialID
+    id: "_CredentialID"
+    raw_id: "_CredentialID"
     response: PasskeyAssertionResponse
     type: Literal["public-key"] = "public-key"
 
@@ -124,21 +122,21 @@ class PasskeyRegistrationStart(msgspec.Struct, frozen=True, gc=False, rename="ca
     """Opaque registration transaction ID and platform WebAuthn creation options."""
 
     challenge_id: str
-    public_key: _CreationOptions
+    public_key: "_CreationOptions"
 
 
 class PasskeyAuthenticationStart(msgspec.Struct, frozen=True, gc=False, rename="camel"):
     """Opaque authentication transaction ID and platform WebAuthn assertion options."""
 
     challenge_id: str
-    public_key: _RequestOptions
+    public_key: "_RequestOptions"
 
 
 class PasskeyChallenge(msgspec.Struct, frozen=True, gc=False, kw_only=True, repr_omit_defaults=True):
     """Server-side challenge and the trusted context allowed to finish the ceremony."""
 
     challenge_id: str
-    operation: _Operation
+    operation: "_Operation"
     challenge: bytes
     origin: str
     rp_id: str
@@ -185,7 +183,7 @@ class PasskeyStore(Protocol):
         self,
         challenge_id: str,
         *,
-        operation: _Operation,
+        operation: "_Operation",
         rp_id: str,
         binding_digest: bytes,
         tenant_id: str | None,
@@ -255,7 +253,7 @@ class MemoryPasskeyStore:
         self,
         challenge_id: str,
         *,
-        operation: _Operation,
+        operation: "_Operation",
         rp_id: str,
         binding_digest: bytes,
         tenant_id: str | None,
@@ -328,7 +326,7 @@ class PasskeyPlugin(InitPlugin):
 
     def __init__(
         self,
-        service_or_config: PasskeyService | PasskeyConfig,
+        service_or_config: "PasskeyService | PasskeyConfig",
         store: PasskeyStore | None = None,
         *,
         clock: Callable[[], float] = time.time,
@@ -348,7 +346,7 @@ class PasskeyPlugin(InitPlugin):
         self._state_key = state_key
 
     @property
-    def service(self) -> PasskeyService:
+    def service(self) -> "PasskeyService":
         """Managed PasskeyService instance."""
         return self._service
 
@@ -362,7 +360,7 @@ class PasskeyPlugin(InitPlugin):
         """Backing passkey challenge and credential store."""
         return self._service.store
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register PasskeyService and PasskeyConfig in application state and DI."""
         app_config.state[self._state_key] = self._service
         app_config.state[f"{self._state_key}_config"] = self._service.config
@@ -384,14 +382,14 @@ class PasskeyPlugin(InitPlugin):
 def _record_ceremony[**P, T](
     name: str,
 ) -> Callable[
-    [Callable[Concatenate[PasskeyService, P], Awaitable[T]]],
-    Callable[Concatenate[PasskeyService, P], Awaitable[T]],
+    [Callable[Concatenate["PasskeyService", P], Awaitable[T]]],
+    Callable[Concatenate["PasskeyService", P], Awaitable[T]],
 ]:
     def decorate(
-        operation: Callable[Concatenate[PasskeyService, P], Awaitable[T]],
-    ) -> Callable[Concatenate[PasskeyService, P], Awaitable[T]]:
+        operation: Callable[Concatenate["PasskeyService", P], Awaitable[T]],
+    ) -> Callable[Concatenate["PasskeyService", P], Awaitable[T]]:
         @wraps(operation)
-        async def measured(service: PasskeyService, /, *args: P.args, **kwargs: P.kwargs) -> T:
+        async def measured(service: "PasskeyService", /, *args: P.args, **kwargs: P.kwargs) -> T:
             try:
                 result = await operation(service, *args, **kwargs)
             except PasskeyError:
@@ -706,7 +704,7 @@ class PasskeyService:
 
     def _build_creation_options(
         self, grant: PasskeyChallenge, user_handle: bytes, user_name: str, display_name: str | None
-    ) -> _CreationOptions:
+    ) -> "_CreationOptions":
         options = self._webauthn.generate_registration_options(
             rp_id=grant.rp_id,
             rp_name=self._config.rp_name,
@@ -751,7 +749,7 @@ class PasskeyService:
                 self._counter.add(1, {"ceremony": ceremony, "outcome": outcome})
 
     def _challenge(
-        self, operation: _Operation, origin: str, binding: str, tenant_id: str | None, subject: str | None
+        self, operation: "_Operation", origin: str, binding: str, tenant_id: str | None, subject: str | None
     ) -> PasskeyChallenge:
         if origin not in self._config.origins:
             raise PasskeyError("Passkey origin is not configured")
@@ -768,7 +766,7 @@ class PasskeyService:
         )
 
     async def _consume(
-        self, challenge_id: str, operation: _Operation, binding: str, tenant_id: str | None, subject: str | None
+        self, challenge_id: str, operation: "_Operation", binding: str, tenant_id: str | None, subject: str | None
     ) -> PasskeyChallenge:
         grant = await self._store.consume_challenge(
             challenge_id,
@@ -803,7 +801,7 @@ class PasskeyService:
         return data
 
     @staticmethod
-    def _creation_options(options: Any) -> _CreationOptions:
+    def _creation_options(options: Any) -> "_CreationOptions":
         """Build browser creation options from the WebAuthn library's registration options.
 
         Args:
@@ -840,7 +838,7 @@ class PasskeyService:
         )
 
     @staticmethod
-    def _request_options(options: Any) -> _RequestOptions:
+    def _request_options(options: Any) -> "_RequestOptions":
         """Build browser assertion options from the WebAuthn library's authentication options.
 
         Args:
