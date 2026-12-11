@@ -4,6 +4,7 @@ import asyncio
 import gc
 import os
 import runpy
+import struct
 import sys
 import threading
 from collections.abc import AsyncIterator, Iterator
@@ -19,6 +20,7 @@ from vertebra.framework._app import Vertebra
 from vertebra.framework._router import get, handler_id
 from vertebra.server import _responses, worker
 from vertebra.server import worker as server_worker_module
+from vertebra.server._asgi._ws_bridge import OP_OPEN, OUT_TEXT, AsgiWebSocketRequest
 from vertebra.server._dispatch import (
     _ZPAGES_HANDLER_ID,
     get_worker_executor,
@@ -1010,3 +1012,98 @@ def test_worker_module_executes_main_when_run_as_script(monkeypatch: pytest.Monk
 
     assert len(run_worker_calls) == 1
     assert run_worker_calls[0][0] == {}
+
+
+async def _ws_mount_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    if scope["type"] != "websocket":
+        return
+    await receive()
+    await send({"type": "websocket.accept"})
+    await send({"type": "websocket.send", "text": f"asgi:{scope['root_path']}{scope['path']}"})
+    await receive()
+
+
+class _WsMountRsgi:
+    async def __rsgi__(self, scope: Any, protocol: Any) -> None:
+        transport = await protocol.accept()
+        await transport.send_str(f"{scope.proto}:{scope.root_path}{scope.path}")
+        await transport.receive()
+
+
+def _ws_mount_wsgi(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+    del environ
+    start_response("200 OK", [("Content-Type", "text/plain")])
+    return [b"wsgi"]
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/rsgi/room", (101, "ws:/rsgi/room")),
+        ("/api/ws", (101, "asgi:/api/ws")),
+        ("/api/legacy/ws", (404, None)),
+    ],
+)
+def test_worker_websocket_registry_routes_rsgi_asgi_and_blocks_wsgi_mounts(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    expected: tuple[int, str | None],
+) -> None:
+    """The worker WebSocket registry serves RSGI and ASGI mounts and 404s paths whose longest mount is WSGI."""
+    raw_replies: list[tuple[int, int]] = []
+    stream_frames: list[tuple[int, bytes]] = []
+    monkeypatch.setattr(worker, "submit_response_raw", lambda _req_id, status, _body: raw_replies.append((status, 0)))
+    monkeypatch.setattr(
+        worker,
+        "submit_stream_frame",
+        lambda _req_id, status, _flags, _headers, body: stream_frames.append((status, bytes(body))),
+    )
+    pool = EventLoopPool(size=1)
+    try:
+        mounts = _instantiate_mount_runners(
+            [
+                ("/api", _ws_mount_asgi, "asgi"),
+                ("/api/legacy", _ws_mount_wsgi, "wsgi"),
+                ("/rsgi", _WsMountRsgi(), "rsgi"),
+            ],
+            pool,
+        )
+        registry = Worker({}, max_batches=1)._build_asgi_websocket_registry(mounts)
+        raw_path = path.encode("latin-1")
+        host = b"127.0.0.1"
+        open_body = (
+            struct.pack("<BQBHH", OP_OPEN, 1, 0, 8000, len(host)) + host + struct.pack("<I", len(raw_path)) + raw_path
+        )
+
+        async def connect() -> None:
+            await registry.handle(
+                AsgiWebSocketRequest(
+                    request_id=7,
+                    path=path,
+                    raw_path=raw_path,
+                    raw_query=b"",
+                    headers=[],
+                    http_version="1.1",
+                    tls=False,
+                    client=None,
+                    body=open_body,
+                )
+            )
+            for _ in range(10):
+                await asyncio.sleep(0)
+            await registry.close_all()
+
+        asyncio.run(connect())
+    finally:
+        pool.stop()
+
+    status, first_text = expected
+    if status == 404:
+        assert raw_replies == [(404, 0)]
+        assert stream_frames == []
+        return
+    assert raw_replies == []
+    assert stream_frames[0][0] == 101
+    text_record = stream_frames[1][1]
+    assert text_record[0] == OUT_TEXT
+    assert text_record[6:].decode() == first_text

@@ -1110,10 +1110,14 @@ class Worker:
             self._handle_zpage_request(req, loop_pool)
 
     def _build_asgi_websocket_registry(self, mount_runners: Sequence[tuple[str, Any, str]]) -> AsgiWebSocketRegistry:
-        """Construct the worker's WebSocket bridge registry from active ASGI and RSGI mounts."""
+        """Construct the worker's WebSocket bridge registry, blocking WSGI mount prefixes."""
         root_target: AsgiWebSocketTarget | None = None
         mounted_targets: list[tuple[str, AsgiWebSocketTarget]] = []
+        blocked_prefixes: list[str] = []
         for prefix, adapter, proto in mount_runners:
+            if proto == "wsgi":
+                blocked_prefixes.append(prefix)
+                continue
             if proto == "rsgi" and isinstance(adapter, RsgiAdapter):
                 target = AsgiWebSocketTarget(app=RsgiWebSocketApp(adapter._target), root_path=prefix)
             elif proto == "asgi":
@@ -1147,6 +1151,7 @@ class Worker:
         return AsgiWebSocketRegistry(
             root_target=root_target,
             mounted_targets=mounted_targets,
+            blocked_prefixes=blocked_prefixes,
             submit_raw=submit_response_raw,
             submit_rejection=_submit_rejection,
             submit_stream=submit_stream_frame,

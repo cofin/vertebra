@@ -504,3 +504,37 @@ async def test_ws_bridge_serves_rsgi_mount_websocket_protocol() -> None:
     assert decoded[1:] == [(OUT_TEXT, b"HI"), (OUT_CLOSE, (4001, ""))]
     assert stream_frames[-1][2] & FLAG_FINAL
     assert registry.active_count == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "expected_status"),
+    [("/api/legacy/ws", 404), ("/api/legacy", 404), ("/api/legacyx/ws", 101), ("/api/ws", 101)],
+)
+async def test_ws_bridge_blocked_prefix_denies_instead_of_falling_through(path: str, expected_status: int) -> None:
+    """Verify a blocked WSGI mount prefix answers 404 rather than reaching the shorter ASGI mount it shadows."""
+    rejections: list[tuple[int, int]] = []
+    stream_statuses: list[int] = []
+
+    async def api_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        await receive()
+        await send({"type": "websocket.accept"})
+        await receive()
+
+    registry = AsgiWebSocketRegistry(
+        mounted_targets=[("/api", AsgiWebSocketTarget(app=api_app, root_path="/api"))],
+        blocked_prefixes=["/api/legacy"],
+        submit_raw=lambda _req_id, _status, _body: None,
+        submit_rejection=lambda req_id, status, _hdrs, _body: rejections.append((req_id, status)),
+        submit_stream=lambda _req_id, status, _flags, _hdrs, _body: stream_statuses.append(status),
+    )
+    raw_path = path.encode("latin-1")
+    await registry.handle(_ws_request(1, raw_path, _pack_open(1, raw_path)))
+    await registry.close_all()
+
+    if expected_status == 404:
+        assert rejections == [(1, 404)]
+        assert stream_statuses == []
+    else:
+        assert rejections == []
+        assert stream_statuses[0] == 101
