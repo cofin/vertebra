@@ -33,7 +33,7 @@ Implementation guide for the `vertebra` Python package (`src/py/vertebra/`, dist
 ## Core Implementation Rules
 
 1. **Module & Class Organization (`PY-01`, `PY-02`, `PY-07`)**:
-   - Module layout: module docstring -> `from __future__ import annotations` -> grouped top-level imports (`stdlib`, third-party, `vertebra.*`, `if TYPE_CHECKING:`) -> `__all__` -> public classes/functions -> private `_` module helpers.
+   - Module layout: module docstring -> grouped top-level imports (`stdlib`, third-party, `vertebra.*`, `if TYPE_CHECKING:`) -> `__all__` -> public classes/functions -> private `_` module helpers. Never add `from __future__ import annotations`; quote individual forward-reference annotations instead, and drop the import from any file you touch.
    - Consolidate single-caller helper functions onto their owning class as `@staticmethod`, `@classmethod`, or private `_` instance methods.
    - Zero inline `#` comments anywhere in Python source or test files, and zero backward-compatibility `X = Y` aliases.
 

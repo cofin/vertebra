@@ -49,11 +49,30 @@ connect();
 """
 _JAVASCRIPT = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
 _HEAD_CLOSE_RE = re.compile(r"</head\s*>", re.IGNORECASE)
+_COMMENT_OR_RAW_TEXT_RE = re.compile(
+    r"<(script|style)\b[^>]*>.*?</\1\s*>|(?P<comment><!--.*?-->)",
+    re.DOTALL | re.IGNORECASE,
+)
+_SCRIPT_SRC_RE = re.compile(
+    r"<script\b[^>]*?\ssrc\s*=\s*(?:\"([^\"]*)\"|'([^']*)')[^>]*>\s*</script\s*>",
+    re.IGNORECASE,
+)
 _CROSS_DEVICE_ERRNOS = frozenset({errno.EXDEV, errno.EBUSY})
 _BUN_DRIVER = r"""
 import { dirname, relative, resolve } from "node:path";
 const { entry, outdir, assetBase, sdk, minify, workers = {} } = await Bun.stdin.json();
 const workerExts = ["", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs"];
+const tsSwaps = { ".js": [".ts", ".tsx"], ".mjs": [".mts"], ".jsx": [".tsx"] };
+const candidatesFor = (spec) => {
+  const candidates = workerExts.map((ext) => spec + ext);
+  for (const [jsExt, tsExts] of Object.entries(tsSwaps)) {
+    if (spec.endsWith(jsExt)) {
+      const stem = spec.slice(0, -jsExt.length);
+      candidates.push(...tsExts.map((tsExt) => stem + tsExt));
+    }
+  }
+  return candidates;
+};
 const workerUrlRe = /new\s+URL\(\s*(["'])(\.{1,2}\/[^"'\\]+)\1\s*,\s*import\.meta\.url\s*\)/g;
 const rewrittenWorkers = new Set();
 const loaderFor = (filePath) => {
@@ -74,8 +93,8 @@ if (Object.keys(workers).length > 0) {
       const baseDir = dirname(path);
       let changed = false;
       const rewritten = source.replace(workerUrlRe, (match, _quote, spec) => {
-        for (const ext of workerExts) {
-          const candidate = resolve(baseDir, spec + ext);
+        for (const relativeCandidate of candidatesFor(spec)) {
+          const candidate = resolve(baseDir, relativeCandidate);
           if (Object.hasOwn(workers, candidate)) {
             changed = true;
             rewrittenWorkers.add(candidate);
@@ -195,8 +214,14 @@ def export_static_spa(
             msg = f"Configured html_template does not exist: {config.html_template}"
             raise ValueError(msg)
         template_html = template_path.read_text(encoding="utf-8")
-        if _HEAD_CLOSE_RE.search(template_html) is None:
+        if _head_close_match(template_html) is None:
             raise ValueError("HTML template must contain a closing </head> tag")
+        template_html = _strip_entry_scripts(
+            template_html,
+            template_dir=template_path.parent,
+            frontend_root=frontend_root,
+            entry_source=source,
+        )
     protected_paths = [
         source,
         *(sw_path for _, sw_path in sw_entries),
@@ -215,6 +240,7 @@ def export_static_spa(
     if bun is None:
         raise RuntimeError("Static SPA builds require Bun on PATH")
     bundle_cwd = frontend_root if frontend_root.is_dir() else project
+    bun_env = _bun_env(frontend_root)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as scratch_dir:
         scratch = Path(scratch_dir)
@@ -237,6 +263,7 @@ def export_static_spa(
                 aliases,
                 minify=not development,
                 index=idx,
+                env=bun_env,
             )
             if compiled.rel_path in seen_worker_outputs:
                 raise ValueError(f"Worker output collides with another worker output: {compiled.rel_path}")
@@ -256,6 +283,7 @@ def export_static_spa(
             aliases,
             minify=not development,
             workers=worker_urls,
+            env=bun_env,
         )
         for worker_key, (worker_cfg, rel_path) in hashed_worker_sources.items():
             if worker_key not in rewritten_workers:
@@ -281,6 +309,7 @@ def export_static_spa(
                     aliases,
                     minify=not development,
                     index=idx,
+                    env=bun_env,
                 )
                 merged_entries[sw_key] = sw_entry
             manifest = AssetManifest(entries=merged_entries)
@@ -295,7 +324,7 @@ def export_static_spa(
             root_id=config.root_id,
             template_html=template_html,
         )
-        _copy_public(resolved_public, stage)
+        _copy_public(resolved_public, stage, exclude=template_path)
         if config.precompress and not development:
             _precompress(stage)
         owner = stage / _OWNERSHIP_FILE
@@ -422,6 +451,25 @@ def _output_directory(
     return output
 
 
+def _bun_env(frontend_root: Path) -> dict[str, str] | None:
+    """Return the Bun subprocess environment with the frontend ``node_modules`` first on ``NODE_PATH``.
+
+    Args:
+        frontend_root: Resolved frontend root directory.
+
+    Returns:
+        A copy of ``os.environ`` whose ``NODE_PATH`` starts with ``<frontend_root>/node_modules``
+        followed by any existing entries, or ``None`` when that directory does not exist.
+    """
+    node_modules = frontend_root / "node_modules"
+    if not node_modules.is_dir():
+        return None
+    existing = [item for item in os.environ.get("NODE_PATH", "").split(os.pathsep) if item]
+    env = dict(os.environ)
+    env["NODE_PATH"] = os.pathsep.join([str(node_modules), *existing])
+    return env
+
+
 def _sdk_aliases(client: Path | None) -> dict[str, str]:
     if client is None:
         return {}
@@ -442,6 +490,7 @@ def _bundle(
     *,
     minify: bool,
     workers: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None,
 ) -> tuple[AssetManifest, frozenset[str]]:
     request = {
         "entry": str(source),
@@ -458,6 +507,7 @@ def _bundle(
         capture_output=True,
         check=False,
         text=True,
+        env=env,
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "Bun did not finish the static frontend build")
@@ -477,6 +527,7 @@ def _compile_worker(
     *,
     minify: bool,
     index: int,
+    env: Mapping[str, str] | None,
 ) -> _CompiledWorker:
     use_hash = worker_cfg.hash if worker_cfg.hash is not None else (worker_cfg.output is None)
     base_rel = PurePosixPath(_relative_artifact(worker_cfg.resolved_output))
@@ -499,6 +550,7 @@ def _compile_worker(
         capture_output=True,
         check=False,
         text=True,
+        env=env,
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or f"Bun did not finish building worker {worker_cfg.src}")
@@ -559,6 +611,7 @@ def _stage_worker(compiled: _CompiledWorker, stage: Path) -> tuple[str, Manifest
             is_entry=False,
             assets=compiled.asset_files,
             integrity=_integrity(destination),
+            target="worker",
         ),
     )
 
@@ -574,6 +627,7 @@ def _bundle_service_worker(
     *,
     minify: bool,
     index: int,
+    env: Mapping[str, str] | None,
 ) -> tuple[str, ManifestEntry]:
     rel_path = _relative_artifact(sw_cfg.resolved_output)
     if rel_path in _RESERVED or rel_path == _HMR_FILE:
@@ -597,6 +651,7 @@ def _bundle_service_worker(
         capture_output=True,
         check=False,
         text=True,
+        env=env,
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or f"Bun did not finish building service worker {sw_cfg.src}")
@@ -613,6 +668,7 @@ def _bundle_service_worker(
             src=sw_cfg.src,
             is_entry=False,
             integrity=_integrity(destination),
+            target="service-worker",
         ),
     )
 
@@ -661,7 +717,8 @@ def _manifest(stage: Path, metadata: Mapping[str, Any]) -> AssetManifest:
     return AssetManifest(entries=entries)
 
 
-def _copy_public(public: Path, stage: Path) -> None:
+def _copy_public(public: Path, stage: Path, *, exclude: Path | None) -> None:
+    """Copy public files into *stage*, skipping the resolved *exclude* file."""
     if public.is_symlink():
         raise ValueError("The static public directory cannot be a symlink")
     if not public.is_dir():
@@ -674,6 +731,8 @@ def _copy_public(public: Path, stage: Path) -> None:
         if file.is_dir():
             output.mkdir(exist_ok=True)
         elif file.is_file():
+            if exclude is not None and file.resolve() == exclude:
+                continue
             if relative.as_posix() in _RESERVED or output.exists():
                 raise ValueError(f"Static public file collides with a generated output: {relative.as_posix()}")
             shutil.copyfile(file, output)
@@ -705,6 +764,65 @@ def _precompress(stage: Path) -> list[str]:
 def _integrity(file: Path) -> str:
     digest = hashlib.sha384(file.read_bytes()).digest()
     return "sha384-" + base64.b64encode(digest).decode("ascii")
+
+
+def _head_close_match(template_html: str) -> re.Match[str] | None:
+    """Return the first ``</head>`` match outside HTML comments.
+
+    Args:
+        template_html: Raw template markup.
+
+    Returns:
+        The match for the injection point, or ``None`` when every ``</head>`` sits inside a comment.
+    """
+    spans = _comment_spans(template_html)
+    return next(
+        (match for match in _HEAD_CLOSE_RE.finditer(template_html) if not _in_spans(match.start(), spans)),
+        None,
+    )
+
+
+def _strip_entry_scripts(
+    template_html: str,
+    *,
+    template_dir: Path,
+    frontend_root: Path,
+    entry_source: Path,
+) -> str:
+    """Remove template script elements that load the selected entry source.
+
+    Args:
+        template_html: Raw template markup.
+        template_dir: Directory containing the template file.
+        frontend_root: Resolved frontend root, used for ``src`` values that start with ``/``.
+        entry_source: Resolved path of the browser entry being built.
+
+    Returns:
+        The markup without matching ``<script>`` elements. Everything else is unchanged.
+    """
+    spans = _comment_spans(template_html)
+
+    def replace(match: re.Match[str]) -> str:
+        if _in_spans(match.start(), spans):
+            return match[0]
+        raw = match[1] if match[1] is not None else match[2]
+        if ":" in raw.split("/", 1)[0] or raw.startswith("//") or "?" in raw or "#" in raw:
+            return match[0]
+        decoded = unquote(raw)
+        if _has_control(decoded):
+            return match[0]
+        candidate = frontend_root / decoded.lstrip("/") if decoded.startswith("/") else template_dir / decoded
+        return "" if candidate.resolve() == entry_source else match[0]
+
+    return _SCRIPT_SRC_RE.sub(replace, template_html)
+
+
+def _comment_spans(template_html: str) -> list[tuple[int, int]]:
+    return [match.span("comment") for match in _COMMENT_OR_RAW_TEXT_RE.finditer(template_html) if match["comment"]]
+
+
+def _in_spans(position: int, spans: Sequence[tuple[int, int]]) -> bool:
+    return any(start <= position < end for start, end in spans)
 
 
 def _render_index_html(
@@ -739,7 +857,7 @@ def _render_index_html(
   </body>
 </html>
 """
-    match = _HEAD_CLOSE_RE.search(template_html)
+    match = _head_close_match(template_html)
     if match is None:
         raise ValueError("HTML template must contain a closing </head> tag")
     injected = [f'<script src="{escaped_runtime}"></script>']

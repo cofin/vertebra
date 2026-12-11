@@ -63,6 +63,14 @@ _CONFIG_TYPES = (
 _VALID_COMMIT_MODES: frozenset[str] = frozenset(("manual", "autocommit", "autocommit_include_redirect"))
 _DEFAULT_BIND_KEYS: frozenset[str | None] = frozenset((None, "", "default", "primary"))
 _EMPTY_EXC_INFO: _ExcInfo = (None, None, None)
+_DEPENDENCY_KEY_FIELDS: tuple[str, ...] = (
+    "session_key",
+    "connection_key",
+    "pool_key",
+    "replica_session_key",
+    "replica_connection_key",
+    "routing_session_key",
+)
 
 
 class _ConfigBinding(msgspec.Struct, frozen=True, kw_only=True):
@@ -72,9 +80,14 @@ class _ConfigBinding(msgspec.Struct, frozen=True, kw_only=True):
     is_async: bool
     supports_pooling: bool
     supports_transactions: bool
+    driver_type: type[Any] | None
+    connection_type: type[Any] | None
     session_key: str
     connection_key: str
     pool_key: str
+    replica_session_key: str
+    replica_connection_key: str
+    routing_session_key: str | None
     commit_mode: CommitMode
     extra_commit_statuses: frozenset[int]
     extra_rollback_statuses: frozenset[int]
@@ -95,10 +108,12 @@ class _ConfigBinding(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class _ActiveSessionHandle(msgspec.Struct, frozen=True, kw_only=True):
-    """Entered SQLSpec session paired with its owning context manager until finalization."""
+    """Entered SQLSpec session paired with its context manager and finalization policy."""
 
     ctx: Any
     session: Any
+    transactional: bool
+    """Whether finalization commits or rolls back before exiting. False for replica sessions."""
 
 
 class SQLSpecPlugin(InitPlugin, CLIPlugin):
@@ -117,6 +132,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         "_bindings",
         "_configs",
         "_lock",
+        "_secondary_sessions",
         "_sqlspec",
     )
 
@@ -165,6 +181,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         self._sqlspec: SQLSpec = sqlspec_container
         self._lock: threading.Lock = threading.Lock()
         self._active_sessions: tuple[dict[int, _ActiveSessionHandle], ...] = tuple({} for _ in bindings)
+        self._secondary_sessions: tuple[dict[int, list[_ActiveSessionHandle]], ...] = tuple({} for _ in bindings)
         self._app: Vertebra | None = None
         self._app_state_fallback: MutableMapping[str, Any] = {}
 
@@ -192,15 +209,15 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         app_config.on_startup.append(self._startup)
         app_config.on_shutdown.append(self._shutdown)
 
-        default_async_idx = _select_default_index(self._bindings, is_async=True)
-        default_sync_idx = _select_default_index(self._bindings, is_async=False)
+        driver_owners = _type_key_owners(self._bindings, "driver_type")
+        connection_owners = _type_key_owners(self._bindings, "connection_type")
 
         for idx, binding in enumerate(self._bindings):
             if binding.disable_di:
                 continue
 
-            is_default_kind = idx == (default_async_idx if binding.is_async else default_sync_idx)
             active_bucket = self._active_sessions[idx]
+            secondary_bucket = self._secondary_sessions[idx]
 
             app_config.dependencies.setdefault(
                 binding.pool_key,
@@ -215,8 +232,8 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                     lock=self._lock,
                 ),
             )
-            driver_type = _resolve_concrete_type(binding.config, "driver_type")
-            if is_default_kind and driver_type is not None:
+            driver_type = binding.driver_type
+            if driver_type is not None and driver_owners.get(driver_type) == idx:
                 app_config.dependencies.setdefault(
                     driver_type,
                     _make_type_alias(binding.session_key, driver_type, scope="request"),
@@ -224,19 +241,58 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
 
             app_config.dependencies.setdefault(
                 binding.connection_key,
-                _make_connection_provider(binding),
+                _make_connection_provider(
+                    binding,
+                    session_key=binding.session_key,
+                    connection_key=binding.connection_key,
+                ),
             )
-            connection_type = _resolve_concrete_type(binding.config, "connection_type")
-            if is_default_kind and connection_type is not None:
+            connection_type = binding.connection_type
+            if connection_type is not None and connection_owners.get(connection_type) == idx:
                 app_config.dependencies.setdefault(
                     connection_type,
                     _make_type_alias(binding.connection_key, connection_type, scope="request"),
+                )
+
+            app_config.dependencies.setdefault(
+                binding.replica_session_key,
+                _make_secondary_session_provider(
+                    binding,
+                    key=binding.replica_session_key,
+                    open_session=binding.config.provide_replica_session,
+                    transactional=False,
+                    return_type=binding.driver_type,
+                    secondary_sessions=secondary_bucket,
+                    lock=self._lock,
+                ),
+            )
+            app_config.dependencies.setdefault(
+                binding.replica_connection_key,
+                _make_connection_provider(
+                    binding,
+                    session_key=binding.replica_session_key,
+                    connection_key=binding.replica_connection_key,
+                ),
+            )
+            if binding.routing_session_key is not None:
+                app_config.dependencies.setdefault(
+                    binding.routing_session_key,
+                    _make_secondary_session_provider(
+                        binding,
+                        key=binding.routing_session_key,
+                        open_session=binding.config.provide_routing_session,
+                        transactional=binding.supports_transactions,
+                        return_type=None,
+                        secondary_sessions=secondary_bucket,
+                        lock=self._lock,
+                    ),
                 )
 
             app_config.before_send.append(
                 _make_before_send_hook(
                     binding,
                     active_sessions=active_bucket,
+                    secondary_sessions=secondary_bucket,
                     lock=self._lock,
                 )
             )
@@ -244,6 +300,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                 _make_after_exception_hook(
                     binding,
                     active_sessions=active_bucket,
+                    secondary_sessions=secondary_bucket,
                     lock=self._lock,
                 )
             )
@@ -298,23 +355,18 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         state = self._resolve_state()
         for idx, binding in enumerate(self._bindings):
             bucket = self._active_sessions[idx]
+            secondary_bucket = self._secondary_sessions[idx]
             with self._lock:
-                lingering = list(bucket.values())
+                lingering = [handle for handles in secondary_bucket.values() for handle in reversed(handles)]
+                lingering.extend(bucket.values())
                 bucket.clear()
+                secondary_bucket.clear()
             for handle in lingering:
                 try:
                     if binding.is_async:
-                        await _finalize_async_handle(
-                            handle,
-                            supports_transactions=binding.supports_transactions,
-                            should_commit=False,
-                        )
+                        await _finalize_async_handle(handle, should_commit=False)
                     else:
-                        _finalize_sync_handle(
-                            handle,
-                            supports_transactions=binding.supports_transactions,
-                            should_commit=False,
-                        )
+                        _finalize_sync_handle(handle, should_commit=False)
                 except Exception:
                     logger.warning("SQLSpec lingering session cleanup failed during shutdown", exc_info=True)
 
@@ -364,6 +416,16 @@ def _resolve_binding(cfg: SQLSpecConfigInput) -> _ConfigBinding:
     session_key = str(ext.get("session_key") or f"{prefix}_session")
     connection_key = str(ext.get("connection_key") or f"{prefix}_connection")
     pool_key = str(ext.get("pool_key") or f"{prefix}_pool")
+    replica_session_key = str(
+        ext.get("replica_session_key")
+        or ("db_replica_session" if session_key == "db_session" else f"{session_key}_replica")
+    )
+    replica_connection_key = str(
+        ext.get("replica_connection_key")
+        or ("db_replica_connection" if connection_key == "db_connection" else f"{connection_key}_replica")
+    )
+    raw_routing_key = ext.get("routing_session_key")
+    routing_session_key = str(raw_routing_key) if raw_routing_key else None
 
     is_async = bool(getattr(cfg, "is_async", isinstance(cfg, (AsyncDatabaseConfig, NoPoolAsyncConfig))))
     supports_pooling = bool(
@@ -407,9 +469,14 @@ def _resolve_binding(cfg: SQLSpecConfigInput) -> _ConfigBinding:
         is_async=is_async,
         supports_pooling=supports_pooling,
         supports_transactions=supports_transactions,
+        driver_type=_resolve_concrete_type(cfg, "driver_type"),
+        connection_type=_resolve_concrete_type(cfg, "connection_type"),
         session_key=session_key,
         connection_key=connection_key,
         pool_key=pool_key,
+        replica_session_key=replica_session_key,
+        replica_connection_key=replica_connection_key,
+        routing_session_key=routing_session_key,
         commit_mode=commit_mode,
         extra_commit_statuses=extra_commit_statuses,
         extra_rollback_statuses=extra_rollback_statuses,
@@ -419,18 +486,34 @@ def _resolve_binding(cfg: SQLSpecConfigInput) -> _ConfigBinding:
 
 
 def _validate_multi_config(bindings: tuple[_ConfigBinding, ...]) -> None:
-    """Ensure multi-config registrations define unique session, connection, and pool keys."""
-    if len(bindings) <= 1:
-        return
-    if len({binding.session_key for binding in bindings}) != len(bindings):
-        msg = "When configuring multiple SQLSpecPlugin configs, 'session_key' must be unique across all configs"
-        raise ImproperConfigurationError(msg)
-    if len({binding.connection_key for binding in bindings}) != len(bindings):
-        msg = "When configuring multiple SQLSpecPlugin configs, 'connection_key' must be unique across all configs"
-        raise ImproperConfigurationError(msg)
-    if len({binding.pool_key for binding in bindings}) != len(bindings):
-        msg = "When configuring multiple SQLSpecPlugin configs, 'pool_key' must be unique across all configs"
-        raise ImproperConfigurationError(msg)
+    """Ensure every key the bindings register is unique, within one config and across configs.
+
+    A DI-enabled binding registers all of its dependency keys, so a ``bind_key`` or ``session_key`` that
+    produces another config's derived replica or routing key is rejected. A ``disable_di`` binding
+    registers no DI keys; only its ``pool_key`` counts, and only when it manages its pool in app state.
+
+    Raises:
+        ImproperConfigurationError: If two keys share a name. The message names the key, the settings
+            that produce it, and the ``bind_key`` of the config that clashes.
+    """
+    seen: set[str] = set()
+    for binding in bindings:
+        if not binding.disable_di:
+            keys = [key for key in (getattr(binding, field) for field in _DEPENDENCY_KEY_FIELDS) if key is not None]
+        elif binding.manage_lifespan:
+            keys = [binding.pool_key]
+        else:
+            keys = []
+        for key in keys:
+            if key in seen:
+                fields = ", ".join(field for field in _DEPENDENCY_KEY_FIELDS if getattr(binding, field) == key)
+                bind_key = getattr(binding.config, "bind_key", None)
+                msg = (
+                    f"SQLSpecPlugin key {key!r} ({fields} of the config with bind_key={bind_key!r}) is already "
+                    "registered; session, connection, pool, replica, and routing keys must be unique across all configs"
+                )
+                raise ImproperConfigurationError(msg)
+            seen.add(key)
 
 
 def _select_default_index(bindings: tuple[_ConfigBinding, ...], *, is_async: bool) -> int | None:
@@ -444,6 +527,43 @@ def _select_default_index(bindings: tuple[_ConfigBinding, ...], *, is_async: boo
         if getattr(bindings[idx].config, "bind_key", None) in _DEFAULT_BIND_KEYS:
             return idx
     return matching[0]
+
+
+def _type_key_owners(
+    bindings: tuple[_ConfigBinding, ...],
+    attr: Literal["driver_type", "connection_type"],
+) -> dict[type[Any], int]:
+    """Map each concrete type on DI-enabled bindings to the index of the binding that owns its type key.
+
+    Args:
+        bindings: Resolved bindings in config order.
+        attr: Binding field naming the type to key.
+
+    Returns:
+        A mapping from type to binding index. A type held by one binding maps to that binding.
+        A shared type maps to the first default binding of its kind that holds it.
+    """
+    holders: dict[type[Any], list[int]] = {}
+    for idx, binding in enumerate(bindings):
+        if binding.disable_di:
+            continue
+        concrete: type[Any] | None = getattr(binding, attr)
+        if concrete is not None:
+            holders.setdefault(concrete, []).append(idx)
+
+    defaults = {
+        _select_default_index(bindings, is_async=True),
+        _select_default_index(bindings, is_async=False),
+    }
+    owners: dict[type[Any], int] = {}
+    for concrete, indices in holders.items():
+        if len(indices) == 1:
+            owners[concrete] = indices[0]
+            continue
+        owner = next((idx for idx in indices if idx in defaults), None)
+        if owner is not None:
+            owners[concrete] = owner
+    return owners
 
 
 def _resolve_concrete_type(cfg: Any, attr: str) -> type[Any] | None:
@@ -464,14 +584,13 @@ async def _maybe_await(value: Any) -> Any:
 async def _finalize_async_handle(
     handle: _ActiveSessionHandle,
     *,
-    supports_transactions: bool,
     should_commit: bool,
     exc_info: _ExcInfo = _EMPTY_EXC_INFO,
 ) -> None:
-    """Commit or roll back an async session handle and always exit its context manager."""
+    """Commit or roll back a transactional async session handle and always exit its context manager."""
     exit_exc = exc_info
     try:
-        if supports_transactions:
+        if handle.transactional:
             if should_commit:
                 try:
                     await _maybe_await(handle.session.commit())
@@ -495,14 +614,13 @@ async def _finalize_async_handle(
 def _finalize_sync_handle(
     handle: _ActiveSessionHandle,
     *,
-    supports_transactions: bool,
     should_commit: bool,
     exc_info: _ExcInfo = _EMPTY_EXC_INFO,
 ) -> None:
-    """Commit or roll back a sync session handle and always exit its context manager."""
+    """Commit or roll back a transactional sync session handle and always exit its context manager."""
     exit_exc = exc_info
     try:
-        if supports_transactions:
+        if handle.transactional:
             if should_commit:
                 try:
                     handle.session.commit()
@@ -521,6 +639,81 @@ def _finalize_sync_handle(
         raise
     finally:
         handle.ctx.__exit__(*exit_exc)
+
+
+def _request_handles(
+    primary: _ActiveSessionHandle | None,
+    secondary: list[_ActiveSessionHandle] | None,
+) -> list[_ActiveSessionHandle]:
+    """Return a request's handles in finalization order: secondary handles newest first, then the primary."""
+    handles = list(reversed(secondary)) if secondary else []
+    if primary is not None:
+        handles.append(primary)
+    return handles
+
+
+async def _finalize_async_request(
+    primary: _ActiveSessionHandle | None,
+    secondary: list[_ActiveSessionHandle] | None,
+    *,
+    should_commit: bool,
+    exc_info: _ExcInfo = _EMPTY_EXC_INFO,
+) -> None:
+    """Finalize every async handle of one request, re-raising the first failure after all have run.
+
+    Args:
+        primary: Primary session handle, if the request resolved one.
+        secondary: Replica and routing handles in acquisition order, if any.
+        should_commit: Whether the response allows transactional handles to commit.
+        exc_info: Exception passed to each context manager exit when the request failed.
+    """
+    first_error: BaseException | None = None
+    for handle in _request_handles(primary, secondary):
+        try:
+            await _finalize_async_handle(
+                handle,
+                should_commit=should_commit,
+                exc_info=exc_info,
+            )
+        except BaseException as exc:
+            if first_error is not None:
+                logger.warning("SQLSpec session finalization failed after an earlier failure", exc_info=True)
+                continue
+            first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
+def _finalize_sync_request(
+    primary: _ActiveSessionHandle | None,
+    secondary: list[_ActiveSessionHandle] | None,
+    *,
+    should_commit: bool,
+    exc_info: _ExcInfo = _EMPTY_EXC_INFO,
+) -> None:
+    """Finalize every sync handle of one request, re-raising the first failure after all have run.
+
+    Args:
+        primary: Primary session handle, if the request resolved one.
+        secondary: Replica and routing handles in acquisition order, if any.
+        should_commit: Whether the response allows transactional handles to commit.
+        exc_info: Exception passed to each context manager exit when the request failed.
+    """
+    first_error: BaseException | None = None
+    for handle in _request_handles(primary, secondary):
+        try:
+            _finalize_sync_handle(
+                handle,
+                should_commit=should_commit,
+                exc_info=exc_info,
+            )
+        except BaseException as exc:
+            if first_error is not None:
+                logger.warning("SQLSpec session finalization failed after an earlier failure", exc_info=True)
+                continue
+            first_error = exc
+    if first_error is not None:
+        raise first_error
 
 
 def _make_sqlspec_provider(sqlspec_instance: SQLSpec) -> Provider:
@@ -587,11 +780,20 @@ def _make_type_alias(dependency_key: str, target_type: type[Any], *, scope: Lite
     )
 
 
-def _make_connection_provider(binding: _ConfigBinding) -> Provider:
-    """Create a request-scoped connection provider exposing ``session.connection`` from the active session."""
-    connection_type = _resolve_concrete_type(binding.config, "connection_type")
+def _make_connection_provider(binding: _ConfigBinding, *, session_key: str, connection_key: str) -> Provider:
+    """Create a request-scoped connection provider exposing ``session.connection`` from a session key.
+
+    Args:
+        binding: Resolved binding for one config.
+        session_key: DI key of the session whose connection is exposed.
+        connection_key: DI key the connection provider registers under.
+
+    Returns:
+        A ``Provider`` keyed by ``connection_key`` at request scope.
+    """
+    connection_type = binding.connection_type
     return_annotation: Any = connection_type if connection_type is not None else Any
-    session_annotation: Any = Annotated[Any, Dependency(key=binding.session_key)]
+    session_annotation: Any = Annotated[Any, Dependency(key=session_key)]
 
     def _provide_connection(session: Any) -> Any:
         return session.connection
@@ -606,11 +808,11 @@ def _make_connection_provider(binding: _ConfigBinding) -> Provider:
         ],
         return_annotation=return_annotation,
     )
-    _provide_connection.__name__ = f"provide_{binding.connection_key}"
+    _provide_connection.__name__ = f"provide_{connection_key}"
     _provide_connection.__annotations__ = {"session": session_annotation, "return": return_annotation}
     return Provider(
         fn=_provide_connection,
-        key=binding.connection_key,
+        key=connection_key,
         scope="request",
         sync_to_thread=False,
         signature=sig,
@@ -625,7 +827,8 @@ def _make_session_provider(
     lock: threading.Lock,
 ) -> Provider:
     """Create a request-scoped dual HTTP and non-HTTP session generator provider for ``binding``."""
-    driver_type = _resolve_concrete_type(binding.config, "driver_type")
+    driver_type = binding.driver_type
+    transactional = binding.supports_transactions
 
     if binding.is_async:
 
@@ -634,25 +837,20 @@ def _make_session_provider(
         ) -> AsyncGenerator[Any, None]:
             ctx = binding.config.provide_session()
             session = await ctx.__aenter__()
-            handle = _ActiveSessionHandle(ctx=ctx, session=session)
+            handle = _ActiveSessionHandle(
+                ctx=ctx,
+                session=session,
+                transactional=transactional,
+            )
             if request is None:
-                should_commit = binding.supports_transactions and binding.commit_mode != "manual"
+                should_commit = binding.commit_mode != "manual"
                 try:
                     yield session
                 except BaseException:
-                    await _finalize_async_handle(
-                        handle,
-                        supports_transactions=binding.supports_transactions,
-                        should_commit=False,
-                        exc_info=sys.exc_info(),
-                    )
+                    await _finalize_async_handle(handle, should_commit=False, exc_info=sys.exc_info())
                     raise
                 else:
-                    await _finalize_async_handle(
-                        handle,
-                        supports_transactions=binding.supports_transactions,
-                        should_commit=should_commit,
-                    )
+                    await _finalize_async_handle(handle, should_commit=should_commit)
                 return
 
             req_id = request.request_id
@@ -664,12 +862,7 @@ def _make_session_provider(
                 with lock:
                     tracked = active_sessions.pop(req_id, None)
                 if tracked is not None:
-                    await _finalize_async_handle(
-                        tracked,
-                        supports_transactions=binding.supports_transactions,
-                        should_commit=False,
-                        exc_info=sys.exc_info(),
-                    )
+                    await _finalize_async_handle(tracked, should_commit=False, exc_info=sys.exc_info())
                 raise
 
         _provide_async_session.__name__ = f"provide_{binding.session_key}"
@@ -685,25 +878,20 @@ def _make_session_provider(
     ) -> Generator[Any, None, None]:
         ctx = binding.config.provide_session()
         session = ctx.__enter__()
-        handle = _ActiveSessionHandle(ctx=ctx, session=session)
+        handle = _ActiveSessionHandle(
+            ctx=ctx,
+            session=session,
+            transactional=transactional,
+        )
         if request is None:
-            should_commit = binding.supports_transactions and binding.commit_mode != "manual"
+            should_commit = binding.commit_mode != "manual"
             try:
                 yield session
             except BaseException:
-                _finalize_sync_handle(
-                    handle,
-                    supports_transactions=binding.supports_transactions,
-                    should_commit=False,
-                    exc_info=sys.exc_info(),
-                )
+                _finalize_sync_handle(handle, should_commit=False, exc_info=sys.exc_info())
                 raise
             else:
-                _finalize_sync_handle(
-                    handle,
-                    supports_transactions=binding.supports_transactions,
-                    should_commit=should_commit,
-                )
+                _finalize_sync_handle(handle, should_commit=should_commit)
             return
 
         req_id = request.request_id
@@ -715,12 +903,7 @@ def _make_session_provider(
             with lock:
                 tracked = active_sessions.pop(req_id, None)
             if tracked is not None:
-                _finalize_sync_handle(
-                    tracked,
-                    supports_transactions=binding.supports_transactions,
-                    should_commit=False,
-                    exc_info=sys.exc_info(),
-                )
+                _finalize_sync_handle(tracked, should_commit=False, exc_info=sys.exc_info())
             raise
 
     _provide_sync_session.__name__ = f"provide_{binding.session_key}"
@@ -733,69 +916,224 @@ def _make_session_provider(
     )
 
 
+def _make_secondary_session_provider(
+    binding: _ConfigBinding,
+    *,
+    key: str,
+    open_session: Callable[[], Any],
+    transactional: bool,
+    return_type: type[Any] | None,
+    secondary_sessions: dict[int, list[_ActiveSessionHandle]],
+    lock: threading.Lock,
+) -> Provider:
+    """Create a request-scoped replica or routing session provider whose HTTP handles live in the secondary bucket.
+
+    Args:
+        binding: Resolved binding for one config.
+        key: DI key the provider registers under.
+        open_session: Callable returning the session context manager, such as
+            ``config.provide_replica_session`` or ``config.provide_routing_session``.
+        transactional: Whether finalization commits or rolls back before exiting. ``False`` for replica
+            sessions, which only exit; ``binding.supports_transactions`` for routing sessions.
+        return_type: Concrete session type reported to DI, or ``None``.
+        secondary_sessions: Per-binding bucket of replica and routing handles keyed by request id.
+        lock: Plugin lock guarding every bucket.
+
+    Returns:
+        A ``Provider`` keyed by ``key`` at request scope.
+    """
+    non_http_commit = binding.commit_mode != "manual"
+
+    def _track(req_id: int, handle: _ActiveSessionHandle) -> None:
+        with lock:
+            secondary_sessions.setdefault(req_id, []).append(handle)
+
+    def _untrack(req_id: int, handle: _ActiveSessionHandle) -> bool:
+        with lock:
+            handles = secondary_sessions.get(req_id)
+            if handles is None:
+                return False
+            for pos, tracked in enumerate(handles):
+                if tracked is handle:
+                    del handles[pos]
+                    if not handles:
+                        del secondary_sessions[req_id]
+                    return True
+            return False
+
+    if binding.is_async:
+
+        async def _provide_async_secondary(
+            request: Request | None = None,
+        ) -> AsyncGenerator[Any, None]:
+            ctx = open_session()
+            session = await ctx.__aenter__()
+            handle = _ActiveSessionHandle(
+                ctx=ctx,
+                session=session,
+                transactional=transactional,
+            )
+            if request is None:
+                try:
+                    yield session
+                except BaseException:
+                    await _finalize_async_handle(handle, should_commit=False, exc_info=sys.exc_info())
+                    raise
+                else:
+                    await _finalize_async_handle(handle, should_commit=non_http_commit)
+                return
+
+            req_id = request.request_id
+            _track(req_id, handle)
+            try:
+                yield session
+            except BaseException:
+                if _untrack(req_id, handle):
+                    await _finalize_async_handle(handle, should_commit=False, exc_info=sys.exc_info())
+                raise
+
+        _provide_async_secondary.__name__ = f"provide_{key}"
+        return Provider(
+            fn=_provide_async_secondary,
+            key=key,
+            scope="request",
+            return_type=return_type,
+        )
+
+    def _provide_sync_secondary(
+        request: Request | None = None,
+    ) -> Generator[Any, None, None]:
+        ctx = open_session()
+        session = ctx.__enter__()
+        handle = _ActiveSessionHandle(
+            ctx=ctx,
+            session=session,
+            transactional=transactional,
+        )
+        if request is None:
+            try:
+                yield session
+            except BaseException:
+                _finalize_sync_handle(handle, should_commit=False, exc_info=sys.exc_info())
+                raise
+            else:
+                _finalize_sync_handle(handle, should_commit=non_http_commit)
+            return
+
+        req_id = request.request_id
+        _track(req_id, handle)
+        try:
+            yield session
+        except BaseException:
+            if _untrack(req_id, handle):
+                _finalize_sync_handle(handle, should_commit=False, exc_info=sys.exc_info())
+            raise
+
+    _provide_sync_secondary.__name__ = f"provide_{key}"
+    return Provider(
+        fn=_provide_sync_secondary,
+        key=key,
+        scope="request",
+        sync_to_thread=False,
+        return_type=return_type,
+    )
+
+
+def _pop_request_handles(
+    req_id: int,
+    active_sessions: dict[int, _ActiveSessionHandle],
+    secondary_sessions: dict[int, list[_ActiveSessionHandle]],
+    lock: threading.Lock,
+) -> tuple[_ActiveSessionHandle | None, list[_ActiveSessionHandle] | None]:
+    """Pop a request's primary handle and its replica and routing handles under one lock acquisition.
+
+    The secondary bucket is checked without the lock first, so a binding with no live replica or routing
+    handles never touches it under the lock.
+
+    Args:
+        req_id: Request id the handles are keyed by.
+        active_sessions: Per-binding bucket of primary handles.
+        secondary_sessions: Per-binding bucket of replica and routing handles in acquisition order.
+        lock: Plugin lock guarding every bucket.
+
+    Returns:
+        The primary handle or ``None``, and the secondary handles or ``None``.
+    """
+    if not secondary_sessions:
+        with lock:
+            return active_sessions.pop(req_id, None), None
+    with lock:
+        return active_sessions.pop(req_id, None), secondary_sessions.pop(req_id, None)
+
+
 def _make_before_send_hook(
     binding: _ConfigBinding,
     *,
     active_sessions: dict[int, _ActiveSessionHandle],
+    secondary_sessions: dict[int, list[_ActiveSessionHandle]],
     lock: threading.Lock,
 ) -> Callable[[Response, Request | _AsyncErrorStub], Any]:
-    """Create a ``before_send`` hook with attached ``on_direct_submit`` session finalization."""
+    """Create the ``before_send`` hook that commits or rolls back a request's sessions for one binding.
+
+    The hook decides from the response status through ``binding.should_commit`` and finalizes the
+    request's primary, replica, and routing sessions. Its ``on_direct_submit`` attribute does the same
+    for responses submitted directly with a status code.
+
+    Args:
+        binding: Resolved binding for one config.
+        active_sessions: Per-binding bucket of primary handles.
+        secondary_sessions: Per-binding bucket of replica and routing handles.
+        lock: Plugin lock guarding every bucket.
+
+    Returns:
+        A sync or async ``before_send`` hook matching the binding, carrying ``on_direct_submit``.
+    """
     if binding.is_async:
 
         async def _before_send_async(response: Response, request: Request | _AsyncErrorStub) -> Response:
-            req_id = request.request_id
-            with lock:
-                handle = active_sessions.pop(req_id, None)
-            if handle is None:
+            handle, secondary = _pop_request_handles(request.request_id, active_sessions, secondary_sessions, lock)
+            if handle is None and secondary is None:
                 return response
-            status = int(getattr(response, "status", 200))
-            await _finalize_async_handle(
-                handle,
-                supports_transactions=binding.supports_transactions,
-                should_commit=binding.should_commit(status),
-            )
+            should_commit = binding.should_commit(int(getattr(response, "status", 200)))
+            if secondary is None:
+                await _finalize_async_handle(cast("_ActiveSessionHandle", handle), should_commit=should_commit)
+            else:
+                await _finalize_async_request(handle, secondary, should_commit=should_commit)
             return response
 
         async def _on_direct_submit_async(request: Request | _AsyncErrorStub, status_code: int) -> None:
-            req_id = request.request_id
-            with lock:
-                handle = active_sessions.pop(req_id, None)
-            if handle is None:
+            handle, secondary = _pop_request_handles(request.request_id, active_sessions, secondary_sessions, lock)
+            if handle is None and secondary is None:
                 return
-            await _finalize_async_handle(
-                handle,
-                supports_transactions=binding.supports_transactions,
-                should_commit=binding.should_commit(status_code),
-            )
+            should_commit = binding.should_commit(status_code)
+            if secondary is None:
+                await _finalize_async_handle(cast("_ActiveSessionHandle", handle), should_commit=should_commit)
+            else:
+                await _finalize_async_request(handle, secondary, should_commit=should_commit)
 
         cast("Any", _before_send_async).on_direct_submit = _on_direct_submit_async
         return _before_send_async
 
     def _before_send_sync(response: Response, request: Request | _AsyncErrorStub) -> Response:
-        req_id = request.request_id
-        with lock:
-            handle = active_sessions.pop(req_id, None)
-        if handle is None:
+        handle, secondary = _pop_request_handles(request.request_id, active_sessions, secondary_sessions, lock)
+        if handle is None and secondary is None:
             return response
-        status = int(getattr(response, "status", 200))
-        _finalize_sync_handle(
-            handle,
-            supports_transactions=binding.supports_transactions,
-            should_commit=binding.should_commit(status),
-        )
+        should_commit = binding.should_commit(int(getattr(response, "status", 200)))
+        if secondary is None:
+            _finalize_sync_handle(cast("_ActiveSessionHandle", handle), should_commit=should_commit)
+        else:
+            _finalize_sync_request(handle, secondary, should_commit=should_commit)
         return response
 
     def _on_direct_submit_sync(request: Request | _AsyncErrorStub, status_code: int) -> None:
-        req_id = request.request_id
-        with lock:
-            handle = active_sessions.pop(req_id, None)
-        if handle is None:
+        handle, secondary = _pop_request_handles(request.request_id, active_sessions, secondary_sessions, lock)
+        if handle is None and secondary is None:
             return
-        _finalize_sync_handle(
-            handle,
-            supports_transactions=binding.supports_transactions,
-            should_commit=binding.should_commit(status_code),
-        )
+        should_commit = binding.should_commit(status_code)
+        if secondary is None:
+            _finalize_sync_handle(cast("_ActiveSessionHandle", handle), should_commit=should_commit)
+        else:
+            _finalize_sync_request(handle, secondary, should_commit=should_commit)
 
     cast("Any", _before_send_sync).on_direct_submit = _on_direct_submit_sync
     return _before_send_sync
@@ -805,37 +1143,36 @@ def _make_after_exception_hook(
     binding: _ConfigBinding,
     *,
     active_sessions: dict[int, _ActiveSessionHandle],
+    secondary_sessions: dict[int, list[_ActiveSessionHandle]],
     lock: threading.Lock,
 ) -> Callable[[Exception, Request | _AsyncErrorStub], Any]:
     """Create an ``after_exception`` hook rolling back and closing any un-finalized session."""
     if binding.is_async:
 
         async def _after_exception_async(exc: Exception, request: Request | _AsyncErrorStub) -> None:
-            req_id = request.request_id
-            with lock:
-                handle = active_sessions.pop(req_id, None)
-            if handle is None:
+            handle, secondary = _pop_request_handles(request.request_id, active_sessions, secondary_sessions, lock)
+            if handle is None and secondary is None:
                 return
-            await _finalize_async_handle(
-                handle,
-                supports_transactions=binding.supports_transactions,
-                should_commit=False,
-                exc_info=(type(exc), exc, exc.__traceback__),
-            )
+            exc_info: _ExcInfo = (type(exc), exc, exc.__traceback__)
+            if secondary is None:
+                await _finalize_async_handle(
+                    cast("_ActiveSessionHandle", handle),
+                    should_commit=False,
+                    exc_info=exc_info,
+                )
+            else:
+                await _finalize_async_request(handle, secondary, should_commit=False, exc_info=exc_info)
 
         return _after_exception_async
 
     def _after_exception_sync(exc: Exception, request: Request | _AsyncErrorStub) -> None:
-        req_id = request.request_id
-        with lock:
-            handle = active_sessions.pop(req_id, None)
-        if handle is None:
+        handle, secondary = _pop_request_handles(request.request_id, active_sessions, secondary_sessions, lock)
+        if handle is None and secondary is None:
             return
-        _finalize_sync_handle(
-            handle,
-            supports_transactions=binding.supports_transactions,
-            should_commit=False,
-            exc_info=(type(exc), exc, exc.__traceback__),
-        )
+        exc_info: _ExcInfo = (type(exc), exc, exc.__traceback__)
+        if secondary is None:
+            _finalize_sync_handle(cast("_ActiveSessionHandle", handle), should_commit=False, exc_info=exc_info)
+        else:
+            _finalize_sync_request(handle, secondary, should_commit=False, exc_info=exc_info)
 
     return _after_exception_sync

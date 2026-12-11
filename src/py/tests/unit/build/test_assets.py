@@ -1,7 +1,5 @@
 """Dev launch and browser artifact graph coverage for WebAssembly assets."""
 
-from __future__ import annotations
-
 import importlib
 import pkgutil
 import shutil
@@ -14,6 +12,7 @@ from click.testing import CliRunner
 from vertebra.build._assets import (
     PROTECTED_METADATA_FILENAMES,
     AssetManifest,
+    ManifestEntry,
     is_protected_build_metadata_path,
 )
 from vertebra.build._config import BuildConfig
@@ -135,16 +134,32 @@ async def test_python_dev_route_serves_packaged_wasm_as_a_binary_asset(
         ("C:/secret", True),
         ("manifest.json.zst", True),
         ("manifest.json.br", True),
+        ("CON", True),
+        ("assets/nul.txt", True),
+        ("com1.js", True),
+        ("LPT9", True),
+        ("aux ", True),
+        ("COM\u00b9.js", True),
+        ("lpt\u00b2", True),
+        ("LPT\u00b3.txt", True),
+        ("CONIN$", True),
+        ("conout$.log", True),
         ("", False),
         ("/", False),
         ("/dashboard/", False),
         ("assets/main-abc12345.js", False),
         ("worker.wasm", False),
         ("index.html", False),
+        ("com0.js", False),
+        ("com10.js", False),
+        ("console.js", False),
+        ("com\u2074.js", False),
+        ("conin.js", False),
+        ("CON\u0131N$", False),
     ],
 )
 def test_is_protected_build_metadata_path_parity(path: str, expected: bool) -> None:
-    """Block protected metadata, traversal, and compressed metadata paths in parity with Rust."""
+    """Block protected metadata, traversal, Windows device names, and compressed metadata paths in parity with Rust."""
     assert "tauri.conf.json" in PROTECTED_METADATA_FILENAMES
     assert is_protected_build_metadata_path(path) is expected
 
@@ -220,3 +235,21 @@ def test_app_config_static_mounts_initializes_independently() -> None:
     first.static_mounts.append(mount)
     assert first.static_mounts == [mount]
     assert second.static_mounts == []
+
+
+@pytest.mark.parametrize("prefix", ["/lab/", "/lab"])
+def test_asset_manifest_worker_paths_filters_workers_and_normalizes_prefix(prefix: str) -> None:
+    """worker_paths returns sorted served paths of dedicated workers for the isolation policy."""
+    manifest = AssetManifest(
+        entries={
+            "main-abcdefgh.js": ManifestEntry(file="main-abcdefgh.js", is_entry=True),
+            "zeta.worker-11111111.js": ManifestEntry(file="zeta.worker-11111111.js", target="worker"),
+            "workers/alpha.js": ManifestEntry(file="workers/alpha.js", target="worker"),
+            "sw.js": ManifestEntry(file="sw.js", target="service-worker"),
+        }
+    )
+
+    paths = manifest.worker_paths(prefix)
+
+    assert paths == ("/lab/workers/alpha.js", "/lab/zeta.worker-11111111.js")
+    assert AssetManifest.from_bytes(b'{"main.js": {"file": "main.js"}}').worker_paths("/") == ()

@@ -95,6 +95,9 @@ sources:
   - id: src-ts-tests-agent-mcp-ts
     resource: repo:src/ts/vertebra-client/tests/agent/mcp.test.ts
     title: TypeScript Vitest suites for MCP, A2A, agent stream, and workflow client modules
+  - id: src-ts-tests-webmcp-jsdom-ts
+    resource: repo:src/ts/vertebra-client/tests/webmcp.jsdom.test.ts
+    title: jsdom-environment WebMCP confirmation round trips with jsdom-realm AbortSignals
   - id: src-ts-tests-react-ts
     resource: repo:src/ts/vertebra-client/tests/react.test.ts
     title: Behavioral Vitest suites for React, Vue, and Svelte @vertebra/client adapters
@@ -316,6 +319,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
   - Framework and extension suites cover queue workers, backends, SQLAlchemy `+vtb` dialects, SQLSpec stacks, `SyncBrokerPool` proxies, Alchemy cache regions, and BigQuery/Spanner stacks[^src-queue-worker-scheduler-tests][^src-queue-backends-channels-tests][^src-sqlalchemy-dialect-tests][^src-sqlspec-stack-tests][^src-broker-proxy-tests][^src-ext-cache-adk-tests][^src-bigquery-stack-regressions][^src-spanner-stack-regressions].
   - Agent and MCP suites cover core dispatch, protocol sessions, SSE, skills, UI extensions, registry, and provider regressions[^src-tests-unit-agent-mcp-core-py][^src-tests-unit-agent-mcp-sessions-py][^src-tests-unit-agent-mcp-skills-py][^src-agent-mcp-registry-py][^src-provider-regressions][^src-provider-schema-regressions][^src-provider-snapshot-regressions].
 - **Rust & TypeScript**: Integration harnesses in `vertebra-core`, `vertebra-http`, `vertebra-storage`[^src-storage-native-tests], and `vertebra-db`[^src-storage-shm-tests]; Vitest suites in [`tests/agent/mcp.test.ts`](../../../../src/ts/vertebra-client/tests/agent/mcp.test.ts)[^src-ts-tests-agent-mcp-ts] (with sibling `a2a.test.ts`, `stream.test.ts`, and `workflow.test.ts`), [`tests/react.test.ts`](../../../../src/ts/vertebra-client/tests/react.test.ts)[^src-ts-tests-react-ts] (with sibling `vue.test.ts` and `svelte.test.ts`), [`tests/angular.test.ts`](../../../../src/ts/vertebra-client/tests/angular.test.ts)[^src-ts-tests-angular-ts] (with sibling `htmx.test.ts` and `vite.test.ts`), and sibling client modules; and zero-skip cross-engine SQL/Arrow conformance in [`test_driver_conformance.py`](../../../../src/py/tests/integration/db/test_driver_conformance.py)[^src-db-conformance].
+- **Vitest environments**: TypeScript suites run in the `node` environment with no Vitest config file. A file that needs a DOM opts in with a first-line `// @vitest-environment jsdom` comment, as [`tests/webmcp.jsdom.test.ts`](../../../../src/ts/vertebra-client/tests/webmcp.jsdom.test.ts)[^src-ts-tests-webmcp-jsdom-ts] does with the `jsdom` dev dependency. jsdom supplies `location` and `document.cookie`, while `AbortController`, `Request`, and `fetch` stay Node's, so jsdom-realm signals come from `globalThis.jsdom.window.AbortController`.
 - **SHM Hygiene**: [`conftest.py`](../../../../src/py/tests/conftest.py)[^src-tests-conftest-py] pins AnyIO to `asyncio` and generates `test-<uuid8>` SHM names. An xdist worker (`PYTEST_XDIST_WORKER` set) removes only the names `shm_name` handed out in that test. A single-process run sweeps `/dev/shm/{test-*,vtb-*,*vertebra*}` after each test, and the controller sweeps once at session end. Use targeted `cargo test -p <crate>` during parallel runs to avoid `make rs-test` SHM sweeps. Limitation: two separate `pytest` commands running at the same time each act as a controller and can remove each other's segments, so run them one after the other or use one command with `-n`.
 
 ## 6. In-Process Test Clients (`vertebra.testing`)
@@ -354,6 +358,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-tests-unit-conftest-py]: `src/py/tests/unit/conftest.py::resp3_server` — Loopback RESP3 server fixture for Redis and Valkey unit tests.
 [^src-tests-unit-server-hotpath-py]: `src/py/tests/unit/server/test_hotpath_dispatch_and_freethreaded.py` — Server hot-path batch dispatch and free-threaded sharding tests.
 [^src-ts-tests-agent-mcp-ts]: `src/ts/vertebra-client/tests/agent/mcp.test.ts` — TypeScript Vitest suites for MCP, A2A, agent stream, and workflow client modules.
+[^src-ts-tests-webmcp-jsdom-ts]: `src/ts/vertebra-client/tests/webmcp.jsdom.test.ts` — jsdom-environment WebMCP confirmation round trips with jsdom-realm AbortSignals.
 [^src-ts-tests-react-ts]: `src/ts/vertebra-client/tests/react.test.ts` — Behavioral Vitest suites for React, Vue, and Svelte adapters.
 [^src-ts-tests-angular-ts]: `src/ts/vertebra-client/tests/angular.test.ts` — Behavioral Vitest suites for Angular, HTMX, and Vite adapters.
 [^src-tests-unit-agent-mcp-core-py]: `src/py/tests/unit/agent/mcp/core/test_lifecycle.py` — MCPCore lifecycle, HTTP, tools, streams, resources, subscriptions, tasks, and skills unit suites under `src/py/tests/unit/agent/mcp/core/`.

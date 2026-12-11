@@ -1,11 +1,9 @@
 """Cycle-safe Vite/Rolldown asset manifest resolution, SRI/CSP tag rendering, and 103 Early Hints."""
 
-from __future__ import annotations
-
 import html
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import msgspec
 
@@ -16,6 +14,7 @@ __all__ = (
     "AssetManifest",
     "EarlyHintsSpec",
     "ManifestEntry",
+    "ManifestTarget",
     "ResolvedAssetTags",
     "escape_html_json",
     "is_fingerprinted_asset",
@@ -36,7 +35,14 @@ PROTECTED_METADATA_FILENAMES: frozenset[str] = frozenset(
 )
 
 _COMPRESSION_SUFFIXES: tuple[str, ...] = (".zst", ".br", ".gz")
+_WINDOWS_DEVICE_NAMES: frozenset[str] = frozenset(
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    | {f"{prefix}{digit}" for prefix in ("com", "lpt") for digit in "123456789\u00b9\u00b2\u00b3"}
+)
 _FINGERPRINTED_RE = re.compile(r"-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
+
+type ManifestTarget = Literal["worker", "service-worker"]
+"""Configured target recorded on standalone worker and service-worker manifest entries."""
 
 
 def escape_html_json(raw_json: str) -> str:
@@ -51,7 +57,14 @@ def escape_html_json(raw_json: str) -> str:
 
 
 def is_protected_build_metadata_path(path: str) -> bool:
-    """Return True when path targets a protected build metadata, unsafe traversal, or dev-server state file."""
+    """Return True when path targets protected build metadata, unsafe traversal, a Windows device name, or dev-server state.
+
+    Args:
+        path: URL-relative or filesystem-relative path to check.
+
+    Returns:
+        True when the path must never be served.
+    """
     if not path:
         return False
     if "\x00" in path or "\\" in path:
@@ -62,7 +75,13 @@ def is_protected_build_metadata_path(path: str) -> bool:
     if len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":":
         return True
     for segment in cleaned.split("/"):
-        if not segment or segment in (".", "..") or ":" in segment or segment.lower() == ".vertebra":
+        if (
+            not segment
+            or segment in (".", "..")
+            or ":" in segment
+            or segment.lower() == ".vertebra"
+            or segment.split(".", 1)[0].rstrip(" ").lower() in _WINDOWS_DEVICE_NAMES
+        ):
             return True
     normalized = cleaned.lower()
     while True:
@@ -99,6 +118,8 @@ class ManifestEntry(
     css: tuple[str, ...] = ()
     assets: tuple[str, ...] = ()
     integrity: str | None = None
+    target: ManifestTarget | None = None
+    """Configured target of a standalone worker or service-worker bundle; ``None`` for browser graph chunks."""
 
 
 class EarlyHintsSpec(msgspec.Struct, frozen=True, gc=False):
@@ -140,13 +161,13 @@ class AssetManifest(msgspec.Struct, frozen=True, gc=False):
     entries: dict[str, ManifestEntry] = msgspec.field(default_factory=dict)
 
     @classmethod
-    def from_bytes(cls, data: bytes | str) -> AssetManifest:
+    def from_bytes(cls, data: bytes | str) -> "AssetManifest":
         """Decode a JSON manifest payload into an AssetManifest."""
         entries: dict[str, ManifestEntry] = decode_json(data, type=dict[str, ManifestEntry])
         return cls(entries=entries)
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> AssetManifest:
+    def from_dict(cls, raw: dict[str, Any]) -> "AssetManifest":
         """Convert a dictionary of manifest entries into an AssetManifest."""
         entries: dict[str, ManifestEntry] = {}
         for key, val in raw.items():
@@ -157,7 +178,7 @@ class AssetManifest(msgspec.Struct, frozen=True, gc=False):
         return cls(entries=entries)
 
     @classmethod
-    def from_file(cls, path: Path | str) -> AssetManifest:
+    def from_file(cls, path: Path | str) -> "AssetManifest":
         """Load an AssetManifest from disk, probing .vite/manifest.json when given a directory."""
         target = Path(path)
         if target.is_dir():
@@ -166,6 +187,20 @@ class AssetManifest(msgspec.Struct, frozen=True, gc=False):
         if not target.is_file():
             return cls()
         return cls.from_bytes(target.read_bytes())
+
+    def worker_paths(self, prefix: str) -> tuple[str, ...]:
+        """Return the served URL paths of dedicated worker bundles.
+
+        Args:
+            prefix: Absolute URL path where the static output directory is served, such as ``"/lab/"``.
+                A missing trailing slash is added.
+
+        Returns:
+            Sorted URL paths of entries whose ``target`` is ``"worker"``, ready for
+            ``CrossOriginIsolationPolicy.worker_paths``.
+        """
+        base = prefix if prefix.endswith("/") else f"{prefix}/"
+        return tuple(sorted(f"{base}{entry.file}" for entry in self.entries.values() if entry.target == "worker"))
 
     def resolve_entry(
         self,

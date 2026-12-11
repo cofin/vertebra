@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import pytest
@@ -814,9 +815,76 @@ async def test_default_viewer_key_isolates_same_user_sessions_with_different_rol
     assert by_channel[member_channel].value == "***"
 
 
+def _with_value(frame: StateDeltaFrame, value: Any) -> StateDeltaFrame:
+    return StateDeltaFrame(
+        opcode=frame.opcode,
+        state_id=frame.state_id,
+        field_id=frame.field_id,
+        timestamp_ns=frame.timestamp_ns,
+        value=value,
+    )
+
+
+def _field_set(state: LiveState, field: str, value: Any) -> bytes:
+    return StateDeltaFrame(
+        opcode=StateOpcode.FIELD_SET,
+        state_id=state.state_id,
+        field_id=state.compute_field_id(field),
+        timestamp_ns=time.time_ns(),
+        value=value,
+    ).encode()
+
+
+def _subject_viewer_key(principal: Principal | None) -> str:
+    return "anonymous" if principal is None else principal.subject
+
+
+_ADMIN = Principal(subject="adm", roles=frozenset({"admin"}))
+
+
+def _admin_member_broken_key(principal: Principal | None) -> str:
+    if principal is not None and "broken" in principal.roles:
+        return "broken"
+    return _role_viewer_key(principal)
+
+
+def _project_or_crash(
+    state: SecretDocState, frame: StateDeltaFrame, principal: Principal | None
+) -> StateDeltaFrame | None:
+    if principal is not None and "broken" in principal.roles:
+        msg = "boom"
+        raise RuntimeError(msg)
+    return _project_doc_delta(state, frame, principal)
+
+
+@pytest.fixture
+def broken_group_room() -> tuple[SecretDocState, LiveStateRoom, list[tuple[str, bytes]]]:
+    """Projected room with admin, member, and broken viewer groups whose broken projector raises."""
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom(
+        "doc:groups",
+        state,
+        publish_fn=publish_fn,
+        project_delta=lambda f, p: _project_or_crash(state, f, p),
+        viewer_key=_admin_member_broken_key,
+    )
+    room.attach_viewer(_ADMIN)
+    room.attach_viewer(Principal(subject="mem", roles=frozenset({"member"})))
+    room.attach_viewer(Principal(subject="brk", roles=frozenset({"broken"})))
+    return state, room, published
+
+
 @pytest.mark.anyio
-async def test_projected_publish_isolates_publish_failures_and_preprojects_before_send() -> None:
-    """Verify a failing publish callback still delivers to remaining viewers and projector errors send no partial frames."""
+async def test_projected_publish_isolates_publish_and_projector_failures(
+    broken_group_room: tuple[SecretDocState, LiveStateRoom, list[tuple[str, bytes]]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify a failing publish or projector skips only its viewer group and re-raises after the others publish."""
     delivered: list[tuple[str, bytes]] = []
 
     async def flaky_publish(channel: str, payload: bytes) -> None:
@@ -833,7 +901,7 @@ async def test_projected_publish_isolates_publish_failures_and_preprojects_befor
         project_delta=lambda f, p: _project_doc_delta(state, f, p),
         viewer_key=_role_viewer_key,
     )
-    room.attach_viewer(Principal(subject="adm", roles=frozenset({"admin"})))
+    room.attach_viewer(_ADMIN)
     room.attach_viewer(Principal(subject="mem", roles=frozenset({"member"})))
 
     state.secret_note = "next-secret"
@@ -843,26 +911,479 @@ async def test_projected_publish_isolates_publish_failures_and_preprojects_befor
     assert [ch for ch, _ in delivered] == ["doc:isolation#member"]
     assert StateDeltaFrame.decode(delivered[0][1]).value == "***"
 
-    delivered.clear()
+    groups_state, groups_room, published = broken_group_room
+    groups_state.secret_note = "s2"
+    with caplog.at_level("ERROR", logger="vertebra.framework.live"), pytest.raises(RuntimeError, match="boom"):
+        await groups_room.broadcast_pending()
 
-    def failing_projector(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
-        if principal is not None and "member" in principal.roles:
-            msg = "projector crashed on member"
-            raise ValueError(msg)
-        return frame
+    by_channel = {ch: StateDeltaFrame.decode(payload).value for ch, payload in published}
+    assert by_channel == {"doc:groups#admin": "s2", "doc:groups#member": "***"}
+    assert [StateDeltaFrame.decode(raw).value for raw in groups_room.published_frames] == ["s2"]
+    assert "doc:groups#broken" in caplog.text
 
-    strict_state = SecretDocState(title="init", secret_note="s0")
-    strict_room = LiveStateRoom(
-        "doc:atomic",
-        strict_state,
-        publish_fn=flaky_publish,
-        project_delta=failing_projector,
+
+@pytest.mark.anyio
+async def test_projected_broadcast_reuses_canonical_bytes_for_unchanged_frames() -> None:
+    """Verify every viewer group receives the canonical bytes object when the projector returns the frame."""
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom(
+        "doc:shared",
+        state,
+        publish_fn=publish_fn,
+        project_delta=lambda frame, _principal: frame,
+        viewer_key=_subject_viewer_key,
+    )
+    room.attach_viewer(Principal(subject="ann"))
+    room.attach_viewer(Principal(subject="bob"))
+
+    state.title = "v2"
+    returned = await room.broadcast_pending()
+
+    canonical = room.published_frames[-1]
+    assert [ch for ch, _ in published] == ["doc:shared#ann", "doc:shared#bob"]
+    assert all(payload is canonical for _, payload in published)
+    assert returned[-1] is canonical
+    assert StateDeltaFrame.decode(canonical).value == "v2"
+
+
+@pytest.mark.anyio
+async def test_projected_broadcast_encodes_shared_projected_object_once() -> None:
+    """Verify groups that receive one projected frame object share a single encoding distinct from the canonical one."""
+    published: list[tuple[str, bytes]] = []
+    redacted_cache: dict[int, StateDeltaFrame] = {}
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    def redact_for_everyone_but_owner(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        if principal is not None and principal.subject == "owner":
+            return frame
+        cached = redacted_cache.get(frame.timestamp_ns)
+        if cached is None:
+            cached = _with_value(frame, "***")
+            redacted_cache[frame.timestamp_ns] = cached
+        return cached
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom(
+        "doc:redact",
+        state,
+        publish_fn=publish_fn,
+        project_delta=redact_for_everyone_but_owner,
+        viewer_key=_subject_viewer_key,
+    )
+    room.attach_viewer(Principal(subject="owner"))
+    room.attach_viewer(Principal(subject="ann"))
+    room.attach_viewer(Principal(subject="bob"))
+
+    state.secret_note = "s2"
+    await room.broadcast_pending()
+
+    by_channel = dict(published)
+    canonical = room.published_frames[-1]
+    assert set(by_channel) == {"doc:redact#owner", "doc:redact#ann", "doc:redact#bob"}
+    assert by_channel["doc:redact#owner"] is canonical
+    assert by_channel["doc:redact#ann"] is by_channel["doc:redact#bob"]
+    assert by_channel["doc:redact#ann"] is not canonical
+    assert StateDeltaFrame.decode(by_channel["doc:redact#owner"]).value == "s2"
+    assert StateDeltaFrame.decode(by_channel["doc:redact#ann"]).value == "***"
+
+
+@pytest.mark.anyio
+async def test_client_delta_reply_reuses_canonical_bytes_when_projection_is_identity() -> None:
+    """Verify the caller's reply to a client delta is the canonical bytes object when its projection is unchanged."""
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom(
+        "doc:reply",
+        state,
+        publish_fn=publish_fn,
+        project_delta=lambda f, p: _project_doc_delta(state, f, p),
         viewer_key=_role_viewer_key,
     )
-    strict_room.attach_viewer(Principal(subject="ok", roles=frozenset({"admin"})))
-    strict_room.attach_viewer(Principal(subject="bad", roles=frozenset({"member"})))
+    room.attach_viewer(_ADMIN)
+    room.attach_viewer(Principal(subject="mem", roles=frozenset({"member"})))
 
-    strict_state.title = "changed"
-    with pytest.raises(ValueError, match="projector crashed on member"):
-        await strict_room.broadcast_pending()
-    assert delivered == []
+    reply = await room.handle_client_frame(_field_set(state, "secret_note", "s2"), principal=_ADMIN)
+
+    canonical = room.published_frames[-1]
+    assert len(reply) == 1
+    assert reply[0] is canonical
+    by_channel = dict(published)
+    assert by_channel["doc:reply#admin"] is canonical
+    assert StateDeltaFrame.decode(by_channel["doc:reply#member"]).value == "***"
+
+
+@pytest.mark.anyio
+async def test_client_frame_logs_other_group_projector_failure_without_raising(
+    broken_group_room: tuple[SecretDocState, LiveStateRoom, list[tuple[str, bytes]]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify a client frame reaches healthy groups and the caller while another group's projector error is only logged."""
+    state, room, published = broken_group_room
+
+    with caplog.at_level("ERROR", logger="vertebra.framework.live"):
+        reply = await room.handle_client_frame(_field_set(state, "secret_note", "s2"), principal=_ADMIN)
+
+    assert [StateDeltaFrame.decode(raw).value for raw in reply] == ["s2"]
+    by_channel = {ch: StateDeltaFrame.decode(payload).value for ch, payload in published}
+    assert by_channel == {"doc:groups#admin": "s2", "doc:groups#member": "***"}
+    assert state.secret_note == "s2"
+    assert "doc:groups#broken" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_client_action_logs_other_group_projector_failure_without_raising(
+    broken_group_room: tuple[SecretDocState, LiveStateRoom, list[tuple[str, bytes]]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify an ACTION_CALL reaches healthy groups and returns the caller reply while another group's projector fails."""
+    state, room, published = broken_group_room
+    call_bytes = StateDeltaFrame(
+        opcode=StateOpcode.ACTION_CALL,
+        state_id=state.state_id,
+        field_id=LiveState.compute_field_id("update_secret"),
+        call_id=4,
+        value={"title": "v2", "secret_note": "s2"},
+    ).encode()
+    with caplog.at_level("ERROR", logger="vertebra.framework.live"):
+        reply = await room.handle_client_frame(call_bytes, principal=_ADMIN)
+
+    assert reply[:-1] == room.published_frames
+    assert all(out is canonical for out, canonical in zip(reply[:-1], room.published_frames, strict=True))
+    assert StateDeltaFrame.decode(reply[-1]).opcode == StateOpcode.ACTION_RESULT
+    member_values = {
+        state.field_name(frame.field_id): frame.value
+        for frame in (StateDeltaFrame.decode(payload) for ch, payload in published if ch == "doc:groups#member")
+    }
+    assert member_values == {"title": "v2", "secret_note": "***"}
+    assert {ch for ch, _ in published} == {"doc:groups#admin", "doc:groups#member"}
+    assert "doc:groups#broken" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_snapshot_projector_failure_sends_no_snapshot() -> None:
+    """Verify a raising project_snapshot fails SYNC_REQUEST without sending the unprojected snapshot."""
+
+    def broken_snapshot(snapshot: dict[str, Any], principal: Principal | None) -> dict[str, Any]:
+        msg = "snapshot projector down"
+        raise RuntimeError(msg)
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom("doc:snap", state, project_snapshot=broken_snapshot, viewer_key=_role_viewer_key)
+    sync_req = StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id).encode()
+
+    with pytest.raises(RuntimeError, match="snapshot projector down"):
+        await room.handle_client_frame(sync_req, principal=_ADMIN)
+
+
+@pytest.mark.anyio
+async def test_projected_broadcast_delivers_each_group_its_own_temporary_projection() -> None:
+    """Verify fresh per-group projected frames, including discarded temporaries, never reuse another group's bytes.
+
+    This is a best-effort guard: it relies on CPython's allocator reusing the address of a discarded
+    frame, which is likely but not guaranteed.
+    """
+    published: list[tuple[str, bytes]] = []
+    subjects = [f"viewer-{index}" for index in range(8)]
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    def fresh_projection(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        subject = "anonymous" if principal is None else principal.subject
+        discarded = _with_value(frame, f"discarded:{subject}")
+        del discarded
+        if subject == "viewer-3":
+            return None
+        return _with_value(frame, f"{subject}:{frame.value}")
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom(
+        "doc:temps",
+        state,
+        publish_fn=publish_fn,
+        project_delta=fresh_projection,
+        viewer_key=_subject_viewer_key,
+    )
+    for subject in subjects:
+        room.attach_viewer(Principal(subject=subject))
+
+    state.title = "v2"
+    state.secret_note = "s2"
+    await room.broadcast_pending()
+
+    received: dict[str, list[str]] = {}
+    for channel, payload in published:
+        received.setdefault(channel, []).append(StateDeltaFrame.decode(payload).value)
+    assert received == {
+        f"doc:temps#{subject}": [f"{subject}:v2", f"{subject}:s2"] for subject in subjects if subject != "viewer-3"
+    }
+    assert all(payload not in room.published_frames for _, payload in published)
+
+
+def _per_subject_projection(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+    return _with_value(frame, f"{_subject_viewer_key(principal)}:{frame.value}")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("projectors", "encodes_per_frame"),
+    [
+        ({"project_delta": lambda frame, _principal: frame}, 2),
+        ({"project_delta": _per_subject_projection}, 5),
+        ({"project_snapshot": lambda snapshot, _principal: snapshot}, 1),
+    ],
+    ids=["identity-delta", "per-subject-delta", "snapshot-only"],
+)
+async def test_projected_broadcast_encode_count_per_frame(
+    projectors: dict[str, Any],
+    encodes_per_frame: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify one canonical encode per frame, one per distinct projected object, and one edit check per delta projector.
+
+    Four groups receive two frames. An identity delta projector adds one re-encode per frame to detect
+    in-place edits, four distinct projected objects add four encodes, and a snapshot-only room adds none.
+    """
+    encode_calls: list[int] = []
+    original_encode = StateDeltaFrame.encode
+
+    def counting_encode(self: StateDeltaFrame) -> bytes:
+        encode_calls.append(id(self))
+        return original_encode(self)
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        """Discard the published frame."""
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom("doc:count", state, publish_fn=publish_fn, viewer_key=_subject_viewer_key, **projectors)
+    for index in range(4):
+        room.attach_viewer(Principal(subject=f"viewer-{index}"))
+    monkeypatch.setattr(StateDeltaFrame, "encode", counting_encode)
+
+    state.title = "v2"
+    state.secret_note = "s2"
+    frames = await room.broadcast_pending()
+
+    assert len(frames) == 2
+    assert len(encode_calls) == encodes_per_frame * len(frames)
+
+
+class Ledger(LiveState):
+    """Test LiveState whose fields misbehaving projectors edit in place."""
+
+    note: str = ""
+    entry: dict[str, Any] | None = None
+
+    @live_action
+    async def record(self, secret: str) -> str:
+        self.entry = {"secret": secret}
+        return "ok"
+
+
+def _redact_ledger_in_place(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+    if principal is not None and principal.subject == "guest" and isinstance(frame.value, dict):
+        frame.value["secret"] = "***"
+    return frame
+
+
+@pytest.mark.anyio
+async def test_projector_mutating_its_input_frame_is_withheld_from_every_group(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify an in-place edit to the input frame withholds that frame from every group and fails the caller's reply."""
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    state = Ledger()
+    room = LiveStateRoom(
+        "ledger",
+        state,
+        publish_fn=publish_fn,
+        project_delta=_redact_ledger_in_place,
+        viewer_key=_subject_viewer_key,
+    )
+    room.attach_viewer(Principal(subject="owner"))
+    guest = Principal(subject="guest")
+    room.attach_viewer(guest)
+
+    state.entry = {"secret": "s1"}
+    with caplog.at_level("ERROR", logger="vertebra.framework.live"), pytest.raises(RuntimeError, match="in place"):
+        await room.broadcast_pending()
+    assert published == []
+    assert StateDeltaFrame.decode(room.published_frames[-1]).value == {"secret": "s1"}
+    assert "'ledger'" in caplog.text
+
+    call_bytes = StateDeltaFrame(
+        opcode=StateOpcode.ACTION_CALL,
+        state_id=state.state_id,
+        field_id=LiveState.compute_field_id("record"),
+        call_id=1,
+        value={"secret": "s3"},
+    ).encode()
+    for client_frame in (_field_set(state, "entry", {"secret": "s2"}), call_bytes):
+        caplog.clear()
+        with caplog.at_level("ERROR", logger="vertebra.framework.live"), pytest.raises(RuntimeError, match="in place"):
+            await room.handle_client_frame(client_frame, principal=guest)
+        assert published == []
+        assert "'ledger'" in caplog.text
+
+
+def _poison_entry_in_place(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+    if not isinstance(frame.value, dict):
+        return frame
+    if principal is not None and principal.subject == "blind":
+        return None
+    frame.value["x"] = object()
+    return frame
+
+
+@pytest.mark.anyio
+async def test_unencodable_in_place_edit_withholds_only_its_own_frame(caplog: pytest.LogCaptureFixture) -> None:
+    """Verify an in-place edit that cannot be encoded counts as an edit, withholding only that frame.
+
+    An earlier healthy frame in the same batch is still delivered, and a client frame logs the
+    other group's edit without raising when the caller's own projection suppresses the frame.
+    """
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    state = Ledger()
+    room = LiveStateRoom(
+        "ledger",
+        state,
+        publish_fn=publish_fn,
+        project_delta=_poison_entry_in_place,
+        viewer_key=_subject_viewer_key,
+    )
+    room.attach_viewer(Principal(subject="guest"))
+    blind = Principal(subject="blind")
+    room.attach_viewer(blind)
+
+    state.note = "healthy"
+    state.entry = {"secret": "s1"}
+    with caplog.at_level("ERROR", logger="vertebra.framework.live"), pytest.raises(RuntimeError, match="in place"):
+        await room.broadcast_pending()
+    assert {ch: StateDeltaFrame.decode(payload).value for ch, payload in published} == {
+        "ledger#guest": "healthy",
+        "ledger#blind": "healthy",
+    }
+    assert "'ledger'" in caplog.text
+
+    published.clear()
+    caplog.clear()
+    with caplog.at_level("ERROR", logger="vertebra.framework.live"):
+        reply = await room.handle_client_frame(_field_set(state, "entry", {"secret": "s2"}), principal=blind)
+    assert reply == []
+    assert published == []
+    assert "'ledger'" in caplog.text
+
+
+async def _broadcast_titles(room: LiveStateRoom, state: SecretDocState, count: int) -> list[bytes]:
+    frames: list[bytes] = []
+    for index in range(count):
+        state.title = f"t{index}"
+        frames.extend(await room.broadcast_pending())
+    return frames
+
+
+@pytest.mark.anyio
+async def test_history_keeps_only_the_newest_frames_within_max_history_size() -> None:
+    """Verify frames beyond max_history_size drop out oldest first while the sequence keeps counting."""
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom("doc:bounded", state, max_history_size=3)
+
+    frames = await _broadcast_titles(room, state, 5)
+
+    assert room.published_frames == frames[-3:]
+    assert room.history_sequence == 5
+    assert room.max_history_size == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("principal", "expected"),
+    [
+        (None, [(4, "t3"), (5, "t4")]),
+        (_ADMIN, [(4, "t3"), (5, "t4")]),
+        (Principal(subject="mem", roles=frozenset({"member"})), [(4, "member:t3"), (5, "member:t4")]),
+        (Principal(subject="gst"), [(5, "t4")]),
+    ],
+    ids=["unprojected", "projected-identity", "projected-redacted", "projected-suppressed"],
+)
+async def test_replay_since_returns_only_the_missing_frames_inside_the_window(
+    principal: Principal | None,
+    expected: list[tuple[int, str]],
+) -> None:
+    """Verify a resume inside the window replays exactly the missed frames, projected and numbered for the viewer."""
+
+    def tag_members(frame: StateDeltaFrame, viewer: Principal | None) -> StateDeltaFrame | None:
+        if viewer is not None and "member" in viewer.roles:
+            return _with_value(frame, f"member:{frame.value}")
+        if viewer is not None and not viewer.roles and frame.value == "t3":
+            return None
+        return frame
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    projectors: dict[str, Any] = {} if principal is None else {"project_delta": tag_members}
+    room = LiveStateRoom("doc:resume", state, max_history_size=3, viewer_key=_role_viewer_key, **projectors)
+    frames = await _broadcast_titles(room, state, 5)
+
+    replayed = room.replay_since(3, principal=principal)
+
+    assert [(sequence, StateDeltaFrame.decode(raw).value) for sequence, raw in replayed] == expected
+    if principal is _ADMIN:
+        assert replayed == list(enumerate(frames[-2:], start=4))
+    assert room.replay_since(room.history_sequence, principal=principal) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("last_sequence", [0, 1, 99], ids=["from-start", "older-than-window", "ahead-of-room"])
+async def test_replay_since_outside_the_window_returns_a_projected_snapshot(last_sequence: int) -> None:
+    """Verify a resume older than the retained window, or ahead of the room, gets a projected snapshot, never a gap."""
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom(
+        "doc:resume",
+        state,
+        max_history_size=3,
+        project_snapshot=_project_doc_snapshot,
+        viewer_key=_role_viewer_key,
+    )
+    await _broadcast_titles(room, state, 5)
+
+    replayed = room.replay_since(last_sequence, principal=Principal(subject="mem", roles=frozenset({"member"})))
+
+    ((sequence, raw),) = replayed
+    snapshot = StateDeltaFrame.decode(raw)
+    assert sequence == room.history_sequence == 5
+    assert snapshot.opcode == StateOpcode.SYNC_RESPONSE
+    assert snapshot.value == {"title": "t4", "secret_note": "***"}
+
+
+@pytest.mark.anyio
+async def test_default_max_history_size_bounds_history() -> None:
+    """Verify a room built without max_history_size still bounds its history and falls back to a snapshot."""
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom("doc:default", state)
+    bound = room.max_history_size
+
+    frames = await _broadcast_titles(room, state, bound + 2)
+
+    assert room.published_frames == frames[-bound:]
+    assert room.history_sequence == bound + 2
+    assert room.replay_since(1) == [(bound + 2, state.encode_sync_response())]
+    assert room.replay_since(2) == list(enumerate(frames[2:], start=3))

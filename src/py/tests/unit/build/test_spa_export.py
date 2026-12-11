@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from click.testing import CliRunner
 
-from vertebra.build._assets import is_fingerprinted_asset
+from vertebra.build._assets import AssetManifest, is_fingerprinted_asset
 from vertebra.build._config import BuildConfig, BuildEntryConfig
 from vertebra.build._import_map import ImportMapGenerator
 from vertebra.build.spa import (
@@ -797,6 +797,79 @@ def test_static_export_resolves_entries_public_and_node_modules_from_frontend_ro
     assert "from-frontend-node-modules" in entry_bundle.read_text(encoding="utf-8")
 
 
+def _node_package(directory: Path, name: str, label: str) -> None:
+    directory.mkdir(parents=True)
+    (directory / "package.json").write_text(
+        f'{{"name":"{name}","type":"module","main":"index.js"}}\n', encoding="utf-8"
+    )
+    (directory / "index.js").write_text(f'export const label = "{label}";\n', encoding="utf-8")
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_cli_polyglot_src_js_layout_resolves_frontend_packages_for_project_root_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sources outside frontend_root resolve frontend_root/node_modules packages ahead of same-named caller packages."""
+    frontend = tmp_path / "src" / "js"
+    (frontend / "src").mkdir(parents=True)
+    (frontend / "public").mkdir()
+    (frontend / "public" / "logo.txt").write_text("polyglot-logo\n", encoding="utf-8")
+    _node_package(frontend / "node_modules" / "pkg", "pkg", "from-src-js-node-modules")
+    generated = tmp_path / ".vertebra" / "generated"
+    generated.mkdir(parents=True)
+    (generated / "schemas.ts").write_text('export { label as schemaLabel } from "pkg";\n', encoding="utf-8")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "calc.worker.ts").write_text('import { label } from "pkg";\nself.postMessage(label);\n', encoding="utf-8")
+    (shared / "sw.ts").write_text(
+        'import { label } from "pkg";\nself.addEventListener("install", () => console.log(label));\n',
+        encoding="utf-8",
+    )
+    main = 'import { schemaLabel } from "../../../.vertebra/generated/schemas.ts";\n'
+    main += "document.body.dataset.schema = schemaLabel;\n"
+    extra = tmp_path / "extra_modules"
+    _node_package(extra / "pkg", "pkg", "shadowed-caller-pkg")
+    _node_package(extra / "extra-pkg", "extra-pkg", "from-caller-node-path")
+    monkeypatch.setenv("NODE_PATH", str(extra))
+    main += 'import { label as extraLabel } from "extra-pkg";\ndocument.body.dataset.extra = extraLabel;\n'
+    (frontend / "src" / "main.ts").write_text(main, encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        """\
+[tool.vertebra]
+frontend_root = "src/js"
+entry = "src/main.ts"
+outdir = "src/py/app/static/dist"
+precompress = false
+
+[[tool.vertebra.entries]]
+src = "shared/calc.worker.ts"
+target = "worker"
+output = "calc.worker.js"
+
+[[tool.vertebra.entries]]
+src = "shared/sw.ts"
+target = "service-worker"
+output = "sw.js"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    node_path_before = os.environ.get("NODE_PATH")
+
+    result = CliRunner().invoke(js, ["build", "--target", "static"])
+
+    assert result.exit_code == 0, result.output
+    output = tmp_path / "src" / "py" / "app" / "static" / "dist"
+    entry_bundle = next(output.glob("main-*.js")).read_text(encoding="utf-8")
+    assert "from-src-js-node-modules" in entry_bundle
+    assert "shadowed-caller-pkg" not in entry_bundle
+    assert "from-caller-node-path" in entry_bundle
+    assert "from-src-js-node-modules" in (output / "calc.worker.js").read_text(encoding="utf-8")
+    assert "from-src-js-node-modules" in (output / "sw.js").read_text(encoding="utf-8")
+    assert (output / "logo.txt").read_text(encoding="utf-8") == "polyglot-logo\n"
+    assert os.environ.get("NODE_PATH") == node_path_before
+
+
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
 @pytest.mark.parametrize(
     ("title", "root_id", "expected_title", "expected_root"),
@@ -917,6 +990,144 @@ def test_static_export_rejects_invalid_html_template_without_clobbering_previous
     with pytest.raises(ValueError, match="symbolic link"):
         export_static_spa(tmp_path, BuildConfig(entry="src/main.ts", html_template="link.html", precompress=False))
     assert (output / "index.html").read_bytes() == previous_index
+
+
+_ENTRY_TAG_RE = re.compile(
+    r'<script type="module" src="\./main-[a-z0-9]{8}\.js" integrity="sha384-[^"]+" crossorigin="anonymous"></script>'
+)
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+@pytest.mark.parametrize(
+    ("template", "markup", "removed"),
+    [
+        ("index.html", '<script type="module" src="/src/main.ts"></script>', True),
+        ("index.html", '<script type="module" src="./src/main.ts"></script>', True),
+        ("index.html", '<script type="module" src="src/main.ts"></script>', True),
+        ("index.html", '<script type="module" src="/src/main.ts" data-src="x"></script>', True),
+        ("index.html", "<script type='module' src='/src/main.ts'></script>", True),
+        ("index.html", '<script type="module" SRC="/src/main.ts"></script>', True),
+        ("index.html", '<script type="module" srcset="/src/main.ts"></script>', False),
+        ("index.html", '<script type="module" x-src="/src/main.ts"></script>', False),
+        ("web/index.html", '<script type="module" src="src/main.ts"></script>', False),
+        ("web/index.html", '<script type="module" src="../src/main.ts"></script>', True),
+        ("web/index.html", '<script type="module" src="/src/main.ts"></script>', True),
+    ],
+)
+def test_static_export_template_entry_script_matching(
+    tmp_path: Path, template: str, markup: str, removed: bool
+) -> None:
+    """Only a whitespace-separated, quoted src naming the entry source removes its script; other scripts stay verbatim."""
+    frontend = tmp_path / "frontend"
+    (frontend / "src").mkdir(parents=True)
+    (frontend / "src" / "main.ts").write_text('document.body.dataset.entry = "ok";\n', encoding="utf-8")
+    analytics = '<script src="/analytics.js">init()</script>'
+    kept = (
+        '<script src="https://cdn.example.test/x.js"></script>',
+        '<!-- <script type="module" src="/src/main.ts"></script> -->',
+        '<script type="module" src="/src/other.ts"></script>',
+        '<script src="/src/main%00.ts"></script>',
+    )
+    template_path = frontend / template
+    template_path.parent.mkdir(parents=True, exist_ok=True)
+    template_path.write_text(
+        '<!doctype html>\n<html>\n<head>\n<title>T</title>\n</head>\n<body>\n<div id="app"></div>\n'
+        f"{analytics}{markup}\n" + "".join(f"{tag}\n" for tag in kept) + "</body>\n</html>\n",
+        encoding="utf-8",
+    )
+    config = BuildConfig(frontend_root="frontend", entry="src/main.ts", html_template=template, precompress=False)
+
+    output = export_static_spa(tmp_path, config)
+    index = (output / "index.html").read_text(encoding="utf-8")
+
+    assert (f"{analytics}\n" if removed else f"{analytics}{markup}\n") in index
+    for tag in kept:
+        assert tag in index
+    entry_tags = _ENTRY_TAG_RE.findall(index)
+    assert len(entry_tags) == 1
+    assert index.index(entry_tags[0]) < index.index("</head>")
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_template_inside_public_dir_is_not_copied(tmp_path: Path) -> None:
+    """A template stored in public/ is used as the shell and skipped by the public copy."""
+    frontend = tmp_path / "frontend"
+    (frontend / "src").mkdir(parents=True)
+    (frontend / "public").mkdir()
+    (frontend / "src" / "main.ts").write_text('document.body.dataset.cra = "ok";\n', encoding="utf-8")
+    (frontend / "public" / "index.html").write_text(
+        '<!doctype html>\n<html>\n<head>\n<title>CRA</title>\n</head>\n<body>\n<div id="root"></div>\n</body>\n</html>\n',
+        encoding="utf-8",
+    )
+    (frontend / "public" / "favicon.ico").write_bytes(b"\x00\x00\x01\x00")
+    (frontend / "public" / "manifest.webmanifest").write_text('{"name":"CRA"}\n', encoding="utf-8")
+    config = BuildConfig(
+        frontend_root="frontend",
+        entry="src/main.ts",
+        html_template="public/index.html",
+        root_id="root",
+        precompress=False,
+    )
+
+    export_static_spa(tmp_path, config)
+    output = export_static_spa(tmp_path, config)
+
+    index_bytes = (output / "index.html").read_bytes()
+    index = index_bytes.decode("utf-8")
+    assert '<div id="root"></div>' in index
+    assert '<script src="./vertebra-config.js"></script>' in index
+    assert (output / "favicon.ico").read_bytes() == b"\x00\x00\x01\x00"
+    assert (output / "manifest.webmanifest").read_text(encoding="utf-8") == '{"name":"CRA"}\n'
+    owned = decode_json((output / _OWNERSHIP_FILE).read_bytes())["paths"]
+    assert owned.count("index.html") == 1
+
+    (frontend / "public" / "manifest.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="collides with a generated output: manifest.json"):
+        export_static_spa(tmp_path, config)
+    assert (output / "index.html").read_bytes() == index_bytes
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_template_head_lookup_ignores_comments(tmp_path: Path) -> None:
+    """The </head> injection point skips commented markup, and a template with only a commented </head> is rejected."""
+    _project(tmp_path)
+    (tmp_path / "commented.html").write_text(
+        "<html>\n<head>\n<!-- </head> -->\n<title>Commented</title>\n</head>\n<body></body>\n</html>\n",
+        encoding="utf-8",
+    )
+    output = export_static_spa(
+        tmp_path, BuildConfig(entry="src/main.ts", html_template="commented.html", precompress=False)
+    )
+    index_bytes = (output / "index.html").read_bytes()
+    index = index_bytes.decode("utf-8")
+    config_pos = index.index('<script src="./vertebra-config.js"></script>')
+    assert index.index("<!-- </head> -->") < config_pos < index.index("</head>\n<body>")
+
+    (tmp_path / "only-commented.html").write_text(
+        "<html>\n<head>\n<!-- </head> -->\n<body></body>\n</html>\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="closing </head> tag"):
+        export_static_spa(
+            tmp_path, BuildConfig(entry="src/main.ts", html_template="only-commented.html", precompress=False)
+        )
+    assert (output / "index.html").read_bytes() == index_bytes
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_template_head_lookup_ignores_comment_markers_in_script_bodies(tmp_path: Path) -> None:
+    """A comment opener inside an inline script body does not hide the real </head>."""
+    _project(tmp_path)
+    (tmp_path / "inline.html").write_text(
+        '<html><head><script>const m="<!--";</script></head><body><!-- note --><div id="app"></div></body></html>\n',
+        encoding="utf-8",
+    )
+
+    output = export_static_spa(
+        tmp_path, BuildConfig(entry="src/main.ts", html_template="inline.html", precompress=False)
+    )
+
+    index = (output / "index.html").read_text(encoding="utf-8")
+    assert index.index('const m="<!--";</script>') < index.index("./vertebra-config.js") < index.index("</head>")
 
 
 @pytest.mark.parametrize(
@@ -1268,3 +1479,112 @@ def test_static_export_warns_only_for_unreferenced_hashed_workers(
     assert len(warnings) == 1
     assert "src/orphan.worker.ts" in warnings[0]
     assert "new URL(..., import.meta.url)" in warnings[0]
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+@pytest.mark.parametrize(
+    ("worker_source", "specifier"),
+    [
+        ("calc.worker.ts", "./calc.worker.js"),
+        ("calc.worker.tsx", "./calc.worker.js"),
+        ("calc.worker.mts", "./calc.worker.mjs"),
+        ("calc.worker.tsx", "./calc.worker.jsx"),
+    ],
+)
+def test_static_export_maps_js_worker_specifier_to_typescript_entry(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    worker_source: str,
+    specifier: str,
+) -> None:
+    """A JavaScript worker specifier for a configured TypeScript worker entry is rewritten to the emitted worker URL."""
+    _project(tmp_path, 'entry = "src/main.ts"\nprecompress = false')
+    src = tmp_path / "src"
+    (src / worker_source).write_text("self.onmessage = () => self.postMessage('calc');\n", encoding="utf-8")
+    (src / "main.ts").write_text(
+        f'globalThis.__W__ = new Worker(new URL("{specifier}", import.meta.url), {{ type: "module" }});\n',
+        encoding="utf-8",
+    )
+    config = BuildConfig(
+        entry="src/main.ts",
+        precompress=False,
+        entry_configs=(BuildEntryConfig(src=f"src/{worker_source}", target="worker"),),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="vertebra.build.spa"):
+        output = export_static_spa(tmp_path, config)
+
+    main_code = next(output.glob("main-*.js")).read_text(encoding="utf-8")
+    rewritten = re.search(r'new URL\("\./(calc\.worker-[0-9a-f]{8}\.js)",\s*import\.meta\.url\)', main_code)
+    assert rewritten is not None
+    assert (output / rewritten[1]).is_file()
+    assert not any("was not referenced" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_worker_specifier_prefers_exact_source_over_typescript_swap(tmp_path: Path) -> None:
+    """When both w.js and w.ts are configured workers, ./w.js maps to the exact w.js entry."""
+    _project(tmp_path, 'entry = "src/main.ts"\nprecompress = false')
+    src = tmp_path / "src"
+    (src / "w.js").write_text("self.postMessage('exact');\n", encoding="utf-8")
+    (src / "w.ts").write_text("self.postMessage('swapped');\n", encoding="utf-8")
+    (src / "main.ts").write_text(
+        'globalThis.__W__ = new Worker(new URL("./w.js", import.meta.url), { type: "module" });\n',
+        encoding="utf-8",
+    )
+    config = BuildConfig(
+        entry="src/main.ts",
+        precompress=False,
+        entry_configs=(
+            BuildEntryConfig(src="src/w.js", target="worker", output="exact.js"),
+            BuildEntryConfig(src="src/w.ts", target="worker", output="swapped.js"),
+        ),
+    )
+
+    output = export_static_spa(tmp_path, config)
+
+    main_code = next(output.glob("main-*.js")).read_text(encoding="utf-8")
+    assert re.search(r'new URL\("\./exact\.js",\s*import\.meta\.url\)', main_code)
+    assert "swapped.js" not in main_code
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_manifest_tags_worker_targets_for_isolation_policy(tmp_path: Path) -> None:
+    """manifest.json tags worker and service-worker targets so worker_paths feeds the isolation policy."""
+    _project(
+        tmp_path,
+        """\
+entry = "src/main.ts"
+asset_base_url = "/lab/"
+precompress = false
+
+[[tool.vertebra.entries]]
+src = "src/calc.worker.ts"
+target = "worker"
+
+[[tool.vertebra.entries]]
+src = "src/sw.ts"
+target = "service-worker"
+output = "sw.js"
+""",
+    )
+    src = tmp_path / "src"
+    (src / "calc.worker.ts").write_text("self.onmessage = () => self.postMessage('calc');\n", encoding="utf-8")
+    (src / "sw.ts").write_text('self.addEventListener("install", () => {});\n', encoding="utf-8")
+    (src / "main.ts").write_text(
+        'globalThis.__W__ = new Worker(new URL("./calc.worker.ts", import.meta.url), { type: "module" });\n',
+        encoding="utf-8",
+    )
+
+    output = export_static_spa(tmp_path, BuildConfig.load(tmp_path))
+
+    manifest = decode_json((output / "manifest.json").read_bytes())
+    worker_rel = next(path.name for path in output.glob("calc.worker-*.js"))
+    main_rel = next(key for key, entry in manifest.items() if entry["isEntry"])
+    assert manifest[worker_rel]["target"] == "worker"
+    assert manifest["sw.js"]["target"] == "service-worker"
+    assert manifest[main_rel]["target"] is None
+    paths = AssetManifest.from_file(output / "manifest.json").worker_paths("/lab/")
+    assert paths == (f"/lab/{worker_rel}",)
+    policy = CrossOriginIsolationPolicy(mode="require-corp", frontend_prefix="/lab", worker_paths=paths)
+    assert policy.worker_paths == paths

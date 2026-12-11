@@ -1,7 +1,5 @@
 """Unit tests for ``FrontendDoctor`` and ``vtb doctor`` CLI command."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest
@@ -155,7 +153,7 @@ def test_doctor_out_of_tree_tauri_public_dir_reports_diagnostic_without_crashing
     assert any(
         item["check"] == "protected_metadata_exposure"
         and item["severity"] == "warning"
-        and "outside the project root" in item["message"]
+        and "must not escape the project" in item["message"]
         for item in payload["issues"]
     )
 
@@ -262,3 +260,57 @@ def test_doctor_invalid_frontend_root_in_tauri_project_reports_single_build_conf
     ]
     assert len(build_config_errors) == 1
     assert tauri_errors == []
+
+
+def _write_polyglot_tauri_doctor_project(project_dir: Path, public_dir: str) -> None:
+    (project_dir / "src" / "js").mkdir(parents=True)
+    (project_dir / "src-tauri").mkdir()
+    (project_dir / "src-tauri" / "tauri.conf.json").write_text(
+        encode_json({"build": {"frontendDist": "../native-dist", "devUrl": "http://127.0.0.1:5173"}}),
+        encoding="utf-8",
+    )
+    (project_dir / "pyproject.toml").write_text(
+        (
+            '[project]\nname = "polyglot-tauri"\n\n'
+            "[tool.vertebra]\n"
+            'frontend_root = "src/js"\n\n'
+            "[tool.vertebra.tauri]\n"
+            'frontend_dist = "native-dist"\n'
+            f'public_dir = "{public_dir}"\n'
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_doctor_scans_tauri_public_dir_relative_to_frontend_root(tmp_path: Path) -> None:
+    """Verify the Tauri ``public_dir`` scan resolves under ``frontend_root`` like the export does."""
+    _write_polyglot_tauri_doctor_project(tmp_path, "public-desktop")
+    desktop_public = tmp_path / "src" / "js" / "public-desktop"
+    desktop_public.mkdir()
+    (desktop_public / ".litestar.json").write_text("{}", encoding="utf-8")
+
+    report = FrontendDoctor(tmp_path).run()
+
+    assert any(
+        item.check == "protected_metadata_exposure"
+        and item.severity == "warning"
+        and "src/js/public-desktop/.litestar.json" in item.message
+        for item in report.issues
+    )
+
+
+def test_doctor_warns_and_skips_rejected_tauri_public_dir(tmp_path: Path) -> None:
+    """Verify a Tauri ``public_dir`` that overlaps frontend sources is reported and not scanned."""
+    _write_polyglot_tauri_doctor_project(tmp_path, "src")
+    frontend_src = tmp_path / "src" / "js" / "src"
+    frontend_src.mkdir()
+    (frontend_src / ".litestar.json").write_text("{}", encoding="utf-8")
+
+    report = FrontendDoctor(tmp_path).run()
+
+    exposure = [item for item in report.issues if item.check == "protected_metadata_exposure"]
+    assert any(
+        item.severity == "warning" and "'src'" in item.message and "dedicated directory" in item.message
+        for item in exposure
+    )
+    assert all("src/js/src/.litestar.json" not in item.message for item in report.issues)
