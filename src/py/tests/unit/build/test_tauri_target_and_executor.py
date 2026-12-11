@@ -306,6 +306,118 @@ def test_export_tauri_spa_with_frontend_root_exports_sources_and_public(tmp_path
     assert (plan.frontend_dist / "desktop-marker.txt").read_text(encoding="utf-8") == "from-frontend-public\n"
 
 
+def _write_polyglot_tauri_project(project: Path, public_dir: str) -> None:
+    (project / "src" / "js" / "src").mkdir(parents=True)
+    (project / "src" / "js" / "src" / "main.ts").write_text('document.body.dataset.app = "polyglot";\n')
+    (project / "src-tauri").mkdir()
+    (project / "src-tauri" / "tauri.conf.json").write_text(
+        encode_json({"productName": "VertebraDesktop", "build": {"frontendDist": "../native-dist"}}),
+        encoding="utf-8",
+    )
+    (project / "pyproject.toml").write_text(
+        "[tool.vertebra]\n"
+        'frontend_root = "src/js"\n'
+        'entry = "src/main.ts"\n'
+        "precompress = false\n\n"
+        "[tool.vertebra.tauri]\n"
+        f'public_dir = "{public_dir}"\n',
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize(
+    ("public_dir", "existing", "expected"),
+    [
+        ("public-desktop", ("src/js/public-desktop",), "src/js/public-desktop"),
+        ("src/js/public-desktop", ("src/js/public-desktop",), "src/js/public-desktop"),
+        ("public-desktop", ("src/js/public-desktop", "public-desktop"), "src/js/public-desktop"),
+        ("public-desktop", ("public-desktop",), "public-desktop"),
+    ],
+)
+def test_resolve_tauri_target_resolves_public_dir_frontend_first_with_project_fallback(
+    tmp_path: Path,
+    public_dir: str,
+    existing: tuple[str, ...],
+    expected: str,
+) -> None:
+    """The Tauri public_dir resolves under frontend_root first and falls back to the project-prefixed path."""
+    _write_polyglot_tauri_project(tmp_path, public_dir)
+    for directory in existing:
+        (tmp_path / directory).mkdir(parents=True)
+
+    plan = resolve_tauri_target(tmp_path)
+
+    assert plan.public_dir == (tmp_path / expected).resolve()
+
+
+@pytest.mark.parametrize(
+    ("public_dir", "match"),
+    [
+        (".", None),
+        ("src/js", "dedicated directory outside frontend sources"),
+        ("src", "dedicated directory outside frontend sources"),
+        ("assets/../desktop", None),
+        ("../outside", None),
+        ("linked/desktop", "symbolic link"),
+    ],
+)
+def test_resolve_tauri_target_rejects_public_dir_naming_roots_or_escaping(
+    tmp_path: Path,
+    public_dir: str,
+    match: str | None,
+) -> None:
+    """The Tauri public_dir rejects roots, frontend sources, dot segments, escapes, and symlinked segments."""
+    _write_polyglot_tauri_project(tmp_path, public_dir)
+    (tmp_path / "src" / "js" / "src" / "nested").mkdir()
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "desktop").mkdir()
+    real = tmp_path / "real"
+    (real / "desktop").mkdir(parents=True)
+    (tmp_path / "src" / "js" / "linked").symlink_to(real, target_is_directory=True)
+
+    with pytest.raises(ValueError, match=match):
+        resolve_tauri_target(tmp_path)
+
+
+def test_resolve_public_dir_rejects_project_ancestor_of_frontend_root(tmp_path: Path) -> None:
+    """A public_dir that resolves to an ancestor of frontend_root is rejected."""
+    _write_polyglot_tauri_project(tmp_path, "src")
+    shutil.rmtree(tmp_path / "src" / "js" / "src")
+    config = BuildConfig.load(tmp_path)
+
+    with pytest.raises(ValueError, match="'src' must name a dedicated directory"):
+        TauriConfig(public_dir="src").resolve_public_dir(tmp_path.resolve(), config)
+    assert TauriConfig().resolve_public_dir(tmp_path.resolve(), config) is None
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static SPA export uses Bun's browser bundler")
+def test_export_tauri_spa_polyglot_src_js_layout_resolves_packages_and_public_dir(tmp_path: Path) -> None:
+    """A src/py plus src/js Tauri export resolves frontend packages for project-root sources and the public_dir."""
+    _write_polyglot_tauri_project(tmp_path, "public-desktop")
+    (tmp_path / "src" / "py" / "app").mkdir(parents=True)
+    (tmp_path / "src" / "py" / "app" / "__init__.py").write_text("")
+    pkg = tmp_path / "src" / "js" / "node_modules" / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "package.json").write_text('{"name":"pkg","type":"module","main":"index.js"}\n', encoding="utf-8")
+    (pkg / "index.js").write_text('export const label = "from-polyglot-tauri-pkg";\n', encoding="utf-8")
+    generated = tmp_path / ".vertebra" / "generated"
+    generated.mkdir(parents=True)
+    (generated / "schemas.ts").write_text('export { label } from "pkg";\n', encoding="utf-8")
+    (tmp_path / "src" / "js" / "src" / "main.ts").write_text(
+        'import { label } from "../../../.vertebra/generated/schemas.ts";\ndocument.body.dataset.label = label;\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "js" / "public-desktop").mkdir()
+    (tmp_path / "src" / "js" / "public-desktop" / "marker.txt").write_text("desktop-marker\n", encoding="utf-8")
+
+    plan = export_tauri_spa(tmp_path)
+
+    assert plan.frontend_dist == (tmp_path / "native-dist").resolve()
+    assert (plan.frontend_dist / "marker.txt").read_text(encoding="utf-8") == "desktop-marker\n"
+    entry_bundle = next(plan.frontend_dist.glob("main-*.js")).read_text(encoding="utf-8")
+    assert "from-polyglot-tauri-pkg" in entry_bundle
+
+
 @pytest.mark.parametrize(
     ("lockfile", "expected_manager", "which_bin", "expected_prefix"),
     [

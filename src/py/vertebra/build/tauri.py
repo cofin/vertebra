@@ -45,7 +45,10 @@ class TauriConfig(msgspec.Struct, frozen=True, gc=False):
     """Relative directory where the Tauri static SPA bundle is exported."""
 
     public_dir: str | None = None
-    """Optional relative directory overriding ``public`` during Tauri exports."""
+    """Optional directory overriding ``public`` during Tauri exports.
+
+    It resolves relative to ``frontend_root``, with a fallback to the project-prefixed path.
+    """
 
     disable_service_worker: bool = True
     """Whether to emit ``disableServiceWorker: true`` in ``vertebra-config.js``."""
@@ -82,6 +85,32 @@ class TauriConfig(msgspec.Struct, frozen=True, gc=False):
             public_dir=public_dir.strip() if isinstance(public_dir, str) else None,
             disable_service_worker=disable_sw,
         )
+
+    def resolve_public_dir(self, project_dir: Path, build_config: BuildConfig) -> Path | None:
+        """Resolve the configured public directory override frontend-first.
+
+        Args:
+            project_dir: Resolved project root directory.
+            build_config: Build configuration that supplies ``frontend_root``.
+
+        Returns:
+            The resolved directory, or ``None`` when ``public_dir`` is unset.
+
+        Raises:
+            ValueError: If the path is invalid, escapes, traverses a symlink, contains ``frontend_root``,
+                or overlaps ``<frontend_root>/src`` or ``<frontend_root>/node_modules``.
+        """
+        if self.public_dir is None:
+            return None
+        public_dir = build_config.resolve_frontend_path(project_dir, self.public_dir, field_name="public_dir")
+        frontend_root = build_config.resolve_frontend_root(project_dir)
+        if frontend_root.is_relative_to(public_dir) or any(
+            _paths_overlap(public_dir, protected)
+            for protected in (frontend_root / "src", frontend_root / "node_modules")
+        ):
+            msg = f"Tauri public_dir {self.public_dir!r} must name a dedicated directory outside frontend sources"
+            raise ValueError(msg)
+        return public_dir
 
 
 class TauriTargetPlan(msgspec.Struct, frozen=True, gc=False):
@@ -240,9 +269,7 @@ def resolve_tauri_target(
         msg = f"Tauri frontend_dist must be a directory: {frontend_dist}"
         raise ValueError(msg)
 
-    public_dir: Path | None = None
-    if cfg.public_dir is not None:
-        public_dir = _resolve_project_subpath(root, cfg.public_dir, label="public_dir")
+    public_dir = cfg.resolve_public_dir(root, bcfg)
 
     protected_paths: list[Path] = [
         *(root / name for name in _PROTECTED_TOP_LEVEL_DIRS),
