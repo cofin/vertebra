@@ -218,3 +218,21 @@ def test_ingress_mode_leaves_mount_detached_after_exit() -> None:
         store.consume(digest, audience="project", mount="/_live", origin=ORIGIN, topic="document", now=time.time())
     )
     assert grant is not None
+
+
+def test_failed_ingress_open_leaves_mount_usable_over_asgi() -> None:
+    """An ingress client that fails to open releases the mount, so a default client still opens sockets."""
+    mount = _mount(Policy())
+    app = Vertebra()
+    app.mount("/a", mount)
+    app.mount("/b", mount)
+    with (
+        pytest.raises(ValueError, match="one prefix"),
+        SyncTestClient(app, base_url="https://testserver", realtime_transport="ingress"),
+    ):
+        pass
+    with SyncTestClient(app, base_url="https://testserver") as client:
+        ticket = _ticket(client, "/a/ticket")
+        with client.websocket_connect("/a/document", subprotocols=_offer(ticket), headers={"Origin": ORIGIN}) as ws:
+            ws.send_bytes(_sync_request())
+            assert StateDeltaFrame.decode(ws.receive_bytes()).opcode == StateOpcode.SYNC_RESPONSE

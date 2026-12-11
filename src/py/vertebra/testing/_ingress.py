@@ -120,18 +120,30 @@ class IngressRealtimeHarness:
 
         Root-prefixed mounts keep their ASGI path, as on the Vertebra server. The harness reads
         time from the first mount's clock. Called inside a running event loop, the harness keeps
-        that loop and serves its sockets there.
+        that loop and serves its sockets there. Opening is all or nothing: when attaching any
+        mount fails, every mount is detached and gets its native sink back before the error
+        propagates.
+
+        Raises:
+            ValueError: When a mount cannot attach, such as one mount at two prefixes.
         """
         with contextlib.suppress(RuntimeError):
             self._loop = asyncio.get_running_loop()
         mounts = ingress_eligible_mounts(collect_realtime_mounts(self._app.mounts))
-        self._configs = [msgspec.convert(mount.ingress_config(prefix), IngressMountConfig) for prefix, mount in mounts]
-        self._clock = mounts[0][1]._clock if mounts else time.time
-        self._grants = IngressGrantTable(sum(config.max_pending for config in self._configs), self._clock)
-        for _prefix, mount in mounts:
-            mount._bind_ingress_sink(self)
+        try:
+            configs = [msgspec.convert(mount.ingress_config(prefix), IngressMountConfig) for prefix, mount in mounts]
+            clock = mounts[0][1]._clock if mounts else time.time
+            for _prefix, mount in mounts:
+                mount._bind_ingress_sink(self)
+            connections = RealtimeConnections(mounts, clock=clock)
+        except BaseException:
+            _release(mounts)
+            raise
+        self._configs = configs
+        self._clock = clock
+        self._grants = IngressGrantTable(sum(config.max_pending for config in configs), clock)
         self._mounts = mounts
-        self._connections = RealtimeConnections(mounts, clock=self._clock)
+        self._connections = connections
 
     def match(self, path: str) -> "IngressRealtimeApp | None":
         """Return the ASGI target for a WebSocket to ``path``, or ``None`` when no mount serves it."""
@@ -212,9 +224,7 @@ class IngressRealtimeHarness:
         """Close every open socket with ``1001``, then detach the mounts and restore their native sinks."""
         for connection in list(self._live.values()):
             await self._close(connection, _CLOSE_GOING_AWAY)
-        for _prefix, mount in self._mounts:
-            mount._detach_ingress()
-            mount._bind_ingress_sink(None)
+        _release(self._mounts)
         self._mounts = []
         self._configs = []
 
@@ -359,6 +369,12 @@ class IngressRealtimeApp:
             elif kind == REPLY_PUBLISH:
                 self._harness.publish(connection.room_topic, value)
         return None
+
+
+def _release(mounts: list[tuple[str, LiveStateTicketMount]]) -> None:
+    for _prefix, mount in mounts:
+        mount._detach_ingress()
+        mount._bind_ingress_sink(None)
 
 
 def _running_loop() -> asyncio.AbstractEventLoop | None:
