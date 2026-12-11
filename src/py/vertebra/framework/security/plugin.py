@@ -689,7 +689,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
     def _resolve_session_cookie_on_ready(self, app: Vertebra) -> None:
         """Index app routes for multi-app isolation and resolve the active session cookie name."""
-        self._routes_by_app[id(app)] = {_make_handler_id(route.method, route.path): route for route in app.routes}
+        self._routes_by_app[id(app)] = {
+            _make_handler_id(route.method, route.path): route for route in (*app.routes, *app.websocket_routes)
+        }
         if self._config.session_cookie is not None:
             return
         session_cfg = app.state.get("session_config")
