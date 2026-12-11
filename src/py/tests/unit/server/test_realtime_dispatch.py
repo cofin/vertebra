@@ -651,3 +651,173 @@ async def test_unattached_projected_mount_socket_frame_splits_caller_projected_p
 
     mount.close_socket(socket)
     assert room.active_viewer_channels == ()
+
+
+class Skirmish(LiveState):
+    """A shared board whose cells belong to players, plus one private whisper between two players."""
+
+    board: dict[str, str] | None = None
+    whisper: dict[str, str] | None = None
+
+
+BOARD_FID = Skirmish.compute_field_id("board")
+WHISPER_FID = Skirmish.compute_field_id("whisper")
+
+
+def _subject(principal: Principal | None) -> str | None:
+    return None if principal is None else principal.subject
+
+
+def _mask_board(board: dict[str, str] | None, viewer: str | None) -> dict[str, str] | None:
+    if board is None:
+        return None
+    return {cell: owner if owner == viewer else "fog" for cell, owner in board.items()}
+
+
+def _whisper_involves(whisper: Any, viewer: str | None) -> bool:
+    return isinstance(whisper, dict) and viewer is not None and viewer in (whisper.get("from"), whisper.get("to"))
+
+
+def _project_skirmish_snapshot(snapshot: dict[str, Any], principal: Principal | None) -> dict[str, Any]:
+    viewer = _subject(principal)
+    projected = {key: value for key, value in snapshot.items() if key != "whisper"}
+    projected["board"] = _mask_board(snapshot.get("board"), viewer)
+    if _whisper_involves(snapshot.get("whisper"), viewer):
+        projected["whisper"] = snapshot["whisper"]
+    return projected
+
+
+def _project_skirmish_delta(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+    viewer = _subject(principal)
+    if frame.field_id == BOARD_FID:
+        return StateDeltaFrame(
+            opcode=frame.opcode,
+            state_id=frame.state_id,
+            field_id=frame.field_id,
+            timestamp_ns=frame.timestamp_ns,
+            value=_mask_board(frame.value, viewer),
+        )
+    if frame.field_id == WHISPER_FID:
+        return frame if _whisper_involves(frame.value, viewer) else None
+    return frame
+
+
+def _skirmish_connections() -> tuple[Skirmish, LiveStateRoom, RealtimeConnections]:
+    state = Skirmish()
+    room = LiveStateRoom(
+        "doc",
+        state,
+        project_snapshot=_project_skirmish_snapshot,
+        project_delta=_project_skirmish_delta,
+    )
+    return state, room, RealtimeConnections([("/live", _mount(_fixed(room)))])
+
+
+def _skirmish_set(state: Skirmish, field: str, value: Any) -> bytes:
+    return StateDeltaFrame(
+        opcode=StateOpcode.FIELD_SET,
+        state_id=state.state_id,
+        field_id=Skirmish.compute_field_id(field),
+        timestamp_ns=time.time_ns() + 1_000_000_000,
+        value=value,
+    ).encode()
+
+
+async def _sync_snapshot(connections: RealtimeConnections, conn_id: int) -> Any:
+    status, body = await connections.handle(_request(_op(2, conn_id, _sync_request())))
+    assert status == 200
+    ((kind, frame),) = _records(body)
+    assert kind == 1
+    decoded = StateDeltaFrame.decode(frame)
+    assert decoded.opcode == StateOpcode.SYNC_RESPONSE
+    return decoded.value
+
+
+async def test_fog_of_war_redacts_board_per_connected_player(published: list[tuple[str, bytes]]) -> None:
+    """Each connected player receives only the board cells they own; every other cell arrives as fog."""
+    state, room, connections = _skirmish_connections()
+    await _open(connections, 1, _session(subject="red"))
+    await _open(connections, 2, _session(subject="blue"))
+    assert set(room.active_viewer_channels) == {"doc#team:red", "doc#team:blue"}
+
+    move = _skirmish_set(state, "board", {"a1": "red", "b2": "blue", "c3": "red"})
+    status, body = await connections.handle(_request(_op(2, 1, move)))
+    assert (status, _records(body)) == (200, [])
+
+    by_topic = {topic: StateDeltaFrame.decode(payload).value for topic, payload in published}
+    assert by_topic == {
+        "\x00rt:/live:doc#team:red": {"a1": "red", "b2": "fog", "c3": "red"},
+        "\x00rt:/live:doc#team:blue": {"a1": "fog", "b2": "blue", "c3": "fog"},
+    }
+    assert await _sync_snapshot(connections, 2) == {"board": {"a1": "fog", "b2": "blue", "c3": "fog"}}
+    assert await _sync_snapshot(connections, 1) == {"board": {"a1": "red", "b2": "fog", "c3": "red"}}
+
+
+async def test_whisper_reaches_only_sender_and_recipient(published: list[tuple[str, bytes]]) -> None:
+    """A whisper between two connected players never reaches a third player's topic or snapshot."""
+    state, _room, connections = _skirmish_connections()
+    await _open(connections, 1, _session(subject="red"))
+    await _open(connections, 2, _session(subject="blue"))
+    await _open(connections, 3, _session(subject="green"))
+
+    whisper = {"from": "red", "to": "blue", "text": "flank left"}
+    status, body = await connections.handle(_request(_op(2, 1, _skirmish_set(state, "whisper", whisper))))
+    assert (status, _records(body)) == (200, [])
+
+    assert sorted(topic for topic, _ in published) == ["\x00rt:/live:doc#team:blue", "\x00rt:/live:doc#team:red"]
+    assert all(StateDeltaFrame.decode(payload).value == whisper for _, payload in published)
+    green_snapshot = await _sync_snapshot(connections, 3)
+    assert "whisper" not in green_snapshot
+    assert green_snapshot == {"board": None}
+    assert (await _sync_snapshot(connections, 2))["whisper"] == whisper
+
+
+async def test_other_group_projector_failure_keeps_caller_socket_open(
+    published: list[tuple[str, bytes]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Another viewer group's projector error is logged while the sender's frame answers 200 and keeps its socket."""
+    state = ProjectedDocument()
+    title_fid = ProjectedDocument.compute_field_id("title")
+
+    def viewer_key(principal: Principal | None) -> str:
+        roles = frozenset() if principal is None else principal.roles
+        return next((role for role in ("admin", "broken") if role in roles), "member")
+
+    def project_delta(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        group = viewer_key(principal)
+        if group == "admin":
+            return frame
+        if group == "broken":
+            msg = "projector down"
+            raise RuntimeError(msg)
+        if frame.field_id != title_fid:
+            return None
+        return StateDeltaFrame(
+            opcode=frame.opcode,
+            state_id=frame.state_id,
+            field_id=frame.field_id,
+            timestamp_ns=frame.timestamp_ns,
+            value=f"redacted:{frame.value}",
+        )
+
+    room = LiveStateRoom("doc", state, project_delta=project_delta, viewer_key=viewer_key)
+    connections = RealtimeConnections([("/live", _mount(_fixed(room)))])
+    await _open(connections, 1, _session(subject="alice", roles=frozenset({"admin"})))
+    await _open(connections, 2, _session(subject="bob", roles=frozenset({"member"})))
+    await _open(connections, 3, _session(subject="carol", roles=frozenset({"broken"})))
+
+    with caplog.at_level("ERROR", logger="vertebra.framework.live"):
+        status, body = await connections.handle(_request(_op(2, 1, _field_set(state, "Renamed"))))
+    assert (status, _records(body)) == (200, [])
+
+    by_topic = {topic: StateDeltaFrame.decode(payload).value for topic, payload in published}
+    assert by_topic == {
+        "\x00rt:/live:doc#admin": "Renamed",
+        "\x00rt:/live:doc#member": "redacted:Renamed",
+    }
+    assert state.title == "Renamed"
+    assert "doc#broken" in caplog.text
+    assert "projector down" in caplog.text
+
+    assert (await _sync_snapshot(connections, 1))["title"] == "Renamed"
