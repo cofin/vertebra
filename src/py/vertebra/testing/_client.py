@@ -1816,8 +1816,8 @@ class SyncTestClient(_BaseTestClient):
             headers: Request headers merged over client defaults.
             cookies: Cookies merged over the client cookie jar for this handshake.
             client: Peer address placed in the scope; defaults to the client setting.
-            extensions: ASGI scope extensions; ``None`` advertises ``websocket.http.response``
-                and ``{}`` makes servers deny with close codes instead of HTTP responses.
+            extensions: ASGI scope extensions. ``None`` advertises ``websocket.http.response``; a mapping
+                without that key makes applications deny with close codes instead of HTTP responses.
             handshake_timeout: Seconds to wait for accept, close, or denial; ``None`` waits forever.
 
         Yields:
@@ -2108,8 +2108,8 @@ class AsyncTestClient(_BaseTestClient):
             headers: Request headers merged over client defaults.
             cookies: Cookies merged over the client cookie jar for this handshake.
             client: Peer address placed in the scope; defaults to the client setting.
-            extensions: ASGI scope extensions; ``None`` advertises ``websocket.http.response``
-                and ``{}`` makes servers deny with close codes instead of HTTP responses.
+            extensions: ASGI scope extensions. ``None`` advertises ``websocket.http.response``; a mapping
+                without that key makes applications deny with close codes instead of HTTP responses.
             handshake_timeout: Seconds to wait for accept, close, or denial; ``None`` waits forever.
 
         Yields:

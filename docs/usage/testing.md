@@ -296,9 +296,11 @@ def test_mounted_vertebra_sub_app() -> None:
 Vertebra apps do not declare WebSocket routes directly. `websocket_connect`
 drives mounted ASGI apps, including ones inside nested `Vertebra` mounts, and
 `LiveStateTicketMount` / `LiveStatePlugin`, by calling the mounted ASGI callable
-with an in-process `websocket` scope. A WebSocket URL that resolves to a WSGI or
-RSGI mount, a native HTTP route, or nothing raises `WebSocketDenialError` with
-status `404`.
+with an in-process `websocket` scope. A WebSocket URL raises
+`WebSocketDenialError` with status `404` when no ASGI mount covers it, or when
+the longest matching mount is a WSGI or RSGI app. Native HTTP routes are never
+WebSocket targets: a native route path under an ASGI mount prefix serves HTTP
+requests from the native route and WebSocket requests from that mount.
 
 Open in-process ASGI WebSocket sessions with
 `client.websocket_connect(...)`. `SyncTestClient.websocket_connect` yields a
@@ -325,8 +327,9 @@ Open in-process ASGI WebSocket sessions with
 - **Denial style**: The default scope advertises the `websocket.http.response`
   extension, so `LiveStateTicketMount` denies a missing ticket or a rejected
   origin with HTTP `401`/`403` (`WebSocketDenialError`), matching the ingress
-  rejections that happen before the upgrade. Pass `extensions={}` to make it
-  close with `4401`/`4403` (`WebSocketDisconnect`) instead.
+  rejections that happen before the upgrade. Pass a mapping without that key,
+  such as `extensions={}`, to make it close with `4401`/`4403`
+  (`WebSocketDisconnect`) instead.
 
 ```python
 from typing import Any
