@@ -3,7 +3,7 @@ type: Spec
 flow_id: native-websocket-routes
 title: Ingress Test Mode
 description: Let the test clients drive LiveState sockets through the ingress realtime path in process, with a Python admission port pinned by shared vectors that the extracted Rust admit_upgrade also runs.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
@@ -14,7 +14,7 @@ depends_on_chapters: [ch01-native-routes]
 replan_trigger: null
 current_task: "native-websocket-routes:ch02:t01"
 plan_revision: 3
-plan_commit: 32bf916f1
+plan_commit: fca54f3a7
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.40.0, at: 2026-12-11T00:00:00Z }

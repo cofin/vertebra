@@ -3,7 +3,7 @@ type: Spec
 flow_id: native-websocket-routes
 title: Native WebSocket Routes
 description: Register async WebSocket handlers on Vertebra apps, routers, and controllers, inject the connection and connect-token authorization as request seeds, enforce origin, guard, and connect-token checks, and serve the routes ahead of mounts in the worker and the test clients.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
@@ -14,7 +14,7 @@ depends_on_chapters: []
 replan_trigger: null
 current_task: "native-websocket-routes:ch01:t01"
 plan_revision: 3
-plan_commit: 32bf916f1
+plan_commit: fca54f3a7
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.40.0, at: 2026-12-11T00:00:00Z }

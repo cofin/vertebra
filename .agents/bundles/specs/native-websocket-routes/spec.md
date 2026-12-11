@@ -3,7 +3,7 @@ type: Spec
 flow_id: native-websocket-routes
 title: Native WebSocket Routes and In-Process Ingress Realtime Tests
 description: Add first-class native WebSocket route handlers with DI, guards, origin and connect-token security, codegen, AsyncAPI, and test-client support, then let the test clients drive LiveState sockets through the ingress realtime path in process.
-status: draft
+status: stable
 state: planned
 planning_quality: standard
 planning_degraded_reason: null
@@ -13,7 +13,7 @@ current_chapter: ch01-native-routes
 last_reviewed_chapter: null
 current_task: "native-websocket-routes:ch01:t01"
 plan_revision: 3
-plan_commit: 32bf916f1
+plan_commit: fca54f3a7
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: { by: flow/0.40.0, at: 2026-12-11T00:00:00Z }

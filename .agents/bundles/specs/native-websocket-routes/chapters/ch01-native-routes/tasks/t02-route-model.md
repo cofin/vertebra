@@ -22,7 +22,7 @@ tests:
   - src/py/tests/unit/framework/test_websocket_route_model.py
 estimated_loc: 200
 plan_revision: 3
-plan_commit: 32bf916f1
+plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: null
