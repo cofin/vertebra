@@ -55,7 +55,7 @@ All notable changes to Vertebra are documented on this page.
 
 - `@vertebra/client` accepts `AbortSignal` and `Request` objects created in another JavaScript realm, such as an iframe or a test environment.
 - Static serving returns `404` for `tauri.conf.json` and paths under `.vertebra/`.
-- Static and Tauri SPA builds resolve npm packages from `<frontend_root>/node_modules` for sources outside `frontend_root`, such as generated schemas under `.vertebra/generated`, without setting `NODE_PATH` ([#314](https://github.com/cofin/vertebra/issues/314)).
+- Static and Tauri builds put `<frontend_root>/node_modules` first on the Bun `NODE_PATH`, so sources outside `frontend_root` resolve frontend packages when no closer `node_modules/` provides them; no `NODE_PATH` configuration is needed ([#314](https://github.com/cofin/vertebra/issues/314)).
 - `[tool.vertebra.tauri].public_dir` resolves under `frontend_root` first, with a project-prefixed fallback, in Tauri exports and `vtb doctor`. A value that contains `frontend_root`, overlaps its `src/` or `node_modules/` directories, overlaps the Tauri configuration directory, or overlaps a protected project directory such as `src`, `.git`, `node_modules`, `dist`, or `.vertebra` raises an error, as do values with `..` segments or backslashes such as `"assets/../desktop"`. `vtb doctor` reports a rejected value instead of scanning it ([#314](https://github.com/cofin/vertebra/issues/314)).
 
 ## 0.11.0
