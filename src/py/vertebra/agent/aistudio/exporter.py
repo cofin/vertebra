@@ -875,7 +875,7 @@ def _render_web_bundle(
         "index.html": _render_web_index_html(config),
         "src/index.css": _render_web_index_css(),
         "src/main.tsx": _render_web_main_tsx(),
-        "src/App.tsx": _render_web_app_tsx(config, inspected),
+        "src/App.tsx": _render_web_app_tsx(config),
     }
     if config.include_mocks:
         files["src/mocks/tools.json"] = format_json(dict(mock_payload)) + "\n"
@@ -965,7 +965,8 @@ import {{
 import {{ request as httpsRequest }} from "node:https";
 import type {{ Socket }} from "node:net";
 import {{ extname, join, resolve }} from "node:path";
-import type {{ Duplex }} from "node:stream";
+import {{ type Duplex, Readable }} from "node:stream";
+import type {{ ReadableStream as NodeReadableStream }} from "node:stream/web";
 
 const APP_NAME = {app_name_json};
 const MCP_PATH = {mcp_path_json};
@@ -983,6 +984,15 @@ const RELAY_REQUEST_HEADERS = [
   "sec-websocket-extensions",
   "user-agent",
 ];
+const PROXY_REQUEST_HEADERS = [
+  "content-type",
+  "accept",
+  "mcp-protocol-version",
+  "mcp-session-id",
+  "acp-session-id",
+  "last-event-id",
+];
+const PROXY_RESPONSE_HEADERS = ["cache-control", "mcp-session-id", "mcp-protocol-version", "acp-session-id"];
 
 interface MockToolCatalog {{
   appName: string;
@@ -1077,32 +1087,44 @@ async function proxyUpstream(
     sendJson(res, 200, fallbackPayload);
     return;
   }}
-  const targetUrl = `${{vertebraUrl}}${{upstreamPath}}`;
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readRequestBody(req);
   const headers: Record<string, string> = {{}};
-  if (typeof req.headers["content-type"] === "string") {{
-    headers["Content-Type"] = req.headers["content-type"];
-  }}
-  if (typeof req.headers.accept === "string") {{
-    headers.Accept = req.headers.accept;
-  }}
-  if (typeof req.headers["mcp-protocol-version"] === "string") {{
-    headers["MCP-Protocol-Version"] = req.headers["mcp-protocol-version"];
-  }}
-  if (typeof req.headers["mcp-session-id"] === "string") {{
-    headers["Mcp-Session-Id"] = req.headers["mcp-session-id"];
+  for (const name of PROXY_REQUEST_HEADERS) {{
+    const value = req.headers[name];
+    if (typeof value === "string") {{
+      headers[name] = value;
+    }}
   }}
 
-  const upstream = await fetch(targetUrl, {{
+  const controller = new AbortController();
+  res.on("close", () => {{
+    if (!res.writableFinished) {{
+      controller.abort();
+    }}
+  }});
+  const upstream = await fetch(`${{vertebraUrl}}${{upstreamPath}}`, {{
     method: req.method ?? "POST",
     headers,
-    body,
+    body: body === undefined ? undefined : new Uint8Array(body),
+    signal: controller.signal,
   }});
-  const responseBuf = Buffer.from(await upstream.arrayBuffer());
-  res.writeHead(upstream.status, {{
-    "Content-Type": upstream.headers.get("content-type") ?? "application/json",
-  }});
-  res.end(responseBuf);
+  const responseHeaders: Record<string, string> = {{
+    "content-type": upstream.headers.get("content-type") ?? "application/json",
+  }};
+  for (const name of PROXY_RESPONSE_HEADERS) {{
+    const value = upstream.headers.get(name);
+    if (value !== null) {{
+      responseHeaders[name] = value;
+    }}
+  }}
+  res.writeHead(upstream.status, responseHeaders);
+  if (upstream.body === null) {{
+    res.end();
+    return;
+  }}
+  Readable.fromWeb(upstream.body as NodeReadableStream<Uint8Array>)
+    .on("error", () => res.destroy())
+    .pipe(res);
 }}
 
 function rejectUpgrade(socket: Duplex, status: number, message: string): void {{
@@ -1329,10 +1351,10 @@ if (rootEl) {
 """
 
 
-def _render_web_app_tsx(config: AIStudioExportConfig, inspected: _InspectedApp) -> str:
+def _render_web_app_tsx(config: AIStudioExportConfig) -> str:
+    """Render the React frontend; WebMCP targets the local /api/mcp proxy."""
     app_name_json = format_json(config.app_name)
     desc_json = format_json(config.description)
-    mcp_path_json = format_json(inspected.mcp_path)
     return f"""import {{
   A2UISurfaceStore,
   ACPClient,
@@ -1353,7 +1375,6 @@ interface ExportedTool {{
 
 const APP_NAME = {app_name_json};
 const APP_DESCRIPTION = {desc_json};
-const MCP_PATH = {mcp_path_json};
 
 export function App() {{
   const [prompt, setPrompt] = useState("");
@@ -1403,7 +1424,7 @@ export function App() {{
         if (descriptors.length > 0) {{
           registerWebMCPTools({{
             manifest: {{
-              mcpEndpoint: MCP_PATH,
+              mcpEndpoint: "/api/mcp",
               tools: descriptors,
             }},
           }});

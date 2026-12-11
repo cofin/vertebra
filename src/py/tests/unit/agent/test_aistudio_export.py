@@ -273,6 +273,7 @@ def test_export_aistudio_app_directory_and_zip_both_runtimes(
         assert "A2UISurfaceStore" in files["src/App.tsx"]
         assert "registerWebMCPTools" in files["src/App.tsx"]
         assert "@vertebra/client" in files["src/App.tsx"]
+        assert 'mcpEndpoint: "/api/mcp"' in files["src/App.tsx"]
 
         server_ts = files["server.ts"]
         assert 'await import("@google/genai")' in server_ts
@@ -524,6 +525,57 @@ async def test_web_server_rejects_upgrade_on_unknown_path(tmp_path: Path) -> Non
         _run_generated_server(node, bundle, {"VERTEBRA_URL": f"http://127.0.0.1:{upstream_port}"}) as port,
     ):
         assert await _handshake_status(f"ws://127.0.0.1:{port}/api/other", origin=_STUDIO_ORIGIN) == 404
+
+
+@pytest.mark.anyio
+async def test_web_server_proxies_mcp_session_headers_and_streams_body(tmp_path: Path) -> None:
+    """POST /api/mcp forwards session headers both ways, drops cookies, and streams the upstream SSE body."""
+    node = _require_node()
+    bundle = tmp_path / "web_bundle"
+    export_aistudio_app(_make_export_app(), bundle, runtime="web")
+    seen: list[dict[str, str]] = []
+
+    async def upstream(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        more_body = True
+        while more_body:
+            more_body = bool((await receive()).get("more_body", False))
+        if scope["path"] != "/mcp" or scope["method"] != "POST":
+            await send({"type": "http.response.start", "status": 404, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+            return
+        seen.append({name.decode("latin1"): value.decode("latin1") for name, value in scope["headers"]})
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream"), (b"mcp-session-id", b"s-1")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"event: message\ndata: one\n\n", "more_body": True})
+        await send({"type": "http.response.body", "body": b"event: message\ndata: two\n\n"})
+
+    async with (
+        _serve_asgi(upstream) as upstream_port,
+        _run_generated_server(node, bundle, {"VERTEBRA_URL": f"http://127.0.0.1:{upstream_port}"}) as port,
+        httpx.AsyncClient(trust_env=False) as http,
+    ):
+        response = await http.post(
+            f"http://127.0.0.1:{port}/api/mcp",
+            content=encode_json({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            headers={
+                "content-type": "application/json",
+                "accept": "application/json, text/event-stream",
+                "mcp-session-id": "s-0",
+                "cookie": "session=secret",
+            },
+        )
+    assert response.status_code == 200
+    assert response.headers["mcp-session-id"] == "s-1"
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.text == "event: message\ndata: one\n\nevent: message\ndata: two\n\n"
+    assert len(seen) == 1
+    assert seen[0]["mcp-session-id"] == "s-0"
+    assert "cookie" not in seen[0]
 
 
 class _StaticProvider:
