@@ -191,7 +191,7 @@ app = Vertebra(
 
 With several configs, each driver and connection type held by one config injects by type; a type shared by several configs injects by type only for the default binding, and the others inject by name (`<bind_key>_session`).
 
-For Litestar applications, pass `framework="litestar"` to `create_sqlspec_plugin`. Extra keyword arguments go to the selected plugin's constructor, such as `pagination_cursor_secret` for the Litestar plugin, and an option that plugin does not accept raises `TypeError`:
+`create_sqlspec_plugin(db_config)` returns the same native `SQLSpecPlugin`. For Litestar applications, pass `framework="litestar"`. Extra keyword arguments go to the selected plugin's constructor, such as `pagination_cursor_secret` for the Litestar plugin, and an option that plugin does not accept raises `TypeError`:
 
 ```python
 from litestar import Litestar
