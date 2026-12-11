@@ -131,13 +131,13 @@ def _sync_request() -> bytes:
     return StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=0).encode()
 
 
-def _field_set(state: LiveState, title: str) -> bytes:
+def _field_set(state: LiveState, value: Any, field: str = "title") -> bytes:
     return StateDeltaFrame(
         opcode=StateOpcode.FIELD_SET,
         state_id=state.state_id,
-        field_id=type(state).compute_field_id("title"),
+        field_id=type(state).compute_field_id(field),
         timestamp_ns=time.time_ns(),
-        value=title,
+        value=value,
     ).encode()
 
 
@@ -698,17 +698,17 @@ def _with_value(frame: StateDeltaFrame, value: Any) -> StateDeltaFrame:
 
 
 def _skirmish_delta_projector() -> Callable[[StateDeltaFrame, Principal | None], StateDeltaFrame | None]:
-    audience: set[str] = set()
+    last_whisper: Any = None
 
     def sees_whisper(whisper: Any, viewer: str | None) -> bool:
-        if isinstance(whisper, dict):
-            audience.clear()
-            audience.update(str(whisper.get(key)) for key in ("from", "to"))
-        return viewer in audience
+        nonlocal last_whisper
+        if whisper is not None:
+            last_whisper = whisper
+        return _whisper_involves(last_whisper, viewer)
 
     def project(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
         viewer = _subject(principal)
-        if frame.opcode == StateOpcode.BATCH_PATCH and isinstance(frame.value, dict):
+        if frame.opcode == StateOpcode.BATCH_PATCH:
             patch = dict(frame.value)
             if "board" in patch:
                 patch["board"] = _mask_board(patch["board"], viewer)
@@ -735,16 +735,6 @@ def _skirmish_connections() -> tuple[Skirmish, LiveStateRoom, RealtimeConnection
     return state, room, RealtimeConnections([("/live", _mount(_fixed(room)))])
 
 
-def _skirmish_set(state: Skirmish, field: str, value: Any) -> bytes:
-    return StateDeltaFrame(
-        opcode=StateOpcode.FIELD_SET,
-        state_id=state.state_id,
-        field_id=Skirmish.compute_field_id(field),
-        timestamp_ns=time.time_ns() + 1_000_000_000,
-        value=value,
-    ).encode()
-
-
 async def _sync_snapshot(connections: RealtimeConnections, conn_id: int) -> Any:
     status, body = await connections.handle(_request(_op(2, conn_id, _sync_request())))
     assert status == 200
@@ -762,7 +752,7 @@ async def test_fog_of_war_redacts_board_per_connected_player(published: list[tup
     await _open(connections, 2, _session(subject="blue"))
     assert set(room.active_viewer_channels) == {"doc#team:red", "doc#team:blue"}
 
-    move = _skirmish_set(state, "board", {"a1": "red", "b2": "blue", "c3": "red"})
+    move = _field_set(state, {"a1": "red", "b2": "blue", "c3": "red"}, field="board")
     status, body = await connections.handle(_request(_op(2, 1, move)))
     assert (status, _records(body)) == (200, [])
 
@@ -783,13 +773,12 @@ async def test_whisper_reaches_only_sender_and_recipient(published: list[tuple[s
     await _open(connections, 3, _session(subject="green"))
 
     whisper = {"from": "red", "to": "blue", "text": "flank left"}
-    status, body = await connections.handle(_request(_op(2, 1, _skirmish_set(state, "whisper", whisper))))
+    status, body = await connections.handle(_request(_op(2, 1, _field_set(state, whisper, field="whisper"))))
     assert (status, _records(body)) == (200, [])
 
     assert sorted(topic for topic, _ in published) == ["\x00rt:/live:doc#team:blue", "\x00rt:/live:doc#team:red"]
     assert all(StateDeltaFrame.decode(payload).value == whisper for _, payload in published)
     green_snapshot = await _sync_snapshot(connections, 3)
-    assert "whisper" not in green_snapshot
     assert green_snapshot == {"board": None}
     assert (await _sync_snapshot(connections, 2))["whisper"] == whisper
 
