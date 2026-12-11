@@ -879,6 +879,17 @@ class Worker:
                 self._handle_reserved_request(batch[0], loop_pool)
                 return
 
+            if batch_len > 1 and any(req.handler_id in _RESERVED_HANDLER_IDS for req in batch):
+                remaining: list[_NativeRequest] = []
+                for req in batch:
+                    if req.handler_id in _RESERVED_HANDLER_IDS:
+                        self._handle_reserved_request(req, loop_pool)
+                    else:
+                        remaining.append(req)
+                if not remaining:
+                    return
+                batch = remaining
+
             if single_root_asgi is not None and isinstance(batch, RequestBatch):
                 drive_asgi_batch(
                     single_root_asgi.dispatch_app,
