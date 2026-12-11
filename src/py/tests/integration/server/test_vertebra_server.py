@@ -12,6 +12,7 @@ from collections.abc import Generator, Iterator
 from pathlib import Path
 
 import pytest
+from websockets.sync.client import connect
 
 import vertebra
 from tests.integration.server.conftest import LiveServerHandle, _reserve_ephemeral_port, launch_vertebra_server
@@ -827,3 +828,44 @@ def test_python_broker_stream_keeps_alive_and_delivers_on_native_route(hub_serve
         body = _sse_body(raw + _recv_until_eof(sock))
     assert body.startswith(b"data: ready\n\n: keepalive\n\n")
     assert body.endswith(b"id: p1\ndata: v\n\n")
+
+
+_SYNC_ROUTES_WITH_WEBSOCKET_MODULE = """
+from vertebra import Vertebra, WebSocket
+
+app = Vertebra()
+
+
+@app.get("/health")
+def health() -> str:
+    return "ok"
+
+
+@app.websocket("/ws")
+async def echo(socket: WebSocket) -> None:
+    await socket.accept()
+    message = await socket.receive_text()
+    await socket.send_text(f"echo:{message}")
+    await socket.close()
+"""
+
+
+@pytest.mark.parametrize("topology", ["embedded", "shm"])
+def test_vertebra_server_serves_native_websocket_route_beside_sync_http_routes(
+    tmp_path: Path,
+    topology: str,
+) -> None:
+    """A native WebSocket route completes its handshake when every HTTP route of the app is sync."""
+    port = _reserve_ephemeral_port()
+    proc = _spawn_vtb_run(tmp_path, topology, "sync_routes_websocket_app", _SYNC_ROUTES_WITH_WEBSOCKET_MODULE, port, {})
+    try:
+        deadline = time.monotonic() + 15.0
+        while not _health_responds(port):
+            assert time.monotonic() < deadline, (tmp_path / "stderr.log").read_text(encoding="utf-8")
+            time.sleep(0.05)
+        with connect(f"ws://127.0.0.1:{port}/ws", open_timeout=5.0) as client:
+            client.send("hi")
+            assert client.recv(timeout=5.0) == "echo:hi"
+    finally:
+        _kill_process_group(proc, signal.SIGTERM)
+        proc.wait(timeout=10.0)

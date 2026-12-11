@@ -372,7 +372,14 @@ class Worker:
             "true",
             "yes",
         }
-        needs_event_loop = has_async_handlers or has_async_mounts or has_colocated_workers or bool(app_middlewares)
+        has_websocket_routes = isinstance(self._app_obj, Vertebra) and bool(self._app_obj.websocket_routes)
+        needs_event_loop = (
+            has_async_handlers
+            or has_async_mounts
+            or has_websocket_routes
+            or has_colocated_workers
+            or bool(app_middlewares)
+        )
         notify_fd = get_request_notify_fd()
 
         use_inline_event_loop = notify_fd >= 0 and shard_count == 1 and needs_event_loop

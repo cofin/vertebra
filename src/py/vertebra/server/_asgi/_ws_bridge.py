@@ -423,8 +423,11 @@ class AsgiWebSocketRegistry:
         finally:
             self._sessions.pop(session.conn_id, None)
             if not sent_final:
-                with suppress(ConnectionResetError, RuntimeError):
-                    self._submit_stream(session.open_request_id, 0, FLAG_FINAL, None, b"")
+                try:
+                    with suppress(ConnectionResetError, RuntimeError):
+                        self._submit_stream(session.open_request_id, 0, FLAG_STREAMING | FLAG_FINAL, None, b"")
+                except Exception:
+                    logger.exception("Failed to submit WebSocket end-of-stream frame for conn_id=%d", session.conn_id)
 
     def _emit_security_close(self, request_id: int, code: int, reason: str) -> None:
         """Close a rejected WebSocket handshake stream immediately with the configured close code."""

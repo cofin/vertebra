@@ -7,6 +7,13 @@ from typing import Any
 
 import pytest
 
+from vertebra._vertebra import (
+    STREAM_FLAG_FINAL,
+    STREAM_FLAG_STREAMING,
+    _set_stream_sink,
+    init_transport,
+    submit_stream_frame,
+)
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import WebSocketDisconnect as RouteWebSocketDisconnect
 from vertebra.framework._websocket import WebSocket
@@ -692,4 +699,59 @@ async def test_close_all_drains_native_session() -> None:
     await registry.close_all()
 
     assert codes == [1001]
+    assert registry.active_count == 0
+
+
+async def _echo_until_disconnect(_scope: dict[str, Any], receive: Any, send: Any) -> None:
+    await receive()
+    await send({"type": "websocket.accept"})
+    while (await receive())["type"] != "websocket.disconnect":
+        pass
+
+
+async def _accept_and_close(_scope: dict[str, Any], receive: Any, send: Any) -> None:
+    await receive()
+    await send({"type": "websocket.accept"})
+    await send({"type": "websocket.close", "code": 4000, "reason": "done"})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("app", "client_closes", "expected_records"),
+    [
+        (_echo_until_disconnect, True, []),
+        (_accept_and_close, False, [(OUT_CLOSE, (4000, "done"))]),
+    ],
+)
+async def test_session_end_submits_final_streaming_frame_through_native_transport(
+    app: Any, client_closes: bool, expected_records: list[Any]
+) -> None:
+    """Verify every session end reaches the native stream transport as a final streaming frame."""
+    init_transport()
+    delivered: list[tuple[int, int, bytes]] = []
+
+    def sink(req_id: int, _status: int, flags: int, _headers: Any, body: bytes) -> bool:
+        delivered.append((req_id, flags, bytes(body)))
+        return True
+
+    _set_stream_sink(sink)
+    try:
+        registry = AsgiWebSocketRegistry(
+            root_target=AsgiWebSocketTarget(app=app),
+            submit_raw=lambda _req_id, _status, _body: None,
+            submit_rejection=lambda _req_id, _status, _hdrs, _body: None,
+            submit_stream=submit_stream_frame,
+        )
+        await _open(registry, 7, b"/ws")
+        if client_closes:
+            await registry.handle(_ws_request(8, b"/ws", struct.pack("<BQH", OP_CLOSE, 7, 1000)))
+        await _settle(lambda: any(flags & STREAM_FLAG_FINAL for _, flags, _ in delivered))
+        await registry.close_all()
+    finally:
+        _set_stream_sink(None)
+
+    assert {req_id for req_id, _, _ in delivered} == {7}
+    assert all(flags & STREAM_FLAG_STREAMING for _, flags, _ in delivered)
+    assert [bool(flags & STREAM_FLAG_FINAL) for _, flags, _ in delivered][-1:] == [True]
+    assert _decode_out_stream([body for _, _, body in delivered[1:]]) == expected_records
     assert registry.active_count == 0
