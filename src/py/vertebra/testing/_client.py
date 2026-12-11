@@ -1854,9 +1854,12 @@ class SyncTestClient(_BaseTestClient):
             The accepted session, closed with code ``1000`` on exit.
 
         Raises:
-            WebSocketDenialError: The path matches no native route or ASGI or RSGI mount, or the server denied the upgrade with an HTTP response.
-            WebSocketDisconnect: The server closed before accepting, or the application raised
-                before accepting with ``raise_server_exceptions=False`` (code ``1011``).
+            WebSocketDenialError: The path matches no native route or ASGI or RSGI mount, the server denied the
+                upgrade with an HTTP response, or the application raised before accepting with
+                ``raise_server_exceptions=False`` (status ``500``, code ``1011``).
+            WebSocketDisconnect: The server closed before accepting, or the application raised before accepting
+                with ``raise_server_exceptions=False`` and without the ``websocket.http.response`` extension
+                (code ``1011``).
             Exception: The application raised before accepting with ``raise_server_exceptions=True``;
                 the original exception propagates unchanged.
             RuntimeError: Called inside a running event loop.
@@ -2146,9 +2149,12 @@ class AsyncTestClient(_BaseTestClient):
             The accepted ``AsyncWebSocketTestSession``, closed with code ``1000`` on exit.
 
         Raises:
-            WebSocketDenialError: The path matches no native route or ASGI or RSGI mount, or the server denied the upgrade with an HTTP response.
-            WebSocketDisconnect: The server closed before accepting, or the application raised
-                before accepting with ``raise_server_exceptions=False`` (code ``1011``).
+            WebSocketDenialError: The path matches no native route or ASGI or RSGI mount, the server denied the
+                upgrade with an HTTP response, or the application raised before accepting with
+                ``raise_server_exceptions=False`` (status ``500``, code ``1011``).
+            WebSocketDisconnect: The server closed before accepting, or the application raised before accepting
+                with ``raise_server_exceptions=False`` and without the ``websocket.http.response`` extension
+                (code ``1011``).
             Exception: The application raised before accepting with ``raise_server_exceptions=True``;
                 the original exception propagates unchanged.
             TimeoutError: The handshake did not finish within ``handshake_timeout``.

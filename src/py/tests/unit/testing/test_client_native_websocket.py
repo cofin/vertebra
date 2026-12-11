@@ -113,8 +113,7 @@ def test_guard_denial_http_and_close_code() -> None:
     assert closed.value.code == 4403
 
 
-@pytest.mark.parametrize("stage", ["pre_accept", "post_accept"])
-def test_handler_exception_with_and_without_raise_server_exceptions(stage: str) -> None:
+def _boom_app(stage: str) -> Vertebra:
     app = Vertebra()
 
     @app.websocket("/boom")
@@ -125,17 +124,37 @@ def test_handler_exception_with_and_without_raise_server_exceptions(stage: str) 
         msg = "native boom"
         raise RuntimeError(msg)
 
-    raising = SyncTestClient(app, raise_server_exceptions=True)
+    return app
+
+
+@pytest.mark.parametrize("stage", ["pre_accept", "post_accept"])
+def test_handler_exception_with_and_without_raise_server_exceptions(stage: str) -> None:
+    raising = SyncTestClient(_boom_app(stage), raise_server_exceptions=True)
     with raising, pytest.raises(RuntimeError, match="native boom"), raising.websocket_connect("/boom") as ws:
         ws.send_text("go")
         ws.receive_text()
 
-    quiet = SyncTestClient(app)
+    quiet = SyncTestClient(_boom_app(stage))
     with quiet, pytest.raises(WebSocketDisconnect) as closed, quiet.websocket_connect("/boom") as ws:
+        ws.send_text("go")
+        ws.receive_text()
+    without_extension = SyncTestClient(_boom_app(stage))
+    with (
+        without_extension,
+        pytest.raises(WebSocketDisconnect) as plain,
+        without_extension.websocket_connect("/boom", extensions={}) as ws,
+    ):
         ws.send_text("go")
         ws.receive_text()
 
     assert closed.value.code == 1011
+    assert plain.value.code == 1011
+    assert not isinstance(plain.value, WebSocketDenialError)
+    if stage == "pre_accept":
+        assert isinstance(closed.value, WebSocketDenialError)
+        assert closed.value.status_code == 500
+    else:
+        assert not isinstance(closed.value, WebSocketDenialError)
 
 
 class _Unresolvable:
