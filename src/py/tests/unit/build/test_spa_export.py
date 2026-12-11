@@ -797,6 +797,82 @@ def test_static_export_resolves_entries_public_and_node_modules_from_frontend_ro
     assert "from-frontend-node-modules" in entry_bundle.read_text(encoding="utf-8")
 
 
+def _node_package(directory: Path, name: str, label: str) -> None:
+    directory.mkdir(parents=True)
+    (directory / "package.json").write_text(
+        f'{{"name":"{name}","type":"module","main":"index.js"}}\n', encoding="utf-8"
+    )
+    (directory / "index.js").write_text(f'export const label = "{label}";\n', encoding="utf-8")
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+@pytest.mark.parametrize("caller_node_path", [None, "extra"])
+def test_static_cli_polyglot_src_js_layout_resolves_frontend_packages_for_project_root_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_node_path: str | None
+) -> None:
+    """Sources outside frontend_root resolve packages from frontend_root/node_modules ahead of a caller NODE_PATH."""
+    frontend = tmp_path / "src" / "js"
+    (frontend / "src").mkdir(parents=True)
+    (frontend / "public").mkdir()
+    (frontend / "public" / "logo.txt").write_text("polyglot-logo\n", encoding="utf-8")
+    _node_package(frontend / "node_modules" / "pkg", "pkg", "from-src-js-node-modules")
+    generated = tmp_path / ".vertebra" / "generated"
+    generated.mkdir(parents=True)
+    (generated / "schemas.ts").write_text('export { label as schemaLabel } from "pkg";\n', encoding="utf-8")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "calc.worker.ts").write_text('import { label } from "pkg";\nself.postMessage(label);\n', encoding="utf-8")
+    (shared / "sw.ts").write_text(
+        'import { label } from "pkg";\nself.addEventListener("install", () => console.log(label));\n',
+        encoding="utf-8",
+    )
+    main = 'import { schemaLabel } from "../../../.vertebra/generated/schemas.ts";\n'
+    main += "document.body.dataset.schema = schemaLabel;\n"
+    if caller_node_path is None:
+        monkeypatch.delenv("NODE_PATH", raising=False)
+    else:
+        extra = tmp_path / "extra_modules"
+        _node_package(extra / "extra-pkg", "extra-pkg", "from-caller-node-path")
+        monkeypatch.setenv("NODE_PATH", str(extra))
+        main += 'import { label as extraLabel } from "extra-pkg";\ndocument.body.dataset.extra = extraLabel;\n'
+    (frontend / "src" / "main.ts").write_text(main, encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        """\
+[tool.vertebra]
+frontend_root = "src/js"
+entry = "src/main.ts"
+outdir = "src/py/app/static/dist"
+precompress = false
+
+[[tool.vertebra.entries]]
+src = "shared/calc.worker.ts"
+target = "worker"
+output = "calc.worker.js"
+
+[[tool.vertebra.entries]]
+src = "shared/sw.ts"
+target = "service-worker"
+output = "sw.js"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    node_path_before = os.environ.get("NODE_PATH")
+
+    result = CliRunner().invoke(js, ["build", "--target", "static"])
+
+    assert result.exit_code == 0, result.output
+    output = tmp_path / "src" / "py" / "app" / "static" / "dist"
+    entry_bundle = next(output.glob("main-*.js")).read_text(encoding="utf-8")
+    assert "from-src-js-node-modules" in entry_bundle
+    if caller_node_path is not None:
+        assert "from-caller-node-path" in entry_bundle
+    assert "from-src-js-node-modules" in (output / "calc.worker.js").read_text(encoding="utf-8")
+    assert "from-src-js-node-modules" in (output / "sw.js").read_text(encoding="utf-8")
+    assert (output / "logo.txt").read_text(encoding="utf-8") == "polyglot-logo\n"
+    assert os.environ.get("NODE_PATH") == node_path_before
+
+
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
 @pytest.mark.parametrize(
     ("title", "root_id", "expected_title", "expected_root"),
