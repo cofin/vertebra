@@ -334,6 +334,7 @@ fn spawn_response_reader(dispatcher: Arc<Dispatcher>) {
 
 #[cfg(feature = "python")]
 struct PreparedEmbeddedApp {
+    app: Py<PyAny>,
     handlers: Py<PyAny>,
     mounts: Py<PyAny>,
     stop_event: Py<PyAny>,
@@ -522,6 +523,7 @@ fn spawn_python_workers(
         }
 
         Ok(PreparedEmbeddedApp {
+            app: app_obj.unbind(),
             handlers,
             mounts,
             stop_event,
@@ -532,6 +534,7 @@ fn spawn_python_workers(
 
     let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(prepared.worker_threads);
     for idx in 0..prepared.worker_threads {
+        let app_ref = Python::attach(|py| prepared.app.clone_ref(py));
         let handlers_ref = Python::attach(|py| prepared.handlers.clone_ref(py));
         let mounts_ref = Python::attach(|py| prepared.mounts.clone_ref(py));
         let stop_ref = Python::attach(|py| prepared.stop_event.clone_ref(py));
@@ -552,6 +555,7 @@ fn spawn_python_workers(
                         kwargs.set_item("stop_event", stop_ref.bind(py))?;
                         kwargs.set_item("zpages", zpages_ref.bind(py))?;
                         kwargs.set_item("loop_pool_name", format!("worker-{idx}"))?;
+                        kwargs.set_item("app_obj", app_ref.bind(py))?;
                         runner
                             .getattr("run_worker")?
                             .call((handlers_ref.bind(py),), Some(&kwargs))?;
