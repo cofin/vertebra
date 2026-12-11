@@ -1,7 +1,7 @@
 """Tests for registering WebSocket routes on Vertebra apps."""
 
 from datetime import timedelta
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -134,16 +134,6 @@ def test_websocket_route_name_collides_with_http_name() -> None:
 
 def test_route_reverse_resolves_websocket_route() -> None:
     assert _room_app().route_reverse("room", room_id=3) == "/rooms/3"
-
-
-def test_websocket_handler_wrapper_is_stored() -> None:
-    app = _room_app()
-    handlers = app.websocket_handlers
-    wrapper = handlers[handler_id("WEBSOCKET", _ROOM_PATH)]
-
-    assert cast("Any", wrapper).__vertebra_bound_route__.path == _ROOM_PATH
-    with pytest.raises(TypeError):
-        cast("Any", handlers)[1] = wrapper
 
 
 def test_codegen_still_lists_websocket_routes() -> None:

@@ -131,7 +131,7 @@ class WebSocketRouter:
                         msg = f"WebSocket route {full_path!r} is under the LiveState prefix {prefix!r}"
                         raise ImproperConfigurationError(msg)
                 route_id = handler_id(WEBSOCKET_METHOD, route.path)
-                wrapper = owner.websocket_handlers[route_id]
+                wrapper = owner._websocket_handlers[route_id]
                 try:
                     spec = compile_handler_spec(wrapper)
                 except Exception as exc:
@@ -140,7 +140,7 @@ class WebSocketRouter:
                 bound_route = cast("Route", cast("Any", wrapper).__vertebra_bound_route__)
                 segments = tuple(_parse_full_segments(root_path, bound_route))
                 plugin = next((p for p in owner.plugins if isinstance(p, SecurityPlugin)), None)
-                plan = plugin.runtime_plan(owner, route_id) if plugin is not None else None
+                plan = plugin._runtime_plan(owner, route_id) if plugin is not None else None
                 entries.append(_RouteEntry(segments, bound_route, owner, spec, root_path, full_path, plugin, plan))
         entries.sort(key=lambda entry: (-entry.static_count, -len(entry.segments)))
         return cls(tuple(entries))
@@ -310,7 +310,7 @@ class WebSocketRouteApp:
         plugin = self._match.security_plugin
         if plugin is not None:
             try:
-                context = await plugin.resolve_connect_token_context(context, request)
+                context = await plugin._resolve_connect_token_context(context, request)
             except HTTPException as exc:
                 await _accept_and_close(send, security.close_codes.unauthorized, exc.detail)
                 return False

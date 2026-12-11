@@ -11,7 +11,6 @@ import functools
 import inspect
 import os
 from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
@@ -354,11 +353,6 @@ class Vertebra:
     def websocket_routes(self) -> tuple[Route, ...]:
         """Registered ``WEBSOCKET`` route definitions in registration order."""
         return tuple(self._websocket_routes)
-
-    @property
-    def websocket_handlers(self) -> Mapping[int, Callable[..., Any]]:
-        """Read-only map from WebSocket handler ID to the registered handler wrapper."""
-        return MappingProxyType(self._websocket_handlers)
 
     @property
     def state(self) -> State:
