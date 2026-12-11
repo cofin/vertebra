@@ -59,6 +59,10 @@
       members: false
       summary: false
 
+::: vertebra.framework.auth.passkeys.PasskeyStore
+    options:
+      heading_level: 4
+
 ::: vertebra.framework.auth.passkeys.PasskeyService
     options:
       heading_level: 3
@@ -69,3 +73,5 @@
         - finish_signup
         - begin_authentication
         - finish_authentication
+        - drain_signups
+        - pending_signup_count

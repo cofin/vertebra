@@ -9,9 +9,9 @@ OAuth 2.1 / OIDC ceremonies (`OAuthPlugin`) with encrypted provider token
 vaults (`OAuthAccountService`), single-use WebSocket connect tokens
 (`WebSocketConnectTokenService`), and Apple / Android well-known association
 manifests (`AppAssociationsPlugin`). `OAuthPlugin` closes its HTTP client on
-`Vertebra.shutdown()`. `PasskeyPlugin` leaves the passkey store open, so close
-a store that holds connections after the applications that share it have shut
-down. See [DI, Security & OpenAPI](../framework-features.md) for layered `auth=`
+`Vertebra.shutdown()`. `PasskeyPlugin` waits for in-flight passkey signup saves
+on `Vertebra.shutdown()` and leaves the passkey store open, so close a store
+that holds connections after the applications that share it have shut down. See [DI, Security & OpenAPI](../framework-features.md) for layered `auth=`
 policies, DI-in-Guards, CSRF, security headers, and rate limiting.
 
 | Page | What it covers |
