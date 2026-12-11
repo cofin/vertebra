@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -22,6 +24,18 @@ from vertebra.wasm import (
     WASMPluginHost,
     WASMSandboxPolicy,
 )
+
+_ADD_WASM = bytes.fromhex("0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b")
+_SPIN_WASM = bytes.fromhex(
+    "0061736d0100000001040160000003020100070801047370696e00000a0901070003400c000b0b000d046e616d65030601000100016c"
+)
+_PRODUCTION_POLICY = WASMSandboxPolicy(
+    max_memory_bytes=16_777_216,
+    max_fuel=1_000_000,
+    epoch_timeout_ms=250,
+    allow_network=False,
+)
+_requires_wasmtime = pytest.mark.skipif(wasm_mod._wasmtime is None, reason="wasmtime extra is not installed")
 
 
 class MyStruct(msgspec.Struct):
@@ -198,21 +212,18 @@ def test_wasm_exports_mode_accepts_custom_epoch_timeout_ms(
     monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
 
     host = WASMPluginHost()
-    cfg = WASMModuleConfig(
-        name="exports_guest",
-        wasm_source=WASM_MAGIC_HEADER,
-        policy=WASMSandboxPolicy(epoch_timeout_ms=250),
-    )
+    cfg = WASMModuleConfig(name="exports_guest", wasm_source=WASM_MAGIC_HEADER, policy=_PRODUCTION_POLICY)
     host.register_module(cfg, exports={"ping": lambda: "pong"})
     assert host.call_export("exports_guest", "ping") == "pong"
 
 
-def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(
+def test_wasm_host_enforces_wasi_limits_and_epoch_ticker_idle_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify WASMPluginHost configures fuel, limits, WASI preopens/env/network, and daemon epoch timers."""
+    """Verify WASMPluginHost configures fuel, limits, and WASI, and its epoch ticker exits once idle."""
     events: list[tuple[str, Any]] = []
-    timers: list[Any] = []
+    ticker_seen: list[bool] = []
+    ticker_name = "vertebra-wasm-epoch-wasi_mod"
 
     class _FakeConfig:
         def __init__(self) -> None:
@@ -286,21 +297,6 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(
             events.append(("linker_instantiate", None))
             return _FakeInstance(store, module, [])
 
-    class _FakeTimer:
-        def __init__(self, interval: float, function: Any) -> None:
-            self.interval = interval
-            self.function = function
-            self.daemon = False
-            self.started = False
-            self.cancelled = False
-            timers.append(self)
-
-        def start(self) -> None:
-            self.started = True
-
-        def cancel(self) -> None:
-            self.cancelled = True
-
     fake_wt = type(
         "_FakeWasmtime",
         (),
@@ -315,7 +311,6 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(
         },
     )
     monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
-    monkeypatch.setattr("vertebra.wasm.threading.Timer", _FakeTimer)
 
     policy = WASMSandboxPolicy(
         max_memory_bytes=4096,
@@ -327,11 +322,15 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(
     )
     host = WASMPluginHost(policy=policy)
 
+    def _run_export(_st: _FakeStore, val: int) -> int:
+        ticker_seen.append(any(t.name == ticker_name for t in threading.enumerate()))
+        return val * 2
+
     class _WasiInstance(_FakeInstance):
         def exports(self, store: _FakeStore) -> dict[str, Any]:
             _ = store
             return {
-                "run": lambda _st, val: val * 2,
+                "run": _run_export,
                 "trap": lambda _st: (_ for _ in ()).throw(RuntimeError("epoch trap")),
             }
 
@@ -346,7 +345,7 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(
     assert ("engine_init", (True, True)) in events
     assert ("set_fuel", 5000) in events
     assert ("set_limits", 4096) in events
-    assert ("set_epoch_deadline", 1) in events
+    assert ("set_epoch_deadline", 16) in events
     assert ("inherit_network", True) in events
     assert ("set_env", ("APP_ENV", "test-token-placeholder")) in events
     assert ("preopen_dir", ("/sandbox/in", "/sandbox/in")) in events
@@ -354,20 +353,158 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(
     assert ("define_wasi", None) in events
     assert ("linker_instantiate", None) in events
     assert not any(ev[0] == "inherit_env" for ev in events)
-    assert len(timers) == 1
-    assert timers[0].daemon is True
-    assert timers[0].interval == pytest.approx(0.15)
-    assert timers[0].started is True
-    assert timers[0].cancelled is True
+    assert ticker_seen == [True]
 
     with pytest.raises(WASMExecutionError, match="epoch trap"):
         host.call_export("wasi_mod", "trap")
-    assert len(timers) == 2
-    assert timers[1].daemon is True
-    assert timers[1].cancelled is True
+
+    for thread in threading.enumerate():
+        if thread.name == ticker_name:
+            thread.join(timeout=1.0)
+    assert not any(t.name == ticker_name and t.is_alive() for t in threading.enumerate())
 
     events.clear()
     host.register_module(WASMModuleConfig(name="pure_mod", wasm_source=WASM_MAGIC_HEADER))
     assert host.call_export("pure_mod", "ok", 10) == 11
     assert ("direct_instance", None) in events
     assert not any(ev[0] == "wasi_init" for ev in events)
+
+
+@pytest.mark.parametrize("mode", [pytest.param("wasmtime", marks=_requires_wasmtime), "exports"])
+def test_wasm_production_policy_parity_across_modes(mode: str) -> None:
+    """Verify one production policy registers and runs in Wasmtime mode and in exports mode."""
+    host = WASMPluginHost()
+    cfg = WASMModuleConfig(name="math_guest", wasm_source=_ADD_WASM, policy=_PRODUCTION_POLICY)
+    if mode == "wasmtime":
+        host.register_module(cfg)
+    else:
+        host.register_module(cfg, exports={"add": lambda a, b: a + b})
+    assert host.call_export("math_guest", "add", 20, 22) == 42
+
+
+@pytest.mark.parametrize("mode", [pytest.param("wasmtime", marks=_requires_wasmtime), "exports"])
+def test_wasm_epoch_deadline_parity_across_modes(mode: str) -> None:
+    """Verify epoch_timeout_ms stops a Wasmtime guest and fails an overrunning exports-mode callable."""
+    host = WASMPluginHost()
+    if mode == "wasmtime":
+        policy = WASMSandboxPolicy(max_fuel=2_000_000_000, epoch_timeout_ms=50)
+        host.register_module(WASMModuleConfig(name="spin_guest", wasm_source=_SPIN_WASM, policy=policy))
+        expected = "interrupt"
+    else:
+        policy = WASMSandboxPolicy(epoch_timeout_ms=20)
+        host.register_module(
+            WASMModuleConfig(name="spin_guest", wasm_source=_SPIN_WASM, policy=policy),
+            exports={"spin": lambda: time.sleep(0.1)},
+        )
+        expected = "epoch_timeout_ms"
+    with pytest.raises(WASMExecutionError, match=expected):
+        host.call_export("spin_guest", "spin")
+
+
+@pytest.mark.parametrize("call_path", ["call_json", "call_msgpack", "dispatch_http"])
+def test_wasm_exports_deadline_applies_to_all_call_paths(call_path: str) -> None:
+    """Verify call_json, call_msgpack, and dispatch_http enforce the exports-mode deadline."""
+
+    def _slow_echo(mv: memoryview) -> bytes:
+        time.sleep(0.1)
+        return bytes(mv)
+
+    def _slow_http(mv: memoryview) -> bytes:
+        time.sleep(0.1)
+        return encode_msgpack_bytes(WASMHttpResponse(status=200, body=bytes(mv)))
+
+    host = WASMPluginHost()
+    host.register_module(
+        WASMModuleConfig(
+            name="slow_guest",
+            wasm_source=WASM_MAGIC_HEADER,
+            policy=WASMSandboxPolicy(epoch_timeout_ms=20),
+        ),
+        exports={"echo": _slow_echo, "handle_http": _slow_http},
+    )
+    calls = {
+        "call_json": lambda: host.call_json("slow_guest", "echo", MyStruct(id=1, data="j"), return_type=MyStruct),
+        "call_msgpack": lambda: host.call_msgpack("slow_guest", "echo", MyStruct(id=2, data="m"), return_type=MyStruct),
+        "dispatch_http": lambda: host.dispatch_http("slow_guest", Request.from_parts("GET", "/slow")),
+    }
+    with pytest.raises(WASMExecutionError, match="epoch_timeout_ms"):
+        calls[call_path]()
+
+
+def test_wasm_register_enables_write_only_epoch_interruption(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify register_module enables epoch interruption exposed as a setter-only Config property."""
+    recorded: list[bool] = []
+
+    def _record_epoch_interruption(_cfg: object, value: bool) -> None:
+        recorded.append(value)
+
+    class _WriteOnlyConfig:
+        epoch_interruption = property(fset=_record_epoch_interruption)
+
+        def __init__(self) -> None:
+            self.consume_fuel = False
+
+    class _EpochEngine:
+        def __init__(self, config: _WriteOnlyConfig) -> None:
+            self.config = config
+
+        def increment_epoch(self) -> None:
+            return None
+
+    class _NoopModule:
+        def __init__(self, engine: _EpochEngine, raw: bytes) -> None:
+            _ = (engine, raw)
+
+    class _EpochStore:
+        def __init__(self, engine: _EpochEngine) -> None:
+            self.engine = engine
+
+        def set_fuel(self, fuel: int) -> None:
+            _ = fuel
+
+        def set_limits(self, *, memory_size: int) -> None:
+            _ = memory_size
+
+        def set_epoch_deadline(self, ticks: int) -> None:
+            _ = ticks
+
+    fake_wt = SimpleNamespace(Config=_WriteOnlyConfig, Engine=_EpochEngine, Module=_NoopModule, Store=_EpochStore)
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    host = WASMPluginHost()
+    host.register_module(WASMModuleConfig(name="epoch_guest", wasm_source=WASM_MAGIC_HEADER, policy=_PRODUCTION_POLICY))
+    assert recorded == [True]
+
+
+@_requires_wasmtime
+def test_wasm_concurrent_calls_keep_their_own_epoch_budget() -> None:
+    """Verify a later call on a shared engine is not trapped early by an earlier call's deadline."""
+    host = WASMPluginHost()
+    policy = WASMSandboxPolicy(max_fuel=10_000_000_000, epoch_timeout_ms=250)
+    host.register_module(WASMModuleConfig(name="spin_shared", wasm_source=_SPIN_WASM, policy=policy))
+    barrier = threading.Barrier(2)
+    results: dict[str, tuple[float, str]] = {}
+
+    def _spin(label: str, delay: float) -> None:
+        barrier.wait()
+        if delay:
+            time.sleep(delay)
+        started = time.perf_counter()
+        try:
+            host.call_export("spin_shared", "spin")
+        except WASMExecutionError as exc:
+            results[label] = (time.perf_counter() - started, str(exc))
+
+    threads = [
+        threading.Thread(target=_spin, args=("a", 0.0)),
+        threading.Thread(target=_spin, args=("b", 0.1)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert set(results) == {"a", "b"}
+    for elapsed, text in results.values():
+        assert "interrupt" in text
+        assert elapsed >= 0.25

@@ -1,6 +1,8 @@
 """WebAssembly (WASI 0.2 Component Model) sandbox policy, module configuration, and plugin host."""
 
+import math
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ __all__ = (
 )
 
 WASM_MAGIC_HEADER: bytes = b"\x00asm\x01\x00\x00\x00"
+_EPOCH_TICK_MS: int = 10
 _wasmtime = import_optional("wasmtime")
 
 
@@ -55,8 +58,15 @@ class WASMHttpResponse(msgspec.Struct, frozen=True, gc=False, array_like=True):
 class WASMSandboxPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Capability-based WASI 0.2 sandbox policy for untrusted Wasm plugins and agent tools.
 
-    ``epoch_timeout_ms`` is enforced via Wasmtime epoch interruption for compiled Wasmtime
-    guest modules and does not apply to Python host-export callables registered via ``exports``.
+    ``allow_network``, ``allowed_preopen_dirs``, and ``env_vars`` widen guest privilege. A module
+    registered with ``exports`` has no WASI sandbox, so it rejects all three. A Wasmtime guest
+    module accepts each one only when the installed runtime can enforce it.
+
+    ``max_fuel``, ``max_memory_bytes``, and ``epoch_timeout_ms`` bound resources and never grant
+    privilege. A Wasmtime guest module enforces ``epoch_timeout_ms`` through epoch interruption, so
+    a guest that runs past the budget traps. A Python callable registered through ``exports`` is
+    never interrupted: the deadline is checked when it returns, and an overrun raises
+    ``WASMExecutionError``.
     """
 
     max_memory_bytes: int = 64 * 1024 * 1024
@@ -108,6 +118,66 @@ class WASMModuleConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return raw
 
 
+class _EpochTicker:
+    """Advance one Wasmtime engine's epoch at a fixed tick while calls are in flight.
+
+    The ticker thread starts on the first in-flight call and exits on the first
+    tick that finds no call in flight, so idle modules hold no thread.
+    """
+
+    __slots__ = ("_active", "_engine", "_lock", "_name", "_thread")
+
+    def __init__(self, engine: Any, name: str) -> None:
+        """Bind the ticker to one engine.
+
+        Args:
+            engine: Wasmtime engine compiled with epoch interruption enabled.
+            name: Thread name, ``vertebra-wasm-epoch-<module name>``.
+        """
+        self._engine = engine
+        self._name = name
+        self._lock = threading.Lock()
+        self._active = 0
+        self._thread: threading.Thread | None = None
+
+    def acquire(self) -> None:
+        """Register an in-flight call and start the ticker thread if none is running."""
+        with self._lock:
+            if self._thread is None:
+                thread = threading.Thread(target=self._run, name=self._name, daemon=True)
+                thread.start()
+                self._thread = thread
+            self._active += 1
+
+    def release(self) -> None:
+        """Unregister an in-flight call."""
+        with self._lock:
+            self._active -= 1
+
+    @staticmethod
+    def deadline_ticks(epoch_timeout_ms: int) -> int:
+        """Return the epoch deadline that never traps before ``epoch_timeout_ms``.
+
+        Args:
+            epoch_timeout_ms: Per-call wall-clock budget in milliseconds.
+
+        Returns:
+            ``ceil(epoch_timeout_ms / _EPOCH_TICK_MS) + 1``.
+        """
+        return math.ceil(epoch_timeout_ms / _EPOCH_TICK_MS) + 1
+
+    def _run(self) -> None:
+        """Increment the engine epoch every tick until a tick finds no call in flight."""
+        tick_seconds = _EPOCH_TICK_MS / 1000
+        while True:
+            time.sleep(tick_seconds)
+            with self._lock:
+                if self._active == 0:
+                    self._thread = None
+                    return
+            self._engine.increment_epoch()
+
+
 class WASMPluginHost:
     """Host registry and sandboxed executor for WASI 0.2 WebAssembly guest modules."""
 
@@ -119,7 +189,7 @@ class WASMPluginHost:
             _validate_policy_support(self._default_policy, exports_mode=False)
         self._modules: dict[str, WASMModuleConfig] = {}
         self._host_exports: dict[tuple[str, str], Callable[..., Any]] = {}
-        self._compiled_modules: dict[str, tuple[Any, Any]] = {}
+        self._compiled_modules: dict[str, tuple[Any, Any, _EpochTicker | None]] = {}
 
     @property
     def registered_modules(self) -> tuple[str, ...]:
@@ -147,7 +217,7 @@ class WASMPluginHost:
         _validate_policy_support(config.policy, exports_mode=False)
         wt_cfg = _wasmtime.Config()
         wt_cfg.consume_fuel = True
-        if hasattr(wt_cfg, "epoch_interruption"):
+        if _has_runtime_attr(_wasmtime.Config, "epoch_interruption", instantiate_if_missing=True):
             wt_cfg.epoch_interruption = True
         engine = _wasmtime.Engine(wt_cfg)
         try:
@@ -155,8 +225,11 @@ class WASMPluginHost:
         except Exception as exc:
             msg = f"Failed to compile Wasm module {config.name!r}: {exc}"
             raise WASMExecutionError(msg) from exc
+        ticker = (
+            _EpochTicker(engine, f"vertebra-wasm-epoch-{config.name}") if hasattr(engine, "increment_epoch") else None
+        )
         self._modules[config.name] = config
-        self._compiled_modules[config.name] = (engine, module)
+        self._compiled_modules[config.name] = (engine, module, ticker)
 
     def get_module(self, name: str) -> WASMModuleConfig:
         """Retrieve a registered WASMModuleConfig by name."""
@@ -176,30 +249,25 @@ class WASMPluginHost:
         cfg = self.get_module(module_name)
         fn = self._host_exports.get((module_name, export_name))
         if fn is not None:
-            if fuel_cost > cfg.policy.max_fuel:
-                msg = f"Wasm module {module_name!r} exceeded max_fuel budget ({fuel_cost} > {cfg.policy.max_fuel})"
-                raise WASMExecutionError(msg)
-            return fn(*args)
+            return self._invoke_host_export(cfg.policy, module_name, export_name, fn, *args, fuel_cost=fuel_cost)
 
         compiled = self._compiled_modules.get(module_name)
         if compiled is None or _wasmtime is None:
             msg = f"Export {export_name!r} not found in Wasm module {module_name!r}"
             raise WASMExecutionError(msg)
 
-        engine, module = compiled
-        timer: threading.Timer | None = None
+        engine, module, ticker = compiled
         try:
             store = _wasmtime.Store(engine)
             store.set_fuel(cfg.policy.max_fuel)
             store.set_limits(memory_size=cfg.policy.max_memory_bytes)
-            if hasattr(store, "set_epoch_deadline") and hasattr(engine, "increment_epoch"):
-                store.set_epoch_deadline(1)
-                timer = threading.Timer(cfg.policy.epoch_timeout_ms / 1000.0, engine.increment_epoch)
-                timer.daemon = True
-                timer.start()
+            if ticker is not None and hasattr(store, "set_epoch_deadline"):
+                store.set_epoch_deadline(_EpochTicker.deadline_ticks(cfg.policy.epoch_timeout_ms))
+            else:
+                ticker = None
 
-            needs_wasi = bool(cfg.policy.allowed_preopen_dirs or cfg.policy.env_vars or cfg.policy.allow_network)
-            if needs_wasi:
+            linker = None
+            if cfg.policy.allowed_preopen_dirs or cfg.policy.env_vars or cfg.policy.allow_network:
                 wasi_cfg = _wasmtime.WasiConfig()
                 if hasattr(wasi_cfg, "inherit_network"):
                     wasi_cfg.inherit_network(cfg.policy.allow_network)
@@ -210,21 +278,68 @@ class WASMPluginHost:
                 store.set_wasi(wasi_cfg)
                 linker = _wasmtime.Linker(engine)
                 linker.define_wasi()
-                instance = linker.instantiate(store, module)
-            else:
-                instance = _wasmtime.Instance(store, module, [])
 
-            exports_map = instance.exports(store)
-            export_fn = self._resolve_export(exports_map, module_name, export_name)
-            return export_fn(store, *args)
+            if ticker is not None:
+                ticker.acquire()
+            try:
+                if linker is not None:
+                    instance = linker.instantiate(store, module)
+                else:
+                    instance = _wasmtime.Instance(store, module, [])
+                exports_map = instance.exports(store)
+                export_fn = self._resolve_export(exports_map, module_name, export_name)
+                return export_fn(store, *args)
+            finally:
+                if ticker is not None:
+                    ticker.release()
         except WASMExecutionError:
             raise
         except Exception as exc:
             msg = f"Wasm execution failed in {module_name!r}.{export_name!r}: {exc}"
             raise WASMExecutionError(msg) from exc
-        finally:
-            if timer is not None:
-                timer.cancel()
+
+    @staticmethod
+    def _invoke_host_export(
+        policy: WASMSandboxPolicy,
+        module_name: str,
+        export_name: str,
+        fn: Callable[..., Any],
+        *args: Any,
+        fuel_cost: int,
+    ) -> Any:
+        """Run a Python host-export callable under the module's fuel and deadline budget.
+
+        The callable is never interrupted. The deadline is checked when it returns,
+        which matches how Wasmtime handles time spent inside host functions.
+
+        Args:
+            policy: Sandbox policy of the registered module.
+            module_name: Registered module name, used in error messages.
+            export_name: Export name, used in error messages.
+            fn: Python callable registered through ``exports``.
+            *args: Positional arguments forwarded to ``fn``.
+            fuel_cost: Declared fuel cost of the call.
+
+        Returns:
+            The callable's return value.
+
+        Raises:
+            WASMExecutionError: If ``fuel_cost`` exceeds ``policy.max_fuel`` or the
+                call runs longer than ``policy.epoch_timeout_ms``.
+        """
+        if fuel_cost > policy.max_fuel:
+            msg = f"Wasm module {module_name!r} exceeded max_fuel budget ({fuel_cost} > {policy.max_fuel})"
+            raise WASMExecutionError(msg)
+        started_ns = time.monotonic_ns()
+        result = fn(*args)
+        elapsed_ns = time.monotonic_ns() - started_ns
+        if elapsed_ns > policy.epoch_timeout_ms * 1_000_000:
+            msg = (
+                f"Wasm module {module_name!r} export {export_name!r} exceeded epoch_timeout_ms "
+                f"({elapsed_ns / 1_000_000:.1f} ms > {policy.epoch_timeout_ms} ms)"
+            )
+            raise WASMExecutionError(msg)
+        return result
 
     @staticmethod
     def _resolve_export(exports_map: Any, module_name: str, export_name: str) -> Any:
@@ -253,10 +368,7 @@ class WASMPluginHost:
 
         fn = self._host_exports.get((module_name, export_name))
         if fn is not None:
-            if fuel_cost > cfg.policy.max_fuel:
-                msg = f"Wasm module {module_name!r} exceeded max_fuel budget ({fuel_cost} > {cfg.policy.max_fuel})"
-                raise WASMExecutionError(msg)
-            raw_out = fn(mv)
+            raw_out = self._invoke_host_export(cfg.policy, module_name, export_name, fn, mv, fuel_cost=fuel_cost)
             if isinstance(raw_out, bytes | bytearray | memoryview | str):
                 if isinstance(raw_out, str):
                     return decode_json(raw_out, type=return_type)
@@ -292,10 +404,7 @@ class WASMPluginHost:
 
         fn = self._host_exports.get((module_name, export_name))
         if fn is not None:
-            if fuel_cost > cfg.policy.max_fuel:
-                msg = f"Wasm module {module_name!r} exceeded max_fuel budget ({fuel_cost} > {cfg.policy.max_fuel})"
-                raise WASMExecutionError(msg)
-            raw_out = fn(mv)
+            raw_out = self._invoke_host_export(cfg.policy, module_name, export_name, fn, mv, fuel_cost=fuel_cost)
             if isinstance(raw_out, bytes | bytearray | memoryview):
                 plan = TypeCodecRegistry.compile(return_type)
                 return plan.decode_buffer(raw_out, format="msgpack")
@@ -354,9 +463,23 @@ def _has_runtime_attr(target: Any, attr: str, *, instantiate_if_missing: bool = 
 def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = False) -> None:
     """Fail closed with ImproperConfigurationError when the active runtime cannot enforce policy fields.
 
-    ``epoch_timeout_ms`` is enforced only for Wasmtime guest modules and does not apply to
-    Python host-export callables, so custom ``epoch_timeout_ms`` validation is skipped when
-    ``exports_mode=True``.
+    ``allow_network=True``, non-empty ``allowed_preopen_dirs``, and non-empty ``env_vars`` widen
+    guest privilege. ``exports_mode=True`` always rejects them because Python host-export callables
+    run outside any WASI sandbox. Wasmtime mode rejects each one unless the runtime exposes the
+    WASI hooks that enforce it.
+
+    ``epoch_timeout_ms`` is a resource bound. Exports mode accepts any positive value and enforces
+    it as a post-return deadline. Wasmtime mode rejects a non-default value unless the runtime
+    exposes ``Config.epoch_interruption``, ``Engine.increment_epoch``, and
+    ``Store.set_epoch_deadline``. ``max_fuel`` and ``max_memory_bytes`` are always applied and need
+    no check.
+
+    Args:
+        policy: Sandbox policy to validate.
+        exports_mode: Whether the module runs Python host-export callables instead of a Wasmtime guest.
+
+    Raises:
+        ImproperConfigurationError: If the active runtime cannot enforce a requested policy field.
     """
     wasi_cls = None if _wasmtime is None else getattr(_wasmtime, "WasiConfig", None)
     linker_cls = None if _wasmtime is None else getattr(_wasmtime, "Linker", None)
