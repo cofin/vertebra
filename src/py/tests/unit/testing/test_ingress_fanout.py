@@ -1,5 +1,6 @@
 """Verify room fan-out, lag, rechecks, expiry, and shutdown in the in-process ingress harness."""
 
+import asyncio
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -17,7 +18,7 @@ from vertebra.framework.realtime_auth import (
     WebViewOriginPolicy,
 )
 from vertebra.framework.security import Principal, SecurityContext
-from vertebra.testing._ingress import IngressRealtimeHarness
+from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeHarness
 from vertebra.testing._websocket import AsyncWebSocketTestSession, build_websocket_scope
 
 pytestmark = pytest.mark.anyio
@@ -98,7 +99,9 @@ async def _connect(mount: LiveStateTicketMount, harness: IngressRealtimeHarness)
         lifespan_state={},
         extensions=None,
     )
-    session = AsyncWebSocketTestSession(target, scope, cookie_jar={}, raise_server_exceptions=True)
+    session = AsyncWebSocketTestSession(
+        target, scope, cookie_jar={}, raise_server_exceptions=True, max_unread_frames=SOCKET_QUEUE_DEPTH
+    )
     await session.connect()
     return session
 
@@ -170,6 +173,47 @@ async def test_recheck_revocation_closes_1008() -> None:
 
     assert await _close_code(session) == 1008
     await harness.aclose()
+
+
+async def test_recheck_of_stalled_socket_closes_after_queued_frames() -> None:
+    """A recheck does not wait on a socket whose queue is full; the test reads the queued frames, then 1008."""
+    room = LiveStateRoom("team:document", Document())
+    policy = Policy(room)
+    harness, mount = _harness(Clock(), policy)
+    session = await _connect(mount, harness)
+    payloads = [index.to_bytes(2, "little") for index in range(100)]
+    for payload in payloads:
+        await mount.publish(room.channel, payload)
+        await asyncio.sleep(0)
+
+    policy.allowed = False
+    async with asyncio.timeout(1.0):
+        assert await harness.recheck() == 1
+
+    received: list[bytes] = []
+    with pytest.raises(WebSocketDisconnect) as closed:
+        while True:
+            received.append(await session.receive_bytes())
+    assert closed.value.code == 1008
+    assert received == payloads[: SOCKET_QUEUE_DEPTH + 1]
+    await harness.aclose()
+
+
+async def test_aclose_does_not_wait_on_stalled_socket() -> None:
+    """Shutdown returns while a socket's queue is full; the socket closes 1001 once the test reads."""
+    room = LiveStateRoom("team:document", Document())
+    harness, mount = _harness(Clock(), Policy(room))
+    session = await _connect(mount, harness)
+    for index in range(100):
+        await mount.publish(room.channel, index.to_bytes(2, "little"))
+        await asyncio.sleep(0)
+
+    async with asyncio.timeout(1.0):
+        await harness.aclose()
+
+    for _ in range(SOCKET_QUEUE_DEPTH + 1):
+        await session.receive_bytes()
+    assert await _close_code(session) == 1001
 
 
 async def test_session_expiry_while_open_closes_1008() -> None:

@@ -16,7 +16,7 @@ from vertebra.framework.realtime_auth import (
     WebViewOriginPolicy,
 )
 from vertebra.framework.security import Principal, SecurityContext
-from vertebra.testing._ingress import IngressRealtimeHarness
+from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeHarness
 from vertebra.testing._websocket import AsyncWebSocketTestSession, WebSocketDenialError, build_websocket_scope
 
 pytestmark = pytest.mark.anyio
@@ -114,7 +114,9 @@ async def _connect(
         lifespan_state={},
         extensions=extensions,
     )
-    session = AsyncWebSocketTestSession(target, scope, cookie_jar={}, raise_server_exceptions=True)
+    session = AsyncWebSocketTestSession(
+        target, scope, cookie_jar={}, raise_server_exceptions=True, max_unread_frames=SOCKET_QUEUE_DEPTH
+    )
     await session.connect()
     return session
 

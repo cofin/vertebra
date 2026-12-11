@@ -55,7 +55,7 @@ from vertebra.server._responses import (
 )
 from vertebra.server._rsgi._websocket import RsgiWebSocketApp
 from vertebra.server.worker import _build_exception_context
-from vertebra.testing._ingress import IngressRealtimeHarness
+from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeApp, IngressRealtimeHarness
 from vertebra.testing._mounts import (
     CompiledTestMount,
     MountLifespanManager,
@@ -2002,6 +2002,7 @@ class SyncTestClient(_BaseTestClient):
                 cookie_jar=self._cookies,
                 raise_server_exceptions=self._raise_server_exceptions,
                 handshake_timeout=handshake_timeout,
+                max_unread_frames=_max_unread_frames(target),
             )
             runner.run(async_session.connect())
             sync_session = SyncWebSocketTestSession(async_session, runner)
@@ -2307,6 +2308,7 @@ class AsyncTestClient(_BaseTestClient):
             cookie_jar=self._cookies,
             raise_server_exceptions=self._raise_server_exceptions,
             handshake_timeout=handshake_timeout,
+            max_unread_frames=_max_unread_frames(target),
         )
         await session.connect()
         caller_failed = False
@@ -2372,6 +2374,11 @@ type _HeadersInput = Mapping[str, str] | Sequence[tuple[str, str]] | None
 type _CookiesInput = Mapping[str, str] | None
 type _BodyContentInput = bytes | bytearray | memoryview | str | None
 type _FormDataInput = Mapping[str, Any] | bytes | bytearray | memoryview | str | None
+
+
+def _max_unread_frames(target: object) -> int | None:
+    """Bound unread frames for ingress LiveState sockets the way the ingress send queue does."""
+    return SOCKET_QUEUE_DEPTH if isinstance(target, IngressRealtimeApp) else None
 
 
 def _catchall_static_prefix_len(route: Route) -> int | None:

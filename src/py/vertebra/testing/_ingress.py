@@ -4,6 +4,11 @@
 ``LiveStateTicketMount`` of an app: it holds the ticket grants, admits upgrades with the ported
 admission rules, and drives each socket by sending the ingress realtime operations to a real
 ``RealtimeConnections``. ``IngressRealtimeApp`` is the ASGI target a test session connects to.
+
+Backpressure follows ``run_realtime_connection`` in ``realtime.rs``: a socket's sends wait once the
+test holds ``SOCKET_QUEUE_DEPTH`` frames unread, room publications then buffer behind it up to
+``ROOM_BROADCAST_CAPACITY``, and one more publication lags the socket, which closes ``1013`` after
+the test reads the queued frames.
 """
 
 import asyncio
@@ -38,13 +43,19 @@ from vertebra.testing._ingress_ops import (
     encode_recheck_op,
 )
 
-__all__ = ("IngressRealtimeApp", "IngressRealtimeHarness")
+__all__ = ("ROOM_BROADCAST_CAPACITY", "SOCKET_QUEUE_DEPTH", "IngressRealtimeApp", "IngressRealtimeHarness")
 
 type AsgiReceive = Callable[[], Awaitable[dict[str, Any]]]
 type AsgiSend = Callable[[dict[str, Any]], Awaitable[None]]
 
+SOCKET_QUEUE_DEPTH = 64
+"""Frames a socket holds unread by the test before its sends wait, as ``SOCKET_QUEUE_DEPTH`` in ``realtime.rs``."""
+
 ROOM_BROADCAST_CAPACITY = 1024
-"""Unread room publications a socket may hold before it lags and closes ``1013``."""
+"""Room publications buffered behind a full socket queue before the socket lags and closes ``1013``.
+
+Matches ``DEFAULT_BROADCAST_CAPACITY`` in ``pubsub.rs``.
+"""
 
 _PRIVATE_TOPIC_PREFIX = "\x00rt:"
 _HTTP_RESPONSE_EXTENSION = "websocket.http.response"
@@ -78,6 +89,7 @@ class _Connection:
         "path",
         "publications",
         "room_topic",
+        "settled",
         "wake",
     )
 
@@ -92,6 +104,8 @@ class _Connection:
         self.close_code: int | None = None
         self.wake = asyncio.Event()
         self.done = asyncio.Event()
+        self.settled = asyncio.Event()
+        """Set while a send waits on a full socket queue and once the socket has finished."""
 
 
 class IngressRealtimeHarness:
@@ -176,9 +190,9 @@ class IngressRealtimeHarness:
     def publish(self, topic: str, payload: bytes) -> None:
         """Queue ``payload`` for every open socket of the private room ``topic``.
 
-        A socket holding ``ROOM_BROADCAST_CAPACITY`` unread publications lags instead and closes
-        ``1013`` at its next turn. A call from another thread or event loop hands the delivery to
-        the harness loop with ``call_soon_threadsafe``.
+        A socket already buffering ``ROOM_BROADCAST_CAPACITY`` publications lags instead and closes
+        ``1013`` once its queue moves. A call from another thread or event loop hands the delivery
+        to the harness loop with ``call_soon_threadsafe``.
         """
         loop = self._loop
         if loop is None or _running_loop() is loop:
@@ -200,7 +214,8 @@ class IngressRealtimeHarness:
         """Send one recheck operation per open socket and close the ones it denies.
 
         A ``204`` keeps the socket, ``410`` closes it ``1012``, and any other status, or a session
-        already past its expiry, closes it ``1008``.
+        already past its expiry, closes it ``1008``. A socket whose queue is full closes after the
+        test reads its queued frames; the recheck does not wait for it.
 
         Returns:
             The number of sockets closed.
@@ -221,7 +236,10 @@ class IngressRealtimeHarness:
         return closed
 
     async def aclose(self) -> None:
-        """Close every open socket with ``1001``, then detach the mounts and restore their native sinks."""
+        """Close every open socket with ``1001``, then detach the mounts and restore their native sinks.
+
+        A socket whose queue is full closes after the test reads its queued frames; shutdown does not wait for it.
+        """
         for connection in list(self._live.values()):
             await self._close(connection, _CLOSE_GOING_AWAY)
         _release(self._mounts)
@@ -238,7 +256,7 @@ class IngressRealtimeHarness:
         if connection.close_code is None:
             connection.close_code = code
         connection.wake.set()
-        await connection.done.wait()
+        await connection.settled.wait()
 
 
 class IngressRealtimeApp:
@@ -285,13 +303,22 @@ class IngressRealtimeApp:
         await send({"type": "websocket.accept", "subprotocol": admission.selected})
         connection = _Connection(conn_id, self._path, accepted)
         harness._live[conn_id] = connection
+
+        async def write(message: dict[str, Any]) -> None:
+            connection.settled.set()
+            try:
+                await send(message)
+            finally:
+                connection.settled.clear()
+
         code = _CLOSE_ABNORMAL
         try:
-            code = await self._run(connection, accepted.sends, receive, send)
+            code = await self._run(connection, accepted.sends, receive, write)
         finally:
             del harness._live[conn_id]
             await harness._send_op(self._path, encode_close_op(conn_id, code))
             connection.done.set()
+            connection.settled.set()
 
     async def _open(self, conn_id: int, admission: Admission, scope: dict[str, Any]) -> _OpenAccept | int:
         harness = self._harness

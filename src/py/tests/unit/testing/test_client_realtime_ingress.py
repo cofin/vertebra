@@ -22,7 +22,7 @@ from vertebra.framework.realtime_auth import (
 )
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.testing import AsyncTestClient, SyncTestClient, WebSocketDenialError
-from vertebra.testing._ingress import IngressRealtimeHarness
+from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeHarness
 
 ORIGIN = "https://app.test"
 TICKET_HEADERS = {"Origin": ORIGIN, "Authorization": "Bearer verified"}
@@ -279,3 +279,54 @@ def test_ingress_mode_root_mount_keeps_asgi_path() -> None:
             assert mount._ingress_prefix is None
             ws.send_bytes(_sync_request())
             assert StateDeltaFrame.decode(ws.receive_bytes()).opcode == StateOpcode.SYNC_RESPONSE
+
+
+async def _async_ticket(client: AsyncTestClient) -> str:
+    response = await client.post("/_live/ticket", headers=TICKET_HEADERS, json={"topic": "document"})
+    assert response.status_code == 200
+    ticket: str = response.json()["ticket"]
+    return ticket
+
+
+@pytest.mark.anyio
+async def test_stalled_reader_lags_behind_room_and_closes_1013() -> None:
+    """A test that stops reading fills the socket queue, falls behind the room, and gets the queued frames then 1013."""
+    policy = Policy()
+    app, mount = _app(policy)
+    payloads = [index.to_bytes(2, "little") for index in range(3000)]
+    received: list[bytes] = []
+    async with AsyncTestClient(app, base_url="https://testserver", realtime_transport="ingress") as client:
+        ticket = await _async_ticket(client)
+        async with client.websocket_connect(
+            "/_live/document", subprotocols=_offer(ticket), headers={"Origin": ORIGIN}
+        ) as ws:
+            for payload in payloads:
+                await mount.publish(policy.room.channel, payload)
+                await asyncio.sleep(0)
+            with pytest.raises(WebSocketDisconnect) as closed:
+                while True:
+                    received.append(await ws.receive_bytes(timeout=1.0))
+    assert closed.value.code == 1013
+    assert received == payloads[: SOCKET_QUEUE_DEPTH + 1]
+
+
+@pytest.mark.anyio
+async def test_reading_socket_keeps_up_with_room() -> None:
+    """A test that keeps reading receives every room publication in order without lagging."""
+    policy = Policy()
+    app, mount = _app(policy)
+    payloads = [index.to_bytes(2, "little") for index in range(3000)]
+    async with AsyncTestClient(app, base_url="https://testserver", realtime_transport="ingress") as client:
+        ticket = await _async_ticket(client)
+        async with client.websocket_connect(
+            "/_live/document", subprotocols=_offer(ticket), headers={"Origin": ORIGIN}
+        ) as ws:
+
+            async def read_all() -> list[bytes]:
+                return [await ws.receive_bytes(timeout=1.0) for _ in payloads]
+
+            reader = asyncio.ensure_future(read_all())
+            for payload in payloads:
+                await mount.publish(policy.room.channel, payload)
+                await asyncio.sleep(0)
+            assert await reader == payloads
