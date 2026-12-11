@@ -61,6 +61,7 @@ from vertebra.framework.di import (
 from vertebra.framework.params import LayerParameters, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security import Principal, SecurityContext
+from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY
 from vertebra.framework.security._principal import AuthorizationSnapshot
 from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization, WebSocketSecurityConfig
@@ -1571,6 +1572,8 @@ class Vertebra:
             }
             merged_guards = (*self._guards, *layers.guards)
             merged_opt: dict[str, Any] = {**self._opt, **layers.opt}
+            if RUNTIME_PLAN_OPT_KEY in bound_route.opt:
+                merged_opt[RUNTIME_PLAN_OPT_KEY] = bound_route.opt[RUNTIME_PLAN_OPT_KEY]
             merged_params = layers.parameters.over(self._parameters)
             merged_encoders: dict[Any, Callable[[Any], Any]] = {**self._type_encoders, **layers.type_encoders}
             updated_route = msgspec.structs.replace(

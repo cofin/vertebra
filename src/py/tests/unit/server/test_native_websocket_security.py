@@ -10,6 +10,7 @@ import pytest
 from tests.unit.server._server_doubles import AsgiWebSocketPeer
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import PermissionDeniedException
+from vertebra.framework._plugins import InitPlugin
 from vertebra.framework._websocket import WebSocket
 from vertebra.framework.security import Principal, SecurityContext, requires_capability, requires_role
 from vertebra.framework.security._config import SecurityConfig
@@ -425,3 +426,32 @@ async def test_plugin_without_auth_source_keeps_the_handshake_context(narrowing:
     assert peer.sent[0]["type"] == "websocket.http.response.start"
     assert peer.sent[0]["status"] == 403
 
+
+class _GuardAdder(InitPlugin):
+    def on_app_init(self, app_config: Any) -> Any:
+        app_config.guards.append(lambda: True)
+        return app_config
+
+
+async def test_plugin_registered_after_routes_keeps_the_security_plan() -> None:
+    def identity_resolver(principal: Principal[Any]) -> Principal[Any] | None:
+        return None
+
+    config = _config()
+    app = _secured_app(config, plugins=[_resolver_plugin(identity_resolver=identity_resolver)])
+    fingerprint = _fingerprint(app)
+    app.register(_GuardAdder())
+
+    resolved = await _connect(
+        app, query=f"connect_token={await _issue(config, policy_fingerprint=fingerprint)}".encode()
+    )
+    unbound = await _connect(app, query=f"connect_token={await _issue(config)}".encode())
+
+    assert _fingerprint(app) == fingerprint
+    assert resolved.sent[1] == {
+        "type": "websocket.close",
+        "code": 4403,
+        "reason": "Authentication identity could not be resolved",
+    }
+    assert unbound.sent[1]["code"] == 4403
+    assert unbound.sent[1]["reason"] != "Authentication identity could not be resolved"

@@ -719,13 +719,27 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         raw_plan = route.opt.get(RUNTIME_PLAN_OPT_KEY)
         return raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None
 
+    def runtime_plan(self, app: Vertebra, route_handler_id: int) -> SecurityRuntimePlan | None:
+        """Return the security plan this plugin compiled for a route.
+
+        Args:
+            app: Application that registered the route.
+            route_handler_id: Handler ID of the route.
+
+        Returns:
+            The compiled plan, or ``None`` when the plugin has not seen the route.
+        """
+        route = self._route_for(app, route_handler_id)
+        raw_plan = route.opt.get(RUNTIME_PLAN_OPT_KEY) if route is not None else None
+        return raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None
+
     def _route_for_request(self, request: Request) -> Route | None:
-        req_app = getattr(request, "app", None)
-        if req_app is not None:
-            app_routes = self._routes_by_app.get(id(req_app))
-            if app_routes is not None:
-                return app_routes.get(request.handler_id)
-        return self._routes_by_handler_id.get(request.handler_id)
+        return self._route_for(getattr(request, "app", None), request.handler_id)
+
+    def _route_for(self, app: Vertebra | None, route_handler_id: int) -> Route | None:
+        app_routes = self._routes_by_app.get(id(app)) if app is not None else None
+        route = app_routes.get(route_handler_id) if app_routes is not None else None
+        return route if route is not None else self._routes_by_handler_id.get(route_handler_id)
 
     def _compile_alternatives(
         self,

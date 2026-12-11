@@ -29,7 +29,7 @@ from vertebra.framework.middleware._builtin import (
     _parse_trusted_networks,
     _split_host_and_port,
 )
-from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
+from vertebra.framework.security._policy import SecurityRuntimePlan
 from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY, SecurityPlugin
 from vertebra.framework.security.websocket import (
     extract_websocket_handshake,
@@ -81,7 +81,9 @@ class NativeWebSocketMatch(msgspec.Struct, frozen=True, gc=False):
     full_path: str
     """Route template with the mount prefix, the route name connect tokens are bound to."""
     security_plugin: SecurityPlugin | None = None
-    """SecurityPlugin whose policy covers the route, if any."""
+    """SecurityPlugin installed on the owning application, if any."""
+    security_plan: SecurityRuntimePlan | None = None
+    """Security plan the plugin compiled for the route; its fingerprint binds connect tokens."""
     trusted_proxies: tuple[_IpNetwork, ...] | None = None
     """Networks whose forwarded proto and host headers the Origin check honours; ``None`` without proxy config."""
 
@@ -143,7 +145,8 @@ class NativeWebSocketRouter:
                     if full_path == prefix or full_path.startswith(f"{prefix}/"):
                         msg = f"WebSocket route {full_path!r} is under the LiveState prefix {prefix!r}"
                         raise ImproperConfigurationError(msg)
-                wrapper = owner.websocket_handlers[handler_id(WEBSOCKET_METHOD, route.path)]
+                route_id = handler_id(WEBSOCKET_METHOD, route.path)
+                wrapper = owner.websocket_handlers[route_id]
                 try:
                     spec = compile_handler_spec(wrapper)
                 except Exception as exc:
@@ -151,12 +154,9 @@ class NativeWebSocketRouter:
                     raise ImproperConfigurationError(msg) from exc
                 bound_route = cast("Route", cast("Any", wrapper).__vertebra_bound_route__)
                 segments = tuple(_parse_full_segments(root_path, bound_route))
-                plugin = (
-                    next((p for p in owner.plugins if isinstance(p, SecurityPlugin)), None)
-                    if RUNTIME_PLAN_OPT_KEY in bound_route.opt
-                    else None
-                )
-                entries.append(_RouteEntry(segments, bound_route, owner, spec, root_path, full_path, plugin))
+                plugin = next((p for p in owner.plugins if isinstance(p, SecurityPlugin)), None)
+                plan = plugin.runtime_plan(owner, route_id) if plugin is not None else None
+                entries.append(_RouteEntry(segments, bound_route, owner, spec, root_path, full_path, plugin, plan))
         entries.sort(key=lambda entry: (-entry.static_count, -len(entry.segments)))
         proxy_config = app.proxy_headers_config
         trusted = _parse_trusted_networks(proxy_config.trusted_hosts) if proxy_config is not None else None
@@ -192,6 +192,7 @@ class NativeWebSocketRouter:
                 raw_path_params=raw,
                 full_path=entry.full_path,
                 security_plugin=entry.security_plugin,
+                security_plan=entry.security_plan,
                 trusted_proxies=self._trusted_proxies,
             )
         return None
@@ -302,13 +303,13 @@ class NativeWebSocketApp:
                 return True
             await self._deny(scope, send, _STATUS_FORBIDDEN, None, _CLOSE_FORBIDDEN)
             return False
-        plan = route.opt.get(RUNTIME_PLAN_OPT_KEY)
+        plan = self._match.security_plan
         handshake = await extract_websocket_handshake(
             scope.get("headers") or (),
             bytes(scope.get("query_string") or b""),
             security,
             route_name=self._match.full_path,
-            policy_fingerprint=plan.policy_fingerprint if isinstance(plan, SecurityRuntimePlan) else None,
+            policy_fingerprint=plan.policy_fingerprint if plan is not None else None,
         )
         authorization = handshake.authorization
         if not handshake.authorized or authorization is None:
@@ -356,7 +357,17 @@ class NativeWebSocketApp:
 class _RouteEntry:
     """One compiled route with its full-path segments."""
 
-    __slots__ = ("app", "full_path", "root_path", "route", "security_plugin", "segments", "spec", "static_count")
+    __slots__ = (
+        "app",
+        "full_path",
+        "root_path",
+        "route",
+        "security_plan",
+        "security_plugin",
+        "segments",
+        "spec",
+        "static_count",
+    )
 
     def __init__(
         self,
@@ -367,9 +378,11 @@ class _RouteEntry:
         root_path: str,
         full_path: str,
         security_plugin: SecurityPlugin | None,
+        security_plan: SecurityRuntimePlan | None,
     ) -> None:
         self.full_path = full_path
         self.security_plugin = security_plugin
+        self.security_plan = security_plan
         self.segments = segments
         self.route = route
         self.app = app
