@@ -3,7 +3,7 @@ type: Task
 id: "native-websocket-routes:ch01:t10"
 chapter_id: ch01-native-routes
 title: Bridge resolves native routes first
-description: Give AsgiWebSocketRegistry an optional NativeWebSocketRouter, resolve native matches before mounts and the WSGI block, and drain native sessions with close_all.
+description: Give AsgiWebSocketRegistry an optional WebSocketRouter, resolve native matches before mounts and the WSGI block, and drain native sessions with close_all.
 status: draft
 state: completed
 priority: P1
@@ -13,7 +13,7 @@ depends_on: ["native-websocket-routes:ch01:t09"]
 read_set:
   - .agents/bundles/specs/native-websocket-routes/chapters/ch01-native-routes/spec.md
   - src/py/vertebra/server/_asgi/_ws_bridge.py
-  - src/py/vertebra/server/_native_websocket.py
+  - src/py/vertebra/server/_websocket_routes.py
   - src/py/tests/unit/server/test_websocket_asgi.py
 files:
   - src/py/vertebra/server/_asgi/_ws_bridge.py
@@ -43,13 +43,13 @@ Teach the bridge to serve native routes [^ws-bridge]. Building the router at wor
 ## Bounded Read Manifest
 
 - `_ws_bridge.py`: `AsgiWebSocketRegistry.__init__`, `_resolve_target`, `_handle_open`, `close_all`.
-- `_native_websocket.py`: `NativeWebSocketRouter.match`, `NativeWebSocketApp`.
+- `_websocket_routes.py`: `WebSocketRouter.match`, `WebSocketRouteApp`.
 - `test_websocket_asgi.py`: `test_ws_bridge_scope_chunking_mount_routing_and_shutdown` and its submit-callback fakes.
 
 ## Contracts & Edge Cases
 
-- `AsgiWebSocketRegistry.__init__` gains `native_router: NativeWebSocketRouter | None = None`.
-- `_resolve_target` calls `native_router.match(decoded_path)` first. A match returns `AsgiWebSocketTarget(app=NativeWebSocketApp(match), root_path=match.root_path)` with the stripped path. Otherwise the mount logic, including the WSGI block, runs unchanged.
+- `AsgiWebSocketRegistry.__init__` gains `websocket_router: WebSocketRouter | None = None`.
+- `_resolve_target` calls `websocket_router.match(decoded_path)` first. A match returns `AsgiWebSocketTarget(app=WebSocketRouteApp(match), root_path=match.root_path)` with the stripped path. Otherwise the mount logic, including the WSGI block, runs unchanged.
 - Native sessions join `_sessions`, so `close_all(1001)` drains them.
 
 ## Test Matrix
@@ -76,7 +76,7 @@ uv run --no-sync pytest src/py/tests/unit/server/test_websocket_asgi.py -q --tb=
 ## Acceptance Criteria
 
 - Matrix tests pass, and existing bridge tests pass.
-- With `native_router=None`, behaviour is unchanged.
+- With `websocket_router=None`, behaviour is unchanged.
 
 ## Notes & Discoveries
 

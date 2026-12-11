@@ -3,7 +3,7 @@ type: Task
 id: "native-websocket-routes:ch01:t11"
 chapter_id: ch01-native-routes
 title: Worker builds the router at startup
-description: Build NativeWebSocketRouter once at worker startup, pass it to the bridge, raise WorkerStartupError with a websocket phase and lifespan unwind on conflicts, and probe nested Vertebra mounts through the Worker.
+description: Build WebSocketRouter once at worker startup, pass it to the bridge, raise WorkerStartupError with a websocket phase and lifespan unwind on conflicts, and probe nested Vertebra mounts through the Worker.
 status: draft
 state: completed
 priority: P1
@@ -18,9 +18,9 @@ read_set:
 files:
   - src/py/vertebra/server/worker.py
   - src/py/vertebra/server/_mounts.py
-  - src/py/tests/unit/server/test_worker_native_websocket.py
+  - src/py/tests/unit/server/test_worker_websocket_routes.py
 tests:
-  - src/py/tests/unit/server/test_worker_native_websocket.py
+  - src/py/tests/unit/server/test_worker_websocket_routes.py
 estimated_loc: 170
 plan_revision: 3
 plan_commit: fca54f3a7
@@ -53,7 +53,7 @@ Meet R9's startup half and the server side of R7 [^worker]. Reserved-ID batch fi
 ## Symbol & Signature Contracts
 
 - `_mounts.py` widens `phase` to `Literal["import", "lifespan", "rsgi_init", "websocket"]`. The docstring adds native WebSocket route setup.
-- `Worker._build_asgi_websocket_registry` builds `NativeWebSocketRouter.from_app(self._app_obj)` when `_app_obj` is a `Vertebra`. It passes `None` when the router is empty or the app is not a `Vertebra`.
+- `Worker._build_asgi_websocket_registry` builds `WebSocketRouter.from_app(self._app_obj)` when `_app_obj` is a `Vertebra`. It passes `None` when the router is empty or the app is not a `Vertebra`.
 - The router is built after app lifespans start. `ImproperConfigurationError` from `from_app` becomes `WorkerStartupError("/", "websocket")` after the entered lifespans unwind, the path that lifespan errors take.
 - Native sessions run on `loop_pool.primary_loop`, like every bridge session.
 
@@ -61,7 +61,7 @@ Meet R9's startup half and the server side of R7 [^worker]. Reserved-ID batch fi
 
 | Case | Result |
 | --- | --- |
-| App without servable WebSocket routes | Registry built with `native_router=None` |
+| App without servable WebSocket routes | Registry built with `websocket_router=None` |
 | Native route and an ASGI mount at `/` | Native route serves `/ws` through `Worker` |
 | Native route conflicts with an ingress LiveState prefix | `WorkerStartupError` with `phase == "websocket"`; lifespan shutdown hooks ran |
 | Handler fails to compile | Same |
@@ -74,17 +74,17 @@ Construct a real `Worker` for a real app, as `test_worker.py` does, and feed `_h
 | Test | Asserts |
 | --- | --- |
 | `test_worker_serves_native_route_over_asgi_mount` | Native handler answers |
-| `test_worker_without_native_routes_passes_no_router` | `native_router is None` on the registry |
+| `test_worker_without_native_routes_passes_no_router` | `websocket_router is None` on the registry |
 | `test_router_conflict_fails_startup_and_unwinds_lifespan` | `WorkerStartupError.phase == "websocket"`; shutdown hook ran |
 | `test_nested_vertebra_mount_probe` | Nested `/api/chat` served with `root_path == "/api"` |
 
 ## Verification
 
 ```bash
-uv run --no-sync ruff check src/py/vertebra/server/worker.py src/py/vertebra/server/_mounts.py src/py/tests/unit/server/test_worker_native_websocket.py
-uv run --no-sync ruff format --check src/py/vertebra/server/worker.py src/py/vertebra/server/_mounts.py src/py/tests/unit/server/test_worker_native_websocket.py
+uv run --no-sync ruff check src/py/vertebra/server/worker.py src/py/vertebra/server/_mounts.py src/py/tests/unit/server/test_worker_websocket_routes.py
+uv run --no-sync ruff format --check src/py/vertebra/server/worker.py src/py/vertebra/server/_mounts.py src/py/tests/unit/server/test_worker_websocket_routes.py
 uv run --no-sync mypy src/py/vertebra/server/worker.py src/py/vertebra/server/_mounts.py
-uv run --no-sync pytest src/py/tests/unit/server/test_worker_native_websocket.py src/py/tests/unit/server/test_worker.py src/py/tests/unit/server/test_websocket_asgi.py -q --tb=short
+uv run --no-sync pytest src/py/tests/unit/server/test_worker_websocket_routes.py src/py/tests/unit/server/test_worker.py src/py/tests/unit/server/test_websocket_asgi.py -q --tb=short
 ```
 
 ## Acceptance Criteria

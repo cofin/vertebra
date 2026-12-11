@@ -53,7 +53,7 @@ Keep the OKF chapters current, in present tense, with sources for every new clai
 
 - `routing-and-app.md` [^routing-knowledge]: WebSocket routes live in `websocket_routes`; legacy `WS` normalizes; servable means async with a parameter annotated with Vertebra's `WebSocket`; seed types with app-registry providers and `TypeDependency` for providers; `receive_route` gives `SecurityPlugin` its plan.
 - `asgi-and-wsgi-runners.md` [^runners-knowledge]: replace "Native routes are never WebSocket targets, and a path whose longest covering mount is WSGI is rejected with `404` instead of reaching a shorter mount." with "Native WebSocket routes match first; otherwise the longest covering mount serves, and a path whose longest covering mount is WSGI is rejected with `404` instead of reaching a shorter mount."
-- `worker-and-protocols.md` [^protocols-knowledge]: add `NativeWebSocketRouter` and `NativeWebSocketApp` to the adapter table; startup compilation and `WorkerStartupError`; primary-loop sessions; one-request batches for reserved IDs and the defensive filter.
+- `worker-and-protocols.md` [^protocols-knowledge]: add `WebSocketRouter` and `WebSocketRouteApp` to the adapter table; startup compilation and `WorkerStartupError`; primary-loop sessions; one-request batches for reserved IDs and the defensive filter.
 - Truth blocks stay at 40 lines or fewer.
 
 ## Test Matrix

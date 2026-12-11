@@ -80,7 +80,7 @@ Write the user-facing guide for ch01 [^routing-guide] [^testing-guide]. Public d
 
 ```bash
 uv run --no-sync python -m tools.docs.scan_public_docstrings --check-leaks
-uv run --no-sync pytest src/py/tests/unit/testing/test_client_native_websocket.py -q --tb=short
+uv run --no-sync pytest src/py/tests/unit/testing/test_client_websocket_routes.py -q --tb=short
 ```
 
 Run each new snippet once by piping it to `uv run --no-sync python -`.

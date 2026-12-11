@@ -3,7 +3,7 @@ type: Task
 id: "native-websocket-routes:ch01:t13"
 chapter_id: ch01-native-routes
 title: Test client reaches native routes
-description: Build NativeWebSocketRouter at test-client entry and call its match before resolve_websocket_mount in websocket_connect, the same order the worker uses, driving matches through NativeWebSocketApp.
+description: Build WebSocketRouter at test-client entry and call its match before resolve_websocket_mount in websocket_connect, the same order the worker uses, driving matches through WebSocketRouteApp.
 status: draft
 state: completed
 priority: P1
@@ -14,14 +14,14 @@ read_set:
   - .agents/bundles/specs/native-websocket-routes/spec.md
   - src/py/vertebra/testing/_client.py
   - src/py/vertebra/testing/_websocket.py
-  - src/py/vertebra/server/_native_websocket.py
+  - src/py/vertebra/server/_websocket_routes.py
 files:
   - src/py/vertebra/testing/_client.py
-  - src/py/tests/unit/testing/test_client_native_websocket.py
+  - src/py/tests/unit/testing/test_client_websocket_routes.py
   - src/py/tests/unit/testing/test_client_proxy_headers.py
   - docs/usage/testing.md
 tests:
-  - src/py/tests/unit/testing/test_client_native_websocket.py
+  - src/py/tests/unit/testing/test_client_websocket_routes.py
   - src/py/tests/unit/testing/test_client_proxy_headers.py
 estimated_loc: 190
 plan_revision: 3
@@ -53,9 +53,9 @@ Meet R10 [^test-client]. The production router and adapter do the work. The clie
 
 ## Contracts & Edge Cases
 
-- Client entry builds `NativeWebSocketRouter.from_app(app)` for `Vertebra` apps after lifespans start. `ImproperConfigurationError` propagates from `__enter__`/`__aenter__` after the started lifespans unwind.
+- Client entry builds `WebSocketRouter.from_app(app)` for `Vertebra` apps after lifespans start. `ImproperConfigurationError` propagates from `__enter__`/`__aenter__` after the started lifespans unwind.
 - `_refresh_tables_if_changed` rebuilds the router when `len(app.websocket_routes)` changes.
-- `_prepare_websocket_target` calls `router.match(path)` first. A match builds the scope with the match's stripped path and root path and returns `NativeWebSocketApp(match)`. No match falls through to `resolve_websocket_mount` unchanged.
+- `_prepare_websocket_target` calls `router.match(path)` first. A match builds the scope with the match's stripped path and root path and returns `WebSocketRouteApp(match)`. No match falls through to `resolve_websocket_mount` unchanged.
 - `raise_server_exceptions=True` re-raises an unexpected handler exception from the session. With `False`, the session reports HTTP 500 before accept or close `1011` after, matching the bridge.
 - A native `GET` route at a path never claims a WebSocket; the existing test stays green.
 
@@ -63,8 +63,8 @@ Meet R10 [^test-client]. The production router and adapter do the work. The clie
 
 | Test | Client | Asserts |
 | --- | --- | --- |
-| `test_native_websocket_echo_with_path_param_and_di` | Sync | JSON echo carries `room_id` and the provider value |
-| `test_async_native_websocket_echo` | Async | Same, awaited |
+| `test_websocket_routes_echo_with_path_param_and_di` | Sync | JSON echo carries `room_id` and the provider value |
+| `test_async_websocket_routes_echo` | Async | Same, awaited |
 | `test_native_route_beats_asgi_mount_at_same_path` | Sync | Native handler answers; mount still serves HTTP |
 | `test_nested_vertebra_native_route` | Sync | `/api/chat` with `root_path == "/api"` |
 | `test_guard_denial_http_and_close_code` | Sync | `WebSocketDenialError(403)`; with `extensions={}` close `4403` |
@@ -75,10 +75,10 @@ Meet R10 [^test-client]. The production router and adapter do the work. The clie
 ## Verification
 
 ```bash
-uv run --no-sync ruff check src/py/vertebra/testing/_client.py src/py/tests/unit/testing/test_client_native_websocket.py
-uv run --no-sync ruff format --check src/py/vertebra/testing/_client.py src/py/tests/unit/testing/test_client_native_websocket.py
+uv run --no-sync ruff check src/py/vertebra/testing/_client.py src/py/tests/unit/testing/test_client_websocket_routes.py
+uv run --no-sync ruff format --check src/py/vertebra/testing/_client.py src/py/tests/unit/testing/test_client_websocket_routes.py
 uv run --no-sync mypy src/py/vertebra/testing/_client.py
-uv run --no-sync pytest src/py/tests/unit/testing/test_client_native_websocket.py src/py/tests/unit/testing/test_client.py -q --tb=short
+uv run --no-sync pytest src/py/tests/unit/testing/test_client_websocket_routes.py src/py/tests/unit/testing/test_client.py -q --tb=short
 ```
 
 ## Acceptance Criteria

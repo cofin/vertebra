@@ -32,7 +32,7 @@ claimed_at: null
 commit: b6df8b32c
 last_verified_at: "2026-12-11T15:00:00Z"
 last_verified_commit: 86f7cd8be
-verification_evidence: "test_native_websocket_security.py and framework/security 697 passed; ruff, mypy, pyright clean"
+verification_evidence: "test_websocket_route_security.py and framework/security 697 passed; ruff, mypy, pyright clean"
 sources:
   - id: args
     resource: repo:src/py/vertebra/server/_args.py

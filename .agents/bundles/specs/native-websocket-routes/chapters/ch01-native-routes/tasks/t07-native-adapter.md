@@ -3,7 +3,7 @@ type: Task
 id: "native-websocket-routes:ch01:t07"
 chapter_id: ch01-native-routes
 title: Native adapter and close mapping
-description: Add NativeWebSocketApp, an ASGI WebSocket callable that builds the handshake Request, stores the WebSocket in request.state, runs the precompiled invoker with guards and DI, and maps outcomes to HTTP denials or close codes.
+description: Add WebSocketRouteApp, an ASGI WebSocket callable that builds the handshake Request, stores the WebSocket in request.state, runs the precompiled invoker with guards and DI, and maps outcomes to HTTP denials or close codes.
 status: draft
 state: completed
 priority: P1
@@ -12,15 +12,15 @@ worksheet_format: full
 depends_on: ["native-websocket-routes:ch01:t06"]
 read_set:
   - .agents/bundles/specs/native-websocket-routes/spec.md
-  - src/py/vertebra/server/_native_websocket.py
+  - src/py/vertebra/server/_websocket_routes.py
   - src/py/vertebra/server/_rsgi/_websocket.py
   - src/py/vertebra/framework/_websocket.py
   - src/py/vertebra/server/_handler_spec.py
 files:
-  - src/py/vertebra/server/_native_websocket.py
-  - src/py/tests/unit/server/test_native_websocket_app.py
+  - src/py/vertebra/server/_websocket_routes.py
+  - src/py/tests/unit/server/test_websocket_route_app.py
 tests:
-  - src/py/tests/unit/server/test_native_websocket_app.py
+  - src/py/tests/unit/server/test_websocket_route_app.py
 estimated_loc: 230
 plan_revision: 3
 plan_commit: fca54f3a7
@@ -42,11 +42,11 @@ tags: [websocket, server, adapter]
 
 ## Objective & Scope Boundary
 
-Add `NativeWebSocketApp` (chapter section 2.2) in the RSGI adapter pattern [^rsgi-ws]. Origin checks are t08 and connect tokens are t09; this task leaves a hook point before the invoker for both.
+Add `WebSocketRouteApp` (chapter section 2.2) in the RSGI adapter pattern [^rsgi-ws]. Origin checks are t08 and connect tokens are t09; this task leaves a hook point before the invoker for both.
 
 ## Bounded Read Manifest
 
-- `_native_websocket.py`: router and match (t06).
+- `_websocket_routes.py`: router and match (t06).
 - `_rsgi/_websocket.py`: `RsgiWebSocketApp.__call__` connect, abort, and finish handling.
 - `framework/_websocket.py`: `WebSocket`, `WEBSOCKET_STATE_KEY`.
 - `_handler_spec.py`: `HandlerSpec.invoker`, `is_async` [^handler-spec].
@@ -80,7 +80,7 @@ Add `NativeWebSocketApp` (chapter section 2.2) in the RSGI adapter pattern [^rsg
 
 ## Public-Seam Test Blueprint
 
-Drive `NativeWebSocketApp` with queue-backed ASGI callables and real apps and routers.
+Drive `WebSocketRouteApp` with queue-backed ASGI callables and real apps and routers.
 
 | Test | Asserts |
 | --- | --- |
@@ -96,10 +96,10 @@ Drive `NativeWebSocketApp` with queue-backed ASGI callables and real apps and ro
 ## Verification
 
 ```bash
-uv run --no-sync ruff check src/py/vertebra/server/_native_websocket.py src/py/tests/unit/server/test_native_websocket_app.py
-uv run --no-sync ruff format --check src/py/vertebra/server/_native_websocket.py src/py/tests/unit/server/test_native_websocket_app.py
-uv run --no-sync mypy src/py/vertebra/server/_native_websocket.py
-uv run --no-sync pytest src/py/tests/unit/server/test_native_websocket_app.py src/py/tests/unit/server/test_native_websocket_router.py -q --tb=short
+uv run --no-sync ruff check src/py/vertebra/server/_websocket_routes.py src/py/tests/unit/server/test_websocket_route_app.py
+uv run --no-sync ruff format --check src/py/vertebra/server/_websocket_routes.py src/py/tests/unit/server/test_websocket_route_app.py
+uv run --no-sync mypy src/py/vertebra/server/_websocket_routes.py
+uv run --no-sync pytest src/py/tests/unit/server/test_websocket_route_app.py src/py/tests/unit/server/test_websocket_router.py -q --tb=short
 ```
 
 ## Acceptance Criteria

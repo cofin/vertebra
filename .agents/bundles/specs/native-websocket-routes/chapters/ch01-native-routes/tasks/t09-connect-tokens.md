@@ -12,18 +12,18 @@ worksheet_format: full
 depends_on: ["native-websocket-routes:ch01:t08"]
 read_set:
   - .agents/bundles/specs/native-websocket-routes/spec.md
-  - src/py/vertebra/server/_native_websocket.py
+  - src/py/vertebra/server/_websocket_routes.py
   - src/py/vertebra/framework/security/websocket.py
   - src/py/vertebra/framework/security/_principal.py
   - src/py/vertebra/framework/security/plugin.py
   - src/py/vertebra/server/_asgi/_ws_bridge.py
 files:
-  - src/py/vertebra/server/_native_websocket.py
+  - src/py/vertebra/server/_websocket_routes.py
   - src/py/vertebra/framework/security/websocket.py
   - src/py/vertebra/framework/security/plugin.py
-  - src/py/tests/unit/server/test_native_websocket_security.py
+  - src/py/tests/unit/server/test_websocket_route_security.py
 tests:
-  - src/py/tests/unit/server/test_native_websocket_security.py
+  - src/py/tests/unit/server/test_websocket_route_security.py
 estimated_loc: 300
 plan_revision: 3
 plan_commit: fca54f3a7
@@ -32,7 +32,7 @@ claimed_at: null
 commit: 8589acb8c
 last_verified_at: "2026-12-11T15:00:00Z"
 last_verified_commit: 86f7cd8be
-verification_evidence: "test_native_websocket_security.py 26 passed; framework/security plus native WebSocket suites 697 passed; ruff, mypy, pyright clean"
+verification_evidence: "test_websocket_route_security.py 26 passed; framework/security plus native WebSocket suites 697 passed; ruff, mypy, pyright clean"
 sources:
   - id: ws-security
     resource: repo:src/py/vertebra/framework/security/websocket.py::extract_websocket_handshake
@@ -55,7 +55,7 @@ Meet R5 and the end-to-end half of R6. This task makes no `SecurityPlugin` edit:
 
 ## Bounded Read Manifest
 
-- `_native_websocket.py`: `_admit`, `_deny` (t07, t08).
+- `_websocket_routes.py`: `_admit`, `_deny` (t07, t08).
 - `security/websocket.py`: `WebSocketSecurityConfig`, `WebSocketCloseCodes`, `extract_websocket_handshake`, `WebSocketConnectAuthorization` [^ws-security].
 - `security/_principal.py`: `Principal.from_jwt`, `AuthenticatedPrincipal`, `SecurityContext`, `CredentialRestrictions` [^principal].
 - `security/plugin.py`: `RUNTIME_PLAN_OPT_KEY`, `SecurityRuntimePlan.policy_fingerprint`, `_SECURITY_CONTEXT_STATE_KEY` [^security-plugin].
@@ -77,7 +77,7 @@ def security_context_from_connect_authorization(
   - Builds the principal with `Principal.from_jwt(AuthenticatedPrincipal(sub=authorization.subject_id, scopes=<scopes>, claims=dict(authorization.claims)))`. Scopes come from a `scope` claim split on spaces or a `scopes` list claim.
   - Maps `restrictions`: one `CredentialRestrictions` becomes a 1-tuple, a sequence of them stays a tuple, `None` becomes `()`.
 - `_admit` under `ws_security`:
-  - Calls `extract_websocket_handshake(scope["headers"], scope["query_string"], config, route_name=match.full_path, policy_fingerprint=<plan fingerprint>)`. `full_path` is the mount prefix joined with the route template, so a token binds to exactly one route across the application tree; `route.name` is not used. The fingerprint comes from `NativeWebSocketMatch.security_plan`, which `from_app` reads from the owning app's `SecurityPlugin` through `SecurityPlugin.runtime_plan(app, handler_id)`, so plugin registration order cannot drop it; without a plugin it is `None`.
+  - Calls `extract_websocket_handshake(scope["headers"], scope["query_string"], config, route_name=match.full_path, policy_fingerprint=<plan fingerprint>)`. `full_path` is the mount prefix joined with the route template, so a token binds to exactly one route across the application tree; `route.name` is not used. The fingerprint comes from `WebSocketRouteMatch.security_plan`, which `from_app` reads from the owning app's `SecurityPlugin` through `SecurityPlugin.runtime_plan(app, handler_id)`, so plugin registration order cannot drop it; without a plugin it is `None`.
   - On failure, sends `websocket.accept`, then `websocket.close` with the result's close code, and returns false.
   - On success, stores the authorization in `request.state[WEBSOCKET_AUTHORIZATION_STATE_KEY]`, passes it to `WebSocket.authorization`, and stores the context in `request.state[_SECURITY_CONTEXT_STATE_KEY]`.
 - When the owning app has a `SecurityPlugin`, `SecurityPlugin.resolve_connect_token_context(context, request)` runs before the context is cached:
@@ -85,7 +85,7 @@ def security_context_from_connect_authorization(
   - Otherwise `identity_resolver` and then `authorization_resolver` run on the token principal, as they do for HTTP requests.
   - A rejection (`None` from `identity_resolver`, any `HTTPException`, or a provider that does not confirm the subject) sends `websocket.accept`, then `websocket.close` with `close_codes.unauthorized`.
 - Without a plugin, the claims-derived principal is the identity.
-- `NativeWebSocketRouter.from_app` raises `ImproperConfigurationError` when two routes share a full path, which is also their connect-token route name.
+- `WebSocketRouter.from_app` raises `ImproperConfigurationError` when two routes share a full path, which is also their connect-token route name.
 
 ## Edge Cases & Error Semantics
 
@@ -112,7 +112,7 @@ def security_context_from_connect_authorization(
 
 ## Public-Seam Test Blueprint
 
-Use `MemoryWebSocketConnectTokenStore`, `WebSocketConnectTokenIssuer`, and a real `SecurityPlugin` with `JWTAuthGuard`. Drive `NativeWebSocketApp` through queue-backed ASGI callables.
+Use `MemoryWebSocketConnectTokenStore`, `WebSocketConnectTokenIssuer`, and a real `SecurityPlugin` with `JWTAuthGuard`. Drive `WebSocketRouteApp` through queue-backed ASGI callables.
 
 | Test | Asserts |
 | --- | --- |
@@ -135,10 +135,10 @@ Use `MemoryWebSocketConnectTokenStore`, `WebSocketConnectTokenIssuer`, and a rea
 ## Verification
 
 ```bash
-uv run --no-sync ruff check src/py/vertebra/server/_native_websocket.py src/py/vertebra/framework/security/websocket.py src/py/tests/unit/server/test_native_websocket_security.py
-uv run --no-sync ruff format --check src/py/vertebra/server/_native_websocket.py src/py/vertebra/framework/security/websocket.py src/py/tests/unit/server/test_native_websocket_security.py
-uv run --no-sync mypy src/py/vertebra/server/_native_websocket.py src/py/vertebra/framework/security/websocket.py
-uv run --no-sync pytest src/py/tests/unit/server/test_native_websocket_security.py src/py/tests/unit/server/test_native_websocket_app.py src/py/tests/unit/framework/security/test_security_platform_e2e.py -q --tb=short
+uv run --no-sync ruff check src/py/vertebra/server/_websocket_routes.py src/py/vertebra/framework/security/websocket.py src/py/tests/unit/server/test_websocket_route_security.py
+uv run --no-sync ruff format --check src/py/vertebra/server/_websocket_routes.py src/py/vertebra/framework/security/websocket.py src/py/tests/unit/server/test_websocket_route_security.py
+uv run --no-sync mypy src/py/vertebra/server/_websocket_routes.py src/py/vertebra/framework/security/websocket.py
+uv run --no-sync pytest src/py/tests/unit/server/test_websocket_route_security.py src/py/tests/unit/server/test_websocket_route_app.py src/py/tests/unit/framework/security/test_security_platform_e2e.py -q --tb=short
 ```
 
 ## Acceptance Criteria
@@ -148,7 +148,7 @@ uv run --no-sync pytest src/py/tests/unit/server/test_native_websocket_security.
 
 ## Notes & Discoveries
 
-- Connect tokens bind to `NativeWebSocketMatch.full_path`, and `SecurityPlugin.resolve_connect_token_context` re-resolves the token principal through `identity_resolver` and `authorization_resolver`, or `security_context_provider`, before the context is cached. The work spans `3fbf39e2b` (connect tokens), `e18072a07` (full-path binding), and `779097d07` (resolver hooks); `e18072a07` calls the plugin method that `779097d07` adds, so the tests pass from `779097d07` on.
+- Connect tokens bind to `WebSocketRouteMatch.full_path`, and `SecurityPlugin.resolve_connect_token_context` re-resolves the token principal through `identity_resolver` and `authorization_resolver`, or `security_context_provider`, before the context is cached. The work spans `3fbf39e2b` (connect tokens), `e18072a07` (full-path binding), and `779097d07` (resolver hooks); `e18072a07` calls the plugin method that `779097d07` adds, so the tests pass from `779097d07` on.
 - `_refresh_bound_route_metadata` keeps `RUNTIME_PLAN_OPT_KEY` when it rebuilds `opt`, and `from_app` attaches the owner's `SecurityPlugin` and its plan whenever one is installed (`8589acb8c`). `SecurityPlugin._route_for` falls back to the plugin-wide index when the per-app snapshot taken at app build lacks a route registered later.
 
 [^ws-security]: repo:src/py/vertebra/framework/security/websocket.py::extract_websocket_handshake

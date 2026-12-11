@@ -72,7 +72,7 @@ tags: [websocket, routing, security, testing, live-state, asyncapi]
 
 <!-- truth: start -->
 - The Rust ingress claims ingress LiveState prefixes, `/__vertebra/ws/`, and `ws_mounts` paths first; those upgrades never reach Python. Every other upgrade goes to the worker under the reserved WebSocket handler ID, before route matching. [^upgrade-intercept] [^asgi-ws-ingress]
-- Native WebSocket dispatch therefore needs no Rust routing change. The worker bridge and the test client both call `NativeWebSocketRouter.from_app(root).match(path)` before mount resolution. [^ws-bridge] [^test-client]
+- Native WebSocket dispatch therefore needs no Rust routing change. The worker bridge and the test client both call `WebSocketRouter.from_app(root).match(path)` before mount resolution. [^ws-bridge] [^test-client]
 - The plan makes one behaviour-preserving Rust extraction: `admit_upgrade(...)` leaves `handle_realtime_upgrade`, so production and the shared-vector test call the same function. [^realtime-ingress]
 - Rust builds its HTTP route table from `Vertebra.handler_index`. WebSocket routes live in `Vertebra.websocket_routes` and never enter `handler_index`, `_handlers`, or `routes`. [^route-table]
 - A `Route` with method `WEBSOCKET` or `WS` carries `WebSocketRouteOptions`. Routes built without options get the defaults, and `WS` normalizes to `WEBSOCKET`. [^router]
@@ -124,7 +124,7 @@ Objectives:
 | Connection object | new `framework/_websocket.py` | ch01 |
 | Route model and registration | `framework/_router.py`, `framework/_app.py` | ch01 |
 | DI request seeds | `server/_args.py` | ch01 |
-| Router, adapter, origin, connect tokens | new `server/_native_websocket.py`, `framework/security/websocket.py` | ch01 |
+| Router, adapter, origin, connect tokens | new `server/_websocket_routes.py`, `framework/security/websocket.py` | ch01 |
 | Worker wiring | `server/_asgi/_ws_bridge.py`, `server/worker.py` | ch01 |
 | Codegen, AsyncAPI, OpenAPI | `build/codegen/_metadata.py`, `framework/asyncapi.py`, `framework/openapi.py` | ch01 |
 | Test client native routes | `testing/_client.py` | ch01 |
@@ -150,7 +150,7 @@ Objectives:
 - **R4**: Origin policy follows section 2.5.
 - **R5**: Under `ws_security`, a consumed connect token seeds `SecurityContext` before guards run. The principal matches `Principal.from_jwt` and, with a `SecurityPlugin`, passes through its identity and authorization hooks. Tokens bind to the route's full mounted path.
 - **R6**: `SecurityPlugin` policies apply to WebSocket handshakes, through `receive_route`.
-- **R7**: The worker and the test client both call `NativeWebSocketRouter.from_app(root).match(path)` before mount resolution, so a native route beats any covering mount.
+- **R7**: The worker and the test client both call `WebSocketRouter.from_app(root).match(path)` before mount resolution, so a native route beats any covering mount.
 - **R8**: A native route under an ingress-served LiveState prefix or `/__vertebra/ws/` fails at registration or startup.
 - **R9**: The worker bridge serves native routes and drains them on shutdown. Reserved WebSocket IDs never reach batch fast paths.
 - **R10**: `websocket_connect` on both test clients reaches native routes through the same adapter.
@@ -255,10 +255,10 @@ SyncTestClient.recheck_realtime_sockets(self) -> int
 | Caller | Interface | Collaborator |
 | --- | --- | --- |
 | Rust ingress | `WEBSOCKET_HANDLER_ID` open op | `Worker._handle_websocket_request` |
-| `AsgiWebSocketRegistry._resolve_target` | `NativeWebSocketRouter.match(path)` | Router built once by `Worker` |
-| Test client `_prepare_websocket_target` | `NativeWebSocketRouter.from_app(root).match(path)` | Then `resolve_websocket_mount` |
-| Registry `_drive_app` and the test session | `NativeWebSocketApp(scope, receive, send)` | Precompiled `HandlerSpec.invoker` |
-| `NativeWebSocketApp` | `extract_websocket_handshake(..., policy_fingerprint=...)` | `WebSocketSecurityConfig.connect_token_store` |
+| `AsgiWebSocketRegistry._resolve_target` | `WebSocketRouter.match(path)` | Router built once by `Worker` |
+| Test client `_prepare_websocket_target` | `WebSocketRouter.from_app(root).match(path)` | Then `resolve_websocket_mount` |
+| Registry `_drive_app` and the test session | `WebSocketRouteApp(scope, receive, send)` | Precompiled `HandlerSpec.invoker` |
+| `WebSocketRouteApp` | `extract_websocket_handshake(..., policy_fingerprint=...)` | `WebSocketSecurityConfig.connect_token_store` |
 | `HandlerSpec` parameter plans | seed types `WebSocket`, `WebSocketConnectAuthorization` | Providers on the app registry reading `request.state` |
 | `RouteCollector._collect_vertebra` | `(*app.routes, *app.websocket_routes)` | `_from_websocket_handler` |
 | Test client, ingress mode | `IngressRealtimeApp` | `admit_upgrade` port, `RealtimeConnections.handle` |
@@ -348,7 +348,7 @@ Host and port comparison never compares the raw scheme:
 | Denial style | Hybrid (section 2.4): HTTP status for origin and guards, accept-then-close for connect tokens |
 | Default origin policy | Section 2.5 |
 | Connect token and `SecurityPlugin` | A consumed token satisfies `required()` and feeds `requires_*` guards. The principal is built like `Principal.from_jwt`, then passes through the plugin's `identity_resolver` and `authorization_resolver`, or its `security_context_provider`, before it is cached; a rejection closes with `close_codes.unauthorized`. Restrictions are mapped and the plan's `policy_fingerprint` is passed |
-| Connect-token route name | The full mounted path (mount prefix joined with the route template), unique across the application tree; `NativeWebSocketRouter.from_app` rejects duplicates |
+| Connect-token route name | The full mounted path (mount prefix joined with the route template), unique across the application tree; `WebSocketRouter.from_app` rejects duplicates |
 | `refresh_interval` and `snapshot_refresher` | Fail at registration on native routes |
 | HTTP hooks | `middleware`, `exception_handlers`, `before_send`, and `after_exception` do not apply; docs say so |
 | Ingress fidelity | Python port pinned by shared vectors, plus one behaviour-preserving Rust extraction |
@@ -363,7 +363,7 @@ Host and port comparison never compares the raw scheme:
 
 | Option | Depth / locality / adapters | Decision |
 | --- | --- | --- |
-| **A1. `NativeWebSocketApp` ASGI adapter resolved first by the bridge and the test client** | One adapter in the RSGI pattern; reuses bridge queues, handshake futures, close mapping, and shutdown drain | Adopt |
+| **A1. `WebSocketRouteApp` ASGI adapter resolved first by the bridge and the test client** | One adapter in the RSGI pattern; reuses bridge queues, handshake futures, close mapping, and shutdown drain | Adopt |
 | A2. Register WebSocket routes in the Rust route table | Rust intercepts upgrades before routing; a custom method leaks into `Allow` headers | Reject |
 | A3. Run handlers outside `compile_handler_spec` | Duplicates guards, DI, and parameter compilation | Reject |
 | **B1. Python port of admission plus extracted Rust `admit_upgrade`, one vector file** | Real worker half; the vectors run against the production Rust function | Adopt |
@@ -384,8 +384,8 @@ Host and port comparison never compares the raw scheme:
 ### 2.10 Failure Modes / Invariants
 
 - `handler_index`, `_handlers`, and `routes` never contain `WEBSOCKET` routes.
-- One `NativeWebSocketApp` serves the worker and the test client.
-- `NativeWebSocketRouter.from_app` collects routes, checks conflicts, and compiles every handler; nothing compiles lazily.
+- One `WebSocketRouteApp` serves the worker and the test client.
+- `WebSocketRouter.from_app` collects routes, checks conflicts, and compiles every handler; nothing compiles lazily.
 - The adapter maps `HTTPException`, `WebSocketException`, and connect-token results; other exceptions propagate.
 - Rust `admit_upgrade` changes no observable behaviour of `handle_realtime_upgrade`.
 - Tests use `@pytest.mark.anyio`, no wall-clock sleeps, no mocks of the system under test, and no `__all__` or version snapshots.

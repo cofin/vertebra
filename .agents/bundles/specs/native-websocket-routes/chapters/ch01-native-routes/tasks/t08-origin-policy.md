@@ -12,19 +12,19 @@ worksheet_format: compact
 depends_on: ["native-websocket-routes:ch01:t07"]
 read_set:
   - .agents/bundles/specs/native-websocket-routes/spec.md
-  - src/py/vertebra/server/_native_websocket.py
+  - src/py/vertebra/server/_websocket_routes.py
   - src/py/vertebra/framework/middleware/_config.py
   - src/py/vertebra/framework/middleware/_builtin.py
 files:
-  - src/py/vertebra/server/_native_websocket.py
+  - src/py/vertebra/server/_websocket_routes.py
   - src/py/vertebra/framework/middleware/_builtin.py
   - src/py/vertebra/testing/_client.py
   - docs/usage/routing-and-handlers.md
-  - src/py/tests/unit/server/test_native_websocket_origin.py
-  - src/py/tests/unit/testing/test_client_native_websocket.py
+  - src/py/tests/unit/server/test_websocket_route_origin.py
+  - src/py/tests/unit/testing/test_client_websocket_routes.py
 tests:
-  - src/py/tests/unit/server/test_native_websocket_origin.py
-  - src/py/tests/unit/testing/test_client_native_websocket.py
+  - src/py/tests/unit/server/test_websocket_route_origin.py
+  - src/py/tests/unit/testing/test_client_websocket_routes.py
 estimated_loc: 175
 plan_revision: 3
 plan_commit: fca54f3a7
@@ -53,7 +53,7 @@ Meet R4 with the rules in root `spec.md` section 2.5. The check runs first insid
 
 ## Bounded Read Manifest
 
-- `_native_websocket.py`: `_admit` and `_deny` (t07).
+- `_websocket_routes.py`: `_admit` and `_deny` (t07).
 - `middleware/_config.py`: `ProxyHeadersConfig` [^proxy-config].
 - `middleware/_builtin.py`: `ProxyHeadersMiddleware` and the trusted-network helpers [^proxy-helpers].
 - `src/rs/vertebra-http/src/tls.rs`: `CompiledProxyHeaders::apply`, which the ingress runs in `response.rs::dispatch_request` before WebSocket upgrades [^rust-proxy].
@@ -84,10 +84,10 @@ Meet R4 with the rules in root `spec.md` section 2.5. The check runs first insid
 ## Verification
 
 ```bash
-uv run --no-sync ruff check src/py/vertebra/server/_native_websocket.py src/py/tests/unit/server/test_native_websocket_origin.py
-uv run --no-sync ruff format --check src/py/vertebra/server/_native_websocket.py src/py/tests/unit/server/test_native_websocket_origin.py
-uv run --no-sync mypy src/py/vertebra/server/_native_websocket.py
-uv run --no-sync pytest src/py/tests/unit/server/test_native_websocket_origin.py src/py/tests/unit/server/test_native_websocket_app.py src/py/tests/unit/testing/test_client_native_websocket.py src/py/tests/unit/framework/test_native_middleware_and_logging.py -q --tb=short
+uv run --no-sync ruff check src/py/vertebra/server/_websocket_routes.py src/py/tests/unit/server/test_websocket_route_origin.py
+uv run --no-sync ruff format --check src/py/vertebra/server/_websocket_routes.py src/py/tests/unit/server/test_websocket_route_origin.py
+uv run --no-sync mypy src/py/vertebra/server/_websocket_routes.py
+uv run --no-sync pytest src/py/tests/unit/server/test_websocket_route_origin.py src/py/tests/unit/server/test_websocket_route_app.py src/py/tests/unit/testing/test_client_websocket_routes.py src/py/tests/unit/framework/test_native_middleware_and_logging.py -q --tb=short
 ```
 
 ## Acceptance Criteria

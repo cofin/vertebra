@@ -92,7 +92,7 @@ This chapter delivers root requirements R1 to R11 and the native-route half of R
 | Registration and providers | `framework/_app.py` | t03, t05 |
 | Codegen | `build/codegen/_metadata.py` | t03, t04 |
 | Request seeds | `server/_args.py` | t05 |
-| Router, adapter, origin, connect tokens | `server/_native_websocket.py`, `framework/security/websocket.py` | t06 to t09 |
+| Router, adapter, origin, connect tokens | `server/_websocket_routes.py`, `framework/security/websocket.py` | t06 to t09 |
 | Bridge | `server/_asgi/_ws_bridge.py` | t10 |
 | Worker | `server/worker.py`, `server/_mounts.py` | t11, t12 |
 | Test client | `testing/_client.py` | t13 |
@@ -124,7 +124,7 @@ WEBSOCKET_AUTHORIZATION_STATE_KEY: Final = "_vertebra_websocket_authorization"
 def is_servable_websocket_handler(handler: Callable[..., Any]) -> bool: ...
 
 
-class NativeWebSocketMatch(msgspec.Struct, frozen=True, gc=False):
+class WebSocketRouteMatch(msgspec.Struct, frozen=True, gc=False):
     route: Route
     app: Vertebra
     spec: HandlerSpec
@@ -136,25 +136,25 @@ class NativeWebSocketMatch(msgspec.Struct, frozen=True, gc=False):
     security_plan: SecurityRuntimePlan | None = None
 
 
-class NativeWebSocketRouter:
+class WebSocketRouter:
     @classmethod
-    def from_app(cls, app: Vertebra) -> "NativeWebSocketRouter": ...
-    def match(self, path: str) -> NativeWebSocketMatch | None: ...
+    def from_app(cls, app: Vertebra) -> "WebSocketRouter": ...
+    def match(self, path: str) -> WebSocketRouteMatch | None: ...
     def __bool__(self) -> bool: ...
 
 
-class NativeWebSocketApp:
-    def __init__(self, match: NativeWebSocketMatch) -> None: ...
+class WebSocketRouteApp:
+    def __init__(self, match: WebSocketRouteMatch) -> None: ...
     async def __call__(self, scope: dict[str, Any], receive: AsgiReceive, send: AsgiSend) -> None: ...
 ```
 
 - The two state keys live in `framework/_websocket.py` (t01).
 - `is_servable_websocket_handler` lives in `framework/_router.py` (t02). It returns true for a coroutine function with a parameter whose annotation, after unwrapping `X | None`, is Vertebra's `WebSocket` class by identity.
 - `Vertebra.websocket_handlers` (t03) maps `handler_id("WEBSOCKET", path)` to the stamped registration wrapper. The router compiles that wrapper.
-- `NativeWebSocketRouter.from_app` compiles every servable route's wrapper into a `HandlerSpec`. Construction raises `ImproperConfigurationError` on any conflict or compile error.
+- `WebSocketRouter.from_app` compiles every servable route's wrapper into a `HandlerSpec`. Construction raises `ImproperConfigurationError` on any conflict or compile error.
 - `from_app` attaches the owning app's `SecurityPlugin` and the plan it compiled (`SecurityPlugin.runtime_plan(app, handler_id)`), independent of plugin registration order.
-- `NativeWebSocketApp` checks `Origin` against the `Host` header and scope scheme that the ingress has already resolved from trusted proxy headers; the test clients apply the same resolution in process.
-- `NativeWebSocketApp` propagates unexpected exceptions. The bridge and the test session decide how to report them.
+- `WebSocketRouteApp` checks `Origin` against the `Host` header and scope scheme that the ingress has already resolved from trusted proxy headers; the test clients apply the same resolution in process.
+- `WebSocketRouteApp` propagates unexpected exceptions. The bridge and the test session decide how to report them.
 
 ### 2.3 Caller -> Interface -> Collaborator Map
 
@@ -162,9 +162,9 @@ class NativeWebSocketApp:
 | --- | --- | --- |
 | `Vertebra.add_route` | WebSocket branch | `_websocket_routes`, `_websocket_handlers`, app registry providers, `receive_route` plugins [^app] [^router] |
 | `compile_handler_spec` | `_match_seed_annotation`, `bound_route.method` check | `WebSocket`, `WebSocketConnectAuthorization` providers on the app registry [^handler-spec] |
-| `Worker` startup | `NativeWebSocketRouter.from_app(self._app_obj)` | `AsgiWebSocketRegistry(native_router=...)` [^ws-bridge] |
-| Test client entry | `NativeWebSocketRouter.from_app(app)` | `_prepare_websocket_target` [^test-client] |
-| `NativeWebSocketApp` | origin check, `extract_websocket_handshake`, `spec.invoker(request)` | `SecurityPlugin` guard via the cached `SecurityContext` [^ws-security] |
+| `Worker` startup | `WebSocketRouter.from_app(self._app_obj)` | `AsgiWebSocketRegistry(websocket_router=...)` [^ws-bridge] |
+| Test client entry | `WebSocketRouter.from_app(app)` | `_prepare_websocket_target` [^test-client] |
+| `WebSocketRouteApp` | origin check, `extract_websocket_handshake`, `spec.invoker(request)` | `SecurityPlugin` guard via the cached `SecurityContext` [^ws-security] |
 
 ### 2.4 Nested Vertebra Mounts
 
@@ -211,7 +211,7 @@ Root `spec.md` section 2.6 lists every case with its task. Chapter-specific addi
 
 ### 2.8 Failure Modes / Invariants
 
-- Apps without servable WebSocket routes build no router and pass `native_router=None`.
+- Apps without servable WebSocket routes build no router and pass `websocket_router=None`.
 - HTTP routes compile exactly as before; the new seed types affect only annotations that name them.
 - The worker never compiles a handler after startup.
 
@@ -271,9 +271,9 @@ Order: t01, t02, t03, then t04, t05, t14, t15, and t19 are independent. t06 to t
 **Chapter Recovery Checkpoint** (`< 60s`, Python only):
 
 ```bash
-uv run --no-sync ruff check src/py/vertebra/framework/_websocket.py src/py/vertebra/framework/_router.py src/py/vertebra/framework/_app.py src/py/vertebra/server/_args.py src/py/vertebra/server/_native_websocket.py src/py/vertebra/server/_asgi/_ws_bridge.py src/py/vertebra/server/worker.py src/py/vertebra/server/_mounts.py src/py/vertebra/build/codegen/_metadata.py src/py/vertebra/testing/_client.py src/py/vertebra/framework/security/plugin.py
-uv run --no-sync mypy src/py/vertebra/framework/_websocket.py src/py/vertebra/server/_native_websocket.py src/py/vertebra/server/_args.py src/py/vertebra/server/_mounts.py
-uv run --no-sync pytest src/py/tests/unit/framework/test_websocket_connection.py src/py/tests/unit/framework/test_websocket_route_model.py src/py/tests/unit/framework/test_websocket_routes.py src/py/tests/unit/server/test_websocket_seeds.py src/py/tests/unit/server/test_native_websocket_router.py src/py/tests/unit/server/test_native_websocket_app.py src/py/tests/unit/server/test_native_websocket_origin.py src/py/tests/unit/server/test_native_websocket_security.py src/py/tests/unit/server/test_websocket_asgi.py src/py/tests/unit/server/test_worker_native_websocket.py src/py/tests/unit/server/test_worker.py src/py/tests/unit/testing/test_client_native_websocket.py src/py/tests/unit/build/codegen/test_codegen_typescript.py src/py/tests/unit/framework/test_openapi_asyncapi_plugins.py -q --tb=short
+uv run --no-sync ruff check src/py/vertebra/framework/_websocket.py src/py/vertebra/framework/_router.py src/py/vertebra/framework/_app.py src/py/vertebra/server/_args.py src/py/vertebra/server/_websocket_routes.py src/py/vertebra/server/_asgi/_ws_bridge.py src/py/vertebra/server/worker.py src/py/vertebra/server/_mounts.py src/py/vertebra/build/codegen/_metadata.py src/py/vertebra/testing/_client.py src/py/vertebra/framework/security/plugin.py
+uv run --no-sync mypy src/py/vertebra/framework/_websocket.py src/py/vertebra/server/_websocket_routes.py src/py/vertebra/server/_args.py src/py/vertebra/server/_mounts.py
+uv run --no-sync pytest src/py/tests/unit/framework/test_websocket_connection.py src/py/tests/unit/framework/test_websocket_route_model.py src/py/tests/unit/framework/test_websocket_routes.py src/py/tests/unit/server/test_websocket_seeds.py src/py/tests/unit/server/test_websocket_router.py src/py/tests/unit/server/test_websocket_route_app.py src/py/tests/unit/server/test_websocket_route_origin.py src/py/tests/unit/server/test_websocket_route_security.py src/py/tests/unit/server/test_websocket_asgi.py src/py/tests/unit/server/test_worker_websocket_routes.py src/py/tests/unit/server/test_worker.py src/py/tests/unit/testing/test_client_websocket_routes.py src/py/tests/unit/build/codegen/test_codegen_typescript.py src/py/tests/unit/framework/test_openapi_asyncapi_plugins.py -q --tb=short
 ```
 
 ## 6. Current State & Remaining Plan Snapshot
