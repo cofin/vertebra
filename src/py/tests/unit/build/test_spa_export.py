@@ -1528,22 +1528,33 @@ def test_static_export_warns_only_for_unreferenced_hashed_workers(
 
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+@pytest.mark.parametrize(
+    ("worker_source", "specifier"),
+    [
+        ("calc.worker.ts", "./calc.worker.js"),
+        ("calc.worker.tsx", "./calc.worker.js"),
+        ("calc.worker.mts", "./calc.worker.mjs"),
+        ("calc.worker.tsx", "./calc.worker.jsx"),
+    ],
+)
 def test_static_export_maps_js_worker_specifier_to_typescript_entry(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    worker_source: str,
+    specifier: str,
 ) -> None:
-    """A .js worker specifier for a configured .ts worker entry is rewritten to the emitted worker URL."""
+    """A JavaScript worker specifier for a configured TypeScript worker entry is rewritten to the emitted worker URL."""
     _project(tmp_path, 'entry = "src/main.ts"\nprecompress = false')
     src = tmp_path / "src"
-    (src / "calc.worker.ts").write_text("self.onmessage = () => self.postMessage('calc');\n", encoding="utf-8")
+    (src / worker_source).write_text("self.onmessage = () => self.postMessage('calc');\n", encoding="utf-8")
     (src / "main.ts").write_text(
-        'globalThis.__W__ = new Worker(new URL("./calc.worker.js", import.meta.url), { type: "module" });\n',
+        f'globalThis.__W__ = new Worker(new URL("{specifier}", import.meta.url), {{ type: "module" }});\n',
         encoding="utf-8",
     )
     config = BuildConfig(
         entry="src/main.ts",
         precompress=False,
-        entry_configs=(BuildEntryConfig(src="src/calc.worker.ts", target="worker"),),
+        entry_configs=(BuildEntryConfig(src=f"src/{worker_source}", target="worker"),),
     )
 
     with caplog.at_level(logging.WARNING, logger="vertebra.build.spa"):
@@ -1554,6 +1565,33 @@ def test_static_export_maps_js_worker_specifier_to_typescript_entry(
     assert rewritten is not None
     assert (output / rewritten[1]).is_file()
     assert not any("was not referenced" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_worker_specifier_prefers_exact_source_over_typescript_swap(tmp_path: Path) -> None:
+    """When both w.js and w.ts are configured workers, ./w.js maps to the exact w.js entry."""
+    _project(tmp_path, 'entry = "src/main.ts"\nprecompress = false')
+    src = tmp_path / "src"
+    (src / "w.js").write_text("self.postMessage('exact');\n", encoding="utf-8")
+    (src / "w.ts").write_text("self.postMessage('swapped');\n", encoding="utf-8")
+    (src / "main.ts").write_text(
+        'globalThis.__W__ = new Worker(new URL("./w.js", import.meta.url), { type: "module" });\n',
+        encoding="utf-8",
+    )
+    config = BuildConfig(
+        entry="src/main.ts",
+        precompress=False,
+        entry_configs=(
+            BuildEntryConfig(src="src/w.js", target="worker", output="exact.js"),
+            BuildEntryConfig(src="src/w.ts", target="worker", output="swapped.js"),
+        ),
+    )
+
+    output = export_static_spa(tmp_path, config)
+
+    main_code = next(output.glob("main-*.js")).read_text(encoding="utf-8")
+    assert re.search(r'new URL\("\./exact\.js",\s*import\.meta\.url\)', main_code)
+    assert "swapped.js" not in main_code
 
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
