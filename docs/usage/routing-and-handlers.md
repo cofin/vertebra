@@ -601,7 +601,9 @@ Pass plugins to `Vertebra(plugins=[...])` to attach OpenAPI documentation,
 package autowiring, security, and background services before the application
 configuration freezes. Use `on_startup` and `on_shutdown` to manage
 process-local resources, and `Vertebra.mount` to mount an ASGI, RSGI, or WSGI
-app under a URL prefix.
+app under a URL prefix. Under `vtb run`, each worker process runs the startup
+hooks once before it serves requests and the shutdown hooks once after it
+drains; see [Startup and shutdown](server-and-workers.md#startup-and-shutdown).
 
 ```python
 from vertebra import Vertebra, get

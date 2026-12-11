@@ -1,7 +1,7 @@
 ---
 type: Gotcha
 title: Server Runtime Limitations
-description: Residual runtime boundaries around mid-stream error signaling, per-stream backpressure, client disconnect visibility, fail-loud OS entropy checks, shared libpython requirements, SHM pub/sub limits, diagnostic profiling, WebTransport scope, and RSGI WebSocket subprotocols.
+description: Residual runtime boundaries around mid-stream error signaling, per-stream backpressure, client disconnect visibility, fail-loud OS entropy checks, shared libpython requirements, SHM pub/sub limits, diagnostic profiling, WebTransport scope, RSGI WebSocket subprotocols, and nested Vertebra mount routing.
 status: stable
 tags:
 - server
@@ -91,6 +91,9 @@ sources:
 - id: http-zpages-rs
   resource: repo:src/rs/vertebra-http/src/zpages.rs::ZPagesEndpoint
   title: Opt-in HTTP Z-Pages authorization, timeout, and SHM fan-out aggregation
+- id: server-worker-py
+  resource: repo:src/py/vertebra/server/worker.py::Worker
+  title: Worker serves nested Vertebra mounts through an ASGI runner
 ---
 
 # Server Runtime Limitations
@@ -110,6 +113,7 @@ sources:
 - Opt-in HTTP Z-Pages on `vtb run` require `--zpages` (`VERTEBRA_ZPAGES_ENABLED=1`) and enforce loopback-only or constant-time Bearer auth, failing closed with `401` on non-loopback binds without a token. Diagnostic worker probes time out after `2.0 s`, Embedded threads share one `ZPagesRegistry` per process, and SHM supports `?worker=<id>` or parallel fan-out merging. Loop lag sampling runs when `VERTEBRA_LOOP_TELEMETRY` is `1` or `true` (or a recorder is attached) and exports under `"loop_telemetry"` in `/varz` on both request-serving workers and `vtb run --worker-only` `HealthProbeServer`, while sync-only workers still record no scheduling lag [^http-zpages-rs] [^server-loops-py] [^server-platform-py].
 - Warm subprocess startup for `from vertebra import Vertebra, get` measures `174–178 ms` (down from `1,085.5 ms`, with `import vertebra` at `41.7 ms` and `import vertebra.framework` at `67.6 ms`), slightly above the `150 ms` target. Criterion `sse_hub` single-subscriber publish runs show `+4.9%` (`200B`) to `+9.4%` (`20KiB`) variance on shared development hardware. Free-threaded `pytest` verification against `.venv-ft` (Python `3.15t`) is not run locally when the `.venv-ft` extension build is stale and relies on the free-threaded CI matrix.
 - RSGI 1.6 `WebsocketProtocol.accept()` takes no subprotocol argument, so `RsgiWebSocketProtocol.accept()` (server and test client) never sends `Sec-WebSocket-Protocol`; RSGI mounts cannot negotiate a subprotocol offered by the client, and apps that need one must be mounted as ASGI [^rsgi-websocket-py].
+- Nested `Vertebra` mounts (`app.mount("/sub", Vertebra(...))`) start and stop with the worker, but the worker serves them through an ASGI runner over an object with no `__call__`, so requests under the prefix fail with `500`; `SyncTestClient` and `AsyncTestClient` route them natively [^server-worker-py].
 <!-- truth: end -->
 
 ## Operational Context
@@ -139,3 +143,4 @@ Current server architecture and streaming transport details live in [ASGI, RSGI 
 [^server-platform-py]: `src/py/vertebra/server/platform.py::ZPagesRegistry` — Diagnostic `/taskz` cross-shard call-graph timeout and fallback boundaries.
 [^rsgi-websocket-py]: `src/py/vertebra/server/_rsgi/_websocket.py::RsgiWebSocketProtocol` — RSGI 1.6 WebSocket protocol without subprotocol negotiation.
 [^http-zpages-rs]: `src/rs/vertebra-http/src/zpages.rs::ZPagesEndpoint` — Opt-in HTTP Z-Pages authorization, `2.0 s` diagnostic timeout, and SHM fan-out aggregation.
+[^server-worker-py]: `src/py/vertebra/server/worker.py::Worker` — Nested `Vertebra` mounts resolve to the `"asgi"` protocol and an ASGI runner in `_start_runtime_mounts`.

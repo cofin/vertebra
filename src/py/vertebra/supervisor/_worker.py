@@ -19,8 +19,11 @@ Environment variables (set by supervisor):
 import inspect
 import logging
 import os
+import signal
 import sys
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from typing import Any
 
 from vertebra.cli._logging import configure_logging_from_env
@@ -115,14 +118,17 @@ def main() -> None:
     configure_logging_from_env(preserve_user_handlers=True)
     logger.info("starting, app=%r, mode=%s", app_path, transport_mode)
 
+    stop_event = threading.Event()
     try:
-        run_worker(
-            handlers,
-            mounts=mounts,
-            app_obj=app,
-            batch_timeout_ms=100,
-            before_extensions=before_extensions,
-        )
+        with _stop_on_signals(stop_event):
+            run_worker(
+                handlers,
+                mounts=mounts,
+                app_obj=app,
+                batch_timeout_ms=100,
+                before_extensions=before_extensions,
+                stop_event=stop_event,
+            )
     except WorkerStartupError as exc:
         cause = exc.__cause__ if exc.__cause__ is not None else exc
         logger.error(
@@ -133,6 +139,24 @@ def main() -> None:
             exc_info=(type(cause), cause, cause.__traceback__),
         )
         sys.exit(EXIT_STARTUP_FAILURE)
+
+
+@contextmanager
+def _stop_on_signals(stop_event: threading.Event) -> Generator[None]:
+    """Set ``stop_event`` on ``SIGTERM`` or ``SIGINT`` so the worker drains and runs shutdown hooks.
+
+    The previous handlers are restored on exit.
+    """
+
+    def _request_stop(_signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    previous = {signum: signal.signal(signum, _request_stop) for signum in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 def _build_app_asgi_adapter(app: Vertebra) -> Callable[..., Any]:

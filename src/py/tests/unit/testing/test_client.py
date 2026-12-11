@@ -468,6 +468,74 @@ async def test_di_scopes_generator_teardown_and_overrides() -> None:
     ]
 
 
+def _build_reused_di_app(events: list[str]) -> Vertebra:
+    """Build an app whose ``/di`` route needs an app-scoped generator and a request-scoped provider.
+
+    Args:
+        events: Receives ``enter:app-N`` / ``exit:app-N`` for each app-scoped lifecycle.
+
+    Returns:
+        The configured application.
+    """
+    app_count = 0
+
+    def provide_app_resource() -> Iterator[str]:
+        nonlocal app_count
+        app_count += 1
+        token = f"app-{app_count}"
+        events.append(f"enter:{token}")
+        try:
+            yield token
+        finally:
+            events.append(f"exit:{token}")
+
+    @get("/di")
+    def di_route(app_res: NamedDependency[str], req_id: NamedDependency[str]) -> dict[str, str]:
+        return {"app_res": app_res, "req_id": req_id}
+
+    return Vertebra(
+        route_handlers=[di_route],
+        dependencies={
+            "app_res": Provider(provide_app_resource, scope="app"),
+            "req_id": Provider(lambda: "req", scope="request"),
+        },
+    )
+
+
+_REUSED_DI_EVENTS = ["enter:app-1", "exit:app-1", "enter:app-2", "exit:app-2", "enter:app-3", "exit:app-3"]
+
+
+@pytest.mark.parametrize("reuse", ["new_client", "reentered_client"])
+def test_sync_client_reused_app_resolves_dependencies_in_every_lifespan(reuse: str) -> None:
+    """Verify an app reused across sequential or re-entered ``SyncTestClient`` lifespans keeps resolving DI."""
+    events: list[str] = []
+    app = _build_reused_di_app(events)
+    client = SyncTestClient(app)
+    for round_index in range(1, 4):
+        active = client if reuse == "reentered_client" else SyncTestClient(app)
+        with active:
+            res = active.get("/di")
+            assert res.status_code == 200
+            assert res.json() == {"app_res": f"app-{round_index}", "req_id": "req"}
+    assert events == _REUSED_DI_EVENTS
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reuse", ["new_client", "reentered_client"])
+async def test_async_client_reused_app_resolves_dependencies_in_every_lifespan(reuse: str) -> None:
+    """Verify an app reused across sequential or re-entered ``AsyncTestClient`` lifespans keeps resolving DI."""
+    events: list[str] = []
+    app = _build_reused_di_app(events)
+    client = AsyncTestClient(app)
+    for round_index in range(1, 4):
+        active = client if reuse == "reentered_client" else AsyncTestClient(app)
+        async with active:
+            res = await active.get("/di")
+            assert res.status_code == 200
+            assert res.json() == {"app_res": f"app-{round_index}", "req_id": "req"}
+    assert events == _REUSED_DI_EVENTS
+
+
 def _build_guarded_app() -> Vertebra:
     """Construct an app with sync and async guards for both sync and async client tests."""
 

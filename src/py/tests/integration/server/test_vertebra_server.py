@@ -219,6 +219,111 @@ def _healthy_server_stderr(tmp_path: Path, topology: str, extra_env: dict[str, s
     return stderr
 
 
+_LIFECYCLE_MODULE = """\
+import os
+from pathlib import Path
+
+from vertebra import NextHandler, Vertebra, get
+from vertebra._vertebra import Request, Response
+
+MARKERS = Path(os.environ["LIFECYCLE_MARKER_DIR"])
+
+
+class Refused(Exception):
+    pass
+
+
+async def tag_response(request: Request, call_next: NextHandler) -> Response:
+    response = await call_next(request)
+    response.append_header("x-lifecycle-mw", "ran")
+    return response
+
+
+def refused(request: Request, exc: Refused) -> dict[str, str]:
+    return {"handled": "refused"}
+
+
+@get("/health")
+def health() -> bytes:
+    return b"ok"
+
+
+@get("/boot")
+def boot() -> bytes:
+    return app.state["boot"].encode()
+
+
+@get("/refuse")
+def refuse() -> bytes:
+    raise Refused
+
+
+async def on_start() -> None:
+    app.state["boot"] = "booted"
+    (MARKERS / "startup").write_text(str(os.getpid()))
+
+
+async def on_stop() -> None:
+    (MARKERS / "shutdown").write_text(str(os.getpid()))
+
+
+sub = Vertebra()
+sub.on_startup(lambda: (MARKERS / "sub-startup").write_text("1"))
+app = Vertebra(
+    route_handlers=[health, boot, refuse],
+    middleware=[tag_response],
+    exception_handlers={Refused: refused},
+    on_startup=[on_start],
+    on_shutdown=[on_stop],
+)
+app.mount("/sub", sub)
+"""
+
+
+def _http_get(port: int, target: str) -> tuple[bytes, bytes]:
+    """Send ``GET target`` to localhost ``port`` and return the response head and body."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+        raw = _recv_until_eof(sock)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    return head.lower(), body
+
+
+@pytest.mark.parametrize("topology", ["embedded", "shm"])
+def test_vertebra_server_runs_app_lifecycle_and_middleware(tmp_path: Path, topology: str) -> None:
+    """``vtb run`` starts the app and its nested mounts before serving, applies middleware and exception handlers,
+    and runs shutdown hooks when the process group gets SIGTERM.
+    """
+    markers = tmp_path / "markers"
+    markers.mkdir()
+    port = _reserve_ephemeral_port()
+    proc = _spawn_vtb_run(
+        tmp_path, topology, "lifecycle_app", _LIFECYCLE_MODULE, port, {"LIFECYCLE_MARKER_DIR": str(markers)}
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not _health_responds(port) and time.monotonic() < deadline and proc.poll() is None:
+            time.sleep(0.05)
+        boot_head, boot_body = _http_get(port, "/boot")
+        refuse_head, refuse_body = _http_get(port, "/refuse")
+    finally:
+        _kill_process_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc, signal.SIGKILL)
+            proc.wait(timeout=2.0)
+    stderr = (tmp_path / "stderr.log").read_text(encoding="utf-8")
+
+    assert (boot_head.split(b"\r\n")[0], boot_body) == (b"http/1.1 200 ok", b"booted"), stderr
+    assert b"x-lifecycle-mw: ran" in boot_head, stderr
+    assert b"x-lifecycle-mw: ran" in refuse_head, stderr
+    assert json.loads(refuse_body) == {"handled": "refused"}, stderr
+    assert (markers / "sub-startup").exists(), stderr
+    assert (markers / "shutdown").read_text() == (markers / "startup").read_text(), stderr
+    assert proc.returncode == 0, stderr
+
+
 @pytest.mark.parametrize("topology", ["embedded", "shm"])
 def test_vertebra_server_aborts_startup_when_lifespan_fails(
     tmp_path: Path,

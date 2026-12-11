@@ -426,16 +426,21 @@ class Worker:
         )
 
     def _start_runtime_mounts(self, runtime: _WorkerRuntime) -> None:
-        """Enter ASGI lifespans, build mount runners, start co-located workers, and mark worker ready."""
+        """Start the root app, enter mount lifespans, build mount runners, start co-located workers, and mark ready."""
         loop_pool = runtime.loop_pool
         lifespan_states: dict[str, dict[str, Any]] = {}
+        if isinstance(self._app_obj, Vertebra):
+            try:
+                runtime.lifespan_stack.enter_context(_enter_shared_lifespan(self._app_obj, loop=loop_pool.primary_loop))
+            except Exception as exc:
+                raise WorkerStartupError("/", "lifespan") from exc
         for (_prefix, app_obj, _protocol), resolved in zip(
             runtime.resolved_mounts, runtime.resolved_mount_protocols, strict=True
         ):
             if resolved == "asgi":
                 try:
                     state = runtime.lifespan_stack.enter_context(
-                        _enter_shared_asgi_lifespan(app_obj, loop=loop_pool.primary_loop)
+                        _enter_shared_lifespan(app_obj, loop=loop_pool.primary_loop)
                     )
                     lifespan_states[_prefix] = state
                 except Exception as exc:
@@ -553,7 +558,7 @@ class Worker:
             batches_processed += 1
 
     def _shutdown_runtime(self, runtime: _WorkerRuntime) -> None:
-        """Stop co-located workers, WebSocket bridges, ASGI lifespans, executors, and the loop pool."""
+        """Stop co-located workers and WebSocket bridges, join executors, then shut down lifespans and the loop pool."""
         loop_pool = runtime.loop_pool
         self._zpages.set_worker_state(self._loop_pool_name, "stopped")
         if runtime.colocated_runner is not None:
@@ -576,7 +581,7 @@ class Worker:
                             raise
         if self._ws_bridge is not None:
             with suppress(Exception, asyncio.CancelledError):
-                if runtime.use_inline_event_loop:
+                if not loop_pool.primary_loop.is_running():
                     loop_pool.primary_loop.run_until_complete(
                         asyncio.wait_for(self._ws_bridge.close_all(), timeout=3.0)
                     )
@@ -586,10 +591,6 @@ class Worker:
                         loop_pool.primary_loop,
                     ).result(timeout=3.0)
             self._ws_bridge = None
-        try:
-            runtime.lifespan_stack.close()
-        except Exception:
-            logger.exception("ASGI lifespan shutdown error")
         if runtime.executor is not None:
             runtime.executor.shutdown(wait=True)
         shutdown_worker_executor(wait=True)
@@ -597,6 +598,10 @@ class Worker:
             shutdown_wsgi_executor()
         except Exception:
             logger.exception("WSGI executor shutdown error")
+        try:
+            runtime.lifespan_stack.close()
+        except Exception:
+            logger.exception("Lifespan shutdown error")
         loop_pool.stop()
 
     def _attach_loop_telemetry(self, loop_pool: EventLoopPool, *, loop_runs_continuously: bool) -> None:
@@ -1334,7 +1339,7 @@ def run_worker(
 
 
 class _SharedLifespanEntry:
-    """Reference-counted holder ensuring a shared ASGI app enters lifespan once across threads."""
+    """Reference-counted holder ensuring a shared app enters its lifespan once across threads."""
 
     __slots__ = ("lock", "refcount", "stack", "state")
 
@@ -1350,8 +1355,36 @@ _SHARED_LIFESPANS: dict[int, _SharedLifespanEntry] = {}
 
 
 @contextmanager
-def _enter_shared_asgi_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop) -> Generator[dict[str, Any]]:
-    """Enter Litestar, FastAPI, and ASGI lifespans once per shared ``app_obj`` identity."""
+def _enter_vertebra_lifespan(app: Vertebra, *, loop: asyncio.AbstractEventLoop) -> Generator[dict[str, Any]]:
+    """Run ``app.startup()`` on ``loop`` and ``app.shutdown()`` on exit.
+
+    Worker threads sharing the app exit in any order, so when ``loop`` has already been
+    closed by its worker, shutdown runs on a fresh loop in the exiting thread.
+    """
+    _run_on_loop(app.startup(), loop)
+    try:
+        yield {}
+    finally:
+        _run_on_loop(app.shutdown(), loop)
+
+
+def _run_on_loop(coro: Coroutine[Any, Any, None], loop: asyncio.AbstractEventLoop) -> None:
+    """Run ``coro`` to completion on ``loop`` from outside it, or on a new loop once ``loop`` is closed."""
+    if loop.is_closed():
+        asyncio.run(coro)
+    elif loop.is_running():
+        asyncio.run_coroutine_threadsafe(coro, loop).result()
+    else:
+        loop.run_until_complete(coro)
+
+
+@contextmanager
+def _enter_shared_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop) -> Generator[dict[str, Any]]:
+    """Enter an app's lifespan once per shared ``app_obj`` identity.
+
+    ``Vertebra`` apps run ``startup()`` and ``shutdown()``; other apps enter their Litestar,
+    FastAPI, and ASGI lifespans.
+    """
     app_key = id(app_obj)
     with _SHARED_LIFESPANS_LOCK:
         entry = _SHARED_LIFESPANS.get(app_key)
@@ -1366,13 +1399,10 @@ def _enter_shared_asgi_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop
             if entry.stack is None:
                 stack = ExitStack()
                 try:
-                    stack.enter_context(enter_litestar_server_lifespan(app_obj))
-                    fastapi_plugin_mod = import_optional("vertebra.extensions.fastapi.plugin")
-                    enter_fastapi: Any = getattr(fastapi_plugin_mod, "enter_fastapi_server_lifespan", None)
-                    if callable(enter_fastapi):
-                        fastapi_cm: Any = enter_fastapi(app_obj)
-                        stack.enter_context(fastapi_cm)
-                    state = stack.enter_context(AsgiLifespan(app_obj, loop=loop))
+                    if isinstance(app_obj, Vertebra):
+                        state = stack.enter_context(_enter_vertebra_lifespan(app_obj, loop=loop))
+                    else:
+                        state = _enter_asgi_lifespans(stack, app_obj, loop=loop)
                 except BaseException:
                     stack.close()
                     raise
@@ -1392,6 +1422,17 @@ def _enter_shared_asgi_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop
                     entry.stack = None
         if stack_to_close is not None:
             stack_to_close.close()
+
+
+def _enter_asgi_lifespans(stack: ExitStack, app_obj: Any, *, loop: asyncio.AbstractEventLoop) -> dict[str, Any]:
+    """Enter Litestar, FastAPI, and ASGI lifespans for ``app_obj`` on ``stack`` and return the ASGI state."""
+    stack.enter_context(enter_litestar_server_lifespan(app_obj))
+    fastapi_plugin_mod = import_optional("vertebra.extensions.fastapi.plugin")
+    enter_fastapi: Any = getattr(fastapi_plugin_mod, "enter_fastapi_server_lifespan", None)
+    if callable(enter_fastapi):
+        fastapi_cm: Any = enter_fastapi(app_obj)
+        stack.enter_context(fastapi_cm)
+    return stack.enter_context(AsgiLifespan(app_obj, loop=loop))
 
 
 class _WorkerRuntime:

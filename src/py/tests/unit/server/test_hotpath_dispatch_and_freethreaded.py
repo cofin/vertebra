@@ -1105,7 +1105,7 @@ async def test_asgi_runner_uses_dispatch_async_and_starlette_state_and_shared_li
     from starlette.datastructures import State
 
     from vertebra.server._asgi._runner import AsgiRunner
-    from vertebra.server.worker import _enter_shared_asgi_lifespan
+    from vertebra.server.worker import _enter_shared_lifespan
 
     finalized: list[Any] = []
 
@@ -1161,7 +1161,7 @@ async def test_asgi_runner_uses_dispatch_async_and_starlette_state_and_shared_li
     try:
 
         def _worker() -> None:
-            with _enter_shared_asgi_lifespan(lifespan_app, loop=loop):
+            with _enter_shared_lifespan(lifespan_app, loop=loop):
                 barrier.wait(timeout=5)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
