@@ -17,6 +17,7 @@ from vertebra.framework.di import TypeDependency
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.realtime_auth import (
     LIVE_STATE_PROTOCOL,
+    IngressSink,
     LiveStatePlugin,
     LiveStateTicketMount,
     MemoryRealtimeTicketStore,
@@ -515,6 +516,96 @@ async def test_attached_mount_answers_503_when_store_refuses(
     response = await _post_ticket(mount)
     assert response.status_code == 503
     assert "ticket" not in response.text
+
+
+class _RecordingSink:
+    """Ingress sink that keeps every grant and publication it receives."""
+
+    def __init__(self) -> None:
+        self.grants: list[tuple[Any, ...]] = []
+        self.publications: list[tuple[str, bytes]] = []
+
+    def put_grant(
+        self,
+        digest: bytes,
+        mount: str,
+        audience: str,
+        origin: str,
+        topic: str,
+        session: bytes,
+        expires_at_ms: int,
+        session_expires_at_ms: int,
+    ) -> bool:
+        self.grants.append((digest, mount, audience, origin, topic, session, expires_at_ms, session_expires_at_ms))
+        return True
+
+    def publish(self, topic: str, payload: bytes) -> None:
+        self.publications.append((topic, payload))
+
+
+@pytest.mark.anyio
+async def test_ticket_grant_goes_to_bound_sink(mount: LiveStateTicketMount) -> None:
+    """A bound sink receives the ingress grant with every binding and the MessagePack session."""
+    sink = _RecordingSink()
+    assert isinstance(sink, IngressSink)
+    mount._bind_ingress_sink(sink)
+    mount.attach_ingress("/live")
+    response = await _post_ticket(mount)
+    assert response.status_code == 200
+    ticket = response.json()["ticket"]
+
+    ((digest, prefix, audience, origin, topic, session_blob, _expires_at_ms, session_expires_at_ms),) = sink.grants
+    assert digest == hashlib.sha256(ticket.encode("ascii")).digest()
+    assert (prefix, audience, origin, topic) == ("/live", "project", ORIGIN, "document")
+    session = decode_msgpack(session_blob, type=RealtimeSession)
+    assert session.principal == Principal(subject="editor", tenant_id="team")
+    assert session_expires_at_ms == int(session.expires_at * 1000)
+
+
+@pytest.mark.anyio
+async def test_publish_goes_to_bound_sink_topic(mount: LiveStateTicketMount) -> None:
+    """Room publications reach the bound sink on the mount's private room topic."""
+    sink = _RecordingSink()
+    mount._bind_ingress_sink(sink)
+    mount.attach_ingress("/live")
+    await mount.publish("team:document", b"frame")
+    assert sink.publications == [("\x00rt:/live:team:document", b"frame")]
+
+
+@pytest.mark.anyio
+async def test_unbinding_restores_native_sink(monkeypatch: pytest.MonkeyPatch, mount: LiveStateTicketMount) -> None:
+    """Unbinding a sink sends grants to the native ingress store again."""
+    native = _GrantRecorder(True)
+    monkeypatch.setattr(realtime_auth, "realtime_grant_put", native)
+    sink = _RecordingSink()
+    mount._bind_ingress_sink(sink)
+    mount._bind_ingress_sink(None)
+    mount.attach_ingress("/live")
+    response = await _post_ticket(mount)
+    assert response.status_code == 200
+    assert sink.grants == []
+    assert len(native.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_detach_ingress_returns_tickets_to_store() -> None:
+    """A detached mount stores tickets in its Python store and can attach at another prefix."""
+    store = MemoryRealtimeTicketStore()
+    mount = _document_mount(store)
+    sink = _RecordingSink()
+    mount._bind_ingress_sink(sink)
+    mount.attach_ingress("/live")
+    mount.detach_ingress()
+    response = await _post_ticket(mount)
+    assert response.status_code == 200
+    digest = hashlib.sha256(response.json()["ticket"].encode("ascii")).digest()
+    assert sink.grants == []
+    grant = await store.consume(
+        digest, audience="project", mount="/live", origin=ORIGIN, topic="document", now=time.time()
+    )
+    assert grant is not None
+    mount.attach_ingress("/other")
+    assert mount.ingress_config("/other")["path_prefix"] == "/other"
 
 
 def test_ingress_config_and_attach_rules(mount: LiveStateTicketMount) -> None:
