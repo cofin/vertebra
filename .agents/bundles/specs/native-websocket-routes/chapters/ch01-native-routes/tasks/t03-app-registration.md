@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: App registration and plugin notification
 description: Store WEBSOCKET routes in Vertebra.websocket_routes outside the HTTP indexes, add Vertebra.websocket, keep DI binding, name collision checks, and receive_route plugin notification so SecurityPlugin stores a plan per WebSocket route.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: tdd
 worksheet_format: compact
@@ -27,7 +27,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ad3c6e2ee
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "test_websocket_routes.py, test_app.py, codegen, cli_js, AsyncAPI suites 209 passed, 1 skipped; ruff, mypy clean"
 sources:
   - id: app
     resource: repo:src/py/vertebra/framework/_app.py::Vertebra
@@ -100,6 +103,10 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_websocket_routes.py src
 
 - Matrix tests pass, and `test_app.py` passes.
 - `handler_index` is unchanged for apps without `WEBSOCKET` routes.
+
+## Notes & Discoveries
+
+- WebSocket route layers stay in `_route_layers`, and `_refresh_bound_route_metadata` and `_register_plugin` replay cover `websocket_routes`, so application guards and plugins registered after construction reach WebSocket routes.
 
 [^app]: repo:src/py/vertebra/framework/_app.py::Vertebra
 [^security-plugin]: repo:src/py/vertebra/framework/security/plugin.py::SecurityPlugin

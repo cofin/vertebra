@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Origin policy
 description: Enforce the native WebSocket origin policy before the invoker, comparing host and port after default-port normalization and honouring x-forwarded-proto and x-forwarded-host only from trusted proxies.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: tdd
 worksheet_format: compact
@@ -25,7 +25,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: c9d678125
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "origin and app suites 29 passed; ruff, mypy clean"
 sources:
   - id: proxy-config
     resource: repo:src/py/vertebra/framework/middleware/_config.py::ProxyHeadersConfig

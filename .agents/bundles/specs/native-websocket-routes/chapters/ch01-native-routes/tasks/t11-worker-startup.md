@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Worker builds the router at startup
 description: Build NativeWebSocketRouter once at worker startup, pass it to the bridge, raise WorkerStartupError with a websocket phase and lifespan unwind on conflicts, and probe nested Vertebra mounts through the Worker.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: tdd
 worksheet_format: full
@@ -26,7 +26,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e19c95989
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "worker native WebSocket, worker, bridge, lazy mount suites 71 passed; ruff, mypy clean"
 sources:
   - id: worker
     resource: repo:src/py/vertebra/server/worker.py::Worker
@@ -91,7 +94,7 @@ uv run --no-sync pytest src/py/tests/unit/server/test_worker_native_websocket.py
 
 ## Notes & Discoveries
 
-None yet.
+- Nested `Vertebra` probe passed: with `/api` mounted as a `Vertebra` app (interface detected as ASGI), the worker registry serves `/api/chat` natively with `scope["root_path"] == "/api"`. Nested support stays. The router is built right after mount runners are created and before co-located workers start; a startup error unwinds lifespans through `Worker.run`'s shutdown path.
 
 [^worker]: repo:src/py/vertebra/server/worker.py::Worker
 [^startup-error]: repo:src/py/vertebra/server/_mounts.py::WorkerStartupError

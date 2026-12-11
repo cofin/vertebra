@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Reference docs
 description: Add mkdocstrings entries for WebSocket, WebSocketRouteOptions, and the module-level websocket decorator, and confirm every target imports.
 status: draft
-state: pending
+state: completed
 priority: P3
 verification_strategy: docs
 worksheet_format: compact
@@ -20,7 +20,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 5f60d582c
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "reference targets import; scan_public_docstrings --check-leaks passed"
 sources:
   - id: reference
     resource: repo:docs/reference/vertebra.md

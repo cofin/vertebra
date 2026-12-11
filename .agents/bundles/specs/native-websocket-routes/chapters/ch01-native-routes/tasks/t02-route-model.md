@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Route model and module-level decorator
 description: Add WebSocketRouteOptions and Route.websocket, default the options for WEBSOCKET and WS routes, normalize WS, add the module-level websocket decorator, and validate decorator-registered handlers and options.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: tdd
 worksheet_format: compact
@@ -25,7 +25,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 8e450b4ae
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "test_websocket_route_model.py with test_openapi_asyncapi_plugins.py 47 passed; ruff, mypy clean"
 sources:
   - id: router
     resource: repo:src/py/vertebra/framework/_router.py::Route

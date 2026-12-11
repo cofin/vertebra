@@ -57,4 +57,4 @@
 
 ## Open Questions
 
-- The nested `Vertebra` probe in t11 decides nested support (chapter section 2.4).
+- The nested `Vertebra` probe in t11 passes, so nested mounts are supported (chapter section 2.4).

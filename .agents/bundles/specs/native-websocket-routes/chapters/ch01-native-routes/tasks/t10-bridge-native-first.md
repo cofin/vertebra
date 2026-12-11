@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Bridge resolves native routes first
 description: Give AsgiWebSocketRegistry an optional NativeWebSocketRouter, resolve native matches before mounts and the WSGI block, and drain native sessions with close_all.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: tdd
 worksheet_format: compact
@@ -25,7 +25,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cee55c29d
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "test_websocket_asgi.py 16 passed; worker and app suites 74 passed; ruff, mypy clean"
 sources:
   - id: ws-bridge
     resource: repo:src/py/vertebra/server/_asgi/_ws_bridge.py::AsgiWebSocketRegistry
@@ -74,5 +77,9 @@ uv run --no-sync pytest src/py/tests/unit/server/test_websocket_asgi.py -q --tb=
 
 - Matrix tests pass, and existing bridge tests pass.
 - With `native_router=None`, behaviour is unchanged.
+
+## Notes & Discoveries
+
+- A native target skips the registry-level `ws_security_config`; native routes apply their own `ws_security`.
 
 [^ws-bridge]: repo:src/py/vertebra/server/_asgi/_ws_bridge.py::AsgiWebSocketRegistry

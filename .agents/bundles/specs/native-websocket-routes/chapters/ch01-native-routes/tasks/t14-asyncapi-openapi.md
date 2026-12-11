@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: AsyncAPI channels and OpenAPI exclusion
 description: Document WebSocket routes as AsyncAPI channels using receives and sends when set and the existing inference otherwise, keep the connection and DI parameters out of payloads, honour include_in_schema, and keep WebSocket routes out of OpenAPI.
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: tdd
 worksheet_format: compact
@@ -26,7 +26,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 43b67e67b
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "test_openapi_asyncapi_plugins.py 31 passed; ruff, mypy clean"
 sources:
   - id: asyncapi
     resource: repo:src/py/vertebra/framework/asyncapi.py::AsyncAPIPlugin
@@ -75,6 +78,10 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_openapi_asyncapi_plugin
 ## Acceptance Criteria
 
 - Matrix tests pass; existing AsyncAPI and OpenAPI tests pass unchanged.
+
+## Notes & Discoveries
+
+- `WebSocketConnectAuthorization` never produced an inferred payload because its schema does not build; the explicit skip keeps it out if that changes. `X | None` annotations unwrap before the skip check.
 
 [^asyncapi]: repo:src/py/vertebra/framework/asyncapi.py::AsyncAPIPlugin
 [^openapi]: repo:src/py/vertebra/framework/openapi.py::OpenAPIPlugin

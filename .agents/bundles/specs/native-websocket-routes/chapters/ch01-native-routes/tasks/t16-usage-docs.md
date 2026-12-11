@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Usage docs for native routes
 description: Document native WebSocket routes in the routing guide, cover native routes in the testing guide, and add a Litestar migration note, with every snippet run as a test.
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: docs
 worksheet_format: compact
@@ -25,7 +25,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 677dcf094
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "routing, testing, and migration snippets run; scan_public_docstrings --check-leaks passed"
 sources:
   - id: routing-guide
     resource: repo:docs/usage/routing-and-handlers.md
@@ -86,6 +89,10 @@ Run each new snippet once by piping it to `uv run --no-sync python -`.
 
 - Every number matches root `spec.md`.
 - No page mentions planning labels, task IDs, or internal tooling.
+
+## Notes & Discoveries
+
+- The routing guide states the server limits from the ingress: 10 s handshake, 64 queued messages each way, 30 s per inbound message, 64 MiB default message size.
 
 [^routing-guide]: repo:docs/usage/routing-and-handlers.md
 [^testing-guide]: repo:docs/usage/testing.md

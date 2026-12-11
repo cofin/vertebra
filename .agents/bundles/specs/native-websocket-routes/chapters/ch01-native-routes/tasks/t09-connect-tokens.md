@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Connect tokens and SecurityPlugin handshakes
 description: Consume connect tokens under ws_security with the route's policy fingerprint, accept and close with close_codes on failure, seed SecurityContext with a Principal built like Principal.from_jwt plus mapped restrictions, and prove SecurityPlugin enforces required() on handshakes.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: tdd
 worksheet_format: full
@@ -29,7 +29,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 779097d07
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "test_native_websocket_security.py 23 passed; framework/security plus native WebSocket and bridge suites 723 passed; ruff, mypy clean"
 sources:
   - id: ws-security
     resource: repo:src/py/vertebra/framework/security/websocket.py::extract_websocket_handshake
@@ -141,7 +144,7 @@ uv run --no-sync pytest src/py/tests/unit/server/test_native_websocket_security.
 
 ## Notes & Discoveries
 
-None yet.
+- Connect tokens bind to `NativeWebSocketMatch.full_path`, and `SecurityPlugin.resolve_connect_token_context` re-resolves the token principal through `identity_resolver` and `authorization_resolver`, or `security_context_provider`, before the context is cached. The work spans `3fbf39e2b` (connect tokens), `e18072a07` (full-path binding), and `779097d07` (resolver hooks); `e18072a07` calls the plugin method that `779097d07` adds, so the tests pass from `779097d07` on.
 
 [^ws-security]: repo:src/py/vertebra/framework/security/websocket.py::extract_websocket_handshake
 [^principal]: repo:src/py/vertebra/framework/security/_principal.py::Principal

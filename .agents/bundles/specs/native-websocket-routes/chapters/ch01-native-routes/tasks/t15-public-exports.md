@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Public exports
 description: Export WebSocket, WebSocketRouteOptions, and the module-level websocket decorator lazily from vertebra.framework and vertebra.
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: tdd
 worksheet_format: compact
@@ -24,7 +24,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 346fab62e
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "test_websocket_routes.py 12 passed; vertebra import stays lazy; ruff, mypy, pyright clean"
 sources:
   - id: framework-init
     resource: repo:src/py/vertebra/framework/__init__.py
@@ -66,6 +69,10 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_websocket_routes.py -q 
 ## Acceptance Criteria
 
 - The test passes, and `make lint`'s Pyright step accepts the new names.
+
+## Notes & Discoveries
+
+- The t19 index test is in the same test module and passes from `5d35d839b` on.
 
 [^framework-init]: repo:src/py/vertebra/framework/__init__.py
 [^root-init]: repo:src/py/vertebra/__init__.py
