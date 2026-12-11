@@ -602,9 +602,22 @@ class LiveStateRoom:
 
     async def _publish_projected_frames(
         self,
-        frames: list[StateDeltaFrame],
+        frames: list[tuple[StateDeltaFrame, bytes]],
         publish_fn: Callable[[str, bytes], Awaitable[None]],
+        *,
+        raise_projection_errors: bool,
     ) -> None:
+        """Project, encode once per distinct projected frame, and publish to each viewer channel.
+
+        Args:
+            frames: Canonical frames paired with their canonical encodings.
+            publish_fn: Callback that publishes encoded bytes to a viewer channel.
+            raise_projection_errors: Whether to raise the first projector error after publishing.
+
+        Raises:
+            Exception: The first projector error when ``raise_projection_errors`` is set, otherwise
+                the first publisher error.
+        """
         if self._viewers is None or self._viewer_lock is None:
             return
         with self._viewer_lock:
@@ -612,29 +625,54 @@ class LiveStateRoom:
         if not viewers:
             return
         deliveries: list[tuple[str, bytes]] = []
-        for frame in frames:
+        projection_error: Exception | None = None
+        for frame, canonical in frames:
+            memo: dict[int, bytes] = {id(frame): canonical}
+            held: list[StateDeltaFrame] = [frame]
             for vkey, bucket in viewers:
-                projected = self.project_frame(frame, bucket.principal)
-                if projected is None:
+                topic = f"{self.channel}#{vkey}"
+                try:
+                    projected = self.project_frame(frame, bucket.principal)
+                    if projected is None:
+                        continue
+                    encoded = memo.get(id(projected))
+                    if encoded is None:
+                        encoded = projected.encode()
+                        memo[id(projected)] = encoded
+                        held.append(projected)
+                except Exception as exc:
+                    _logger.exception("LiveStateRoom projection failed for viewer channel %r", topic)
+                    if projection_error is None:
+                        projection_error = exc
                     continue
-                deliveries.append((f"{self.channel}#{vkey}", projected.encode()))
-        first_error: Exception | None = None
+                deliveries.append((topic, encoded))
+        publish_error: Exception | None = None
         for channel_topic, encoded in deliveries:
             try:
                 await publish_fn(channel_topic, encoded)
             except Exception as exc:
                 _logger.exception("LiveStateRoom publish failed for viewer channel %r", channel_topic)
-                if first_error is None:
-                    first_error = exc
-        if first_error is not None:
-            raise first_error
+                if publish_error is None:
+                    publish_error = exc
+        if raise_projection_errors and projection_error is not None:
+            raise projection_error
+        if publish_error is not None:
+            raise publish_error
 
     async def broadcast_pending(
         self,
         *,
         publish_fn: Callable[[str, bytes], Awaitable[None]] | None = None,
     ) -> list[bytes]:
-        """Drain pending mutations from state and broadcast them to channel or attached viewer channels."""
+        """Drain pending mutations from state and broadcast them to channel or attached viewer channels.
+
+        Returns:
+            Canonical encoded frames, in drain order.
+
+        Raises:
+            Exception: The first projector or publisher error, raised after every other
+                viewer channel receives its frames.
+        """
         effective_publish_fn = publish_fn if publish_fn is not None else self._publish_fn
         if not self.is_projected:
             frames = self.state.drain_encoded_deltas()
@@ -643,14 +681,11 @@ class LiveStateRoom:
                 if effective_publish_fn is not None:
                     await effective_publish_fn(self.channel, payload)
             return frames
-        drained = self.state.drain_deltas()
-        canonical: list[bytes] = []
-        for frame in drained:
-            payload = frame.encode()
-            canonical.append(payload)
-            self._history.append(payload)
-        if drained and effective_publish_fn is not None:
-            await self._publish_projected_frames(drained, effective_publish_fn)
+        pairs = [(frame, frame.encode()) for frame in self.state.drain_deltas()]
+        canonical = [payload for _, payload in pairs]
+        self._history.extend(canonical)
+        if pairs and effective_publish_fn is not None:
+            await self._publish_projected_frames(pairs, effective_publish_fn, raise_projection_errors=True)
         return canonical
 
     async def handle_client_frame(
@@ -660,7 +695,14 @@ class LiveStateRoom:
         principal: Principal | None = None,
         publish_fn: Callable[[str, bytes], Awaitable[None]] | None = None,
     ) -> list[bytes]:
-        """Process an incoming client delta or action frame and return outbound response frames."""
+        """Process an incoming client delta or action frame and return outbound response frames.
+
+        Projector errors for other viewer groups are logged and never raised here.
+
+        Raises:
+            ValueError: When the frame is malformed.
+            Exception: The first publisher error, or an error from the caller's own projection.
+        """
         effective_publish_fn = publish_fn if publish_fn is not None else self._publish_fn
         frame = StateDeltaFrame.decode(raw_bytes)
         if frame.opcode == StateOpcode.SYNC_REQUEST:
@@ -671,15 +713,16 @@ class LiveStateRoom:
                 outbound = await self.broadcast_pending(publish_fn=effective_publish_fn)
                 outbound.append(result_frame.encode())
                 return outbound
-            drained = self.state.drain_deltas()
-            for delta in drained:
-                self._history.append(delta.encode())
-            if drained and effective_publish_fn is not None:
-                await self._publish_projected_frames(drained, effective_publish_fn)
+            pairs = [(delta, delta.encode()) for delta in self.state.drain_deltas()]
+            self._history.extend(payload for _, payload in pairs)
+            if pairs and effective_publish_fn is not None:
+                await self._publish_projected_frames(pairs, effective_publish_fn, raise_projection_errors=False)
             caller_outbound: list[bytes] = []
-            for delta in drained:
+            for delta, payload in pairs:
                 projected = self.project_frame(delta, principal)
-                if projected is not None:
+                if projected is delta:
+                    caller_outbound.append(payload)
+                elif projected is not None:
                     caller_outbound.append(projected.encode())
             caller_outbound.append(result_frame.encode())
             return caller_outbound
@@ -691,8 +734,12 @@ class LiveStateRoom:
                     await effective_publish_fn(self.channel, encoded)
                 return [encoded]
             if effective_publish_fn is not None:
-                await self._publish_projected_frames([frame], effective_publish_fn)
+                await self._publish_projected_frames(
+                    [(frame, encoded)], effective_publish_fn, raise_projection_errors=False
+                )
             caller_projected = self.project_frame(frame, principal)
+            if caller_projected is frame:
+                return [encoded]
             if caller_projected is None:
                 return []
             return [caller_projected.encode()]
