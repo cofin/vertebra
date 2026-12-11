@@ -293,15 +293,83 @@ def test_mounted_vertebra_sub_app() -> None:
 
 ## Testing WebSocket Endpoints
 
-Vertebra apps do not declare WebSocket routes directly. `websocket_connect`
-drives mounted ASGI and RSGI apps, including ones inside nested `Vertebra`
-mounts, and `LiveStateTicketMount` / `LiveStatePlugin`. ASGI apps receive an
-in-process `websocket` scope; RSGI apps receive an RSGI 1.6 `ws` scope and
-WebSocket protocol, the same ones the server provides. A WebSocket URL raises
-`WebSocketDenialError` with status `404` when no ASGI or RSGI mount covers it,
-or when the longest matching mount is a WSGI app. Native HTTP routes are never
-WebSocket targets: a native route path under an ASGI or RSGI mount prefix serves
-HTTP requests from the native route and WebSocket requests from that mount.
+`websocket_connect` opens native WebSocket routes registered with
+`@app.websocket`, including routes on nested `Vertebra` mounts, and drives
+mounted ASGI and RSGI apps and `LiveStateTicketMount` / `LiveStatePlugin`.
+Native routes run through the same router and handler adapter as the server,
+so guards, dependencies, origin checks, and connect tokens behave the same in
+tests. A native WebSocket route matches before any mount, so a route at
+`/live/ws` answers upgrades even with an ASGI app mounted at `/live`; HTTP
+requests to that path still reach the mount.
+
+ASGI apps receive an in-process `websocket` scope; RSGI apps receive an RSGI
+1.6 `ws` scope and WebSocket protocol, the same ones the server provides. A
+WebSocket URL raises `WebSocketDenialError` with status `404` when no native
+route or ASGI or RSGI mount covers it, or when the longest matching mount is a
+WSGI app. Native HTTP routes are never WebSocket targets: a native HTTP route
+path under an ASGI or RSGI mount prefix serves HTTP requests from the native
+route and WebSocket requests from that mount.
+
+Entering the client builds the native WebSocket routes, so a route whose
+dependencies cannot resolve, or that conflicts with another route, raises
+`ImproperConfigurationError` from `with SyncTestClient(app)` after the started
+lifespans shut down. Routes registered after entry are picked up on the next
+`websocket_connect`.
+
+```python
+import pytest
+
+from vertebra import Vertebra, WebSocket
+from vertebra.framework import WebSocketDisconnect
+from vertebra.testing import SyncTestClient, WebSocketDenialError
+
+
+def build_app() -> Vertebra:
+    app = Vertebra()
+
+    @app.websocket("/echo/{name}")
+    async def echo(socket: WebSocket, name: str) -> None:
+        await socket.accept()
+        async for text in socket.iter_text():
+            if text == "boom":
+                raise RuntimeError("handler failed")
+            await socket.send_text(f"{name}: {text}")
+
+    @app.websocket("/broken")
+    async def broken(socket: WebSocket) -> None:
+        raise RuntimeError("failed before accept")
+
+    return app
+
+
+def test_native_websocket_route() -> None:
+    with SyncTestClient(build_app()) as client:
+        with client.websocket_connect("/echo/ada") as ws:
+            ws.send_text("hi")
+            assert ws.receive_text() == "ada: hi"
+            ws.send_text("boom")
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_text()
+            assert closed.value.code == 1011
+        with pytest.raises(WebSocketDenialError) as denied:
+            with client.websocket_connect("/broken"):
+                pass
+        assert denied.value.status_code == 500
+
+
+def test_native_websocket_route_raises_server_errors() -> None:
+    with SyncTestClient(build_app(), raise_server_exceptions=True) as client:
+        with pytest.raises(RuntimeError, match="failed before accept"):
+            with client.websocket_connect("/broken"):
+                pass
+```
+
+With `raise_server_exceptions=True`, an unexpected handler exception propagates
+out of the session. With the default `False`, the client reports what the
+server sends: HTTP `500` (`WebSocketDenialError`, close code `1011`) before
+`accept()`, or close `1011` after it. Without the `websocket.http.response`
+extension (`extensions={}`), a failure before `accept()` closes with `1011`
+instead.
 
 An RSGI app that calls `protocol.close(status)` before `accept()` rejects the
 upgrade with HTTP `status` (`403` unless it is a 4xx or 5xx code), and one that

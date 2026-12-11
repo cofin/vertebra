@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Test client reaches native routes
 description: Build NativeWebSocketRouter at test-client entry and call its match before resolve_websocket_mount in websocket_connect, the same order the worker uses, driving matches through NativeWebSocketApp.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: tdd
 worksheet_format: compact
@@ -25,7 +25,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 85f13cd2d
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "tests/unit/testing 159 passed; ruff, mypy clean"
 sources:
   - id: test-client
     resource: repo:src/py/vertebra/testing/_client.py::_BaseTestClient
@@ -79,6 +82,10 @@ uv run --no-sync pytest src/py/tests/unit/testing/test_client_native_websocket.p
 
 - Matrix tests pass, and every existing `test_client.py` test passes.
 - The client imports the router and adapter; it reimplements no guard, DI, or close mapping.
+
+## Notes & Discoveries
+
+- The work spans `56efee0ce` (native routing in the test clients) and `85f13cd2d` (pre-accept denial). Without `raise_server_exceptions`, an exception before `accept()` now raises `WebSocketDenialError(500)` (close code `1011`, reason `Internal Server Error`) when the scope advertises `websocket.http.response`, and `WebSocketDisconnect(1011)` otherwise, for native routes and mounts alike (`testing/_websocket.py`). Reusing one `Vertebra` app across sequential test clients fails DI after the first client closes the app DI context; HTTP handlers with dependencies fail the same way, so tests build a fresh app per client.
 
 [^test-client]: repo:src/py/vertebra/testing/_client.py::_BaseTestClient
 [^test-ws]: repo:src/py/vertebra/testing/_websocket.py::resolve_websocket_mount

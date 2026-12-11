@@ -65,6 +65,24 @@ Top-level application and routing primitives in `vertebra`, base `msgspec.Struct
         - with_prefix
         - with_context
 
+::: vertebra.framework._router.websocket
+    options:
+      heading_level: 3
+      separate_signature: false
+      summary: false
+
+::: vertebra.framework._router.WebSocketRouteOptions
+    options:
+      heading_level: 3
+      separate_signature: false
+      summary: false
+
+::: vertebra.framework._websocket.WebSocket
+    options:
+      heading_level: 3
+      separate_signature: false
+      summary: false
+
 ## Configuration & Plugins
 
 `Vertebra` threads a mutable `AppConfig` through `on_app_init` hooks and every

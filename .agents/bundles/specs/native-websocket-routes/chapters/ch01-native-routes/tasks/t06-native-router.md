@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Native router with eager compilation
 description: Add NativeWebSocketRouter, which collects servable WebSocket routes from the root app and live nested Vertebra mounts, compiles every HandlerSpec at construction, rejects conflicts, and matches paths with typed params.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: tdd
 worksheet_format: full
@@ -26,7 +26,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: d8415131a
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "test_native_websocket_router.py 10 passed; ruff, mypy clean"
 sources:
   - id: handler-spec
     resource: repo:src/py/vertebra/server/_handler_spec.py::compile_handler_spec
@@ -107,7 +110,7 @@ uv run --no-sync pytest src/py/tests/unit/server/test_native_websocket_router.py
 
 ## Notes & Discoveries
 
-None yet.
+- `WebSocket.path_params` holds converted values; `NativeWebSocketMatch.raw_path_params` keeps the matched strings. `NativeWebSocketMatch` also carries `full_path`, the connect-token route name, and the covering `SecurityPlugin`.
 
 [^handler-spec]: repo:src/py/vertebra/server/_handler_spec.py::compile_handler_spec
 [^realtime-collect]: repo:src/py/vertebra/server/_realtime.py::collect_realtime_mounts

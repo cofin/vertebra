@@ -565,6 +565,40 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
         return app_config
 
+    async def resolve_connect_token_context(self, context: SecurityContext, request: Request) -> SecurityContext:
+        """Re-resolve a connect-token ``SecurityContext`` through this plugin's identity hooks.
+
+        With a ``security_context_provider``, the provider runs on the handshake request
+        and its context replaces the token context; it must authenticate the token's
+        subject. Otherwise ``identity_resolver`` and ``authorization_resolver`` run on the
+        token principal, as they do for HTTP requests.
+
+        Args:
+            context: Context derived from the consumed connect token.
+            request: Handshake request.
+
+        Returns:
+            The resolved context.
+
+        Raises:
+            NotAuthorizedException: The hooks reject the principal or resolve a different
+                subject.
+        """
+        token_principal = context.principal
+        subject = token_principal.subject if token_principal is not None else None
+        if self._security_context_provider is not None:
+            provided = await self._invoke_custom_context_provider_async(request)
+            if not provided.is_authenticated or provided.principal is None or provided.principal.subject != subject:
+                msg = "WebSocket connect token identity was not confirmed"
+                raise NotAuthorizedException(msg)
+            return msgspec.structs.replace(provided, restrictions=(*provided.restrictions, *context.restrictions))
+        principal = await self._apply_identity_resolver_async(token_principal, request)
+        if principal is None or not principal.is_authenticated:
+            msg = "WebSocket connect token identity was not confirmed"
+            raise NotAuthorizedException(msg)
+        authorization = await self._apply_authorization_resolver_async(principal, request)
+        return msgspec.structs.replace(context, principal=principal, authorization=authorization)
+
     def receive_route(self, route: Route) -> None:
         """Compile and validate the route-level ``SecurityRuntimePlan`` stored under ``RUNTIME_PLAN_OPT_KEY``."""
         handler_id = _make_handler_id(route.method, route.path)
@@ -655,7 +689,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
     def _resolve_session_cookie_on_ready(self, app: Vertebra) -> None:
         """Index app routes for multi-app isolation and resolve the active session cookie name."""
-        self._routes_by_app[id(app)] = {_make_handler_id(route.method, route.path): route for route in app.routes}
+        self._routes_by_app[id(app)] = {
+            _make_handler_id(route.method, route.path): route for route in (*app.routes, *app.websocket_routes)
+        }
         if self._config.session_cookie is not None:
             return
         session_cfg = app.state.get("session_config")

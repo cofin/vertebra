@@ -309,6 +309,13 @@ class AsyncWebSocketTestSession:
             raise self._server_exception
         self._close_code = 1011
         self._close_reason = "Internal Server Error"
+        if "websocket.http.response" in (self._scope.get("extensions") or {}):
+            raise WebSocketDenialError(
+                500,
+                body=b"Internal Server Error",
+                code=1011,
+                reason="Internal Server Error",
+            )
         raise WebSocketDisconnect(code=1011, reason="Internal Server Error")
 
     async def send_text(self, data: str) -> None:

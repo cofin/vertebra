@@ -35,6 +35,7 @@ from vertebra.server._exception_policy import (
 )
 from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server._handler_spec import HandlerSpec, compile_handler_table
+from vertebra.server._native_websocket import NativeWebSocketApp, NativeWebSocketRouter
 from vertebra.server._offload import is_rust_offload_active
 from vertebra.server._responses import (
     _RAW_BUFFER_TYPES,
@@ -122,6 +123,8 @@ class _BaseTestClient:
         "_router",
         "_run_lifespan",
         "_table_signature",
+        "_websocket_route_count",
+        "_websocket_router",
     )
 
     def __init__(
@@ -169,6 +172,8 @@ class _BaseTestClient:
         self._app_middleware_pipeline: NextHandler | None
         self._router: TestRouter
         self._table_signature: tuple[int, int, int, bool]
+        self._websocket_router: NativeWebSocketRouter | None = None
+        self._websocket_route_count: int = -1
         self._compile_tables()
 
     @property
@@ -257,12 +262,27 @@ class _BaseTestClient:
         if current_signature != self._table_signature:
             self._compile_tables()
 
+    def _refresh_websocket_router(self) -> NativeWebSocketRouter:
+        """Build the native WebSocket router, again whenever the WebSocket route count changes.
+
+        Raises:
+            ImproperConfigurationError: Native WebSocket routes conflict or fail to compile.
+        """
+        route_count = len(self._app.websocket_routes)
+        router = self._websocket_router
+        if router is None or route_count != self._websocket_route_count:
+            router = NativeWebSocketRouter.from_app(self._app)
+            self._websocket_router = router
+            self._websocket_route_count = route_count
+        return router
+
     async def _startup_lifespans(self) -> None:
         """Start the target application and all compiled mounted sub-application lifespans."""
         await self._app.startup()
         try:
             self._refresh_tables_if_changed()
             await self._mount_lifespans.startup(self._compiled_mounts)
+            self._refresh_websocket_router()
         except BaseException:
             try:
                 await self._mount_lifespans.shutdown()
@@ -368,13 +388,22 @@ class _BaseTestClient:
         client: tuple[str, int] | None,
         extensions: Mapping[str, Mapping[str, Any]] | None,
     ) -> tuple[Any, dict[str, Any]]:
-        """Resolve a mounted ASGI or RSGI WebSocket target and build its ASGI 3.0 scope."""
+        """Resolve a native WebSocket route or a mounted ASGI or RSGI target and build its ASGI 3.0 scope."""
         self._refresh_tables_if_changed()
         scheme, netloc, path, path_with_query = self._resolve_url(url, params=params)
-        match = resolve_websocket_mount(self._compiled_mounts, path)
-        if match is None:
-            raise WebSocketDenialError(404, body=b"Not Found")
-        mount, full_root_path, stripped_path = match
+        native = self._refresh_websocket_router().match(path)
+        target: Any
+        lifespan_state: Mapping[str, Any]
+        if native is not None:
+            target = NativeWebSocketApp(native)
+            full_root_path, stripped_path, lifespan_state = native.root_path, native.path, {}
+        else:
+            match = resolve_websocket_mount(self._compiled_mounts, path)
+            if match is None:
+                raise WebSocketDenialError(404, body=b"Not Found")
+            mount, full_root_path, stripped_path = match
+            target = RsgiWebSocketApp(mount.target) if mount.protocol == "rsgi" else mount.target
+            lifespan_state = mount.lifespan_state
         merged_headers = self._merge_headers(
             netloc=netloc,
             request_headers=headers,
@@ -392,10 +421,9 @@ class _BaseTestClient:
             headers=merged_headers,
             client=resolved_client,
             subprotocols=subprotocols,
-            lifespan_state=mount.lifespan_state,
+            lifespan_state=lifespan_state,
             extensions=extensions,
         )
-        target = RsgiWebSocketApp(mount.target) if mount.protocol == "rsgi" else mount.target
         return target, scope
 
     def _prepare_nested_request(
@@ -1809,7 +1837,7 @@ class SyncTestClient(_BaseTestClient):
         extensions: Mapping[str, Mapping[str, Any]] | None = None,
         handshake_timeout: float | None = 5.0,
     ) -> Iterator[SyncWebSocketTestSession]:
-        """Open a synchronous in-process WebSocket session against a mounted ASGI or RSGI application.
+        """Open a synchronous in-process WebSocket session against a native route or a mounted ASGI or RSGI application.
 
         Args:
             url: Absolute or base-relative URL; the scheme selects ``ws`` or ``wss``.
@@ -1826,9 +1854,12 @@ class SyncTestClient(_BaseTestClient):
             The accepted session, closed with code ``1000`` on exit.
 
         Raises:
-            WebSocketDenialError: The path matches no ASGI or RSGI mount or the server denied the upgrade with an HTTP response.
-            WebSocketDisconnect: The server closed before accepting, or the application raised
-                before accepting with ``raise_server_exceptions=False`` (code ``1011``).
+            WebSocketDenialError: The path matches no native route or ASGI or RSGI mount, the server denied the
+                upgrade with an HTTP response, or the application raised before accepting with
+                ``raise_server_exceptions=False`` (status ``500``, code ``1011``).
+            WebSocketDisconnect: The server closed before accepting, or the application raised before accepting
+                with ``raise_server_exceptions=False`` and without the ``websocket.http.response`` extension
+                (code ``1011``).
             Exception: The application raised before accepting with ``raise_server_exceptions=True``;
                 the original exception propagates unchanged.
             RuntimeError: Called inside a running event loop.
@@ -2101,7 +2132,7 @@ class AsyncTestClient(_BaseTestClient):
         extensions: Mapping[str, Mapping[str, Any]] | None = None,
         handshake_timeout: float | None = 5.0,
     ) -> AsyncIterator[AsyncWebSocketTestSession]:
-        """Open an asynchronous in-process WebSocket session against a mounted ASGI or RSGI application.
+        """Open an asynchronous in-process WebSocket session against a native route or a mounted ASGI or RSGI application.
 
         Args:
             url: Absolute or base-relative URL; the scheme selects ``ws`` or ``wss``.
@@ -2118,9 +2149,12 @@ class AsyncTestClient(_BaseTestClient):
             The accepted ``AsyncWebSocketTestSession``, closed with code ``1000`` on exit.
 
         Raises:
-            WebSocketDenialError: The path matches no ASGI or RSGI mount or the server denied the upgrade with an HTTP response.
-            WebSocketDisconnect: The server closed before accepting, or the application raised
-                before accepting with ``raise_server_exceptions=False`` (code ``1011``).
+            WebSocketDenialError: The path matches no native route or ASGI or RSGI mount, the server denied the
+                upgrade with an HTTP response, or the application raised before accepting with
+                ``raise_server_exceptions=False`` (status ``500``, code ``1011``).
+            WebSocketDisconnect: The server closed before accepting, or the application raised before accepting
+                with ``raise_server_exceptions=False`` and without the ``websocket.http.response`` extension
+                (code ``1011``).
             Exception: The application raised before accepting with ``raise_server_exceptions=True``;
                 the original exception propagates unchanged.
             TimeoutError: The handshake did not finish within ``handshake_timeout``.

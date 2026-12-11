@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: SecurityPlugin index includes WebSocket routes
 description: Add app.websocket_routes to SecurityPlugin._routes_by_app as a defensive guard, so a request type that exposes app still finds the WebSocket route plan.
 status: draft
-state: pending
+state: completed
 priority: P3
 verification_strategy: tdd
 worksheet_format: compact
@@ -22,7 +22,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 5d35d839b
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "test_websocket_routes.py, security e2e, native WebSocket security suites 46 passed; ruff, mypy clean"
 sources:
   - id: security-plugin
     resource: repo:src/py/vertebra/framework/security/plugin.py::SecurityPlugin

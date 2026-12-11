@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Connect tokens and SecurityPlugin handshakes
 description: Consume connect tokens under ws_security with the route's policy fingerprint, accept and close with close_codes on failure, seed SecurityContext with a Principal built like Principal.from_jwt plus mapped restrictions, and prove SecurityPlugin enforces required() on handshakes.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: tdd
 worksheet_format: full
@@ -20,15 +20,19 @@ read_set:
 files:
   - src/py/vertebra/server/_native_websocket.py
   - src/py/vertebra/framework/security/websocket.py
+  - src/py/vertebra/framework/security/plugin.py
   - src/py/tests/unit/server/test_native_websocket_security.py
 tests:
   - src/py/tests/unit/server/test_native_websocket_security.py
-estimated_loc: 230
+estimated_loc: 300
 plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 779097d07
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "test_native_websocket_security.py 23 passed; framework/security plus native WebSocket and bridge suites 723 passed; ruff, mypy clean"
 sources:
   - id: ws-security
     resource: repo:src/py/vertebra/framework/security/websocket.py::extract_websocket_handshake
@@ -73,10 +77,15 @@ def security_context_from_connect_authorization(
   - Builds the principal with `Principal.from_jwt(AuthenticatedPrincipal(sub=authorization.subject_id, scopes=<scopes>, claims=dict(authorization.claims)))`. Scopes come from a `scope` claim split on spaces or a `scopes` list claim.
   - Maps `restrictions`: one `CredentialRestrictions` becomes a 1-tuple, a sequence of them stays a tuple, `None` becomes `()`.
 - `_admit` under `ws_security`:
-  - Calls `extract_websocket_handshake(scope["headers"], scope["query_string"], config, route_name=route.name or route.path, policy_fingerprint=<plan fingerprint>)`. The fingerprint comes from `route.opt[RUNTIME_PLAN_OPT_KEY]` when a `SecurityPlugin` plan exists, else `None`.
+  - Calls `extract_websocket_handshake(scope["headers"], scope["query_string"], config, route_name=match.full_path, policy_fingerprint=<plan fingerprint>)`. `full_path` is the mount prefix joined with the route template, so a token binds to exactly one route across the application tree; `route.name` is not used. The fingerprint comes from `route.opt[RUNTIME_PLAN_OPT_KEY]` when a `SecurityPlugin` plan exists, else `None`.
   - On failure, sends `websocket.accept`, then `websocket.close` with the result's close code, and returns false.
   - On success, stores the authorization in `request.state[WEBSOCKET_AUTHORIZATION_STATE_KEY]`, passes it to `WebSocket.authorization`, and stores the context in `request.state[_SECURITY_CONTEXT_STATE_KEY]`.
-- The cached context bypasses `SecurityConfig.identity_resolver` and `authorization_resolver`: the token's claims are the identity. ch01:t16 documents this.
+- When the route has a `SecurityPlugin` plan, `SecurityPlugin.resolve_connect_token_context(context, request)` runs before the context is cached:
+  - With a `security_context_provider`, the provider's context replaces the token context and must authenticate the token's subject; token restrictions still apply.
+  - Otherwise `identity_resolver` and then `authorization_resolver` run on the token principal, as they do for HTTP requests.
+  - A rejection (`None` from `identity_resolver`, any `HTTPException`, or a provider that does not confirm the subject) sends `websocket.accept`, then `websocket.close` with `close_codes.unauthorized`.
+- Without a plugin, the claims-derived principal is the identity.
+- `NativeWebSocketRouter.from_app` raises `ImproperConfigurationError` when two routes share a full path, which is also their connect-token route name.
 
 ## Edge Cases & Error Semantics
 
@@ -90,6 +99,13 @@ def security_context_from_connect_authorization(
 | Valid token with restrictions | `effective_authorization` narrowed |
 | `SecurityPlugin(require_default=True)`, no token route, no credentials | HTTP 401 from the plugin guard |
 | `SecurityPlugin(require_default=True)`, `ws_security` route, valid token | Handler runs |
+| Token issued for `/a/chat`, presented at `/b/chat`, or issued by route name or bare path | accept, close `4403` |
+| Two `ws_security` routes resolve to the same full path | `ImproperConfigurationError` at router build |
+| `identity_resolver` returns `None` or raises `HTTPException` | accept, close `4403` |
+| `identity_resolver` or `authorization_resolver` changes roles | Guards and handlers see the resolved roles |
+| `security_context_provider` confirms the token subject | Handler runs with the provider context |
+| `security_context_provider` resolves another subject or none | accept, close `4403` |
+| No `SecurityPlugin` | Claims-derived principal |
 | Route `auth=public()` | Handler runs without credentials |
 
 ## Public-Seam Test Blueprint
@@ -104,6 +120,13 @@ Use `MemoryWebSocketConnectTokenStore`, `WebSocketConnectTokenIssuer`, and a rea
 | `test_restrictions_narrow_authorization` | Restricted capability missing from `effective_authorization` |
 | `test_security_plugin_required_policy_rejects_handshake_401` | 401 with `www-authenticate` |
 | `test_security_plugin_accepts_connect_token_principal` | Accepted under `require_default=True` |
+| `test_token_for_one_mounted_route_is_refused_on_another` | Token for `/a/chat`, or by name or bare path, closes `4403` at `/b/chat` |
+| `test_secured_routes_sharing_a_token_route_name_fail_at_build` | `ImproperConfigurationError` naming the full path |
+| `test_identity_resolver_rejecting_a_disabled_user_refuses_handshake` | `4403`, handler not run |
+| `test_resolved_roles_are_what_guards_see` | Identity and authorization resolvers both drive guards |
+| `test_without_plugin_claims_drive_guards` | Claims roles decide the guard |
+| `test_custom_context_provider_must_confirm_token_subject` | Same subject runs, other subject closes `4403` |
+| `test_resolver_permission_error_closes_unauthorized` | `PermissionDeniedException` detail is the close reason |
 
 ## Verification
 
@@ -121,7 +144,7 @@ uv run --no-sync pytest src/py/tests/unit/server/test_native_websocket_security.
 
 ## Notes & Discoveries
 
-None yet.
+- Connect tokens bind to `NativeWebSocketMatch.full_path`, and `SecurityPlugin.resolve_connect_token_context` re-resolves the token principal through `identity_resolver` and `authorization_resolver`, or `security_context_provider`, before the context is cached. The work spans `3fbf39e2b` (connect tokens), `e18072a07` (full-path binding), and `779097d07` (resolver hooks); `e18072a07` calls the plugin method that `779097d07` adds, so the tests pass from `779097d07` on.
 
 [^ws-security]: repo:src/py/vertebra/framework/security/websocket.py::extract_websocket_handshake
 [^principal]: repo:src/py/vertebra/framework/security/_principal.py::Principal

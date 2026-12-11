@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Request seeds and WebSocket providers
 description: Let WebSocket handlers receive WebSocket and WebSocketConnectAuthorization by bare annotation through providers registered once on the app registry, reject them on HTTP routes at compile time, let providers depend on them through TypeDependency, and add fallback security providers on WebSocket route registries.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: tdd
 worksheet_format: full
@@ -28,7 +28,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f81b406a6
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "seed, router DI, Vertebra DI, WebSocket route suites 78 passed; dispatch, security, app, DI registry suites 923 passed; ruff, mypy clean"
 sources:
   - id: args
     resource: repo:src/py/vertebra/server/_args.py
@@ -88,7 +91,7 @@ Fix the injection gap: a bare `socket: WebSocket` parameter falls through `_matc
 | No `SecurityPlugin`, `principal: Principal` | Token principal or anonymous |
 | HTTP routes without these annotations | Plans unchanged |
 
-Connect-token contexts are built by ch01:t09 and do not pass through `SecurityConfig.identity_resolver` or `authorization_resolver`.
+Connect-token contexts are built by ch01:t09. With a `SecurityPlugin` plan they pass through its `identity_resolver` and `authorization_resolver`, or its `security_context_provider`, before they are cached.
 
 ## Public-Seam Test Blueprint
 
@@ -123,7 +126,7 @@ uv run --no-sync pytest src/py/tests/unit/server/test_websocket_seeds.py src/py/
 
 ## Notes & Discoveries
 
-None yet.
+- `_handler_spec.py` passes `bound_route=ctx.bound_route` to `_compile_handler_param_plans`; it is the only caller. `_app.py` imports `_SECURITY_CONTEXT_STATE_KEY` from `security.plugin`. A `SecurityPlugin` with no authentication source resolves its default context and ignores a cached connect-token context.
 
 [^args]: repo:src/py/vertebra/server/_args.py
 [^registry]: repo:src/py/vertebra/framework/di/_registry.py

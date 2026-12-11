@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Native adapter and close mapping
 description: Add NativeWebSocketApp, an ASGI WebSocket callable that builds the handshake Request, stores the WebSocket in request.state, runs the precompiled invoker with guards and DI, and maps outcomes to HTTP denials or close codes.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: tdd
 worksheet_format: full
@@ -26,7 +26,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6c258fc9f
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "native WebSocket app and router suites 26 passed; ruff, mypy clean"
 sources:
   - id: rsgi-ws
     resource: repo:src/py/vertebra/server/_rsgi/_websocket.py::RsgiWebSocketApp
@@ -106,7 +109,7 @@ uv run --no-sync pytest src/py/tests/unit/server/test_native_websocket_app.py sr
 
 ## Notes & Discoveries
 
-None yet.
+- The `AsgiWebSocketPeer` queue-backed ASGI double lives in the shared `tests/unit/server/_server_doubles.py`.
 
 [^rsgi-ws]: repo:src/py/vertebra/server/_rsgi/_websocket.py::RsgiWebSocketApp
 [^handler-spec]: repo:src/py/vertebra/server/_handler_spec.py::HandlerSpec

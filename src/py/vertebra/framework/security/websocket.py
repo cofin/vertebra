@@ -13,15 +13,18 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from ipaddress import AddressValueError, IPv4Address, IPv6Address
 from string import hexdigits
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlsplit
 
 import msgspec
 
+from vertebra.framework.security._principal import (
+    AuthenticatedPrincipal,
+    CredentialRestrictions,
+    Principal,
+    SecurityContext,
+)
 from vertebra.utils.validation import FrozenDict
-
-if TYPE_CHECKING:
-    from vertebra.framework.security._principal import Principal
 
 __all__ = (
     "MAXIMUM_CONNECT_TOKEN_TTL",
@@ -37,6 +40,7 @@ __all__ = (
     "WebSocketHandshakeResult",
     "WebSocketSecurityConfig",
     "extract_websocket_handshake",
+    "security_context_from_connect_authorization",
     "validate_websocket_origin",
 )
 
@@ -692,6 +696,51 @@ async def extract_websocket_handshake(
         origin=origin,
         policy_fingerprint=policy_fingerprint,
         now=now,
+    )
+
+
+def security_context_from_connect_authorization(
+    authorization: WebSocketConnectAuthorization,
+    *,
+    client_ip: str,
+    headers: Mapping[str, str],
+) -> SecurityContext:
+    """Build the ``SecurityContext`` a consumed connect token establishes for a handshake.
+
+    The principal is built like ``Principal.from_jwt`` from the token's subject and
+    claims, with scopes from a space-separated ``scope`` claim or a ``scopes`` list
+    claim. The token's restrictions narrow ``effective_authorization``.
+
+    Args:
+        authorization: Consumed connect-token authorization.
+        client_ip: Peer IP address of the handshake.
+        headers: Handshake request headers.
+
+    Returns:
+        Authenticated security context for the connection.
+    """
+    claims = dict(authorization.claims)
+    raw_scope = claims.get("scope")
+    raw_scopes = claims.get("scopes")
+    if isinstance(raw_scope, str):
+        scopes = tuple(item for item in raw_scope.split() if item)
+    elif isinstance(raw_scopes, list | tuple):
+        scopes = tuple(str(item) for item in raw_scopes if str(item))
+    else:
+        scopes = ()
+    principal = Principal.from_jwt(AuthenticatedPrincipal(sub=authorization.subject_id, scopes=scopes, claims=claims))
+    raw_restrictions = authorization.restrictions
+    if raw_restrictions is None:
+        restrictions: tuple[CredentialRestrictions, ...] = ()
+    elif isinstance(raw_restrictions, CredentialRestrictions):
+        restrictions = (raw_restrictions,)
+    else:
+        restrictions = tuple(raw_restrictions)
+    return SecurityContext(
+        principal=principal,
+        client_ip=client_ip,
+        headers=dict(headers),
+        restrictions=restrictions,
     )
 
 

@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Codegen collects WebSocket routes
 description: Make RouteCollector honour WebSocketRouteOptions receives and sends for WebSocket routes, keep the message-shaped handler convention as the fallback, and keep the connection, seeds, and DI markers out of route params.
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: tdd
 worksheet_format: compact
@@ -24,7 +24,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b715b8934
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "codegen TypeScript, suite, Inertia/AsyncAPI, cli_js suites 67 passed, 2 skipped; ruff, mypy clean"
 sources:
   - id: codegen
     resource: repo:src/py/vertebra/build/codegen/_metadata.py::RouteCollector

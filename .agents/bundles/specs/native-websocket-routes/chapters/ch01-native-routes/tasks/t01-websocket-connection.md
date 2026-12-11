@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: WebSocket connection object
 description: Add the public WebSocket connection class over ASGI receive and send, with accept, typed receive and send, iteration, close, protocol-error close codes, and the request.state keys the seeds read.
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: tdd
 worksheet_format: compact
@@ -26,7 +26,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 43c1aa8fd
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "test_websocket_connection.py 12 passed; ruff, mypy clean"
 sources:
   - id: rsgi-ws
     resource: repo:src/py/vertebra/server/_rsgi/_websocket.py::RsgiWebSocketProtocol

@@ -368,6 +368,7 @@ def _plan_handler_compilation(
         handler_name=ctx.handler_name,
         route_registry=route_registry,
         path_param_names=ctx.path_param_names,
+        bound_route=ctx.bound_route,
     )
 
     if route_registry is None and (has_di_context_param or guards_need_di_context):

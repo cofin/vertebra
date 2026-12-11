@@ -27,7 +27,10 @@ from vertebra.build.codegen.zod import ZodGenerator
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import RouteNameCollisionError
 from vertebra.framework._router import Route
+from vertebra.framework._websocket import WebSocket
+from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.procedures import ProcedureRouter
+from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 from vertebra.utils.serializers import decode_grpc_frame, decode_json, encode_grpc_frame_into
 
 
@@ -925,3 +928,61 @@ def _assert_no_duplicate_namespace_types(types_dts: str) -> None:
             continue
         if line == "}" and stack:
             stack.pop()
+
+
+class _RoomService:
+    def handle(self, room_id: int) -> str:
+        return str(room_id)
+
+
+def _websocket_route_metadata(app: Vertebra) -> RouteMetadata:
+    (meta,) = [route for route in RouteCollector().collect(app) if route.protocol == "websocket"]
+    return meta
+
+
+def test_native_websocket_route_uses_receives_and_sends() -> None:
+    app = Vertebra()
+
+    @app.websocket("/rooms/{room_id:int}", receives=CreateUserInput, sends=User)
+    async def room(socket: WebSocket, room_id: int, data: str = "") -> None:
+        await socket.accept()
+
+    meta = _websocket_route_metadata(app)
+    ts_out = TypeScriptGenerator().generate([meta])
+
+    assert meta.receive_schema is not None
+    assert meta.send_schema is not None
+    assert "receive: CreateUserInput; send: User" in ts_out
+    assert set(meta.params) == {"room_id", "data"}
+
+
+def test_native_websocket_route_excludes_socket_and_dependencies() -> None:
+    app = Vertebra(dependencies={_RoomService: Provider(_RoomService, key=_RoomService)})
+
+    @app.websocket("/rooms/{room_id:int}")
+    async def room(
+        socket: WebSocket,
+        room_id: int,
+        rooms: TypeDependency[_RoomService],
+        auth: WebSocketConnectAuthorization | None = None,
+    ) -> None:
+        await socket.accept()
+
+    meta = _websocket_route_metadata(app)
+
+    assert list(meta.params) == ["room_id"]
+    assert meta.receive_schema is None
+    assert meta.send_schema is None
+
+
+def test_message_shaped_websocket_route_keeps_inference() -> None:
+    app = Vertebra()
+
+    async def chat_room(room_id: str, data: CreateUserInput) -> User:
+        return User(id=1, name=f"{room_id}:{data.name}")
+
+    app.add_route(Route(method="WS", path="/ws/rooms/{room_id:str}", handler=chat_room))
+    meta = _websocket_route_metadata(app)
+
+    assert list(meta.params) == ["room_id"]
+    assert "receive: CreateUserInput; send: User" in TypeScriptGenerator().generate([meta])

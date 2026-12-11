@@ -18,9 +18,11 @@ from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import TypeNode, UnknownType
 from vertebra.framework._app import State, Vertebra
 from vertebra.framework._exceptions import RouteNameCollisionError
-from vertebra.framework._router import Route
+from vertebra.framework._router import Route, WebSocketRouteOptions, is_servable_websocket_handler
+from vertebra.framework._websocket import WebSocket
 from vertebra.framework.di import DIRegistry, inspect_callable_bindings
 from vertebra.framework.security import Principal, SecurityContext
+from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 from vertebra.utils.text import slugify
 
 __all__ = (
@@ -199,7 +201,7 @@ class RouteCollector:
     def _collect_vertebra(self, app: Vertebra, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
         selected_routes: list[tuple[Route, bool, str | None]] = []
         seen_paths: dict[tuple[str, str], int] = {}
-        for route in app.routes:
+        for route in (*app.routes, *app.websocket_routes):
             if _is_type_gen_disabled(route.opt):
                 continue
             is_schema_hidden = (not route.include_in_schema) or bool(route.opt.get("exclude_from_schema"))
@@ -381,19 +383,18 @@ class RouteCollector:
                 preferred_name=preferred_name,
                 include_in_schema=not is_schema_hidden,
                 explicit_name=bool(preferred_name),
+                options=route.websocket,
+                injected_names=self._injected_parameter_names(
+                    route.handler,
+                    di_registry=di_registry,
+                    di_plugins=di_plugins,
+                    extra_seed_types=(WebSocket, WebSocketConnectAuthorization),
+                ),
             )
         handler = route.handler
         params, return_type = self._extractor.extract(handler)
         excluded_names: set[str] = {"request", "req", "_controller_self", "socket", "ws", "websocket"}
-        seed_types: set[type[Any]] = set(_FRAMEWORK_SEED_TYPES)
-        if di_registry is not None:
-            for key, provider in di_registry.providers.items():
-                if provider.is_seed and isinstance(key, type):
-                    seed_types.add(key)
-        seed_type_tuple = tuple(seed_types)
-        for binding in inspect_callable_bindings(handler, di_plugins=di_plugins):
-            if binding.marker is not None or _is_seed_type(binding.annotation, seed_type_tuple):
-                excluded_names.add(binding.name)
+        excluded_names.update(self._injected_parameter_names(handler, di_registry=di_registry, di_plugins=di_plugins))
 
         filtered_params = {k: v for k, v in params.items() if k not in excluded_names}
         handler_name = getattr(handler, "__name__", getattr(handler, "__qualname__", "handler"))
@@ -451,17 +452,31 @@ class RouteCollector:
         preferred_name: str | None = None,
         include_in_schema: bool = True,
         explicit_name: bool = False,
+        options: WebSocketRouteOptions | None = None,
+        injected_names: frozenset[str] = frozenset(),
     ) -> RouteMetadata:
         params, return_type = self._extractor.extract(handler)
         excluded_names = {"request", "req", "self", "cls", "_controller_self", "socket", "ws", "websocket"}
+        excluded_names.update(injected_names)
+        receives = options.receives if options is not None else None
+        sends = options.sends if options is not None else None
         receive_schema: TypeNode | None = None
-        for key in ("data", "payload", "message"):
-            if key in params and not isinstance(params[key], UnknownType):
-                receive_schema = params[key]
-                excluded_names.add(key)
-                break
+        if receives is not None:
+            receive_schema = self._extractor.from_hint(receives)
+        else:
+            for key in ("data", "payload", "message"):
+                if key in params and key not in excluded_names and not isinstance(params[key], UnknownType):
+                    receive_schema = params[key]
+                    excluded_names.add(key)
+                    break
         filtered_params = {k: v for k, v in params.items() if k not in excluded_names}
-        send_schema: TypeNode | None = None if isinstance(return_type, UnknownType) else return_type
+        send_schema: TypeNode | None
+        if sends is not None:
+            send_schema = self._extractor.from_hint(sends)
+        elif isinstance(return_type, UnknownType) or is_servable_websocket_handler(handler):
+            send_schema = None
+        else:
+            send_schema = return_type
         handler_name = getattr(handler, "__name__", getattr(handler, "__qualname__", "ws_handler"))
         channel_key = allocator.allocate(path, preferred_name=preferred_name)
         operation_id = preferred_name if (explicit_name and preferred_name) else self._operation_id("ws", path)
@@ -480,6 +495,27 @@ class RouteCollector:
             send_schema=send_schema,
             include_in_schema=include_in_schema,
             explicit_name=explicit_name,
+        )
+
+    @staticmethod
+    def _injected_parameter_names(
+        handler: Any,
+        *,
+        di_registry: DIRegistry | None,
+        di_plugins: Sequence[Any],
+        extra_seed_types: tuple[type[Any], ...] = (),
+    ) -> frozenset[str]:
+        """Return names of handler parameters filled by seeds or dependency markers rather than the client."""
+        seed_types: set[type[Any]] = {*_FRAMEWORK_SEED_TYPES, *extra_seed_types}
+        if di_registry is not None:
+            for key, provider in di_registry.providers.items():
+                if provider.is_seed and isinstance(key, type):
+                    seed_types.add(key)
+        seed_type_tuple = tuple(seed_types)
+        return frozenset(
+            binding.name
+            for binding in inspect_callable_bindings(handler, di_plugins=di_plugins)
+            if binding.marker is not None or _is_seed_type(binding.annotation, seed_type_tuple)
         )
 
     @staticmethod

@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Reserved IDs leave batch fast paths
 description: Split reserved handler IDs out of multi-request batches before the single-root ASGI, RSGI, and WSGI fast paths and the partitioned dispatch, so a WebSocket or realtime operation never reaches an app as an HTTP request.
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: tdd
 worksheet_format: compact
@@ -25,7 +25,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 65b68e359
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "test_worker.py with worker native WebSocket suite 48 passed; new tests fail without the change; ruff, mypy clean"
 sources:
   - id: worker
     resource: repo:src/py/vertebra/server/worker.py::Worker

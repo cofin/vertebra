@@ -1,0 +1,199 @@
+"""Tests for opening native WebSocket routes through the test clients."""
+
+from typing import Any
+
+import pytest
+
+from vertebra.framework._app import Vertebra
+from vertebra.framework._exceptions import PermissionDeniedException, WebSocketDisconnect
+from vertebra.framework._websocket import WebSocket
+from vertebra.framework.di import Provider, TypeDependency
+from vertebra.testing import AsyncTestClient, SyncTestClient, WebSocketDenialError
+from vertebra.typing import ImproperConfigurationError
+
+
+class Greeter:
+    def greet(self, name: str) -> str:
+        return f"hello {name}"
+
+
+class StubGreeter(Greeter):
+    def greet(self, name: str) -> str:
+        return f"stub {name}"
+
+
+def _room_app(greeter: type[Greeter] = Greeter) -> Vertebra:
+    app = Vertebra(dependencies={Greeter: Provider(greeter, scope="app")})
+
+    @app.websocket("/rooms/{room_id:int}")
+    async def room(socket: WebSocket, room_id: int, greeter: TypeDependency[Greeter]) -> None:
+        await socket.accept()
+        message = await socket.receive_json()
+        await socket.send_json({"room_id": room_id, "greeting": greeter.greet(message["name"])})
+
+    return app
+
+
+def test_native_websocket_echo_with_path_param_and_di() -> None:
+    with SyncTestClient(_room_app()) as client, client.websocket_connect("/rooms/7") as ws:
+        ws.send_json({"name": "ada"})
+        assert ws.receive_json() == {"room_id": 7, "greeting": "hello ada"}
+
+
+@pytest.mark.anyio
+async def test_async_native_websocket_echo() -> None:
+    async with AsyncTestClient(_room_app()) as client, client.websocket_connect("/rooms/9") as ws:
+        await ws.send_json({"name": "grace"})
+        assert await ws.receive_json() == {"room_id": 9, "greeting": "hello grace"}
+
+
+def test_native_route_beats_asgi_mount_at_same_path() -> None:
+    async def mounted(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            return
+        if scope["type"] == "http":
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"mounted http"})
+            return
+        await receive()
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.send", "text": "mounted"})
+
+    app = Vertebra()
+
+    @app.websocket("/live/ws")
+    async def native(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.send_text("native")
+
+    app.mount("/live", mounted, protocol="asgi")
+
+    with SyncTestClient(app) as client:
+        with client.websocket_connect("/live/ws") as ws:
+            assert ws.receive_text() == "native"
+        with client.websocket_connect("/live/other") as ws:
+            assert ws.receive_text() == "mounted"
+        assert client.get("/live/ws").text == "mounted http"
+
+
+def test_nested_vertebra_native_route() -> None:
+    api = Vertebra()
+
+    @api.websocket("/chat")
+    async def chat(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.send_json({"root_path": socket.scope["root_path"], "path": socket.scope["path"]})
+
+    root = Vertebra()
+    root.mount("/api", api)
+
+    with SyncTestClient(root) as client, client.websocket_connect("/api/chat") as ws:
+        assert ws.receive_json() == {"root_path": "/api", "path": "/chat"}
+
+
+def _deny() -> bool:
+    msg = "members only"
+    raise PermissionDeniedException(msg)
+
+
+def test_guard_denial_http_and_close_code() -> None:
+    app = Vertebra()
+
+    @app.websocket("/private", guards=[_deny])
+    async def private(socket: WebSocket) -> None:
+        await socket.accept()
+
+    with SyncTestClient(app) as client:
+        with pytest.raises(WebSocketDenialError) as denial, client.websocket_connect("/private"):
+            pass
+        with pytest.raises(WebSocketDisconnect) as closed, client.websocket_connect("/private", extensions={}):
+            pass
+
+    assert denial.value.status_code == 403
+    assert closed.value.code == 4403
+
+
+def _boom_app(stage: str) -> Vertebra:
+    app = Vertebra()
+
+    @app.websocket("/boom")
+    async def boom(socket: WebSocket) -> None:
+        if stage == "post_accept":
+            await socket.accept()
+            await socket.receive_text()
+        msg = "native boom"
+        raise RuntimeError(msg)
+
+    return app
+
+
+@pytest.mark.parametrize("stage", ["pre_accept", "post_accept"])
+def test_handler_exception_with_and_without_raise_server_exceptions(stage: str) -> None:
+    raising = SyncTestClient(_boom_app(stage), raise_server_exceptions=True)
+    with raising, pytest.raises(RuntimeError, match="native boom"), raising.websocket_connect("/boom") as ws:
+        ws.send_text("go")
+        ws.receive_text()
+
+    quiet = SyncTestClient(_boom_app(stage))
+    with quiet, pytest.raises(WebSocketDisconnect) as closed, quiet.websocket_connect("/boom") as ws:
+        ws.send_text("go")
+        ws.receive_text()
+    without_extension = SyncTestClient(_boom_app(stage))
+    with (
+        without_extension,
+        pytest.raises(WebSocketDisconnect) as plain,
+        without_extension.websocket_connect("/boom", extensions={}) as ws,
+    ):
+        ws.send_text("go")
+        ws.receive_text()
+
+    assert closed.value.code == 1011
+    assert plain.value.code == 1011
+    assert not isinstance(plain.value, WebSocketDenialError)
+    if stage == "pre_accept":
+        assert isinstance(closed.value, WebSocketDenialError)
+        assert closed.value.status_code == 500
+    else:
+        assert not isinstance(closed.value, WebSocketDenialError)
+
+
+class _Unresolvable:
+    pass
+
+
+def test_router_conflict_raises_at_entry() -> None:
+    shutdowns: list[str] = []
+    app = Vertebra()
+
+    @app.websocket("/broken")
+    async def broken(socket: WebSocket, missing: _Unresolvable) -> None:
+        return None
+
+    @app.on_shutdown
+    def stop() -> None:
+        shutdowns.append("app")
+
+    with pytest.raises(ImproperConfigurationError, match="'/broken' failed to compile"), SyncTestClient(app):
+        pass
+
+    assert shutdowns == ["app"]
+
+
+def test_dependency_override_applies_to_websocket_route() -> None:
+    with SyncTestClient(_room_app(StubGreeter)) as client, client.websocket_connect("/rooms/1") as ws:
+        ws.send_json({"name": "lin"})
+        assert ws.receive_json() == {"room_id": 1, "greeting": "stub lin"}
+
+
+def test_route_added_after_entry_is_served() -> None:
+    app = Vertebra()
+
+    with SyncTestClient(app) as client:
+
+        @app.websocket("/late")
+        async def late(socket: WebSocket) -> None:
+            await socket.accept()
+            await socket.send_text("late")
+
+        with client.websocket_connect("/late") as ws:
+            assert ws.receive_text() == "late"

@@ -4,7 +4,7 @@ flow_id: native-websocket-routes
 title: Native WebSocket Routes
 description: Register async WebSocket handlers on Vertebra apps, routers, and controllers, inject the connection and connect-token authorization as request seeds, enforce origin, guard, and connect-token checks, and serve the routes ahead of mounts in the worker and the test clients.
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 parent_flow: native-websocket-routes
@@ -12,10 +12,10 @@ chapter_id: ch01-native-routes
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: "native-websocket-routes:ch01:t01"
+current_task: null
 plan_revision: 3
 plan_commit: fca54f3a7
-last_verified_checkpoint: null
+last_verified_checkpoint: ff02dbd79
 last_reviewed_commit: null
 generated: { by: flow/0.40.0, at: 2026-12-11T00:00:00Z }
 verified: []
@@ -163,9 +163,7 @@ class NativeWebSocketApp:
 
 ### 2.4 Nested Vertebra Mounts
 
-Root-app routes are the guaranteed scope. `from_app` also walks live `Vertebra` objects in `app.mounts` and joins prefixes, as `collect_realtime_mounts` does.
-
-t11 adds a `Worker`-level probe test with a real nested `Vertebra` mount. Nested support stays only if that probe passes. If it fails, the executor records the result in t11's Notes and routes through `/flow:revise`. The revision makes `from_app` raise `ImproperConfigurationError` for routes on mounted apps and scopes the docs to the root app.
+`from_app` serves routes on the root app and walks live `Vertebra` objects in `app.mounts`, joining prefixes as `collect_realtime_mounts` does. The t11 `Worker`-level probe with a real nested `Vertebra` mount passes: `/api/chat` is served natively with `root_path` `/api`, so nested mounts are supported.
 
 ### 2.5 Edge-Case & Failure-Mode Matrix
 
@@ -182,7 +180,9 @@ Root `spec.md` section 2.6 lists every case with its task. Chapter-specific addi
 | App-level `TypeDependency` and app guard on a WebSocket route | Both apply, because the router compiles the stamped wrapper | t06 |
 | Generator dependency on a WebSocket route | Set up before the handler, torn down when the connection ends | t07 |
 | `SecurityPlugin` app with a custom `SecurityContext` provider | The plugin provider stays; the cached context still wins | t05 |
-| Connect-token context | Bypasses `identity_resolver` and `authorization_resolver` | t09 |
+| Connect-token context with a `SecurityPlugin` | Runs `identity_resolver` and `authorization_resolver`, or `security_context_provider`, before caching; rejection closes `close_codes.unauthorized` | t09 |
+| Connect-token context without a `SecurityPlugin` | Claims-derived principal | t09 |
+| Connect token presented at another route | Tokens bind to the full mounted path; mismatch closes `4403` | t09 |
 | Connect token with restrictions | `SecurityContext.restrictions` narrows `effective_authorization` | t09 |
 
 ### 2.6 Alternatives Considered
@@ -208,15 +208,15 @@ Root `spec.md` section 2.6 lists every case with its task. Chapter-specific addi
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/7 files documented]
+[7/7 files documented]
 
-- [ ] `docs/usage/routing-and-handlers.md` (t16)
-- [ ] `docs/usage/testing.md` native-route section (t16)
-- [ ] `docs/usage/litestar-migration.md` (t16)
-- [ ] `docs/reference/vertebra.md` (t17)
-- [ ] `.agents/bundles/knowledge/domains/framework/routing-and-app.md` (t18)
-- [ ] `.agents/bundles/knowledge/architecture/worker/asgi-and-wsgi-runners.md` (t18)
-- [ ] `.agents/bundles/knowledge/domains/server/worker-and-protocols.md` (t18)
+- [x] `docs/usage/routing-and-handlers.md` (t16)
+- [x] `docs/usage/testing.md` native-route section (t16)
+- [x] `docs/usage/litestar-migration.md` (t16)
+- [x] `docs/reference/vertebra.md` (t17)
+- [x] `.agents/bundles/knowledge/domains/framework/routing-and-app.md` (t18)
+- [x] `.agents/bundles/knowledge/architecture/worker/asgi-and-wsgi-runners.md` (t18)
+- [x] `.agents/bundles/knowledge/domains/server/worker-and-protocols.md` (t18)
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -239,25 +239,25 @@ Root `spec.md` section 2.6 lists every case with its task. Chapter-specific addi
 
 Order: t01, t02, t03, then t04, t05, t14, t15, and t19 are independent. t06 to t11 follow t05 in sequence. t12 and t13 follow t11. Docs run last: t16 after t11, t13, t14, and t15; t17 after t15; t18 after t12 and t16.
 
-- [ ] native-websocket-routes:ch01:t01 — `WebSocket` connection object (tasks/t01-websocket-connection.md)
-- [ ] native-websocket-routes:ch01:t02 — Route model and module-level decorator (tasks/t02-route-model.md)
-- [ ] native-websocket-routes:ch01:t03 — App registration and plugin notification (tasks/t03-app-registration.md)
-- [ ] native-websocket-routes:ch01:t04 — Codegen collects WebSocket routes (tasks/t04-codegen-collector.md)
-- [ ] native-websocket-routes:ch01:t05 — Request seeds and WebSocket providers (tasks/t05-request-seeds.md)
-- [ ] native-websocket-routes:ch01:t06 — Native router with eager compilation (tasks/t06-native-router.md)
-- [ ] native-websocket-routes:ch01:t07 — Native adapter and close mapping (tasks/t07-native-adapter.md)
-- [ ] native-websocket-routes:ch01:t08 — Origin policy (tasks/t08-origin-policy.md)
-- [ ] native-websocket-routes:ch01:t09 — Connect tokens and SecurityPlugin handshakes (tasks/t09-connect-tokens.md)
-- [ ] native-websocket-routes:ch01:t10 — Bridge resolves native routes first (tasks/t10-bridge-native-first.md)
-- [ ] native-websocket-routes:ch01:t11 — Worker builds the router at startup (tasks/t11-worker-startup.md)
-- [ ] native-websocket-routes:ch01:t12 — Reserved IDs leave batch fast paths (tasks/t12-reserved-batch-filter.md)
-- [ ] native-websocket-routes:ch01:t13 — Test client reaches native routes (tasks/t13-test-client-native.md)
-- [ ] native-websocket-routes:ch01:t14 — AsyncAPI channels and OpenAPI exclusion (tasks/t14-asyncapi-openapi.md)
-- [ ] native-websocket-routes:ch01:t15 — Public exports (tasks/t15-public-exports.md)
-- [ ] native-websocket-routes:ch01:t16 — Usage docs for native routes (tasks/t16-usage-docs.md)
-- [ ] native-websocket-routes:ch01:t17 — Reference docs (tasks/t17-reference-docs.md)
-- [ ] native-websocket-routes:ch01:t18 — Runtime knowledge chapters (tasks/t18-runtime-knowledge.md)
-- [ ] native-websocket-routes:ch01:t19 — SecurityPlugin index includes WebSocket routes (tasks/t19-security-index-guard.md)
+- [x] [43c1aa8f] native-websocket-routes:ch01:t01 — `WebSocket` connection object (tasks/t01-websocket-connection.md)
+- [x] [8e450b4a] native-websocket-routes:ch01:t02 — Route model and module-level decorator (tasks/t02-route-model.md)
+- [x] [ad3c6e2e] native-websocket-routes:ch01:t03 — App registration and plugin notification (tasks/t03-app-registration.md)
+- [x] [b715b893] native-websocket-routes:ch01:t04 — Codegen collects WebSocket routes (tasks/t04-codegen-collector.md)
+- [x] [f81b406a] native-websocket-routes:ch01:t05 — Request seeds and WebSocket providers (tasks/t05-request-seeds.md)
+- [x] [d8415131] native-websocket-routes:ch01:t06 — Native router with eager compilation (tasks/t06-native-router.md)
+- [x] [6c258fc9] native-websocket-routes:ch01:t07 — Native adapter and close mapping (tasks/t07-native-adapter.md)
+- [x] [c9d67812] native-websocket-routes:ch01:t08 — Origin policy (tasks/t08-origin-policy.md)
+- [x] [779097d0] native-websocket-routes:ch01:t09 — Connect tokens and SecurityPlugin handshakes (tasks/t09-connect-tokens.md)
+- [x] [cee55c29] native-websocket-routes:ch01:t10 — Bridge resolves native routes first (tasks/t10-bridge-native-first.md)
+- [x] [e19c9598] native-websocket-routes:ch01:t11 — Worker builds the router at startup (tasks/t11-worker-startup.md)
+- [x] [65b68e35] native-websocket-routes:ch01:t12 — Reserved IDs leave batch fast paths (tasks/t12-reserved-batch-filter.md)
+- [x] [85f13cd2] native-websocket-routes:ch01:t13 — Test client reaches native routes (tasks/t13-test-client-native.md)
+- [x] [43b67e67] native-websocket-routes:ch01:t14 — AsyncAPI channels and OpenAPI exclusion (tasks/t14-asyncapi-openapi.md)
+- [x] [346fab62] native-websocket-routes:ch01:t15 — Public exports (tasks/t15-public-exports.md)
+- [x] [677dcf09] native-websocket-routes:ch01:t16 — Usage docs for native routes (tasks/t16-usage-docs.md)
+- [x] [5f60d582] native-websocket-routes:ch01:t17 — Reference docs (tasks/t17-reference-docs.md)
+- [x] [ff02dbd7] native-websocket-routes:ch01:t18 — Runtime knowledge chapters (tasks/t18-runtime-knowledge.md)
+- [x] [5d35d839] native-websocket-routes:ch01:t19 — SecurityPlugin index includes WebSocket routes (tasks/t19-security-index-guard.md)
 
 **Chapter Recovery Checkpoint** (`< 60s`, Python only):
 
@@ -269,8 +269,9 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_websocket_connection.py
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- State: planned. Next task: `native-websocket-routes:ch01:t01`.
-- Remaining: 19 tasks. ch02 starts after this chapter closes.
+- State: completed. All 19 tasks are done; the recovery checkpoint passes (ruff, mypy, pyright clean; 236 passed, 1 skipped).
+- Nested `Vertebra` mounts are supported: the worker probe serves `/api/chat` natively with `root_path` `/api`.
+- Remaining: independent review, then ch02.
 
 [^app]: repo:src/py/vertebra/framework/_app.py::Vertebra
 [^router]: repo:src/py/vertebra/framework/_router.py::Route

@@ -5,7 +5,7 @@ chapter_id: ch01-native-routes
 title: Runtime knowledge chapters
 description: Update the routing, worker-runner, and worker-protocol knowledge chapters for native WebSocket routes, request seeds, router precedence, and startup errors.
 status: draft
-state: pending
+state: completed
 priority: P3
 verification_strategy: docs
 worksheet_format: compact
@@ -24,7 +24,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ff02dbd79
+last_verified_at: "2026-12-11T12:30:00Z"
+last_verified_commit: ff02dbd79
+verification_evidence: "flow okf validate: 0 errors, 0 warnings"
 sources:
   - id: routing-knowledge
     resource: repo:.agents/bundles/knowledge/domains/framework/routing-and-app.md
