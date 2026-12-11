@@ -153,12 +153,18 @@ host = WASMPluginHost(
         allow_network=False,
     )
 )
-host.register_module(WASMModuleConfig(name="transform", wasm_source="plugins/transform.wasm"))
+host.register_module(
+    WASMModuleConfig(name="transform", wasm_source="plugins/transform.wasm")
+)
 host.register_module(
     WASMModuleConfig(
         name="formatter",
         wasm_source="plugins/formatter.wasm",
-        policy=WASMSandboxPolicy(max_memory_bytes=8 * 1024 * 1024, max_fuel=1_000_000, epoch_timeout_ms=100),
+        policy=WASMSandboxPolicy(
+            max_memory_bytes=8 * 1024 * 1024,
+            max_fuel=1_000_000,
+            epoch_timeout_ms=100,
+        ),
     )
 )
 ```
