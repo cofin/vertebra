@@ -181,13 +181,7 @@ class AssetManifest(msgspec.Struct, frozen=True, gc=False):
         Returns:
             Sorted URL paths of entries whose ``target`` is ``"worker"``, ready for
             ``CrossOriginIsolationPolicy.worker_paths``.
-
-        Raises:
-            ValueError: If *prefix* does not start with ``"/"`` or contains ``"?"``, ``"#"``, or ``"\\"``.
         """
-        if not prefix.startswith("/") or any(char in prefix for char in "?#\\"):
-            msg = f"Worker path prefix must be an absolute URL path without query, fragment, or backslash: {prefix!r}"
-            raise ValueError(msg)
         base = prefix if prefix.endswith("/") else f"{prefix}/"
         return tuple(sorted(f"{base}{entry.file}" for entry in self.entries.values() if entry.target == "worker"))
 
