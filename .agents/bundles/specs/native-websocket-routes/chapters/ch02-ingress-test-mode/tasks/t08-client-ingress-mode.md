@@ -5,7 +5,7 @@ chapter_id: ch02-ingress-test-mode
 title: Test client ingress mode
 description: Add realtime_transport and recheck_realtime_sockets to both test clients, run the ingress harness for the client's lifetime, and resolve ingress LiveState paths before native routes and mounts.
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: tdd
 worksheet_format: compact
@@ -25,7 +25,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 814909c3cb8419b6b424a9252fc72ed1de381df1
+last_verified_at: 2026-12-11T16:38:51Z
+last_verified_commit: 814909c3cb8419b6b424a9252fc72ed1de381df1
+verification_evidence: "pytest src/py/tests/unit/testing/ test_live_state.py: 280 passed; ruff, mypy, pyright clean"
 sources:
   - id: test-client
     resource: repo:src/py/vertebra/testing/_client.py::_BaseTestClient
@@ -82,6 +85,10 @@ uv run --no-sync pytest src/py/tests/unit/testing/test_client_realtime_ingress.p
 
 - Matrix tests pass, and existing client and LiveState tests pass unchanged.
 - The new parameter and method carry `Args`, `Returns`, and `Raises` docstring sections.
+
+## Notes & Discoveries
+
+Both clients open the harness on entry, after lifespan startup when `run_lifespan=True`, and close it before lifespan shutdown. `IngressRealtimeHarness.publish` hands a call from another thread or event loop to the harness loop with `call_soon_threadsafe`; `test_publish_from_another_thread_reaches_waiting_socket` publishes from a second thread while a sync-client socket waits. The async half of `test_recheck_requires_ingress_mode` is `test_async_recheck_requires_ingress_mode`, and an unknown `realtime_transport` raises `ValueError`.
 
 [^test-client]: repo:src/py/vertebra/testing/_client.py::_BaseTestClient
 [^upgrade-intercept]: repo:src/rs/vertebra-http/src/response.rs

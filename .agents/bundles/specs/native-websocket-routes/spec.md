@@ -11,7 +11,7 @@ has_chapters: true
 chapters: [ch01-native-routes, ch02-ingress-test-mode]
 current_chapter: ch02-ingress-test-mode
 last_reviewed_chapter: null
-current_task: "native-websocket-routes:ch02:t01"
+current_task: null
 plan_revision: 3
 plan_commit: fca54f3a7
 last_verified_checkpoint: null
@@ -393,17 +393,17 @@ Host and port comparison never compares the raw scheme:
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/9 files documented]
+[9/9 files documented]
 
 - [x] `docs/usage/routing-and-handlers.md` — "WebSocket routes" (ch01:t16).
-- [ ] `docs/usage/testing.md` — native routes in "Testing WebSocket Endpoints" (ch01:t16); "Testing LiveState through the ingress path" (ch02:t09).
+- [x] `docs/usage/testing.md` — native routes in "Testing WebSocket Endpoints" (ch01:t16); "Testing LiveState through the ingress path" (ch02:t09).
 - [x] `docs/usage/litestar-migration.md` — porting WebSocket handlers (ch01:t16).
-- [ ] `docs/usage/queues-and-realtime.md` — link to the ingress test mode (ch02:t09).
+- [x] `docs/usage/queues-and-realtime.md` — link to the ingress test mode (ch02:t09).
 - [x] `docs/reference/vertebra.md` — `WebSocket`, `WebSocketRouteOptions`, `websocket` (ch01:t17).
 - [x] `.agents/bundles/knowledge/domains/framework/routing-and-app.md` (ch01:t18).
 - [x] `.agents/bundles/knowledge/architecture/worker/asgi-and-wsgi-runners.md` (ch01:t18).
 - [x] `.agents/bundles/knowledge/domains/server/worker-and-protocols.md` (ch01:t18).
-- [ ] `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` and `domains/framework/live-state.md` (ch02:t10).
+- [x] `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` and `domains/framework/live-state.md` (ch02:t10).
 
 Changelog text, for the changelog owner:
 
@@ -455,17 +455,17 @@ Changelog text, for the changelog owner:
   - [x] [5f60d582] native-websocket-routes:ch01:t17 — Reference docs (chapters/ch01-native-routes/tasks/t17-reference-docs.md)
   - [x] [ff02dbd7] native-websocket-routes:ch01:t18 — Runtime knowledge chapters (chapters/ch01-native-routes/tasks/t18-runtime-knowledge.md)
   - [x] [5d35d839] native-websocket-routes:ch01:t19 — SecurityPlugin index includes WebSocket routes (chapters/ch01-native-routes/tasks/t19-security-index-guard.md)
-- [ ] ch02-ingress-test-mode — Ingress realtime test mode and its docs (chapters/ch02-ingress-test-mode/spec.md)
-  - [ ] native-websocket-routes:ch02:t01 — Extract Rust `admit_upgrade` (chapters/ch02-ingress-test-mode/tasks/t01-rust-admit-upgrade.md)
-  - [ ] native-websocket-routes:ch02:t02 — LiveState ingress sink seam (chapters/ch02-ingress-test-mode/tasks/t02-ingress-sink-seam.md)
-  - [ ] native-websocket-routes:ch02:t03 — Grant table and operation codec (chapters/ch02-ingress-test-mode/tasks/t03-grant-table-and-ops.md)
-  - [ ] native-websocket-routes:ch02:t04 — Admission port and shared vectors (chapters/ch02-ingress-test-mode/tasks/t04-admission-port.md)
-  - [ ] native-websocket-routes:ch02:t05 — Rust test for shared vectors (chapters/ch02-ingress-test-mode/tasks/t05-rust-vector-test.md)
-  - [ ] native-websocket-routes:ch02:t06 — Ingress connection driver (chapters/ch02-ingress-test-mode/tasks/t06-connection-driver.md)
-  - [ ] native-websocket-routes:ch02:t07 — Fan-out, recheck, expiry, and lag (chapters/ch02-ingress-test-mode/tasks/t07-fanout-recheck.md)
-  - [ ] native-websocket-routes:ch02:t08 — Test client ingress mode (chapters/ch02-ingress-test-mode/tasks/t08-client-ingress-mode.md)
-  - [ ] native-websocket-routes:ch02:t09 — Usage docs for ingress mode (chapters/ch02-ingress-test-mode/tasks/t09-ingress-docs.md)
-  - [ ] native-websocket-routes:ch02:t10 — Testing and LiveState knowledge (chapters/ch02-ingress-test-mode/tasks/t10-testing-knowledge.md)
+- [x] [2081c51f] ch02-ingress-test-mode — Ingress realtime test mode and its docs (chapters/ch02-ingress-test-mode/spec.md)
+  - [x] [a7a539df3] native-websocket-routes:ch02:t01 — Extract Rust `admit_upgrade` (chapters/ch02-ingress-test-mode/tasks/t01-rust-admit-upgrade.md)
+  - [x] [be638aa6c] native-websocket-routes:ch02:t02 — LiveState ingress sink seam (chapters/ch02-ingress-test-mode/tasks/t02-ingress-sink-seam.md)
+  - [x] [27c89ae56] native-websocket-routes:ch02:t03 — Grant table and operation codec (chapters/ch02-ingress-test-mode/tasks/t03-grant-table-and-ops.md)
+  - [x] [c7ad9da38] native-websocket-routes:ch02:t04 — Admission port and shared vectors (chapters/ch02-ingress-test-mode/tasks/t04-admission-port.md)
+  - [x] [e97686c14] native-websocket-routes:ch02:t05 — Rust test for shared vectors (chapters/ch02-ingress-test-mode/tasks/t05-rust-vector-test.md)
+  - [x] [4dc45635e] native-websocket-routes:ch02:t06 — Ingress connection driver (chapters/ch02-ingress-test-mode/tasks/t06-connection-driver.md)
+  - [x] [4dc45635e] native-websocket-routes:ch02:t07 — Fan-out, recheck, expiry, and lag (chapters/ch02-ingress-test-mode/tasks/t07-fanout-recheck.md)
+  - [x] [814909c3c] native-websocket-routes:ch02:t08 — Test client ingress mode (chapters/ch02-ingress-test-mode/tasks/t08-client-ingress-mode.md)
+  - [x] [8165d410c] native-websocket-routes:ch02:t09 — Usage docs for ingress mode (chapters/ch02-ingress-test-mode/tasks/t09-ingress-docs.md)
+  - [x] [2081c51f7] native-websocket-routes:ch02:t10 — Testing and LiveState knowledge (chapters/ch02-ingress-test-mode/tasks/t10-testing-knowledge.md)
 
 ch02 starts after ch01 closes, and each chapter ships as its own stacked PR.
 
@@ -479,9 +479,9 @@ ch02 adds one targeted Rust test (`realtime::tests`), warmed with `--no-run` bef
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- State: active. ch01 is complete; next task: `native-websocket-routes:ch02:t01`.
+- State: active. ch01 and ch02 are complete; the spec awaits review and finish.
 - Upgrades reach the worker bridge for every path that no Rust interceptor claims. The bridge serves native WebSocket routes first, including routes on nested `Vertebra` mounts, then ASGI and RSGI mounts; the test clients follow the same order.
-- Remaining: 1 chapter and 10 tasks (ch02).
+- Remaining: none.
 - Open questions live in each chapter's `planner-notes.md`.
 
 [^ws-bridge]: repo:src/py/vertebra/server/_asgi/_ws_bridge.py::AsgiWebSocketRegistry

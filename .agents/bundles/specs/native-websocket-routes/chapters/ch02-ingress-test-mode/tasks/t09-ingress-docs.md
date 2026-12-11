@@ -5,7 +5,7 @@ chapter_id: ch02-ingress-test-mode
 title: Usage docs for ingress mode
 description: Document realtime_transport="ingress" and recheck_realtime_sockets in the testing guide, including its fidelity limits, and link to it from the realtime guide.
 status: draft
-state: pending
+state: completed
 priority: P3
 verification_strategy: docs
 worksheet_format: compact
@@ -23,7 +23,10 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 8165d410ccbb0637ce190c0ebc21f5ee5cf5d5f6
+last_verified_at: 2026-12-11T16:38:51Z
+last_verified_commit: 8165d410ccbb0637ce190c0ebc21f5ee5cf5d5f6
+verification_evidence: "new testing.md snippet run with uv run python -: passed; scan_public_docstrings --check-leaks: passed; test_client_realtime_ingress.py: 10 passed"
 sources:
   - id: testing-guide
     resource: repo:docs/usage/testing.md
