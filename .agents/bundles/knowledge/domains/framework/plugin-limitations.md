@@ -1,7 +1,7 @@
 ---
 type: Gotcha
 title: Built-In Plugin Limitations
-description: Operational boundaries of the built-in security, telemetry, Z-Pages, Inertia, queue, and store plugins that applications and maintainers must account for.
+description: Operational boundaries of the built-in security, telemetry, Z-Pages, Inertia, queue, store, and static file plugins that applications and maintainers must account for.
 status: stable
 tags:
   - framework
@@ -74,6 +74,9 @@ sources:
   - id: src-pyproject-toml
     resource: repo:pyproject.toml
     title: Optional cryptography dependency extra declaration
+  - id: src-framework-static-py
+    resource: repo:src/py/vertebra/framework/static.py
+    title: StaticFilesPlugin and SPAPlugin Python fallback middleware
 ---
 
 # Built-In Plugin Limitations
@@ -93,6 +96,7 @@ sources:
 - `SecurityPlugin` isolates compiled route maps per app (`_routes_by_app`), enforces opted-in `csrf_required=True` routes even under excluded prefixes (skipping safe HTTP methods), and requires non-empty `trusted_proxies` whenever `trusted_proxy_hops` is configured [^src-framework-security-plugin-py] [^src-security-rate-limit-py].
 - Custom `AuthorizationSnapshot` DI overrides are narrowed through `resolve_authorization(snap, sec_ctx.restrictions)` so route/credential restrictions are never bypassed; `StepUpGrantState.evidence_traits()` retains `purpose:<x>` traits, while bare `req.purpose` values do not match `evidence.methods` or `amr` directly [^src-server-guards-py] [^src-security-principal-py] [^src-security-step-up-py].
 - `cryptography>=42.0` is an optional extra (`vertebra-core[cryptography]`) rather than a core dependency; `KVSessionStore`/`SQLSpecSessionStore` multi-key account index and `rebind` updates are non-transactional across independent KV writes, `AsgiWebSocketRegistry` runs no background periodic recheck watcher, and OAuth handoff `ProviderTokenSet` encryption depends on a caller-configured secret protector [^src-pyproject-toml] [^src-security-sessions-py] [^src-asgi-ws-bridge-py] [^src-auth-oauth-accounts-py].
+- The `StaticFilesPlugin` and `SPAPlugin` Python fallback reads whole files and ignores `Range`, and under a plugin mounted at `/` protected names shadow native routes in both runtimes [^src-framework-static-py].
 <!-- truth: end -->
 
 ## Operational Boundaries
@@ -103,6 +107,9 @@ sources:
 - **Shared plugin instances**: plugins that hold per-application objects ([`InertiaPlugin`](../../../../../src/py/vertebra/framework/inertia/__init__.py)[^src-framework-inertia-init-py], [`QueuePlugin`](../../../../../src/py/vertebra/framework/queues/plugin.py)[^src-framework-queues-plugin-py], `SecurityPlugin`) are built for one application each. Create one instance per application.
 - **Store ownership**: [`StoresPlugin`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py] hands its stores to the application, which closes them at shutdown. `PasskeyPlugin` never closes a store, and `OAuthPlugin`, `SSRPlugin`, `GrpcPlugin`, and `SecurityPlugin` close only the clients they built.
 - **Security platform boundaries**: [`enforce_csrf`](../../../../../src/py/vertebra/framework/security/plugin.py)[^src-framework-security-plugin-py] applies `exclude_prefixes` only when a route carries no explicit plan (`plan is None`), preserving opted-in `csrf_required=True` under excluded prefixes while bypassing safe HTTP methods. [`rate_limit.py`](../../../../../src/py/vertebra/framework/security/rate_limit.py)[^src-security-rate-limit-py] rejects `trusted_proxy_hops` when `trusted_proxies` is empty; cross-worker atomic rate-limit increments require a shared store rather than per-process limiters. [`sessions.py`](../../../../../src/py/vertebra/framework/security/sessions.py)[^src-security-sessions-py] leaves `KVSessionStore` / `SQLSpecSessionStore` account index maintenance non-atomic across concurrent multi-key mutations, [`AsgiWebSocketRegistry`](../../../../../src/py/vertebra/server/_asgi/_ws_bridge.py)[^src-asgi-ws-bridge-py] checks ticket/epoch validity at connect without a background periodic watcher, and [`oauth_accounts.py`](../../../../../src/py/vertebra/framework/auth/oauth_accounts.py)[^src-auth-oauth-accounts-py] relies on a configured protector to encrypt persisted `ProviderTokenSet` payloads.
+
+- **Static fallback scope**: the [`StaticFilesPlugin` and `SPAPlugin`](../../../../../src/py/vertebra/framework/static.py)[^src-framework-static-py] Python fallback, which in-process test clients and apps without Rust offload use, reads each file whole and answers a `Range` request with `200` and the full body. Rust serves ranges in production. Python sends HTML as `text/html; charset=utf-8` and Rust as `text/html`, because cross-origin isolation compares the MIME string exactly. Extensions outside the [static extension table](routing-and-app.md#static-extension-table) are `application/octet-stream` in both runtimes, including `.csv` and `.zip`.
+- **Root-mount route shadowing**: protected names (build metadata files, `.vertebra/`, and Windows device names such as `lpt1` or `aux`, with any extension) return `404` before routing in both runtimes. Under a static or SPA plugin mounted at `/`, a native route with such a segment, such as `/api/printers/lpt1`, never runs. List route prefixes such as `/api` in `exclude_prefixes`.
 
 Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 
@@ -123,3 +130,4 @@ Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 [^src-asgi-ws-bridge-py]: `src/py/vertebra/server/_asgi/_ws_bridge.py` — `AsgiWebSocketRegistry` session tracking without periodic background recheck.
 [^src-auth-oauth-accounts-py]: `src/py/vertebra/framework/auth/oauth_accounts.py` — `OAuthAccountService` account ID generation and `ProviderTokenSet` storage.
 [^src-pyproject-toml]: `pyproject.toml` — Optional `cryptography` dependency extra declaration.
+[^src-framework-static-py]: `src/py/vertebra/framework/static.py` — `StaticFilesPlugin` and `SPAPlugin` Python fallback middleware.

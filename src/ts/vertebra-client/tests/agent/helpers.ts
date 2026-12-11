@@ -24,3 +24,18 @@ export function eventStreamResponse(
   });
   return { response, cancel };
 }
+
+export interface RecordedRequest {
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Headers;
+  readonly body: string;
+}
+
+export function toolCallRequests(recorded: readonly RecordedRequest[]): RecordedRequest[] {
+  return recorded.filter((request) => request.body.includes('"tools/call"'));
+}
+
+export function decisionRequests(recorded: readonly RecordedRequest[]): RecordedRequest[] {
+  return recorded.filter((request) => request.body.includes('"decision"'));
+}

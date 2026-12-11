@@ -18,7 +18,9 @@ from vertebra.framework.security import (
     RequestPathAudience,
     SecurityConfig,
     SecurityPlugin,
+    TokenRouteConfig,
 )
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json
 from vertebra.utils.validation import (
     FrozenDict,
@@ -297,3 +299,20 @@ def test_rate_limit_config_values_below_one_are_rejected(field_name: str, expect
     """Constructing RateLimitConfig fails for a non-positive limit, window, hop count, or key bound."""
     with pytest.raises(ValueError, match=expected_pattern):
         msgspec.structs.replace(RateLimitConfig(), **{field_name: 0})
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"refresh_path": "auth/refresh"}, id="relative-refresh-path"),
+        pytest.param({"logout_path": "auth/logout"}, id="relative-logout-path"),
+        pytest.param({"refresh_path": "/auth/re fresh"}, id="whitespace"),
+        pytest.param({"logout_path": "/auth/logout\n"}, id="control-character"),
+        pytest.param({"refresh_path": "/auth/session", "logout_path": "/auth/session"}, id="same-path"),
+        pytest.param({"refresh_path": "/auth/session", "logout_path": "/auth/session/"}, id="same-path-trailing-slash"),
+    ],
+)
+def test_token_route_config_rejects_invalid_paths(kwargs: dict[str, Any]) -> None:
+    """TokenRouteConfig rejects relative, whitespace, control-character, and colliding endpoint paths."""
+    with pytest.raises(ImproperConfigurationError, match="TokenRouteConfig"):
+        TokenRouteConfig(**kwargs)
