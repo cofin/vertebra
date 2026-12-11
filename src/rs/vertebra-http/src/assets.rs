@@ -2502,6 +2502,7 @@ mod tests {
             "console.js",
             "com\u{2074}.js",
             "conin.js",
+            "CON\u{131}N$",
         ] {
             assert!(
                 !is_protected_build_metadata(allowed),
