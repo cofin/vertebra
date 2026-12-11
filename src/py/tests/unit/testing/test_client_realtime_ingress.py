@@ -330,3 +330,24 @@ async def test_reading_socket_keeps_up_with_room() -> None:
                 await mount.publish(policy.room.channel, payload)
                 await asyncio.sleep(0)
             assert await reader == payloads
+
+
+@pytest.mark.parametrize("raise_server_exceptions", [True, False])
+def test_ingress_socket_without_http_response_extension(raise_server_exceptions: bool) -> None:
+    """Without ``websocket.http.response`` an ingress socket raises ``ValueError`` or closes ``1011``."""
+    app, _mount = _app(Policy())
+    with SyncTestClient(
+        app,
+        base_url="https://testserver",
+        realtime_transport="ingress",
+        raise_server_exceptions=raise_server_exceptions,
+    ) as client:
+        expected: type[Exception] = ValueError if raise_server_exceptions else WebSocketDisconnect
+        with (
+            pytest.raises(expected) as failed,
+            client.websocket_connect("/_live/document", subprotocols=_offer(_ticket(client)), extensions={}),
+        ):
+            pass
+    if not raise_server_exceptions:
+        assert isinstance(failed.value, WebSocketDisconnect)
+        assert failed.value.code == 1011
