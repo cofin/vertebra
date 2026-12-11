@@ -1,7 +1,5 @@
 """Unit tests for in-process ``vertebra.testing`` clients, router, and response wrapper."""
 
-from __future__ import annotations
-
 import asyncio
 import sys
 import time
@@ -2170,15 +2168,14 @@ async def test_async_client_websocket_close_code_preservation(close_code: int, s
                 assert ws.closed
 
 
-def _build_live_state_ws_app(*, epoch_state: dict[str, bool] | None = None, via_plugin: bool = False) -> Vertebra:
-    """Build a ``Vertebra`` app serving ``LiveStateTicketMount`` at ``/_live`` with explicit ``WebSocketCloseCodes``.
+def _build_live_state_mount(*, epoch_state: dict[str, bool] | None = None) -> LiveStateTicketMount:
+    """Build a ``LiveStateTicketMount`` for topic ``doc`` with explicit ``WebSocketCloseCodes``.
 
     Args:
         epoch_state: Mutable flag map; ``{"unavailable": True}`` makes the epoch lookup raise.
-        via_plugin: Register the mount through ``LiveStatePlugin`` instead of ``app.mount``.
 
     Returns:
-        The configured application.
+        The configured mount.
     """
     room = LiveStateRoom("team:doc", _TicketLiveState())
 
@@ -2203,7 +2200,7 @@ def _build_live_state_ws_app(*, epoch_state: dict[str, bool] | None = None, via_
             raise RuntimeError(msg)
         return 1
 
-    mount = LiveStateTicketMount(
+    return LiveStateTicketMount(
         audience="demo",
         origins=WebViewOriginPolicy(browser_origins=("https://app.example.test",)),
         authenticate=authenticate,
@@ -2212,6 +2209,19 @@ def _build_live_state_ws_app(*, epoch_state: dict[str, bool] | None = None, via_
         current_security_epoch=current_epoch,
         close_codes=WebSocketCloseCodes(),
     )
+
+
+def _build_live_state_ws_app(*, epoch_state: dict[str, bool] | None = None, via_plugin: bool = False) -> Vertebra:
+    """Build a ``Vertebra`` app serving ``_build_live_state_mount()`` at ``/_live``.
+
+    Args:
+        epoch_state: Mutable flag map; ``{"unavailable": True}`` makes the epoch lookup raise.
+        via_plugin: Register the mount through ``LiveStatePlugin`` instead of ``app.mount``.
+
+    Returns:
+        The configured application.
+    """
+    mount = _build_live_state_mount(epoch_state=epoch_state)
     if via_plugin:
         return Vertebra(plugins=[LiveStatePlugin(mount)])
     app = Vertebra()
@@ -2346,9 +2356,11 @@ async def test_async_client_live_state_ticket_mount_websocket_end_to_end(via_plu
 
 
 def test_sync_client_nested_live_state_plugin_mount() -> None:
-    """Verify a ``LiveStatePlugin`` app mounted under ``/api`` issues tickets and upgrades under the nested root."""
+    """Verify a nested ``LiveStatePlugin`` mount binds tickets to the full ``/api/_live`` root, not ``/_live``."""
+    mount = _build_live_state_mount()
     outer = Vertebra()
-    outer.mount("/api", _build_live_state_ws_app(via_plugin=True))
+    outer.mount("/_live", mount)
+    outer.mount("/api", Vertebra(plugins=[LiveStatePlugin(mount)]))
     auth_headers = {
         "origin": "https://app.example.test",
         "authorization": "Bearer test-token-placeholder",
@@ -2372,6 +2384,27 @@ def test_sync_client_nested_live_state_plugin_mount() -> None:
         ):
             pass
         assert reused.value.status_code == 401
+
+        root_tickets = [
+            client.post("/_live/ticket", headers=auth_headers, json={"topic": "doc"}).json()["ticket"] for _ in range(2)
+        ]
+        with (
+            pytest.raises(WebSocketDenialError) as cross_mount,
+            client.websocket_connect(
+                "/api/_live/doc",
+                headers=origin_headers,
+                subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{root_tickets[0]}"),
+            ),
+        ):
+            pass
+        assert cross_mount.value.status_code == 401
+
+        with client.websocket_connect(
+            "/_live/doc",
+            headers=origin_headers,
+            subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{root_tickets[1]}"),
+        ) as root_ws:
+            assert root_ws.accepted_subprotocol == "vertebra.livestate.v1"
 
 
 async def _asgi_sse_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -2431,22 +2464,33 @@ async def test_async_client_mounted_sse_responses() -> None:
             assert list(res.iter_sse()) == _MOUNTED_SSE_EVENTS
 
 
-def test_websocket_denies_wsgi_mount_and_native_route_with_404() -> None:
-    """Verify WebSocket URLs resolving to a WSGI mount or a native HTTP route raise ``WebSocketDenialError(404)``."""
+@pytest.mark.parametrize("prefix", ["/", "/api"])
+def test_native_route_serves_http_while_covering_asgi_mount_serves_websocket(prefix: str) -> None:
+    """Verify a native ``GET`` route wins over an ASGI mount for HTTP while the mount receives the WebSocket."""
+
+    async def ws_path_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "websocket":
+            return
+        await receive()
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.send", "text": encode_json_bytes({"path": scope["path"]}).decode()})
+        await receive()
+
+    native_path = prefix.rstrip("/") + "/status"
     app = Vertebra()
 
-    @app.get("/native")
-    def native() -> dict[str, str]:
-        return {"ok": "native"}
+    @app.get(native_path)
+    def native_status() -> dict[str, str]:
+        return {"served_by": "native"}
 
-    app.mount("/legacy", _make_wsgi_echo_app("legacy"), protocol="wsgi")
+    app.mount(prefix, ws_path_app, protocol="asgi")
 
     with SyncTestClient(app) as client:
-        assert client.get("/native").status_code == 200
-        for path in ("/native", "/legacy/socket"):
-            with pytest.raises(WebSocketDenialError) as denied, client.websocket_connect(path):
-                pass
-            assert denied.value.status_code == 404
+        res = client.get(native_path)
+        assert res.status_code == 200
+        assert res.json() == {"served_by": "native"}
+        with client.websocket_connect(native_path) as ws:
+            assert ws.receive_json() == {"path": "/status"}
 
 
 def test_websocket_cookie_forwarding_and_unmatched_404() -> None:
