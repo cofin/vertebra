@@ -16,6 +16,8 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 - `StaticFilesConfig` / `StaticFilesPlugin` and `SPAConfig` / `SPAPlugin` serve static directories and single-page applications from the Rust static file path, with `AppConfig.static_mounts` and `exclude_prefixes` to keep API prefixes out of the SPA fallback ([#308](https://github.com/cofin/vertebra/issues/308)).
 - `LiveStateRoom` takes `project_snapshot`, `project_delta`, and `viewer_key` to send each viewer its own projection of shared state ([#309](https://github.com/cofin/vertebra/issues/309)).
 - WebMCP confirmation flow in `@vertebra/client`: `confirmationEndpoint`, `confirmationMode`, `csrf`, and `approveConfirmation` complete tool calls that require approval, `MCPCallOptions.meta` passes request metadata, and the browser bundle ships the `./csrf` subpath ([#310](https://github.com/cofin/vertebra/issues/310)).
+- `registerWebMCPTools` passes the call `signal` and the browser's `requestUserInteraction` to `onConfirm`, and declined confirmations throw the exported `WebMCPConfirmationDeclinedError`. The confirmation route comes from the `confirmationEndpoint` option, then the manifest's `confirmationEndpoint`, then `/agent/confirmations/{token}`; a manifest-advertised route must share the manifest's origin ([#310](https://github.com/cofin/vertebra/issues/310)).
+- `WebMCPConfig.confirmation_endpoint` advertises the confirmation route as `confirmationEndpoint` in `/.well-known/webmcp.json`, and `AgentPlugin` fills it with `{agent_base_path}/confirmations/{token}` ([#310](https://github.com/cofin/vertebra/issues/310)).
 - `WASMPluginHost` accepts a custom `epoch_timeout_ms` when `exports_mode=True` ([#311](https://github.com/cofin/vertebra/issues/311)).
 - `BuildConfig` takes `title`, `root_id`, and `html_template` to control the generated SPA HTML shell ([#312](https://github.com/cofin/vertebra/issues/312)).
 - `[[tool.vertebra.entries]]` supports a `"worker"` target that bundles dedicated Web Workers ([#313](https://github.com/cofin/vertebra/issues/313)).
@@ -54,6 +56,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 ### Fixed
 
 - `@vertebra/client` accepts `AbortSignal` and `Request` objects created in another JavaScript realm, such as an iframe or a test environment.
+- `MCPClient` hands a custom `transport` the caller's `AbortSignal`, so aborting a call, including a WebMCP tool call, still cancels the request after the internal `Request` object is garbage collected.
 - Static serving returns `404` for `tauri.conf.json` and paths under `.vertebra/`.
 
 ## 0.11.0

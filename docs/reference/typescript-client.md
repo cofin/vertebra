@@ -229,6 +229,7 @@ import {
   type RegisterWebMCPOptions,
   type WebMCPConfirmationApprover,
   type WebMCPConfirmationDecisionContext,
+  WebMCPConfirmationDeclinedError,
   type WebMCPConfirmationHandler,
   type WebMCPConfirmationMode,
   type WebMCPConfirmationRequest,
@@ -260,12 +261,13 @@ import {
 | `registerWebMCPTools` | Function | Fetches `/.well-known/webmcp.json` and registers advertised tools with `document.modelContext` or `navigator.modelContext`. |
 | `RegisterWebMCPOptions` | Type | Options (`manifestUrl`, `modelContext`, `fetchImpl`, `headers`, `signal`, `onConfirm`, `confirmationEndpoint`, `confirmationMode`, `csrf`, `approveConfirmation`, `clientCapabilities`, `inputHandlers`) for `registerWebMCPTools`. Tool calls reach `fetchImpl` with an `AbortSignal` derived from the caller's signal. |
 | `WebMCPConfirmationMode` | Type | Confirmation strategy (`"auto" | "client" | "server"`, default `"auto"`). `"auto"` confirms `requiresConfirmation` tools locally and resolves server `-32003` challenges; `"client"` performs client-side gating only; `"server"` defers prompting until a `-32003` challenge arrives. |
-| `WebMCPConfirmationRequest` | Type | Payload (`tool`, `args`, optional `confirmationToken`, and `reason`) supplied to `WebMCPConfirmationHandler`. |
+| `WebMCPConfirmationRequest` | Type | Payload (`tool`, `args`, the call `signal`, optional `confirmationToken`, `reason`, and the browser's `requestUserInteraction`) supplied to `WebMCPConfirmationHandler`. |
+| `WebMCPConfirmationDeclinedError` | Class | `Error` subclass thrown when the user, or a missing confirmation UI, declines a tool call. Carries `tool` and, for server challenges, `confirmationToken`. |
 | `WebMCPConfirmationHandler` | Type | Confirmation callback `(request: WebMCPConfirmationRequest) => boolean | Promise<boolean>` passed as `onConfirm`; falls back to `globalThis.confirm` and fails closed when unavailable. |
 | `WebMCPConfirmationDecisionContext` | Type | Context (`token`, `decision`: `"approve" | "reject"`, `tool`, `args`, `endpoint`, optional `signal`, and `reason`) passed to `WebMCPConfirmationApprover`. |
 | `WebMCPConfirmationApprover` | Type | Custom decision submitter `(context: WebMCPConfirmationDecisionContext) => void | Promise<void>` passed as `approveConfirmation` to override the default `POST` to `confirmationEndpoint`. |
 | `WebMCPRegistrationHandle` | Type | Handle returned by `registerWebMCPTools` containing `tools`, per-tool `errors`, and `dispose()`. |
-| `WebMCPManifest` | Type | Discovery payload schema served at `/.well-known/webmcp.json`. |
+| `WebMCPManifest` | Type | Discovery payload schema served at `/.well-known/webmcp.json`: `protocolVersion`, `mcpEndpoint`, optional `confirmationEndpoint` (a route template or `null`), and `tools`. |
 | `WebMCPToolDescriptor` | Type | Tool descriptor schema with `name`, `title`, `description`, `inputSchema`, `outputSchema`, `endpoint`, and `requiresConfirmation`. |
 | `BrowserModelContext` | Type | W3C WebMCP `document.modelContext` / `navigator.modelContext` browser interface (`registerTool`, `unregisterTool`). |
 | `BrowserModelContextTool` | Type | Tool registration object passed to `modelContext.registerTool(tool, { signal })`. |
@@ -310,9 +312,19 @@ Import A2UI v1.0 surface helpers from `@vertebra/client` or `@vertebra/client/ag
 
 When `confirmationMode` is `"auto"` (default) or `"server"` and `MCPClient.callTool` raises an `MCPClientError` with JSON-RPC code `-32003` carrying `data.confirmationToken`, `registerWebMCPTools` handles the server confirmation challenge in a single retry:
 
-1. If not already confirmed client-side in `"auto"` mode, it invokes `onConfirm` (or `globalThis.confirm`) with `{ tool, args, confirmationToken, reason }`.
-2. It submits `{ decision: "approve" | "reject" }` through `approveConfirmation` or a `POST` request to `confirmationEndpoint` (default `"/agent/confirmations/{token}"`), wrapped with `csrfFetch` using `csrf` options unless `csrf: false` is set.
-3. On approval, it retries `MCPClient.callTool` once with `meta: { "vertebra/confirmationToken": token }` forwarded as JSON-RPC `params._meta`. If the user declines, it submits a best-effort `"reject"` decision and throws a cancellation error.
+1. If not already confirmed client-side in `"auto"` mode, it invokes `onConfirm` (or `globalThis.confirm`) with `{ tool, args, signal, confirmationToken, reason, requestUserInteraction }`. `signal` aborts when the call is cancelled, so a custom dialog can close itself. `requestUserInteraction` is the function the browser passed to `execute`; wrap your prompt in it when the browser requires user activation.
+2. It submits `{ decision: "approve" | "reject" }` through `approveConfirmation` or a `POST` request to the confirmation endpoint, wrapped with `csrfFetch` using `csrf` options unless `csrf: false` is set.
+3. On approval, it retries `MCPClient.callTool` once with `meta: { "vertebra/confirmationToken": token }` forwarded as JSON-RPC `params._meta`. If the user declines, it submits a best-effort `"reject"` decision and throws `WebMCPConfirmationDeclinedError`.
+
+A declined client-side prompt for a `requiresConfirmation` tool also throws `WebMCPConfirmationDeclinedError`, without a `confirmationToken` and without calling the server. With no `onConfirm` and no `globalThis.confirm`, every confirmation fails closed with the same error.
+
+The confirmation endpoint is chosen in this order:
+
+1. The `confirmationEndpoint` option. This is the only source that may point at another origin.
+2. The manifest's `confirmationEndpoint`, when it is a non-empty string. A relative value resolves against the manifest URL, or against the MCP endpoint for a manifest passed inline. The result must have the same origin as that URL; otherwise the call fails with an `MCPClientError` and no decision is posted.
+3. The default `"/agent/confirmations/{token}"`, relative to the page. When the MCP endpoint is on another origin, the default is refused with an `MCPClientError`, so set the option or advertise the route in the manifest.
+
+`csrfFetch` sends `x-csrf-token` only to the page origin or to an origin listed in `csrf.trustedOrigins`. A confirmation endpoint on another origin therefore needs `csrf: { trustedOrigins: ["https://api.example.com"] }`.
 
 ## Oracle APEX Island Bridge
 
