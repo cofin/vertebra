@@ -26,7 +26,7 @@ plan_revision: 3
 plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
-commit: 6c258fc9f
+commit: c81611738
 last_verified_at: "2026-12-11T12:30:00Z"
 last_verified_commit: ff02dbd79
 verification_evidence: "native WebSocket app and router suites 26 passed; ruff, mypy clean"
@@ -108,6 +108,8 @@ uv run --no-sync pytest src/py/tests/unit/server/test_websocket_route_app.py src
 - The module imports nothing from `worker.py` or `testing`.
 
 ## Notes & Discoveries
+
+- The task's implementation landed in `6c258fc9f`; `c81611738` moves it to `server/_websocket_routes.py` and the renamed test file, so `commit` names the rename that holds the declared paths.
 
 - The `AsgiWebSocketPeer` queue-backed ASGI double lives in the shared `tests/unit/server/_server_doubles.py`.
 
