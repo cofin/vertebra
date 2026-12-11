@@ -692,7 +692,9 @@ async def authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
     )
 
 
-async def resolve_room(context: SecurityContext, topic: str) -> LiveStateRoom | None:
+async def resolve_room(
+    context: SecurityContext, topic: str
+) -> LiveStateRoom | None:
     principal = context.principal
     if principal and principal.subject not in revoked and topic == "doc":
         return room
@@ -725,7 +727,8 @@ def test_live_state_through_the_ingress() -> None:
         ) as ws:
             request = StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=0)
             ws.send_bytes(request.encode())
-            assert StateDeltaFrame.decode(ws.receive_bytes()).opcode == StateOpcode.SYNC_RESPONSE
+            reply = StateDeltaFrame.decode(ws.receive_bytes())
+            assert reply.opcode == StateOpcode.SYNC_RESPONSE
 
             revoked.add("editor")
             assert client.recheck_realtime_sockets() == 1
