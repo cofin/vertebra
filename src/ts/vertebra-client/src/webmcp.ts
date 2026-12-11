@@ -245,6 +245,11 @@ function resolveConfirmationEndpoint(
   return { template: DEFAULT_CONFIRMATION_ENDPOINT, source: "default", manifestBase: null };
 }
 
+function isSingleSlashRelative(raw: string): boolean {
+  const stripped = raw.replace(/[\t\r\n]/g, "");
+  return stripped.startsWith("/") && !stripped.startsWith("//") && !stripped.startsWith("/\\");
+}
+
 function resolveManifestConfirmationUrl(
   expanded: string,
   manifestBase: string | null,
@@ -252,14 +257,19 @@ function resolveManifestConfirmationUrl(
 ): string {
   const reference = manifestBase !== null ? parseHttpUrl(manifestBase) : resolvedMcp;
   if (reference === null) {
-    if (parseHttpUrl(expanded) === null) {
+    if (isSingleSlashRelative(expanded)) {
       return expanded;
     }
     throw new MCPClientError(
-      `Refusing to post WebMCP confirmation to manifest-advertised endpoint '${new URL(expanded).origin}' without a manifest or MCP endpoint origin to verify it against; configure confirmationEndpoint explicitly`,
+      `Refusing to post WebMCP confirmation to manifest-advertised endpoint '${expanded}' without a manifest or MCP endpoint origin to verify it against; configure confirmationEndpoint explicitly`,
     );
   }
-  const resolved = new URL(expanded, reference);
+  let resolved: URL;
+  try {
+    resolved = new URL(expanded, reference);
+  } catch {
+    throw new MCPClientError(`Invalid manifest-advertised WebMCP confirmation endpoint '${expanded}'`);
+  }
   if (resolved.origin !== reference.origin) {
     throw new MCPClientError(
       `Refusing to post WebMCP confirmation to manifest-advertised origin '${resolved.origin}' outside '${reference.origin}'; configure confirmationEndpoint explicitly`,

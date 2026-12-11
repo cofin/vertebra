@@ -72,6 +72,9 @@ function stubNodeFetch(recorded: RecordedRequest[], typeErrors: unknown[]): void
     }
     const body = await request.text();
     recorded.push({ url: request.url, method: request.method, headers: request.headers, body });
+    if (request.url.endsWith("/.well-known/webmcp.json")) {
+      return Response.json(MANIFEST);
+    }
     if (body.includes('"decision"')) {
       return Response.json({ status: "ok" });
     }
@@ -197,6 +200,38 @@ describe("WebMCP confirmation round trips under jsdom", () => {
     );
     expect(decisions(recorded)).toEqual([]);
     handle.dispose();
+  });
+
+  it("fetches the manifest on the default fetch with a jsdom-realm registration signal", async () => {
+    const controller = jsdomAbortController();
+    expect(isRequestCompatibleSignal(controller.signal)).toBe(false);
+
+    const handle = await registerWebMCPTools({ modelContext: null, signal: controller.signal, onConfirm: () => true });
+
+    expect(typeErrors).toEqual([]);
+    expect(recorded.map((request) => request.url)).toEqual(["http://localhost:3000/.well-known/webmcp.json"]);
+    expect(handle.tools.map((tool) => tool.name)).toEqual(["delete_item"]);
+    expect(await handle.tools[0]?.execute({ id: 42 })).toEqual({ deleted: true });
+    expect(typeErrors).toEqual([]);
+    handle.dispose();
+  });
+
+  it("rejects a pending manifest fetch with the jsdom registration signal's abort reason", async () => {
+    const controller = jsdomAbortController();
+    expect(isRequestCompatibleSignal(controller.signal)).toBe(false);
+    const forwardedSignals: Array<AbortSignal | null | undefined> = [];
+    vi.stubGlobal("fetch", (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      forwardedSignals.push(init?.signal);
+      return new Promise<Response>(() => undefined);
+    });
+
+    const pending = registerWebMCPTools({ manifestUrl: "/.well-known/webmcp.json", signal: controller.signal });
+    await vi.waitFor(() => expect(forwardedSignals).toHaveLength(1));
+    const reason = new Error("registration cancelled");
+    controller.abort(reason);
+
+    await expect(pending).rejects.toBe(reason);
+    expect(forwardedSignals[0]).toBeUndefined();
   });
 
   it("gives a custom fetchImpl a signal that follows the jsdom call signal", async () => {
