@@ -140,6 +140,11 @@ async def test_python_dev_route_serves_packaged_wasm_as_a_binary_asset(
         ("com1.js", True),
         ("LPT9", True),
         ("aux ", True),
+        ("COM\u00b9.js", True),
+        ("lpt\u00b2", True),
+        ("LPT\u00b3.txt", True),
+        ("CONIN$", True),
+        ("conout$.log", True),
         ("", False),
         ("/", False),
         ("/dashboard/", False),
@@ -149,6 +154,8 @@ async def test_python_dev_route_serves_packaged_wasm_as_a_binary_asset(
         ("com0.js", False),
         ("com10.js", False),
         ("console.js", False),
+        ("com\u2074.js", False),
+        ("conin.js", False),
     ],
 )
 def test_is_protected_build_metadata_path_parity(path: str, expected: bool) -> None:
