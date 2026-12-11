@@ -138,7 +138,12 @@ async def health() -> dict[str, str]:
 app = Vertebra(
     route_handlers=[health],
     plugins=[
-        SPAPlugin(SPAConfig(directory="dist", exclude_prefixes=("/api", "/ws", "/mcp", "/.well-known"))),
+        SPAPlugin(
+            SPAConfig(
+                directory="dist",
+                exclude_prefixes=("/api", "/ws", "/_live", "/mcp", "/a2a", "/.well-known"),
+            )
+        ),
         ProblemDetailsPlugin(ProblemDetailsConfig(enable_for_all_http_exceptions=True)),
     ],
 )
@@ -150,10 +155,9 @@ segment has no extension, and the request sends `Accept: text/html` or
 `Sec-Fetch-Dest: document`. JSON clients get the app's normal 404. Requests
 under an excluded prefix never fall back, so `GET /api/missing` from a browser
 returns the API's 404. With `ProblemDetailsPlugin`, that 404 is
-`application/problem+json`. `exclude_prefixes` defaults to `()`. The
-recommended list for an app that also serves an API, WebSockets, agents, or
-well-known files is `/api`, `/ws`, `/_live`, `/mcp`, `/a2a`, and
-`/.well-known`. Prefixes match at path-segment boundaries, so `/api` excludes
+`application/problem+json`. `exclude_prefixes` defaults to `()`. The example
+lists the recommended prefixes for an app that also serves an API, WebSockets,
+live state, agents, or well-known files. Prefixes match at path-segment boundaries, so `/api` excludes
 `/api/users` but not `/apiary`.
 
 To render the HTML shell from a build manifest instead of a disk
@@ -162,20 +166,44 @@ stylesheet tags, stamps a CSP nonce on them, and sends the entry's preloads as
 a `Link` header for `103 Early Hints`:
 
 ```python
+from vertebra import Vertebra
+from vertebra.framework.security import (
+    ContentSecurityPolicy,
+    SecurityConfig,
+    SecurityHeadersConfig,
+    SecurityPlugin,
+)
 from vertebra.framework.static import SPAConfig, SPAPlugin
 
-spa = SPAPlugin(
-    SPAConfig(
-        directory="dist",
-        manifest="dist",
-        entry="src/main.ts",
-        title="Dashboard",
-        root_id="app",
-        csp_nonce=lambda request: request.headers.get("x-csp-nonce"),
-        emit_early_hints=True,
-    )
+csp = ContentSecurityPolicy(
+    directives={"default-src": ("'self'",), "script-src": ("'self'",)},
+    nonce_directives=("script-src",),
+)
+
+app = Vertebra(
+    plugins=[
+        SecurityPlugin(SecurityConfig(headers=SecurityHeadersConfig.hardened(csp=csp))),
+        SPAPlugin(
+            SPAConfig(
+                directory="dist",
+                manifest="dist",
+                entry="src/main.ts",
+                title="Dashboard",
+                root_id="app",
+                csp_nonce=lambda request: request.state.get("csp_nonce"),
+                emit_early_hints=True,
+            )
+        ),
+    ],
 )
 ```
+
+The nonce comes from request state. When the CSP has `nonce_directives`,
+`SecurityPlugin` generates one nonce per request and stores it in
+`request.state["csp_nonce"]` before the shell renders. It then writes the same
+nonce into the `Content-Security-Policy` header, so the shell's tags and the
+header always agree. Never take the nonce from a request header: a client
+could choose the value, and the header would not match.
 
 `manifest` accepts an `AssetManifest`, a manifest file, or a directory that
 holds `.vite/manifest.json` or `manifest.json`. `entry` is optional when the
