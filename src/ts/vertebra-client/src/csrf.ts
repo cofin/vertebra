@@ -1,3 +1,5 @@
+import { isSingleSlashRelative } from "./internal/url";
+
 /** Default CSRF cookie name matching Vertebra's server-side `CSRFConfig.cookie_name`. */
 export const DEFAULT_CSRF_COOKIE_NAME = "vtb_csrf";
 
@@ -172,11 +174,6 @@ function resolveCurrentOrigin(currentOrigin?: string): string | null {
     return normalizeHttpOrigin(locationHref, true);
   }
   return null;
-}
-
-function isSingleSlashRelative(raw: string): boolean {
-  const stripped = raw.replace(/[\t\r\n]/g, "");
-  return stripped.startsWith("/") && !stripped.startsWith("//") && !stripped.startsWith("/\\");
 }
 
 function isUrlLike(value: unknown): value is URL {

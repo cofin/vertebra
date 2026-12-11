@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import tracemalloc
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -26,6 +26,7 @@ from vertebra.extensions.starlette.fastpath import DirectRouteDispatcher as Star
 from vertebra.framework._app import Vertebra
 from vertebra.framework._router import get
 from vertebra.framework.di import Dependency, Provider
+from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.framework.params import HeaderParameter, PathParameter, QueryParameter
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
 from vertebra.server._asgi._runner import AsgiRunner
@@ -596,6 +597,69 @@ def benchmark_broker_lease_checkout(iterations: int = 2000) -> MicroBenchSample:
     )
 
 
+class _BenchBoard(LiveState):
+    """Single-counter LiveState used by the room broadcast micro-benchmarks."""
+
+    count: int = 0
+
+
+def _drive_ready[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Run a coroutine that never suspends to completion without an event loop.
+
+    Raises:
+        RuntimeError: If the coroutine suspends.
+    """
+    try:
+        coro.send(None)
+    except StopIteration as stop:
+        result: T = stop.value
+        return result
+    coro.close()
+    msg = "coroutine suspended during micro-benchmark"
+    raise RuntimeError(msg)
+
+
+async def _sink(channel: str, payload: bytes) -> None:
+    """Discard a published LiveStateRoom frame without awaiting."""
+
+
+def _bench_live_room_broadcast(room: LiveStateRoom, state: _BenchBoard, name: str, iterations: int) -> MicroBenchSample:
+    """Time one counter mutation plus ``broadcast_pending`` on a prepared room."""
+    state.count += 1
+    if len(_drive_ready(room.broadcast_pending())) != 1:
+        msg = f"{name} broadcast did not return exactly one frame"
+        raise RuntimeError(msg)
+
+    def run() -> None:
+        state.count += 1
+        _drive_ready(room.broadcast_pending())
+
+    median_ns, p99_ns, ops_per_sec = _time_callable(run, iterations=iterations)
+    return MicroBenchSample(
+        name=name,
+        iterations=iterations,
+        median_ns=median_ns,
+        p99_ns=p99_ns,
+        ops_per_sec=ops_per_sec,
+    )
+
+
+def benchmark_live_room_broadcast_unprojected(iterations: int = 2000) -> MicroBenchSample:
+    """Benchmark one field mutation plus broadcast_pending on an unprojected LiveStateRoom."""
+    state = _BenchBoard()
+    room = LiveStateRoom("bench", state, publish_fn=_sink)
+    return _bench_live_room_broadcast(room, state, "live_room_broadcast_unprojected", iterations)
+
+
+def benchmark_live_room_broadcast_projected(iterations: int = 2000) -> MicroBenchSample:
+    """Benchmark one field mutation plus broadcast_pending across four projected visibility groups."""
+    state = _BenchBoard()
+    room = LiveStateRoom("bench", state, publish_fn=_sink, project_delta=lambda frame, _principal: frame)
+    for index in range(4):
+        room.attach_viewer(Principal(subject=f"viewer-{index}"))
+    return _bench_live_room_broadcast(room, state, "live_room_broadcast_projected", iterations)
+
+
 def _measure_peak_memory_kib(fn: Callable[[], None]) -> float:
     """Measure peak Python heap growth in KiB across a single execution of ``fn``."""
     already_tracing = tracemalloc.is_tracing()
@@ -902,6 +966,8 @@ def run_all_micro_benchmarks(*, iterations: int = 2000) -> MicroBenchSuiteResult
         benchmark_response_construct,
         benchmark_serializers_msgpack_json,
         benchmark_provider_stream_openai_chat,
+        benchmark_live_room_broadcast_unprojected,
+        benchmark_live_room_broadcast_projected,
     )
 
     for bench in benchmarks:

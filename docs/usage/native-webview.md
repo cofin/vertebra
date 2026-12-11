@@ -1,6 +1,6 @@
 # Native webviews
 
-See [Passkeys and OAuth](native-webview-identity.md) and
+See [Passkeys and OAuth](native-webview-identity/index.md) and
 [Authenticated LiveState](queues-and-realtime.md#authenticated-livestate-for-a-native-webview)
 for identity and realtime connections to a remote API.
 
@@ -18,6 +18,8 @@ api_base_url = "http://127.0.0.1:39479"
 ```sh
 vtb js build --target static
 ```
+
+To serve the build from a `Vertebra` app, see [Serving static files and SPAs](frontend-and-ssr.md#serving-static-files-and-spas).
 
 ### Tauri target configuration and diagnostics
 

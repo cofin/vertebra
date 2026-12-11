@@ -1,7 +1,5 @@
 """Google AI Studio Build exporter supporting Python 3.12+ and Node 22 web runtimes."""
 
-from __future__ import annotations
-
 import re
 import zipfile
 from collections.abc import Collection, Mapping, Sequence
@@ -875,7 +873,7 @@ def _render_web_bundle(
         "index.html": _render_web_index_html(config),
         "src/index.css": _render_web_index_css(),
         "src/main.tsx": _render_web_main_tsx(),
-        "src/App.tsx": _render_web_app_tsx(config, inspected),
+        "src/App.tsx": _render_web_app_tsx(config),
     }
     if config.include_mocks:
         files["src/mocks/tools.json"] = format_json(dict(mock_payload)) + "\n"
@@ -949,13 +947,24 @@ export default defineConfig({{
 
 
 def _render_web_server_ts(config: AIStudioExportConfig, inspected: _InspectedApp) -> str:
+    """Render the Node 22 server with the ACP WebSocket relay and streaming HTTP proxy."""
     app_name_json = format_json(config.app_name)
     mcp_path_json = format_json(inspected.mcp_path)
     acp_path_json = format_json(inspected.acp_path)
     return f"""import {{ existsSync, readFileSync }} from "node:fs";
-import {{ createServer, type IncomingMessage, type ServerResponse }} from "node:http";
+import {{
+  type ClientRequest,
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  STATUS_CODES,
+  type ServerResponse,
+}} from "node:http";
+import {{ request as httpsRequest }} from "node:https";
+import type {{ AddressInfo, Socket }} from "node:net";
 import {{ extname, join, resolve }} from "node:path";
-import {{ GoogleGenAI }} from "@google/genai";
+import {{ type Duplex, Readable }} from "node:stream";
+import type {{ ReadableStream as NodeReadableStream }} from "node:stream/web";
 
 const APP_NAME = {app_name_json};
 const MCP_PATH = {mcp_path_json};
@@ -963,6 +972,25 @@ const ACP_PATH = {acp_path_json};
 const PORT = Number(process.env.PORT ?? "{config.port}");
 const DIST_DIR = resolve(process.cwd(), "dist");
 const MOCKS_PATH = resolve(process.cwd(), "src", "mocks", "tools.json");
+const ACP_RELAY_PATH = "/api/acp";
+const RELAY_CONNECT_TIMEOUT_MS = 10_000;
+const RELAY_REQUEST_HEADERS = [
+  "origin",
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "sec-websocket-protocol",
+  "sec-websocket-extensions",
+  "user-agent",
+];
+const PROXY_REQUEST_HEADERS = [
+  "content-type",
+  "accept",
+  "mcp-protocol-version",
+  "mcp-session-id",
+  "acp-session-id",
+  "last-event-id",
+];
+const PROXY_RESPONSE_HEADERS = ["cache-control", "mcp-session-id", "mcp-protocol-version", "acp-session-id"];
 
 interface MockToolCatalog {{
   appName: string;
@@ -996,6 +1024,35 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }}
 
+type VertebraBase =
+  | {{ kind: "unset" }}
+  | {{ kind: "invalid"; message: string }}
+  | {{ kind: "ok"; origin: string; prefix: string }};
+type VertebraTarget = {{ kind: "unset" }} | {{ kind: "invalid"; message: string }} | {{ kind: "ok"; url: URL }};
+
+const VERTEBRA_BASE = parseVertebraUrl((process.env.VERTEBRA_URL ?? "").trim());
+
+function parseVertebraUrl(raw: string): VertebraBase {{
+  if (!raw) {{
+    return {{ kind: "unset" }};
+  }}
+  const base = URL.canParse(raw) ? new URL(raw) : null;
+  if (!base || (base.protocol !== "http:" && base.protocol !== "https:")) {{
+    return {{ kind: "invalid", message: "VERTEBRA_URL must be an absolute http:// or https:// URL." }};
+  }}
+  if (base.search || base.hash) {{
+    return {{ kind: "invalid", message: "VERTEBRA_URL must not include a query string or fragment." }};
+  }}
+  return {{ kind: "ok", origin: base.origin, prefix: base.pathname.replace(/\\/+$/, "") }};
+}}
+
+function vertebraTarget(path: string, search = ""): VertebraTarget {{
+  if (VERTEBRA_BASE.kind !== "ok") {{
+    return VERTEBRA_BASE;
+  }}
+  return {{ kind: "ok", url: new URL(`${{VERTEBRA_BASE.origin}}${{VERTEBRA_BASE.prefix}}${{path}}${{search}}`) }};
+}}
+
 async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<void> {{
   const raw = await readRequestBody(req);
   const body = raw.length > 0 ? (JSON.parse(raw.toString("utf-8")) as Record<string, unknown>) : {{}};
@@ -1006,7 +1063,6 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
   }}
 
   const apiKey = (process.env.GEMINI_API_KEY ?? "").trim();
-  const vertebraUrl = (process.env.VERTEBRA_URL ?? "").trim().replace(/\\/+$/, "");
   if (!apiKey) {{
     const catalog = readMockCatalog();
     sendJson(res, 200, {{
@@ -1017,17 +1073,24 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
     return;
   }}
 
+  const mcpTarget = vertebraTarget(MCP_PATH);
+  if (mcpTarget.kind === "invalid") {{
+    sendJson(res, 502, {{ error: mcpTarget.message }});
+    return;
+  }}
+  const {{ GoogleGenAI }} = await import("@google/genai");
   const ai = new GoogleGenAI({{ apiKey }});
   const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-  const tools = vertebraUrl
-    ? [
-        {{
-          type: "mcp_server" as const,
-          name: APP_NAME,
-          url: `${{vertebraUrl}}${{MCP_PATH}}`,
-        }},
-      ]
-    : [];
+  const tools =
+    mcpTarget.kind === "ok"
+      ? [
+          {{
+            type: "mcp_server" as const,
+            name: APP_NAME,
+            url: mcpTarget.url.href,
+          }},
+        ]
+      : [];
 
   const interaction = await (ai as unknown as {{
     interactions: {{
@@ -1047,37 +1110,172 @@ async function proxyUpstream(
   upstreamPath: string,
   fallbackPayload: unknown,
 ): Promise<void> {{
-  const vertebraUrl = (process.env.VERTEBRA_URL ?? "").trim().replace(/\\/+$/, "");
-  if (!vertebraUrl) {{
+  const target = vertebraTarget(upstreamPath);
+  if (target.kind === "unset") {{
     sendJson(res, 200, fallbackPayload);
     return;
   }}
-  const targetUrl = `${{vertebraUrl}}${{upstreamPath}}`;
+  if (target.kind === "invalid") {{
+    sendJson(res, 502, {{ error: target.message }});
+    return;
+  }}
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readRequestBody(req);
   const headers: Record<string, string> = {{}};
-  if (typeof req.headers["content-type"] === "string") {{
-    headers["Content-Type"] = req.headers["content-type"];
-  }}
-  if (typeof req.headers.accept === "string") {{
-    headers.Accept = req.headers.accept;
-  }}
-  if (typeof req.headers["mcp-protocol-version"] === "string") {{
-    headers["MCP-Protocol-Version"] = req.headers["mcp-protocol-version"];
-  }}
-  if (typeof req.headers["mcp-session-id"] === "string") {{
-    headers["Mcp-Session-Id"] = req.headers["mcp-session-id"];
+  for (const name of PROXY_REQUEST_HEADERS) {{
+    const value = req.headers[name];
+    if (typeof value === "string") {{
+      headers[name] = value;
+    }}
   }}
 
-  const upstream = await fetch(targetUrl, {{
+  const controller = new AbortController();
+  res.on("close", () => {{
+    if (!res.writableFinished) {{
+      controller.abort();
+    }}
+  }});
+  const upstream = await fetch(target.url, {{
     method: req.method ?? "POST",
     headers,
-    body,
+    body: body === undefined ? undefined : new Uint8Array(body),
+    signal: controller.signal,
   }});
-  const responseBuf = Buffer.from(await upstream.arrayBuffer());
-  res.writeHead(upstream.status, {{
-    "Content-Type": upstream.headers.get("content-type") ?? "application/json",
+  const responseHeaders: Record<string, string> = {{
+    "content-type": upstream.headers.get("content-type") ?? "application/json",
+  }};
+  for (const name of PROXY_RESPONSE_HEADERS) {{
+    const value = upstream.headers.get(name);
+    if (value !== null) {{
+      responseHeaders[name] = value;
+    }}
+  }}
+  res.writeHead(upstream.status, responseHeaders);
+  if (upstream.body === null) {{
+    res.end();
+    return;
+  }}
+  Readable.fromWeb(upstream.body as NodeReadableStream<Uint8Array>)
+    .on("error", () => res.destroy())
+    .pipe(res);
+}}
+
+function rejectUpgrade(socket: Duplex, status: number, message: string): void {{
+  if (socket.destroyed || socket.writableEnded) {{
+    return;
+  }}
+  const body = Buffer.from(message, "utf-8");
+  const head =
+    `HTTP/1.1 ${{status}} ${{STATUS_CODES[status] ?? "Error"}}\\r\\n` +
+    "Connection: close\\r\\n" +
+    "Content-Type: text/plain; charset=utf-8\\r\\n" +
+    `Content-Length: ${{body.length}}\\r\\n\\r\\n`;
+  socket.end(Buffer.concat([Buffer.from(head, "latin1"), body]), () => socket.destroy());
+}}
+
+function relayAcpUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {{
+  let upstreamReq: ClientRequest | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+  const settle = (): boolean => {{
+    if (settled) {{
+      return false;
+    }}
+    settled = true;
+    clearTimeout(timer);
+    upstreamReq?.destroy();
+    return true;
+  }};
+  const abandon = (): void => {{
+    if (settle()) {{
+      socket.destroy();
+    }}
+  }};
+  const fail = (status: number, message: string): void => {{
+    if (settle()) {{
+      rejectUpgrade(socket, status, message);
+    }}
+  }};
+  socket.on("error", abandon);
+
+  let reqUrl: URL;
+  try {{
+    reqUrl = new URL(req.url ?? "/", "http://localhost");
+  }} catch {{
+    fail(400, "Bad Request");
+    return;
+  }}
+  if (reqUrl.pathname !== ACP_RELAY_PATH) {{
+    fail(404, "Not Found");
+    return;
+  }}
+  const target = vertebraTarget(ACP_PATH, reqUrl.search);
+  if (target.kind === "unset") {{
+    fail(503, "Configure VERTEBRA_URL to relay live ACP sessions.");
+    return;
+  }}
+  if (target.kind === "invalid") {{
+    fail(502, target.message);
+    return;
+  }}
+
+  socket.on("data", abandon);
+  socket.on("end", abandon);
+  socket.on("close", abandon);
+
+  const headers: Record<string, string> = {{ Connection: "Upgrade", Upgrade: "websocket" }};
+  for (const name of RELAY_REQUEST_HEADERS) {{
+    const value = req.headers[name];
+    if (typeof value === "string") {{
+      headers[name] = value;
+    }}
+  }}
+  upstreamReq = (target.url.protocol === "https:" ? httpsRequest : httpRequest)(target.url, {{ method: "GET", headers }});
+  timer = setTimeout(() => {{
+    fail(504, "Upstream ACP endpoint did not answer the WebSocket upgrade in time.");
+  }}, RELAY_CONNECT_TIMEOUT_MS);
+
+  upstreamReq.on("upgrade", (upstreamRes: IncomingMessage, upstreamSocket: Socket, upstreamHead: Buffer) => {{
+    if (settled) {{
+      upstreamSocket.destroy();
+      return;
+    }}
+    settled = true;
+    clearTimeout(timer);
+    const closeBoth = (): void => {{
+      socket.destroy();
+      upstreamSocket.destroy();
+    }};
+    upstreamSocket.on("error", closeBoth);
+    upstreamSocket.on("close", closeBoth);
+    socket.on("close", closeBoth);
+
+    const raw = upstreamRes.rawHeaders;
+    let response = "HTTP/1.1 101 Switching Protocols\\r\\n";
+    for (let index = 0; index + 1 < raw.length; index += 2) {{
+      response += `${{raw[index]}}: ${{raw[index + 1]}}\\r\\n`;
+    }}
+    socket.write(`${{response}}\\r\\n`);
+    if (upstreamHead.length > 0) {{
+      socket.write(upstreamHead);
+    }}
+    if (head.length > 0) {{
+      upstreamSocket.write(head);
+    }}
+    (socket as Socket).setNoDelay(true);
+    upstreamSocket.setNoDelay(true);
+    socket.removeListener("data", abandon);
+    socket.removeListener("end", abandon);
+    socket.pipe(upstreamSocket);
+    upstreamSocket.pipe(socket);
   }});
-  res.end(responseBuf);
+  upstreamReq.on("response", (upstreamRes: IncomingMessage) => {{
+    upstreamRes.resume();
+    fail(upstreamRes.statusCode ?? 502, "Upstream ACP endpoint refused the WebSocket upgrade.");
+  }});
+  upstreamReq.on("error", () => {{
+    fail(502, "Upstream ACP endpoint is unreachable.");
+  }});
+  upstreamReq.end();
 }}
 
 function serveStatic(reqPath: string, res: ServerResponse): void {{
@@ -1110,7 +1308,13 @@ async function start(): Promise<void> {{
       }});
 
   const server = createServer(async (req, res) => {{
-    const reqUrl = new URL(req.url ?? "/", `http://localhost:${{PORT}}`);
+    let reqUrl: URL;
+    try {{
+      reqUrl = new URL(req.url ?? "/", `http://localhost:${{PORT}}`);
+    }} catch {{
+      sendJson(res, 400, {{ error: "Bad Request" }});
+      return;
+    }}
     try {{
       if (reqUrl.pathname === "/api/health") {{
         sendJson(res, 200, {{ status: "ok", runtime: "web", app: APP_NAME, port: PORT }});
@@ -1132,7 +1336,7 @@ async function start(): Promise<void> {{
         }});
         return;
       }}
-      if (reqUrl.pathname === "/api/acp") {{
+      if (reqUrl.pathname === ACP_RELAY_PATH) {{
         await proxyUpstream(req, res, ACP_PATH, {{
           protocolVersion: 1,
           status: "mock",
@@ -1150,8 +1354,10 @@ async function start(): Promise<void> {{
     }}
   }});
 
+  server.on("upgrade", relayAcpUpgrade);
   server.listen(PORT, "0.0.0.0", () => {{
-    console.log(`${{APP_NAME}} listening on http://0.0.0.0:${{PORT}}`);
+    const {{ port }} = server.address() as AddressInfo;
+    console.log(`${{APP_NAME}} listening on http://0.0.0.0:${{port}}`);
   }});
 }}
 
@@ -1197,10 +1403,10 @@ if (rootEl) {
 """
 
 
-def _render_web_app_tsx(config: AIStudioExportConfig, inspected: _InspectedApp) -> str:
+def _render_web_app_tsx(config: AIStudioExportConfig) -> str:
+    """Render the React frontend; WebMCP targets the local /api/mcp proxy."""
     app_name_json = format_json(config.app_name)
     desc_json = format_json(config.description)
-    mcp_path_json = format_json(inspected.mcp_path)
     return f"""import {{
   A2UISurfaceStore,
   ACPClient,
@@ -1221,7 +1427,6 @@ interface ExportedTool {{
 
 const APP_NAME = {app_name_json};
 const APP_DESCRIPTION = {desc_json};
-const MCP_PATH = {mcp_path_json};
 
 export function App() {{
   const [prompt, setPrompt] = useState("");
@@ -1271,7 +1476,7 @@ export function App() {{
         if (descriptors.length > 0) {{
           registerWebMCPTools({{
             manifest: {{
-              mcpEndpoint: MCP_PATH,
+              mcpEndpoint: "/api/mcp",
               tools: descriptors,
             }},
           }});

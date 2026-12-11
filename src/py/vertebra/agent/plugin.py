@@ -28,6 +28,7 @@ from vertebra.agent.mcp.routes import MCPBindingsConfig, MCPHttpHandler
 from vertebra.agent.mcp.server import MCPServer
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.skills import MCPSkillsConfig, SkillCatalog
+from vertebra.agent.mcp.webmcp import WebMCPConfig
 from vertebra.agent.runtime import AgentRuntime
 from vertebra.agent.services import AgentServices
 from vertebra.agent.telemetry import AgentTelemetryRecorder
@@ -140,7 +141,9 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             )
         else:
             self.mcp_server = None
-            mcp_cfg = raw_mcp
+            mcp_cfg = (
+                _advertise_confirmation_endpoint(raw_mcp, self.config.agent_base_path) if raw_mcp is not None else None
+            )
             infer_annotations = mcp_cfg.infer_http_method_annotations if mcp_cfg is not None else True
             self.mcp_registry = ToolRegistry(
                 confirmation_gate=self.runtime.confirmation_gate,
@@ -852,6 +855,24 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         shutdown = getattr(app_config, "on_shutdown", None)
         if isinstance(shutdown, list):
             shutdown.append(service.aclose)
+
+
+def _advertise_confirmation_endpoint(config: MCPConfig, agent_base_path: str) -> MCPConfig:
+    """Return ``config`` with its WebMCP manifest naming the agent confirmation route.
+
+    Args:
+        config: MCP configuration supplied to ``AgentPluginConfig.mcp``.
+        agent_base_path: Prefix of the mounted agent chat routes.
+
+    Returns:
+        ``config`` unchanged when it has no ``WebMCPConfig`` or already names an endpoint; otherwise a copy
+        whose ``webmcp.confirmation_endpoint`` is ``{agent_base_path}/confirmations/{token}``.
+    """
+    webmcp = config.webmcp
+    if not isinstance(webmcp, WebMCPConfig) or webmcp.confirmation_endpoint is not None:
+        return config
+    endpoint = f"{agent_base_path.rstrip('/')}/confirmations/{{token}}"
+    return msgspec.structs.replace(config, webmcp=msgspec.structs.replace(webmcp, confirmation_endpoint=endpoint))
 
 
 def _litestar_plugins(app_config: Any, name: str) -> list[Any]:

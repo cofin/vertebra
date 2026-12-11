@@ -15,6 +15,8 @@ from tools.benchmarks.micro import (
     benchmark_dispatch_compiled_async_batch,
     benchmark_dispatch_compiled_batch,
     benchmark_host_fastpath_dispatch,
+    benchmark_live_room_broadcast_projected,
+    benchmark_live_room_broadcast_unprojected,
     run_all_micro_benchmarks,
 )
 from tools.benchmarks.targets import _ft_run
@@ -55,6 +57,8 @@ def test_micro_benchmarks_emit_expected_keys() -> None:
         "response_construct",
         "serializers_msgpack_json",
         "provider_stream_openai_chat",
+        "live_room_broadcast_unprojected",
+        "live_room_broadcast_projected",
     }
     assert set(suite.samples.keys()) == expected_samples
 
@@ -218,6 +222,24 @@ def test_cache_memory_and_broker_lease_benchmarks() -> None:
     assert broker_sample.name == "broker_lease_checkout"
     assert broker_sample.median_ns > 0
     assert broker_sample.ops_per_sec > 0
+
+
+@pytest.mark.parametrize(
+    ("bench", "expected_name"),
+    [
+        (benchmark_live_room_broadcast_unprojected, "live_room_broadcast_unprojected"),
+        (benchmark_live_room_broadcast_projected, "live_room_broadcast_projected"),
+    ],
+    ids=["unprojected", "projected"],
+)
+def test_live_room_broadcast_benchmarks_report_samples(bench: Any, expected_name: str) -> None:
+    """Verify each LiveStateRoom broadcast benchmark reports a named sample with positive timings."""
+    sample = bench(iterations=2)
+
+    assert sample.name == expected_name
+    assert sample.iterations == 2
+    assert sample.median_ns > 0
+    assert sample.ops_per_sec > 0
 
 
 def test_host_fastpath_dispatch_returns_response_tuple(monkeypatch: pytest.MonkeyPatch) -> None:

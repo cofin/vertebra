@@ -1,7 +1,8 @@
 """Unit tests for WebAssembly module configuration, sandbox policy validation, and optional bridges."""
 
-from __future__ import annotations
-
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +24,48 @@ from vertebra.wasm import (
     WASMSandboxPolicy,
 )
 
+_ADD_WASM = bytes.fromhex("0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b")
+_SPIN_WASM = bytes.fromhex(
+    "0061736d0100000001040160000003020100070801047370696e00000a0901070003400c000b0b000d046e616d65030601000100016c"
+)
+_ENV_READER_WAT = """
+(module
+  (import "wasi_snapshot_preview1" "environ_sizes_get" (func $sizes (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "environ_get" (func $get (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "env_count") (result i32)
+    (drop (call $sizes (i32.const 0) (i32.const 4)))
+    (i32.load (i32.const 0)))
+  (func (export "env_size") (result i32)
+    (drop (call $sizes (i32.const 0) (i32.const 4)))
+    (i32.load (i32.const 4)))
+  (func (export "env_byte") (param $index i32) (result i32)
+    (drop (call $get (i32.const 1024) (i32.const 4096)))
+    (i32.load8_u (i32.add (i32.const 4096) (local.get $index)))))
+"""
+_STDIO_ARGS_WAT = """
+(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 64) "hello\\n")
+  (func (export "say_hello") (result i32)
+    (i32.store (i32.const 0) (i32.const 64))
+    (i32.store (i32.const 4) (i32.const 6))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (i32.load (i32.const 8)))
+  (func (export "argc") (result i32)
+    (drop (call $args_sizes (i32.const 16) (i32.const 20)))
+    (i32.load (i32.const 16))))
+"""
+_PRODUCTION_POLICY = WASMSandboxPolicy(
+    max_memory_bytes=16_777_216,
+    max_fuel=1_000_000,
+    epoch_timeout_ms=250,
+    allow_network=False,
+)
+_requires_wasmtime = pytest.mark.skipif(wasm_mod._wasmtime is None, reason="wasmtime extra is not installed")
+
 
 class MyStruct(msgspec.Struct):
     id: int
@@ -39,6 +82,9 @@ def test_wasm_module_config_and_litestar_mcp_optional_dependency(
         WASMSandboxPolicy(max_fuel=0)
     with pytest.raises(ValueError, match="epoch_timeout_ms must be > 0"):
         WASMSandboxPolicy(epoch_timeout_ms=0)
+    for relative_dir in ("plugins", "./plugins", "../plugins", ""):
+        with pytest.raises(ValueError, match="must be an absolute path"):
+            WASMSandboxPolicy(allowed_preopen_dirs=(relative_dir,))
 
     wasm_bytes = WASM_MAGIC_HEADER + b"\x00\x00\x00\x00"
     wasm_file = tmp_path / "validator.wasm"
@@ -104,18 +150,48 @@ def test_wasm_missing_dependency_error_declares_wasmtime_extra(monkeypatch: pyte
     assert exc_info.value.install_package == "vertebra-core[wasmtime]"
 
 
-def _make_minimal_wasmtime() -> type:
-    """Build a minimal wasmtime stand-in lacking WASI and epoch interruption hooks."""
+def _make_minimal_wasmtime(
+    *,
+    epoch: bool = False,
+    on_increment: Callable[[], object] | None = None,
+    set_limits_failures: int = 0,
+    exports: dict[str, Callable[..., Any]] | None = None,
+) -> SimpleNamespace:
+    """Build a minimal wasmtime stand-in without WASI hooks.
+
+    Args:
+        epoch: Add the wasmtime 51 epoch hooks: a write-only ``Config.epoch_interruption``
+            property, ``Engine.increment_epoch``, and ``Store.set_epoch_deadline``.
+        on_increment: Called on every ``Engine.increment_epoch``.
+        set_limits_failures: Number of initial ``Store.set_limits`` calls that raise ``RuntimeError``.
+        exports: Guest exports returned by ``Instance.exports``.
+
+    Returns:
+        Namespace with ``Config``, ``Engine``, ``Module``, ``Store``, and ``Instance``, plus
+        ``epoch_interruption_writes`` listing every value written to ``Config.epoch_interruption``.
+    """
+    epoch_interruption_writes: list[bool] = []
+    limit_failures = iter(range(set_limits_failures))
 
     class _MinimalConfig:
         def __init__(self) -> None:
             self.consume_fuel = False
 
+    class _EpochConfig(_MinimalConfig):
+        epoch_interruption = property(fset=lambda _self, value: epoch_interruption_writes.append(value))
+
     class _MinimalEngine:
         def __init__(self, config: Any) -> None:
             self.config = config
 
+    class _EpochEngine(_MinimalEngine):
+        def increment_epoch(self) -> None:
+            if on_increment is not None:
+                on_increment()
+
     class _MinimalModule:
+        imports: tuple[Any, ...] = ()
+
         def __init__(self, engine: Any, raw: bytes) -> None:
             _ = (engine, raw)
 
@@ -127,18 +203,51 @@ def _make_minimal_wasmtime() -> type:
             _ = fuel
 
         def set_limits(self, *, memory_size: int) -> None:
-            _ = memory_size
+            if next(limit_failures, None) is not None:
+                msg = f"limits rejected {memory_size}"
+                raise RuntimeError(msg)
 
-    return type(
-        "_MinimalWasmtime",
-        (),
-        {
-            "Config": _MinimalConfig,
-            "Engine": _MinimalEngine,
-            "Module": _MinimalModule,
-            "Store": _MinimalStore,
-        },
+    class _EpochStore(_MinimalStore):
+        def set_epoch_deadline(self, ticks: int) -> None:
+            _ = ticks
+
+    class _MinimalInstance:
+        def __init__(self, store: Any, module: Any, imports: list[Any]) -> None:
+            _ = (store, module, imports)
+
+        def exports(self, store: Any) -> dict[str, Callable[..., Any]]:
+            _ = store
+            return dict(exports or {})
+
+    return SimpleNamespace(
+        Config=_EpochConfig if epoch else _MinimalConfig,
+        Engine=_EpochEngine if epoch else _MinimalEngine,
+        Module=_MinimalModule,
+        Store=_EpochStore if epoch else _MinimalStore,
+        Instance=_MinimalInstance,
+        epoch_interruption_writes=epoch_interruption_writes,
     )
+
+
+@pytest.mark.parametrize("use_minimal_wasmtime", [False, True])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        WASMSandboxPolicy(allow_network=True),
+        WASMSandboxPolicy(allowed_preopen_dirs=("/tmp",)),
+        WASMSandboxPolicy(env_vars={"API_KEY": "test-token-placeholder"}),
+    ],
+)
+def test_wasm_host_policy_rejects_unenforceable_widening_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    policy: WASMSandboxPolicy,
+    use_minimal_wasmtime: bool,
+) -> None:
+    """Verify a host policy fails closed on widening fields no runtime can enforce, with or without wasmtime."""
+    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
+
+    with pytest.raises(ImproperConfigurationError):
+        WASMPluginHost(policy=policy)
 
 
 @pytest.mark.parametrize(
@@ -150,15 +259,12 @@ def _make_minimal_wasmtime() -> type:
         WASMSandboxPolicy(epoch_timeout_ms=250),
     ],
 )
-def test_wasm_unsupported_policy_fails_closed_on_host_and_wasmtime_register(
+def test_wasm_unsupported_policy_fails_closed_on_wasmtime_register(
     monkeypatch: pytest.MonkeyPatch,
     policy: WASMSandboxPolicy,
 ) -> None:
-    """Verify non-default WASMSandboxPolicy fields fail closed in exports_mode=False when unsupported."""
+    """Verify guest registration rejects policy fields the installed runtime cannot enforce."""
     monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime())
-
-    with pytest.raises(ImproperConfigurationError):
-        WASMPluginHost(policy=policy)
 
     host = WASMPluginHost()
     cfg = WASMModuleConfig(name="wasm_guest", wasm_source=WASM_MAGIC_HEADER, policy=policy)
@@ -167,26 +273,47 @@ def test_wasm_unsupported_policy_fails_closed_on_host_and_wasmtime_register(
 
 
 @pytest.mark.parametrize("use_minimal_wasmtime", [False, True])
+def test_wasm_host_policy_accepts_custom_epoch_timeout_for_exports(
+    monkeypatch: pytest.MonkeyPatch,
+    use_minimal_wasmtime: bool,
+) -> None:
+    """Verify a host policy with a custom epoch_timeout_ms serves exports modules on any runtime."""
+    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
+
+    host = WASMPluginHost(policy=WASMSandboxPolicy(epoch_timeout_ms=250))
+    host.register_module(
+        WASMModuleConfig(name="ping_guest", wasm_source=WASM_MAGIC_HEADER), exports={"ping": lambda: "pong"}
+    )
+    assert host.get_module("ping_guest").policy == WASMSandboxPolicy(epoch_timeout_ms=250)
+    assert host.call_export("ping_guest", "ping") == "pong"
+
+
+@pytest.mark.parametrize("runtime", ["absent", "minimal", "installed"])
 @pytest.mark.parametrize(
-    "policy",
+    ("policy", "field"),
     [
-        WASMSandboxPolicy(allow_network=True),
-        WASMSandboxPolicy(allowed_preopen_dirs=("/tmp",)),
-        WASMSandboxPolicy(env_vars={"API_KEY": "test-token-placeholder"}),
+        (WASMSandboxPolicy(allow_network=True), "allow_network"),
+        (WASMSandboxPolicy(allowed_preopen_dirs=("/tmp",)), "allowed_preopen_dirs"),
+        (WASMSandboxPolicy(env_vars={"API_KEY": "test-token-placeholder"}), "env_vars"),
     ],
 )
 def test_wasm_security_widening_policy_fails_closed_on_exports(
     monkeypatch: pytest.MonkeyPatch,
     policy: WASMSandboxPolicy,
-    use_minimal_wasmtime: bool,
+    field: str,
+    runtime: str,
 ) -> None:
-    """Verify security-widening WASMSandboxPolicy fields fail closed in exports_mode=True."""
-    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
+    """Verify exports-mode registration rejects each widening field by name, whatever runtime is installed."""
+    if runtime == "installed" and wasm_mod._wasmtime is None:
+        pytest.skip("wasmtime extra is not installed")
+    if runtime != "installed":
+        monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if runtime == "minimal" else None)
 
     host = WASMPluginHost()
     cfg = WASMModuleConfig(name="exports_guest", wasm_source=WASM_MAGIC_HEADER, policy=policy)
-    with pytest.raises(ImproperConfigurationError):
+    with pytest.raises(ImproperConfigurationError, match=rf"WASMSandboxPolicy\.{field} cannot apply to Python exports"):
         host.register_module(cfg, exports={"ping": lambda: "pong"})
+    assert "exports_guest" not in host.registered_modules
 
 
 @pytest.mark.parametrize("use_minimal_wasmtime", [False, True])
@@ -198,21 +325,19 @@ def test_wasm_exports_mode_accepts_custom_epoch_timeout_ms(
     monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
 
     host = WASMPluginHost()
-    cfg = WASMModuleConfig(
-        name="exports_guest",
-        wasm_source=WASM_MAGIC_HEADER,
-        policy=WASMSandboxPolicy(epoch_timeout_ms=250),
-    )
+    cfg = WASMModuleConfig(name="exports_guest", wasm_source=WASM_MAGIC_HEADER, policy=_PRODUCTION_POLICY)
     host.register_module(cfg, exports={"ping": lambda: "pong"})
     assert host.call_export("exports_guest", "ping") == "pong"
 
 
-def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(
+def test_wasm_host_enforces_wasi_limits_and_epoch_ticker_idle_exit(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    """Verify WASMPluginHost configures fuel, limits, WASI preopens/env/network, and daemon epoch timers."""
+    """Verify WASMPluginHost configures fuel, limits, and WASI, and its epoch ticker exits once idle."""
     events: list[tuple[str, Any]] = []
-    timers: list[Any] = []
+    ticker_seen: list[bool] = []
+    ticker_name = "vertebra-wasm-epoch-wasi_mod"
 
     class _FakeConfig:
         def __init__(self) -> None:
@@ -228,6 +353,8 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(
             events.append(("increment_epoch", None))
 
     class _FakeModule:
+        imports: tuple[Any, ...] = ()
+
         def __init__(self, engine: _FakeEngine, raw: bytes) -> None:
             _ = (engine, raw)
 
@@ -243,8 +370,7 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(
         def inherit_network(self, allow: bool) -> None:
             events.append(("inherit_network", allow))
 
-        def set_env(self, key: str, value: str) -> None:
-            events.append(("set_env", (key, value)))
+        env = property(fset=lambda _self, pairs: events.append(("env", pairs)))
 
         def preopen_dir(self, host_path: str, guest_path: str) -> None:
             events.append(("preopen_dir", (host_path, guest_path)))
@@ -286,21 +412,6 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(
             events.append(("linker_instantiate", None))
             return _FakeInstance(store, module, [])
 
-    class _FakeTimer:
-        def __init__(self, interval: float, function: Any) -> None:
-            self.interval = interval
-            self.function = function
-            self.daemon = False
-            self.started = False
-            self.cancelled = False
-            timers.append(self)
-
-        def start(self) -> None:
-            self.started = True
-
-        def cancel(self) -> None:
-            self.cancelled = True
-
     fake_wt = type(
         "_FakeWasmtime",
         (),
@@ -315,23 +426,26 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(
         },
     )
     monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
-    monkeypatch.setattr("vertebra.wasm.threading.Timer", _FakeTimer)
 
     policy = WASMSandboxPolicy(
         max_memory_bytes=4096,
         max_fuel=5000,
         epoch_timeout_ms=150,
         allow_network=True,
-        allowed_preopen_dirs=("/sandbox/in",),
+        allowed_preopen_dirs=(str(tmp_path),),
         env_vars={"APP_ENV": "test-token-placeholder"},
     )
     host = WASMPluginHost(policy=policy)
+
+    def _run_export(_st: _FakeStore, val: int) -> int:
+        ticker_seen.append(any(t.name == ticker_name for t in threading.enumerate()))
+        return val * 2
 
     class _WasiInstance(_FakeInstance):
         def exports(self, store: _FakeStore) -> dict[str, Any]:
             _ = store
             return {
-                "run": lambda _st, val: val * 2,
+                "run": _run_export,
                 "trap": lambda _st: (_ for _ in ()).throw(RuntimeError("epoch trap")),
             }
 
@@ -346,28 +460,417 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(
     assert ("engine_init", (True, True)) in events
     assert ("set_fuel", 5000) in events
     assert ("set_limits", 4096) in events
-    assert ("set_epoch_deadline", 1) in events
+    assert ("set_epoch_deadline", 16) in events
     assert ("inherit_network", True) in events
-    assert ("set_env", ("APP_ENV", "test-token-placeholder")) in events
-    assert ("preopen_dir", ("/sandbox/in", "/sandbox/in")) in events
+    assert ("env", [("APP_ENV", "test-token-placeholder")]) in events
+    resolved_dir = str(tmp_path.resolve())
+    assert ("preopen_dir", (resolved_dir, resolved_dir)) in events
     assert ("set_wasi", False) in events
     assert ("define_wasi", None) in events
     assert ("linker_instantiate", None) in events
     assert not any(ev[0] == "inherit_env" for ev in events)
-    assert len(timers) == 1
-    assert timers[0].daemon is True
-    assert timers[0].interval == pytest.approx(0.15)
-    assert timers[0].started is True
-    assert timers[0].cancelled is True
+    assert ticker_seen == [True]
 
     with pytest.raises(WASMExecutionError, match="epoch trap"):
         host.call_export("wasi_mod", "trap")
-    assert len(timers) == 2
-    assert timers[1].daemon is True
-    assert timers[1].cancelled is True
+
+    for thread in threading.enumerate():
+        if thread.name == ticker_name:
+            thread.join(timeout=1.0)
+    assert not any(t.name == ticker_name and t.is_alive() for t in threading.enumerate())
 
     events.clear()
-    host.register_module(WASMModuleConfig(name="pure_mod", wasm_source=WASM_MAGIC_HEADER))
+    pure_policy = WASMSandboxPolicy(max_memory_bytes=4096, max_fuel=5000, epoch_timeout_ms=150)
+    host.register_module(WASMModuleConfig(name="pure_mod", wasm_source=WASM_MAGIC_HEADER, policy=pure_policy))
     assert host.call_export("pure_mod", "ok", 10) == 11
     assert ("direct_instance", None) in events
     assert not any(ev[0] == "wasi_init" for ev in events)
+
+
+@_requires_wasmtime
+def test_wasm_wasmtime_mode_runs_production_policy() -> None:
+    """Verify the production policy registers and runs a compiled Wasmtime guest module."""
+    host = WASMPluginHost()
+    host.register_module(WASMModuleConfig(name="math_guest", wasm_source=_ADD_WASM, policy=_PRODUCTION_POLICY))
+    assert host.call_export("math_guest", "add", 20, 22) == 42
+
+
+@_requires_wasmtime
+def test_wasm_wasmtime_epoch_timeout_interrupts_spinning_guest() -> None:
+    """Verify epoch_timeout_ms traps a spinning Wasmtime guest before its fuel runs out."""
+    host = WASMPluginHost()
+    policy = WASMSandboxPolicy(max_fuel=2_000_000_000, epoch_timeout_ms=50)
+    host.register_module(WASMModuleConfig(name="spin_guest", wasm_source=_SPIN_WASM, policy=policy))
+    with pytest.raises(WASMExecutionError, match="interrupt"):
+        host.call_export("spin_guest", "spin")
+
+
+def _read_guest_environ(host: WASMPluginHost, module_name: str) -> tuple[int, bytes]:
+    """Read the WASI environment a guest sees through its ``env_count``, ``env_size``, and ``env_byte`` exports.
+
+    Args:
+        host: Host with the ``_ENV_READER_WAT`` guest registered.
+        module_name: Registered module name.
+
+    Returns:
+        The variable count and the raw ``KEY=VALUE\\0`` environment block.
+    """
+    count = host.call_export(module_name, "env_count")
+    size = host.call_export(module_name, "env_size")
+    block = bytes(host.call_export(module_name, "env_byte", index) for index in range(size))
+    return count, block
+
+
+@pytest.mark.parametrize(
+    ("env_vars", "expected_block"),
+    [
+        ({"APP_MODE": "edge"}, b"APP_MODE=edge\x00"),
+        ({"APP_MODE": "edge", "REGION": "eu-west", "EMPTY": ""}, b"APP_MODE=edge\x00REGION=eu-west\x00EMPTY=\x00"),
+    ],
+)
+def test_wasm_wasmtime_guest_receives_exactly_policy_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+    env_vars: dict[str, str],
+    expected_block: bytes,
+) -> None:
+    """Verify a Wasmtime WASI guest sees the policy's env_vars and none of the host environment."""
+    wasm_source = pytest.importorskip("wasmtime").wat2wasm(_ENV_READER_WAT)
+    monkeypatch.setenv("VERTEBRA_WASM_HOST_ONLY", "host-secret-placeholder")
+    host = WASMPluginHost()
+    policy = WASMSandboxPolicy(env_vars=env_vars)
+    host.register_module(WASMModuleConfig(name="env_guest", wasm_source=wasm_source, policy=policy))
+    assert _read_guest_environ(host, "env_guest") == (len(env_vars), expected_block)
+
+
+@pytest.mark.parametrize(
+    ("env_vars", "message"),
+    [
+        ({"": "value"}, "must be non-empty"),
+        ({"APP=MODE": "edge"}, "neither '=' nor NUL"),
+        ({"APP\x00MODE": "edge"}, "neither '=' nor NUL"),
+        ({"APP_MODE": "ed\x00ge"}, "must not contain NUL"),
+    ],
+)
+def test_wasm_policy_rejects_malformed_env_vars(env_vars: dict[str, str], message: str) -> None:
+    """Verify WASMSandboxPolicy rejects env_vars entries that cannot form a ``KEY=VALUE`` WASI variable."""
+    with pytest.raises(ValueError, match=message):
+        WASMSandboxPolicy(env_vars=env_vars)
+
+
+def test_wasm_wasi_guest_runs_under_default_policy() -> None:
+    """Verify a WASI guest instantiates without widening fields and gets stdout but no args."""
+    wasm_source = pytest.importorskip("wasmtime").wat2wasm(_STDIO_ARGS_WAT)
+    host = WASMPluginHost()
+    host.register_module(WASMModuleConfig(name="stdio_guest", wasm_source=wasm_source))
+    assert host.call_export("stdio_guest", "say_hello") == 6
+    assert host.call_export("stdio_guest", "argc") == 0
+
+
+def test_wasm_wasi_guest_fails_closed_without_wasi_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify registering a WASI-importing guest on a runtime without WASI linking raises at registration."""
+    fake_wt = _make_minimal_wasmtime()
+    fake_wt.Module.imports = (SimpleNamespace(module="wasi_snapshot_preview1", name="fd_write"),)
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    host = WASMPluginHost()
+    with pytest.raises(ImproperConfigurationError, match="imports WASI"):
+        host.register_module(WASMModuleConfig(name="stdio_guest", wasm_source=WASM_MAGIC_HEADER))
+    assert "stdio_guest" not in host.registered_modules
+
+
+def test_wasm_module_inherits_host_policy() -> None:
+    """Verify a guest registered without a policy runs under the host policy, env_vars included."""
+    wasm_source = pytest.importorskip("wasmtime").wat2wasm(_ENV_READER_WAT)
+    host_policy = WASMSandboxPolicy(max_fuel=5_000_000, env_vars={"APP_MODE": "edge", "REGION": "eu-west"})
+    host = WASMPluginHost(policy=host_policy)
+    host.register_module(WASMModuleConfig(name="env_guest", wasm_source=wasm_source))
+    assert host.get_module("env_guest").policy == host_policy
+    assert _read_guest_environ(host, "env_guest") == (2, b"APP_MODE=edge\x00REGION=eu-west\x00")
+
+
+@pytest.mark.parametrize("with_ceiling", [False, True])
+def test_wasm_preopen_dirs_are_stored_resolved(tmp_path: Path, with_ceiling: bool) -> None:
+    """Verify registration stores each preopen as a resolved absolute path, following symlinks."""
+    wasm_source = pytest.importorskip("wasmtime").wat2wasm(_ENV_READER_WAT)
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    (tmp_path / "link").symlink_to(real_dir, target_is_directory=True)
+    host = WASMPluginHost(policy=WASMSandboxPolicy(allowed_preopen_dirs=(str(tmp_path),)) if with_ceiling else None)
+    policy = WASMSandboxPolicy(allowed_preopen_dirs=(f"{tmp_path}/link/../real/../link",))
+    host.register_module(WASMModuleConfig(name="dir_guest", wasm_source=wasm_source, policy=policy))
+    stored = host.get_module("dir_guest").policy
+    assert stored is not None
+    assert stored.allowed_preopen_dirs == (str(real_dir.resolve()),)
+    assert host.call_export("dir_guest", "env_count") == 0
+
+
+@pytest.mark.parametrize(
+    ("host_dir", "module_dir"),
+    [(None, "missing"), (".", "missing"), ("missing", None)],
+    ids=["no-ceiling", "within-ceiling", "inherited"],
+)
+def test_wasm_missing_preopen_dir_is_rejected(tmp_path: Path, host_dir: str | None, module_dir: str | None) -> None:
+    """Verify registration rejects a preopen directory that does not exist, whether its own or inherited."""
+    pytest.importorskip("wasmtime")
+    host = WASMPluginHost(
+        policy=None if host_dir is None else WASMSandboxPolicy(allowed_preopen_dirs=(str(tmp_path / host_dir),))
+    )
+    policy = None if module_dir is None else WASMSandboxPolicy(allowed_preopen_dirs=(str(tmp_path / module_dir),))
+    with pytest.raises(ImproperConfigurationError, match="does not exist"):
+        host.register_module(WASMModuleConfig(name="dir_guest", wasm_source=_ADD_WASM, policy=policy))
+    assert "dir_guest" not in host.registered_modules
+
+
+def test_wasm_inherited_preopen_swapped_before_registration_is_rejected(tmp_path: Path) -> None:
+    """Verify an inherited host directory replaced by an outside symlink before registration is rejected."""
+    pytest.importorskip("wasmtime")
+    host_dir = tmp_path / "host"
+    outside_dir = tmp_path / "outside"
+    host_dir.mkdir()
+    outside_dir.mkdir()
+    host = WASMPluginHost(policy=WASMSandboxPolicy(allowed_preopen_dirs=(str(host_dir),)))
+    host_dir.rmdir()
+    host_dir.symlink_to(outside_dir, target_is_directory=True)
+    with pytest.raises(ImproperConfigurationError, match=r"WASMSandboxPolicy\.allowed_preopen_dirs"):
+        host.register_module(WASMModuleConfig(name="dir_guest", wasm_source=_ADD_WASM))
+    assert "dir_guest" not in host.registered_modules
+
+
+@pytest.mark.parametrize("with_ceiling", [False, True])
+def test_wasm_preopen_swapped_for_symlink_after_registration_is_refused(tmp_path: Path, with_ceiling: bool) -> None:
+    """Verify a preopen directory replaced by a symlink pointing outside the host directory is refused at call time."""
+    wasm_source = pytest.importorskip("wasmtime").wat2wasm(_ENV_READER_WAT)
+    host_dir = tmp_path / "host"
+    outside_dir = tmp_path / "outside"
+    plugin_dir = host_dir / "plugins"
+    plugin_dir.mkdir(parents=True)
+    outside_dir.mkdir()
+    (host_dir / "link").symlink_to(plugin_dir, target_is_directory=True)
+    host = WASMPluginHost(policy=WASMSandboxPolicy(allowed_preopen_dirs=(str(host_dir),)) if with_ceiling else None)
+    policy = WASMSandboxPolicy(allowed_preopen_dirs=(str(host_dir / "link"),))
+    host.register_module(WASMModuleConfig(name="dir_guest", wasm_source=wasm_source, policy=policy))
+    assert host.call_export("dir_guest", "env_count") == 0
+
+    plugin_dir.rmdir()
+    plugin_dir.symlink_to(outside_dir, target_is_directory=True)
+    with pytest.raises(WASMExecutionError, match="no longer resolves"):
+        host.call_export("dir_guest", "env_count")
+
+    plugin_dir.unlink()
+    with pytest.raises(WASMExecutionError, match="no longer resolves"):
+        host.call_export("dir_guest", "env_count")
+
+
+def test_wasm_module_narrows_host_policy(tmp_path: Path) -> None:
+    """Verify a guest policy that stays within the host policy registers and applies its own values."""
+    wasm_source = pytest.importorskip("wasmtime").wat2wasm(_ENV_READER_WAT)
+    (tmp_path / "plugins").mkdir()
+    host = WASMPluginHost(
+        policy=WASMSandboxPolicy(
+            max_fuel=5_000_000,
+            allowed_preopen_dirs=(str(tmp_path),),
+            env_vars={"APP_MODE": "edge", "REGION": "eu-west"},
+        )
+    )
+    narrowed = WASMSandboxPolicy(
+        max_fuel=1_000_000,
+        max_memory_bytes=1_048_576,
+        epoch_timeout_ms=100,
+        allowed_preopen_dirs=(str(tmp_path / "plugins"),),
+        env_vars={"APP_MODE": "staging"},
+    )
+    host.register_module(WASMModuleConfig(name="env_guest", wasm_source=wasm_source, policy=narrowed))
+    assert host.get_module("env_guest").policy == narrowed
+    assert _read_guest_environ(host, "env_guest") == (1, b"APP_MODE=staging\x00")
+
+
+_CEILING_POLICY = WASMSandboxPolicy(
+    max_memory_bytes=64 * 1024 * 1024,
+    max_fuel=1_000_000,
+    epoch_timeout_ms=200,
+    allowed_preopen_dirs=("/srv/data",),
+    env_vars={"APP_MODE": "edge"},
+)
+
+
+@_requires_wasmtime
+@pytest.mark.parametrize("exports", [None, {"add": lambda a, b: a + b}])
+@pytest.mark.parametrize(
+    ("policy", "widened"),
+    [
+        (
+            WASMSandboxPolicy(max_memory_bytes=128 * 1024 * 1024, max_fuel=100, epoch_timeout_ms=100),
+            {"max_memory_bytes"},
+        ),
+        (WASMSandboxPolicy(max_fuel=2_000_000, epoch_timeout_ms=100), {"max_fuel"}),
+        (WASMSandboxPolicy(max_fuel=100, epoch_timeout_ms=1_000), {"epoch_timeout_ms"}),
+        (WASMSandboxPolicy(max_fuel=100, epoch_timeout_ms=100, allow_network=True), {"allow_network"}),
+        (
+            WASMSandboxPolicy(max_fuel=100, epoch_timeout_ms=100, allowed_preopen_dirs=("/usr/../etc",)),
+            {"allowed_preopen_dirs"},
+        ),
+        (
+            WASMSandboxPolicy(max_fuel=100, epoch_timeout_ms=100, env_vars={"API_KEY": "test-token-placeholder"}),
+            {"env_vars"},
+        ),
+        (WASMSandboxPolicy(max_fuel=2_000_000, epoch_timeout_ms=1_000), {"max_fuel", "epoch_timeout_ms"}),
+    ],
+)
+def test_wasm_module_policy_widening_host_policy_is_rejected(
+    policy: WASMSandboxPolicy,
+    widened: set[str],
+    exports: dict[str, Callable[..., Any]] | None,
+) -> None:
+    """Verify registration rejects a module policy that widens the host policy and names each widened field."""
+    host = WASMPluginHost(policy=_CEILING_POLICY)
+    cfg = WASMModuleConfig(name="wide_guest", wasm_source=_ADD_WASM, policy=policy)
+    with pytest.raises(ImproperConfigurationError, match="widens the host policy") as exc_info:
+        host.register_module(cfg, exports=exports)
+    named = {
+        field for field in WASMSandboxPolicy.__struct_fields__ if f"WASMSandboxPolicy.{field}" in str(exc_info.value)
+    }
+    assert named == widened
+    assert "wide_guest" not in host.registered_modules
+
+
+def test_wasm_exports_epoch_timeout_fails_overrunning_call() -> None:
+    """Verify call_export raises once an exports-mode callable returns after epoch_timeout_ms."""
+    host = WASMPluginHost()
+    host.register_module(
+        WASMModuleConfig(name="spin_guest", wasm_source=_SPIN_WASM, policy=WASMSandboxPolicy(epoch_timeout_ms=20)),
+        exports={"spin": lambda: time.sleep(0.1)},
+    )
+    with pytest.raises(WASMExecutionError, match="epoch_timeout_ms"):
+        host.call_export("spin_guest", "spin")
+
+
+@pytest.mark.parametrize("call_path", ["call_json", "call_msgpack"])
+def test_wasm_exports_deadline_applies_to_encoded_call_paths(call_path: str) -> None:
+    """Verify call_json and call_msgpack enforce the exports-mode deadline."""
+
+    def _slow_echo(mv: memoryview) -> bytes:
+        time.sleep(0.1)
+        return bytes(mv)
+
+    host = WASMPluginHost()
+    host.register_module(
+        WASMModuleConfig(
+            name="slow_guest",
+            wasm_source=WASM_MAGIC_HEADER,
+            policy=WASMSandboxPolicy(epoch_timeout_ms=20),
+        ),
+        exports={"echo": _slow_echo},
+    )
+    with pytest.raises(WASMExecutionError, match="epoch_timeout_ms"):
+        getattr(host, call_path)("slow_guest", "echo", MyStruct(id=1, data="slow"), return_type=MyStruct)
+
+
+def test_wasm_register_enables_write_only_epoch_interruption(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify register_module enables epoch interruption exposed as a setter-only Config property."""
+    fake_wt = _make_minimal_wasmtime(epoch=True)
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    host = WASMPluginHost()
+    host.register_module(WASMModuleConfig(name="epoch_guest", wasm_source=WASM_MAGIC_HEADER, policy=_PRODUCTION_POLICY))
+    assert fake_wt.epoch_interruption_writes == [True]
+
+
+@_requires_wasmtime
+def test_wasm_concurrent_calls_keep_their_own_epoch_budget() -> None:
+    """Verify a later call on a shared engine is not trapped early by an earlier call's deadline."""
+    host = WASMPluginHost()
+    policy = WASMSandboxPolicy(max_fuel=10_000_000_000, epoch_timeout_ms=250)
+    host.register_module(WASMModuleConfig(name="spin_shared", wasm_source=_SPIN_WASM, policy=policy))
+    barrier = threading.Barrier(2)
+    results: dict[str, tuple[float, str]] = {}
+
+    def _spin(label: str, delay: float) -> None:
+        barrier.wait()
+        time.sleep(delay)
+        started = time.perf_counter()
+        try:
+            host.call_export("spin_shared", "spin")
+        except WASMExecutionError as exc:
+            results[label] = (time.perf_counter() - started, str(exc))
+
+    threads = [
+        threading.Thread(target=_spin, args=("a", 0.0)),
+        threading.Thread(target=_spin, args=("b", 0.1)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert set(results) == {"a", "b"}
+    for elapsed, text in results.values():
+        assert "interrupt" in text
+        assert elapsed >= 0.25
+
+
+def _register_tick_module(monkeypatch: pytest.MonkeyPatch, *, set_limits_failures: int) -> WASMPluginHost:
+    """Register ``tick_mod`` on an epoch-capable fake runtime whose ``wait_tick`` export waits for an epoch tick.
+
+    Args:
+        monkeypatch: Fixture used to install the fake runtime.
+        set_limits_failures: Number of initial ``Store.set_limits`` calls that raise.
+
+    Returns:
+        The host with ``tick_mod`` registered.
+    """
+    ticked = threading.Event()
+    fake_wt = _make_minimal_wasmtime(
+        epoch=True,
+        on_increment=ticked.set,
+        set_limits_failures=set_limits_failures,
+        exports={"wait_tick": lambda _st: ticked.wait(timeout=1.0)},
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+    host = WASMPluginHost()
+    host.register_module(WASMModuleConfig(name="tick_mod", wasm_source=WASM_MAGIC_HEADER, policy=_PRODUCTION_POLICY))
+    return host
+
+
+def _assert_ticker_ticks_then_exits(host: WASMPluginHost) -> None:
+    """Assert that a ``tick_mod`` call sees an epoch tick and that the ticker thread exits once idle.
+
+    Args:
+        host: Host with ``tick_mod`` registered by ``_register_tick_module``.
+    """
+    ticker_name = "vertebra-wasm-epoch-tick_mod"
+    assert host.call_export("tick_mod", "wait_tick") is True
+    for thread in threading.enumerate():
+        if thread.name == ticker_name:
+            thread.join(timeout=1.0)
+    assert not any(t.name == ticker_name and t.is_alive() for t in threading.enumerate())
+
+
+def test_wasm_epoch_ticker_recovers_after_store_setup_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify a Store setup failure before the guest runs leaves the epoch ticker able to tick and exit."""
+    host = _register_tick_module(monkeypatch, set_limits_failures=1)
+    with pytest.raises(WASMExecutionError, match="limits rejected"):
+        host.call_export("tick_mod", "wait_tick")
+    _assert_ticker_ticks_then_exits(host)
+
+
+def test_wasm_epoch_ticker_recovers_after_thread_start_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify a ticker thread that fails to start leaves no in-flight call registered."""
+
+    class _FailingThread:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            _ = (args, kwargs)
+
+        def start(self) -> None:
+            msg = "thread start failed"
+            raise RuntimeError(msg)
+
+    host = _register_tick_module(monkeypatch, set_limits_failures=0)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            wasm_mod,
+            "threading",
+            SimpleNamespace(Thread=_FailingThread, Lock=threading.Lock, current_thread=threading.current_thread),
+        )
+        with pytest.raises(WASMExecutionError, match="thread start failed"):
+            host.call_export("tick_mod", "wait_tick")
+    _assert_ticker_ticks_then_exits(host)
