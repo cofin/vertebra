@@ -1,6 +1,6 @@
 # Server & Workers
 
-Vertebra connects its HTTP server and transport layer to Python handlers, background queue workers, and ASGI, RSGI, and WSGI applications. See the [Server API Reference](../reference/server.md) for class and method signatures.
+Vertebra connects its HTTP server and transport layer to Python handlers, background queue workers, and ASGI, RSGI, and WSGI applications. See the [Server API Reference](../reference/server/index.md) for class and method signatures.
 
 <!-- logos:protocols -->
 <div class="vtb-logo-grid">

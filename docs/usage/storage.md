@@ -398,4 +398,4 @@ Valid byte ranges return HTTP 206, missing Range headers return 200, and malform
 - **Advanced Alchemy**: `register_storage_backend` registers a backend in Advanced Alchemy's storage registry.
 - **Django**: `DjangoStorage` subclasses Django's Storage, supports migrations, returns seekable synchronous File handles, and supports async save and open. Calling `path()` on remote backends or reading unsupported timestamps raises `NotImplementedError`.
 
-See [Parquet, SQLSpec, and ORM examples](storage-parquet-and-orm.md), [authentication and signing](storage-auth-and-signing.md), and the [storage API reference](../reference/storage.md).
+See [Parquet, SQLSpec, and ORM examples](storage-parquet-and-orm.md), [authentication and signing](storage-auth-and-signing.md), and the [storage API reference](../reference/storage/index.md).

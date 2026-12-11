@@ -476,7 +476,7 @@ async with AsyncValkeyDriver(config) as driver:
 
 All database drivers raise exceptions rooted at `DatabaseError`, carrying SQLSTATE, vendor code, and an `is_transient` retry flag:
 
-- **SQL errors**: Common subclasses include `NotFoundError`, `IntegrityError`, `OperationalError`, `ConnectionFailure`, `PoolExhaustedError`, `QueryCancelledError`, and `SerializationFailure`. See the [database API reference](../reference/db.md) for the full hierarchy.
+- **SQL errors**: Common subclasses include `NotFoundError`, `IntegrityError`, `OperationalError`, `ConnectionFailure`, `PoolExhaustedError`, `QueryCancelledError`, and `SerializationFailure`. See the [database API reference](../reference/db/core.md) for the full hierarchy.
 - **Google Cloud errors**: `GoogleCloudError` and `GoogleCloudAuthError` expose gRPC status codes, HTTP status, and server retry delays.
 - **Cloud DB dual inheritance**: `SpannerError` and `BigQueryError` inherit from both `GoogleCloudError` and `DatabaseError`. `SpannerAbortedError` also subclasses `SerializationFailure`, and `BigQueryRowError` subclasses `DataError` with per-row failure details on streaming writes.
 
