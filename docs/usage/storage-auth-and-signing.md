@@ -174,4 +174,4 @@ The prefix ends in `/o/`, and generated URLs append the encoded object key. The 
 
 For native OCI API authentication, pass tenancy OCID, user OCID, key fingerprint, and RSA private key together (partial or blank sets raise `ImproperConfigurationError`). Use `SigningConfig.sign_oci_headers` to generate signed request headers.
 
-See [object storage](storage.md), [Parquet and framework adapters](storage-parquet-and-orm.md), and the [storage API reference](../reference/storage.md).
+See [object storage](storage.md), [Parquet and framework adapters](storage-parquet-and-orm.md), and the [storage API reference](../reference/storage/index.md).

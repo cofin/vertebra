@@ -16,9 +16,12 @@ from vertebra.framework.security import (
     PermissionDeniedError,
     SecurityConfig,
     SecurityPlugin,
+    TokenCookieConfig,
     exclude,
+    public,
 )
 from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.typing import ImproperConfigurationError
 
 _CSRF_EXCLUDES = ("/webhook", "/hooks/*")
 
@@ -219,3 +222,72 @@ def test_exclude_auth_policy_preserves_csrf_enforcement_on_state_changing_routes
             handler_id=_make_handler_id("POST", "/auth-and-csrf-excluded"),
         )
     ) == {"ok": True}
+
+
+def _cookieless_exempt_route() -> tuple[CsrfMiddleware, Any]:
+    """Return the CSRF middleware and compiled spec of a public POST /auth/refresh route opting into cookieless exemption."""
+    plugin = SecurityPlugin(
+        SecurityConfig(
+            csrf=CsrfConfig(secret=_CSRF_SECRET),
+            token_cookies=TokenCookieConfig(),
+            session_cookie="vtb_session",
+            binding_cookie="vtb_bind",
+        )
+    )
+    app = Vertebra(plugins=[plugin])
+
+    @app.post("/auth/refresh", auth=public(), opt={"csrf_required": True, "csrf_exempt_cookieless": True})
+    def refresh() -> dict[str, str]:
+        return {"status": "ok"}
+
+    assert plugin.csrf_middleware is not None
+    return plugin.csrf_middleware, compile_handler_spec(app._handlers[_make_handler_id("POST", "/auth/refresh")])
+
+
+@pytest.mark.parametrize(
+    ("templates", "allowed"),
+    [
+        pytest.param([], True, id="no-cookie-no-header"),
+        pytest.param([("cookie", "theme=dark")], True, id="unrelated-cookie"),
+        pytest.param([("cookie", "__Host-vtb-access=a")], False, id="access-cookie"),
+        pytest.param([("cookie", "theme=dark; __Host-vtb-refresh=r")], False, id="refresh-cookie"),
+        pytest.param([("cookie", "vtb_csrf={token}")], False, id="csrf-cookie-without-header"),
+        pytest.param([("cookie", "vtb_session=s")], False, id="session-cookie"),
+        pytest.param([("cookie", "vtb_bind=b")], False, id="binding-cookie"),
+        pytest.param([("cookie", "vtb_session-0=s")], False, id="chunked-session-cookie"),
+        pytest.param(
+            [("x-csrf-token", "{token}"), ("cookie", "__Host-vtb-refresh=r; vtb_csrf={token}")],
+            True,
+            id="security-cookie-with-valid-pair",
+        ),
+        pytest.param([("cookie", "theme=dark"), ("cookie", "lang=en")], False, id="two-cookie-lines"),
+    ],
+)
+def test_cookieless_exempt_route_skips_csrf_only_without_security_cookies(
+    templates: list[tuple[str, str]], allowed: bool
+) -> None:
+    """A csrf_exempt_cookieless route skips CSRF for cookieless requests and enforces it once a security cookie appears."""
+    middleware, spec = _cookieless_exempt_route()
+    request = Request.from_parts(
+        "POST",
+        "/auth/refresh",
+        b"{}",
+        handler_id=_make_handler_id("POST", "/auth/refresh"),
+        headers=_csrf_headers(middleware, templates),
+    )
+    if allowed:
+        assert spec.invoker(request) == {"status": "ok"}
+        return
+    with pytest.raises(PermissionDeniedError) as exc_info:
+        spec.invoker(request)
+    assert exc_info.value.status_code == 403
+
+
+def test_cookieless_exempt_opt_rejects_non_bool() -> None:
+    """A non-bool csrf_exempt_cookieless route opt fails at registration and names the route."""
+    app = Vertebra(plugins=[SecurityPlugin(SecurityConfig(csrf=CsrfConfig(secret=_CSRF_SECRET)))])
+    with pytest.raises(ImproperConfigurationError, match=r"POST /auth/refresh.*csrf_exempt_cookieless"):
+
+        @app.post("/auth/refresh", auth=public(), opt={"csrf_required": True, "csrf_exempt_cookieless": "yes"})
+        def refresh() -> dict[str, str]:
+            return {"status": "ok"}
