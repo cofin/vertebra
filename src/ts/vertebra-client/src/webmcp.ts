@@ -24,6 +24,7 @@ export interface WebMCPToolDescriptor {
 export interface WebMCPManifest {
   protocolVersion: string;
   mcpEndpoint: string;
+  confirmationEndpoint?: string | null;
   tools: WebMCPToolDescriptor[];
 }
 
@@ -32,6 +33,21 @@ export interface WebMCPConfirmationRequest {
   readonly args: Record<string, unknown>;
   readonly confirmationToken?: string;
   readonly reason?: string;
+  readonly signal?: AbortSignal;
+  readonly requestUserInteraction?: BrowserModelContextExecuteOptions["requestUserInteraction"];
+}
+
+/** Thrown when the user, or a missing confirmation UI, declines a WebMCP tool call. */
+export class WebMCPConfirmationDeclinedError extends Error {
+  readonly tool: string;
+  readonly confirmationToken?: string;
+
+  constructor(tool: string, confirmationToken?: string) {
+    super(`WebMCP tool call '${tool}' cancelled: user confirmation declined`);
+    this.name = "WebMCPConfirmationDeclinedError";
+    this.tool = tool;
+    this.confirmationToken = confirmationToken;
+  }
 }
 
 export type WebMCPConfirmationHandler = (request: WebMCPConfirmationRequest) => boolean | Promise<boolean>;
@@ -208,12 +224,29 @@ function resolveHttpEndpoint(endpoint: string, locationInfo: { readonly href: st
   }
 }
 
-function resolveConfirmationUrl(
-  template: string,
-  token: string,
-  mcpEndpoint: string,
-  hasExplicitEndpoint: boolean,
-): string {
+interface ConfirmationEndpoint {
+  readonly template: string;
+  readonly explicit: boolean;
+  readonly base: string | null;
+}
+
+function resolveConfirmationEndpoint(
+  option: string | undefined,
+  manifest: WebMCPManifest,
+  manifestBase: string | null,
+): ConfirmationEndpoint {
+  if (option !== undefined) {
+    return { template: option, explicit: true, base: null };
+  }
+  const advertised = manifest.confirmationEndpoint;
+  if (typeof advertised === "string" && advertised.trim() !== "") {
+    return { template: advertised, explicit: true, base: manifestBase };
+  }
+  return { template: DEFAULT_CONFIRMATION_ENDPOINT, explicit: false, base: null };
+}
+
+function resolveConfirmationUrl(endpoint: ConfirmationEndpoint, token: string, mcpEndpoint: string): string {
+  const { template } = endpoint;
   const encodedToken = encodeURIComponent(token);
   const expanded = template.includes("{token}")
     ? template.replaceAll("{token}", encodedToken)
@@ -222,10 +255,13 @@ function resolveConfirmationUrl(
   if (parseHttpUrl(expanded) !== null) {
     return expanded;
   }
+  if (endpoint.base !== null) {
+    return new URL(expanded, endpoint.base).href;
+  }
   const locationInfo = getGlobalLocationOrigin();
   const resolvedMcp = resolveHttpEndpoint(mcpEndpoint, locationInfo);
   if (locationInfo !== null) {
-    if (!hasExplicitEndpoint && resolvedMcp !== null && resolvedMcp.origin !== locationInfo.origin) {
+    if (!endpoint.explicit && resolvedMcp !== null && resolvedMcp.origin !== locationInfo.origin) {
       throw new MCPClientError(
         `Refusing to post default WebMCP confirmation to page origin '${locationInfo.origin}' for cross-origin MCP endpoint '${resolvedMcp.origin}'; configure confirmationEndpoint explicitly`,
       );
@@ -256,14 +292,18 @@ function extractConfirmationChallenge(error: unknown): { readonly token: string;
 async function resolveConfirmation(
   descriptor: WebMCPToolDescriptor,
   args: Record<string, unknown>,
+  callSignal: AbortSignal,
   onConfirm?: WebMCPConfirmationHandler,
   execOptions?: BrowserModelContextExecuteOptions,
   challenge?: { readonly confirmationToken?: string; readonly reason?: string },
 ): Promise<boolean> {
   if (onConfirm) {
+    const requestUserInteraction = execOptions?.requestUserInteraction;
     const request: WebMCPConfirmationRequest = {
       tool: descriptor,
       args,
+      signal: callSignal,
+      ...(typeof requestUserInteraction === "function" ? { requestUserInteraction } : {}),
       ...(challenge?.confirmationToken !== undefined ? { confirmationToken: challenge.confirmationToken } : {}),
       ...(challenge?.reason !== undefined ? { reason: challenge.reason } : {}),
     };
@@ -293,15 +333,18 @@ interface ExecuteToolContext {
   readonly confirmationMode: WebMCPConfirmationMode;
   readonly fetchFn: typeof fetch;
   readonly clientFor: (endpoint: string) => MCPClient;
+  readonly confirmationEndpoint: ConfirmationEndpoint;
 }
+
+type SharedToolContext = Omit<ExecuteToolContext, "descriptor" | "endpoint" | "toolSignal">;
 
 async function loadWebMCPManifest(
   manifestOrOptions: WebMCPManifest | RegisterWebMCPOptions | undefined,
   resolvedOptions: RegisterWebMCPOptions,
   fetchFn: typeof fetch,
-): Promise<WebMCPManifest> {
+): Promise<{ readonly manifest: WebMCPManifest; readonly manifestBase: string | null }> {
   if (isWebMCPManifest(manifestOrOptions)) {
-    return manifestOrOptions;
+    return { manifest: manifestOrOptions, manifestBase: null };
   }
   const url = resolvedOptions.manifestUrl ?? "/.well-known/webmcp.json";
   const resp = await fetchWithCrossRealmSignal(
@@ -316,7 +359,8 @@ async function loadWebMCPManifest(
   if (!resp.ok) {
     throw new Error(`Failed to fetch WebMCP manifest from ${url}: HTTP ${resp.status}`);
   }
-  return (await resp.json()) as WebMCPManifest;
+  const manifest = (await resp.json()) as WebMCPManifest;
+  return { manifest, manifestBase: resolveHttpEndpoint(url, getGlobalLocationOrigin())?.href ?? null };
 }
 
 function createMcpClientResolver(
@@ -361,9 +405,7 @@ async function submitConfirmationDecision(
   reason?: string,
 ): Promise<void> {
   assertNotAborted(callSignal);
-  const explicitEndpoint = ctx.resolvedOptions.confirmationEndpoint;
-  const template = explicitEndpoint ?? DEFAULT_CONFIRMATION_ENDPOINT;
-  const confirmationUrl = resolveConfirmationUrl(template, token, ctx.endpoint, explicitEndpoint !== undefined);
+  const confirmationUrl = resolveConfirmationUrl(ctx.confirmationEndpoint, token, ctx.endpoint);
 
   if (ctx.resolvedOptions.approveConfirmation) {
     await ctx.resolvedOptions.approveConfirmation({
@@ -424,10 +466,14 @@ async function handleConfirmationChallenge(
 ): Promise<unknown> {
   let approved = alreadyConfirmed;
   if (!approved) {
-    approved = await resolveConfirmation(ctx.descriptor, normalizedArgs, ctx.resolvedOptions.onConfirm, execOptions, {
-      confirmationToken: challenge.token,
-      reason: challenge.reason,
-    });
+    approved = await resolveConfirmation(
+      ctx.descriptor,
+      normalizedArgs,
+      callSignal,
+      ctx.resolvedOptions.onConfirm,
+      execOptions,
+      { confirmationToken: challenge.token, reason: challenge.reason },
+    );
   }
 
   if (!approved) {
@@ -436,7 +482,7 @@ async function handleConfirmationChallenge(
     } catch {
       // Best-effort reject notification; cancellation error takes precedence
     }
-    throw new Error(`WebMCP tool call '${ctx.descriptor.name}' cancelled: user confirmation declined`);
+    throw new WebMCPConfirmationDeclinedError(ctx.descriptor.name, challenge.token);
   }
 
   await submitConfirmationDecision(ctx, challenge.token, "approve", normalizedArgs, callSignal, challenge.reason);
@@ -489,11 +535,12 @@ async function executeCandidateTool(
       const approved = await resolveConfirmation(
         ctx.descriptor,
         normalizedArgs,
+        callSignal,
         ctx.resolvedOptions.onConfirm,
         execOptions,
       );
       if (!approved) {
-        throw new Error(`WebMCP tool call '${ctx.descriptor.name}' cancelled: user confirmation declined`);
+        throw new WebMCPConfirmationDeclinedError(ctx.descriptor.name);
       }
       alreadyConfirmed = true;
     }
@@ -531,23 +578,17 @@ function buildCandidateTool(
   descriptor: WebMCPToolDescriptor,
   defaultEndpoint: string,
   handleSignal: AbortSignal,
-  resolvedOptions: RegisterWebMCPOptions,
-  confirmationMode: WebMCPConfirmationMode,
-  fetchFn: typeof fetch,
-  clientFor: (endpoint: string) => MCPClient,
+  shared: SharedToolContext,
 ): CandidateWebMCPTool {
   const endpoint = descriptor.endpoint || defaultEndpoint;
   const toolController = new AbortController();
   forwardAbort(handleSignal, toolController);
 
   const execCtx: ExecuteToolContext = {
+    ...shared,
     descriptor,
     endpoint,
     toolSignal: toolController.signal,
-    resolvedOptions,
-    confirmationMode,
-    fetchFn,
-    clientFor,
   };
 
   const tool: BrowserModelContextTool = {
@@ -664,7 +705,7 @@ export async function registerWebMCPTools(
     (hasManifest ? options : (manifestOrOptions as RegisterWebMCPOptions | undefined)) ?? {};
   const confirmationMode = resolveConfirmationMode(resolvedOptions.confirmationMode);
   const fetchFn = resolvedOptions.fetchImpl ?? globalThis.fetch;
-  const manifest = await loadWebMCPManifest(manifestOrOptions, resolvedOptions, fetchFn);
+  const { manifest, manifestBase } = await loadWebMCPManifest(manifestOrOptions, resolvedOptions, fetchFn);
 
   const handleController = new AbortController();
   const cleanupHandleAbort = resolvedOptions.signal
@@ -673,16 +714,15 @@ export async function registerWebMCPTools(
 
   const defaultEndpoint = manifest.mcpEndpoint || "/mcp";
   const { clientFor, clear: clearClients } = createMcpClientResolver(resolvedOptions, fetchFn);
+  const shared: SharedToolContext = {
+    resolvedOptions,
+    confirmationMode,
+    fetchFn,
+    clientFor,
+    confirmationEndpoint: resolveConfirmationEndpoint(resolvedOptions.confirmationEndpoint, manifest, manifestBase),
+  };
   const candidateTools = manifest.tools.map((descriptor) =>
-    buildCandidateTool(
-      descriptor,
-      defaultEndpoint,
-      handleController.signal,
-      resolvedOptions,
-      confirmationMode,
-      fetchFn,
-      clientFor,
-    ),
+    buildCandidateTool(descriptor, defaultEndpoint, handleController.signal, shared),
   );
 
   const ctx = getBrowserModelContext(resolvedOptions.modelContext);

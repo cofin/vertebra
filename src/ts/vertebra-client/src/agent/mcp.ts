@@ -207,7 +207,7 @@ export class MCPClient {
       ...(attachSignal ? { signal } : {}),
       body,
     });
-    const responsePromise = this.transport(request, attachSignal ? request.signal : signal);
+    const responsePromise = this.transport(request, signal);
     return !attachSignal && signal !== undefined ? raceWithAbort(responsePromise, signal) : responsePromise;
   }
 
