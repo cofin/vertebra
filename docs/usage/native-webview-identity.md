@@ -434,9 +434,9 @@ async def finish_signup(
 - Once `create_account` returns, the store write and `discard_account` finish
   even if the request task is cancelled, for example by a timeout or a client
   disconnect. `finish_signup` then re-raises the cancellation.
-- On asyncio, the store write and `discard_account` run in a separate task that
-  gets a copy of the request's context. Hand a shared transaction to the store
-  as an object or through a context variable. State keyed on the current task,
+- The store write and `discard_account` run in a separate task that gets a
+  copy of the request's context. Hand a shared transaction to the store as an
+  object or through a context variable. State keyed on the current task,
   such as `async_scoped_session(scopefunc=asyncio.current_task)`, resolves to a
   different session inside that task.
 - A server shutdown that cancels every task can still interrupt the store
