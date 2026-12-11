@@ -1,0 +1,287 @@
+---
+type: Spec
+flow_id: native-websocket-routes
+title: Native WebSocket Routes
+description: Register async WebSocket handlers on Vertebra apps, routers, and controllers, inject the connection and connect-token authorization as request seeds, enforce origin, guard, and connect-token checks, and serve the routes ahead of mounts in the worker and the test clients.
+status: draft
+state: planned
+planning_quality: standard
+planning_degraded_reason: null
+parent_flow: native-websocket-routes
+chapter_id: ch01-native-routes
+planning_status: complete
+depends_on_chapters: []
+replan_trigger: null
+current_task: "native-websocket-routes:ch01:t01"
+plan_revision: 3
+plan_commit: 32bf916f1
+last_verified_checkpoint: null
+last_reviewed_commit: null
+generated: { by: flow/0.40.0, at: 2026-12-11T00:00:00Z }
+verified: []
+sources:
+  - id: app
+    resource: repo:src/py/vertebra/framework/_app.py::Vertebra
+    title: "Route registration, DI binding, plugin notification"
+  - id: router
+    resource: repo:src/py/vertebra/framework/_router.py::Route
+    title: "Route struct, Router, Controller, module-level decorators"
+  - id: registry
+    resource: repo:src/py/vertebra/framework/di/_registry.py
+    title: "Provider dependency resolution and _match_seed_key"
+  - id: args
+    resource: repo:src/py/vertebra/server/_args.py
+    title: "_match_seed_annotation, _build_request_seeds, and the DIRegistrationError fallthrough"
+  - id: handler-spec
+    resource: repo:src/py/vertebra/server/_handler_spec.py
+    title: "Compiled guards, parameter extraction, and DI invoker"
+  - id: ws-bridge
+    resource: repo:src/py/vertebra/server/_asgi/_ws_bridge.py::AsgiWebSocketRegistry
+    title: "Bridge target resolution, security close, queues, and drain"
+  - id: worker
+    resource: repo:src/py/vertebra/server/worker.py::Worker
+    title: "Registry construction, batch fast paths, and startup errors"
+  - id: ws-security
+    resource: repo:src/py/vertebra/framework/security/websocket.py
+    title: "extract_websocket_handshake and WebSocketConnectAuthorization"
+  - id: principal
+    resource: repo:src/py/vertebra/framework/security/_principal.py::Principal
+    title: "Principal.from_jwt and SecurityContext restrictions"
+  - id: security-plugin
+    resource: repo:src/py/vertebra/framework/security/plugin.py::SecurityPlugin
+    title: "receive_route plans, route lookup fallback, cached SecurityContext"
+  - id: codegen
+    resource: repo:src/py/vertebra/build/codegen/_metadata.py::RouteCollector
+    title: "_collect_vertebra and _from_websocket_handler"
+  - id: test-client
+    resource: repo:src/py/vertebra/testing/_client.py
+    title: "_prepare_websocket_target and raise_server_exceptions"
+  - id: upgrade-intercept
+    resource: repo:src/rs/vertebra-http/src/response.rs
+    title: "Rust upgrade interceptors that run before the worker bridge"
+tags: [websocket, routing, security, di, testing]
+---
+
+## 1. Specification, Context & Provenance
+
+### 1.1 Problem Statement & Objectives
+
+This chapter delivers root requirements R1 to R11 and the native-route half of R14. It ships as the first stacked PR on top of the test-client PR.
+
+### 1.2 Upstream Execution Baseline
+
+| Fact | Evidence |
+| --- | --- |
+| `add_route` puts every route, `WEBSOCKET` included, into `handler_index`, `_handlers`, and `routes` | `Vertebra.add_route` [^app] |
+| Tests and codegen register `Route(method="WEBSOCKET"|"WS")` with message-shaped and sync handlers | `test_codegen_typescript.py`, `test_cli_js.py`, `test_openapi_asyncapi_plugins.py`, `_from_websocket_handler` [^codegen] |
+| A bare non-seed class annotation raises `DIRegistrationError` | `_args.py` handler plan compilation [^args] |
+| Handler parameters reach non-seed registry providers only through an explicit `Dependency` marker | `_match_seed_annotation` [^args] |
+| Provider parameters match only seed providers; a bare non-seed class raises `MissingProviderError` when the registry freezes | `_resolve_provider_dependencies`, `_match_seed_key` [^registry] |
+| `WorkerStartupError.phase` is `Literal["import", "lifespan", "rsgi_init"]` | `server/_mounts.py` [^worker] |
+| The `SecurityPlugin` `SecurityContext` provider returns a cached context from `request.state` | `SecurityPlugin._make_sync_context_provider` [^security-plugin] |
+| `Principal.from_jwt` reads tenant, roles, and capabilities from claims | `Principal.from_jwt` [^principal] |
+| Batch fast paths run before the per-request reserved-ID check when a batch holds more than one request | `Worker` batch processing [^worker] |
+| Rust claims ingress LiveState prefixes, `/__vertebra/ws/`, and `ws_mounts` paths before forwarding | `try_intercept_upgrade` [^upgrade-intercept] |
+
+### 1.3 Code Analysis & Interface Summary
+
+| Area | Files | Tasks |
+| --- | --- | --- |
+| Connection object | `framework/_websocket.py` | t01 |
+| Route model | `framework/_router.py` | t02 |
+| Registration and providers | `framework/_app.py` | t03, t05 |
+| Codegen | `build/codegen/_metadata.py` | t03, t04 |
+| Request seeds | `server/_args.py` | t05 |
+| Router, adapter, origin, connect tokens | `server/_native_websocket.py`, `framework/security/websocket.py` | t06 to t09 |
+| Bridge | `server/_asgi/_ws_bridge.py` | t10 |
+| Worker | `server/worker.py`, `server/_mounts.py` | t11, t12 |
+| Test client | `testing/_client.py` | t13 |
+| AsyncAPI and OpenAPI | `framework/asyncapi.py`, `framework/openapi.py` | t14 |
+| Exports | `framework/__init__.py`, `vertebra/__init__.py` | t15 |
+| Docs and knowledge | `docs/usage/*.md`, `docs/reference/vertebra.md`, three knowledge chapters | t16 to t18 |
+| `SecurityPlugin` app index | `framework/security/plugin.py` | t19 |
+
+### 1.4 Relevant OKF Knowledge Chapters & Skills
+
+- `.agents/bundles/knowledge/domains/framework/routing-and-app.md`.
+- `.agents/bundles/knowledge/architecture/worker/asgi-and-wsgi-runners.md`.
+- `.agents/bundles/knowledge/domains/server/worker-and-protocols.md`.
+- `.agents/skills/python-framework/SKILL.md`.
+
+## 2. Requirements, Concrete Contracts & Architecture
+
+### 2.1 Requirements
+
+Root R1 to R11. Public signatures, close semantics, and the origin policy are in root `spec.md` sections 2.2, 2.4, and 2.5.
+
+### 2.2 Internal Contracts
+
+```python
+WEBSOCKET_STATE_KEY: Final = "_vertebra_websocket"
+WEBSOCKET_AUTHORIZATION_STATE_KEY: Final = "_vertebra_websocket_authorization"
+
+
+def is_servable_websocket_handler(handler: Callable[..., Any]) -> bool: ...
+
+
+class NativeWebSocketMatch(msgspec.Struct, frozen=True, gc=False):
+    route: Route
+    app: Vertebra
+    spec: HandlerSpec
+    root_path: str
+    path: str
+    raw_path_params: dict[str, str]
+
+
+class NativeWebSocketRouter:
+    @classmethod
+    def from_app(cls, app: Vertebra) -> "NativeWebSocketRouter": ...
+    def match(self, path: str) -> NativeWebSocketMatch | None: ...
+    def __bool__(self) -> bool: ...
+
+
+class NativeWebSocketApp:
+    def __init__(self, match: NativeWebSocketMatch) -> None: ...
+    async def __call__(self, scope: dict[str, Any], receive: AsgiReceive, send: AsgiSend) -> None: ...
+```
+
+- The two state keys live in `framework/_websocket.py` (t01).
+- `is_servable_websocket_handler` lives in `framework/_router.py` (t02). It returns true for a coroutine function with a parameter whose annotation, after unwrapping `X | None`, is Vertebra's `WebSocket` class by identity.
+- `Vertebra.websocket_handlers` (t03) maps `handler_id("WEBSOCKET", path)` to the stamped registration wrapper. The router compiles that wrapper.
+- `NativeWebSocketRouter.from_app` compiles every servable route's wrapper into a `HandlerSpec`. Construction raises `ImproperConfigurationError` on any conflict or compile error.
+- `NativeWebSocketApp` propagates unexpected exceptions. The bridge and the test session decide how to report them.
+
+### 2.3 Caller -> Interface -> Collaborator Map
+
+| Caller | Interface | Collaborator |
+| --- | --- | --- |
+| `Vertebra.add_route` | WebSocket branch | `_websocket_routes`, `_websocket_handlers`, app registry providers, `receive_route` plugins [^app] [^router] |
+| `compile_handler_spec` | `_match_seed_annotation`, `bound_route.method` check | `WebSocket`, `WebSocketConnectAuthorization` providers on the app registry [^handler-spec] |
+| `Worker` startup | `NativeWebSocketRouter.from_app(self._app_obj)` | `AsgiWebSocketRegistry(native_router=...)` [^ws-bridge] |
+| Test client entry | `NativeWebSocketRouter.from_app(app)` | `_prepare_websocket_target` [^test-client] |
+| `NativeWebSocketApp` | origin check, `extract_websocket_handshake`, `spec.invoker(request)` | `SecurityPlugin` guard via the cached `SecurityContext` [^ws-security] |
+
+### 2.4 Nested Vertebra Mounts
+
+Root-app routes are the guaranteed scope. `from_app` also walks live `Vertebra` objects in `app.mounts` and joins prefixes, as `collect_realtime_mounts` does.
+
+t11 adds a `Worker`-level probe test with a real nested `Vertebra` mount. Nested support stays only if that probe passes. If it fails, the executor records the result in t11's Notes and routes through `/flow:revise`. The revision makes `from_app` raise `ImproperConfigurationError` for routes on mounted apps and scopes the docs to the root app.
+
+### 2.5 Edge-Case & Failure-Mode Matrix
+
+Root `spec.md` section 2.6 lists every case with its task. Chapter-specific additions:
+
+| Case | Expected behavior | Task |
+| --- | --- | --- |
+| HTTP route takes `socket: WebSocket` | `DIRegistrationError` naming WebSocket routes, at compile time (worker start or test-client entry) | t05 |
+| Provider takes `TypeDependency[WebSocket]`, at route or app level | Resolved from the app registry provider | t05 |
+| Provider takes a bare `socket: WebSocket` | `MissingProviderError` when the registry freezes | t05 |
+| App `dependency_scopes` without `"request"` | `ImproperConfigurationError` at the first WebSocket registration | t05 |
+| HTTP handler reaches `WebSocket` through a provider chain | `ImproperConfigurationError` at request time from the provider |
+| No `SecurityPlugin`, handler takes `Principal` or `AuthorizationSnapshot` | Derived from the cached token context, else anonymous | t05 |
+| App-level `TypeDependency` and app guard on a WebSocket route | Both apply, because the router compiles the stamped wrapper | t06 |
+| Generator dependency on a WebSocket route | Set up before the handler, torn down when the connection ends | t07 |
+| `SecurityPlugin` app with a custom `SecurityContext` provider | The plugin provider stays; the cached context still wins | t05 |
+| Connect-token context | Bypasses `identity_resolver` and `authorization_resolver` | t09 |
+| Connect token with restrictions | `SecurityContext.restrictions` narrows `effective_authorization` | t09 |
+
+### 2.6 Alternatives Considered
+
+| Option | Depth / locality / adapters | Decision |
+| --- | --- | --- |
+| **New `state` parameter-plan kind or seed hook in `_build_request_seeds`** | A seed hook adds lookups to every HTTP request | Reject the hook |
+| Providers on each WebSocket route registry | App-level providers cannot see them | Reject |
+| **Seed types plus providers registered once on the app registry, `bound_route.method` check at compile time** | Reuses the `kind="di"` path; route and app providers depend on the connection through `TypeDependency` | Adopt |
+| Lazy compile on first connect | Config errors surface mid-traffic | Reject |
+
+### 2.7 Non-Goals / Out-of-Scope
+
+- Root section 2.9 applies.
+- `SecurityPlugin` lookup changes. `_route_for_request` falls back to `_routes_by_handler_id`, which `receive_route` fills; t19 only adds WebSocket routes to `_routes_by_app` as a defensive guard.
+- CSRF plan changes. Handshakes are `GET`.
+
+### 2.8 Failure Modes / Invariants
+
+- Apps without servable WebSocket routes build no router and pass `native_router=None`.
+- HTTP routes compile exactly as before; the new seed types affect only annotations that name them.
+- The worker never compiles a handler after startup.
+
+## 3. Documentation & OKF Knowledge Plan
+
+[0/7 files documented]
+
+- [ ] `docs/usage/routing-and-handlers.md` (t16)
+- [ ] `docs/usage/testing.md` native-route section (t16)
+- [ ] `docs/usage/litestar-migration.md` (t16)
+- [ ] `docs/reference/vertebra.md` (t17)
+- [ ] `.agents/bundles/knowledge/domains/framework/routing-and-app.md` (t18)
+- [ ] `.agents/bundles/knowledge/architecture/worker/asgi-and-wsgi-runners.md` (t18)
+- [ ] `.agents/bundles/knowledge/domains/server/worker-and-protocols.md` (t18)
+
+## 4. Requirement-to-Task Traceability Matrix
+
+| Requirement | Task |
+| --- | --- |
+| R1 | `native-websocket-routes:ch01:t02`, `native-websocket-routes:ch01:t03`, `native-websocket-routes:ch01:t15` |
+| R2 | `native-websocket-routes:ch01:t02`, `native-websocket-routes:ch01:t03` |
+| R3 | `native-websocket-routes:ch01:t01`, `native-websocket-routes:ch01:t05`, `native-websocket-routes:ch01:t06`, `native-websocket-routes:ch01:t07` |
+| R4 | `native-websocket-routes:ch01:t08` |
+| R5 | `native-websocket-routes:ch01:t05`, `native-websocket-routes:ch01:t09` |
+| R6 | `native-websocket-routes:ch01:t03` (plan stored by `receive_route`), `native-websocket-routes:ch01:t09` (end-to-end 401), `native-websocket-routes:ch01:t19` (defensive index) |
+| R7 | `native-websocket-routes:ch01:t10`, `native-websocket-routes:ch01:t11`, `native-websocket-routes:ch01:t13` |
+| R8 | `native-websocket-routes:ch01:t02`, `native-websocket-routes:ch01:t06` |
+| R9 | `native-websocket-routes:ch01:t10`, `native-websocket-routes:ch01:t11`, `native-websocket-routes:ch01:t12` |
+| R10 | `native-websocket-routes:ch01:t13` |
+| R11 | `native-websocket-routes:ch01:t03`, `native-websocket-routes:ch01:t04`, `native-websocket-routes:ch01:t14` |
+| R14 | `native-websocket-routes:ch01:t16`, `native-websocket-routes:ch01:t17`, `native-websocket-routes:ch01:t18` |
+
+## 5. Implementation Plan
+
+Order: t01, t02, t03, then t04, t05, t14, t15, and t19 are independent. t06 to t11 follow t05 in sequence. t12 and t13 follow t11. Docs run last: t16 after t11, t13, t14, and t15; t17 after t15; t18 after t12 and t16.
+
+- [ ] native-websocket-routes:ch01:t01 — `WebSocket` connection object (tasks/t01-websocket-connection.md)
+- [ ] native-websocket-routes:ch01:t02 — Route model and module-level decorator (tasks/t02-route-model.md)
+- [ ] native-websocket-routes:ch01:t03 — App registration and plugin notification (tasks/t03-app-registration.md)
+- [ ] native-websocket-routes:ch01:t04 — Codegen collects WebSocket routes (tasks/t04-codegen-collector.md)
+- [ ] native-websocket-routes:ch01:t05 — Request seeds and WebSocket providers (tasks/t05-request-seeds.md)
+- [ ] native-websocket-routes:ch01:t06 — Native router with eager compilation (tasks/t06-native-router.md)
+- [ ] native-websocket-routes:ch01:t07 — Native adapter and close mapping (tasks/t07-native-adapter.md)
+- [ ] native-websocket-routes:ch01:t08 — Origin policy (tasks/t08-origin-policy.md)
+- [ ] native-websocket-routes:ch01:t09 — Connect tokens and SecurityPlugin handshakes (tasks/t09-connect-tokens.md)
+- [ ] native-websocket-routes:ch01:t10 — Bridge resolves native routes first (tasks/t10-bridge-native-first.md)
+- [ ] native-websocket-routes:ch01:t11 — Worker builds the router at startup (tasks/t11-worker-startup.md)
+- [ ] native-websocket-routes:ch01:t12 — Reserved IDs leave batch fast paths (tasks/t12-reserved-batch-filter.md)
+- [ ] native-websocket-routes:ch01:t13 — Test client reaches native routes (tasks/t13-test-client-native.md)
+- [ ] native-websocket-routes:ch01:t14 — AsyncAPI channels and OpenAPI exclusion (tasks/t14-asyncapi-openapi.md)
+- [ ] native-websocket-routes:ch01:t15 — Public exports (tasks/t15-public-exports.md)
+- [ ] native-websocket-routes:ch01:t16 — Usage docs for native routes (tasks/t16-usage-docs.md)
+- [ ] native-websocket-routes:ch01:t17 — Reference docs (tasks/t17-reference-docs.md)
+- [ ] native-websocket-routes:ch01:t18 — Runtime knowledge chapters (tasks/t18-runtime-knowledge.md)
+- [ ] native-websocket-routes:ch01:t19 — SecurityPlugin index includes WebSocket routes (tasks/t19-security-index-guard.md)
+
+**Chapter Recovery Checkpoint** (`< 60s`, Python only):
+
+```bash
+uv run --no-sync ruff check src/py/vertebra/framework/_websocket.py src/py/vertebra/framework/_router.py src/py/vertebra/framework/_app.py src/py/vertebra/server/_args.py src/py/vertebra/server/_native_websocket.py src/py/vertebra/server/_asgi/_ws_bridge.py src/py/vertebra/server/worker.py src/py/vertebra/server/_mounts.py src/py/vertebra/build/codegen/_metadata.py src/py/vertebra/testing/_client.py src/py/vertebra/framework/security/plugin.py
+uv run --no-sync mypy src/py/vertebra/framework/_websocket.py src/py/vertebra/server/_native_websocket.py src/py/vertebra/server/_args.py src/py/vertebra/server/_mounts.py
+uv run --no-sync pytest src/py/tests/unit/framework/test_websocket_connection.py src/py/tests/unit/framework/test_websocket_route_model.py src/py/tests/unit/framework/test_websocket_routes.py src/py/tests/unit/server/test_websocket_seeds.py src/py/tests/unit/server/test_native_websocket_router.py src/py/tests/unit/server/test_native_websocket_app.py src/py/tests/unit/server/test_native_websocket_origin.py src/py/tests/unit/server/test_native_websocket_security.py src/py/tests/unit/server/test_websocket_asgi.py src/py/tests/unit/server/test_worker_native_websocket.py src/py/tests/unit/server/test_worker.py src/py/tests/unit/testing/test_client_native_websocket.py src/py/tests/unit/build/codegen/test_codegen_typescript.py src/py/tests/unit/framework/test_openapi_asyncapi_plugins.py -q --tb=short
+```
+
+## 6. Current State & Remaining Plan Snapshot
+
+- State: planned. Next task: `native-websocket-routes:ch01:t01`.
+- Remaining: 19 tasks. ch02 starts after this chapter closes.
+
+[^app]: repo:src/py/vertebra/framework/_app.py::Vertebra
+[^router]: repo:src/py/vertebra/framework/_router.py::Route
+[^registry]: repo:src/py/vertebra/framework/di/_registry.py
+[^args]: repo:src/py/vertebra/server/_args.py
+[^handler-spec]: repo:src/py/vertebra/server/_handler_spec.py
+[^ws-bridge]: repo:src/py/vertebra/server/_asgi/_ws_bridge.py::AsgiWebSocketRegistry
+[^worker]: repo:src/py/vertebra/server/worker.py::Worker
+[^ws-security]: repo:src/py/vertebra/framework/security/websocket.py
+[^principal]: repo:src/py/vertebra/framework/security/_principal.py::Principal
+[^security-plugin]: repo:src/py/vertebra/framework/security/plugin.py::SecurityPlugin
+[^codegen]: repo:src/py/vertebra/build/codegen/_metadata.py::RouteCollector
+[^test-client]: repo:src/py/vertebra/testing/_client.py
+[^upgrade-intercept]: repo:src/rs/vertebra-http/src/response.rs

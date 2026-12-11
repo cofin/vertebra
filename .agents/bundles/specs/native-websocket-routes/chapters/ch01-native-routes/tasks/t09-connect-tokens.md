@@ -1,0 +1,129 @@
+---
+type: Task
+id: "native-websocket-routes:ch01:t09"
+chapter_id: ch01-native-routes
+title: Connect tokens and SecurityPlugin handshakes
+description: Consume connect tokens under ws_security with the route's policy fingerprint, accept and close with close_codes on failure, seed SecurityContext with a Principal built like Principal.from_jwt plus mapped restrictions, and prove SecurityPlugin enforces required() on handshakes.
+status: draft
+state: pending
+priority: P1
+verification_strategy: tdd
+worksheet_format: full
+depends_on: ["native-websocket-routes:ch01:t08"]
+read_set:
+  - .agents/bundles/specs/native-websocket-routes/spec.md
+  - src/py/vertebra/server/_native_websocket.py
+  - src/py/vertebra/framework/security/websocket.py
+  - src/py/vertebra/framework/security/_principal.py
+  - src/py/vertebra/framework/security/plugin.py
+  - src/py/vertebra/server/_asgi/_ws_bridge.py
+files:
+  - src/py/vertebra/server/_native_websocket.py
+  - src/py/vertebra/framework/security/websocket.py
+  - src/py/tests/unit/server/test_native_websocket_security.py
+tests:
+  - src/py/tests/unit/server/test_native_websocket_security.py
+estimated_loc: 230
+plan_revision: 3
+plan_commit: 32bf916f1
+claimed_by: null
+claimed_at: null
+commit: null
+sources:
+  - id: ws-security
+    resource: repo:src/py/vertebra/framework/security/websocket.py::extract_websocket_handshake
+    title: "Origin, connect token, epoch, revocation, and policy fingerprint checks"
+  - id: principal
+    resource: repo:src/py/vertebra/framework/security/_principal.py::Principal
+    title: "Principal.from_jwt, AuthenticatedPrincipal, SecurityContext restrictions"
+  - id: security-plugin
+    resource: repo:src/py/vertebra/framework/security/plugin.py::SecurityPlugin
+    title: "Runtime plan policy_fingerprint and cached SecurityContext"
+  - id: security-close
+    resource: repo:src/py/vertebra/server/_asgi/_ws_bridge.py::AsgiWebSocketRegistry
+    title: "_emit_security_close accept-then-close pattern"
+tags: [websocket, security, connect-token]
+---
+
+## Objective & Scope Boundary
+
+Meet R5 and the end-to-end half of R6. This task makes no `SecurityPlugin` edit: `receive_route` (t03) stores the plan, and the cached `SecurityContext` feeds its guard. ch01:t19 adds the defensive `_routes_by_app` entry.
+
+## Bounded Read Manifest
+
+- `_native_websocket.py`: `_admit`, `_deny` (t07, t08).
+- `security/websocket.py`: `WebSocketSecurityConfig`, `WebSocketCloseCodes`, `extract_websocket_handshake`, `WebSocketConnectAuthorization` [^ws-security].
+- `security/_principal.py`: `Principal.from_jwt`, `AuthenticatedPrincipal`, `SecurityContext`, `CredentialRestrictions` [^principal].
+- `security/plugin.py`: `RUNTIME_PLAN_OPT_KEY`, `SecurityRuntimePlan.policy_fingerprint`, `_SECURITY_CONTEXT_STATE_KEY` [^security-plugin].
+- `_ws_bridge.py`: `_emit_security_close` [^security-close].
+
+## Symbol & Signature Contracts
+
+- `security/websocket.py` adds:
+
+```python
+def security_context_from_connect_authorization(
+    authorization: WebSocketConnectAuthorization,
+    *,
+    client_ip: str,
+    headers: Mapping[str, str],
+) -> SecurityContext: ...
+```
+
+  - Builds the principal with `Principal.from_jwt(AuthenticatedPrincipal(sub=authorization.subject_id, scopes=<scopes>, claims=dict(authorization.claims)))`. Scopes come from a `scope` claim split on spaces or a `scopes` list claim.
+  - Maps `restrictions`: one `CredentialRestrictions` becomes a 1-tuple, a sequence of them stays a tuple, `None` becomes `()`.
+- `_admit` under `ws_security`:
+  - Calls `extract_websocket_handshake(scope["headers"], scope["query_string"], config, route_name=route.name or route.path, policy_fingerprint=<plan fingerprint>)`. The fingerprint comes from `route.opt[RUNTIME_PLAN_OPT_KEY]` when a `SecurityPlugin` plan exists, else `None`.
+  - On failure, sends `websocket.accept`, then `websocket.close` with the result's close code, and returns false.
+  - On success, stores the authorization in `request.state[WEBSOCKET_AUTHORIZATION_STATE_KEY]`, passes it to `WebSocket.authorization`, and stores the context in `request.state[_SECURITY_CONTEXT_STATE_KEY]`.
+- The cached context bypasses `SecurityConfig.identity_resolver` and `authorization_resolver`: the token's claims are the identity. ch01:t16 documents this.
+
+## Edge Cases & Error Semantics
+
+| Case | Result |
+| --- | --- |
+| No token | accept, close `4401` |
+| Token for another route or origin | accept, close `4403` |
+| Store raises | accept, close `1013` |
+| Token minted under another policy fingerprint | accept, close `4403` |
+| Valid token, `requires_role("member")` and a `roles` claim with `member` | Handler runs |
+| Valid token with restrictions | `effective_authorization` narrowed |
+| `SecurityPlugin(require_default=True)`, no token route, no credentials | HTTP 401 from the plugin guard |
+| `SecurityPlugin(require_default=True)`, `ws_security` route, valid token | Handler runs |
+| Route `auth=public()` | Handler runs without credentials |
+
+## Public-Seam Test Blueprint
+
+Use `MemoryWebSocketConnectTokenStore`, `WebSocketConnectTokenIssuer`, and a real `SecurityPlugin` with `JWTAuthGuard`. Drive `NativeWebSocketApp` through queue-backed ASGI callables.
+
+| Test | Asserts |
+| --- | --- |
+| `test_connect_token_success_injects_authorization_and_principal` | Handler receives the authorization; roles, capabilities, tenant match `from_jwt` |
+| `test_connect_token_failures_accept_then_close` | Parametrized 4401, 4403, 1013, with and without the extension |
+| `test_policy_fingerprint_mismatch_closes_4403` | Token minted with another fingerprint |
+| `test_restrictions_narrow_authorization` | Restricted capability missing from `effective_authorization` |
+| `test_security_plugin_required_policy_rejects_handshake_401` | 401 with `www-authenticate` |
+| `test_security_plugin_accepts_connect_token_principal` | Accepted under `require_default=True` |
+
+## Verification
+
+```bash
+uv run --no-sync ruff check src/py/vertebra/server/_native_websocket.py src/py/vertebra/framework/security/websocket.py src/py/tests/unit/server/test_native_websocket_security.py
+uv run --no-sync ruff format --check src/py/vertebra/server/_native_websocket.py src/py/vertebra/framework/security/websocket.py src/py/tests/unit/server/test_native_websocket_security.py
+uv run --no-sync mypy src/py/vertebra/server/_native_websocket.py src/py/vertebra/framework/security/websocket.py
+uv run --no-sync pytest src/py/tests/unit/server/test_native_websocket_security.py src/py/tests/unit/server/test_native_websocket_app.py src/py/tests/unit/framework/security/test_security_platform_e2e.py -q --tb=short
+```
+
+## Acceptance Criteria
+
+- Matrix tests pass, and the existing security e2e suite passes.
+- No HTTP route behaviour changes.
+
+## Notes & Discoveries
+
+None yet.
+
+[^ws-security]: repo:src/py/vertebra/framework/security/websocket.py::extract_websocket_handshake
+[^principal]: repo:src/py/vertebra/framework/security/_principal.py::Principal
+[^security-plugin]: repo:src/py/vertebra/framework/security/plugin.py::SecurityPlugin
+[^security-close]: repo:src/py/vertebra/server/_asgi/_ws_bridge.py::AsgiWebSocketRegistry
