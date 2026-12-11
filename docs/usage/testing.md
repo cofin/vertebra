@@ -44,6 +44,10 @@ def test_order_endpoint() -> None:
         assert missing.status_code == 404
 ```
 
+One app can serve several clients in turn, and a client can be entered again
+after it exits: each entry starts a new lifespan with fresh app-scoped
+dependencies.
+
 ## Asynchronous Testing with AsyncTestClient
 
 Use `AsyncTestClient` (or `create_async_test_client`) inside `pytest` async
