@@ -5,7 +5,7 @@ chapter_id: ch03-worker-entries
 title: Tag staged bundles and map .js worker specifiers
 description: Set ManifestEntry.target for staged worker and service-worker bundles, and let the browser URL rewrite map .js, .mjs, and .jsx specifiers to TypeScript worker sources, with static and Tauri tests.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -26,7 +26,10 @@ plan_revision: 2
 plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9317786ec554abe9b057851ad500af579e10312e
+last_verified_at: "2026-12-11T04:27:42Z"
+last_verified_commit: 6ce178ef6005c6dba66c751575ea8a5bd22624b9
+verification_evidence: "ruff check/format + mypy + pyright clean; pytest test_assets.py test_spa_export.py test_tauri_target_and_executor.py test_doctor_cli.py 153 passed, 2 skipped, including .js/.mjs/.jsx swaps and exact-match precedence; 4 SDK-client tests need the gitignored server/_js/bundle, absent in this worktree"
 sources:
   - id: stage-worker
     resource: repo:src/py/vertebra/build/spa.py::_stage_worker

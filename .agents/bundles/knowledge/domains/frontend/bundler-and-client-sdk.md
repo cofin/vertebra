@@ -183,7 +183,7 @@ Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-buil
 [^src-build-init-py]: `src/py/vertebra/build/__init__.py` — Python implementation module (src/py/vertebra/build/__init__.py).
 [^src-build-config-py]: `src/py/vertebra/build/_config.py` — Python implementation module (src/py/vertebra/build/_config.py).
 [^src-build-spa-py]: `src/py/vertebra/build/spa.py` — Python implementation module (src/py/vertebra/build/spa.py).
-[^src-build-assets-py]: repo:src/py/vertebra/build/_assets.py::AssetManifest
+[^src-build-assets-py]: `src/py/vertebra/build/_assets.py` — Asset manifest parser, `ManifestEntry.target`, and `AssetManifest.worker_paths` lookup.
 [^src-build-orchestrator-py]: `src/py/vertebra/build/_orchestrator.py` — Python implementation module (src/py/vertebra/build/_orchestrator.py).
 [^src-build-import-map-py]: `src/py/vertebra/build/_import_map.py` — Python implementation module (src/py/vertebra/build/_import_map.py).
 [^src-framework-dev-py]: `src/py/vertebra/framework/dev.py` — Python implementation module (src/py/vertebra/framework/dev.py).

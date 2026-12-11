@@ -5,7 +5,7 @@ chapter_id: ch03-worker-entries
 title: Worker docs and knowledge
 description: Document the manifest target field, the AssetManifest.worker_paths lookup for CrossOriginIsolationPolicy, and .js worker specifier mapping.
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: documentation_validation
 worksheet_format: compact
@@ -28,7 +28,10 @@ plan_revision: 2
 plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 62616f14d961fb3ccaa8716287041696d5e59899
+last_verified_at: "2026-12-11T01:34:11Z"
+last_verified_commit: 62616f14d961fb3ccaa8716287041696d5e59899
+verification_evidence: "flow okf validate .agents/bundles 0 errors; changelog top-section diff empty"
 sources:
   - id: frontend-docs
     resource: repo:docs/usage/frontend-and-ssr.md
@@ -63,7 +66,7 @@ Out of scope: path rules (ch01) and template docs (ch02).
 - User guide: say that browsers sending `Sec-Fetch-Dest: worker` already get the embedder header for any worker script, and that `worker_paths` lists workers explicitly.
 - User guide: say that `new URL("./worker.js", import.meta.url)` also matches a configured `worker.ts` entry.
 - Changelog: in both `docs/changelog/index.md` and `CHANGELOG.md`, with identical text, under `### Added`, `ManifestEntry.target` and `AssetManifest.worker_paths()`. Under `### Fixed`, the `.js` specifier mapping.
-- Knowledge: the `vertebra.build` table has no `AssetManifest` or `ManifestEntry` row today. Add one that links `build/_assets.py` and names `ManifestEntry.target` (`ManifestTarget`) and `AssetManifest.worker_paths(prefix)`. Add a matching `sources` entry with `id: src-build-assets-py` and `resource: repo:src/py/vertebra/build/_assets.py::AssetManifest`, plus the footnote `[^src-build-assets-py]: repo:src/py/vertebra/build/_assets.py::AssetManifest`. This follows the chapter's `src-build-<file>-py` convention. Add one sentence to the Static SPA export paragraph.
+- Knowledge: add an `AssetManifest`, `ManifestEntry`, and `ManifestTarget` row to the `vertebra.build` table that links `build/_assets.py` and names `ManifestEntry.target` (`ManifestTarget`) and `AssetManifest.worker_paths(prefix)`. Add a matching `sources` entry with `id: src-build-assets-py` and `resource: repo:src/py/vertebra/build/_assets.py::AssetManifest`, plus a `[^src-build-assets-py]` footnote in the chapter's `` `path` — description`` form. This follows the chapter's `src-build-<file>-py` convention. Add one sentence to the Static SPA export paragraph.
 
 ## Test Matrix
 

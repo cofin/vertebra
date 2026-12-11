@@ -5,7 +5,7 @@ chapter_id: ch03-worker-entries
 title: ManifestEntry.target and AssetManifest.worker_paths
 description: Add an optional target field to ManifestEntry and an AssetManifest.worker_paths(prefix) query that returns dedicated worker URL paths for CrossOriginIsolationPolicy.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -25,7 +25,10 @@ plan_revision: 2
 plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
-commit: null
+commit: c3de1a84464d2c2caf7b29d95ded89bd6b29481c
+last_verified_at: "2026-12-11T01:34:11Z"
+last_verified_commit: c3de1a84464d2c2caf7b29d95ded89bd6b29481c
+verification_evidence: "ruff check/format + mypy + pyright _assets.py clean; pytest test_assets.py 36 passed; vertebra.build._config not loaded by _assets import"
 sources:
   - id: manifest-entry
     resource: repo:src/py/vertebra/build/_assets.py::ManifestEntry

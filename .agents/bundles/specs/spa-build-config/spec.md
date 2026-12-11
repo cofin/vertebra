@@ -11,7 +11,7 @@ has_chapters: true
 chapters: [ch01-frontend-root, ch02-html-shell, ch03-worker-entries]
 current_chapter: ch03-worker-entries
 last_reviewed_chapter: null
-current_task: "spa-build-config:ch03:t01"
+current_task: null
 plan_revision: 2
 plan_commit: 06acb8fb6
 last_verified_checkpoint: null
@@ -290,7 +290,8 @@ Private helpers and their contracts are defined in each chapter spec.
 | Caller already sets `NODE_PATH` | `<frontend_root>/node_modules` goes first, then the caller entries, joined with `os.pathsep`. | ch01 |
 | Tauri `public_dir` exists under both bases | The frontend-relative directory wins. | ch01 |
 | Tauri `public_dir` contains `frontend_root` or overlaps `<frontend_root>/src` or `<frontend_root>/node_modules` (for example `"src"` with `frontend_root = "src/js"`) | `ValueError` before any build step | ch01 |
-| Tauri `public_dir = "assets/../desktop"` or a value with a backslash | `ValueError`. These values were accepted when `public_dir` resolved from the project root. | ch01 |
+| Tauri `public_dir` overlaps the Tauri configuration directory or a protected top-level directory outside `frontend_root` (for example `"src/py"`, `".git"`, `"src-tauri"`, `".vertebra"`, or a hoisted `"node_modules"`) | `ValueError` naming the protected directory | ch01 |
+| Tauri `public_dir = "assets/../desktop"` or a value with a backslash | `ValueError` from `resolve_frontend_path`, which rejects these values with any `frontend_root`, including `"."`. | ch01 |
 | Tauri `public_dir = "../x"` | `ValueError` from Tauri. `vtb doctor` reports a warning containing `outside the project root`. | ch01 |
 | `vtb doctor` with Tauri `public_dir = "src"` and `frontend_root = "src/js"` | Doctor warns that it rejects `'src'` and does not scan `src/js/src`. | ch01 |
 | Template script `src="/src/main.tsx"` | Resolves against `frontend_root`. Removed when it names the selected entry. | ch02 |
@@ -329,11 +330,11 @@ Private helpers and their contracts are defined in each chapter spec.
 
 | Name | Change | Chapter | Approval |
 | --- | --- | --- | --- |
-| `TauriConfig.public_dir` | Resolution base becomes frontend-first with a project fallback. Values with `..` segments or backslashes, such as `"assets/../desktop"`, now raise `ValueError`. Directories that contain `frontend_root`, overlap its `src/` or `node_modules/`, overlap the Tauri configuration directory, or overlap a protected top-level project directory are rejected. | ch01 | Pending plan approval |
-| `TauriConfig.resolve_public_dir(project_dir, build_config)` | New method shared by the Tauri export and `vtb doctor` | ch01 | Pending plan approval |
-| `export_static_spa` with `html_template` | Removes a template script that loads the selected entry source. Skips copying a template that lives in `public/`. | ch02 | Pending plan approval |
-| `ManifestEntry.target` | New optional field. `manifest.json` gains a `target` key on every entry. | ch03 | Pending plan approval |
-| `AssetManifest.worker_paths(prefix)` | New method | ch03 | Pending plan approval |
+| `TauriConfig.public_dir` | Resolution base becomes frontend-first with a project fallback. Values with `..` segments or backslashes, such as `"assets/../desktop"`, now raise `ValueError`. Directories that contain `frontend_root`, overlap its `src/` or `node_modules/`, overlap the Tauri configuration directory, or overlap a protected top-level project directory are rejected. | ch01 | Approved |
+| `TauriConfig.resolve_public_dir(project_dir, build_config)` | New method shared by the Tauri export and `vtb doctor` | ch01 | Approved |
+| `export_static_spa` with `html_template` | Removes a template script that loads the selected entry source. Skips copying a template that lives in `public/`. | ch02 | Approved |
+| `ManifestEntry.target` | New optional field. `manifest.json` gains a `target` key on every entry. | ch03 | Approved |
+| `AssetManifest.worker_paths(prefix)` | New method | ch03 | Approved |
 
 ### 2.10 Non-Goals / Out-of-Scope
 
@@ -353,13 +354,13 @@ Private helpers and their contracts are defined in each chapter spec.
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[2/6 files documented]`
+`[6/6 files documented]`
 
-- [ ] `docs/usage/frontend-and-ssr.md`[^frontend-docs]: path resolution table, Tauri `public_dir` rule, template entry-script and `public/` handling, and the `worker_paths` lookup (ch01, ch02, ch03).
+- [x] `docs/usage/frontend-and-ssr.md`[^frontend-docs]: path resolution table, Tauri `public_dir` rule, template entry-script and `public/` handling, and the `worker_paths` lookup (ch01, ch02, ch03).
 - [x] `docs/usage/native-webview.md`: the Tauri target configuration section states the frontend-first `public_dir` rule and links the path table in `frontend-and-ssr.md` (ch01).
-- [ ] `docs/changelog/index.md`: one entry per user-visible fix under the top unreleased heading. Create `## Unreleased` above `## 0.12.0` if it is missing (ch01, ch02, ch03).
-- [ ] `CHANGELOG.md`: the same bullets as `docs/changelog/index.md`, with identical text. Nothing syncs the two files, so each docs task checks them with `diff <(awk '/^## /{n++} n==1' CHANGELOG.md) <(awk '/^## /{n++} n==1' docs/changelog/index.md)` (ch01, ch02, ch03).
-- [ ] `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`[^bundler-knowledge]: Static SPA export paragraph and a new `AssetManifest` / `ManifestEntry` row in the `vertebra.build` table (ch01, ch02, ch03).
+- [x] `docs/changelog/index.md`: one entry per user-visible change at the end of the matching `### Added` or `### Fixed` subsection of `## 0.12.0`, the unreleased version (ch01, ch02, ch03).
+- [x] `CHANGELOG.md`: the same bullets as `docs/changelog/index.md`, with identical text. Nothing syncs the two files, so each docs task checks them with `diff <(awk '/^## /{n++} n==1' CHANGELOG.md) <(awk '/^## /{n++} n==1' docs/changelog/index.md)` (ch01, ch02, ch03).
+- [x] `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`[^bundler-knowledge]: Static SPA export paragraph and a new `AssetManifest` / `ManifestEntry` row in the `vertebra.build` table (ch01, ch02, ch03).
 - [x] `.agents/bundles/knowledge/domains/frontend/client-and-packaging-limitations.md`: Bun `NODE_PATH` boundary and the native-bundler non-goal (ch01).
 
 ## 4. Requirement-to-Task Traceability Matrix
@@ -383,10 +384,10 @@ Private helpers and their contracts are defined in each chapter spec.
 - [x] ch02-html-shell — Vite template compatibility and Create React App `public/` templates (chapters/ch02-html-shell/spec.md)
   - [x] [21214988a] spa-build-config:ch02:t01 — Template entry-script removal, public skip, comment-safe head (chapters/ch02-html-shell/tasks/t01-template-compat.md)
   - [x] [030a9cb91] spa-build-config:ch02:t02 — HTML shell docs and knowledge (chapters/ch02-html-shell/tasks/t02-docs-html-shell.md)
-- [ ] ch03-worker-entries — Worker manifest targets, `worker_paths` lookup, and `.js` specifier mapping (chapters/ch03-worker-entries/spec.md)
-  - [ ] spa-build-config:ch03:t01 — `ManifestEntry.target` and `AssetManifest.worker_paths` (chapters/ch03-worker-entries/tasks/t01-manifest-worker-target.md)
-  - [ ] spa-build-config:ch03:t02 — Tag staged bundles and map `.js` worker specifiers (chapters/ch03-worker-entries/tasks/t02-worker-url-and-target-tags.md)
-  - [ ] spa-build-config:ch03:t03 — Worker docs and knowledge (chapters/ch03-worker-entries/tasks/t03-docs-worker-entries.md)
+- [x] ch03-worker-entries — Worker manifest targets, `worker_paths` lookup, and `.js` specifier mapping (chapters/ch03-worker-entries/spec.md)
+  - [x] [c3de1a844] spa-build-config:ch03:t01 — `ManifestEntry.target` and `AssetManifest.worker_paths` (chapters/ch03-worker-entries/tasks/t01-manifest-worker-target.md)
+  - [x] [9317786ec] spa-build-config:ch03:t02 — Tag staged bundles and map `.js` worker specifiers (chapters/ch03-worker-entries/tasks/t02-worker-url-and-target-tags.md)
+  - [x] [62616f14d] spa-build-config:ch03:t03 — Worker docs and knowledge (chapters/ch03-worker-entries/tasks/t03-docs-worker-entries.md)
 
 **Chapter / Phase Recovery Checkpoint** (`< 60s`, Python only, no Rust or TypeScript package changes). Each chapter spec lists its exact command. The shared form is:
 
@@ -394,13 +395,13 @@ Private helpers and their contracts are defined in each chapter spec.
 uv run --no-sync ruff check <touched .py files> && uv run --no-sync ruff format --check <touched .py files> && uv run --no-sync mypy <touched .py files> && uv run --no-sync pytest <targeted test modules> -q --tb=short
 ```
 
-The targeted modules (`test_spa_export.py`, `test_tauri_target_and_executor.py`, `test_doctor_cli.py`, `test_assets.py`) pass in about 2 seconds today. No task needs `make dev`.
+The targeted modules (`test_spa_export.py`, `test_tauri_target_and_executor.py`, `test_doctor_cli.py`, `test_assets.py`) pass in about 2 seconds today. No task needs `make dev`. The four SDK-client tests in `test_spa_export.py` (`test_static_cli_builds_hashed_sdk_css_lazy_wasm_and_public_files`, `test_static_export_uses_supplied_sdk_client`, and `test_static_export_bundles_dedicated_worker_with_wasm_sdk_url_rewrite_sri_and_precompress`) need the built, gitignored `src/py/vertebra/server/_js/bundle`; a checkout without it fails them with a Bun parse error in the copied client.
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- State: active. ch01-frontend-root and ch02-html-shell are complete: Bun subprocesses resolve packages from `<frontend_root>/node_modules`, the Tauri `public_dir` resolves frontend-first in exports and `vtb doctor`, and Vite and Create React App `index.html` templates work as `html_template`.
-- Next: `spa-build-config:ch03:t01`.
-- Remaining: 1 chapter and 3 tasks (ch03).
+- State: active. All three chapters are implemented: Bun subprocesses resolve packages from `<frontend_root>/node_modules`, the Tauri `public_dir` resolves frontend-first in exports and `vtb doctor`, Vite and Create React App `index.html` templates work as `html_template`, and `manifest.json` worker targets feed `AssetManifest.worker_paths()`.
+- Next: independent chapter review, then `/flow:finish`.
+- Remaining: no implementation tasks.
 - Open user decisions are listed under `## Open Questions` in each chapter's `planner-notes.md`.
 
 [^issue-314]: https://github.com/cofin/vertebra/issues/314

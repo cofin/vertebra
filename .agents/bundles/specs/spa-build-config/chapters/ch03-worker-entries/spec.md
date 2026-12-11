@@ -4,7 +4,7 @@ flow_id: spa-build-config
 title: Worker Entries
 description: Worker and service-worker bundles carry target in manifest.json, AssetManifest.worker_paths feeds CrossOriginIsolationPolicy, and .js worker specifiers map to TypeScript worker sources.
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 parent_flow: spa-build-config
@@ -12,7 +12,7 @@ chapter_id: ch03-worker-entries
 planning_status: complete
 depends_on_chapters: [ch02-html-shell]
 replan_trigger: null
-current_task: "spa-build-config:ch03:t01"
+current_task: null
 plan_revision: 2
 plan_commit: 06acb8fb6
 last_verified_checkpoint: null
@@ -161,12 +161,12 @@ TypeScript projects often write `.js` specifiers for `.ts` sources, and the rewr
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[0/4 files documented]`, owned by `spa-build-config:ch03:t03`:
+`[4/4 files documented]`, owned by `spa-build-config:ch03:t03`:
 
-- [ ] `docs/usage/frontend-and-ssr.md`: the `worker_paths` lookup example and `.js` specifier mapping.
-- [ ] `docs/changelog/index.md`: `ManifestEntry.target` and `AssetManifest.worker_paths` under Added, and the specifier fix under Fixed.
-- [ ] `CHANGELOG.md`: the same bullets with identical text.
-- [ ] `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: a new `vertebra.build` table row for `AssetManifest` and `ManifestEntry` linking `build/_assets.py`, with a matching `sources` entry and footnote, plus the Static SPA export paragraph.
+- [x] `docs/usage/frontend-and-ssr.md`: the `worker_paths` lookup example and `.js` specifier mapping.
+- [x] `docs/changelog/index.md`: `ManifestEntry.target` and `AssetManifest.worker_paths` under Added, and the specifier fix under Fixed.
+- [x] `CHANGELOG.md`: the same bullets with identical text.
+- [x] `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: a new `vertebra.build` table row for `AssetManifest` and `ManifestEntry` linking `build/_assets.py`, with a matching `sources` entry and footnote, plus the Static SPA export paragraph.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -178,9 +178,9 @@ TypeScript projects often write `.js` specifiers for `.ts` sources, and the rewr
 
 ## 5. Implementation Plan
 
-- [ ] spa-build-config:ch03:t01 — `ManifestEntry.target` and `AssetManifest.worker_paths` (tasks/t01-manifest-worker-target.md)
-- [ ] spa-build-config:ch03:t02 — Tag staged bundles and map `.js` worker specifiers (tasks/t02-worker-url-and-target-tags.md)
-- [ ] spa-build-config:ch03:t03 — Worker docs and knowledge (tasks/t03-docs-worker-entries.md)
+- [x] [c3de1a844] spa-build-config:ch03:t01 — `ManifestEntry.target` and `AssetManifest.worker_paths` (tasks/t01-manifest-worker-target.md)
+- [x] [9317786ec] spa-build-config:ch03:t02 — Tag staged bundles and map `.js` worker specifiers (tasks/t02-worker-url-and-target-tags.md)
+- [x] [62616f14d] spa-build-config:ch03:t03 — Worker docs and knowledge (tasks/t03-docs-worker-entries.md)
 
 **Chapter Recovery Checkpoint** (`< 60s`):
 
@@ -193,8 +193,8 @@ uv run --no-sync pytest src/py/tests/unit/build/test_assets.py src/py/tests/unit
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- State: planned. Waits on ch02-html-shell.
-- Remaining: 3 tasks.
+- State: completed. All 3 tasks are implemented and verified; the chapter awaits independent review.
+- Remaining: none.
 
 [^issue-313]: https://github.com/cofin/vertebra/issues/313
 [^manifest-entry]: repo:src/py/vertebra/build/_assets.py::ManifestEntry
