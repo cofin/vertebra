@@ -48,6 +48,7 @@ from vertebra.framework._router import (
     _websocket_route_builder,
     normalize_prefix,
 )
+from vertebra.framework._websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
 from vertebra.framework.di import (
     DEFAULT_SCOPES,
     DependencyKey,
@@ -61,6 +62,8 @@ from vertebra.framework.params import LayerParameters, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security._principal import AuthorizationSnapshot
+from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY
+from vertebra.framework.security.websocket import WebSocketConnectAuthorization, WebSocketSecurityConfig
 from vertebra.typing import ImproperConfigurationError, LifecycleHook
 from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import encode_grpc_frame_into
@@ -74,7 +77,6 @@ if TYPE_CHECKING:
     )
     from vertebra.framework.middleware._types import MiddlewareCallable, MiddlewareInput
     from vertebra.framework.security._policy import AuthenticationPolicy
-    from vertebra.framework.security.websocket import WebSocketSecurityConfig
     from vertebra.server._discovery import DiscoveryDocument
     from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
@@ -609,6 +611,12 @@ class Vertebra:
             msg = f"Duplicate route name {route.name!r}"
             raise RouteNameCollisionError(msg)
         is_websocket = route.method == WEBSOCKET_METHOD
+        if is_websocket and "request" not in self._dependency_scopes:
+            msg = (
+                f"WebSocket route {route.path!r} requires the 'request' dependency scope; "
+                f"the app uses {self._dependency_scopes!r}"
+            )
+            raise ImproperConfigurationError(msg)
         if is_websocket and _make_handler_id(WEBSOCKET_METHOD, route.path) in self._websocket_handlers:
             msg = f"Duplicate WebSocket route path {route.path!r}"
             raise ImproperConfigurationError(msg)
@@ -639,8 +647,13 @@ class Vertebra:
             if has_app_layer
             else route
         )
+        route_dependencies: Mapping[DependencyKey, Provider] = (
+            {**self._websocket_security_fallbacks(), **effective_route.dependencies}
+            if is_websocket
+            else effective_route.dependencies
+        )
         route_registry = self._dependency_registry.merge(
-            effective_route.dependencies,
+            route_dependencies,
             name=f"{effective_route.method} {effective_route.path}",
         ).freeze()
         if "app" in self._dependency_scopes:
@@ -1659,6 +1672,15 @@ class Vertebra:
             auth=auth,
         )
 
+    def _websocket_security_fallbacks(self) -> dict[DependencyKey, Provider]:
+        """Return connect-token-aware security providers for keys the app registry only seeds."""
+        app_providers = self._dependency_registry.providers
+        return {
+            key: provider
+            for key, provider in _WEBSOCKET_SECURITY_FALLBACKS.items()
+            if key in app_providers and app_providers[key].is_seed
+        }
+
     @staticmethod
     async def _run_hooks(hooks: list[LifecycleHook]) -> None:
         """Execute sync or async lifecycle hooks in order."""
@@ -1685,6 +1707,10 @@ class Vertebra:
             registry.register_seed(SecurityContext, scope="request")
             registry.register_seed(Principal, scope="request")
             registry.register_seed(AuthorizationSnapshot, scope="request")
+            registry.register(Provider(_websocket_from_state, key=WebSocket, scope="request"))
+            registry.register(
+                Provider(_connect_authorization_from_state, key=WebSocketConnectAuthorization, scope="request")
+            )
         if dependencies:
             registry.register_many(dependencies)
         return registry.freeze()
@@ -1749,3 +1775,41 @@ class _RouteLayers(msgspec.Struct, frozen=True, gc=False):
     opt: dict[str, Any]
     parameters: LayerParameters
     type_encoders: dict[Any, Callable[[Any], Any]]
+
+
+def _websocket_from_state(request: Request) -> WebSocket:
+    """Return the connection a native WebSocket route stored on its handshake request."""
+    socket = request.state.get(WEBSOCKET_STATE_KEY)
+    if socket is None:
+        msg = "WebSocket is available only on WebSocket routes"
+        raise ImproperConfigurationError(msg)
+    return cast("WebSocket", socket)
+
+
+def _connect_authorization_from_state(request: Request) -> WebSocketConnectAuthorization | None:
+    """Return the consumed connect-token authorization of a WebSocket handshake, if any."""
+    return cast("WebSocketConnectAuthorization | None", request.state.get(WEBSOCKET_AUTHORIZATION_STATE_KEY))
+
+
+def _websocket_security_context(request: Request) -> SecurityContext:
+    """Return the handshake's cached SecurityContext, or an anonymous one."""
+    cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+    return cached if isinstance(cached, SecurityContext) else SecurityContext()
+
+
+def _websocket_principal(request: Request) -> Principal[Any]:
+    """Return the handshake's cached Principal, or an anonymous one."""
+    principal = _websocket_security_context(request).principal
+    return principal if principal is not None else Principal.anonymous()
+
+
+def _websocket_authorization(request: Request) -> AuthorizationSnapshot:
+    """Return the effective authorization of the handshake's cached SecurityContext."""
+    return _websocket_security_context(request).effective_authorization
+
+
+_WEBSOCKET_SECURITY_FALLBACKS: dict[DependencyKey, Provider] = {
+    SecurityContext: Provider(_websocket_security_context, key=SecurityContext, scope="request"),
+    Principal: Provider(_websocket_principal, key=Principal, scope="request"),
+    AuthorizationSnapshot: Provider(_websocket_authorization, key=AuthorizationSnapshot, scope="request"),
+}
