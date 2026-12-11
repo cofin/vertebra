@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import importlib.util
 import inspect
 from pathlib import Path
 
@@ -236,6 +237,9 @@ def test_bigquery_no_top_level_pyarrow() -> None:
     assert "import pyarrow" not in driver_text
 
 
+_DYNAMIC_LOADERS = frozenset({"ensure_module", "import_optional", "import_string", "import_module", "__import__"})
+
+
 def _is_forbidden_native_sqlspec_target(target: str) -> bool:
     """Return True when ``target`` references Litestar or a private ``sqlspec`` module."""
     if target == "litestar" or target.startswith("litestar."):
@@ -254,7 +258,6 @@ def test_native_sqlspec_plugin_and_cli_have_zero_litestar_imports(module_name: s
     source = module_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(module_path))
 
-    dynamic_loaders = frozenset({"ensure_module", "import_optional", "import_string", "import_module", "__import__"})
     violations: list[str] = []
 
     for node in ast.walk(tree):
@@ -282,7 +285,7 @@ def test_native_sqlspec_plugin_and_cli_have_zero_litestar_imports(module_name: s
                 if isinstance(node.func, ast.Attribute)
                 else None
             )
-            if callee not in dynamic_loaders:
+            if callee not in _DYNAMIC_LOADERS:
                 continue
             call_arg_nodes = [*node.args, *(kw.value for kw in node.keywords)]
             violations.extend(
@@ -297,7 +300,13 @@ def test_native_sqlspec_plugin_and_cli_have_zero_litestar_imports(module_name: s
 
 
 _NATIVE_SQLSPEC_ROOT_MODULES = ("vertebra.extensions.sqlspec.native", "vertebra.extensions.sqlspec.cli")
-_MODULE_LEVEL_LOADERS = frozenset({"import_optional", "ensure_module", "import_module"})
+
+
+def _is_litestar_module(target: str) -> bool:
+    """Return True when ``target`` names a Litestar module or the upstream SQLSpec Litestar extension."""
+    return target in {"litestar", "sqlspec.extensions.litestar"} or target.startswith(
+        ("litestar.", "sqlspec.extensions.litestar.")
+    )
 
 
 def _vertebra_module_path(module: str) -> Path | None:
@@ -312,42 +321,28 @@ def _vertebra_module_path(module: str) -> Path | None:
 
 
 @functools.cache
+def _is_installed_module(module: str) -> bool:
+    """Return True when an installed third-party ``module`` exists as a source file or package, importing nothing."""
+    top, *rest = module.split(".")
+    try:
+        spec = importlib.util.find_spec(top)
+    except (ImportError, ValueError):
+        return False
+    if spec is None:
+        return False
+    if not rest:
+        return True
+    for location in spec.submodule_search_locations or ():
+        base = Path(location).joinpath(*rest)
+        if (base / "__init__.py").is_file() or base.with_suffix(".py").is_file():
+            return True
+    return False
+
+
+@functools.cache
 def _parse_source(path: Path) -> ast.Module:
     """Parse a source file once per test session."""
     return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-
-
-def _lazy_export_module(package: str, name: str) -> str | None:
-    """Return the module a package's lazy export map loads for ``name``, or ``None`` when it has no entry.
-
-    Packages built with ``lazy_exports`` map public names to ``"module"`` or ``("module", "attr")`` in a
-    module-level dict literal, so ``from package import name`` imports that module through ``__getattr__``.
-    Module paths may be string literals or module-level string constants.
-    """
-    path = _vertebra_module_path(package)
-    if path is None:
-        return None
-    statements = _module_level_statements(_parse_source(path).body)
-    constants = {
-        target.id: stmt.value.value
-        for stmt in statements
-        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)
-        for target in stmt.targets
-        if isinstance(target, ast.Name)
-    }
-    for stmt in statements:
-        for node in ast.walk(stmt):
-            if not isinstance(node, ast.Dict):
-                continue
-            for key, target in zip(node.keys, node.values, strict=True):
-                if not (isinstance(key, ast.Constant) and key.value == name):
-                    continue
-                first = target.elts[0] if isinstance(target, ast.Tuple) and target.elts else target
-                if isinstance(first, ast.Constant) and isinstance(first.value, str):
-                    return first.value
-                if isinstance(first, ast.Name) and first.id in constants:
-                    return constants[first.id]
-    return None
 
 
 def _with_parent_packages(module: str) -> list[str]:
@@ -364,7 +359,11 @@ def _is_type_checking_test(test: ast.expr) -> bool:
 
 
 def _module_level_statements(body: list[ast.stmt]) -> list[ast.stmt]:
-    """Return the simple statements that run at import time, skipping functions, classes, and TYPE_CHECKING bodies."""
+    """Return the simple statements that run at import time.
+
+    Compound statements (``if``, ``try``, ``with``, ``for``, ``while``, ``match``) contribute the simple
+    statements of their bodies. Function and class bodies and ``if TYPE_CHECKING:`` bodies are skipped.
+    """
     statements: list[ast.stmt] = []
     for node in body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -379,6 +378,14 @@ def _module_level_statements(body: list[ast.stmt]) -> list[ast.stmt]:
                 statements.extend(_module_level_statements(handler.body))
             statements.extend(_module_level_statements(node.orelse))
             statements.extend(_module_level_statements(node.finalbody))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            statements.extend(_module_level_statements(node.body))
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            statements.extend(_module_level_statements(node.body))
+            statements.extend(_module_level_statements(node.orelse))
+        elif isinstance(node, ast.Match):
+            for case in node.cases:
+                statements.extend(_module_level_statements(case.body))
         else:
             statements.append(node)
     return statements
@@ -396,6 +403,52 @@ def _eager_calls(node: ast.AST) -> list[ast.Call]:
     return calls
 
 
+def _callee_name(call: ast.Call) -> str | None:
+    """Return the called name for ``name(...)`` or ``obj.name(...)``."""
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return None
+
+
+@functools.cache
+def _lazy_export_map(path: Path) -> dict[str, str]:
+    """Return the name-to-module map a module passes to ``lazy_exports(...)``.
+
+    The map is the dict argument of the module-level ``lazy_exports`` call, given inline or as a
+    module-level name such as ``_EXPORT_MAP``. Module paths may be string literals or module-level
+    string constants. Other dicts in the module are ignored.
+    """
+    statements = _module_level_statements(_parse_source(path).body)
+    assigned: dict[str, ast.expr] = {}
+    for stmt in statements:
+        if isinstance(stmt, ast.Assign):
+            assigned.update((target.id, stmt.value) for target in stmt.targets if isinstance(target, ast.Name))
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            assigned[stmt.target.id] = stmt.value
+
+    def _resolve(node: ast.expr) -> ast.expr:
+        return assigned.get(node.id, node) if isinstance(node, ast.Name) else node
+
+    exports: dict[str, str] = {}
+    for stmt in statements:
+        for call in _eager_calls(stmt):
+            if _callee_name(call) != "lazy_exports":
+                continue
+            for arg in call.args[1:3]:
+                mapping = _resolve(arg)
+                if not isinstance(mapping, ast.Dict):
+                    continue
+                for key, value in zip(mapping.keys, mapping.values, strict=True):
+                    if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+                        continue
+                    first = _resolve(value.elts[0] if isinstance(value, ast.Tuple) and value.elts else value)
+                    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                        exports[key.value] = first.value
+    return exports
+
+
 def _resolve_from_base(node: ast.ImportFrom, module: str, *, is_package: bool) -> str:
     """Return the absolute module named by a possibly relative ``from ... import`` statement."""
     if node.level == 0:
@@ -405,6 +458,23 @@ def _resolve_from_base(node: ast.ImportFrom, module: str, *, is_package: bool) -
     if node.module:
         base_parts = [*base_parts, node.module]
     return ".".join(base_parts)
+
+
+def _from_import_module(base: str, name: str) -> str | None:
+    """Return the module ``from base import name`` loads besides ``base``, or ``None`` for a plain attribute.
+
+    ``base.name`` counts only when it exists as a module file. Otherwise a ``vertebra`` package built with
+    ``lazy_exports`` may load a submodule for ``name`` through ``__getattr__``.
+    """
+    candidate = f"{base}.{name}"
+    if _vertebra_module_path(candidate) is not None:
+        return candidate
+    base_path = _vertebra_module_path(base)
+    if base_path is not None:
+        return _lazy_export_map(base_path).get(name)
+    if base == "vertebra" or base.startswith("vertebra."):
+        return None
+    return candidate if _is_installed_module(candidate) else None
 
 
 def _module_level_targets(tree: ast.Module, module: str, *, is_package: bool) -> list[str]:
@@ -418,22 +488,12 @@ def _module_level_targets(tree: ast.Module, module: str, *, is_package: bool) ->
             base = _resolve_from_base(stmt, module, is_package=is_package)
             targets.append(base)
             for alias in stmt.names:
-                if alias.name == "*":
-                    continue
-                targets.append(f"{base}.{alias.name}")
-                lazy_target = _lazy_export_module(base, alias.name)
-                if lazy_target is not None:
-                    targets.append(lazy_target)
+                loaded = None if alias.name == "*" else _from_import_module(base, alias.name)
+                if loaded is not None:
+                    targets.append(loaded)
             continue
         for call in _eager_calls(stmt):
-            callee = (
-                call.func.id
-                if isinstance(call.func, ast.Name)
-                else call.func.attr
-                if isinstance(call.func, ast.Attribute)
-                else None
-            )
-            if callee not in _MODULE_LEVEL_LOADERS:
+            if _callee_name(call) not in _DYNAMIC_LOADERS:
                 continue
             targets.extend(
                 arg.value
@@ -441,6 +501,29 @@ def _module_level_targets(tree: ast.Module, module: str, *, is_package: bool) ->
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
             )
     return targets
+
+
+@pytest.mark.parametrize(
+    ("source", "flagged"),
+    [
+        ("import contextlib\nwith contextlib.suppress(ImportError):\n    import litestar\n", True),
+        ('__import__("litestar")\n', True),
+        ('import importlib\n_APP = importlib.import_module("litestar.app")\n', True),
+        ('from vertebra.utils.module_loader import import_string\n_X = import_string("litestar.Litestar")\n', True),
+        ("for _ in range(1):\n    import litestar\nelse:\n    pass\n", True),
+        ("while False:\n    pass\nelse:\n    import litestar\n", True),
+        ("match 1:\n    case _:\n        import litestar\n", True),
+        ("from sqlspec.extensions import litestar\n", True),
+        ("def load():\n    import litestar\n", False),
+        ("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import litestar\n", False),
+        ('_LOAD = lambda: __import__("litestar")\n', False),
+        ("from sqlspec.config import litestar_settings\n", False),
+    ],
+)
+def test_import_closure_walker_finds_module_level_litestar_loads(source: str, flagged: bool) -> None:
+    """Verify the closure walker sees Litestar loads that run at import time and ignores deferred ones."""
+    targets = _module_level_targets(ast.parse(source), "vertebra.probe", is_package=False)
+    assert any(_is_litestar_module(target) for target in targets) is flagged
 
 
 def test_native_sqlspec_import_closure_has_no_litestar_modules() -> None:
@@ -457,7 +540,7 @@ def test_native_sqlspec_import_closure_has_no_litestar_modules() -> None:
         if path is None:
             continue
         for target in _module_level_targets(_parse_source(path), module, is_package=path.name == "__init__.py"):
-            if _is_forbidden_native_sqlspec_target(target):
+            if _is_litestar_module(target):
                 violations.append((target, module))
             pending.extend(
                 name
