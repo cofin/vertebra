@@ -74,7 +74,8 @@ that loads the configured entry source, such as
 `<script type="module" src="/src/main.tsx"></script>`, is dropped and replaced by
 the hashed bundle tags. A `src` that starts with `/` resolves from
 `frontend_root`, and any other relative `src` resolves from the template's
-directory. Scripts that load other files or URLs stay as written.
+directory. Only a quoted `src` attribute (`src="..."` or `src='...'`) is
+recognized. Scripts that load other files or URLs stay as written.
 
 A template stored under `public/` is used as the shell and is not copied as a
 static file. A Create React App `public/index.html` works once `%PUBLIC_URL%` is
