@@ -62,6 +62,17 @@ _BUN_DRIVER = r"""
 import { dirname, relative, resolve } from "node:path";
 const { entry, outdir, assetBase, sdk, minify, workers = {} } = await Bun.stdin.json();
 const workerExts = ["", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs"];
+const tsSwaps = { ".js": [".ts", ".tsx"], ".mjs": [".mts"], ".jsx": [".tsx"] };
+const candidatesFor = (spec) => {
+  const candidates = workerExts.map((ext) => spec + ext);
+  for (const [jsExt, tsExts] of Object.entries(tsSwaps)) {
+    if (spec.endsWith(jsExt)) {
+      const stem = spec.slice(0, -jsExt.length);
+      candidates.push(...tsExts.map((tsExt) => stem + tsExt));
+    }
+  }
+  return candidates;
+};
 const workerUrlRe = /new\s+URL\(\s*(["'])(\.{1,2}\/[^"'\\]+)\1\s*,\s*import\.meta\.url\s*\)/g;
 const rewrittenWorkers = new Set();
 const loaderFor = (filePath) => {
@@ -82,8 +93,8 @@ if (Object.keys(workers).length > 0) {
       const baseDir = dirname(path);
       let changed = false;
       const rewritten = source.replace(workerUrlRe, (match, _quote, spec) => {
-        for (const ext of workerExts) {
-          const candidate = resolve(baseDir, spec + ext);
+        for (const relativeCandidate of candidatesFor(spec)) {
+          const candidate = resolve(baseDir, relativeCandidate);
           if (Object.hasOwn(workers, candidate)) {
             changed = true;
             rewrittenWorkers.add(candidate);
@@ -600,6 +611,7 @@ def _stage_worker(compiled: _CompiledWorker, stage: Path) -> tuple[str, Manifest
             is_entry=False,
             assets=compiled.asset_files,
             integrity=_integrity(destination),
+            target="worker",
         ),
     )
 
@@ -656,6 +668,7 @@ def _bundle_service_worker(
             src=sw_cfg.src,
             is_entry=False,
             integrity=_integrity(destination),
+            target="service-worker",
         ),
     )
 

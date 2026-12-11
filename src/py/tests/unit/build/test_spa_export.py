@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from click.testing import CliRunner
 
-from vertebra.build._assets import is_fingerprinted_asset
+from vertebra.build._assets import AssetManifest, is_fingerprinted_asset
 from vertebra.build._config import BuildConfig, BuildEntryConfig
 from vertebra.build._import_map import ImportMapGenerator
 from vertebra.build.spa import (
@@ -1525,3 +1525,74 @@ def test_static_export_warns_only_for_unreferenced_hashed_workers(
     assert len(warnings) == 1
     assert "src/orphan.worker.ts" in warnings[0]
     assert "new URL(..., import.meta.url)" in warnings[0]
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_maps_js_worker_specifier_to_typescript_entry(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A .js worker specifier for a configured .ts worker entry is rewritten to the emitted worker URL."""
+    _project(tmp_path, 'entry = "src/main.ts"\nprecompress = false')
+    src = tmp_path / "src"
+    (src / "calc.worker.ts").write_text("self.onmessage = () => self.postMessage('calc');\n", encoding="utf-8")
+    (src / "main.ts").write_text(
+        'globalThis.__W__ = new Worker(new URL("./calc.worker.js", import.meta.url), { type: "module" });\n',
+        encoding="utf-8",
+    )
+    config = BuildConfig(
+        entry="src/main.ts",
+        precompress=False,
+        entry_configs=(BuildEntryConfig(src="src/calc.worker.ts", target="worker"),),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="vertebra.build.spa"):
+        output = export_static_spa(tmp_path, config)
+
+    main_code = next(output.glob("main-*.js")).read_text(encoding="utf-8")
+    rewritten = re.search(r'new URL\("\./(calc\.worker-[0-9a-f]{8}\.js)",\s*import\.meta\.url\)', main_code)
+    assert rewritten is not None
+    assert (output / rewritten[1]).is_file()
+    assert not any("was not referenced" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_manifest_tags_worker_targets_for_isolation_policy(tmp_path: Path) -> None:
+    """manifest.json tags worker and service-worker targets so worker_paths feeds the isolation policy."""
+    _project(
+        tmp_path,
+        """\
+entry = "src/main.ts"
+asset_base_url = "/lab/"
+precompress = false
+
+[[tool.vertebra.entries]]
+src = "src/calc.worker.ts"
+target = "worker"
+
+[[tool.vertebra.entries]]
+src = "src/sw.ts"
+target = "service-worker"
+output = "sw.js"
+""",
+    )
+    src = tmp_path / "src"
+    (src / "calc.worker.ts").write_text("self.onmessage = () => self.postMessage('calc');\n", encoding="utf-8")
+    (src / "sw.ts").write_text('self.addEventListener("install", () => {});\n', encoding="utf-8")
+    (src / "main.ts").write_text(
+        'globalThis.__W__ = new Worker(new URL("./calc.worker.ts", import.meta.url), { type: "module" });\n',
+        encoding="utf-8",
+    )
+
+    output = export_static_spa(tmp_path, BuildConfig.load(tmp_path))
+
+    manifest = decode_json((output / "manifest.json").read_bytes())
+    worker_rel = next(path.name for path in output.glob("calc.worker-*.js"))
+    main_rel = next(key for key, entry in manifest.items() if entry["isEntry"])
+    assert manifest[worker_rel]["target"] == "worker"
+    assert manifest["sw.js"]["target"] == "service-worker"
+    assert manifest[main_rel]["target"] is None
+    paths = AssetManifest.from_file(output / "manifest.json").worker_paths("/lab/")
+    assert paths == (f"/lab/{worker_rel}",)
+    policy = CrossOriginIsolationPolicy(mode="require-corp", frontend_prefix="/lab", worker_paths=paths)
+    assert policy.worker_paths == paths

@@ -341,6 +341,33 @@ def test_export_tauri_spa_vite_template_uses_relative_bundle_tags(tmp_path: Path
     assert "src/main.ts" not in index_html
 
 
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static SPA export uses Bun's browser bundler")
+def test_export_tauri_spa_emits_worker_bundle_with_manifest_target(tmp_path: Path) -> None:
+    """A Tauri export emits worker bundles with SRI and a worker target, kept out of index.html."""
+    _write_tauri_project(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.vertebra]\nentry = "src/main.ts"\nprecompress = false\n\n'
+        '[[tool.vertebra.entries]]\nsrc = "src/geo.worker.ts"\ntarget = "worker"\noutput = "workers/geo.js"\n\n'
+        "[tool.vertebra.tauri]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "geo.worker.ts").write_text("self.onmessage = () => self.postMessage('geo');\n")
+    (tmp_path / "src" / "main.ts").write_text(
+        'globalThis.__W__ = new Worker(new URL("./geo.worker.ts", import.meta.url), { type: "module" });\n',
+        encoding="utf-8",
+    )
+
+    plan = export_tauri_spa(tmp_path)
+
+    assert (plan.frontend_dist / "workers" / "geo.js").is_file()
+    manifest = decode_json((plan.frontend_dist / "manifest.json").read_bytes())
+    assert manifest["workers/geo.js"]["target"] == "worker"
+    assert manifest["workers/geo.js"]["integrity"].startswith("sha384-")
+    assert "geo" not in (plan.frontend_dist / "index.html").read_text(encoding="utf-8")
+    main_code = next(plan.frontend_dist.glob("main-*.js")).read_text(encoding="utf-8")
+    assert re.search(r'new URL\("\./workers/geo\.js",\s*import\.meta\.url\)', main_code)
+
+
 def _write_polyglot_tauri_project(project: Path, public_dir: str) -> None:
     (project / "src" / "js" / "src").mkdir(parents=True)
     (project / "src" / "js" / "src" / "main.ts").write_text('document.body.dataset.app = "polyglot";\n')
