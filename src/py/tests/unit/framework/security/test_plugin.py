@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import jwt as pyjwt
@@ -15,6 +18,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt.algorithms import ECAlgorithm
 
+import vertebra.framework.security._config as security_config_mod
 from tests.unit._wire import StubRequester
 from tests.unit.framework.security._security_doubles import (
     _CSRF_SECRET,
@@ -30,6 +34,7 @@ from vertebra.agent.core.context import CallerIdentity, LoweredHeaders
 from vertebra.agent.core.identity import IAP_ISSUER, IdentityRequest
 from vertebra.framework import NotAuthorizedException, TooManyRequestsException, get, post
 from vertebra.framework._app import Vertebra, _make_handler_id
+from vertebra.framework.auth.local import LocalAccessTokenIssuer
 from vertebra.framework.di import DIContext, Provider, TypeDependency
 from vertebra.framework.procedures import query
 from vertebra.framework.security import (
@@ -39,17 +44,25 @@ from vertebra.framework.security import (
     JWKSConfig,
     JWKSVerifier,
     JWTAuthGuard,
+    KeyRing,
     MemoryAccessTokenRevocationStore,
+    MemoryRefreshTokenStore,
+    MemorySecurityEpochStore,
     NoCredentials,
     PermissionDeniedError,
     Principal,
     RateLimitConfig,
     RateLimitGuard,
+    RefreshTokenService,
+    RefreshTokenStore,
     RequestPathAudience,
     SecurityConfig,
     SecurityContext,
     SecurityPlugin,
     TokenCookieConfig,
+    TokenPairService,
+    TokenRouteConfig,
+    public,
     required,
     requires_role,
 )
@@ -967,6 +980,8 @@ async def test_security_plugin_token_cookies_properties_di_and_lazy_config_impor
         resolved = await req_ctx.solve(TokenCookieConfig)
         assert resolved is token_cookies
 
+    source_root = str(Path(str(security_config_mod.__file__)).parents[3])
+    probe_env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (source_root, os.environ.get("PYTHONPATH"))))}
     probe = subprocess.run(
         [
             sys.executable,
@@ -979,14 +994,212 @@ async def test_security_plugin_token_cookies_properties_di_and_lazy_config_impor
                 "'vertebra.framework.stores'"
                 "); "
                 "loaded = [m for m in forbidden if m in sys.modules]; "
+                "assert not loaded, loaded; "
+                "import vertebra.framework.security.plugin; "
+                "forbidden = ("
+                "'vertebra.framework.security.refresh_tokens', "
+                "'vertebra.framework.security._refresh_stores', "
+                "'vertebra.framework.security._token_endpoints'"
+                "); "
+                "loaded = [m for m in forbidden if m in sys.modules]; "
                 "assert not loaded, loaded"
             ),
         ],
         check=False,
         capture_output=True,
         text=True,
+        env=probe_env,
     )
     assert probe.returncode == 0, probe.stderr
+
+
+_TOKEN_COOKIES = TokenCookieConfig(
+    access_cookie_name="vtb_access",
+    refresh_cookie_name="vtb_refresh",
+    secure=False,
+    allow_insecure=True,
+)
+
+
+def _token_pair_service(
+    *,
+    cookie_config: TokenCookieConfig | None = None,
+    revocation_store: MemoryAccessTokenRevocationStore | None = None,
+    epoch_store: MemorySecurityEpochStore | None = None,
+) -> TokenPairService:
+    issuer = LocalAccessTokenIssuer(KeyRing(_JWT_SECRET.encode()), issuer=_JWT_ISSUER, audience="orders-api")
+    refresh_service = RefreshTokenService(MemoryRefreshTokenStore(), epoch_store=epoch_store)
+    return TokenPairService(issuer, refresh_service, cookie_config=cookie_config, revocation_store=revocation_store)
+
+
+@pytest.mark.anyio
+async def test_security_plugin_token_pairs_registers_providers_without_routes() -> None:
+    """token_pairs alone registers the service, refresh service, and store in DI and state on every app, without routes."""
+    service = _token_pair_service()
+    plugin = SecurityPlugin(jwt_auth=JWTAuthGuard(_JWT_SECRET), token_pairs=service)
+    assert plugin.token_pairs is service
+
+    for app in (Vertebra(plugins=[plugin]), Vertebra(plugins=[plugin])):
+        assert app.state["token_pairs"] is service
+        assert app.state["refresh_tokens"] is service.refresh_service
+        assert app.state["refresh_token_store"] is service.refresh_service.store
+        assert not [route for route in app.routes if route.path in {"/auth/refresh", "/auth/logout"}]
+        async with DIContext(
+            app.dependency_registry,
+            "request",
+            parent=app.dependency_context,
+            allow_lazy_seeds=True,
+        ) as req_ctx:
+            assert await req_ctx.solve(TokenPairService) is service
+            assert await req_ctx.solve(RefreshTokenService) is service.refresh_service
+            assert await req_ctx.solve(RefreshTokenStore) is service.refresh_service.store
+
+    assert SecurityPlugin().token_pairs is None
+
+
+def _inconsistent_routes_without_pairs() -> SecurityPlugin:
+    return SecurityPlugin(jwt_auth=JWTAuthGuard(_JWT_SECRET), token_routes=TokenRouteConfig())
+
+
+def _inconsistent_cookie_config_without_security_cookies() -> SecurityPlugin:
+    return SecurityPlugin(
+        jwt_auth=JWTAuthGuard(_JWT_SECRET), token_pairs=_token_pair_service(cookie_config=_TOKEN_COOKIES)
+    )
+
+
+def _inconsistent_cookie_config_differs() -> SecurityPlugin:
+    other_cookies = TokenCookieConfig(
+        access_cookie_name="other_access",
+        refresh_cookie_name="other_refresh",
+        secure=False,
+        allow_insecure=True,
+    )
+    return SecurityPlugin(
+        SecurityConfig(token_cookies=other_cookies),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET),
+        token_pairs=_token_pair_service(cookie_config=_TOKEN_COOKIES),
+    )
+
+
+def _inconsistent_cookie_routes_without_csrf() -> SecurityPlugin:
+    return SecurityPlugin(
+        SecurityConfig(token_cookies=_TOKEN_COOKIES),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET),
+        token_pairs=_token_pair_service(cookie_config=_TOKEN_COOKIES),
+        token_routes=TokenRouteConfig(),
+    )
+
+
+def _inconsistent_guard_store_differs() -> SecurityPlugin:
+    return SecurityPlugin(
+        jwt_auth=JWTAuthGuard(_JWT_SECRET, revocation=MemoryAccessTokenRevocationStore()),
+        token_pairs=_token_pair_service(revocation_store=MemoryAccessTokenRevocationStore()),
+    )
+
+
+def _inconsistent_config_store_differs() -> SecurityPlugin:
+    return SecurityPlugin(
+        SecurityConfig(revocation_store=MemoryAccessTokenRevocationStore()),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET),
+        token_pairs=_token_pair_service(revocation_store=MemoryAccessTokenRevocationStore()),
+    )
+
+
+def _inconsistent_verifier_without_store() -> SecurityPlugin:
+    return SecurityPlugin(
+        jwt_auth=JWTAuthGuard(_JWT_SECRET),
+        token_pairs=_token_pair_service(revocation_store=MemoryAccessTokenRevocationStore()),
+    )
+
+
+def _inconsistent_epoch_store_without_config() -> SecurityPlugin:
+    return SecurityPlugin(
+        jwt_auth=JWTAuthGuard(_JWT_SECRET),
+        token_pairs=_token_pair_service(epoch_store=MemorySecurityEpochStore()),
+    )
+
+
+def _inconsistent_epoch_store_differs() -> SecurityPlugin:
+    return SecurityPlugin(
+        SecurityConfig(epoch_store=MemorySecurityEpochStore()),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET),
+        token_pairs=_token_pair_service(epoch_store=MemorySecurityEpochStore()),
+    )
+
+
+def _inconsistent_routes_without_verifier() -> SecurityPlugin:
+    return SecurityPlugin(token_pairs=_token_pair_service(), token_routes=TokenRouteConfig())
+
+
+@pytest.mark.parametrize(
+    ("build", "match"),
+    [
+        pytest.param(
+            _inconsistent_routes_without_pairs, "token_routes requires token_pairs", id="routes-without-pairs"
+        ),
+        pytest.param(
+            _inconsistent_cookie_config_without_security_cookies,
+            "cookie_config must equal SecurityConfig.token_cookies",
+            id="cookie-config-without-security-cookies",
+        ),
+        pytest.param(
+            _inconsistent_cookie_config_differs,
+            "cookie_config must equal SecurityConfig.token_cookies",
+            id="cookie-config-differs",
+        ),
+        pytest.param(_inconsistent_cookie_routes_without_csrf, "CsrfConfig", id="cookie-routes-without-csrf"),
+        pytest.param(_inconsistent_guard_store_differs, "revocation store mismatch", id="guard-store-differs"),
+        pytest.param(_inconsistent_config_store_differs, "revocation store mismatch", id="config-store-differs"),
+        pytest.param(_inconsistent_verifier_without_store, "ignores logout revocations", id="verifier-without-store"),
+        pytest.param(_inconsistent_epoch_store_without_config, "epoch store mismatch", id="epoch-store-without-config"),
+        pytest.param(_inconsistent_epoch_store_differs, "epoch store mismatch", id="epoch-store-differs"),
+        pytest.param(_inconsistent_routes_without_verifier, "access-token verifier", id="routes-without-verifier"),
+    ],
+)
+def test_security_plugin_token_pairs_rejects_inconsistent_config(
+    build: Callable[[], SecurityPlugin], match: str
+) -> None:
+    """SecurityPlugin rejects token-pair wiring whose cookies or stores differ from what the verifiers read."""
+    with pytest.raises(ImproperConfigurationError, match=match):
+        build()
+
+
+def test_security_plugin_token_pairs_accepts_store_held_by_guard() -> None:
+    """A service revocation store that is the guard's own store passes when SecurityConfig has no store."""
+    shared_store = MemoryAccessTokenRevocationStore()
+    shared_epochs = MemorySecurityEpochStore()
+    service = _token_pair_service(
+        cookie_config=_TOKEN_COOKIES,
+        revocation_store=shared_store,
+        epoch_store=shared_epochs,
+    )
+    plugin = SecurityPlugin(
+        SecurityConfig(
+            token_cookies=_TOKEN_COOKIES,
+            epoch_store=shared_epochs,
+            csrf=CsrfConfig(secret=_CSRF_SECRET, secure=False, allow_insecure=True),
+        ),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET, revocation=shared_store),
+        token_pairs=service,
+        token_routes=TokenRouteConfig(),
+    )
+    assert plugin.token_pairs is service
+
+
+def test_security_plugin_token_routes_reject_occupied_path() -> None:
+    """An application POST route at an endpoint path fails app construction and names the path."""
+
+    @post("/auth/refresh", auth=public())
+    def app_refresh() -> dict[str, bool]:
+        return {"ok": True}
+
+    plugin = SecurityPlugin(
+        jwt_auth=JWTAuthGuard(_JWT_SECRET),
+        token_pairs=_token_pair_service(),
+        token_routes=TokenRouteConfig(),
+    )
+    with pytest.raises(ImproperConfigurationError, match="/auth/refresh"):
+        Vertebra(route_handlers=[app_refresh], plugins=[plugin])
 
 
 @pytest.mark.parametrize(

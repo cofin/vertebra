@@ -235,6 +235,7 @@ _EXPECTED_SECURITY_EXPORTS: tuple[str, ...] = (
     "TokenErrorResponse",
     "TokenPair",
     "TokenPairService",
+    "TokenRouteConfig",
     "UnlimitedRateLimiter",
     "ValkeyRateLimitStore",
     "VerificationUnavailable",

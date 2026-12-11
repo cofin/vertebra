@@ -15,6 +15,7 @@ if TYPE_CHECKING:
         RequestPathAudience,
         SecurityConfig,
         TokenCookieConfig,
+        TokenRouteConfig,
     )
     from vertebra.framework.security._crypto import (
         AESGCMSecretProtector,
@@ -340,6 +341,7 @@ __all__ = (
     "TokenErrorResponse",
     "TokenPair",
     "TokenPairService",
+    "TokenRouteConfig",
     "UnlimitedRateLimiter",
     "ValkeyRateLimitStore",
     "VerificationUnavailable",
@@ -390,6 +392,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "RequestPathAudience": ("vertebra.framework.security._config", "RequestPathAudience"),
     "SecurityConfig": ("vertebra.framework.security._config", "SecurityConfig"),
     "TokenCookieConfig": ("vertebra.framework.security._config", "TokenCookieConfig"),
+    "TokenRouteConfig": ("vertebra.framework.security._config", "TokenRouteConfig"),
     "AESGCMSecretProtector": ("vertebra.framework.security._crypto", "AESGCMSecretProtector"),
     "KeyRing": ("vertebra.framework.security._crypto", "KeyRing"),
     "ProtectedSecret": ("vertebra.framework.security._crypto", "ProtectedSecret"),
