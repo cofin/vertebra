@@ -123,7 +123,8 @@ app = Litestar(
 
 - **Native Vertebra plugin**: `SQLSpecPlugin(config)` wires SQLSpec directly into `Vertebra` with zero `litestar` import. It manages pool creation on startup and shutdown teardown, reads per-config options from `extension_config["vertebra"]` (falling back to `extension_config["litestar"]` for shared configs), commits or rolls back request-scoped transactions (`manual`, `autocommit`, or `autocommit_include_redirect`), injects `SQLSpec`, driver, connection, and pool dependencies, and mounts the `vtb sqlspec` CLI group (and `vtb db` alias when unused) for migrations and ADK commands.
 - **Type injection**: Each driver or connection type held by one `SQLSpecPlugin` config injects by type, so a PostgreSQL config and a SQLite config both resolve through `TypeDependency`. A type shared by several configs injects by type only for the default binding (`bind_key` of `None`, `""`, `"default"`, or `"primary"`, else the first config of that sync/async kind); the others inject by name.
-- **Replica and routing sessions**: Every `SQLSpecPlugin` config registers a request-scoped replica session under `replica_session_key` (default `db_replica_session`, or `<session_key>_replica` for a named binding) and its connection under `replica_connection_key` (default `db_replica_connection`, or `<connection_key>_replica`). A replica session reads from the config's replicas, falls back to the primary when none are configured, and never commits or rolls back. Setting `routing_session_key` adds a session that sends safe reads to replicas and writes to the primary, and commits or rolls back under the config's `commit_mode`. Every session, connection, pool, replica, and routing key must be unique across all configs, including derived keys: `bind_key="db_replica"` beside a default config fails because both produce `db_replica_session`. A clash raises `ImproperConfigurationError` when the plugin is created. A config with `disable_di=True` registers no dependency keys, so only its `pool_key` is checked, and only when it also sets `manage_lifespan=True`.
+- **Replica and routing sessions**: Every `SQLSpecPlugin` config registers a request-scoped replica session under `replica_session_key` (default `db_replica_session`, or `<session_key>_replica` for a named binding) and its connection under `replica_connection_key` (default `db_replica_connection`, or `<connection_key>_replica`). A replica session reads from the config's replicas, falls back to the primary when none are configured, and never commits or rolls back. Setting `routing_session_key` adds a session that sends safe reads to replicas and writes to the primary, and commits or rolls back under the config's `commit_mode`.
+- **Dependency key uniqueness**: Every session, connection, pool, replica, and routing key must be unique across all configs, including derived keys: `bind_key="db_replica"` beside a default config fails because both produce `db_replica_session`. A clash raises `ImproperConfigurationError` when the plugin is created. A config with `disable_di=True` registers no dependency keys, so only its `pool_key` is checked, and only when it also sets `manage_lifespan=True`.
 - **Per-engine adapters**: Dedicated subpackages cover PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, and Spangres, each paired with sync and async data dictionaries for schema introspection.
 - **ADK, Events, and Litestar stores**: Every engine config wires session, memory, artifact, event-queue, and Litestar stores. Binary ADK artifacts are stored in object storage via `ArtifactReference` instead of database columns.
 - **Shared-memory proxy**: `ProxySyncConfig` and `ProxyAsyncConfig` lease pooled connections from the parent process over shared memory so multi-worker deployments keep a bounded connection count.
@@ -135,7 +136,9 @@ app = Litestar(
 ```python
 from typing import Any
 
-from vertebra import NamedDependency, TypeDependency, Vertebra, get
+from sqlspec import AsyncRoutingSession
+
+from vertebra import NamedDependency, TypeDependency, Vertebra, get, post
 from vertebra.extensions.sqlspec import (
     PostgresAsyncConfig,
     PostgresAsyncDriver,
@@ -173,8 +176,17 @@ async def order_count(
     return {"total": int(total)}
 
 
+@post("/orders/{order_id:int}/ship")
+async def ship_order(
+    order_id: int,
+    db_routing: NamedDependency[AsyncRoutingSession[PostgresAsyncDriver]],
+) -> dict[str, str]:
+    await db_routing.execute("UPDATE orders SET status = 'shipped' WHERE id = $1", order_id)
+    return {"status": "shipped"}
+
+
 app = Vertebra(
-    route_handlers=[db_health, order_count],
+    route_handlers=[db_health, order_count, ship_order],
     plugins=[SQLSpecPlugin([pg_cfg, sqlite_cfg])],
 )
 kv_store = SQLSpecStore(sqlite_cfg, table_name="app_kv_store")
