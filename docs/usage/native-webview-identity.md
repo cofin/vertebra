@@ -223,11 +223,12 @@ from the refresh cookie, so a bad body token never wipes a valid cookie:
 | `rate_limited` | 429 | `error="rate_limited"` | `Retry-After` when known |
 | `unavailable` | 503 | `error="temporarily_unavailable"` | `Retry-After` when known; cookies kept |
 
-Every response carries `Cache-Control: no-store`. The logout endpoint verifies
-the Bearer header or access cookie without rejecting expired or forged tokens,
-revokes only the presented refresh token's family plus the caller's access
-token, clears token cookies the request carried, and returns `204`. Other
-devices keep their sessions. A store failure returns `503` and leaves cookies
+Every response carries `Cache-Control: no-store`. The logout endpoint reads
+the Bearer header or access cookie, accepts a missing, expired, or forged
+access token without an error and revokes the `jti` only of a token that
+verifies. It revokes only the presented refresh token's family, clears token
+cookies the request carried, and returns `204`. Other devices keep their
+sessions. A store failure returns `503` and leaves cookies
 in place so the client can retry. Outside the built-in endpoints,
 `TokenPairService.end_session(refresh_token=..., principal=...)` performs the
 same single-session logout.
