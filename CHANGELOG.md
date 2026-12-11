@@ -21,7 +21,6 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 - `[[tool.vertebra.entries]]` supports a `"worker"` target that bundles dedicated Web Workers ([#313](https://github.com/cofin/vertebra/issues/313)).
 - `BuildConfig.frontend_root` sets one frontend directory for `vtb js` commands, SPA and Tauri builds, type checking, tests, and `vtb doctor` ([#314](https://github.com/cofin/vertebra/issues/314)).
 - `vertebra.server` exports `WebTransportDispatcher`, `WebTransportHandler`, `WebTransportSession`, `WebTransportStream`, and `register_webtransport_handler`.
-- `ManifestEntry.target` records `"worker"` or `"service-worker"` for standalone bundles in a static export's `manifest.json`, and `AssetManifest.worker_paths(prefix)` returns the served URL paths of dedicated workers for `CrossOriginIsolationPolicy.worker_paths` ([#313](https://github.com/cofin/vertebra/issues/313)).
 
 ### Changed
 
@@ -56,10 +55,6 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 - `@vertebra/client` accepts `AbortSignal` and `Request` objects created in another JavaScript realm, such as an iframe or a test environment.
 - Static serving returns `404` for `tauri.conf.json` and paths under `.vertebra/`.
-- Static and Tauri builds put `<frontend_root>/node_modules` first on the Bun `NODE_PATH`, so sources outside `frontend_root` resolve frontend packages when no closer `node_modules/` provides them; no `NODE_PATH` configuration is needed ([#314](https://github.com/cofin/vertebra/issues/314)).
-- `[tool.vertebra.tauri].public_dir` resolves under `frontend_root` first, with a project-prefixed fallback, in Tauri exports and `vtb doctor`. A value that contains `frontend_root`, overlaps its `src/` or `node_modules/` directories, overlaps the Tauri configuration directory, or overlaps a protected project directory such as `src`, `.git`, `node_modules`, `dist`, or `.vertebra` raises an error, as do values with `..` segments or backslashes such as `"assets/../desktop"`. `vtb doctor` reports a rejected value instead of scanning it ([#314](https://github.com/cofin/vertebra/issues/314)).
-- A Vite `index.html` works as `html_template` without edits: the script that loads the configured entry source is replaced by the hashed bundle tags. A template stored in the public directory, such as a Create React App `public/index.html` once `%PUBLIC_URL%` is replaced and `public/manifest.json` is renamed, is used as the shell instead of colliding with the generated `index.html`, and the `</head>` injection point ignores HTML comments ([#312](https://github.com/cofin/vertebra/issues/312)).
-- The static export's worker URL rewrite maps a `.js`, `.mjs`, or `.jsx` specifier such as `new URL("./worker.js", import.meta.url)` to a configured worker whose source uses the matching TypeScript extension ([#313](https://github.com/cofin/vertebra/issues/313)).
 
 ## 0.11.0
 
