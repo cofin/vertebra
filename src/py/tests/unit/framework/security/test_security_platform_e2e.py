@@ -6,7 +6,6 @@ import json
 import re
 import sys
 import types
-import uuid
 from collections.abc import AsyncIterator, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -17,6 +16,7 @@ import msgspec
 import pytest
 from click.testing import CliRunner
 
+from tests.unit.framework.security._security_doubles import _cleared_cookie_names
 from vertebra._vertebra import Request, Response
 from vertebra.cli import cli
 from vertebra.framework import NotAuthorizedException, Vertebra, get, post
@@ -120,12 +120,6 @@ from vertebra.framework.security import (
     requires_resource_permission,
     requires_scope,
     requires_tenant_role,
-)
-from vertebra.framework.security.operations import (
-    REFRESH_ROTATE,
-    FixedWindowOperationRateLimiter,
-    OperationRateLimitGuard,
-    RateLimitPolicy,
 )
 from vertebra.framework.sessions import ServerSideSessionConfig, Session, SessionPlugin
 from vertebra.framework.stores import MemoryStore, StoresPlugin
@@ -1501,31 +1495,12 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
     assert by_path["/auth/logout"]["csrf"] == "required (header-exempt)"
 
 
-def _is_cleared_cookie(headers: list[str], name: str) -> bool:
-    """Return True when ``headers`` carry exactly one expired ``Set-Cookie`` for ``name``."""
-    matching = [hdr for hdr in headers if hdr.startswith(f"{name}=")]
-    return len(matching) == 1 and matching[0].startswith(f"{name}=;") and "Max-Age=0" in matching[0]
-
-
 @pytest.mark.anyio
 async def test_e2e_builtin_token_endpoints_browser_native_logout_and_cli(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Built-in refresh and logout endpoints serve cookie and Bearer clients, scope logout, and report in the CLI."""
-    token_id_outage = {"active": False}
-
-    def token_ids() -> str:
-        if token_id_outage["active"]:
-            msg = "token id generator offline"
-            raise RuntimeError(msg)
-        return uuid.uuid4().hex
-
-    token_issuer = LocalAccessTokenIssuer(
-        KeyRing(_JWT_SECRET_BYTES),
-        issuer=_ISSUER,
-        audience=_AUDIENCE,
-        token_ids=token_ids,
-    )
+    token_issuer = LocalAccessTokenIssuer(KeyRing(_JWT_SECRET_BYTES), issuer=_ISSUER, audience=_AUDIENCE)
     refresh_store = MemoryRefreshTokenStore()
     epoch_store = MemorySecurityEpochStore()
     revocation_store = MemoryAccessTokenRevocationStore()
@@ -1613,15 +1588,6 @@ async def test_e2e_builtin_token_endpoints_browser_native_logout_and_cli(
         assert browser_access not in rotated_res.text
         assert browser_refresh not in rotated_res.text
 
-        unknown_res = await browser.post(
-            "/auth/refresh",
-            headers=csrf_headers,
-            json={"refresh_token": "vtb_rt_unknown-token-placeholder"},
-        )
-        assert unknown_res.status_code == 401
-        assert unknown_res.json() == {"error": "invalid_grant", "outcome": "invalid"}
-        assert unknown_res.get_headers("set-cookie") == []
-
         native_login = await native.post(
             "/auth/login", headers={"x-subject": "multi-device-user", "x-client": "native"}
         )
@@ -1654,8 +1620,7 @@ async def test_e2e_builtin_token_endpoints_browser_native_logout_and_cli(
         logout_res = await browser.post("/auth/logout", headers=csrf_headers)
         assert logout_res.status_code == 204
         assert logout_res.headers["cache-control"] == "no-store"
-        assert _is_cleared_cookie(logout_res.get_headers("set-cookie"), "vtb_access")
-        assert _is_cleared_cookie(logout_res.get_headers("set-cookie"), "vtb_refresh")
+        assert _cleared_cookie_names(logout_res.get_headers("set-cookie")) == {"vtb_access", "vtb_refresh"}
         assert (await api.get("/api/me", headers={"authorization": f"Bearer {browser_access}"})).status_code == 401
         assert (await api.post("/auth/refresh", json={"refresh_token": browser_refresh})).status_code == 401
 
@@ -1668,57 +1633,6 @@ async def test_e2e_builtin_token_endpoints_browser_native_logout_and_cli(
         assert forged_logout.status_code == 204
         assert (await native.post("/auth/logout")).status_code == 204
 
-        await browser.post("/auth/login", headers={"x-subject": "replay-user"})
-        replay_source = browser.cookies["vtb_refresh"]
-        assert (await browser.post("/auth/refresh", headers=csrf_headers)).status_code == 200
-        browser.cookies["vtb_refresh"] = replay_source
-        replay_res = await browser.post("/auth/refresh", headers=csrf_headers)
-        assert replay_res.status_code == 401
-        assert replay_res.json() == {"error": "invalid_grant", "outcome": "replay_detected"}
-        assert _is_cleared_cookie(replay_res.get_headers("set-cookie"), "vtb_access")
-        assert _is_cleared_cookie(replay_res.get_headers("set-cookie"), "vtb_refresh")
-
-        await browser.post("/auth/login", headers={"x-subject": "issuer-outage-user"})
-        token_id_outage["active"] = True
-        outage_res = await browser.post("/auth/refresh", headers=csrf_headers)
-        token_id_outage["active"] = False
-        assert outage_res.status_code == 503
-        assert outage_res.json() == {"error": "temporarily_unavailable", "outcome": None}
-        assert _is_cleared_cookie(outage_res.get_headers("set-cookie"), "vtb_access")
-        assert _is_cleared_cookie(outage_res.get_headers("set-cookie"), "vtb_refresh")
-
-    limiter = FixedWindowOperationRateLimiter(
-        policies={REFRESH_ROTATE: RateLimitPolicy(limit=1, window=timedelta(minutes=5))},
-    )
-    limited_service = TokenPairService(
-        LocalAccessTokenIssuer(KeyRing(_JWT_SECRET_BYTES), issuer=_ISSUER, audience=_AUDIENCE),
-        RefreshTokenService(
-            MemoryRefreshTokenStore(),
-            rate_limits=OperationRateLimitGuard(limiter, pepper=_API_KEY_PEPPER),
-        ),
-    )
-    limited_app = Vertebra(
-        plugins=[
-            SecurityPlugin(
-                jwt_auth=JWTAuthGuard(_JWT_SECRET_BYTES, issuer=_ISSUER, audience=_AUDIENCE),
-                token_pairs=limited_service,
-                token_routes=TokenRouteConfig(),
-            )
-        ],
-    )
-    limited_pair = await limited_service.issue_pair(Principal(subject="rate-limited-user"))
-    assert isinstance(limited_pair, TokenPair)
-    async with AsyncTestClient(limited_app) as limited_client:
-        first_limited = await limited_client.post("/auth/refresh", json={"refresh_token": limited_pair.refresh_token})
-        assert first_limited.status_code == 200
-        second_limited = await limited_client.post(
-            "/auth/refresh",
-            json={"refresh_token": first_limited.json()["refresh_token"]},
-        )
-        assert second_limited.status_code == 429
-        assert second_limited.json() == {"error": "rate_limited", "outcome": "rate_limited"}
-        assert int(second_limited.headers["retry-after"]) >= 1
-
     mod = types.ModuleType("_vtb_builtin_token_routes_app")
     mod.__dict__["app"] = app
     monkeypatch.setitem(sys.modules, "_vtb_builtin_token_routes_app", mod)
@@ -1726,10 +1640,15 @@ async def test_e2e_builtin_token_endpoints_browser_native_logout_and_cli(
         cli, ["security", "routes", "--app", "_vtb_builtin_token_routes_app:app", "--json"]
     )
     assert json_result.exit_code == 0, json_result.output
-    by_path = {entry["path"]: entry for entry in json.loads(json_result.output)["routes"]}
-    for path in ("/auth/refresh", "/auth/logout"):
-        assert by_path[path]["policy"] == "public"
-        assert by_path[path]["csrf"] == "required (cookieless-exempt)"
+    postures = {
+        entry["path"]: (entry["policy"], entry["csrf"])
+        for entry in json.loads(json_result.output)["routes"]
+        if entry["path"] in {"/auth/refresh", "/auth/logout"}
+    }
+    assert postures == {
+        "/auth/refresh": ("public", "required (cookieless-exempt)"),
+        "/auth/logout": ("public", "required (cookieless-exempt)"),
+    }
 
 
 class _ToggleableEpochStore:

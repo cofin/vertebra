@@ -78,6 +78,7 @@ from vertebra.framework.security.rate_limit import RateLimitGuard, RateLimitStor
 from vertebra.framework.security.revocation import AccessTokenRevocationStore, SecurityEpochStore
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.server._routing import make_handler_id as _make_handler_id
+from vertebra.server._routing import normalize_path
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import is_coroutine_callable
@@ -180,14 +181,14 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         self._config = config or SecurityConfig()
         self._token_pairs = token_pairs
         self._token_routes = token_routes
-        self._token_endpoint_paths: frozenset[str] = (
-            frozenset(
-                _route_path_key(path)
+        self._token_endpoint_paths: tuple[str, ...] = (
+            tuple(
+                normalize_path(path)
                 for path in (token_routes.refresh_path, token_routes.logout_path)
                 if path is not None
             )
             if token_routes is not None
-            else frozenset()
+            else ()
         )
         self._guards = tuple(guards)
         self._jwt_auth = jwt_auth
@@ -413,11 +414,6 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         """Registered and built-in ``AuthenticationMechanism`` entries in evaluation order."""
         return self._mechanisms
 
-    @property
-    def token_pairs(self) -> TokenPairService | None:
-        """Registered ``TokenPairService``, or ``None`` when token-pair wiring is disabled."""
-        return self._token_pairs
-
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
         """Register security configuration, authentication providers, guards, CSRF, rate limiting, and headers."""
         if self._config.csrf_exempt_header_credentials and self._csrf_middleware is None:
@@ -604,9 +600,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         if self._token_pairs is not None:
             ensure_module("vertebra.framework.security._token_endpoints").register_token_endpoints(
                 app_config,
-                plugin=self,
                 service=self._token_pairs,
                 routes=self._token_routes,
+                client_key=self._client_key_for,
+                verify_access=self._verify_access_principal,
+                csrf=self._csrf_middleware is not None,
             )
 
         return app_config
@@ -617,7 +615,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             self._token_endpoint_paths
             and route.name not in _TOKEN_ENDPOINT_ROUTE_NAMES
             and route.method.upper() in {"POST", "ANY"}
-            and _route_path_key(route.path) in self._token_endpoint_paths
+            and normalize_path(route.path) in self._token_endpoint_paths
         ):
             msg = (
                 f"Route {route.method} {route.path} collides with a SecurityPlugin token_routes endpoint; "
@@ -719,13 +717,13 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
     def _validate_token_pairs(self, service: TokenPairService, routes: TokenRouteConfig | None) -> None:
         """Reject a ``TokenPairService`` whose cookies or stores differ from what the verifiers read."""
         config = self._config
-        if service.cookie_config is not None and config.token_cookies != service.cookie_config:
+        if config.token_cookies != service.cookie_config and (service.cookie_config is not None or routes is not None):
             msg = "SecurityPlugin token_pairs.cookie_config must equal SecurityConfig.token_cookies"
             raise ImproperConfigurationError(msg)
         if routes is not None and config.token_cookies is not None:
-            self._validate_token_route_cookies(service, routes, config.token_cookies)
+            self._validate_token_route_cookies(routes, config.token_cookies)
 
-        service_store = service.revocation_store
+        service_store = cast("object", service._revocation_store)
         if service_store is not None:
             verifier_stores: list[tuple[str, AccessTokenRevocationStore | None]] = []
             if self._jwt_auth is not None:
@@ -759,35 +757,25 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             msg = "SecurityPlugin token_routes need an access-token verifier (jwt_auth, jwks, or mechanisms)"
             raise ImproperConfigurationError(msg)
 
-    def _validate_token_route_cookies(
-        self,
-        service: TokenPairService,
-        routes: TokenRouteConfig,
-        cookies: TokenCookieConfig,
-    ) -> None:
+    def _validate_token_route_cookies(self, routes: TokenRouteConfig, cookies: TokenCookieConfig) -> None:
         """Reject cookie settings that keep token cookies away from the built-in endpoints or skip CSRF."""
-        if service.cookie_config is None:
-            msg = "SecurityPlugin token_pairs.cookie_config must equal SecurityConfig.token_cookies when token_routes is set"
-            raise ImproperConfigurationError(msg)
         if self._config.csrf is None:
             msg = (
                 "SecurityPlugin token_routes with SecurityConfig.token_cookies require SecurityConfig.csrf (CsrfConfig)"
             )
             raise ImproperConfigurationError(msg)
-        endpoint_paths = (
-            [routes.refresh_path] if routes.logout_path is None else [routes.refresh_path, routes.logout_path]
-        )
-        for endpoint_path in endpoint_paths:
+        for endpoint_path in self._token_endpoint_paths:
             if not _cookie_path_matches(cookies.effective_refresh_path, endpoint_path):
                 msg = (
                     f"SecurityPlugin refresh cookie path {cookies.effective_refresh_path!r} does not cover "
                     f"token_routes path {endpoint_path!r}"
                 )
                 raise ImproperConfigurationError(msg)
-        if routes.logout_path is not None and not _cookie_path_matches(cookies.path, routes.logout_path):
+        logout_path = self._token_endpoint_paths[1] if routes.logout_path is not None else None
+        if logout_path is not None and not _cookie_path_matches(cookies.path, logout_path):
             msg = (
                 f"SecurityPlugin access cookie path {cookies.path!r} does not cover "
-                f"token_routes logout path {routes.logout_path!r}"
+                f"token_routes logout path {logout_path!r}"
             )
             raise ImproperConfigurationError(msg)
 
@@ -2229,12 +2217,6 @@ def _coerce_authorization_snapshot(resolved: Any) -> AuthorizationSnapshot | Non
         return resolved
     msg = f"authorization_resolver must return AuthorizationSnapshot or None, got {type(resolved).__name__}"
     raise TypeError(msg)
-
-
-def _route_path_key(path: str) -> str:
-    """Return ``path`` with a leading slash and without trailing slashes, as route matching compares it."""
-    stripped = path.rstrip("/")
-    return stripped if stripped.startswith("/") else f"/{stripped}"
 
 
 def _cookie_path_matches(cookie_path: str, request_path: str) -> bool:

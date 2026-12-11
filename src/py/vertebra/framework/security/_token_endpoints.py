@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
@@ -10,6 +10,7 @@ from vertebra._vertebra import Request, Response
 from vertebra.framework._router import Route
 from vertebra.framework.di import Provider
 from vertebra.framework.security._policy import InvalidCredentials, public
+from vertebra.framework.security._principal import Principal
 from vertebra.framework.security._surface import _find_cookie
 from vertebra.framework.security.plugin import _TOKEN_LOGOUT_ROUTE_NAME, _TOKEN_REFRESH_ROUTE_NAME
 from vertebra.framework.security.refresh_tokens import (
@@ -22,33 +23,49 @@ from vertebra.framework.security.refresh_tokens import (
     TokenErrorResponse,
     TokenPair,
     TokenPairService,
+    _clears_token_cookies,
+    _TokenErrorCode,
 )
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
     from vertebra.framework.security._config import TokenRouteConfig
-    from vertebra.framework.security.plugin import SecurityPlugin
 
 __all__ = ("register_token_endpoints",)
 
-type _TokenErrorCode = Literal["invalid_request", "invalid_grant", "rate_limited", "temporarily_unavailable"]
+_OUTCOME_RESPONSES: Final[dict[RefreshRotationOutcome, tuple[int, _TokenErrorCode]]] = {
+    RefreshRotationOutcome.INVALID: (401, "invalid_grant"),
+    RefreshRotationOutcome.EXPIRED: (401, "invalid_grant"),
+    RefreshRotationOutcome.REPLAY_DETECTED: (401, "invalid_grant"),
+    RefreshRotationOutcome.REVOKED: (401, "invalid_grant"),
+    RefreshRotationOutcome.EPOCH_MISMATCH: (401, "invalid_grant"),
+    RefreshRotationOutcome.RATE_LIMITED: (429, "rate_limited"),
+    RefreshRotationOutcome.UNAVAILABLE: (503, "temporarily_unavailable"),
+}
+_NO_STORE_HEADERS: Final[tuple[tuple[str, str], ...]] = (("cache-control", "no-store"),)
+_JSON_CONTENT_TYPE: Final[tuple[str, str]] = ("content-type", "application/json")
+_logger = logging.getLogger(__name__)
 
 
 def register_token_endpoints(
     app_config: "AppConfig",
     *,
-    plugin: "SecurityPlugin",
     service: TokenPairService,
     routes: "TokenRouteConfig | None",
+    client_key: Callable[[Request], str],
+    verify_access: Callable[[Request], Awaitable[Principal[Any] | None]],
+    csrf: bool,
 ) -> None:
     """Register token-pair DI providers and, when ``routes`` is set, the refresh and logout endpoints.
 
     Args:
         app_config: Application config receiving providers, state, and routes.
-        plugin: Owning plugin supplying client-key and best-effort access verification hooks.
         service: Token-pair service backing the endpoints.
         routes: Endpoint paths and metadata, or ``None`` to register providers only.
+        client_key: Callable returning the trusted client key used for refresh rate limiting.
+        verify_access: Callable returning the principal of a valid access token, or ``None``.
+        csrf: Mark both endpoints CSRF-required with the cookieless exemption.
     """
     refresh_service = service.refresh_service
     app_config.state["token_pairs"] = service
@@ -70,14 +87,12 @@ def register_token_endpoints(
         return
 
     endpoints: list[tuple[str, str, Callable[[Request], Awaitable[Response]]]] = [
-        (routes.refresh_path, _TOKEN_REFRESH_ROUTE_NAME, _make_refresh_handler(plugin, service)),
+        (routes.refresh_path, _TOKEN_REFRESH_ROUTE_NAME, _make_refresh_handler(service, client_key)),
     ]
     if routes.logout_path is not None:
-        endpoints.append((routes.logout_path, _TOKEN_LOGOUT_ROUTE_NAME, _make_logout_handler(plugin, service)))
+        endpoints.append((routes.logout_path, _TOKEN_LOGOUT_ROUTE_NAME, _make_logout_handler(service, verify_access)))
+    csrf_opt: dict[str, Any] = {"csrf_required": True, "csrf_exempt_cookieless": True} if csrf else {}
     for path, name, handler in endpoints:
-        opt: dict[str, Any] = (
-            {"csrf_required": True, "csrf_exempt_cookieless": True} if plugin.csrf_middleware is not None else {}
-        )
         app_config.route_handlers.append(
             Route(
                 method="POST",
@@ -87,32 +102,14 @@ def register_token_endpoints(
                 name=name,
                 tags=routes.tags,
                 include_in_schema=routes.include_in_schema,
-                opt=opt,
+                opt=dict(csrf_opt),
             )
         )
 
 
-_OUTCOME_RESPONSES: Final[dict[RefreshRotationOutcome, tuple[int, _TokenErrorCode, bool]]] = {
-    RefreshRotationOutcome.INVALID: (401, "invalid_grant", False),
-    RefreshRotationOutcome.EXPIRED: (401, "invalid_grant", True),
-    RefreshRotationOutcome.REPLAY_DETECTED: (401, "invalid_grant", True),
-    RefreshRotationOutcome.REVOKED: (401, "invalid_grant", True),
-    RefreshRotationOutcome.EPOCH_MISMATCH: (401, "invalid_grant", True),
-    RefreshRotationOutcome.RATE_LIMITED: (429, "rate_limited", False),
-    RefreshRotationOutcome.UNAVAILABLE: (503, "temporarily_unavailable", False),
-}
-_NO_STORE_HEADERS: Final[tuple[tuple[str, str], ...]] = (("cache-control", "no-store"),)
-_TOKEN_SUCCESS_HEADERS: Final[tuple[tuple[str, str], ...]] = (
-    ("content-type", "application/json"),
-    ("cache-control", "no-store"),
-    ("pragma", "no-cache"),
-)
-_logger = logging.getLogger(__name__)
-
-
 def _make_refresh_handler(
-    plugin: "SecurityPlugin",
     service: TokenPairService,
+    client_key: Callable[[Request], str],
 ) -> Callable[[Request], Awaitable[Response]]:
     async def token_refresh(request: Request) -> Response:
         """Rotate the presented refresh token and return a new token pair."""
@@ -129,25 +126,31 @@ def _make_refresh_handler(
 
         result = await service.refresh_pair(
             raw_token,
-            client_key=plugin._client_key_for(request),
+            client_key=client_key(request),
             request=request,
             set_cookies=False,
         )
         if isinstance(result, TokenPair):
             payload = service.deliver(result, delivery, request=request)
-            return Response(200, encode_json_bytes(payload), headers=list(_TOKEN_SUCCESS_HEADERS))
+            return Response(
+                200,
+                encode_json_bytes(payload),
+                headers=[_JSON_CONTENT_TYPE, *_NO_STORE_HEADERS, ("pragma", "no-cache")],
+            )
 
         outcome: RefreshRotationOutcome | None = None
         retry_after: int | None = None
+        status: int
+        error: _TokenErrorCode
         if isinstance(result, RefreshRotationResult):
-            status, error, clears_cookies = _OUTCOME_RESPONSES[result.outcome]
+            status, error = _OUTCOME_RESPONSES[result.outcome]
             outcome = result.outcome
             retry_after = result.retry_after
         elif isinstance(result, InvalidCredentials):
-            status, error, clears_cookies = 401, "invalid_grant", True
+            status, error = 401, "invalid_grant"
         else:
-            status, error, clears_cookies = 503, "temporarily_unavailable", True
-        if clears_cookies and token_from_cookie:
+            status, error = 503, "temporarily_unavailable"
+        if token_from_cookie and _clears_token_cookies(result):
             service.clear_cookies(request=request)
         return _error_response(status, error, outcome=outcome, retry_after=retry_after)
 
@@ -155,8 +158,8 @@ def _make_refresh_handler(
 
 
 def _make_logout_handler(
-    plugin: "SecurityPlugin",
     service: TokenPairService,
+    verify_access: Callable[[Request], Awaitable[Principal[Any] | None]],
 ) -> Callable[[Request], Awaitable[Response]]:
     cookie_config = service.cookie_config
     cookie_names = (
@@ -171,7 +174,7 @@ def _make_logout_handler(
         cookie_lines = request.headers.get_all("cookie")
         has_token_cookie = any(_find_cookie(cookie_lines, name) is not None for name in cookie_names)
         try:
-            principal = await plugin._verify_access_principal(request)
+            principal = await verify_access(request)
             await service.end_session(
                 refresh_token=service.extract_refresh_token(request, body_token=body.refresh_token),
                 principal=principal,
@@ -204,7 +207,7 @@ def _error_response(
     outcome: RefreshRotationOutcome | None = None,
     retry_after: int | None = None,
 ) -> Response:
-    headers = [("content-type", "application/json"), *_NO_STORE_HEADERS]
+    headers = [_JSON_CONTENT_TYPE, *_NO_STORE_HEADERS]
     if retry_after is not None:
         headers.append(("retry-after", str(retry_after)))
     body = encode_json_bytes(TokenErrorResponse(error=error, outcome=outcome))

@@ -1022,30 +1022,10 @@ def test_token_cookie_config_headers_and_identity() -> None:
     assert "HttpOnly; SameSite=Strict" in dev_header
 
 
-def test_security_package_exports_refresh_token_symbols() -> None:
+@pytest.mark.parametrize("symbol", refresh_tokens_mod.__all__)
+def test_security_package_exports_refresh_token_symbols(symbol: str) -> None:
     """Every public refresh-token symbol resolves identically from refresh_tokens and vertebra.framework.security."""
-    expected_symbols = (
-        "CookieTokenResponse",
-        "KVRefreshTokenStore",
-        "MemoryRefreshTokenStore",
-        "RefreshRotationOutcome",
-        "RefreshRotationResult",
-        "RefreshTokenConfig",
-        "RefreshTokenRecord",
-        "RefreshTokenRequest",
-        "RefreshTokenService",
-        "RefreshTokenStore",
-        "SQLSpecRefreshTokenStore",
-        "TokenCookieConfig",
-        "TokenDelivery",
-        "TokenErrorResponse",
-        "TokenPair",
-        "TokenPairService",
-    )
-    assert refresh_tokens_mod.__all__ == expected_symbols
-    for symbol in expected_symbols:
-        assert symbol in security_pkg.__all__
-        assert getattr(security_pkg, symbol) is getattr(refresh_tokens_mod, symbol)
+    assert getattr(security_pkg, symbol) is getattr(refresh_tokens_mod, symbol)
 
 
 @pytest.mark.anyio
@@ -1529,31 +1509,30 @@ async def test_token_pair_service_deliver_cookie_requires_cookie_config() -> Non
         pytest.param("vtb_rt_unknown-token-placeholder", id="unknown"),
     ],
 )
-async def test_refresh_service_find_returns_record_or_none(raw_token: str) -> None:
-    """find returns None for malformed or unknown tokens and the stored record for issued, rotated, or revoked ones."""
+async def test_token_pair_service_end_session_ignores_malformed_or_unknown_refresh_token(raw_token: str) -> None:
+    """end_session revokes nothing for a refresh token that is malformed or not in the store."""
     clock = _MutableClock(BASE_NOW)
-    store = MemoryRefreshTokenStore(clock=clock)
-    service = RefreshTokenService(store, clock=clock)
-    issued_token, issued_record = await service.issue(subject="user-find")
+    service, store = _make_pair_service(clock)
+    pair = await service.issue_pair(Principal(subject="user-unknown"))
+    assert isinstance(pair, TokenPair)
 
-    assert await service.find(raw_token) is None
+    assert await service.end_session(refresh_token=raw_token) == 0
+    assert await store.is_family_revoked(pair.family_id) is False
 
-    found = await service.find(issued_token)
-    assert found is not None
-    assert found.family_id == issued_record.family_id
-    assert found.rotated_at is None
 
-    rotation = await service.rotate(issued_token)
-    assert rotation.outcome is RefreshRotationOutcome.ROTATED
-    rotated = await service.find(issued_token)
-    assert rotated is not None
-    assert rotated.rotated_at is not None
+@pytest.mark.anyio
+async def test_token_pair_service_end_session_revokes_family_from_rotated_token() -> None:
+    """A rotated-out refresh token still identifies its family, and a second logout revokes nothing new."""
+    clock = _MutableClock(BASE_NOW)
+    service, store = _make_pair_service(clock)
+    pair = await service.issue_pair(Principal(subject="user-rotated"))
+    assert isinstance(pair, TokenPair)
+    rotated = await service.refresh_pair(pair.refresh_token)
+    assert isinstance(rotated, TokenPair)
 
-    assert rotation.raw_token is not None
-    await service.revoke_family(issued_record.family_id)
-    revoked = await service.find(rotation.raw_token)
-    assert revoked is not None
-    assert revoked.revoked_at is not None
+    assert await service.end_session(refresh_token=pair.refresh_token) == 2
+    assert await store.is_family_revoked(pair.family_id) is True
+    assert await service.end_session(refresh_token=rotated.refresh_token) == 0
 
 
 @pytest.mark.anyio

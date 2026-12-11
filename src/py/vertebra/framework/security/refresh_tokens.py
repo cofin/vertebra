@@ -149,10 +149,13 @@ class RefreshTokenRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     refresh_token: str | None = None
 
 
+type _TokenErrorCode = Literal["invalid_request", "invalid_grant", "rate_limited", "temporarily_unavailable"]
+
+
 class TokenErrorResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Error body returned by the built-in refresh and logout endpoints."""
 
-    error: Literal["invalid_request", "invalid_grant", "rate_limited", "temporarily_unavailable"]
+    error: _TokenErrorCode
     outcome: RefreshRotationOutcome | None = None
 
 
@@ -379,21 +382,6 @@ class RefreshTokenService:
         else:
             return store_result
 
-    async def find(self, raw_token: str) -> RefreshTokenRecord | None:
-        """Return the stored record for ``raw_token``.
-
-        Args:
-            raw_token: Raw refresh token presented by a client.
-
-        Returns:
-            The stored record, or ``None`` when the token is malformed or unknown.
-        """
-        try:
-            digest = hash_refresh_token(raw_token)
-        except ValueError:
-            return None
-        return await self._store.get_by_hash(digest)
-
     async def revoke_family(self, family_id: str, *, now: datetime | None = None) -> int:
         """Revoke all refresh tokens belonging to ``family_id`` and return the newly revoked count."""
         current = _aware_utc(self._clock() if now is None else now)
@@ -403,6 +391,14 @@ class RefreshTokenService:
         """Revoke all refresh-token families belonging to ``subject`` and return the newly revoked count."""
         current = _aware_utc(self._clock() if now is None else now)
         return await self._store.revoke_subject(subject, now=current)
+
+    async def _find_record(self, raw_token: str) -> RefreshTokenRecord | None:
+        """Return the stored record for ``raw_token``, or ``None`` when it is malformed or unknown."""
+        try:
+            digest = hash_refresh_token(raw_token)
+        except ValueError:
+            return None
+        return await self._store.get_by_hash(digest)
 
     def _generate_raw_token(self) -> str:
         raw_bytes = self._entropy(self._config.token_bytes)
@@ -520,11 +516,6 @@ class TokenPairService:
         """Configured ``RefreshTokenService``."""
         return self._refresh_service
 
-    @property
-    def revocation_store(self) -> AccessTokenRevocationStore | _AccessTokenRevoker | None:
-        """Writable access-token revocation store, or ``None`` when JTI revocation is disabled."""
-        return self._revocation_store
-
     async def issue_pair(
         self,
         principal_or_account: LocalAccountState[Any] | Principal[Any],
@@ -641,7 +632,7 @@ class TokenPairService:
             now=current,
         )
         if rotation.outcome is not RefreshRotationOutcome.ROTATED:
-            if set_cookies and rotation.outcome in _CLEAR_COOKIE_OUTCOMES:
+            if set_cookies and _clears_token_cookies(rotation):
                 self.clear_cookies(request=request, response=response)
             return rotation
 
@@ -682,7 +673,7 @@ class TokenPairService:
                     "Failed to revoke refresh-token family %r after access-token issuance failure",
                     record.family_id,
                 )
-            if set_cookies:
+            if set_cookies and _clears_token_cookies(access_result):
                 self.clear_cookies(request=request, response=response)
             return access_result
 
@@ -864,7 +855,7 @@ class TokenPairService:
         current = _aware_utc(self._clock() if now is None else now)
         revoked_count = 0
         if refresh_token is not None:
-            record = await self._refresh_service.find(refresh_token)
+            record = await self._refresh_service._find_record(refresh_token)
             if record is not None and (principal is None or record.subject == principal.subject):
                 revoked_count = await self._refresh_service.revoke_family(record.family_id, now=current)
 
@@ -897,6 +888,14 @@ _CLEAR_COOKIE_OUTCOMES: Final[frozenset[RefreshRotationOutcome]] = frozenset(
     }
 )
 _logger = logging.getLogger(__name__)
+
+
+def _clears_token_cookies(result: RefreshRotationResult | InvalidCredentials | VerificationUnavailable) -> bool:
+    """Return True when a failed refresh ``result`` leaves the presented token permanently unusable.
+
+    Access-token issuance failures arrive only after a successful rotation whose family is then revoked.
+    """
+    return not isinstance(result, RefreshRotationResult) or result.outcome in _CLEAR_COOKIE_OUTCOMES
 
 
 def _utc_now() -> datetime:

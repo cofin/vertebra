@@ -7,7 +7,8 @@ from typing import Any
 
 import pytest
 
-from vertebra.framework import Vertebra
+from tests.unit.framework.security._security_doubles import _cleared_cookie_names
+from vertebra.framework import Vertebra, post
 from vertebra.framework.auth.local import LocalAccessTokenIssuer
 from vertebra.framework.security import (
     CsrfConfig,
@@ -28,6 +29,7 @@ from vertebra.framework.security import (
     TokenPairService,
     TokenRouteConfig,
     VerificationUnavailable,
+    public,
 )
 from vertebra.framework.security.operations import OperationRateLimitGuard, RateLimitAttempt, RateLimitDecision
 from vertebra.testing import AsyncTestClient, TestResponse
@@ -181,14 +183,6 @@ async def _post_refresh(client: AsyncTestClient, harness: _Harness, token: str, 
     return await client.post("/auth/refresh", json={"refresh_token": token})
 
 
-def _cleared_cookie_names(response: TestResponse) -> set[str]:
-    return {
-        header.partition("=")[0]
-        for header in response.get_headers("set-cookie")
-        if header.partition("=")[2].startswith(";") and "Max-Age=0" in header
-    }
-
-
 async def _expired_token(harness: _Harness) -> str:
     pair = await harness.issue()
     harness.clock.advance(timedelta(minutes=6))
@@ -294,7 +288,7 @@ async def test_refresh_endpoint_maps_every_failure(case_id: str, mode: str) -> N
     assert response.headers["cache-control"] == "no-store"
     assert response.headers.get("retry-after") == case.retry_after
     expected_cleared = {"vtb_access", "vtb_refresh"} if case.clears_cookies and mode == "cookie" else set()
-    assert _cleared_cookie_names(response) == expected_cleared
+    assert _cleared_cookie_names(response.get_headers("set-cookie")) == expected_cleared
     if not expected_cleared:
         assert response.get_headers("set-cookie") == []
 
@@ -367,15 +361,16 @@ async def test_logout_endpoint_ignores_refresh_token_of_another_subject() -> Non
 
 def test_builtin_routes_are_public_tagged_and_hidden_from_schema() -> None:
     """The built-in endpoints are public POST routes tagged auth and excluded from the OpenAPI schema by default."""
-    routes = {route.name: route for route in _harness().app.routes}
+    routes = {
+        route.name: (route.method, route.path, type(route.auth), route.include_in_schema, route.tags)
+        for route in _harness().app.routes
+        if route.name in {"security.token_refresh", "security.token_logout"}
+    }
 
-    for name, path in (("security.token_refresh", "/auth/refresh"), ("security.token_logout", "/auth/logout")):
-        route = routes[name]
-        assert route.method == "POST"
-        assert route.path == path
-        assert isinstance(route.auth, PublicPolicy)
-        assert route.include_in_schema is False
-        assert route.tags == ("auth",)
+    assert routes == {
+        "security.token_refresh": ("POST", "/auth/refresh", PublicPolicy, False, ("auth",)),
+        "security.token_logout": ("POST", "/auth/logout", PublicPolicy, False, ("auth",)),
+    }
 
 
 def test_app_without_token_pairs_registers_no_token_routes_or_state() -> None:
@@ -385,6 +380,25 @@ def test_app_without_token_pairs_registers_no_token_routes_or_state() -> None:
     assert not [route for route in app.routes if route.name in {"security.token_refresh", "security.token_logout"}]
     assert "token_pairs" not in app.state
     assert "refresh_tokens" not in app.state
+
+
+def test_app_route_at_builtin_endpoint_path_fails_app_construction() -> None:
+    """An application POST route at a built-in endpoint path fails app construction and names the path."""
+
+    @post("/auth/refresh", auth=public())
+    def app_refresh() -> dict[str, bool]:
+        return {"ok": True}
+
+    plugin = SecurityPlugin(
+        jwt_auth=JWTAuthGuard(_SIGNING_SECRET),
+        token_pairs=TokenPairService(
+            LocalAccessTokenIssuer(KeyRing(_SIGNING_SECRET), issuer=_ISSUER, audience=_AUDIENCE),
+            RefreshTokenService(MemoryRefreshTokenStore()),
+        ),
+        token_routes=TokenRouteConfig(),
+    )
+    with pytest.raises(ImproperConfigurationError, match="/auth/refresh"):
+        Vertebra(route_handlers=[app_refresh], plugins=[plugin])
 
 
 @pytest.mark.parametrize("path", ["/auth/refresh", "/auth/logout", "/auth/logout/"])
