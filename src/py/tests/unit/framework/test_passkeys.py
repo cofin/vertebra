@@ -5,6 +5,7 @@ import base64
 import contextlib
 import hashlib
 import logging
+from collections.abc import Awaitable, Callable
 
 import anyio
 import cbor2
@@ -35,6 +36,7 @@ from vertebra.framework.auth.passkeys import (
     PasskeyError,
     PasskeyRegistrationCredential,
     PasskeyRegistrationResponse,
+    PasskeyRegistrationStart,
     PasskeyService,
 )
 from vertebra.framework.auth.passkeys import PasskeySignupResult as DirectPasskeySignupResult
@@ -552,23 +554,14 @@ async def test_signup_challenge_is_single_use_under_concurrency() -> None:
     assert created_count == 1
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("async_discard", [False, True], ids=["sync-discard", "async-discard"])
-async def test_signup_rejects_concurrent_duplicate_credential_race(async_discard: bool) -> None:
-    """A credential ID stored during create_account rejects the signup, discards it, and leaves the subject reusable."""
-    store = MemoryPasskeyStore()
-    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), store)
-    key = ec.generate_private_key(ec.SECP256R1())
+async def _lose_signup_credential_race(
+    service: PasskeyService,
+    key: ec.EllipticCurvePrivateKey,
+    discard_account: Callable[[Principal], Awaitable[None] | None],
+) -> None:
+    """Fail a signup for ``bob-racer`` because its credential ID is registered during create_account."""
     reg_start = await service.begin_registration(PRINCIPAL, ORIGIN, binding="reg-session", user_name="alice")
     signup_start = await service.begin_signup(ORIGIN, binding="signup-session", user_name="bob", tenant_id="company")
-
-    discarded: list[Principal] = []
-
-    def discard_sync(principal: Principal) -> None:
-        discarded.append(principal)
-
-    async def discard_async(principal: Principal) -> None:
-        discarded.append(principal)
 
     async def racing_create(_handle: bytes, _credential: PasskeyCredential) -> Principal:
         await service.finish_registration(
@@ -585,14 +578,39 @@ async def test_signup_rejects_concurrent_duplicate_credential_race(async_discard
             _registration(key, signup_start.public_key.challenge),
             binding="signup-session",
             create_account=racing_create,
-            discard_account=discard_async if async_discard else discard_sync,
+            discard_account=discard_account,
             tenant_id="company",
         )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_discard", [False, True], ids=["sync-discard", "async-discard"])
+async def test_signup_rejects_concurrent_duplicate_credential_race(async_discard: bool) -> None:
+    """A credential ID stored during create_account makes add_signup_credential reject the signup and discard it."""
+    store = MemoryPasskeyStore()
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), store)
+    discarded: list[Principal] = []
+
+    def discard_sync(principal: Principal) -> None:
+        discarded.append(principal)
+
+    async def discard_async(principal: Principal) -> None:
+        discarded.append(principal)
+
+    await _lose_signup_credential_race(
+        service, ec.generate_private_key(ec.SECP256R1()), discard_async if async_discard else discard_sync
+    )
 
     assert discarded == [Principal(subject="bob-racer", tenant_id="company")]
     stored = await store.get_credential(RP_ID, CREDENTIAL)
     assert stored is not None and stored.subject == PRINCIPAL.subject
 
+
+@pytest.mark.anyio
+async def test_signup_retry_after_lost_credential_race_reuses_subject() -> None:
+    """A signup that lost a credential race leaves no handle binding, so a retry for the same subject succeeds."""
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), MemoryPasskeyStore())
+    await _lose_signup_credential_race(service, ec.generate_private_key(ec.SECP256R1()), lambda _principal: None)
     retry_start = await service.begin_signup(ORIGIN, binding="retry-session", user_name="bob", tenant_id="company")
 
     def retry_create(_handle: bytes, _credential: PasskeyCredential) -> Principal:
@@ -832,91 +850,122 @@ class _GatedSignupStore(MemoryPasskeyStore):
         return await super().add_signup_credential(credential)
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("stage", ["persist", "discard"])
-@pytest.mark.parametrize("cancel_style", ["task_cancel", "task_cancel_twice", "scope_cancel"])
-async def test_signup_persistence_and_discard_survive_cancellation(stage: str, cancel_style: str) -> None:
-    """Cancelling the caller after create_account still finishes the store write or the account discard."""
-    store = _GatedSignupStore()
-    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), store)
-    key = ec.generate_private_key(ec.SECP256R1())
-    started = await service.begin_signup(ORIGIN, binding="signup-session", user_name="dana", tenant_id="company")
-    created = Principal(subject="dana-1", tenant_id="company" if stage == "persist" else "other")
-    discard_entered = anyio.Event()
-    discard_release = anyio.Event()
-    discarded: list[Principal] = []
-    entered = store.entered if stage == "persist" else discard_entered
+class _GatedSignup:
+    """Signup whose store write, or whose discard after an invalid principal, waits for the test."""
 
-    def release_gates() -> None:
-        store.release.set()
-        discard_release.set()
+    def __init__(self, *, invalid_principal: bool, started: PasskeyRegistrationStart, service: PasskeyService) -> None:
+        self.invalid_principal = invalid_principal
+        self.started = started
+        self.service = service
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.created = Principal(subject="dana-1", tenant_id="other" if invalid_principal else "company")
+        self.discard_entered = anyio.Event()
+        self.discard_release = anyio.Event()
+        self.discarded: list[Principal] = []
 
-    def create_account(_handle: bytes, _credential: PasskeyCredential) -> Principal:
-        return created
+    @classmethod
+    async def begin(cls, *, invalid_principal: bool) -> "_GatedSignup":
+        service = PasskeyService(
+            PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), _GatedSignupStore()
+        )
+        started = await service.begin_signup(ORIGIN, binding="signup-session", user_name="dana", tenant_id="company")
+        return cls(invalid_principal=invalid_principal, started=started, service=service)
 
-    async def discard_account(principal: Principal) -> None:
-        discard_entered.set()
-        await discard_release.wait()
-        discarded.append(principal)
+    @property
+    def store(self) -> _GatedSignupStore:
+        store = self.service.store
+        assert isinstance(store, _GatedSignupStore)
+        return store
 
-    async def finish() -> PasskeySignupResult:
-        return await service.finish_signup(
-            started.challenge_id,
-            _registration(key, started.public_key.challenge),
+    @property
+    def entered(self) -> anyio.Event:
+        return self.discard_entered if self.invalid_principal else self.store.entered
+
+    def release(self) -> None:
+        self.store.release.set()
+        self.discard_release.set()
+
+    async def finish(self) -> PasskeySignupResult:
+        def create_account(_handle: bytes, _credential: PasskeyCredential) -> Principal:
+            return self.created
+
+        async def discard_account(principal: Principal) -> None:
+            self.discard_entered.set()
+            await self.discard_release.wait()
+            self.discarded.append(principal)
+
+        return await self.service.finish_signup(
+            self.started.challenge_id,
+            _registration(self.key, self.started.public_key.challenge),
             binding="signup-session",
             create_account=create_account,
             discard_account=discard_account,
             tenant_id="company",
         )
 
-    if cancel_style in {"task_cancel", "task_cancel_twice"}:
-        task = asyncio.ensure_future(finish())
-        with anyio.fail_after(5):
-            await entered.wait()
-            try:
-                for _ in range(2 if cancel_style == "task_cancel_twice" else 1):
-                    task.cancel()
-                    await anyio.wait_all_tasks_blocked()
-                assert not task.done()
-            finally:
-                release_gates()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-    else:
-        finish_exited = False
-
-        async def finish_ignoring_rejection() -> None:
-            nonlocal finish_exited
-            try:
-                with contextlib.suppress(PasskeyError):
-                    await finish()
-            finally:
-                finish_exited = True
-
-        with anyio.fail_after(5):
-            async with anyio.create_task_group() as tasks:
-                tasks.start_soon(finish_ignoring_rejection)
-                await entered.wait()
-                tasks.cancel_scope.cancel()
-                try:
-                    with anyio.CancelScope(shield=True):
-                        await anyio.wait_all_tasks_blocked()
-                        assert not finish_exited
-                finally:
-                    release_gates()
-
-    stored = await store.get_credential(RP_ID, CREDENTIAL)
-    if stage == "persist":
+    async def assert_completed(self) -> None:
+        stored = await self.store.get_credential(RP_ID, CREDENTIAL)
+        if self.invalid_principal:
+            assert self.discarded == [self.created]
+            assert stored is None
+            return
         assert stored is not None and stored.subject == "dana-1"
-        auth_start = await service.begin_authentication(ORIGIN, binding="login", tenant_id="company")
-        proof = _assertion(key, auth_start.public_key.challenge, started.public_key.user.id, 1)
-        authenticated = await service.finish_authentication(
+        auth_start = await self.service.begin_authentication(ORIGIN, binding="login", tenant_id="company")
+        proof = _assertion(self.key, auth_start.public_key.challenge, self.started.public_key.user.id, 1)
+        authenticated = await self.service.finish_authentication(
             auth_start.challenge_id, proof, binding="login", tenant_id="company"
         )
-        assert authenticated == created
-    else:
-        assert discarded == [created]
-        assert stored is None
+        assert authenticated == self.created
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stage", ["persist", "discard"])
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_signup_survives_task_cancel(stage: str, cancels: int) -> None:
+    """Task.cancel() after create_account waits for the store write or discard, then raises CancelledError."""
+    signup = await _GatedSignup.begin(invalid_principal=stage == "discard")
+    task = asyncio.create_task(signup.finish())
+    with anyio.fail_after(5):
+        await signup.entered.wait()
+        try:
+            for _ in range(cancels):
+                task.cancel()
+                await anyio.wait_all_tasks_blocked()
+            assert not task.done()
+        finally:
+            signup.release()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await signup.assert_completed()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stage", ["persist", "discard"])
+async def test_signup_survives_scope_cancel(stage: str) -> None:
+    """Cancelling an anyio scope after create_account waits for the store write or discard."""
+    signup = await _GatedSignup.begin(invalid_principal=stage == "discard")
+    finish_exited = False
+
+    async def finish_ignoring_rejection() -> None:
+        nonlocal finish_exited
+        try:
+            with contextlib.suppress(PasskeyError):
+                await signup.finish()
+        finally:
+            finish_exited = True
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(finish_ignoring_rejection)
+            await signup.entered.wait()
+            tasks.cancel_scope.cancel()
+            try:
+                with anyio.CancelScope(shield=True):
+                    await anyio.wait_all_tasks_blocked()
+                    assert not finish_exited
+            finally:
+                signup.release()
+    await signup.assert_completed()
 
 
 @pytest.mark.anyio
