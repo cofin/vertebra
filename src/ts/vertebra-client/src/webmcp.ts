@@ -600,13 +600,23 @@ async function executeCandidateTool(
   }
 }
 
+function resolveManifestEndpoint(endpoint: string, manifestBase: URL | null): string {
+  if (manifestBase === null) {
+    return endpoint;
+  }
+  try {
+    return new URL(endpoint, manifestBase).href;
+  } catch {
+    return endpoint;
+  }
+}
+
 function buildCandidateTool(
   descriptor: WebMCPToolDescriptor,
-  defaultEndpoint: string,
+  endpoint: string,
   handleSignal: AbortSignal,
   shared: SharedToolContext,
 ): CandidateWebMCPTool {
-  const endpoint = descriptor.endpoint || defaultEndpoint;
   const toolController = new AbortController();
   forwardAbort(handleSignal, toolController);
 
@@ -748,7 +758,12 @@ export async function registerWebMCPTools(
     confirmationEndpoint: resolveConfirmationEndpoint(resolvedOptions.confirmationEndpoint, manifest, manifestBase),
   };
   const candidateTools = manifest.tools.map((descriptor) =>
-    buildCandidateTool(descriptor, defaultEndpoint, handleController.signal, shared),
+    buildCandidateTool(
+      descriptor,
+      resolveManifestEndpoint(descriptor.endpoint || defaultEndpoint, manifestBase),
+      handleController.signal,
+      shared,
+    ),
   );
 
   const ctx = getBrowserModelContext(resolvedOptions.modelContext);

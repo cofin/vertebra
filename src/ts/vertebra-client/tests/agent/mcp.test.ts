@@ -2118,6 +2118,94 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
     }
   });
 
+  it.each([
+    {
+      label: "manifest mcpEndpoint",
+      mcpEndpoint: "/mcp",
+      toolEndpoint: undefined,
+      expected: "https://api.example.com/mcp",
+    },
+    {
+      label: "tool endpoint",
+      mcpEndpoint: "/mcp",
+      toolEndpoint: "/tools/mcp",
+      expected: "https://api.example.com/tools/mcp",
+    },
+    {
+      label: "cross-origin manifest mcpEndpoint",
+      mcpEndpoint: "https://mcp.example.com/mcp",
+      toolEndpoint: undefined,
+      expected: "https://mcp.example.com/mcp",
+    },
+  ])("resolves a fetched manifest's $label against the manifest URL", (scenario) =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const toolCallUrls: string[] = [];
+      const handle = await registerWebMCPTools({
+        manifestUrl: "https://api.example.com/.well-known/webmcp.json",
+        modelContext: null,
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.endsWith("/.well-known/webmcp.json")) {
+            return Response.json({
+              protocolVersion: MCP_PROTOCOL_VERSION,
+              mcpEndpoint: scenario.mcpEndpoint,
+              tools: [
+                {
+                  name: "ping",
+                  description: "Pings",
+                  inputSchema: { type: "object" },
+                  ...(scenario.toolEndpoint !== undefined ? { endpoint: scenario.toolEndpoint } : {}),
+                },
+              ],
+            });
+          }
+          toolCallUrls.push(url);
+          const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+          return Response.json({ jsonrpc: "2.0", id, result: { pong: true } });
+        },
+      });
+
+      expect(await handle.tools[0]?.execute({})).toEqual({ pong: true });
+      expect(toolCallUrls).toEqual([scenario.expected]);
+      handle.dispose();
+    }),
+  );
+
+  it.each([
+    { label: "manifest mcpEndpoint", toolEndpoint: undefined, expected: "https://app.example.com/mcp" },
+    { label: "tool endpoint", toolEndpoint: "/tools/mcp", expected: "https://app.example.com/tools/mcp" },
+  ])("resolves an inline manifest's relative $label against the page", (scenario) =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const toolCallUrls: string[] = [];
+      const handle = await registerWebMCPTools(
+        {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          mcpEndpoint: "/mcp",
+          tools: [
+            {
+              name: "ping",
+              description: "Pings",
+              inputSchema: { type: "object" },
+              ...(scenario.toolEndpoint !== undefined ? { endpoint: scenario.toolEndpoint } : {}),
+            },
+          ],
+        },
+        {
+          modelContext: null,
+          fetchImpl: async (input, init) => {
+            toolCallUrls.push(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+            const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+            return Response.json({ jsonrpc: "2.0", id, result: { pong: true } });
+          },
+        },
+      );
+
+      expect(await handle.tools[0]?.execute({})).toEqual({ pong: true });
+      expect(toolCallUrls).toEqual([scenario.expected]);
+      handle.dispose();
+    }),
+  );
+
   it("resolves a manifest confirmationEndpoint against the fetched manifest URL and sends CSRF to a trusted origin", () =>
     withPageGlobals({ location: APP_PAGE, csrfToken: "page-csrf-secret" }, async () => {
       const recorded: RecordedRequest[] = [];
