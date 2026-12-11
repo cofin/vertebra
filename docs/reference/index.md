@@ -6,7 +6,7 @@ Reference documentation for Vertebra's Python packages, PyO3 extension stubs, th
 
 | Module / Page | Summary |
 | --- | --- |
-| **[vertebra](vertebra.md)** | Top-level application setup, routing primitives, base `msgspec` schemas, JSON and Msgpack serializers, and core utilities. |
+| **[vertebra](vertebra/index.md)** | Top-level application setup, routing primitives, base `msgspec` schemas, JSON and Msgpack serializers, and core utilities. |
 | **[Framework](framework/index.md)** | Dependency injection, OpenAPI and AsyncAPI plugins, live state, RPC procedures, channels, email, and cache stores. |
 | **[Security, Passkeys & OAuth](auth/index.md)** | `SecurityPlugin`, JWT and JWKS verifiers, guards, CSRF, rate limiting, WebAuthn passkeys, OAuth 2.1 / OIDC, and app associations. |
 | **[Task Queues](queues/index.md)** | Background task queues, retry and dead-letter policies, distributed cron scheduling, and database or cache queue backends. |

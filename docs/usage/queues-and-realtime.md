@@ -451,11 +451,11 @@ its isolated viewer topic (passing a one-argument `subscribe` raises
 namespace per deployment.
 
 `SyncTestClient` and `AsyncTestClient` run this ASGI socket path in-process;
-see [Testing WebSocket Endpoints](testing.md#testing-websocket-endpoints). With
+see [Testing LiveState Sockets](testing/livestate.md). With
 `realtime_transport="ingress"` they serve the socket through the ticket
 grants, admission checks, close codes, and room fan-out of the Vertebra
 ingress instead; see
-[Testing LiveState through the ingress path](testing.md#testing-livestate-through-the-ingress-path).
+[Testing LiveState through the ingress path](testing/livestate.md#testing-livestate-through-the-ingress-path).
 
 The Apple arm64 Tauri fixture sends `tauri://localhost` from WKWebView.
 It shares one refresh across concurrent HTTP 401s, negotiates

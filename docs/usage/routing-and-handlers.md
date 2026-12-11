@@ -474,9 +474,7 @@ the `iter_*` helpers stop. A text frame where `receive_bytes` expects bytes, or
 the reverse, closes with `1003`; invalid JSON in `receive_json` closes with
 `1007`.
 
-### Dependencies, guards, and security policies
-
-Handlers take `socket: WebSocket` and `auth: WebSocketConnectAuthorization |
+**Dependencies, guards, and security policies.** Handlers take `socket: WebSocket` and `auth: WebSocketConnectAuthorization |
 None` by plain annotation. A provider reaches them with
 `TypeDependency[WebSocket]`; a provider that declares a bare `WebSocket`
 parameter fails with `MissingProviderError`. Either type on an HTTP route fails
@@ -501,7 +499,7 @@ apply to WebSocket routes.
 
 HTTP denials carry `cache-control: no-store`.
 
-### Origin checks
+**Origin checks.** The route options select the origin rule:
 
 | Route options | Rule |
 | --- | --- |
@@ -520,9 +518,7 @@ HTTP requests, and the test clients do the same. When the public origin
 differs from what your proxy forwards, set `allowed_origins`. A rejected origin
 gets HTTP 403, or close `4403` without HTTP denial support.
 
-### Connect tokens
-
-With `ws_security`, the handshake must present a single-use connect token,
+**Connect tokens.** With `ws_security`, the handshake must present a single-use connect token,
 either as the `connect_token` query parameter or as a `wsct.<id>.<secret>`
 subprotocol. A token sent as a subprotocol needs a route subprotocol that the
 client also offers. Every `ws_security` failure, a rejected origin included,
@@ -581,9 +577,7 @@ with SyncTestClient(app) as client:
         assert ws.receive_text() == "hello user-1"
 ```
 
-### Precedence and served paths
-
-Native WebSocket routes, including routes on `Vertebra` apps mounted under a
+**Precedence and served paths.** Native WebSocket routes, including routes on `Vertebra` apps mounted under a
 prefix, match before ASGI, RSGI, and WSGI mounts, so a native route at
 `/live/ws` serves upgrades even when an ASGI app is mounted at `/live`. A direct
 `Route(method="WEBSOCKET")` is served the same way when its async handler
