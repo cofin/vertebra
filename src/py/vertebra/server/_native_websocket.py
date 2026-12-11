@@ -29,6 +29,12 @@ from vertebra.framework.middleware._builtin import (
     _parse_trusted_networks,
     _split_host_and_port,
 )
+from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
+from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY
+from vertebra.framework.security.websocket import (
+    extract_websocket_handshake,
+    security_context_from_connect_authorization,
+)
 from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
 from vertebra.server._realtime import _join_prefix, collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.typing import ImproperConfigurationError
@@ -52,6 +58,7 @@ _CLOSE_INTERNAL: Final = 1011
 _CLOSE_UNAUTHENTICATED: Final = 4401
 _CLOSE_FORBIDDEN: Final = 4403
 _STATUS_FORBIDDEN: Final = 403
+_MAX_REASON_BYTES: Final = 123
 _DEFAULT_PORTS: Final = {"http": "80", "https": "443", "ws": "80", "wss": "443"}
 _SCHEME_FOR_WEBSOCKET: Final = {"ws": "http", "wss": "https"}
 
@@ -179,68 +186,6 @@ class NativeWebSocketRouter:
         return None
 
 
-class _RouteEntry:
-    """One compiled route with its full-path segments."""
-
-    __slots__ = ("app", "root_path", "route", "segments", "spec", "static_count")
-
-    def __init__(
-        self,
-        segments: tuple[str | ParamSpec, ...],
-        route: Route,
-        app: Vertebra,
-        spec: HandlerSpec,
-        root_path: str,
-    ) -> None:
-        self.segments = segments
-        self.route = route
-        self.app = app
-        self.spec = spec
-        self.root_path = root_path
-        self.static_count = sum(1 for segment in segments if isinstance(segment, str))
-
-    def match(self, parts: list[str]) -> dict[str, str] | None:
-        """Return raw path parameters when ``parts`` fits the template, else ``None``."""
-        raw: dict[str, str] = {}
-        index = 0
-        count = len(parts)
-        for segment in self.segments:
-            if isinstance(segment, str):
-                if index >= count or parts[index] != segment:
-                    return None
-                index += 1
-                continue
-            if segment.param_type == "path":
-                remainder = "/".join(parts[index:])
-                if not remainder:
-                    return None
-                raw[segment.name] = remainder
-                return raw
-            if index >= count:
-                return None
-            value = parts[index]
-            try:
-                _coerce_param(segment.param_type, value)
-            except ValueError:
-                return None
-            raw[segment.name] = value
-            index += 1
-        return raw if index == count else None
-
-
-def _walk_apps(app: Vertebra, root_path: str) -> Iterator[tuple[str, Vertebra]]:
-    yield root_path, app
-    for prefix, target, _protocol in app.mounts:
-        if isinstance(target, Vertebra):
-            joined = _join_prefix(root_path, prefix)
-            yield from _walk_apps(target, "" if joined == "/" else joined)
-
-
-def _parse_full_segments(root_path: str, route: Route) -> Iterator[str | ParamSpec]:
-    yield from _split_path(root_path)
-    yield from route.segments
-
-
 class NativeWebSocketApp:
     """ASGI WebSocket application that runs one matched native route handler.
 
@@ -338,10 +283,38 @@ class NativeWebSocketApp:
         }
 
     async def _admit(self, scope: Mapping[str, Any], send: AsgiSend, request: Request) -> bool:
-        options = self._match.route.websocket or _DEFAULT_OPTIONS
-        if options.ws_security is None and not _origin_allowed(scope, request, options, self._match.trusted_proxies):
+        route = self._match.route
+        options = route.websocket or _DEFAULT_OPTIONS
+        security = options.ws_security
+        if security is None:
+            if _origin_allowed(scope, request, options, self._match.trusted_proxies):
+                return True
             await self._deny(scope, send, _STATUS_FORBIDDEN, None, _CLOSE_FORBIDDEN)
             return False
+        plan = route.opt.get(RUNTIME_PLAN_OPT_KEY)
+        handshake = await extract_websocket_handshake(
+            scope.get("headers") or (),
+            bytes(scope.get("query_string") or b""),
+            security,
+            route_name=route.name or route.path,
+            policy_fingerprint=plan.policy_fingerprint if isinstance(plan, SecurityRuntimePlan) else None,
+        )
+        authorization = handshake.authorization
+        if not handshake.authorized or authorization is None:
+            close_code = (
+                handshake.close_code if handshake.close_code is not None else security.close_codes.unauthenticated
+            )
+            reason = (handshake.reason or "").encode("utf-8")[:_MAX_REASON_BYTES].decode("utf-8", errors="ignore")
+            await send({"type": "websocket.accept", "headers": []})
+            await send({"type": "websocket.close", "code": close_code, "reason": reason})
+            return False
+        client = request.client
+        request.state[WEBSOCKET_AUTHORIZATION_STATE_KEY] = authorization
+        request.state[_SECURITY_CONTEXT_STATE_KEY] = security_context_from_connect_authorization(
+            authorization,
+            client_ip=client[0] if client is not None else "",
+            headers=request.headers_dict(),
+        )
         return True
 
     @staticmethod
@@ -361,6 +334,68 @@ class NativeWebSocketApp:
         response_headers.append(_NO_STORE)
         await send({"type": "websocket.http.response.start", "status": status, "headers": response_headers})
         await send({"type": "websocket.http.response.body", "body": b"", "more_body": False})
+
+
+class _RouteEntry:
+    """One compiled route with its full-path segments."""
+
+    __slots__ = ("app", "root_path", "route", "segments", "spec", "static_count")
+
+    def __init__(
+        self,
+        segments: tuple[str | ParamSpec, ...],
+        route: Route,
+        app: Vertebra,
+        spec: HandlerSpec,
+        root_path: str,
+    ) -> None:
+        self.segments = segments
+        self.route = route
+        self.app = app
+        self.spec = spec
+        self.root_path = root_path
+        self.static_count = sum(1 for segment in segments if isinstance(segment, str))
+
+    def match(self, parts: list[str]) -> dict[str, str] | None:
+        """Return raw path parameters when ``parts`` fits the template, else ``None``."""
+        raw: dict[str, str] = {}
+        index = 0
+        count = len(parts)
+        for segment in self.segments:
+            if isinstance(segment, str):
+                if index >= count or parts[index] != segment:
+                    return None
+                index += 1
+                continue
+            if segment.param_type == "path":
+                remainder = "/".join(parts[index:])
+                if not remainder:
+                    return None
+                raw[segment.name] = remainder
+                return raw
+            if index >= count:
+                return None
+            value = parts[index]
+            try:
+                _coerce_param(segment.param_type, value)
+            except ValueError:
+                return None
+            raw[segment.name] = value
+            index += 1
+        return raw if index == count else None
+
+
+def _walk_apps(app: Vertebra, root_path: str) -> Iterator[tuple[str, Vertebra]]:
+    yield root_path, app
+    for prefix, target, _protocol in app.mounts:
+        if isinstance(target, Vertebra):
+            joined = _join_prefix(root_path, prefix)
+            yield from _walk_apps(target, "" if joined == "/" else joined)
+
+
+def _parse_full_segments(root_path: str, route: Route) -> Iterator[str | ParamSpec]:
+    yield from _split_path(root_path)
+    yield from route.segments
 
 
 def _close_code_for_status(status: int) -> int:
