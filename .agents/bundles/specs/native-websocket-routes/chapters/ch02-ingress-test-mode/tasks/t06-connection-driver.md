@@ -28,8 +28,8 @@ plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: 4dc45635e62c4f3ae0dc4ae42169f32b40c18d49
-last_verified_at: 2026-12-11T17:01:16Z
-last_verified_commit: d0fec075a9b6a3cffbde476dc00efd64426740dc
+last_verified_at: 2026-12-11T17:16:53Z
+last_verified_commit: ef917a9bb4007ebe356f807e9340d6ca8797c9b6
 verification_evidence: "pytest test_ingress_connection.py test_ingress_admission.py: 43 passed; ruff, mypy, pyright clean"
 sources:
   - id: realtime-ingress
@@ -88,7 +88,7 @@ class IngressRealtimeApp:
 | Disallowed origin | `WebSocketDenialError(403)` |
 | Unknown ticket | `WebSocketDenialError(401)` |
 | Session expired at open | close op `1008` seen by Python; `WebSocketDenialError(401)` |
-| `extensions={}` with `raise_server_exceptions=True` | `ValueError` |
+| `extensions={}` with `raise_server_exceptions=True` | `ValueError`, covered by `test_ingress_socket_without_http_response_extension` (t08) |
 
 ## Public-Seam Test Blueprint
 
@@ -101,7 +101,6 @@ Drive `IngressRealtimeApp` through `AsyncWebSocketTestSession`, with a real `Liv
 | `test_malformed_frame_closes_1007` | Close code |
 | `test_open_denials_map_401_and_403` | Denial statuses and `cache-control: no-store` |
 | `test_expired_session_at_open_sends_close_op` | Python sees close op `1008`; denial 401 |
-| `test_missing_http_response_extension_raises` | `ValueError` |
 
 ## Verification
 

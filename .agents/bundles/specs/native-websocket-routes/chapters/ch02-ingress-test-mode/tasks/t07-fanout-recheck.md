@@ -27,8 +27,8 @@ plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: 4dc45635e62c4f3ae0dc4ae42169f32b40c18d49
-last_verified_at: 2026-12-11T17:01:16Z
-last_verified_commit: d0fec075a9b6a3cffbde476dc00efd64426740dc
+last_verified_at: 2026-12-11T17:16:53Z
+last_verified_commit: ef917a9bb4007ebe356f807e9340d6ca8797c9b6
 verification_evidence: "pytest test_ingress_fanout.py test_ingress_connection.py: 13 passed; ruff, mypy, pyright clean"
 sources:
   - id: realtime-ingress
@@ -90,7 +90,7 @@ class IngressRealtimeHarness:
 | `test_recheck_of_stalled_socket_closes_after_queued_frames` | Recheck returns; queued frames, then `1008` |
 | `test_aclose_does_not_wait_on_stalled_socket` | Shutdown returns; queued frames, then `1001` |
 | `test_session_expiry_while_open_closes_1008` | Close code after the clock moves |
-| `test_aclose_sends_1001_and_detaches` | Close op seen; prefix cleared; native sink restored |
+| `test_aclose_sends_1001_and_detaches` | Close op seen; prefix cleared; server sink restored |
 
 ## Verification
 

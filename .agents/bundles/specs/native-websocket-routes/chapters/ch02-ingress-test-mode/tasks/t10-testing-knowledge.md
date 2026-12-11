@@ -3,7 +3,7 @@ type: Task
 id: "native-websocket-routes:ch02:t10"
 chapter_id: ch02-ingress-test-mode
 title: Testing and LiveState knowledge
-description: Update the polyglot test matrix and LiveState knowledge chapters for native WebSocket dispatch in tests, ingress test mode, the extracted Rust admit_upgrade, and the shared vectors.
+description: Update the polyglot test matrix and LiveState knowledge chapters for native WebSocket dispatch in tests, ingress test mode, the Rust admit_upgrade, and the shared vectors.
 status: draft
 state: completed
 priority: P3

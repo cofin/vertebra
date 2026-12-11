@@ -28,9 +28,9 @@ plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: c7ad9da3898ad33dbb5edb0699fd82f80d77622b
-last_verified_at: 2026-12-11T16:08:32Z
-last_verified_commit: c7ad9da3898ad33dbb5edb0699fd82f80d77622b
-verification_evidence: "pytest test_ingress_admission.py test_ingress_ops.py: 49 passed (25 vectors); ruff, mypy, pyright clean"
+last_verified_at: 2026-12-11T17:16:53Z
+last_verified_commit: ef917a9bb4007ebe356f807e9340d6ca8797c9b6
+verification_evidence: "pytest test_ingress_admission.py test_ingress_ops.py: 52 passed (28 vectors); ruff, mypy, pyright clean"
 sources:
   - id: realtime-ingress
     resource: repo:src/rs/vertebra-http/src/realtime.rs
@@ -115,7 +115,7 @@ uv run --no-sync pytest src/py/tests/unit/testing/test_ingress_admission.py src/
 
 ## Notes & Discoveries
 
-The vector file holds 25 cases. Each case runs one upgrade, so `test_binding_mismatch_spends_grant` covers the retry after a mismatch.
+The vector file holds 28 cases. Each case runs one upgrade, so `test_binding_mismatch_spends_grant` covers the retry after a mismatch.
 
 [^realtime-ingress]: repo:src/rs/vertebra-http/src/realtime.rs
 [^mount-config]: repo:src/rs/vertebra-http/src/config.rs::RealtimeMountConfig

@@ -27,8 +27,8 @@ plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: 27c89ae566e91ba137613c43a021e35de9d5ca64
-last_verified_at: 2026-12-11T16:08:32Z
-last_verified_commit: 27c89ae566e91ba137613c43a021e35de9d5ca64
+last_verified_at: 2026-12-11T17:16:53Z
+last_verified_commit: ef917a9bb4007ebe356f807e9340d6ca8797c9b6
 verification_evidence: "pytest test_ingress_ops.py: 13 passed; ruff, mypy, pyright clean"
 sources:
   - id: grant-table

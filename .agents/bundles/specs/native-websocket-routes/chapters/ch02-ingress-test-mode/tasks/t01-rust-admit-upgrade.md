@@ -25,9 +25,9 @@ plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: a7a539df30bf012b2099818d7e8e0c4861ea5faf
-last_verified_at: 2026-12-11T16:08:32Z
-last_verified_commit: a7a539df30bf012b2099818d7e8e0c4861ea5faf
-verification_evidence: "cargo test -p vertebra-http --no-default-features --lib realtime::tests: 13 passed, 1 ignored; clippy -D warnings and fmt --check clean"
+last_verified_at: 2026-12-11T17:16:53Z
+last_verified_commit: ef917a9bb4007ebe356f807e9340d6ca8797c9b6
+verification_evidence: "cargo test -p vertebra-http --no-default-features --lib realtime::tests: 11 passed, 1 ignored; clippy -D warnings and fmt --check clean"
 sources:
   - id: realtime-ingress
     resource: repo:src/rs/vertebra-http/src/realtime.rs
@@ -68,8 +68,7 @@ Make one behaviour-preserving extraction (chapter section 2.2) [^realtime-ingres
 
 | Test | Asserts |
 | --- | --- |
-| `realtime::tests::admit_upgrade_ticket_path_returns_session` | Origin, selected protocol, session bytes |
-| `realtime::tests::admit_upgrade_rejections_keep_order` | One case per status row above |
+| `realtime::tests::admission_vectors` (ch02:t05) | The ticket path and one case per status row above |
 | `realtime::tests::admit_upgrade_spends_grant_on_mismatch` | Second consume fails |
 
 ## Verification

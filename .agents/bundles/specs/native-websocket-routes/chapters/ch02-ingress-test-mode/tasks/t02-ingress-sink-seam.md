@@ -25,8 +25,8 @@ plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: be638aa6c1a93e848f666ae8da93c840d819e5b7
-last_verified_at: 2026-12-11T17:01:16Z
-last_verified_commit: d0fec075a9b6a3cffbde476dc00efd64426740dc
+last_verified_at: 2026-12-11T17:16:53Z
+last_verified_commit: ef917a9bb4007ebe356f807e9340d6ca8797c9b6
 verification_evidence: "pytest test_realtime_auth.py test_realtime_dispatch.py test_realtime_grants.py: 57 passed; ruff, mypy, pyright clean"
 sources:
   - id: live-mount
@@ -49,8 +49,8 @@ Add the seam the harness needs [^live-mount]. Production behaviour stays identic
 - An `IngressSink` protocol, checked statically:
   - `put_grant(digest, mount, audience, origin, topic, session, expires_at_ms, session_expires_at_ms) -> bool`
   - `publish(topic: str, payload: bytes) -> None`
-- `_NativeIngressSink` calls `realtime_grant_put` and `pubsub_publish`; it is the default.
-- `_bind_ingress_sink(sink: IngressSink | None)`: `None` restores the native sink.
+- `_ServerIngressSink` calls `realtime_grant_put` and `pubsub_publish`; it is the default.
+- `_bind_ingress_sink(sink: IngressSink | None)`: `None` restores the server sink.
 - `_detach_ingress()`: clears the ingress prefix so tickets go back to `store` and a later `attach_ingress` succeeds.
 - `_put_ingress_grant` keeps `RuntimeError` -> `False` and `ValueError` -> log once -> `False`.
 - `publish` calls `sink.publish(self._room_topic(channel), payload)`. Code that calls `pubsub_publish` directly bypasses the sink.
@@ -63,7 +63,7 @@ Add these tests to the existing `test_realtime_auth.py`, reusing its app and tic
 | --- | --- |
 | `test_ticket_grant_goes_to_bound_sink` | Digest, prefix, audience, origin, topic, msgpack session |
 | `test_publish_goes_to_bound_sink_topic` | Room topic and payload |
-| `test_unbinding_restores_native_sink` | Native sink after `_bind_ingress_sink(None)` |
+| `test_unbinding_restores_server_sink` | Server sink after `_bind_ingress_sink(None)` |
 | `test_detach_ingress_returns_tickets_to_store` | Ticket POST stores in `MemoryRealtimeTicketStore` |
 
 ## Verification

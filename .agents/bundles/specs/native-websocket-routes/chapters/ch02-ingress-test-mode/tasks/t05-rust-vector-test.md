@@ -23,9 +23,9 @@ plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: e97686c146d6b4bb0b6e5825d5826b42fcb5588c
-last_verified_at: 2026-12-11T16:08:32Z
-last_verified_commit: e97686c146d6b4bb0b6e5825d5826b42fcb5588c
-verification_evidence: "cargo test -p vertebra-http --no-default-features --lib realtime::tests: 13 passed, 1 ignored (admission_vectors included); clippy -D warnings and fmt --check clean"
+last_verified_at: 2026-12-11T17:16:53Z
+last_verified_commit: ef917a9bb4007ebe356f807e9340d6ca8797c9b6
+verification_evidence: "cargo test -p vertebra-http --no-default-features --lib realtime::tests: 11 passed, 1 ignored (admission_vectors with 28 cases included); clippy -D warnings and fmt --check clean"
 sources:
   - id: realtime-ingress
     resource: repo:src/rs/vertebra-http/src/realtime.rs

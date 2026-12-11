@@ -2,7 +2,7 @@
 type: Spec
 flow_id: native-websocket-routes
 title: Ingress Test Mode
-description: Let the test clients drive LiveState sockets through the ingress realtime path in process, with a Python admission port pinned by shared vectors that the extracted Rust admit_upgrade also runs.
+description: Let the test clients drive LiveState sockets through the ingress realtime path in process, with a Python admission port pinned by shared vectors that the Rust admit_upgrade also runs.
 status: stable
 state: completed
 planning_quality: standard
@@ -121,7 +121,7 @@ pub(crate) fn admit_upgrade<'a>(
 - `testing/_ingress_admission.py`: `IngressMountConfig`, `Admission`, `match_ingress_mount`, `admit_upgrade` (t04), mirroring section 2.2 with `bind_is_loopback=True`.
 - `testing/_ingress.py`: `IngressRealtimeHarness` and `IngressRealtimeApp` (t06, t07).
 - `LiveStateTicketMount` gains `IngressSink`, `_bind_ingress_sink`, and `_detach_ingress` (t02).
-- `IngressRealtimeHarness.open()` is all or nothing: when a mount fails to attach, every mount is detached and gets its native sink back (t08).
+- `IngressRealtimeHarness.open()` is all or nothing: when a mount fails to attach, every mount is detached and gets its server sink back (t08).
 - Ingress sessions hold at most `SOCKET_QUEUE_DEPTH` (64) unread frames through `AsyncWebSocketTestSession(max_unread_frames=...)`; room publications buffer up to `ROOM_BROADCAST_CAPACITY` (1024) behind a full queue (t07).
 
 Grant table rules, mirroring Rust and the Python binding:
@@ -229,7 +229,7 @@ Planning measured the Rust commands at the plan commit: the warm-up builds cold 
 ## 6. Current State & Remaining Plan Snapshot
 
 - State: completed. `SyncTestClient(app, realtime_transport="ingress")` and the async client serve LiveState sockets through `IngressRealtimeHarness`: ingress grant rules, the Python `admit_upgrade` port, real `RealtimeConnections` operations, ingress close codes, room fan-out with the ingress backpressure (64 unread frames, 1024 buffered room messages, then the `1013` lag close), and `recheck_realtime_sockets()`.
-- `handle_realtime_upgrade` calls the extracted `admit_upgrade`, and `realtime::tests::admission_vectors` runs the shared vectors that the Python port also passes.
+- `handle_realtime_upgrade` calls `admit_upgrade`, and `realtime::tests::admission_vectors` runs the shared vectors that the Python port also passes.
 - The testing and realtime guides and the test-matrix and LiveState knowledge chapters describe the mode.
 - Remaining: none.
 

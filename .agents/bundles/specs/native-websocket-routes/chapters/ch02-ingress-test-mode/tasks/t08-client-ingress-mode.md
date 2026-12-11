@@ -26,8 +26,8 @@ plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: 814909c3cb8419b6b424a9252fc72ed1de381df1
-last_verified_at: 2026-12-11T17:01:16Z
-last_verified_commit: d0fec075a9b6a3cffbde476dc00efd64426740dc
+last_verified_at: 2026-12-11T17:16:53Z
+last_verified_commit: ef917a9bb4007ebe356f807e9340d6ca8797c9b6
 verification_evidence: "pytest src/py/tests/unit/testing/ test_live_state.py: 280 passed; ruff, mypy, pyright clean"
 sources:
   - id: test-client
@@ -55,7 +55,7 @@ Expose ingress mode on both clients (R12) [^test-client]. The default `"asgi"` k
 - Ingress mode opens the harness after app startup and awaits `aclose()` before app shutdown.
 - `_prepare_websocket_target` order in ingress mode: `harness.match(path)`, then the native router, then mounts. This matches the Rust order [^upgrade-intercept].
 - `recheck_realtime_sockets()` returns the closed count; the async client's version is `async def`. Both raise `RuntimeError` in `"asgi"` mode or outside the client context. In ingress mode, `websocket_connect()` also raises `RuntimeError` outside the client context.
-- Harness entry is all or nothing: a mount that fails to attach leaves every mount detached with its native sink, and the error propagates.
+- Harness entry is all or nothing: a mount that fails to attach leaves every mount detached with its server sink, and the error propagates.
 - Ingress sockets get `max_unread_frames=SOCKET_QUEUE_DEPTH`; other WebSocket targets stay unbounded.
 - Ticket POSTs use normal HTTP dispatch; the bound sink stores grants in the harness table.
 - Root-prefixed LiveState mounts keep the ASGI path, as on the server.
