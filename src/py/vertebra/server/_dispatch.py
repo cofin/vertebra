@@ -38,9 +38,9 @@ from vertebra.server._handler_spec import (
 from vertebra.server._responses import (
     _DEFAULT_EXCEPTION_CONTEXT,
     _DIRECT_SUBMIT_TYPES,
-    _JSON_CONTENT_TYPE_COMPACT,
     _RAW_BUFFER_TYPES,
     _apply_background_overrides,
+    _apply_content_type,
     _AsyncErrorStub,
     _await_async_item,
     _coerce_response,
@@ -258,12 +258,24 @@ def dispatch_batch(
                 )
                 try:
                     raw = spec.invoker(request)
+                    content_type = spec.content_type
                     if effective_ctx.before_send and _runs_before_send(raw):
-                        _submit_with_before_send(raw, request, req_id, status, effective_ctx, active_submit, scheduler)
+                        _submit_with_before_send(
+                            _apply_content_type(raw, req_id, status, content_type, effective_ctx.type_encoders),
+                            request,
+                            req_id,
+                            status,
+                            effective_ctx,
+                            active_submit,
+                            scheduler,
+                        )
                     elif isinstance(raw, _RAW_BUFFER_TYPES):
-                        append_raw((req_id, status, raw))
+                        raw_header = content_type.raw_header
+                        append_raw((req_id, status, raw) if raw_header is None else (req_id, status, raw, raw_header))
                     elif isinstance(raw, str):
-                        append_raw((req_id, status, raw.encode("utf-8")))
+                        raw_header = content_type.raw_header
+                        body = raw.encode("utf-8")
+                        append_raw((req_id, status, body) if raw_header is None else (req_id, status, body, raw_header))
                     elif isinstance(raw, Response):
                         if raw.request_id == 0:
                             raw.request_id = req_id
@@ -292,7 +304,7 @@ def dispatch_batch(
                             on_complete=direct_complete,
                         )
                     else:
-                        append_raw((req_id, status, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT))
+                        append_raw((req_id, status, encode_json_bytes(raw), content_type.json_header))
                 except Exception as exc:
                     _submit_exception(exc, request, effective_ctx, active_submit, scheduler)
         else:
@@ -305,7 +317,13 @@ def dispatch_batch(
                     else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
                 )
                 try:
-                    raw = spec.invoker(request)
+                    raw = _apply_content_type(
+                        spec.invoker(request),
+                        req_id,
+                        spec.status_code,
+                        spec.content_type,
+                        effective_ctx.type_encoders,
+                    )
                     if effective_ctx.before_send and _runs_before_send(raw):
                         _submit_with_before_send(
                             raw,
@@ -356,7 +374,7 @@ def dispatch_batch(
             ) -> None:
                 req_id = req.request_id
                 try:
-                    raw = s.invoker(req)
+                    raw = _apply_content_type(s.invoker(req), req_id, s.status_code, s.content_type, ctx.type_encoders)
                     if ctx.before_send and _runs_before_send(raw):
                         _submit_with_before_send(raw, req, req_id, s.status_code, ctx, active_submit, scheduler)
                     else:
@@ -725,6 +743,13 @@ def _compile_worker_middleware_pipeline(
                 raw = spec.invoker(request)
             if inspect.isawaitable(raw):
                 raw = await raw
+            raw = _apply_content_type(
+                raw,
+                request.request_id,
+                spec.status_code,
+                spec.content_type,
+                effective_ctx.type_encoders,
+            )
             raw = await _resolve_async_storage_for_middleware(raw, request.request_id, background_tasks=bg_tasks)
             special_slot = _WORKER_MW_SPECIAL.get()
             sentinel: Response | None = None

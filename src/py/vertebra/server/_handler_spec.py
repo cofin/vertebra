@@ -1,14 +1,12 @@
 """Handler dispatch specification compilation, invoker builders, and protocol wrappers."""
 
-from __future__ import annotations
-
 import asyncio
 import contextvars
 import functools
 import inspect
 import types
 from collections.abc import Callable, Mapping, Sequence
-from typing import Annotated, Any, Union, cast, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, AnyStr, Union, cast, get_args, get_origin, get_type_hints
 
 import msgspec
 
@@ -16,6 +14,7 @@ from vertebra._vertebra import Request, Response
 from vertebra.framework._app import State
 from vertebra.framework._exceptions import HTTPException
 from vertebra.framework._router import (
+    WEBSOCKET_METHOD,
     ParamSpec,
     Route,
     _compile_path_extractor,
@@ -59,9 +58,15 @@ from vertebra.server._guards import (
     _GuardPlan,
 )
 from vertebra.server._responses import (
+    _DEFAULT_CONTENT_TYPE,
     _DEFAULT_EXCEPTION_CONTEXT,
+    _JSON_MEDIA_TYPE,
     _RAW_BUFFER_TYPES,
+    _TEXT_MEDIA_TYPE,
+    ResponseContentType,
     _apply_background_overrides,
+    _apply_content_type,
+    _build_response_content_type,
     _build_route_exception_context,
     _extract_unary_tuple_response,
     _is_async_storage_response,
@@ -104,6 +109,8 @@ class HandlerSpec(msgspec.Struct, frozen=True, gc=False):
     """Static uppercase HTTP verb cached for lazy async error metadata."""
     error_path: str | None = None
     """Static literal route path cached for lazy async error metadata."""
+    content_type: ResponseContentType = _DEFAULT_CONTENT_TYPE
+    """Route ``content-type`` headers for plain results; async invokers already return them as responses."""
 
 
 def compile_handler_spec(
@@ -138,6 +145,8 @@ def compile_handler_spec(
         )
         spec = msgspec.structs.replace(spec, exception_context=merged_ctx)
     bound_route = _resolve_bound_route(handler, route)
+    if bound_route is not None and bound_route.method != WEBSOCKET_METHOD:
+        spec = _with_route_content_type(spec, bound_route)
     if bound_route is not None and bound_route.method and bound_route.method != "ANY" and "{" not in bound_route.path:
         spec = msgspec.structs.replace(
             spec,
@@ -1042,6 +1051,65 @@ def _annotation_admits_type(annotation: Any, target_cls: type) -> bool:
     return True
 
 
+def _with_route_content_type(spec: HandlerSpec, route: Route) -> HandlerSpec:
+    """Attach the route's response content types, decided once from ``media_type`` or the return annotation.
+
+    The rules follow Litestar 2.x: an explicit ``media_type`` wins; otherwise a ``str``, ``bytes``, or
+    ``AnyStr`` annotation selects ``text/plain`` and any other annotation except a ``Response`` selects
+    ``application/json``. An unannotated handler keeps sending no ``content-type`` for byte results.
+    Asynchronous invokers return the header-carrying ``Response`` themselves because the native
+    coroutine driver submits plain ``str`` and byte results without headers.
+    """
+    annotation: Any = inspect.Signature.empty
+    if route.media_type is not None:
+        media_type = route.media_type
+        content_type = _build_response_content_type(_with_charset(media_type), _with_charset(media_type))
+    else:
+        try:
+            annotation = get_type_hints(route.handler, include_extras=True).get("return", inspect.Signature.empty)
+        except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+            return spec
+        if annotation is inspect.Signature.empty or _annotation_is_subclass(annotation, Response):
+            return spec
+        if annotation is AnyStr or _annotation_is_subclass(annotation, (str, bytes)):
+            content_type = _build_response_content_type(_TEXT_MEDIA_TYPE)
+        else:
+            content_type = _build_response_content_type(_JSON_MEDIA_TYPE)
+    if not spec.is_async or not (
+        content_type.json is not None
+        or annotation is inspect.Signature.empty
+        or any(_annotation_admits_type(annotation, cls) for cls in (str, *_RAW_BUFFER_TYPES))
+    ):
+        return msgspec.structs.replace(spec, content_type=content_type)
+    base_invoker = spec.invoker
+    status_code = spec.status_code
+    type_encoders = spec.exception_context.type_encoders if spec.exception_context is not None else None
+
+    async def _apply_async(awaitable: Any, request_id: int) -> Any:
+        return _apply_content_type(await awaitable, request_id, status_code, content_type, type_encoders)
+
+    def _invoke_with_content_type(request: Any) -> Any:
+        return _apply_async(base_invoker(request), request.request_id)
+
+    return msgspec.structs.replace(spec, invoker=_invoke_with_content_type, content_type=content_type)
+
+
+def _with_charset(media_type: str) -> str:
+    """Append the UTF-8 charset Litestar adds to every ``text/*`` content type."""
+    return f"{media_type}; charset=utf-8" if media_type.startswith("text/") else media_type
+
+
+def _annotation_is_subclass(annotation: Any, target: type | tuple[type, ...]) -> bool:
+    """Return True when an annotation, its ``Annotated`` base, or every union member subclasses ``target``."""
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _annotation_is_subclass(get_args(annotation)[0], target)
+    if origin is Union or origin is types.UnionType:
+        return all(_annotation_is_subclass(member, target) for member in get_args(annotation))
+    candidate = origin if origin is not None else annotation
+    return isinstance(candidate, type) and issubclass(candidate, target)
+
+
 def _resolve_bound_route(handler: Callable[..., Any], route: Route | None) -> Route | None:
     registered_route: Route | None = getattr(handler, "__vertebra_bound_route__", None)
     bound_route = route or registered_route
@@ -1173,6 +1241,7 @@ def _wrap_route_middleware_spec(
     status_code = spec.status_code
     effective_ctx = spec.exception_context if spec.exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
     type_encoders = effective_ctx.type_encoders
+    content_type = spec.content_type
 
     async def _route_endpoint(request: Request) -> Response:
         collected = _ROUTE_MW_BG_TASKS.get()
@@ -1193,6 +1262,8 @@ def _wrap_route_middleware_spec(
                 raw = base_invoker(request)
             if inspect.isawaitable(raw):
                 raw = await raw
+            if not base_is_async:
+                raw = _apply_content_type(raw, request.request_id, status_code, content_type, type_encoders)
         except Exception as exc:
             if raise_server_exceptions and _is_server_exception(exc):
                 raise

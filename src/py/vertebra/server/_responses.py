@@ -44,7 +44,7 @@ from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server._loops import spawn_loop_task
 from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.typing import UnsupportedBackendError
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
     from vertebra.framework._router import Route
@@ -52,7 +52,10 @@ if TYPE_CHECKING:
     from vertebra.server._loops import EventLoopPool
 
 __all__ = (
+    "ResponseContentType",
+    "_apply_content_type",
     "_await_async_item",
+    "_build_response_content_type",
     "_build_route_exception_context",
     "_format_default_native_error",
     "_guard_native_coro",
@@ -73,6 +76,99 @@ _PLAIN_RETURN_TYPES: Final = (dict, list, bool, int, float, bytes, bytearray, me
 _DIRECT_SUBMIT_TYPES: Final = (ArrowCursor, RustArrowCursor, StreamingStorageResponse)
 _DEFAULT_EXCEPTION_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()
 _SYNTHETIC_NOT_FOUND: Final[NotFoundException] = NotFoundException()
+_JSON_MEDIA_TYPE: Final = "application/json"
+_TEXT_MEDIA_TYPE: Final = "text/plain; charset=utf-8"
+
+
+class ResponseContentType(msgspec.Struct, frozen=True, gc=False):
+    """Route-level ``content-type`` headers sent with plain handler results."""
+
+    raw: str | None = None
+    """Header value for ``str`` and byte results; ``None`` sends no ``content-type``."""
+    raw_header: bytes | None = None
+    """Compact-encoded ``raw`` header for the batched raw submit path."""
+    json: str | None = None
+    """Header value replacing ``application/json`` on JSON-encoded results."""
+    json_header: bytes = _JSON_CONTENT_TYPE_COMPACT
+    """Compact-encoded header for JSON-encoded results."""
+
+
+_DEFAULT_CONTENT_TYPE: Final = ResponseContentType()
+
+
+def _encode_content_type_header(value: str) -> bytes:
+    """Encode one ``content-type`` header in the compact raw-submit layout."""
+    encoded = value.encode("latin-1")
+    return b"\x0ccontent-type" + len(encoded).to_bytes(2, "little") + encoded
+
+
+def _build_response_content_type(raw: str, json: str | None = None) -> ResponseContentType:
+    """Build route content types for byte results and, when ``json`` is set, JSON-encoded results.
+
+    Args:
+        raw: ``content-type`` value for ``str`` and byte results.
+        json: ``content-type`` value for JSON-encoded results, or ``None`` to keep ``application/json``.
+
+    Returns:
+        The route content types with their compact headers.
+    """
+    if json == _JSON_MEDIA_TYPE:
+        json = None
+    return ResponseContentType(
+        raw=raw,
+        raw_header=_encode_content_type_header(raw),
+        json=json,
+        json_header=_JSON_CONTENT_TYPE_COMPACT if json is None else _encode_content_type_header(json),
+    )
+
+
+def _apply_content_type(
+    raw: Any,
+    request_id: int,
+    status_code: int,
+    content_type: ResponseContentType,
+    type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
+) -> Any:
+    """Return a plain handler result as a ``Response`` carrying the route content type.
+
+    Args:
+        raw: Handler return value.
+        request_id: Request identifier stamped on a built ``Response``.
+        status_code: Route status code.
+        content_type: Route content types.
+        type_encoders: Custom JSON type encoders for JSON-encoded results.
+
+    Returns:
+        A ``Response`` for ``str``, byte, and overridden JSON results, otherwise ``raw`` unchanged.
+    """
+    raw_value = content_type.raw
+    if raw_value is not None:
+        if isinstance(raw, str):
+            return Response(
+                status=status_code,
+                body=raw.encode("utf-8"),
+                headers=[("content-type", raw_value)],
+                request_id=request_id,
+            )
+        if isinstance(raw, bytes):
+            return Response(status=status_code, body=raw, headers=[("content-type", raw_value)], request_id=request_id)
+        if isinstance(raw, bytearray | memoryview):
+            return Response.from_buffer(status_code, raw, [("content-type", raw_value)], request_id)
+    json_value = content_type.json
+    if (
+        json_value is not None
+        and raw is not None
+        and not isinstance(raw, Response)
+        and not inspect.isgenerator(raw)
+        and not _is_potential_special_return(raw)
+    ):
+        return Response(
+            status=status_code,
+            body=encode_json_bytes_with_encoders(raw, type_encoders),
+            headers=[("content-type", json_value)],
+            request_id=request_id,
+        )
+    return raw
 
 
 def get_worker_executor(min_workers: int = 32) -> ThreadPoolExecutor:

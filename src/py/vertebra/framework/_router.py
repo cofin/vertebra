@@ -142,6 +142,8 @@ class Route(msgspec.Struct, frozen=True, gc=False):
     """Optional route-level authentication policy stored in ``opt['auth']``."""
     websocket: WebSocketRouteOptions | None = None
     """WebSocket settings; set for every ``WEBSOCKET`` route and only for those."""
+    media_type: str | None = None
+    """Response ``content-type`` for plain results; ``None`` infers it from the return annotation."""
 
     def __post_init__(self) -> None:
         """Normalize method, path, dependencies, metadata, and compile path segments if not pre-supplied."""
@@ -269,6 +271,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             name=self.name,
             include_in_schema=resolved_include_in_schema,
             websocket=self.websocket,
+            media_type=self.media_type,
         )
 
     def reverse(self, **path_params: Any) -> str:
@@ -708,6 +711,7 @@ def route(
     middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    media_type: str | None = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
@@ -733,6 +737,7 @@ def route(
     coerced_opt = _merge_layer_auth_opt(opt, auth, layer="route")
     coerced_params = coerce_layer_parameters(parameters)
     coerced_encoders = dict(type_encoders) if type_encoders else {}
+    resolved_media_type: str | None = getattr(media_type, "value", media_type)
 
     def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
         _attach_routes(
@@ -749,6 +754,7 @@ def route(
                     middleware=tuple(middleware) if middleware else (),
                     tags=tuple(tags),
                     status_code=status_code,
+                    media_type=resolved_media_type,
                     exception_handlers=dict(coerced_exc),
                     opt=dict(coerced_opt),
                     parameters=coerced_params,
@@ -777,6 +783,7 @@ def get(
     middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    media_type: str | None = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
@@ -795,6 +802,7 @@ def get(
         middleware=middleware,
         tags=tags,
         status_code=status_code,
+        media_type=media_type,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
@@ -814,6 +822,7 @@ def post(
     middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    media_type: str | None = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
@@ -832,6 +841,7 @@ def post(
         middleware=middleware,
         tags=tags,
         status_code=status_code,
+        media_type=media_type,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
@@ -851,6 +861,7 @@ def put(
     middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    media_type: str | None = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
@@ -869,6 +880,7 @@ def put(
         middleware=middleware,
         tags=tags,
         status_code=status_code,
+        media_type=media_type,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
@@ -888,6 +900,7 @@ def delete(
     middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    media_type: str | None = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
@@ -906,6 +919,7 @@ def delete(
         middleware=middleware,
         tags=tags,
         status_code=status_code,
+        media_type=media_type,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
@@ -925,6 +939,7 @@ def patch(
     middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    media_type: str | None = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
@@ -943,6 +958,7 @@ def patch(
         middleware=middleware,
         tags=tags,
         status_code=status_code,
+        media_type=media_type,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
@@ -962,6 +978,7 @@ def head(
     middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    media_type: str | None = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
@@ -980,6 +997,7 @@ def head(
         middleware=middleware,
         tags=tags,
         status_code=status_code,
+        media_type=media_type,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
@@ -999,6 +1017,7 @@ def options(
     middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    media_type: str | None = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
@@ -1017,6 +1036,7 @@ def options(
         middleware=middleware,
         tags=tags,
         status_code=status_code,
+        media_type=media_type,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
@@ -1210,6 +1230,7 @@ def _route(
     middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    media_type: str | None = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
@@ -1228,6 +1249,7 @@ def _route(
         middleware=middleware,
         tags=tags,
         status_code=status_code,
+        media_type=media_type,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,

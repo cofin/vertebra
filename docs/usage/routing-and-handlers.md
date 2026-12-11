@@ -395,6 +395,22 @@ app = Vertebra(
 )
 ```
 
+The return annotation picks the default response `content-type`, as in Litestar 2.x: `-> str` and `-> bytes` send `text/plain; charset=utf-8`, and every other annotation except `Response` sends `application/json`, including `Literal[...]`, whose raw string is the body. Pass `media_type=` to set the header without changing the body (`text/*` types gain `; charset=utf-8`). A `content-type` from tuple headers or a returned `Response` always wins, and unannotated handlers send none.
+
+```python
+from vertebra import get
+
+
+@get("/ping")
+def ping() -> str:
+    return "pong"
+
+
+@get("/page", media_type="text/html")
+def page() -> str:
+    return "<h1>Orders</h1>"
+```
+
 ## RPC Procedures
 
 Declare query, mutation, and subscription endpoints on a `Controller` or `ProcedureRouter` to expose typed RPC APIs with automatic TypeScript client generation:
