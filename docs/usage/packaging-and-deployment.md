@@ -145,19 +145,27 @@ Run untrusted plugins or custom data transforms inside WASI WebAssembly sandboxe
 ```python
 from vertebra.wasm import WASMModuleConfig, WASMPluginHost, WASMSandboxPolicy
 
-policy = WASMSandboxPolicy(
-    max_memory_bytes=32 * 1024 * 1024,
-    max_fuel=5_000_000,
-    epoch_timeout_ms=250,
-    allow_network=False,
+host = WASMPluginHost(
+    policy=WASMSandboxPolicy(
+        max_memory_bytes=32 * 1024 * 1024,
+        max_fuel=5_000_000,
+        epoch_timeout_ms=250,
+        allow_network=False,
+    )
 )
-module = WASMModuleConfig(
-    name="transform",
-    wasm_source="plugins/transform.wasm",
-    policy=policy,
+host.register_module(WASMModuleConfig(name="transform", wasm_source="plugins/transform.wasm"))
+host.register_module(
+    WASMModuleConfig(
+        name="formatter",
+        wasm_source="plugins/formatter.wasm",
+        policy=WASMSandboxPolicy(max_memory_bytes=8 * 1024 * 1024, max_fuel=1_000_000, epoch_timeout_ms=100),
+    )
 )
-host = WASMPluginHost()
 ```
+
+The host policy is the default and the ceiling for every module. `transform` has no policy of its own, so it runs under the host policy. `formatter` narrows it. A module policy that widens the host policy raises `ImproperConfigurationError` at registration and names each widened field: a larger `max_memory_bytes`, `max_fuel`, or `epoch_timeout_ms`, `allow_network=True` when the host forbids it, an `allowed_preopen_dirs` entry outside the host's directories, or an `env_vars` key the host does not set. `WASMPluginHost()` without a policy sets no ceiling and runs modules without a policy under `WASMSandboxPolicy()`.
+
+A guest compiled for WASI (for example, with `wasm32-wasip1`) runs under the default policy: it gets a WASI context with no environment variables, arguments, preopened directories, or network, and its writes to stdout and stderr are discarded. Each widening option adds only what it names.
 
 `env_vars={"APP_MODE": "edge"}` gives a WASI guest exactly those environment variables and none of the host's. Keys must be non-empty and contain neither `=` nor NUL, and values must not contain NUL.
 
