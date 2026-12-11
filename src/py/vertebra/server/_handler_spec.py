@@ -72,6 +72,7 @@ from vertebra.server._responses import (
     _is_async_storage_response,
     _is_background_response,
     _make_special_middleware_sentinel,
+    _media_type_content_type,
     _merge_special_response_headers,
     _to_str_header_pairs,
     get_worker_executor,
@@ -1052,7 +1053,7 @@ def _annotation_admits_type(annotation: Any, target_cls: type) -> bool:
 
 
 def _with_route_content_type(spec: HandlerSpec, route: Route) -> HandlerSpec:
-    """Attach the route's response content types, decided once from ``media_type`` or the return annotation.
+    """Attach the route's content types and body encoder, decided once from ``media_type`` or the return annotation.
 
     The rules follow Litestar 2.x: an explicit ``media_type`` wins; otherwise a ``str``, ``bytes``, or
     ``AnyStr`` annotation selects ``text/plain`` and any other annotation except a ``Response`` selects
@@ -1062,8 +1063,7 @@ def _with_route_content_type(spec: HandlerSpec, route: Route) -> HandlerSpec:
     """
     annotation: Any = inspect.Signature.empty
     if route.media_type is not None:
-        media_type = route.media_type
-        content_type = _build_response_content_type(_with_charset(media_type), _with_charset(media_type))
+        content_type = _media_type_content_type(route.media_type)
     else:
         try:
             annotation = get_type_hints(route.handler, include_extras=True).get("return", inspect.Signature.empty)
@@ -1072,11 +1072,11 @@ def _with_route_content_type(spec: HandlerSpec, route: Route) -> HandlerSpec:
         if annotation is inspect.Signature.empty or _annotation_is_subclass(annotation, Response):
             return spec
         if annotation is AnyStr or _annotation_is_subclass(annotation, (str, bytes)):
-            content_type = _build_response_content_type(_TEXT_MEDIA_TYPE)
+            content_type = _media_type_content_type(_TEXT_MEDIA_TYPE)
         else:
             content_type = _build_response_content_type(_JSON_MEDIA_TYPE)
     if not spec.is_async or not (
-        content_type.json is not None
+        content_type.encode is not None
         or annotation is inspect.Signature.empty
         or any(_annotation_admits_type(annotation, cls) for cls in (str, *_RAW_BUFFER_TYPES))
     ):
@@ -1092,11 +1092,6 @@ def _with_route_content_type(spec: HandlerSpec, route: Route) -> HandlerSpec:
         return _apply_async(base_invoker(request), request.request_id)
 
     return msgspec.structs.replace(spec, invoker=_invoke_with_content_type, content_type=content_type)
-
-
-def _with_charset(media_type: str) -> str:
-    """Append the UTF-8 charset Litestar adds to every ``text/*`` content type."""
-    return f"{media_type}; charset=utf-8" if media_type.startswith("text/") else media_type
 
 
 def _annotation_is_subclass(annotation: Any, target: type | tuple[type, ...]) -> bool:

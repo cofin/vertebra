@@ -395,7 +395,7 @@ app = Vertebra(
 )
 ```
 
-The return annotation picks the default response `content-type`, as in Litestar 2.x: `-> str` and `-> bytes` send `text/plain; charset=utf-8`, and every other annotation except `Response` sends `application/json`, including `Literal[...]`, whose raw string is the body. Pass `media_type=` to set the header without changing the body (`text/*` types gain `; charset=utf-8`). A `content-type` from tuple headers or a returned `Response` always wins, and unannotated handlers send none.
+The return annotation picks the default response `content-type`, as in Litestar 2.x: `-> str` and `-> bytes` send `text/plain; charset=utf-8`, and every other annotation except `Response` sends `application/json`, including `Literal[...]`, whose raw string is the body. Pass `media_type=` to set the header and the body encoding (`text/*` types gain `; charset=utf-8`). Strings are sent UTF-8 encoded and bytes unchanged under any media type. Other results are encoded as JSON for `application/json` and `+json` types and as MessagePack for `application/x-msgpack`; under a `text/*` type an empty or falsy result sends an empty body. Any other result, such as a dict under `text/html`, is a configuration error that answers 500. A `content-type` from tuple headers or a returned `Response` always wins, and unannotated handlers send none.
 
 ```python
 from vertebra import get

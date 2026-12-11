@@ -304,7 +304,9 @@ def dispatch_batch(
                             on_complete=direct_complete,
                         )
                     else:
-                        append_raw((req_id, status, encode_json_bytes(raw), content_type.json_header))
+                        encode = content_type.encode
+                        body = encode_json_bytes(raw) if encode is None else encode(raw, effective_ctx.type_encoders)
+                        append_raw((req_id, status, body, content_type.encoded_header))
                 except Exception as exc:
                     _submit_exception(exc, request, effective_ctx, active_submit, scheduler)
         else:

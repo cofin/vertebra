@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 import litestar
+import msgspec
 import pytest
 from litestar.enums import MediaType
 from litestar.testing import TestClient
@@ -84,6 +85,54 @@ def test_default_content_type_matches_litestar(
     assert actual.content == expected.content
 
 
+_ENCODING_CASES = [
+    pytest.param({"a": 1}, dict[str, int], MediaType.TEXT, 500, id="dict-text"),
+    pytest.param({"a": 1}, dict[str, int], MediaType.HTML, 500, id="dict-html"),
+    pytest.param({"a": 1}, dict[str, int], "application/xml", 500, id="dict-unsupported"),
+    pytest.param({"a": 1}, str, None, 500, id="dict-under-str-annotation"),
+    pytest.param({"a": 1}, dict[str, int], "application/vnd.api+json", 200, id="dict-vendor-json"),
+    pytest.param({"a": 1}, dict[str, int], MediaType.MESSAGEPACK, 200, id="dict-msgpack"),
+    pytest.param("", str, MediaType.TEXT, 200, id="empty-str-text"),
+    pytest.param({}, dict[str, int], MediaType.TEXT, 200, id="empty-dict-text"),
+    pytest.param(None, None, MediaType.TEXT, 200, id="none-text"),
+    pytest.param(b"\x00\x01", bytes, "application/octet-stream", 200, id="bytes-octet-stream"),
+    pytest.param(b"\x00\x01", bytes, MediaType.MESSAGEPACK, 200, id="bytes-msgpack"),
+    pytest.param(b"<p>", bytes, MediaType.HTML, 200, id="bytes-html"),
+]
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(("value", "annotation", "media_type", "status_code"), _ENCODING_CASES)
+def test_body_encoding_by_media_type_matches_litestar(
+    value: Any,
+    annotation: Any,
+    media_type: str | None,
+    status_code: int,
+    is_async: bool,
+) -> None:
+    """The route media type selects the body encoding, and unsupported results answer 500, as in Litestar.
+
+    Litestar labels its JSON error body with the route media type; Vertebra labels it ``application/json``,
+    so error responses compare status and body only.
+    """
+    litestar_handler = litestar.get("/", media_type=media_type, sync_to_thread=None if is_async else False)(
+        _handler(value, annotation, is_async=is_async)
+    )
+    vertebra_handler = vertebra.get("/", media_type=media_type)(_handler(value, annotation, is_async=is_async))
+
+    with TestClient(app=litestar.Litestar([litestar_handler])) as client:
+        expected = client.get("/")
+    with SyncTestClient(vertebra.Vertebra(route_handlers=[vertebra_handler])) as client:
+        actual = client.get("/")
+
+    assert actual.status_code == expected.status_code == status_code
+    assert actual.content == expected.content
+    if status_code == 200:
+        assert actual.headers.get("content-type") == expected.headers.get("content-type")
+    if media_type == MediaType.MESSAGEPACK and not isinstance(value, bytes):
+        assert msgspec.msgpack.decode(actual.content) == value
+
+
 @pytest.mark.parametrize(
     ("value", "annotation", "expected_type"),
     [
@@ -145,6 +194,17 @@ def test_handler_without_annotation_or_with_own_header_keeps_its_content_type(
             b"\x0ccontent-type\x18\x00application/vnd.api+json",
             b'{"a":1}',
             id="explicit-json-vendor",
+        ),
+        pytest.param(
+            {"a": 1},
+            dict[str, int],
+            "application/x-msgpack",
+            b"\x0ccontent-type\x15\x00application/x-msgpack",
+            b"\x81\xa1a\x01",
+            id="explicit-msgpack",
+        ),
+        pytest.param(
+            {}, dict[str, int], "text/plain", b"\x0ccontent-type\x19\x00text/plain; charset=utf-8", b"", id="empty-text"
         ),
         pytest.param(b"hi", None, None, None, b"hi", id="unannotated"),
     ],
@@ -230,3 +290,40 @@ def test_worker_async_dispatch_returns_route_content_type(
     assert response.request_id == 12
     assert [(k.decode(), v.decode()) for k, v in response.headers] == [("content-type", expected_type)]
     assert bytes(response.body) == (value if isinstance(value, bytes) else value.encode())
+
+
+@pytest.mark.parametrize("media_type", ["text/plain", "text/html", "application/xml"])
+@pytest.mark.parametrize("via_worker", [False, True], ids=["dispatch-batch", "worker-native-batch"])
+def test_worker_sync_dispatch_answers_500_for_unsupported_media_type(
+    monkeypatch: pytest.MonkeyPatch,
+    via_worker: bool,
+    media_type: str,
+) -> None:
+    """A result the route media type cannot encode becomes a 500 on the batched raw submit path."""
+    raw_items: list[tuple[Any, ...]] = []
+    responses: list[Any] = []
+    for module in (_dispatch, worker_mod):
+        monkeypatch.setattr(module, "submit_batch_raw", raw_items.extend)
+        monkeypatch.setattr(module, "submit_response", responses.append)
+
+    @vertebra.get("/", media_type=media_type)
+    def handler() -> dict[str, int]:
+        return {"a": 1}
+
+    app = vertebra.Vertebra(route_handlers=[handler])
+    worker = Worker(app)
+    compiled = compile_handler_table(app._handlers, exception_context=worker._exception_context)
+    hid = next(iter(compiled))
+    request = Request.from_parts("GET", "/", request_id=13, handler_id=hid, app=app)
+
+    if via_worker:
+        loop_pool = EventLoopPool(size=1, inline_single_loop=True)
+        try:
+            worker._process_native_batch([request], compiled, True, None, loop_pool, True)
+        finally:
+            loop_pool.stop()
+    else:
+        dispatch_batch(partition_batch([request], compiled, ()), ())
+
+    assert raw_items == []
+    assert [(response.request_id, response.status) for response in responses] == [(13, 500)]
