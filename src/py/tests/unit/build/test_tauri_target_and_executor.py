@@ -348,16 +348,17 @@ def test_resolve_tauri_target_resolves_public_dir_frontend_first_with_project_fa
     plan = resolve_tauri_target(tmp_path)
 
     assert plan.public_dir == (tmp_path / expected).resolve()
+    assert TauriConfig().resolve_public_dir(tmp_path.resolve(), BuildConfig.load(tmp_path)) is None
 
 
 @pytest.mark.parametrize(
     ("public_dir", "match"),
     [
-        (".", None),
+        (".", "must name a file path"),
         ("src/js", "dedicated directory outside frontend sources"),
         ("src", "dedicated directory outside frontend sources"),
-        ("assets/../desktop", None),
-        ("../outside", None),
+        ("assets/../desktop", "must not escape the project"),
+        ("../outside", "must not escape the project"),
         ("linked/desktop", "symbolic link"),
         ("src/py", "overlaps protected directory"),
         (".git", "overlaps protected directory"),
@@ -369,11 +370,10 @@ def test_resolve_tauri_target_resolves_public_dir_frontend_first_with_project_fa
 def test_resolve_tauri_target_rejects_public_dir_naming_roots_or_escaping(
     tmp_path: Path,
     public_dir: str,
-    match: str | None,
+    match: str,
 ) -> None:
     """The Tauri public_dir rejects roots, frontend sources, protected project directories, escapes, and symlinks."""
     _write_polyglot_tauri_project(tmp_path, public_dir)
-    (tmp_path / "src" / "js" / "src" / "nested").mkdir()
     (tmp_path / "assets").mkdir()
     (tmp_path / "desktop").mkdir()
     real = tmp_path / "real"
@@ -394,7 +394,6 @@ def test_resolve_public_dir_rejects_project_ancestor_of_frontend_root(tmp_path: 
 
     with pytest.raises(ValueError, match="'src' must name a dedicated directory"):
         TauriConfig(public_dir="src").resolve_public_dir(tmp_path.resolve(), config)
-    assert TauriConfig().resolve_public_dir(tmp_path.resolve(), config) is None
 
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static SPA export uses Bun's browser bundler")
