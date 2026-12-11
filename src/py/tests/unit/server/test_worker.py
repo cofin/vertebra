@@ -4,6 +4,7 @@ import asyncio
 import gc
 import os
 import runpy
+import signal
 import struct
 import sys
 import threading
@@ -1266,3 +1267,33 @@ def test_worker_threads_sharing_one_app_start_and_stop_it_once(monkeypatch: pyte
             future.result(timeout=10.0)
 
     assert events == ["startup", "shutdown"]
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_worker_main_drains_and_runs_shutdown_hooks_on_signal(monkeypatch: pytest.MonkeyPatch, signum: int) -> None:
+    """A shared-memory worker process stops on ``SIGTERM`` or ``SIGINT``, runs shutdown hooks, and restores handlers."""
+    events: list[str] = []
+    app = Vertebra()
+    app.on_startup(lambda: events.append("startup"))
+    app.on_shutdown(lambda: events.append("shutdown"))
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        if "serving" not in events:
+            events.append("serving")
+            os.kill(os.getpid(), signum)
+        return []
+
+    monkeypatch.setattr(worker_module, "import_app", lambda _app_path: app)
+    monkeypatch.setattr(server_worker_module, "init_transport", lambda **_kwargs: None)
+    monkeypatch.setattr(server_worker_module, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(server_worker_module, "get_batch", fake_get_batch)
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "0")
+    monkeypatch.delenv("VERTEBRA_SERVER_ACTIVE")
+    monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
+    monkeypatch.setenv("VERTEBRA_APP", "fake.module:app")
+    previous_handler = signal.getsignal(signum)
+
+    worker_module.main()
+
+    assert events == ["startup", "serving", "shutdown"]
+    assert signal.getsignal(signum) is previous_handler

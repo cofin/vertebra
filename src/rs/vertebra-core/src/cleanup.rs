@@ -188,6 +188,7 @@ mod signal_hook {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     static INSTALLED: AtomicBool = AtomicBool::new(false);
+    static DEFERRED: AtomicBool = AtomicBool::new(false);
     static mut PREV_SIGINT: MaybeUninit<libc::sigaction> = MaybeUninit::uninit();
     static mut PREV_SIGTERM: MaybeUninit<libc::sigaction> = MaybeUninit::uninit();
 
@@ -196,6 +197,9 @@ mod signal_hook {
         info: *mut libc::siginfo_t,
         ucontext: *mut libc::c_void,
     ) {
+        if DEFERRED.load(Ordering::Acquire) {
+            return;
+        }
         super::cleanup_all();
 
         let prev = match sig {
@@ -282,6 +286,10 @@ mod signal_hook {
         }
         Ok(())
     }
+
+    pub fn defer() {
+        DEFERRED.store(true, Ordering::Release);
+    }
 }
 
 /// Install async-signal-safe `SIGINT` and `SIGTERM` handlers that invoke [`cleanup_all`].
@@ -294,6 +302,17 @@ pub fn install_signal_cleanup() -> std::io::Result<()> {
     {
         Ok(())
     }
+}
+
+/// Hand `SIGINT` and `SIGTERM` to a graceful shutdown that drops owned segments itself.
+///
+/// Call this once a handler registered after [`install_signal_cleanup`] owns shutdown, such as
+/// Tokio signal streams, which chain to the earlier handler. From then on the cleanup handler
+/// returns without unlinking segments or re-raising the signal, so the process keeps running
+/// until the graceful shutdown finishes.
+pub fn defer_signal_cleanup() {
+    #[cfg(unix)]
+    signal_hook::defer();
 }
 
 /// Reap shared-memory segments matching `prefixes` whose owner PID is dead.

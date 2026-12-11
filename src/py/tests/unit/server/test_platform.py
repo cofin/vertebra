@@ -37,7 +37,7 @@ from vertebra.server.platform import (
     ZPagesRegistry,
 )
 from vertebra.server.worker import Worker, run_worker
-from vertebra.supervisor._supervisor import EmbeddedPythonRuntime, find_server_binary
+from vertebra.supervisor._supervisor import EmbeddedPythonRuntime, _wait_or_force_stop, find_server_binary
 from vertebra.telemetry import EventLoopMetricSample, EventLoopRecorder
 from vertebra.utils.serializers import decode_json
 
@@ -946,3 +946,36 @@ def test_zpages_handler_id_distinct_from_mount_mask() -> None:
     """Verify _ZPAGES_HANDLER_ID matches Rust ZPAGES_HANDLER_ID and never collides with mount masks."""
     assert _ZPAGES_HANDLER_ID == 0xFFFE_0000_0000_0001
     assert (_ZPAGES_HANDLER_ID & _MOUNT_HANDLER_MASK) != _MOUNT_HANDLER_MASK
+
+
+_DRAINING_SERVER = """\
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGINT, {on_sigint})
+print("ready", flush=True)
+time.sleep({lifetime})
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signal escalation")
+@pytest.mark.parametrize(
+    ("on_sigint", "lifetime", "expected"),
+    [
+        ("lambda *_: sys.exit(130)", 0, 0),
+        ("lambda *_: sys.exit(130)", 30, 130),
+        ("signal.SIG_IGN", 30, -signal.SIGKILL),
+    ],
+    ids=["drains-in-time", "exits-on-sigint", "killed"],
+)
+def test_wait_or_force_stop_escalates_from_sigint_to_sigkill(on_sigint: str, lifetime: int, expected: int) -> None:
+    """A server still draining after the timeout gets ``SIGINT`` and then ``SIGKILL``, never another ``SIGTERM``."""
+    source = _DRAINING_SERVER.format(on_sigint=on_sigint, lifetime=lifetime)
+    proc = subprocess.Popen([sys.executable, "-c", source], stdout=subprocess.PIPE)
+    assert proc.stdout is not None
+    assert proc.stdout.readline() == b"ready\n"
+
+    assert _wait_or_force_stop(proc, 0.5, force_timeout_s=0.5) == expected
+    proc.stdout.close()

@@ -618,18 +618,35 @@ fn spawn_python_workers(
     })
 }
 
+/// Wait for `SIGINT` or `SIGTERM`, then let a second `SIGINT` exit without draining.
+///
+/// Once both signal streams are registered, the shared-memory cleanup handler defers to this
+/// graceful shutdown, so the first signal drains workers and runs app shutdown hooks instead
+/// of killing the process. Repeated `SIGTERM`s are ignored: process managers send them to the
+/// whole process group and escalate with `SIGKILL`.
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut sigterm) => {
+        match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(mut sigterm), Ok(mut sigint)) => {
+                vertebra_core::cleanup::defer_signal_cleanup();
                 tokio::select! {
-                    _ = signal::ctrl_c() => info!("ctrl-c received"),
+                    _ = sigint.recv() => info!("ctrl-c received"),
                     _ = sigterm.recv() => info!("SIGTERM received"),
                 }
+                tokio::spawn(async move {
+                    if sigint.recv().await.is_some() {
+                        error!("second ctrl-c received, exiting without draining");
+                        vertebra_core::cleanup::cleanup_all();
+                        std::process::exit(130);
+                    }
+                });
             }
-            Err(_) => {
+            _ => {
                 let _ = signal::ctrl_c().await;
                 info!("ctrl-c received");
             }
