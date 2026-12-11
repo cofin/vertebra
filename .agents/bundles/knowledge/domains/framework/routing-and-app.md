@@ -53,6 +53,12 @@ sources:
   - id: src-framework-static-py
     resource: repo:src/py/vertebra/framework/static.py
     title: "Native StaticFilesConfig, StaticFilesPlugin, SPAConfig, and SPAPlugin with Rust offload and fallback middleware (src/py/vertebra/framework/static.py)"
+  - id: src-build-assets-py
+    resource: repo:src/py/vertebra/build/_assets.py::is_protected_build_metadata_path
+    title: "Shared Python protected build metadata, traversal, and Windows device-name check"
+  - id: src-http-assets-rs
+    resource: repo:src/rs/vertebra-http/src/assets.rs::is_windows_reserved_device_name
+    title: "Rust Windows reserved device-name rule for static asset paths"
   - id: src-framework-di-init-py
     resource: repo:src/py/vertebra/framework/di/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/di/__init__.py)"
@@ -136,9 +142,9 @@ sources:
 
 - **Offload emission**: `Vertebra.build_offload_plan()` emits `AppConfig.static_mounts` as `StaticMountOffloadSpec` entries carrying `exclude_prefixes`, `precompressed`, `immutable_max_age`, and `default_max_age` to Rust static serving.
 - **Disk SPA versus dynamic SPA**: When `manifest is None` and `index_file == "index.html"`, `SPAPlugin` operates in disk SPA mode (`html_mode=True`, zero Python routes registered, unmatched HTML navigation requests fall back to `index.html` after route lookup). When `manifest` is configured or `index_file != "index.html"`, `SPAConfig.to_offload_spec()` sets `html_mode=False`, appends the mounted `index_file` path to `exclude_prefixes` when `manifest` is set so Rust never serves a raw disk `index_file`, and `SPAPlugin` schedules an `on_app_ready` callback to register internal (`include_in_schema=False`) `GET` and `HEAD` mount/catch-all routes after user routes.
-- **Protected path blocking**: `is_protected_build_metadata_path` in `vertebra/build/_assets.py` and Rust `is_protected_build_metadata` in `vertebra-http/src/assets.rs` apply the same rules. They block the protected metadata names (`manifest.json`, `.vite/manifest.json`, `ssr-manifest.json`, `.vite/ssr-manifest.json`, `hot`, `.vertebra/importmap.json`, `.litestar.json`, `tauri.conf.json`) at any depth and with any stacked `.zst`/`.br`/`.gz` suffix, any `.vertebra` segment, empty, `.`, `..`, or `:`-bearing segments, backslashes, NUL bytes, drive letters, and Windows reserved device names. A segment is a device name when its part before the first `.`, with trailing spaces removed, is `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, or `COM`/`LPT` followed by one of `1`-`9`, `¹`, `²`, or `³` (case-insensitive), so `nul.txt`, `com1.js`, and `COM¹.js` are blocked while `COM0`, `COM10`, `COM⁴`, and `CONSOLE` are not. The Litestar Vite route guard calls the same helper.
+- **Protected path blocking**: `is_protected_build_metadata_path` in `vertebra/build/_assets.py`[^src-build-assets-py] and Rust `is_protected_build_metadata` in `vertebra-http/src/assets.rs`[^src-http-assets-rs] apply the same rules. They block the protected metadata names (`manifest.json`, `.vite/manifest.json`, `ssr-manifest.json`, `.vite/ssr-manifest.json`, `hot`, `.vertebra/importmap.json`, `.litestar.json`, `tauri.conf.json`) at any depth and with any stacked `.zst`/`.br`/`.gz` suffix, any `.vertebra` segment, empty, `.`, `..`, or `:`-bearing segments, backslashes, NUL bytes, drive letters, and Windows reserved device names. A segment is a device name when its part before the first `.`, with trailing spaces removed, is `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, or `COM`/`LPT` followed by one of `1`-`9`, `¹`, `²`, or `³` (case-insensitive), so `nul.txt`, `com1.js`, and `COM¹.js` are blocked while `COM0`, `COM10`, `COM⁴`, and `CONSOLE` are not. The Litestar Vite route guard calls the same helper.
 - **Fallback 404s**: `_StaticFilesMiddleware`, `_SPAMiddleware`, and the dynamic shell route raise `NotFoundException` for blocked paths, protected metadata, a blocked disk index, and a file that disappears between resolve and read. `static.py` builds no 404 response itself, so a blocked path returns the same body as an unmatched route, or `application/problem+json` under `ProblemDetailsPlugin(ProblemDetailsConfig(enable_for_all_http_exceptions=True))`. Both middlewares return `call_next(request)` first when `is_rust_offload_active()` is true.
-- **Content types**: `_mime_type_for` returns `_MIME_TYPES.get(path.suffix.lower(), "application/octet-stream")` and never consults the host `mimetypes` database. Sidecar negotiation keeps the logical path's type, so `app.js` served from `app.js.br` is `application/javascript` with `Content-Encoding: br`, while a direct request for `app.js.br` is `application/octet-stream` with no `Content-Encoding`. Rust `mime_for_path` lowercases the extension into a 16-byte stack buffer and matches the same table.
+- **Content types**: `_mime_type_for` returns `_MIME_TYPES.get(path.suffix.lower(), "application/octet-stream")`. Sidecar negotiation keeps the logical path's type, so `app.js` served from `app.js.br` is `application/javascript` with `Content-Encoding: br`, while a direct request for `app.js.br` is `application/octet-stream` with no `Content-Encoding`. Rust `mime_for_path` matches the same table.
 
 ### Static Extension Table
 
@@ -193,6 +199,8 @@ Python `_MIME_TYPES` and Rust `mime_for_path` carry this table. Unlisted extensi
 [^src-framework-exceptions-py]: `src/py/vertebra/framework/_exceptions.py` — HTTP and WebSocket exception hierarchy, handler lookup, and error response builders (src/py/vertebra/framework/_exceptions.py).
 [^src-framework-problem-details-py]: `src/py/vertebra/framework/problem_details.py` — RFC 9457 Problem Details exception, configuration, and InitPlugin (src/py/vertebra/framework/problem_details.py).
 [^src-framework-static-py]: `src/py/vertebra/framework/static.py` — Native `StaticFilesConfig`, `StaticFilesPlugin`, `SPAConfig`, and `SPAPlugin` with Rust offload and fallback middleware.
+[^src-build-assets-py]: `src/py/vertebra/build/_assets.py::is_protected_build_metadata_path` — Shared Python protected build metadata, traversal, and Windows device-name check.
+[^src-http-assets-rs]: `src/rs/vertebra-http/src/assets.rs::is_windows_reserved_device_name` — Rust Windows reserved device-name rule for static asset paths.
 [^src-framework-di-init-py]: `src/py/vertebra/framework/di/__init__.py` — Python implementation module (src/py/vertebra/framework/di/__init__.py).
 [^src-framework-params-init-py]: `src/py/vertebra/framework/params/__init__.py` — Python implementation module (src/py/vertebra/framework/params/__init__.py).
 [^src-framework-welcome-py]: `src/py/vertebra/framework/_welcome.py` — Python implementation module (src/py/vertebra/framework/_welcome.py).
