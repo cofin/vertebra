@@ -1291,3 +1291,95 @@ async def test_unencodable_in_place_edit_withholds_only_its_own_frame(caplog: py
     assert reply == []
     assert published == []
     assert "'ledger'" in caplog.text
+
+
+async def _broadcast_titles(room: LiveStateRoom, state: SecretDocState, count: int) -> list[bytes]:
+    frames: list[bytes] = []
+    for index in range(count):
+        state.title = f"t{index}"
+        frames.extend(await room.broadcast_pending())
+    return frames
+
+
+@pytest.mark.anyio
+async def test_history_keeps_only_the_newest_frames_within_max_history_size() -> None:
+    """Verify frames beyond max_history_size drop out oldest first while the sequence keeps counting."""
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom("doc:bounded", state, max_history_size=3)
+
+    frames = await _broadcast_titles(room, state, 5)
+
+    assert room.published_frames == frames[-3:]
+    assert room.history_sequence == 5
+    assert room.max_history_size == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("principal", "expected_titles"),
+    [
+        (None, ["t3", "t4"]),
+        (_ADMIN, ["t3", "t4"]),
+        (Principal(subject="mem", roles=frozenset({"member"})), ["member:t3", "member:t4"]),
+    ],
+    ids=["unprojected", "projected-identity", "projected-redacted"],
+)
+async def test_replay_since_returns_only_the_missing_frames_inside_the_window(
+    principal: Principal | None,
+    expected_titles: list[str],
+) -> None:
+    """Verify a resume inside the retained window replays exactly the missed frames, projected for the viewer."""
+
+    def tag_members(frame: StateDeltaFrame, viewer: Principal | None) -> StateDeltaFrame | None:
+        if viewer is not None and "member" in viewer.roles:
+            return _with_value(frame, f"member:{frame.value}")
+        return frame
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    projectors: dict[str, Any] = {} if principal is None else {"project_delta": tag_members}
+    room = LiveStateRoom("doc:resume", state, max_history_size=3, viewer_key=_role_viewer_key, **projectors)
+    frames = await _broadcast_titles(room, state, 5)
+
+    replayed = room.replay_since(3, principal=principal)
+
+    assert [StateDeltaFrame.decode(raw).value for raw in replayed] == expected_titles
+    if principal is not None and "member" not in principal.roles:
+        assert replayed == frames[-2:]
+    assert room.replay_since(room.history_sequence, principal=principal) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("last_sequence", [0, 1, 99], ids=["from-start", "older-than-window", "ahead-of-room"])
+async def test_replay_since_outside_the_window_returns_a_projected_snapshot(last_sequence: int) -> None:
+    """Verify a resume older than the retained window, or ahead of the room, gets a projected snapshot, never a gap."""
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom(
+        "doc:resume",
+        state,
+        max_history_size=3,
+        project_snapshot=_project_doc_snapshot,
+        viewer_key=_role_viewer_key,
+    )
+    await _broadcast_titles(room, state, 5)
+
+    replayed = room.replay_since(last_sequence, principal=Principal(subject="mem", roles=frozenset({"member"})))
+
+    (raw,) = replayed
+    snapshot = StateDeltaFrame.decode(raw)
+    assert snapshot.opcode == StateOpcode.SYNC_RESPONSE
+    assert snapshot.value == {"title": "t4", "secret_note": "***"}
+
+
+@pytest.mark.anyio
+async def test_default_max_history_size_bounds_history() -> None:
+    """Verify a room built without max_history_size still bounds its history and falls back to a snapshot."""
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom("doc:default", state)
+    bound = room.max_history_size
+
+    frames = await _broadcast_titles(room, state, bound + 2)
+
+    assert room.published_frames == frames[-bound:]
+    assert room.history_sequence == bound + 2
+    assert room.replay_since(1) == [state.encode_sync_response()]
+    assert room.replay_since(2) == frames[2:]

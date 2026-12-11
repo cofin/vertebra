@@ -8,6 +8,7 @@ import inspect
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -459,6 +460,7 @@ class LiveStateRoom:
         "_project_delta",
         "_project_snapshot",
         "_publish_fn",
+        "_sequence",
         "_viewer_key",
         "_viewer_lock",
         "_viewers",
@@ -475,12 +477,24 @@ class LiveStateRoom:
         project_snapshot: SnapshotProjector | None = None,
         project_delta: DeltaProjector | None = None,
         viewer_key: ViewerKeyFn | None = None,
+        max_history_size: int = 1024,
     ) -> None:
-        """Initialize live state room for channel and backing state instance."""
+        """Initialize live state room for channel and backing state instance.
+
+        Args:
+            channel: Pub/sub channel the room broadcasts on.
+            state: Backing ``LiveState`` instance.
+            publish_fn: Optional async callback that publishes encoded frames to a channel.
+            project_snapshot: Optional per-viewer snapshot projector.
+            project_delta: Optional per-viewer delta projector.
+            viewer_key: Optional function grouping principals into visibility groups.
+            max_history_size: Maximum number of recent canonical frames kept for ``replay_since``.
+        """
         self.channel = channel
         self.state = state
         self._publish_fn = publish_fn
-        self._history: list[bytes] = []
+        self._history: deque[bytes] = deque(maxlen=max_history_size)
+        self._sequence = 0
         self._project_snapshot = project_snapshot
         self._project_delta = project_delta
         self._viewer_key = viewer_key
@@ -511,8 +525,18 @@ class LiveStateRoom:
 
     @property
     def published_frames(self) -> list[bytes]:
-        """Shallow copy of encoded MessagePack delta frames broadcast to the room."""
+        """Retained canonical MessagePack delta frames, oldest first, at most ``max_history_size``."""
         return list(self._history)
+
+    @property
+    def history_sequence(self) -> int:
+        """Sequence number of the latest canonical frame, counting every frame the room has recorded."""
+        return self._sequence
+
+    @property
+    def max_history_size(self) -> int:
+        """Maximum number of canonical frames retained for ``replay_since``."""
+        return self._history.maxlen or 0
 
     def resolve_viewer_key(self, principal: Principal | None = None) -> str:
         """Resolve and validate the visibility-group key for a viewer principal.
@@ -598,6 +622,34 @@ class LiveStateRoom:
             state_id=self.state.state_id,
             value=projected,
         ).encode()
+
+    def replay_since(self, last_sequence: int, principal: Principal | None = None) -> list[bytes]:
+        """Return the frames a viewer missed after ``last_sequence``, projected for ``principal``.
+
+        A resume older than the retained window, or ahead of ``history_sequence``, gets one
+        ``SYNC_RESPONSE`` snapshot instead, so the viewer never skips a frame.
+
+        Args:
+            last_sequence: ``history_sequence`` value the viewer last applied.
+            principal: Viewer principal used for projection.
+
+        Returns:
+            The missed frames in order, or a single projected snapshot frame.
+        """
+        missing = self._sequence - last_sequence
+        if missing < 0 or missing > len(self._history):
+            return [self.encode_sync_response(principal=principal)]
+        if missing == 0:
+            return []
+        frames = list(self._history)[-missing:]
+        if not self.is_projected:
+            return frames
+        replayed: list[bytes] = []
+        for raw in frames:
+            encoded = self._encode_for_caller(StateDeltaFrame.decode(raw), raw, principal)
+            if encoded is not None:
+                replayed.append(encoded)
+        return replayed
 
     def project_frame(
         self,
@@ -721,12 +773,14 @@ class LiveStateRoom:
             frames = self.state.drain_encoded_deltas()
             for payload in frames:
                 self._history.append(payload)
+                self._sequence += 1
                 if effective_publish_fn is not None:
                     await effective_publish_fn(self.channel, payload)
             return frames
         pairs = [(frame, frame.encode()) for frame in self.state.drain_deltas()]
         canonical = [payload for _, payload in pairs]
         self._history.extend(canonical)
+        self._sequence += len(canonical)
         if pairs and effective_publish_fn is not None:
             await self._publish_projected_frames(pairs, effective_publish_fn, raise_projection_errors=True)
         return canonical
@@ -759,6 +813,7 @@ class LiveStateRoom:
                 return outbound
             pairs = [(delta, delta.encode()) for delta in self.state.drain_deltas()]
             self._history.extend(payload for _, payload in pairs)
+            self._sequence += len(pairs)
             if pairs and effective_publish_fn is not None:
                 await self._publish_projected_frames(pairs, effective_publish_fn, raise_projection_errors=False)
             caller_outbound: list[bytes] = []
@@ -771,6 +826,7 @@ class LiveStateRoom:
         if self.state.apply_delta(frame):
             encoded = frame.encode()
             self._history.append(encoded)
+            self._sequence += 1
             if not self.is_projected:
                 if effective_publish_fn is not None:
                     await effective_publish_fn(self.channel, encoded)
