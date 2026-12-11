@@ -473,6 +473,11 @@ jobs:
           cache-python: ${{ matrix.python-version == '3.14t' || matrix.python-version == '3.15t' }}
           prune-cache: ${{ matrix.python-version != '3.14t' && matrix.python-version != '3.15t' }}
           save-cache: false
+      - name: Set up Node.js for generated-project tests
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
       - name: Download prebuilt wheels and TS bundle
         uses: actions/download-artifact@v8
         with:
