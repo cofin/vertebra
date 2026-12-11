@@ -49,6 +49,11 @@ connect();
 """
 _JAVASCRIPT = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
 _HEAD_CLOSE_RE = re.compile(r"</head\s*>", re.IGNORECASE)
+_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_SCRIPT_SRC_RE = re.compile(
+    r"<script\b[^>]*?(?<![\w:-])src\s*=\s*([\"'])(.*?)\1[^>]*>\s*</script\s*>",
+    re.IGNORECASE,
+)
 _CROSS_DEVICE_ERRNOS = frozenset({errno.EXDEV, errno.EBUSY})
 _BUN_DRIVER = r"""
 import { dirname, relative, resolve } from "node:path";
@@ -195,8 +200,14 @@ def export_static_spa(
             msg = f"Configured html_template does not exist: {config.html_template}"
             raise ValueError(msg)
         template_html = template_path.read_text(encoding="utf-8")
-        if _HEAD_CLOSE_RE.search(template_html) is None:
+        if _head_close_match(template_html) is None:
             raise ValueError("HTML template must contain a closing </head> tag")
+        template_html = _strip_entry_scripts(
+            template_html,
+            template_dir=template_path.parent,
+            frontend_root=frontend_root,
+            entry_source=source,
+        )
     protected_paths = [
         source,
         *(sw_path for _, sw_path in sw_entries),
@@ -299,7 +310,7 @@ def export_static_spa(
             root_id=config.root_id,
             template_html=template_html,
         )
-        _copy_public(resolved_public, stage)
+        _copy_public(resolved_public, stage, exclude=template_path)
         if config.precompress and not development:
             _precompress(stage)
         owner = stage / _OWNERSHIP_FILE
@@ -690,7 +701,8 @@ def _manifest(stage: Path, metadata: Mapping[str, Any]) -> AssetManifest:
     return AssetManifest(entries=entries)
 
 
-def _copy_public(public: Path, stage: Path) -> None:
+def _copy_public(public: Path, stage: Path, *, exclude: Path | None = None) -> None:
+    """Copy public files into *stage*, skipping the resolved *exclude* file."""
     if public.is_symlink():
         raise ValueError("The static public directory cannot be a symlink")
     if not public.is_dir():
@@ -703,6 +715,8 @@ def _copy_public(public: Path, stage: Path) -> None:
         if file.is_dir():
             output.mkdir(exist_ok=True)
         elif file.is_file():
+            if exclude is not None and file.resolve() == exclude:
+                continue
             if relative.as_posix() in _RESERVED or output.exists():
                 raise ValueError(f"Static public file collides with a generated output: {relative.as_posix()}")
             shutil.copyfile(file, output)
@@ -734,6 +748,65 @@ def _precompress(stage: Path) -> list[str]:
 def _integrity(file: Path) -> str:
     digest = hashlib.sha384(file.read_bytes()).digest()
     return "sha384-" + base64.b64encode(digest).decode("ascii")
+
+
+def _comment_spans(template_html: str) -> list[tuple[int, int]]:
+    return [match.span() for match in _COMMENT_RE.finditer(template_html)]
+
+
+def _in_spans(position: int, spans: Sequence[tuple[int, int]]) -> bool:
+    return any(start <= position < end for start, end in spans)
+
+
+def _head_close_match(template_html: str) -> re.Match[str] | None:
+    """Return the first ``</head>`` match outside HTML comments.
+
+    Args:
+        template_html: Raw template markup.
+
+    Returns:
+        The match for the injection point, or ``None`` when every ``</head>`` sits inside a comment.
+    """
+    spans = _comment_spans(template_html)
+    return next(
+        (match for match in _HEAD_CLOSE_RE.finditer(template_html) if not _in_spans(match.start(), spans)),
+        None,
+    )
+
+
+def _strip_entry_scripts(
+    template_html: str,
+    *,
+    template_dir: Path,
+    frontend_root: Path,
+    entry_source: Path,
+) -> str:
+    """Remove template script elements that load the selected entry source.
+
+    Args:
+        template_html: Raw template markup.
+        template_dir: Directory containing the template file.
+        frontend_root: Resolved frontend root, used for ``src`` values that start with ``/``.
+        entry_source: Resolved path of the browser entry being built.
+
+    Returns:
+        The markup without matching ``<script>`` elements. Everything else is unchanged.
+    """
+    spans = _comment_spans(template_html)
+
+    def replace(match: re.Match[str]) -> str:
+        if _in_spans(match.start(), spans):
+            return match[0]
+        raw = match[2]
+        if ":" in raw.split("/", 1)[0] or raw.startswith("//") or "?" in raw or "#" in raw:
+            return match[0]
+        decoded = unquote(raw)
+        if _has_control(decoded):
+            return match[0]
+        candidate = frontend_root / decoded.lstrip("/") if decoded.startswith("/") else template_dir / decoded
+        return "" if candidate.resolve() == entry_source else match[0]
+
+    return _SCRIPT_SRC_RE.sub(replace, template_html)
 
 
 def _render_index_html(
@@ -768,7 +841,7 @@ def _render_index_html(
   </body>
 </html>
 """
-    match = _HEAD_CLOSE_RE.search(template_html)
+    match = _head_close_match(template_html)
     if match is None:
         raise ValueError("HTML template must contain a closing </head> tag")
     injected = [f'<script src="{escaped_runtime}"></script>']
