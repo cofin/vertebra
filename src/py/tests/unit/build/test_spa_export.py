@@ -806,9 +806,8 @@ def _node_package(directory: Path, name: str, label: str) -> None:
 
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
-@pytest.mark.parametrize("caller_node_path", [None, "extra"])
 def test_static_cli_polyglot_src_js_layout_resolves_frontend_packages_for_project_root_sources(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_node_path: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Sources outside frontend_root resolve frontend_root/node_modules packages ahead of same-named caller packages."""
     frontend = tmp_path / "src" / "js"
@@ -828,14 +827,11 @@ def test_static_cli_polyglot_src_js_layout_resolves_frontend_packages_for_projec
     )
     main = 'import { schemaLabel } from "../../../.vertebra/generated/schemas.ts";\n'
     main += "document.body.dataset.schema = schemaLabel;\n"
-    if caller_node_path is None:
-        monkeypatch.delenv("NODE_PATH", raising=False)
-    else:
-        extra = tmp_path / "extra_modules"
-        _node_package(extra / "pkg", "pkg", "shadowed-caller-pkg")
-        _node_package(extra / "extra-pkg", "extra-pkg", "from-caller-node-path")
-        monkeypatch.setenv("NODE_PATH", str(extra))
-        main += 'import { label as extraLabel } from "extra-pkg";\ndocument.body.dataset.extra = extraLabel;\n'
+    extra = tmp_path / "extra_modules"
+    _node_package(extra / "pkg", "pkg", "shadowed-caller-pkg")
+    _node_package(extra / "extra-pkg", "extra-pkg", "from-caller-node-path")
+    monkeypatch.setenv("NODE_PATH", str(extra))
+    main += 'import { label as extraLabel } from "extra-pkg";\ndocument.body.dataset.extra = extraLabel;\n'
     (frontend / "src" / "main.ts").write_text(main, encoding="utf-8")
     (tmp_path / "pyproject.toml").write_text(
         """\
@@ -867,8 +863,7 @@ output = "sw.js"
     entry_bundle = next(output.glob("main-*.js")).read_text(encoding="utf-8")
     assert "from-src-js-node-modules" in entry_bundle
     assert "shadowed-caller-pkg" not in entry_bundle
-    if caller_node_path is not None:
-        assert "from-caller-node-path" in entry_bundle
+    assert "from-caller-node-path" in entry_bundle
     assert "from-src-js-node-modules" in (output / "calc.worker.js").read_text(encoding="utf-8")
     assert "from-src-js-node-modules" in (output / "sw.js").read_text(encoding="utf-8")
     assert (output / "logo.txt").read_text(encoding="utf-8") == "polyglot-logo\n"

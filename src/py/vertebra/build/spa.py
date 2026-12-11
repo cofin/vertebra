@@ -479,7 +479,7 @@ def _bundle(
     *,
     minify: bool,
     workers: Mapping[str, str] | None = None,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None,
 ) -> tuple[AssetManifest, frozenset[str]]:
     request = {
         "entry": str(source),
@@ -516,7 +516,7 @@ def _compile_worker(
     *,
     minify: bool,
     index: int,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None,
 ) -> _CompiledWorker:
     use_hash = worker_cfg.hash if worker_cfg.hash is not None else (worker_cfg.output is None)
     base_rel = PurePosixPath(_relative_artifact(worker_cfg.resolved_output))
@@ -615,7 +615,7 @@ def _bundle_service_worker(
     *,
     minify: bool,
     index: int,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None,
 ) -> tuple[str, ManifestEntry]:
     rel_path = _relative_artifact(sw_cfg.resolved_output)
     if rel_path in _RESERVED or rel_path == _HMR_FILE:

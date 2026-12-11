@@ -241,10 +241,7 @@ class FrontendDoctor:
                     DoctorIssue(
                         check="protected_metadata_exposure",
                         severity="warning",
-                        message=(
-                            f"Configured Tauri public_dir {tauri_config.public_dir!r} is rejected as unsafe or "
-                            f"outside the project root and was not scanned: {exc}"
-                        ),
+                        message=f"Tauri public_dir was not scanned: {exc}",
                         fix_hint=(
                             "Set [tool.vertebra.tauri].public_dir to a dedicated directory inside the project "
                             "root, outside frontend_root/src and frontend_root/node_modules."

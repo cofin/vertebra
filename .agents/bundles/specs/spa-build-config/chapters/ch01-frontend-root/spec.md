@@ -63,7 +63,7 @@ tags: [build, frontend, tauri, bundler, doctor]
 - `[tool.vertebra.tauri].public_dir` resolves through `BuildConfig.resolve_frontend_path(root, value, field_name="public_dir")`.
 - A Tauri `public_dir` that contains `frontend_root`, or overlaps `<frontend_root>/src`, `<frontend_root>/node_modules`, the Tauri configuration directory, or a protected top-level project directory (`src`, `.git`, `node_modules`, `dist`, `.vertebra`) unless the directory sits inside a `frontend_root` that one of them contains, raises `ValueError`.
 - `TauriConfig.resolve_public_dir` holds the lookup plus every rejection. `resolve_tauri_target` and `vtb doctor` both call it.
-- Doctor warns about a rejected value instead of scanning it. The warning keeps the phrase `outside the project root` and names the rejected value.
+- Doctor warns about a rejected value instead of scanning it. The warning reads `Tauri public_dir was not scanned: <reason>`, and the reason names the rejected value.
 - Tests drive a `src/py` plus `src/js` layout end to end through `vtb js build --target static` and `export_tauri_spa`.
 - Check: Ruff and Mypy on `spa.py`, `tauri.py`, and `doctor.py`, plus three pytest modules. It runs in under 5 seconds.
 <!-- truth: end -->
@@ -146,7 +146,7 @@ def resolve_public_dir(self, project_dir: Path, build_config: BuildConfig) -> Pa
 
 - `TauriConfig.resolve_public_dir` calls `build_config.resolve_frontend_path(project_dir, self.public_dir, field_name="public_dir")`.
 - `resolve_tauri_target` replaces `_resolve_project_subpath(root, cfg.public_dir, label="public_dir")` with `cfg.resolve_public_dir(root, bcfg)`. The method then raises `ValueError` when `frontend_root.is_relative_to(public_dir)`, or when `_paths_overlap(public_dir, p)` holds for `p` in `(frontend_root / "src", frontend_root / "node_modules")`. The first condition also covers the project root.
-- `FrontendDoctor._check_protected_metadata_exposure` gains the loaded `BuildConfig` and calls `tauri_config.resolve_public_dir(self.project_dir, build_config)`. A `ValueError` becomes the existing warning naming the rejected value, its message keeps the phrase `outside the project root`, and the directory is not scanned.
+- `FrontendDoctor._check_protected_metadata_exposure` gains the loaded `BuildConfig` and calls `tauri_config.resolve_public_dir(self.project_dir, build_config)`. A `ValueError` becomes the warning `f"Tauri public_dir was not scanned: {exc}"`, and the directory is not scanned.
 
 ### 2.3 Caller -> Interface -> Collaborator Map
 
@@ -171,7 +171,7 @@ def resolve_public_dir(self, project_dir: Path, build_config: BuildConfig) -> Pa
 | Tauri `public_dir` = `"src/py"` (with `frontend_root = "src/js"`), `".git"`, `"src-tauri"`, `".vertebra"`, or a hoisted project `"node_modules"` | `ValueError` naming the protected directory |
 | Tauri `public_dir = "src/js/public-desktop"` with `frontend_root = "src/js"` | Allowed. It sits inside `frontend_root`, which the protected `src/` contains. |
 | Tauri `public_dir` missing under both bases | Resolves to the frontend candidate instead of the project path. Nothing is copied either way, so the output does not change. |
-| Tauri `public_dir = "../outside"` | `ValueError` from `resolve_tauri_target`. Doctor reports the `outside the project root` warning. |
+| Tauri `public_dir = "../outside"` | `ValueError` from `resolve_tauri_target` saying the value must not escape the project. Doctor reports it as `Tauri public_dir was not scanned: ...`. |
 | Tauri `public_dir` through a symlinked segment | `ValueError` mentioning symbolic links |
 
 ### 2.5 Acceptance Scenarios

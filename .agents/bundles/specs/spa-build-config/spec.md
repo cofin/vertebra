@@ -155,7 +155,7 @@ The `vtb dev` static flow calls `export_static_spa(development=True)`, so it inh
 
 - **R1** (ch01): Bun subprocesses for browser, worker, and service-worker bundles resolve bare imports from `<frontend_root>/node_modules` for any source file. Callers do not set `NODE_PATH`. A caller-set `NODE_PATH` keeps working.
 - **R2** (ch01): `[tool.vertebra.tauri].public_dir` resolves from `frontend_root` first and falls back to a project-prefixed path. It rejects symlinks, escapes, `..` segments, and backslashes. It also rejects any directory that contains `frontend_root` or overlaps `<frontend_root>/src`, `<frontend_root>/node_modules`, the Tauri configuration directory, or a protected top-level project directory (`src`, `.git`, `node_modules`, `dist`, `.vertebra`) unless the directory sits inside a `frontend_root` that one of them contains.
-- **R3** (ch01): `vtb doctor` resolves the Tauri `public_dir` through the same `TauriConfig.resolve_public_dir` call as the export, so it applies every R2 rejection. It warns about a rejected value instead of scanning it, and keeps its warning for out-of-tree values.
+- **R3** (ch01): `vtb doctor` resolves the Tauri `public_dir` through the same `TauriConfig.resolve_public_dir` call as the export, so it applies every R2 rejection. It warns about any rejected value, including an out-of-tree value, instead of scanning it.
 - **R4** (ch01): Unit tests cover a `src/py` plus `src/js` layout end to end for `--target static` and `--target tauri`.
 - **R5** (ch02): A template `<script>` element whose `src` resolves to the selected browser entry source is removed before the bundled tags are injected.
 - **R6** (ch02): A template that lives inside the public directory is not copied into the output. Other public files that collide with generated files, such as `manifest.json`, still raise.
@@ -291,7 +291,7 @@ Private helpers and their contracts are defined in each chapter spec.
 | Tauri `public_dir` exists under both bases | The frontend-relative directory wins. | ch01 |
 | Tauri `public_dir` contains `frontend_root` or overlaps `<frontend_root>/src` or `<frontend_root>/node_modules` (for example `"src"` with `frontend_root = "src/js"`) | `ValueError` before any build step | ch01 |
 | Tauri `public_dir = "assets/../desktop"` or a value with a backslash | `ValueError`. These values were accepted when `public_dir` resolved from the project root. | ch01 |
-| Tauri `public_dir = "../x"` | `ValueError` from Tauri. `vtb doctor` reports a warning containing `outside the project root`. | ch01 |
+| Tauri `public_dir = "../x"` | `ValueError` from Tauri. `vtb doctor` reports `Tauri public_dir was not scanned:` followed by the reason. | ch01 |
 | `vtb doctor` with Tauri `public_dir = "src"` and `frontend_root = "src/js"` | Doctor warns that it rejects `'src'` and does not scan `src/js/src`. | ch01 |
 | Template script `src="/src/main.tsx"` | Resolves against `frontend_root`. Removed when it names the selected entry. | ch02 |
 | Template script `src="./src/main.tsx"` or `src="src/main.tsx"` | Resolves against the template directory. Removed when it names the selected entry. | ch02 |

@@ -153,7 +153,7 @@ def test_doctor_out_of_tree_tauri_public_dir_reports_diagnostic_without_crashing
     assert any(
         item["check"] == "protected_metadata_exposure"
         and item["severity"] == "warning"
-        and "outside the project root" in item["message"]
+        and "must not escape the project" in item["message"]
         for item in payload["issues"]
     )
 
@@ -310,7 +310,7 @@ def test_doctor_warns_and_skips_rejected_tauri_public_dir(tmp_path: Path) -> Non
 
     exposure = [item for item in report.issues if item.check == "protected_metadata_exposure"]
     assert any(
-        item.severity == "warning" and "'src'" in item.message and "outside the project root" in item.message
+        item.severity == "warning" and "'src'" in item.message and "dedicated directory" in item.message
         for item in exposure
     )
     assert all("src/js/src/.litestar.json" not in item.message for item in report.issues)
