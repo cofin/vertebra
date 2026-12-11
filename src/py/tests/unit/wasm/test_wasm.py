@@ -1,7 +1,5 @@
 """Unit tests for WebAssembly module configuration, sandbox policy validation, and optional bridges."""
 
-from __future__ import annotations
-
 import threading
 import time
 from pathlib import Path
@@ -508,3 +506,85 @@ def test_wasm_concurrent_calls_keep_their_own_epoch_budget() -> None:
     for elapsed, text in results.values():
         assert "interrupt" in text
         assert elapsed >= 0.25
+
+
+@pytest.mark.parametrize("failure", ["set_limits", "thread_start"])
+def test_wasm_epoch_ticker_recovers_after_call_setup_failure(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Verify a call that fails before the guest runs leaves the epoch ticker able to tick and exit once idle."""
+    ticked = threading.Event()
+    limits_fail = [failure == "set_limits"]
+    ticker_name = "vertebra-wasm-epoch-tick_mod"
+
+    class _TickConfig:
+        def __init__(self) -> None:
+            self.consume_fuel = False
+            self.epoch_interruption = False
+
+    class _TickEngine:
+        def __init__(self, config: _TickConfig) -> None:
+            self.config = config
+
+        def increment_epoch(self) -> None:
+            ticked.set()
+
+    class _TickModule:
+        def __init__(self, engine: _TickEngine, raw: bytes) -> None:
+            _ = (engine, raw)
+
+    class _TickStore:
+        def __init__(self, engine: _TickEngine) -> None:
+            self.engine = engine
+
+        def set_fuel(self, fuel: int) -> None:
+            _ = fuel
+
+        def set_limits(self, *, memory_size: int) -> None:
+            if limits_fail[0]:
+                msg = f"limits rejected {memory_size}"
+                raise RuntimeError(msg)
+
+        def set_epoch_deadline(self, ticks: int) -> None:
+            _ = ticks
+
+    class _TickInstance:
+        def __init__(self, store: _TickStore, module: _TickModule, imports: list[Any]) -> None:
+            _ = (store, module, imports)
+
+        def exports(self, store: _TickStore) -> dict[str, Any]:
+            _ = store
+            return {"wait_tick": lambda _st: ticked.wait(timeout=1.0)}
+
+    class _FailingThread:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            _ = (args, kwargs)
+
+        def start(self) -> None:
+            msg = "thread start failed"
+            raise RuntimeError(msg)
+
+    fake_wt = SimpleNamespace(
+        Config=_TickConfig, Engine=_TickEngine, Module=_TickModule, Store=_TickStore, Instance=_TickInstance
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+    host = WASMPluginHost()
+    host.register_module(WASMModuleConfig(name="tick_mod", wasm_source=WASM_MAGIC_HEADER, policy=_PRODUCTION_POLICY))
+
+    if failure == "set_limits":
+        with pytest.raises(WASMExecutionError, match="limits rejected"):
+            host.call_export("tick_mod", "wait_tick")
+        limits_fail[0] = False
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                wasm_mod,
+                "threading",
+                SimpleNamespace(Thread=_FailingThread, Lock=threading.Lock, current_thread=threading.current_thread),
+            )
+            with pytest.raises(WASMExecutionError, match="thread start failed"):
+                host.call_export("tick_mod", "wait_tick")
+
+    assert host.call_export("tick_mod", "wait_tick") is True
+    for thread in threading.enumerate():
+        if thread.name == ticker_name:
+            thread.join(timeout=1.0)
+    assert not any(t.name == ticker_name and t.is_alive() for t in threading.enumerate())

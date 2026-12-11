@@ -143,7 +143,7 @@ class _EpochTicker:
     def acquire(self) -> None:
         """Register an in-flight call and start the ticker thread if none is running."""
         with self._lock:
-            if self._thread is None:
+            if self._thread is None or not self._thread.is_alive():
                 thread = threading.Thread(target=self._run, name=self._name, daemon=True)
                 thread.start()
                 self._thread = thread
@@ -169,13 +169,18 @@ class _EpochTicker:
     def _run(self) -> None:
         """Increment the engine epoch every tick until a tick finds no call in flight."""
         tick_seconds = _EPOCH_TICK_MS / 1000
-        while True:
-            time.sleep(tick_seconds)
+        try:
+            while True:
+                time.sleep(tick_seconds)
+                with self._lock:
+                    if self._active == 0:
+                        self._thread = None
+                        return
+                self._engine.increment_epoch()
+        finally:
             with self._lock:
-                if self._active == 0:
+                if self._thread is threading.current_thread():
                     self._thread = None
-                    return
-            self._engine.increment_epoch()
 
 
 class WASMPluginHost:
@@ -217,7 +222,8 @@ class WASMPluginHost:
         _validate_policy_support(config.policy, exports_mode=False)
         wt_cfg = _wasmtime.Config()
         wt_cfg.consume_fuel = True
-        if _has_runtime_attr(_wasmtime.Config, "epoch_interruption", instantiate_if_missing=True):
+        epoch_interruption = _has_runtime_attr(_wasmtime.Config, "epoch_interruption", instantiate_if_missing=True)
+        if epoch_interruption:
             wt_cfg.epoch_interruption = True
         engine = _wasmtime.Engine(wt_cfg)
         try:
@@ -226,7 +232,9 @@ class WASMPluginHost:
             msg = f"Failed to compile Wasm module {config.name!r}: {exc}"
             raise WASMExecutionError(msg) from exc
         ticker = (
-            _EpochTicker(engine, f"vertebra-wasm-epoch-{config.name}") if hasattr(engine, "increment_epoch") else None
+            _EpochTicker(engine, f"vertebra-wasm-epoch-{config.name}")
+            if epoch_interruption and hasattr(engine, "increment_epoch")
+            else None
         )
         self._modules[config.name] = config
         self._compiled_modules[config.name] = (engine, module, ticker)
