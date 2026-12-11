@@ -810,7 +810,7 @@ def _node_package(directory: Path, name: str, label: str) -> None:
 def test_static_cli_polyglot_src_js_layout_resolves_frontend_packages_for_project_root_sources(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_node_path: str | None
 ) -> None:
-    """Sources outside frontend_root resolve packages from frontend_root/node_modules ahead of a caller NODE_PATH."""
+    """Sources outside frontend_root resolve frontend_root/node_modules packages ahead of same-named caller packages."""
     frontend = tmp_path / "src" / "js"
     (frontend / "src").mkdir(parents=True)
     (frontend / "public").mkdir()
@@ -832,6 +832,7 @@ def test_static_cli_polyglot_src_js_layout_resolves_frontend_packages_for_projec
         monkeypatch.delenv("NODE_PATH", raising=False)
     else:
         extra = tmp_path / "extra_modules"
+        _node_package(extra / "pkg", "pkg", "shadowed-caller-pkg")
         _node_package(extra / "extra-pkg", "extra-pkg", "from-caller-node-path")
         monkeypatch.setenv("NODE_PATH", str(extra))
         main += 'import { label as extraLabel } from "extra-pkg";\ndocument.body.dataset.extra = extraLabel;\n'
@@ -865,6 +866,7 @@ output = "sw.js"
     output = tmp_path / "src" / "py" / "app" / "static" / "dist"
     entry_bundle = next(output.glob("main-*.js")).read_text(encoding="utf-8")
     assert "from-src-js-node-modules" in entry_bundle
+    assert "shadowed-caller-pkg" not in entry_bundle
     if caller_node_path is not None:
         assert "from-caller-node-path" in entry_bundle
     assert "from-src-js-node-modules" in (output / "calc.worker.js").read_text(encoding="utf-8")
