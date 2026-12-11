@@ -1807,7 +1807,31 @@ class SyncTestClient(_BaseTestClient):
         extensions: Mapping[str, Mapping[str, Any]] | None = None,
         handshake_timeout: float | None = 5.0,
     ) -> Iterator[SyncWebSocketTestSession]:
-        """Open a synchronous in-process ASGI WebSocket session against a mounted sub-application."""
+        """Open a synchronous in-process WebSocket session against a mounted ASGI application.
+
+        Args:
+            url: Absolute or base-relative URL; the scheme selects ``ws`` or ``wss``.
+            subprotocols: Offered subprotocols, sent as ``Sec-WebSocket-Protocol``.
+            params: Query parameters appended to ``url``.
+            headers: Request headers merged over client defaults.
+            cookies: Cookies merged over the client cookie jar for this handshake.
+            client: Peer address placed in the scope; defaults to the client setting.
+            extensions: ASGI scope extensions; ``None`` advertises ``websocket.http.response``
+                and ``{}`` makes servers deny with close codes instead of HTTP responses.
+            handshake_timeout: Seconds to wait for accept, close, or denial; ``None`` waits forever.
+
+        Yields:
+            The accepted session, closed with code ``1000`` on exit.
+
+        Raises:
+            WebSocketDenialError: The path matches no ASGI mount or the server denied the upgrade with an HTTP response.
+            WebSocketDisconnect: The server closed before accepting, or the application raised
+                before accepting with ``raise_server_exceptions=False`` (code ``1011``).
+            Exception: The application raised before accepting with ``raise_server_exceptions=True``;
+                the original exception propagates unchanged.
+            RuntimeError: Called inside a running event loop.
+            TimeoutError: The handshake did not finish within ``handshake_timeout``.
+        """
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -2075,7 +2099,30 @@ class AsyncTestClient(_BaseTestClient):
         extensions: Mapping[str, Mapping[str, Any]] | None = None,
         handshake_timeout: float | None = 5.0,
     ) -> AsyncIterator[AsyncWebSocketTestSession]:
-        """Open an asynchronous in-process ASGI WebSocket session against a mounted sub-application."""
+        """Open an asynchronous in-process WebSocket session against a mounted ASGI application.
+
+        Args:
+            url: Absolute or base-relative URL; the scheme selects ``ws`` or ``wss``.
+            subprotocols: Offered subprotocols, sent as ``Sec-WebSocket-Protocol``.
+            params: Query parameters appended to ``url``.
+            headers: Request headers merged over client defaults.
+            cookies: Cookies merged over the client cookie jar for this handshake.
+            client: Peer address placed in the scope; defaults to the client setting.
+            extensions: ASGI scope extensions; ``None`` advertises ``websocket.http.response``
+                and ``{}`` makes servers deny with close codes instead of HTTP responses.
+            handshake_timeout: Seconds to wait for accept, close, or denial; ``None`` waits forever.
+
+        Yields:
+            The accepted ``AsyncWebSocketTestSession``, closed with code ``1000`` on exit.
+
+        Raises:
+            WebSocketDenialError: The path matches no ASGI mount or the server denied the upgrade with an HTTP response.
+            WebSocketDisconnect: The server closed before accepting, or the application raised
+                before accepting with ``raise_server_exceptions=False`` (code ``1011``).
+            Exception: The application raised before accepting with ``raise_server_exceptions=True``;
+                the original exception propagates unchanged.
+            TimeoutError: The handshake did not finish within ``handshake_timeout``.
+        """
         target, scope = self._prepare_websocket_target(
             url,
             subprotocols=subprotocols,

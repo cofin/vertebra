@@ -430,6 +430,9 @@ its isolated viewer topic (passing a one-argument `subscribe` raises
 `RealtimeTicketStore` with an atomic conditional consume and one shared
 namespace per deployment.
 
+`SyncTestClient` and `AsyncTestClient` run this ASGI socket path in-process;
+see [Testing WebSocket Endpoints](testing.md#testing-websocket-endpoints).
+
 The Apple arm64 Tauri fixture sends `tauri://localhost` from WKWebView.
 It shares one refresh across concurrent HTTP 401s, negotiates
 `vertebra.livestate.v1`, and synchronizes binary room state again after an

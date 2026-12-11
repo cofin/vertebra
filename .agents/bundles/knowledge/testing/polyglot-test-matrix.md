@@ -224,6 +224,9 @@ sources:
   - id: src-testing-websocket-py
     resource: repo:src/py/vertebra/testing/_websocket.py
     title: In-process SyncWebSocketTestSession, AsyncWebSocketTestSession, and WebSocketDenialError
+  - id: src-live-state-plugin
+    resource: repo:src/py/vertebra/framework/realtime_auth.py::LiveStatePlugin
+    title: Init plugin mounting LiveStateTicketMount at app construction
 ---
 
 # Polyglot Test Matrix & Environment Setup
@@ -231,7 +234,7 @@ sources:
 <!-- truth: start -->
 - Verify polyglot changes with `make rs-test`, `make py-test`, `make ts-test`, `make lint-all`, and `make review-check`, running `make dev` after any Rust edit before invoking `pytest` or `stubtest`.
 - Exercise real local SHM, SQLite, in-memory, and loopback backends with unique allocation names. In `pytest`, an xdist worker (`PYTEST_XDIST_WORKER` set) unlinks only the names `shm_name` handed out in that test, single-process runs sweep post-test, and the controller sweeps at session end. Two separate concurrent `pytest` commands act as independent controllers and can remove each other's segments.
-- In-process `SyncTestClient` and `AsyncTestClient` dispatch mounted sub-apps (`Vertebra`, ASGI, WSGI, and lazy mount targets) by longest segment-boundary prefix with LIFO lifespans, cookies, and middleware parity, and provide `websocket_connect()` sessions (`SyncWebSocketTestSession`, `AsyncWebSocketTestSession`) with `WebSocketDenialError` and preserved close codes (`4401`, `4403`, `1013`).
+- In-process `SyncTestClient` and `AsyncTestClient` dispatch mounted sub-apps (`Vertebra`, ASGI, WSGI, RSGI, and lazy mount targets) by longest segment-boundary prefix with LIFO lifespans, cookies, and middleware parity, and buffer mounted streams and SSE into `TestResponse`. Their `websocket_connect()` sessions (`SyncWebSocketTestSession`, `AsyncWebSocketTestSession`) drive mounted ASGI apps and `LiveStateTicketMount` / `LiveStatePlugin` directly, raise `WebSocketDenialError` (`404` for WSGI, RSGI, native-route, and unmatched targets), and preserve close codes (`4401`, `4403`, `1013`).
 <!-- truth: end -->
 
 Vertebra runs verification gates across Rust (`cargo test`), Python (`pytest` + AnyIO), and TypeScript (`vitest`), orchestrated through [`Makefile`](../../../../Makefile)[^src-makefile], [`pyproject.toml`](../../../../pyproject.toml)[^src-pyproject-toml], and [`src/rs/Cargo.toml`](../../../../src/rs/Cargo.toml)[^src-cargo-toml].
@@ -317,7 +320,8 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [`SyncTestClient` and `AsyncTestClient`](../../../../src/py/vertebra/testing/_client.py)[^src-testing-client-py] run full request lifecycles in process without binding a socket:
 
 - **Mounted sub-app dispatch**: [`_mounts.py`](../../../../src/py/vertebra/testing/_mounts.py)[^src-testing-mounts-py] compiles declared mounts (`compile_test_mounts()`) and selects the matching target using longest segment-boundary prefix resolution (`resolve_test_mount()` and `match_mount_prefix()`). Mount dispatch supports nested `Vertebra` applications, ASGI and WSGI sub-apps, and lazy `"module:attr"` or `"module:factory()"` targets. `MountLifespanManager` starts compiled `Vertebra` and ASGI mount lifespans on client entry and shuts them down in reverse LIFO order on exit (unwinding already-started mounts on failure). Requests routed to mounted sub-apps keep client cookie jar persistence (`Cookie` and `Set-Cookie`) and outer middleware execution parity.
-- **WebSocket sessions (`websocket_connect`)**: [`_websocket.py`](../../../../src/py/vertebra/testing/_websocket.py)[^src-testing-websocket-py] backs `SyncTestClient.websocket_connect(...)` (`SyncWebSocketTestSession`) and `AsyncTestClient.websocket_connect(...)` (`AsyncWebSocketTestSession`) over recursively resolved mounted ASGI WebSocket targets (`resolve_websocket_mount()`). HTTP upgrade denials and unmatched routes raise `WebSocketDenialError` (a `WebSocketDisconnect` subclass exposing `status_code`, `response`, `headers`, and `body`, while recording `Set-Cookie` headers in the client cookie jar). Pre-accept and post-accept server closures raise `WebSocketDisconnect` while preserving application and protocol close codes including `4401`, `4403`, and `1013`.
+- **WebSocket sessions (`websocket_connect`)**: [`_websocket.py`](../../../../src/py/vertebra/testing/_websocket.py)[^src-testing-websocket-py] backs `SyncTestClient.websocket_connect(...)` (`SyncWebSocketTestSession`) and `AsyncTestClient.websocket_connect(...)` (`AsyncWebSocketTestSession`) over recursively resolved mounted ASGI WebSocket targets (`resolve_websocket_mount()`). HTTP upgrade denials and unmatched routes raise `WebSocketDenialError` (a `WebSocketDisconnect` subclass exposing `status_code`, `response`, `headers`, and `body`, while recording `Set-Cookie` headers in the client cookie jar). Pre-accept and post-accept server closures raise `WebSocketDisconnect` while preserving application and protocol close codes including `4401`, `4403`, and `1013`. The client calls the mounted ASGI callable with an ASGI 3.0 `websocket` scope; Vertebra has no native WebSocket route type, and the Rust ingress bridges are not involved. Tests cover `LiveStatePlugin`[^src-live-state-plugin] registration, a `LiveStatePlugin` app nested under a parent `Vertebra` mount (ticket and socket under the accumulated root, reused ticket denied with `401`), and `404` denials when a WebSocket URL resolves to a WSGI mount or a native HTTP route. RSGI mounts also deny with `404`, matching the server, whose ASGI WebSocket registry serves only ASGI mounts.
+- **Mounted streams and SSE**: Streamed and SSE responses from mounted ASGI apps (multi-chunk `more_body`) and nested `Vertebra` apps are buffered into `TestResponse`, so `iter_sse()` returns every event. The client waits for the mounted app to finish, so tests use finite streams.
 
 ## Protocol and browser verification
 
@@ -390,4 +394,5 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-testing-client-py]: `src/py/vertebra/testing/_client.py` — In-process `SyncTestClient` and `AsyncTestClient` HTTP, mount, and WebSocket test harness.
 [^src-testing-mounts-py]: `src/py/vertebra/testing/_mounts.py` — In-process mounted sub-app compilation, longest-prefix resolution, and LIFO lifespan manager.
 [^src-testing-websocket-py]: `src/py/vertebra/testing/_websocket.py` — In-process `SyncWebSocketTestSession`, `AsyncWebSocketTestSession`, and `WebSocketDenialError`.
+[^src-live-state-plugin]: `src/py/vertebra/framework/realtime_auth.py::LiveStatePlugin` — Init plugin mounting `LiveStateTicketMount` at app construction.
 [^src-docs-example-tests]: `src/py/tests/unit/docs/test_examples.py` exercises documentation examples.
