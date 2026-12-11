@@ -98,7 +98,7 @@ class WebSocket:
         self._type_encoders = type_encoders
         self._accepted_subprotocol: str | None = None
         self._connection_state: ConnectionState = "connecting"
-        self._close_code: int | None = None
+        self._close_code: int = _CLIENT_GONE_CODE
         self._state: dict[str, Any] = {}
         self._subprotocols: tuple[str, ...] | None = None
         self._query_params: dict[str, str] | None = None
@@ -315,7 +315,7 @@ class WebSocket:
         Raises:
             WebSocketDisconnect: The connection has closed.
         """
-        self._ensure_sendable()
+        self._ensure_open("sending")
         await self._send({"type": "websocket.send", "text": data})
 
     async def send_bytes(self, data: bytes) -> None:
@@ -327,7 +327,7 @@ class WebSocket:
         Raises:
             WebSocketDisconnect: The connection has closed.
         """
-        self._ensure_sendable()
+        self._ensure_open("sending")
         await self._send({"type": "websocket.send", "bytes": bytes(data)})
 
     async def send_json(self, data: Any) -> None:
@@ -339,7 +339,7 @@ class WebSocket:
         Raises:
             WebSocketDisconnect: The connection has closed.
         """
-        self._ensure_sendable()
+        self._ensure_open("sending")
         encoded = encode_json_bytes_with_encoders(data, self._type_encoders)
         await self._send({"type": "websocket.send", "text": encoded.decode("utf-8")})
 
@@ -356,16 +356,10 @@ class WebSocket:
             return
         self._connection_state = "closed"
         self._close_code = code
-        truncated = reason.encode("utf-8")[:_MAX_REASON_BYTES].decode("utf-8", errors="ignore")
-        await self._send({"type": "websocket.close", "code": code, "reason": truncated})
+        await self._send({"type": "websocket.close", "code": code, "reason": _truncate_close_reason(reason)})
 
     async def _receive_message(self) -> dict[str, Any]:
-        if self._connection_state == "connecting":
-            msg = "WebSocket connection must be accepted before receiving"
-            raise RuntimeError(msg)
-        if self._connection_state == "closed":
-            code = self._close_code if self._close_code is not None else _CLIENT_GONE_CODE
-            raise WebSocketDisconnect(code)
+        self._ensure_open("receiving")
         message = await self._receive()
         if message["type"] == "websocket.disconnect":
             self._connection_state = "closed"
@@ -373,10 +367,14 @@ class WebSocket:
             raise WebSocketDisconnect(int(message.get("code", 1005)), str(message.get("reason") or ""))
         return message
 
-    def _ensure_sendable(self) -> None:
+    def _ensure_open(self, action: str) -> None:
         if self._connection_state == "connecting":
-            msg = "WebSocket connection must be accepted before sending"
+            msg = f"WebSocket connection must be accepted before {action}"
             raise RuntimeError(msg)
         if self._connection_state == "closed":
-            code = self._close_code if self._close_code is not None else _CLIENT_GONE_CODE
-            raise WebSocketDisconnect(code)
+            raise WebSocketDisconnect(self._close_code)
+
+
+def _truncate_close_reason(reason: str) -> str:
+    """Cut a close reason to the 123 UTF-8 bytes a close frame carries, on a character boundary."""
+    return reason.encode("utf-8")[:_MAX_REASON_BYTES].decode("utf-8", errors="ignore")

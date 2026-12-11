@@ -396,7 +396,7 @@ class _BaseTestClient:
         lifespan_state: Mapping[str, Any]
         if route_match is not None:
             target = WebSocketRouteApp(route_match)
-            full_root_path, stripped_path, lifespan_state = route_match.root_path, route_match.path, {}
+            full_root_path, stripped_path, lifespan_state = route_match.entry.root_path, route_match.path, {}
         else:
             match = resolve_websocket_mount(self._compiled_mounts, path)
             if match is None:

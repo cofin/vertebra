@@ -1796,8 +1796,8 @@ def _connect_authorization_from_state(request: Request) -> WebSocketConnectAutho
 
 def _websocket_security_context(request: Request) -> SecurityContext:
     """Return the handshake's cached SecurityContext, or an anonymous one."""
-    cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
-    return cached if isinstance(cached, SecurityContext) else SecurityContext()
+    cached: SecurityContext | None = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+    return cached if cached is not None else SecurityContext()
 
 
 def _websocket_principal(request: Request) -> Principal[Any]:

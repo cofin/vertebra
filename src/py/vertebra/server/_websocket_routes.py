@@ -20,7 +20,12 @@ from vertebra.framework._router import (
     handler_id,
     is_servable_websocket_handler,
 )
-from vertebra.framework._websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
+from vertebra.framework._websocket import (
+    WEBSOCKET_AUTHORIZATION_STATE_KEY,
+    WEBSOCKET_STATE_KEY,
+    WebSocket,
+    _truncate_close_reason,
+)
 from vertebra.framework.middleware._builtin import _split_host_and_port
 from vertebra.framework.security._policy import SecurityRuntimePlan
 from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY, SecurityPlugin
@@ -43,7 +48,6 @@ type AsgiSend = Callable[[dict[str, Any]], Awaitable[None]]
 
 _HTTP_RESPONSE_EXTENSION: Final = "websocket.http.response"
 _NO_STORE: Final = (b"cache-control", b"no-store")
-_DEFAULT_OPTIONS: Final = WebSocketRouteOptions()
 _DEFAULT_CONNECT_TOKEN_PARAMETER: Final = "connect_token"
 _CLOSE_NORMAL: Final = 1000
 _CLOSE_POLICY: Final = 1008
@@ -51,7 +55,6 @@ _CLOSE_INTERNAL: Final = 1011
 _CLOSE_UNAUTHENTICATED: Final = 4401
 _CLOSE_FORBIDDEN: Final = 4403
 _STATUS_FORBIDDEN: Final = 403
-_MAX_REASON_BYTES: Final = 123
 _DEFAULT_PORTS: Final = {"http": "80", "https": "443", "ws": "80", "wss": "443"}
 _SCHEME_FOR_WEBSOCKET: Final = {"ws": "http", "wss": "https"}
 
@@ -59,24 +62,14 @@ _SCHEME_FOR_WEBSOCKET: Final = {"ws": "http", "wss": "https"}
 class WebSocketRouteMatch(msgspec.Struct, frozen=True, gc=False):
     """A native WebSocket route matched for one request path."""
 
-    route: Route
-    """Registered route, with app-level layers merged."""
-    app: Vertebra
-    """Application that owns the route."""
-    spec: HandlerSpec
-    """Compiled handler specification."""
-    root_path: str
-    """Mount prefix of the owning application, empty for the root application."""
+    entry: "_RouteEntry"
+    """Compiled route the path matched."""
     path: str
-    """Request path with ``root_path`` removed."""
+    """Request path with the owning application's mount prefix removed."""
     raw_path_params: dict[str, str]
     """Path parameters as matched, before type conversion."""
-    full_path: str
-    """Route template with the mount prefix, the route name connect tokens are bound to."""
-    security_plugin: SecurityPlugin | None = None
-    """SecurityPlugin installed on the owning application, if any."""
-    security_plan: SecurityRuntimePlan | None = None
-    """Security plan the plugin compiled for the route; its fingerprint binds connect tokens."""
+    path_params: dict[str, Any]
+    """Path parameters converted to their declared types."""
 
 
 class WebSocketRouter:
@@ -138,10 +131,19 @@ class WebSocketRouter:
                     msg = f"WebSocket route {full_path!r} failed to compile: {exc}"
                     raise ImproperConfigurationError(msg) from exc
                 bound_route = cast("Route", cast("Any", wrapper).__vertebra_bound_route__)
-                segments = tuple(_parse_full_segments(root_path, bound_route))
                 plugin = next((p for p in owner.plugins if isinstance(p, SecurityPlugin)), None)
-                plan = plugin._runtime_plan(owner, route_id) if plugin is not None else None
-                entries.append(_RouteEntry(segments, bound_route, owner, spec, root_path, full_path, plugin, plan))
+                entries.append(
+                    _RouteEntry(
+                        segments=(*_split_path(root_path), *bound_route.segments),
+                        route=bound_route,
+                        options=cast("WebSocketRouteOptions", bound_route.websocket),
+                        spec=spec,
+                        root_path=root_path,
+                        full_path=full_path,
+                        security_plugin=plugin,
+                        security_plan=plugin._runtime_plan(owner, route_id) if plugin is not None else None,
+                    )
+                )
         entries.sort(key=lambda entry: (-entry.static_count, -len(entry.segments)))
         return cls(tuple(entries))
 
@@ -162,21 +164,11 @@ class WebSocketRouter:
         """
         parts = _split_path(path)
         for entry in self._entries:
-            raw = entry.match(parts)
-            if raw is None:
+            params = entry.match(parts)
+            if params is None:
                 continue
             stripped = path[len(entry.root_path) :] if entry.root_path else path
-            return WebSocketRouteMatch(
-                route=entry.route,
-                app=entry.app,
-                spec=entry.spec,
-                root_path=entry.root_path,
-                path=stripped or "/",
-                raw_path_params=raw,
-                full_path=entry.full_path,
-                security_plugin=entry.security_plugin,
-                security_plan=entry.security_plan,
-            )
+            return WebSocketRouteMatch(entry, stripped or "/", *params)
         return None
 
 
@@ -212,8 +204,8 @@ class WebSocketRouteApp:
         if message.get("type") != "websocket.connect":
             return
         match = self._match
-        route = match.route
-        options = route.websocket or _DEFAULT_OPTIONS
+        entry = match.entry
+        options = entry.options
         request = self._build_request(scope)
         if not await self._admit(scope, send, request):
             return
@@ -223,17 +215,17 @@ class WebSocketRouteApp:
             receive,
             send,
             request=request,
-            path_params=self._typed_path_params(),
+            path_params=match.path_params,
             subprotocol_preference=options.subprotocols,
             connect_token_parameter=(
                 security.connect_token_query_parameter if security is not None else _DEFAULT_CONNECT_TOKEN_PARAMETER
             ),
             authorization=request.state.get(WEBSOCKET_AUTHORIZATION_STATE_KEY),
-            type_encoders=route.type_encoders,
+            type_encoders=entry.route.type_encoders,
         )
         request.state[WEBSOCKET_STATE_KEY] = socket
         try:
-            result = match.spec.invoker(request)
+            result = entry.spec.invoker(request)
             if inspect.isawaitable(result):
                 await result
         except HTTPException as exc:
@@ -262,35 +254,27 @@ class WebSocketRouteApp:
             "GET",
             f"{path}?{query}" if query else path,
             headers=[(bytes(name), bytes(value)) for name, value in scope.get("headers") or ()],
-            handler_id=handler_id(WEBSOCKET_METHOD, match.route.path),
+            handler_id=handler_id(WEBSOCKET_METHOD, match.entry.route.path),
             tls=scope.get("scheme") == "wss",
             path_params=match.raw_path_params,
             client=(str(client[0]), int(client[1])) if client else None,
         )
 
-    def _typed_path_params(self) -> dict[str, Any]:
-        raw = self._match.raw_path_params
-        return {
-            segment.name: _coerce_param(segment.param_type, raw[segment.name])
-            for segment in self._match.route.segments
-            if isinstance(segment, ParamSpec) and segment.name in raw
-        }
-
     async def _admit(self, scope: Mapping[str, Any], send: AsgiSend, request: Request) -> bool:
-        route = self._match.route
-        options = route.websocket or _DEFAULT_OPTIONS
+        entry = self._match.entry
+        options = entry.options
         security = options.ws_security
         if security is None:
             if _origin_allowed(scope, request, options):
                 return True
             await self._deny(scope, send, _STATUS_FORBIDDEN, None, _CLOSE_FORBIDDEN)
             return False
-        plan = self._match.security_plan
+        plan = entry.security_plan
         handshake = await extract_websocket_handshake(
             scope.get("headers") or (),
             bytes(scope.get("query_string") or b""),
             security,
-            route_name=self._match.full_path,
+            route_name=entry.full_path,
             policy_fingerprint=plan.policy_fingerprint if plan is not None else None,
         )
         authorization = handshake.authorization
@@ -307,7 +291,7 @@ class WebSocketRouteApp:
             client_ip=client[0] if client is not None else "",
             headers=request.headers_dict(),
         )
-        plugin = self._match.security_plugin
+        plugin = entry.security_plugin
         if plugin is not None:
             try:
                 context = await plugin._resolve_connect_token_context(context, request)
@@ -340,8 +324,8 @@ class _RouteEntry:
     """One compiled route with its full-path segments."""
 
     __slots__ = (
-        "app",
         "full_path",
+        "options",
         "root_path",
         "route",
         "security_plan",
@@ -353,28 +337,30 @@ class _RouteEntry:
 
     def __init__(
         self,
+        *,
         segments: tuple[str | ParamSpec, ...],
         route: Route,
-        app: Vertebra,
+        options: WebSocketRouteOptions,
         spec: HandlerSpec,
         root_path: str,
         full_path: str,
         security_plugin: SecurityPlugin | None,
         security_plan: SecurityRuntimePlan | None,
     ) -> None:
+        self.segments = segments
+        self.route = route
+        self.options = options
+        self.spec = spec
+        self.root_path = root_path
         self.full_path = full_path
         self.security_plugin = security_plugin
         self.security_plan = security_plan
-        self.segments = segments
-        self.route = route
-        self.app = app
-        self.spec = spec
-        self.root_path = root_path
         self.static_count = sum(1 for segment in segments if isinstance(segment, str))
 
-    def match(self, parts: list[str]) -> dict[str, str] | None:
-        """Return raw path parameters when ``parts`` fits the template, else ``None``."""
+    def match(self, parts: list[str]) -> tuple[dict[str, str], dict[str, Any]] | None:
+        """Return the raw and converted path parameters when ``parts`` fits the template, else ``None``."""
         raw: dict[str, str] = {}
+        typed: dict[str, Any] = {}
         index = 0
         count = len(parts)
         for segment in self.segments:
@@ -387,18 +373,18 @@ class _RouteEntry:
                 remainder = "/".join(parts[index:])
                 if not remainder:
                     return None
-                raw[segment.name] = remainder
-                return raw
+                raw[segment.name] = typed[segment.name] = remainder
+                return raw, typed
             if index >= count:
                 return None
             value = parts[index]
             try:
-                _coerce_param(segment.param_type, value)
+                typed[segment.name] = _coerce_param(segment.param_type, value)
             except ValueError:
                 return None
             raw[segment.name] = value
             index += 1
-        return raw if index == count else None
+        return (raw, typed) if index == count else None
 
 
 def _walk_apps(app: Vertebra, root_path: str) -> Iterator[tuple[str, Vertebra]]:
@@ -409,16 +395,10 @@ def _walk_apps(app: Vertebra, root_path: str) -> Iterator[tuple[str, Vertebra]]:
             yield from _walk_apps(target, "" if joined == "/" else joined)
 
 
-def _parse_full_segments(root_path: str, route: Route) -> Iterator[str | ParamSpec]:
-    yield from _split_path(root_path)
-    yield from route.segments
-
-
 async def _accept_and_close(send: AsgiSend, code: int, reason: str) -> None:
     """Complete the upgrade and close at once, so a browser client can read ``code``."""
-    truncated = reason.encode("utf-8")[:_MAX_REASON_BYTES].decode("utf-8", errors="ignore")
     await send({"type": "websocket.accept", "headers": []})
-    await send({"type": "websocket.close", "code": code, "reason": truncated})
+    await send({"type": "websocket.close", "code": code, "reason": _truncate_close_reason(reason)})
 
 
 def _close_code_for_status(status: int) -> int:

@@ -208,7 +208,7 @@ class AsgiWebSocketRegistry:
         if self._websocket_router is not None:
             matched = self._websocket_router.match(unquote(raw_str or "/"))
             if matched is not None:
-                prefix = matched.root_path
+                prefix = matched.entry.root_path
                 stripped_raw = (raw_str[len(prefix) :] if prefix and raw_str.startswith(prefix) else raw_str) or "/"
                 route_target = AsgiWebSocketTarget(app=WebSocketRouteApp(matched), root_path=prefix)
                 return route_target, matched.path, stripped_raw.encode("latin-1"), prefix

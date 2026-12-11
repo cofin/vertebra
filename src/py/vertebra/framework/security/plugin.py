@@ -1996,8 +1996,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         resolved authorization; unauthenticated contexts cached by policy guards are not reused.
         """
         if request is not None:
-            cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
-            if isinstance(cached, SecurityContext) and cached.is_authenticated:
+            cached: SecurityContext | None = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+            if cached is not None and cached.is_authenticated:
                 return cached
         return SecurityContext(principal=typed_principal if typed_principal is not None else named_principal)
 
