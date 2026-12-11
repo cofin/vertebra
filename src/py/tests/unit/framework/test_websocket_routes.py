@@ -1,5 +1,6 @@
 """Tests for registering WebSocket routes on Vertebra apps."""
 
+from datetime import timedelta
 from typing import Any, cast
 
 import pytest
@@ -11,6 +12,7 @@ from vertebra.framework._exceptions import RouteNameCollisionError
 from vertebra.framework._router import Controller, Route, Router, WebSocketRouteOptions, get, handler_id, websocket
 from vertebra.framework._websocket import WebSocket
 from vertebra.framework.security.plugin import SecurityPlugin
+from vertebra.framework.security.websocket import MemoryWebSocketConnectTokenStore, WebSocketSecurityConfig
 from vertebra.typing import ImproperConfigurationError
 
 _ROOM_PATH = "/rooms/{room_id:int}"
@@ -184,3 +186,43 @@ def test_security_plugin_app_index_holds_websocket_route() -> None:
     (route,) = app.websocket_routes
 
     assert plugin._routes_by_app[id(app)][handler_id("WEBSOCKET", _ROOM_PATH)] is route
+
+
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        pytest.param(
+            WebSocketSecurityConfig(
+                allowed_origins=("https://a.test",),
+                connect_token_store=MemoryWebSocketConnectTokenStore(),
+                refresh_interval=timedelta(seconds=30),
+            ),
+            "refresh_interval",
+            id="refresh-interval",
+        ),
+        pytest.param(
+            WebSocketSecurityConfig(allowed_origins=("https://a.test",)), "connect_token_store", id="no-token-store"
+        ),
+    ],
+)
+def test_direct_servable_route_validates_ws_security(config: WebSocketSecurityConfig, message: str) -> None:
+    async def chat(socket: WebSocket) -> None:
+        await socket.accept()
+
+    def declaration(data: dict[str, Any]) -> dict[str, Any]:
+        return data
+
+    app = Vertebra()
+    app.add_route(
+        Route(
+            method="WEBSOCKET",
+            path="/declared",
+            handler=declaration,
+            websocket=WebSocketRouteOptions(ws_security=config),
+        )
+    )
+
+    with pytest.raises(ImproperConfigurationError, match=message):
+        app.add_route(
+            Route(method="WEBSOCKET", path="/chat", handler=chat, websocket=WebSocketRouteOptions(ws_security=config))
+        )

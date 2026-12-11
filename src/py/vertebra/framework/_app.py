@@ -46,7 +46,9 @@ from vertebra.framework._router import (
     _merge_layer_auth_opt,
     _normalize_path,
     _websocket_route_builder,
+    is_servable_websocket_handler,
     normalize_prefix,
+    validate_websocket_options,
 )
 from vertebra.framework._websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
 from vertebra.framework.di import (
@@ -621,6 +623,8 @@ class Vertebra:
         if is_websocket and _make_handler_id(WEBSOCKET_METHOD, route.path) in self._websocket_handlers:
             msg = f"Duplicate WebSocket route path {route.path!r}"
             raise ImproperConfigurationError(msg)
+        if is_websocket and route.websocket is not None and is_servable_websocket_handler(route.handler):
+            validate_websocket_options(route.path, route.websocket)
         route_layers = _RouteLayers(
             exception_handlers=dict(route.exception_handlers),
             guards=route.guards,
