@@ -55,6 +55,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 - `@vertebra/client` accepts `AbortSignal` and `Request` objects created in another JavaScript realm, such as an iframe or a test environment.
 - Static serving returns `404` for `tauri.conf.json` and paths under `.vertebra/`.
+- The AI Studio web export relays the ACP WebSocket through its Node server and routes WebMCP through a streaming `/api/mcp` proxy that keeps `mcp-session-id`.
 
 ## 0.11.0
 
