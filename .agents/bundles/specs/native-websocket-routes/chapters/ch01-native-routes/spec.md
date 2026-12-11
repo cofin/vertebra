@@ -16,7 +16,7 @@ current_task: null
 plan_revision: 3
 plan_commit: fca54f3a7
 last_verified_checkpoint: 6a59ad2b7
-last_reviewed_commit: 050a41268
+last_reviewed_commit: ffacc7603
 generated: { by: flow/0.40.0, at: 2026-12-11T00:00:00Z }
 verified: []
 sources:
