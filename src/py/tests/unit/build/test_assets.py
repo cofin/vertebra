@@ -1,7 +1,5 @@
 """Dev launch and browser artifact graph coverage for WebAssembly assets."""
 
-from __future__ import annotations
-
 import importlib
 import pkgutil
 import shutil
@@ -14,12 +12,13 @@ from click.testing import CliRunner
 from vertebra.build._assets import (
     PROTECTED_METADATA_FILENAMES,
     AssetManifest,
+    ManifestEntry,
     is_protected_build_metadata_path,
 )
 from vertebra.build._config import BuildConfig
 from vertebra.build._vite import DevServerProcess
 from vertebra.build.spa import export_static_spa
-from vertebra.framework._config import AppConfig
+from vertebra.framework._config import AppConfig, CrossOriginIsolationPolicy
 from vertebra.framework.dev import DevMiddleware, TypeBridge
 from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
 from vertebra.utils.serializers import decode_json
@@ -220,3 +219,43 @@ def test_app_config_static_mounts_initializes_independently() -> None:
     first.static_mounts.append(mount)
     assert first.static_mounts == [mount]
     assert second.static_mounts == []
+
+
+def test_manifest_entry_target_decodes_and_defaults_to_none() -> None:
+    """Manifest entries decode an optional target and default to None when the key is absent."""
+    manifest = AssetManifest.from_bytes(
+        b'{"calc.js": {"file": "calc.js", "target": "worker"},'
+        b' "sw.js": {"file": "sw.js", "target": "service-worker"},'
+        b' "main.js": {"file": "main.js", "isEntry": true}}'
+    )
+
+    assert manifest.entries["calc.js"].target == "worker"
+    assert manifest.entries["sw.js"].target == "service-worker"
+    assert manifest.entries["main.js"].target is None
+
+
+@pytest.mark.parametrize("prefix", ["/lab/", "/lab"])
+def test_asset_manifest_worker_paths_filters_workers_and_normalizes_prefix(prefix: str) -> None:
+    """worker_paths returns sorted served paths of dedicated workers for the isolation policy."""
+    manifest = AssetManifest(
+        entries={
+            "main-abcdefgh.js": ManifestEntry(file="main-abcdefgh.js", is_entry=True),
+            "zeta.worker-11111111.js": ManifestEntry(file="zeta.worker-11111111.js", target="worker"),
+            "workers/alpha.js": ManifestEntry(file="workers/alpha.js", target="worker"),
+            "sw.js": ManifestEntry(file="sw.js", target="service-worker"),
+        }
+    )
+
+    paths = manifest.worker_paths(prefix)
+
+    assert paths == ("/lab/workers/alpha.js", "/lab/zeta.worker-11111111.js")
+    policy = CrossOriginIsolationPolicy(mode="require-corp", frontend_prefix="/lab", worker_paths=paths)
+    assert policy.worker_paths == paths
+    assert AssetManifest.from_bytes(b'{"main.js": {"file": "main.js"}}').worker_paths("/") == ()
+
+
+@pytest.mark.parametrize("prefix", ["", "lab/", "/lab?x", "/lab#a", "\\lab"])
+def test_asset_manifest_worker_paths_rejects_invalid_prefix(prefix: str) -> None:
+    """worker_paths rejects relative prefixes and prefixes with query, fragment, or backslash characters."""
+    with pytest.raises(ValueError, match="prefix"):
+        AssetManifest().worker_paths(prefix)
