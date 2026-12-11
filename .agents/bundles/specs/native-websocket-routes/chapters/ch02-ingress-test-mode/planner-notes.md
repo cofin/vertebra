@@ -17,7 +17,7 @@
 ## Task Summaries
 
 - `native-websocket-routes:ch02:t01`: Behaviour-preserving `admit_upgrade` extraction with unit tests. About 120 LOC of Rust.
-- `native-websocket-routes:ch02:t02`: `IngressSink`, `_bind_ingress_sink`, `detach_ingress`. About 120 LOC.
+- `native-websocket-routes:ch02:t02`: `IngressSink`, `_bind_ingress_sink`, `_detach_ingress`. About 120 LOC.
 - `native-websocket-routes:ch02:t03`: `IngressGrantTable` with the Rust rules, op encoders, reply decoder. About 200 LOC.
 - `native-websocket-routes:ch02:t04`: Python admission port, shared JSON vectors, vector test. About 240 LOC.
 - `native-websocket-routes:ch02:t05`: Rust test that runs the vectors through `admit_upgrade`. About 90 LOC of Rust.

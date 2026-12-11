@@ -63,7 +63,7 @@ This chapter delivers root R12, R13, and the ingress half of R14. It ships as th
 | `GrantStore::consume` removes the grant before comparing mount, audience, origin, and topic | `realtime.rs` |
 | Grant digests are 32 bytes; mount, audience, origin, and topic hold at most 128 bytes; sessions at most 4096 | `GrantRecord::validate` [^grant-record] |
 | `realtime_grant_put` raises `ValueError` for a bad digest or an invalid record, returns `False` for expired, duplicate, or full, and raises `RuntimeError` with no store | `realtime_grant_put` [^grant-put] |
-| Room broadcast channels hold 1024 messages; a lagging subscriber closes `1013` | `DEFAULT_BROADCAST_CAPACITY` [^pubsub], `run_realtime_connection` |
+| A socket's send queue holds 64 frames; while it is full the connection stops reading its room, which buffers 1024 messages before the subscriber lags and closes `1013` | `SOCKET_QUEUE_DEPTH` and `run_realtime_connection` in `realtime.rs`, `DEFAULT_BROADCAST_CAPACITY` [^pubsub] |
 | `RealtimeConnections` takes an injectable clock | `RealtimeConnections.__init__` [^realtime-worker] |
 | The test client resolves WebSocket targets from mounts and, after ch01, native routes | `_prepare_websocket_target` [^test-client] |
 
@@ -120,7 +120,9 @@ pub(crate) fn admit_upgrade<'a>(
 - `testing/_ingress_ops.py`: `IngressGrantTable` and the op codec (t03).
 - `testing/_ingress_admission.py`: `IngressMountConfig`, `Admission`, `match_ingress_mount`, `admit_upgrade` (t04), mirroring section 2.2 with `bind_is_loopback=True`.
 - `testing/_ingress.py`: `IngressRealtimeHarness` and `IngressRealtimeApp` (t06, t07).
-- `LiveStateTicketMount` gains `IngressSink`, `_bind_ingress_sink`, and `detach_ingress` (t02).
+- `LiveStateTicketMount` gains `IngressSink`, `_bind_ingress_sink`, and `_detach_ingress` (t02).
+- `IngressRealtimeHarness.open()` is all or nothing: when a mount fails to attach, every mount is detached and gets its native sink back (t08).
+- Ingress sessions hold at most `SOCKET_QUEUE_DEPTH` (64) unread frames through `AsyncWebSocketTestSession(max_unread_frames=...)`; room publications buffer up to `ROOM_BROADCAST_CAPACITY` (1024) behind a full queue (t07).
 
 Grant table rules, mirroring Rust and the Python binding:
 
@@ -148,8 +150,12 @@ The harness takes `now_ms` from the mount's injected clock, where Rust reads the
 | Session expired at open | close op `1008` to Python, then `WebSocketDenialError(401)` | t06 |
 | Session expires while open | close `1008` at the next event or recheck | t07 |
 | Recheck denies | close `1008` | t07 |
-| 1025 unread room messages | close `1013` | t07 |
-| `extensions={}` | `ValueError` | t06 |
+| Test stops reading: 64 unread frames, then 1025 buffered room messages | The test reads the queued frames, then close `1013` | t07 |
+| Test keeps reading while the room publishes | Every message arrives; no lag | t07 |
+| Recheck or client exit while a socket's queue is full | Returns without waiting; the socket closes after the test reads its queued frames | t07 |
+| `extensions={}` | `ValueError` with `raise_server_exceptions=True`; otherwise close `1011` | t06, t08 |
+| Ingress `websocket_connect()` outside the client context | `RuntimeError` | t08 |
+| One mount at two prefixes | Ingress entry raises `ValueError`; the mount stays usable over ASGI | t08 |
 | Client exit with open sockets | close op `1001` for each; mounts detached | t07, t08 |
 | Code calls `pubsub_publish` directly | Not delivered in ingress mode; documented | t09 |
 | Root-prefixed LiveState mount | Keeps the ASGI path, as on the server | t08 |
@@ -222,7 +228,7 @@ Planning measured the Rust commands at the plan commit: the warm-up builds cold 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- State: completed. `SyncTestClient(app, realtime_transport="ingress")` and the async client serve LiveState sockets through `IngressRealtimeHarness`: ingress grant rules, the Python `admit_upgrade` port, real `RealtimeConnections` operations, ingress close codes, room fan-out with the 1024-message lag close, and `recheck_realtime_sockets()`.
+- State: completed. `SyncTestClient(app, realtime_transport="ingress")` and the async client serve LiveState sockets through `IngressRealtimeHarness`: ingress grant rules, the Python `admit_upgrade` port, real `RealtimeConnections` operations, ingress close codes, room fan-out with the ingress backpressure (64 unread frames, 1024 buffered room messages, then the `1013` lag close), and `recheck_realtime_sockets()`.
 - `handle_realtime_upgrade` calls the extracted `admit_upgrade`, and `realtime::tests::admission_vectors` runs the shared vectors that the Python port also passes.
 - The testing and realtime guides and the test-matrix and LiveState knowledge chapters describe the mode.
 - Remaining: none.

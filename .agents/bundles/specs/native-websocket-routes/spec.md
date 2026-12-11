@@ -82,7 +82,7 @@ tags: [websocket, routing, security, testing, live-state, asyncapi]
 - Origin and guard denials answer with an HTTP status before accept. Under `ws_security`, every handshake failure, origin included, accepts and then closes with `close_codes`, like the existing ASGI security close. [^ws-security] [^ws-bridge]
 - The worker builds the router once at startup and compiles every handler then. A conflict raises `WorkerStartupError` and unwinds lifespans. All native sessions run on the primary loop. [^worker]
 - ch02 adds `realtime_transport="ingress"` to the test clients. LiveState sockets then run the production worker half (`RealtimeConnections`, grant binding, operation replies) behind a Python port of the Rust admission rules. [^realtime-worker] [^live-mount]
-- A room subscriber lags and closes `1013` after more than 1024 unread messages, the broadcast capacity. [^pubsub]
+- A socket's send queue holds 64 frames. While it is full the connection stops reading its room, and a subscriber that falls more than 1024 messages behind, the broadcast capacity, lags and closes `1013`. [^pubsub]
 <!-- truth: end -->
 
 ## 1. Specification, Context & Provenance
@@ -338,8 +338,8 @@ Host and port comparison never compares the raw scheme:
 | Handler stops reading; client keeps sending | Bridge queues 64 frames; the next frame op waits; after 30 s Rust stops forwarding and ends the connection | docs |
 | Handler sends faster than the client reads | `send_*` awaits once 64 messages are queued | ch01:t01 |
 | Client message above `ws_config` max size | Rust closes `1009` | docs |
-| Ingress mode, room subscriber with 1025 unread messages | Close `1013` | ch02:t07 |
-| Ingress mode, `extensions={}` | `ValueError`; ingress denies with HTTP status only | ch02:t06 |
+| Ingress mode, test stops reading: 64 unread frames, then 1025 buffered room messages | Queued frames, then close `1013` | ch02:t07 |
+| Ingress mode, `extensions={}` | `ValueError` with `raise_server_exceptions=True`, otherwise close `1011`; ingress denies with HTTP status only | ch02:t06, ch02:t08 |
 
 ### 2.7 Decisions
 

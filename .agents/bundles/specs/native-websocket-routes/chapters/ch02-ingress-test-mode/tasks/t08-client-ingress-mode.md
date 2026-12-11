@@ -26,8 +26,8 @@ plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: 814909c3cb8419b6b424a9252fc72ed1de381df1
-last_verified_at: 2026-12-11T16:38:51Z
-last_verified_commit: 814909c3cb8419b6b424a9252fc72ed1de381df1
+last_verified_at: 2026-12-11T17:01:16Z
+last_verified_commit: d0fec075a9b6a3cffbde476dc00efd64426740dc
 verification_evidence: "pytest src/py/tests/unit/testing/ test_live_state.py: 280 passed; ruff, mypy, pyright clean"
 sources:
   - id: test-client
@@ -54,10 +54,12 @@ Expose ingress mode on both clients (R12) [^test-client]. The default `"asgi"` k
 - `realtime_transport: Literal["asgi", "ingress"] = "asgi"` on both clients and both factories; other values raise `ValueError`.
 - Ingress mode opens the harness after app startup and awaits `aclose()` before app shutdown.
 - `_prepare_websocket_target` order in ingress mode: `harness.match(path)`, then the native router, then mounts. This matches the Rust order [^upgrade-intercept].
-- `recheck_realtime_sockets()` returns the closed count; the async client's version is `async def`. Both raise `RuntimeError` in `"asgi"` mode or outside the client context.
+- `recheck_realtime_sockets()` returns the closed count; the async client's version is `async def`. Both raise `RuntimeError` in `"asgi"` mode or outside the client context. In ingress mode, `websocket_connect()` also raises `RuntimeError` outside the client context.
+- Harness entry is all or nothing: a mount that fails to attach leaves every mount detached with its native sink, and the error propagates.
+- Ingress sockets get `max_unread_frames=SOCKET_QUEUE_DEPTH`; other WebSocket targets stay unbounded.
 - Ticket POSTs use normal HTTP dispatch; the bound sink stores grants in the harness table.
 - Root-prefixed LiveState mounts keep the ASGI path, as on the server.
-- With `extensions={}`, the harness target raises `ValueError`; the docstring says so.
+- With `extensions={}`, the harness target raises `ValueError` under `raise_server_exceptions=True` and closes `1011` otherwise; the docstring says so.
 
 ## Test Matrix
 
@@ -71,6 +73,12 @@ Expose ingress mode on both clients (R12) [^test-client]. The default `"asgi"` k
 | `test_ingress_mode_nested_plugin_mount` | Sync | `/api/_live/doc` through the harness |
 | `test_recheck_requires_ingress_mode` | Both | `RuntimeError` |
 | `test_ingress_mode_leaves_mount_detached_after_exit` | Sync | A later `"asgi"` client stores tickets in `store` |
+| `test_failed_ingress_open_leaves_mount_usable_over_asgi` | Sync | One mount at two prefixes; a later `"asgi"` socket opens |
+| `test_ingress_websocket_needs_entered_client` | Both | `RuntimeError` before entry |
+| `test_ingress_mode_root_mount_keeps_asgi_path` | Sync | Root mount stays unattached and answers over ASGI |
+| `test_stalled_reader_lags_behind_room_and_closes_1013` | Async | 3000 publications, no reads: 65 frames, then `1013` |
+| `test_reading_socket_keeps_up_with_room` | Async | 3000 publications with a reader: all arrive in order |
+| `test_ingress_socket_without_http_response_extension` | Sync | `ValueError` or close `1011` |
 
 ## Verification
 
@@ -88,7 +96,7 @@ uv run --no-sync pytest src/py/tests/unit/testing/test_client_realtime_ingress.p
 
 ## Notes & Discoveries
 
-Both clients open the harness on entry, after lifespan startup when `run_lifespan=True`, and close it before lifespan shutdown. `IngressRealtimeHarness.publish` hands a call from another thread or event loop to the harness loop with `call_soon_threadsafe`; `test_publish_from_another_thread_reaches_waiting_socket` publishes from a second thread while a sync-client socket waits. The async half of `test_recheck_requires_ingress_mode` is `test_async_recheck_requires_ingress_mode`, and an unknown `realtime_transport` raises `ValueError`.
+Both clients open the harness on entry, after lifespan startup when `run_lifespan=True`, and close it before lifespan shutdown. `IngressRealtimeHarness.publish` hands a call from another thread or event loop to the harness loop with `call_soon_threadsafe`; `test_publish_from_another_thread_reaches_waiting_socket` publishes from a second thread while a sync-client socket waits and records the thread each delivery runs on, so a delivery off the client loop fails every run. Commit `814909c3c` also changes `_ingress.py` for this hand-off. The async half of `test_recheck_requires_ingress_mode` is `test_async_recheck_requires_ingress_mode`, and an unknown `realtime_transport` raises `ValueError`.
 
 [^test-client]: repo:src/py/vertebra/testing/_client.py::_BaseTestClient
 [^upgrade-intercept]: repo:src/rs/vertebra-http/src/response.rs

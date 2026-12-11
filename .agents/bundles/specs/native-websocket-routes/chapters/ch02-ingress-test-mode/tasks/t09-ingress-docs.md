@@ -24,8 +24,8 @@ plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: 8165d410ccbb0637ce190c0ebc21f5ee5cf5d5f6
-last_verified_at: 2026-12-11T16:38:51Z
-last_verified_commit: 8165d410ccbb0637ce190c0ebc21f5ee5cf5d5f6
+last_verified_at: 2026-12-11T17:01:16Z
+last_verified_commit: d0fec075a9b6a3cffbde476dc00efd64426740dc
 verification_evidence: "new testing.md snippet run with uv run python -: passed; scan_public_docstrings --check-leaks: passed; test_client_realtime_ingress.py: 10 passed"
 sources:
   - id: testing-guide
@@ -48,8 +48,8 @@ Add a "Testing LiveState through the ingress path" subsection [^testing-guide] a
 
 ## Contracts & Edge Cases
 
-- Cover enabling the mode, what runs for real (grants, admission, worker operations, close codes, fan-out), `recheck_realtime_sockets()`, and the 1024-message lag close.
-- Limits: tests use the app's injected clock; `extensions={}` raises; publications from code that calls `pubsub_publish` directly are not delivered; root-prefixed LiveState mounts keep the ASGI path.
+- Cover enabling the mode, what runs for real (grants, admission, worker operations, close codes, fan-out), `recheck_realtime_sockets()`, and the backpressure that ends in the `1013` lag close.
+- Limits: tests use the app's injected clock; `extensions={}` raises `ValueError` with `raise_server_exceptions=True` and otherwise closes `1011`; publications from code that calls `pubsub_publish` directly are not delivered; root-prefixed LiveState mounts keep the ASGI path.
 
 ## Test Matrix
 

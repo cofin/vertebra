@@ -3,7 +3,7 @@ type: Task
 id: "native-websocket-routes:ch02:t02"
 chapter_id: ch02-ingress-test-mode
 title: LiveState ingress sink seam
-description: Route LiveStateTicketMount ingress grants and room publications through an IngressSink protocol whose default calls the native functions, and add detach_ingress so a test harness can attach and release mounts.
+description: Route LiveStateTicketMount ingress grants and room publications through an IngressSink protocol whose default calls the native functions, and add _detach_ingress so a test harness can attach and release mounts.
 status: draft
 state: completed
 priority: P2
@@ -25,8 +25,8 @@ plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: be638aa6c1a93e848f666ae8da93c840d819e5b7
-last_verified_at: 2026-12-11T16:08:32Z
-last_verified_commit: be638aa6c1a93e848f666ae8da93c840d819e5b7
+last_verified_at: 2026-12-11T17:01:16Z
+last_verified_commit: d0fec075a9b6a3cffbde476dc00efd64426740dc
 verification_evidence: "pytest test_realtime_auth.py test_realtime_dispatch.py test_realtime_grants.py: 57 passed; ruff, mypy, pyright clean"
 sources:
   - id: live-mount
@@ -46,12 +46,12 @@ Add the seam the harness needs [^live-mount]. Production behaviour stays identic
 
 ## Contracts & Edge Cases
 
-- A `runtime_checkable` `IngressSink` protocol:
+- An `IngressSink` protocol, checked statically:
   - `put_grant(digest, mount, audience, origin, topic, session, expires_at_ms, session_expires_at_ms) -> bool`
   - `publish(topic: str, payload: bytes) -> None`
 - `_NativeIngressSink` calls `realtime_grant_put` and `pubsub_publish`; it is the default.
 - `_bind_ingress_sink(sink: IngressSink | None)`: `None` restores the native sink.
-- `detach_ingress()`: clears the ingress prefix so tickets go back to `store` and a later `attach_ingress` succeeds.
+- `_detach_ingress()`: clears the ingress prefix so tickets go back to `store` and a later `attach_ingress` succeeds.
 - `_put_ingress_grant` keeps `RuntimeError` -> `False` and `ValueError` -> log once -> `False`.
 - `publish` calls `sink.publish(self._room_topic(channel), payload)`. Code that calls `pubsub_publish` directly bypasses the sink.
 

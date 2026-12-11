@@ -28,8 +28,8 @@ plan_commit: fca54f3a7
 claimed_by: null
 claimed_at: null
 commit: 4dc45635e62c4f3ae0dc4ae42169f32b40c18d49
-last_verified_at: 2026-12-11T16:08:32Z
-last_verified_commit: 4dc45635e62c4f3ae0dc4ae42169f32b40c18d49
+last_verified_at: 2026-12-11T17:01:16Z
+last_verified_commit: d0fec075a9b6a3cffbde476dc00efd64426740dc
 verification_evidence: "pytest test_ingress_connection.py test_ingress_admission.py: 43 passed; ruff, mypy, pyright clean"
 sources:
   - id: realtime-ingress
@@ -88,7 +88,7 @@ class IngressRealtimeApp:
 | Disallowed origin | `WebSocketDenialError(403)` |
 | Unknown ticket | `WebSocketDenialError(401)` |
 | Session expired at open | close op `1008` seen by Python; `WebSocketDenialError(401)` |
-| `extensions={}` | `ValueError` |
+| `extensions={}` with `raise_server_exceptions=True` | `ValueError` |
 
 ## Public-Seam Test Blueprint
 
