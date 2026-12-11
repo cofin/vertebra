@@ -157,6 +157,36 @@ Authentication, layered policies, authorization guards, first-party sessions, ro
       members: false
       summary: false
 
+::: vertebra.framework.security.refresh_tokens.TokenDelivery
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.refresh_tokens.CookieTokenResponse
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.refresh_tokens.RefreshTokenRequest
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.refresh_tokens.TokenErrorResponse
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.TokenRouteConfig
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
 ## Local Accounts, MFA, API Keys & OAuth Vault
 
 ::: vertebra.framework.auth.local.LocalAuthService

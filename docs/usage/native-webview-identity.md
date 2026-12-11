@@ -102,6 +102,133 @@ after verifying credentials to mint the session record and binding cookie, and
 `await session_auth.logout(request, response=...)` to revoke the session and
 clear cookies.
 
+## Refresh Tokens for Browser and Native Clients
+
+`TokenPairService` pairs short-lived access JWTs from
+`LocalAccessTokenIssuer` with single-use rotating refresh tokens from
+`RefreshTokenService`. Pass it to `SecurityPlugin(token_pairs=...)` to register
+`TokenPairService`, `RefreshTokenService`, and `RefreshTokenStore` for
+dependency injection, and add `token_routes=TokenRouteConfig()` to serve
+`POST /auth/refresh` and `POST /auth/logout`. Your login handler verifies
+credentials, calls `issue_pair`, and hands the pair to
+`deliver(pair, TokenDelivery.COOKIE | TokenDelivery.BEARER, request=...)`.
+Cookie delivery sets both HttpOnly cookies and returns a
+`CookieTokenResponse` holding only lifetimes, so page scripts never see a
+token. Bearer delivery returns the full `TokenPair` for native clients.
+
+```python
+import os
+
+from vertebra import Vertebra, post
+from vertebra._vertebra import Request
+from vertebra.framework import NotAuthorizedException
+from vertebra.framework.auth.local import LocalAccessTokenIssuer
+from vertebra.framework.security import (
+    CookieTokenResponse,
+    CsrfConfig,
+    JWTAuthGuard,
+    KeyRing,
+    MemoryAccessTokenRevocationStore,
+    MemoryRefreshTokenStore,
+    MemorySecurityEpochStore,
+    Principal,
+    RefreshTokenService,
+    SecurityConfig,
+    SecurityPlugin,
+    TokenCookieConfig,
+    TokenDelivery,
+    TokenPair,
+    TokenPairService,
+    TokenRouteConfig,
+    public,
+)
+
+signing_key = os.environ.get("JWT_SIGNING_KEY", "dev-only-jwt-signing-key-32-bytes").encode()
+issuer = "https://auth.example.com"
+audience = "example-api"
+epoch_store = MemorySecurityEpochStore()
+revocation_store = MemoryAccessTokenRevocationStore()
+token_cookies = TokenCookieConfig()
+
+token_pairs = TokenPairService(
+    LocalAccessTokenIssuer(KeyRing(signing_key), issuer=issuer, audience=audience),
+    RefreshTokenService(MemoryRefreshTokenStore(), epoch_store=epoch_store),
+    cookie_config=token_cookies,
+    revocation_store=revocation_store,
+)
+
+
+@post("/auth/login", auth=public())
+async def login(request: Request) -> TokenPair | CookieTokenResponse:
+    principal = Principal(subject="user-123")
+    pair = await token_pairs.issue_pair(principal)
+    if not isinstance(pair, TokenPair):
+        raise NotAuthorizedException("Sign-in failed")
+    native = request.headers.get("x-client") == "native"
+    delivery = TokenDelivery.BEARER if native else TokenDelivery.COOKIE
+    return token_pairs.deliver(pair, delivery, request=request)
+
+
+app = Vertebra(
+    route_handlers=[login],
+    plugins=[
+        SecurityPlugin(
+            SecurityConfig(
+                csrf=CsrfConfig(secret=os.environ.get("CSRF_SECRET", "dev-only-csrf-secret")),
+                token_cookies=token_cookies,
+                revocation_store=revocation_store,
+                epoch_store=epoch_store,
+            ),
+            jwt_auth=JWTAuthGuard(signing_key, issuer=issuer, audience=audience),
+            token_pairs=token_pairs,
+            token_routes=TokenRouteConfig(),
+        )
+    ],
+)
+```
+
+`SecurityPlugin` checks the wiring at construction. `token_pairs.cookie_config`
+must equal `SecurityConfig.token_cookies`, cookie delivery with `token_routes`
+requires `CsrfConfig`, and the service's revocation and epoch stores must be
+the stores the JWT verifiers read (`SecurityConfig.revocation_store`, else the
+verifier's own `revocation`, and `SecurityConfig.epoch_store`). An application
+route already registered at `refresh_path` or `logout_path` is an error.
+
+Both endpoints are `public()` and use the `csrf_exempt_cookieless` route
+option: a request carrying any security cookie needs a valid CSRF header, and
+a native client posting only a JSON body needs none. The refresh endpoint reads
+the token from a JSON `{"refresh_token": ...}` body first, then from the
+refresh cookie, and answers in cookie mode when the request carries the refresh
+cookie:
+
+| Result | Status | Body | Notes |
+| --- | --- | --- | --- |
+| Rotated, Bearer delivery | 200 | `TokenPair` | `Cache-Control: no-store`, `Pragma: no-cache` |
+| Rotated, cookie delivery | 200 | `CookieTokenResponse` | Same headers, plus rotated HttpOnly cookies |
+| Malformed JSON or no token | 400 | `TokenErrorResponse(error="invalid_request")` | Cookies kept |
+| `invalid` | 401 | `error="invalid_grant"`, `outcome="invalid"` | Cookies kept |
+| `expired`, `replay_detected`, `revoked`, `epoch_mismatch` | 401 | `error="invalid_grant"` with the outcome | Cookies cleared in cookie mode |
+| Access-token issuance failed after rotation | 401 or 503 | `invalid_grant` or `temporarily_unavailable` | Family revoked; cookies cleared in cookie mode |
+| `rate_limited` | 429 | `error="rate_limited"` | `Retry-After` when known |
+| `unavailable` | 503 | `error="temporarily_unavailable"` | `Retry-After` when known; cookies kept |
+
+Every response carries `Cache-Control: no-store`. The logout endpoint verifies
+the Bearer header or access cookie without rejecting expired or forged tokens,
+revokes only the presented refresh token's family plus the caller's access
+token, clears token cookies the request carried, and returns `204`. Other
+devices keep their sessions. A store failure returns `503` and leaves cookies
+in place so the client can retry. Outside the built-in endpoints,
+`TokenPairService.end_session(refresh_token=..., principal=...)` performs the
+same single-session logout.
+
+A native client refreshes with a JSON body and no cookies:
+
+```bash
+curl -X POST https://api.example.com/auth/refresh \
+  -H "content-type: application/json" \
+  -d '{"refresh_token": "<refresh token>"}'
+```
+
 ## Local Accounts, TOTP MFA & API Keys
 
 Build first-party password accounts, email verification and recovery flows,

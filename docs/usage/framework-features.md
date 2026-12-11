@@ -338,6 +338,13 @@ Configure `CsrfConfig` and `SecurityHeadersConfig` on `SecurityConfig`:
   `SecurityConfig(csrf_exempt_header_credentials=True)` to exempt verified
   header-only credentials (such as Bearer JWTs or API keys) from CSRF when
   security cookies and sessions are absent.
+- **Cookieless CSRF exemption**: Set route opts
+  `{"csrf_required": True, "csrf_exempt_cookieless": True}` to require CSRF
+  only when the request carries a security cookie (access, refresh, CSRF,
+  session, or binding). Requests without such cookies, such as a native client
+  posting a JSON body, skip the check, and requests with two `Cookie` header
+  lines are always checked. The built-in `SecurityPlugin(token_routes=...)`
+  refresh and logout endpoints use this option.
 - **Hardened security headers & CSP nonces**: Use
   `SecurityHeadersConfig.hardened(csp=ContentSecurityPolicy(...))` to apply
   `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
@@ -498,6 +505,10 @@ and guards of every registered route before deployment:
 vtb security routes app:app
 vtb security routes --json app:app
 ```
+
+The CSRF column reads `issue-cookie`, `required`, `required (header-exempt)`
+for routes exempting verified header credentials, `required (cookieless-exempt)`
+for routes using `csrf_exempt_cookieless`, or `-` when CSRF does not apply.
 
 ## OpenAPI, Scalar UI & AsyncAPI
 
