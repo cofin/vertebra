@@ -160,7 +160,9 @@ from vertebra.framework.security import Principal
 
 
 class Accounts(Protocol):
-    async def save_pending_signup(self, signup_tx: str, *, user_name: str) -> None: ...
+    async def save_pending_signup(
+        self, signup_tx: str, *, user_name: str
+    ) -> None: ...
 
     async def pending_user_name(self, signup_tx: str) -> str: ...
 
@@ -204,8 +206,12 @@ async def finish_signup(
 ) -> dict[str, str]:
     user_name = await accounts.pending_user_name(signup_tx)
 
-    async def create_account(user_handle: bytes, credential: PasskeyCredential) -> Principal:
-        account_id = await accounts.insert(user_name=user_name, user_handle=user_handle)
+    async def create_account(
+        user_handle: bytes, credential: PasskeyCredential
+    ) -> Principal:
+        account_id = await accounts.insert(
+            user_name=user_name, user_handle=user_handle
+        )
         return Principal(subject=account_id)
 
     async def discard_account(principal: Principal) -> None:

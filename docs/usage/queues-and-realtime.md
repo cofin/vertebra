@@ -522,7 +522,12 @@ its new visibility group.
 from collections.abc import AsyncIterator
 from typing import Any
 
-from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode
+from vertebra.framework.live import (
+    LiveState,
+    LiveStateRoom,
+    StateDeltaFrame,
+    StateOpcode,
+)
 from vertebra.framework.realtime_auth import LiveStateTicketMount
 from vertebra.framework.security import Principal
 
