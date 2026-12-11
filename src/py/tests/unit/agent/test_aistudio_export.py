@@ -1,7 +1,5 @@
 """Unit tests for Google AI Studio Build exporter (Python 3.12+ and Node 22 web runtimes)."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import io
@@ -436,15 +434,29 @@ async def test_web_server_relays_acp_websocket_to_vertebra_url(tmp_path: Path) -
     plugin = _make_acp_plugin(ACPConfig(path=_UPSTREAM_ACP_PATH, allowed_origins=(_STUDIO_ORIGIN,)))
     bundle = _export_web_bundle(plugin, tmp_path)
     assert plugin.acp_mount is not None
+    seen: list[dict[str, str]] = []
+    browser_headers = {
+        "Origin": _STUDIO_ORIGIN,
+        "Cookie": "session=secret",
+        "User-Agent": "studio-browser/1.0",
+        "Sec-WebSocket-Protocol": "acp.v1",
+    }
     async with (
-        _serve_asgi(_relay_upstream_app(_UPSTREAM_ACP_PATH, plugin.acp_mount)) as upstream_port,
+        _serve_asgi(_relay_upstream_app(_UPSTREAM_ACP_PATH, plugin.acp_mount, seen)) as upstream_port,
         _run_generated_server(node, bundle, {"VERTEBRA_URL": f"http://127.0.0.1:{upstream_port}"}) as port,
-        ACPClient.from_websocket(
-            f"ws://127.0.0.1:{port}/api/acp", headers={"Origin": _STUDIO_ORIGIN}, timeout_s=10.0
-        ) as client,
     ):
-        result = await client.initialize()
+        async with ACPClient.from_websocket(
+            f"ws://127.0.0.1:{port}/api/acp", headers=browser_headers, timeout_s=10.0
+        ) as client:
+            result = await client.initialize()
+        refused = await _handshake_status(f"ws://127.0.0.1:{port}/api/acp", origin="https://evil.example")
     assert result["protocolVersion"] == 1
+    assert refused == 403
+    relayed = seen[0]
+    assert "cookie" not in relayed
+    assert relayed["origin"] == _STUDIO_ORIGIN
+    assert relayed["user-agent"] == "studio-browser/1.0"
+    assert relayed["sec-websocket-protocol"] == "acp.v1"
 
 
 @pytest.mark.anyio
@@ -474,7 +486,7 @@ async def test_web_server_acp_relay_forwards_origin_to_ws_security_upstream(tmp_
     bundle = _export_web_bundle(plugin, tmp_path)
     assert plugin.acp_mount is not None
     async with (
-        _serve_asgi(_relay_upstream_app(_UPSTREAM_ACP_PATH, plugin.acp_mount)) as upstream_port,
+        _serve_asgi(_relay_upstream_app(_UPSTREAM_ACP_PATH, plugin.acp_mount, [])) as upstream_port,
         _run_generated_server(node, bundle, {"VERTEBRA_URL": f"http://127.0.0.1:{upstream_port}"}) as port,
     ):
         allowed = await issuer.issue(subject_id="alice", route_name="acp", origin=_STUDIO_ORIGIN)
@@ -495,11 +507,23 @@ async def test_web_server_acp_relay_forwards_origin_to_ws_security_upstream(tmp_
 
 
 @pytest.mark.anyio
-async def test_web_server_acp_relay_rejects_invalid_vertebra_url(tmp_path: Path) -> None:
-    """A VERTEBRA_URL that is not an http(s) URL fails the handshake with 502."""
+@pytest.mark.parametrize(
+    "vertebra_url",
+    [
+        pytest.param("ftp://x", id="non-http-scheme"),
+        pytest.param("http://127.0.0.1:{upstream_port}?debug=1", id="query-string"),
+    ],
+)
+async def test_web_server_acp_relay_rejects_invalid_vertebra_url(tmp_path: Path, vertebra_url: str) -> None:
+    """A VERTEBRA_URL that is not a plain http(s) base URL fails the handshake with 502, even with a live upstream."""
     node = _require_node()
-    bundle = _export_web_bundle(_make_acp_plugin(ACPConfig(path=_UPSTREAM_ACP_PATH)), tmp_path)
-    async with _run_generated_server(node, bundle, {"VERTEBRA_URL": "ftp://x"}) as port:
+    plugin = _make_acp_plugin(ACPConfig(path=_UPSTREAM_ACP_PATH, allowed_origins=(_STUDIO_ORIGIN,)))
+    bundle = _export_web_bundle(plugin, tmp_path)
+    assert plugin.acp_mount is not None
+    async with (
+        _serve_asgi(_relay_upstream_app(_UPSTREAM_ACP_PATH, plugin.acp_mount, [])) as upstream_port,
+        _run_generated_server(node, bundle, {"VERTEBRA_URL": vertebra_url.format(upstream_port=upstream_port)}) as port,
+    ):
         assert await _handshake_status(f"ws://127.0.0.1:{port}/api/acp", origin=_STUDIO_ORIGIN) == 502
 
 
@@ -521,7 +545,7 @@ async def test_web_server_rejects_upgrade_on_unknown_path(tmp_path: Path) -> Non
     bundle = _export_web_bundle(plugin, tmp_path)
     assert plugin.acp_mount is not None
     async with (
-        _serve_asgi(_relay_upstream_app(_UPSTREAM_ACP_PATH, plugin.acp_mount)) as upstream_port,
+        _serve_asgi(_relay_upstream_app(_UPSTREAM_ACP_PATH, plugin.acp_mount, [])) as upstream_port,
         _run_generated_server(node, bundle, {"VERTEBRA_URL": f"http://127.0.0.1:{upstream_port}"}) as port,
     ):
         assert await _handshake_status(f"ws://127.0.0.1:{port}/api/other", origin=_STUDIO_ORIGIN) == 404
@@ -576,6 +600,37 @@ async def test_web_server_proxies_mcp_session_headers_and_streams_body(tmp_path:
     assert len(seen) == 1
     assert seen[0]["mcp-session-id"] == "s-0"
     assert "cookie" not in seen[0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "request_head",
+    [
+        pytest.param(
+            b"GET http://[/api/acp HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+            b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            id="upgrade",
+        ),
+        pytest.param(b"GET http://[/x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", id="plain"),
+    ],
+)
+async def test_web_server_answers_malformed_request_target_with_400(tmp_path: Path, request_head: bytes) -> None:
+    """A request target that is not a parseable URL gets 400 and the server keeps serving."""
+    node = _require_node()
+    bundle = _export_web_bundle(_make_acp_plugin(ACPConfig(path=_UPSTREAM_ACP_PATH)), tmp_path)
+    async with _run_generated_server(node, bundle, {"VERTEBRA_URL": "http://127.0.0.1:9"}) as port:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(request_head)
+            await writer.drain()
+            status_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        async with httpx.AsyncClient(trust_env=False) as http:
+            health = await http.get(f"http://127.0.0.1:{port}/api/health")
+    assert status_line.split(b" ", 2)[1] == b"400"
+    assert health.status_code == 200
 
 
 class _StaticProvider:
@@ -652,8 +707,12 @@ async def _serve_asgi(app: Any) -> AsyncIterator[int]:
         server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
         serving = asyncio.create_task(server.serve(sockets=[listener]))
         try:
-            while not server.started:
-                await asyncio.sleep(0.01)
+            async with asyncio.timeout(10.0):
+                while not server.started and not serving.done():
+                    await asyncio.sleep(0.01)
+            if serving.done():
+                await serving
+                pytest.fail("uvicorn stopped before it started serving")
             yield port
         finally:
             server.should_exit = True
@@ -690,8 +749,10 @@ async def _run_generated_server(command: list[str], bundle_dir: Path, env: Mappi
         await process.wait()
 
 
-def _relay_upstream_app(acp_path: str, mount: Any) -> Any:
+def _relay_upstream_app(acp_path: str, mount: Any, seen: list[dict[str, str]]) -> Any:
     async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "websocket":
+            seen.append({name.decode("latin1"): value.decode("latin1") for name, value in scope["headers"]})
         if scope["path"] == acp_path:
             await mount(scope, receive, send)
             return
