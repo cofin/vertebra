@@ -277,10 +277,10 @@ The browser passkey integration fixture uses a Chromium virtual authenticator fo
 
 [^passkeys]: `src/py/vertebra/framework/auth/passkeys.py` and `src/py/tests/unit/framework/test_passkeys.py`.
 [^oauth]: `src/py/vertebra/framework/auth/oauth.py` and `src/py/tests/unit/framework/test_oauth_pkce.py`.
-[^associations]: `src/py/vertebra/framework/auth/associations.py` and `docs/usage/native-webview-identity.md`.
+[^associations]: `src/py/vertebra/framework/auth/associations.py` and `docs/usage/native-webview-identity/native-apps.md`.
 [^refresh-tokens]: `src/py/vertebra/framework/security/refresh_tokens.py` — `RefreshTokenService`, `TokenPairService`, and the refresh-token stores in `_refresh_stores.py`.
 [^token-cookies]: `src/py/vertebra/framework/security/_config.py::TokenCookieConfig` — HttpOnly access and refresh token cookies; `jwt_cookie` mechanism in `security/plugin.py`.
-[^identity-verification]: `src/py/tests/integration/framework/test_passkey_browser.py`, `src/py/tests/unit/framework/test_oauth_pkce.py`, and `docs/usage/native-webview-identity.md`.
+[^identity-verification]: `src/py/tests/integration/framework/test_passkey_browser.py`, `src/py/tests/unit/framework/test_oauth_pkce.py`, `docs/usage/native-webview-identity/passkeys.md`, and `docs/usage/native-webview-identity/oauth.md`.
 
 [^src-framework-init-py]: `src/py/vertebra/framework/__init__.py` — Python implementation module (src/py/vertebra/framework/__init__.py).
 [^src-framework-plugins-py]: `src/py/vertebra/framework/_plugins.py` — Python implementation module (src/py/vertebra/framework/_plugins.py).
