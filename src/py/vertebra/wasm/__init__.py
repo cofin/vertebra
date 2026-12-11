@@ -59,8 +59,13 @@ class WASMSandboxPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Capability-based WASI 0.2 sandbox policy for untrusted Wasm plugins and agent tools.
 
     ``allow_network``, ``allowed_preopen_dirs``, and ``env_vars`` widen guest privilege. A module
-    registered with ``exports`` has no WASI sandbox, so it rejects all three. A Wasmtime guest
-    module accepts each one only when the installed runtime can enforce it.
+    registered with ``exports`` runs Python callables in-process with no WASI sandbox, so it
+    rejects all three when the module is registered. A Wasmtime guest module accepts each one only
+    when the installed runtime can enforce it.
+
+    A Wasmtime guest given ``env_vars`` sees exactly those variables through WASI and none of the
+    host process environment. Keys must be non-empty and contain neither ``=`` nor NUL, and values
+    must not contain NUL.
 
     ``max_fuel``, ``max_memory_bytes``, and ``epoch_timeout_ms`` bound resources and never grant
     privilege. A Wasmtime guest module enforces ``epoch_timeout_ms`` through epoch interruption, so
@@ -86,6 +91,13 @@ class WASMSandboxPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if self.epoch_timeout_ms <= 0:
             msg = "epoch_timeout_ms must be > 0"
             raise ValueError(msg)
+        for key, value in self.env_vars.items():
+            if not key or "=" in key or "\0" in key:
+                msg = f"env_vars key {key!r} must be non-empty and contain neither '=' nor NUL"
+                raise ValueError(msg)
+            if "\0" in value:
+                msg = f"env_vars value for {key!r} must not contain NUL"
+                raise ValueError(msg)
 
 
 class WASMModuleConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -277,8 +289,8 @@ class WASMPluginHost:
                 wasi_cfg = _wasmtime.WasiConfig()
                 if hasattr(wasi_cfg, "inherit_network"):
                     wasi_cfg.inherit_network(cfg.policy.allow_network)
-                for env_key, env_val in cfg.policy.env_vars.items():
-                    wasi_cfg.set_env(env_key, env_val)
+                if cfg.policy.env_vars:
+                    wasi_cfg.env = list(cfg.policy.env_vars.items())
                 for preopen_dir in cfg.policy.allowed_preopen_dirs:
                     wasi_cfg.preopen_dir(preopen_dir, preopen_dir)
                 store.set_wasi(wasi_cfg)
@@ -471,8 +483,10 @@ def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = 
 
     ``allow_network=True``, non-empty ``allowed_preopen_dirs``, and non-empty ``env_vars`` widen
     guest privilege. ``exports_mode=True`` always rejects them because Python host-export callables
-    run outside any WASI sandbox. Wasmtime mode rejects each one unless the runtime exposes the
-    WASI hooks that enforce it.
+    run in-process outside any WASI sandbox. Wasmtime mode rejects each one unless the runtime
+    exposes the WASI hooks that enforce it: ``WasiConfig.inherit_network``,
+    ``WasiConfig.preopen_dir``, or the ``WasiConfig.env`` setter, plus ``Linker.define_wasi`` and
+    ``Store.set_wasi``.
 
     ``epoch_timeout_ms`` is a resource bound. Exports mode accepts any positive value and enforces
     it as a post-return deadline. Wasmtime mode rejects a non-default value unless the runtime
@@ -493,32 +507,43 @@ def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = 
     config_cls = None if _wasmtime is None else getattr(_wasmtime, "Config", None)
     engine_cls = None if _wasmtime is None else getattr(_wasmtime, "Engine", None)
 
+    if exports_mode:
+        widening = [
+            name
+            for name, requested in (
+                ("allow_network", policy.allow_network),
+                ("allowed_preopen_dirs", bool(policy.allowed_preopen_dirs)),
+                ("env_vars", bool(policy.env_vars)),
+            )
+            if requested
+        ]
+        if widening:
+            fields = ", ".join(f"WASMSandboxPolicy.{name}" for name in widening)
+            msg = (
+                f"{fields} cannot apply to Python exports, which run in-process without a WASI sandbox; "
+                "register a Wasmtime guest module instead"
+            )
+            raise ImproperConfigurationError(msg)
+        return
+
     has_wasi_link = _has_runtime_attr(linker_cls, "define_wasi") and _has_runtime_attr(store_cls, "set_wasi")
 
-    if policy.allow_network and (
-        exports_mode or not _has_runtime_attr(wasi_cls, "inherit_network") or not has_wasi_link
-    ):
+    if policy.allow_network and (not _has_runtime_attr(wasi_cls, "inherit_network") or not has_wasi_link):
         msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allow_network=True"
         raise ImproperConfigurationError(msg)
 
-    if policy.allowed_preopen_dirs and (
-        exports_mode or not _has_runtime_attr(wasi_cls, "preopen_dir") or not has_wasi_link
-    ):
+    if policy.allowed_preopen_dirs and (not _has_runtime_attr(wasi_cls, "preopen_dir") or not has_wasi_link):
         msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allowed_preopen_dirs"
         raise ImproperConfigurationError(msg)
 
-    if policy.env_vars and (exports_mode or not _has_runtime_attr(wasi_cls, "set_env") or not has_wasi_link):
+    if policy.env_vars and (not _has_runtime_attr(wasi_cls, "env") or not has_wasi_link):
         msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.env_vars"
         raise ImproperConfigurationError(msg)
 
-    if (
-        not exports_mode
-        and policy.epoch_timeout_ms != 500
-        and (
-            not _has_runtime_attr(config_cls, "epoch_interruption", instantiate_if_missing=True)
-            or not _has_runtime_attr(engine_cls, "increment_epoch")
-            or not _has_runtime_attr(store_cls, "set_epoch_deadline")
-        )
+    if policy.epoch_timeout_ms != 500 and (
+        not _has_runtime_attr(config_cls, "epoch_interruption", instantiate_if_missing=True)
+        or not _has_runtime_attr(engine_cls, "increment_epoch")
+        or not _has_runtime_attr(store_cls, "set_epoch_deadline")
     ):
         msg = "Active WASM runtime cannot enforce custom WASMSandboxPolicy.epoch_timeout_ms"
         raise ImproperConfigurationError(msg)

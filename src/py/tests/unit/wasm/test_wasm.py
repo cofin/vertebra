@@ -28,6 +28,21 @@ _ADD_WASM = bytes.fromhex("0061736d0100000001070160027f7f017f0302010007070103616
 _SPIN_WASM = bytes.fromhex(
     "0061736d0100000001040160000003020100070801047370696e00000a0901070003400c000b0b000d046e616d65030601000100016c"
 )
+_ENV_READER_WAT = """
+(module
+  (import "wasi_snapshot_preview1" "environ_sizes_get" (func $sizes (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "environ_get" (func $get (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "env_count") (result i32)
+    (drop (call $sizes (i32.const 0) (i32.const 4)))
+    (i32.load (i32.const 0)))
+  (func (export "env_size") (result i32)
+    (drop (call $sizes (i32.const 0) (i32.const 4)))
+    (i32.load (i32.const 4)))
+  (func (export "env_byte") (param $index i32) (result i32)
+    (drop (call $get (i32.const 1024) (i32.const 4096)))
+    (i32.load8_u (i32.add (i32.const 4096) (local.get $index)))))
+"""
 _PRODUCTION_POLICY = WASMSandboxPolicy(
     max_memory_bytes=16_777_216,
     max_fuel=1_000_000,
@@ -219,27 +234,32 @@ def test_wasm_unsupported_policy_fails_closed_on_host_and_wasmtime_register(
         host.register_module(cfg)
 
 
-@pytest.mark.parametrize("use_minimal_wasmtime", [False, True])
+@pytest.mark.parametrize("runtime", ["absent", "minimal", "installed"])
 @pytest.mark.parametrize(
-    "policy",
+    ("policy", "field"),
     [
-        WASMSandboxPolicy(allow_network=True),
-        WASMSandboxPolicy(allowed_preopen_dirs=("/tmp",)),
-        WASMSandboxPolicy(env_vars={"API_KEY": "test-token-placeholder"}),
+        (WASMSandboxPolicy(allow_network=True), "allow_network"),
+        (WASMSandboxPolicy(allowed_preopen_dirs=("/tmp",)), "allowed_preopen_dirs"),
+        (WASMSandboxPolicy(env_vars={"API_KEY": "test-token-placeholder"}), "env_vars"),
     ],
 )
 def test_wasm_security_widening_policy_fails_closed_on_exports(
     monkeypatch: pytest.MonkeyPatch,
     policy: WASMSandboxPolicy,
-    use_minimal_wasmtime: bool,
+    field: str,
+    runtime: str,
 ) -> None:
-    """Verify security-widening WASMSandboxPolicy fields fail closed in exports_mode=True."""
-    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
+    """Verify exports-mode registration rejects each widening field by name, whatever runtime is installed."""
+    if runtime == "installed" and wasm_mod._wasmtime is None:
+        pytest.skip("wasmtime extra is not installed")
+    if runtime != "installed":
+        monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if runtime == "minimal" else None)
 
     host = WASMPluginHost()
     cfg = WASMModuleConfig(name="exports_guest", wasm_source=WASM_MAGIC_HEADER, policy=policy)
-    with pytest.raises(ImproperConfigurationError):
+    with pytest.raises(ImproperConfigurationError, match=rf"WASMSandboxPolicy\.{field} cannot apply to Python exports"):
         host.register_module(cfg, exports={"ping": lambda: "pong"})
+    assert "exports_guest" not in host.registered_modules
 
 
 @pytest.mark.parametrize("use_minimal_wasmtime", [False, True])
@@ -293,8 +313,7 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_ticker_idle_exit(
         def inherit_network(self, allow: bool) -> None:
             events.append(("inherit_network", allow))
 
-        def set_env(self, key: str, value: str) -> None:
-            events.append(("set_env", (key, value)))
+        env = property(fset=lambda _self, pairs: events.append(("env", pairs)))
 
         def preopen_dir(self, host_path: str, guest_path: str) -> None:
             events.append(("preopen_dir", (host_path, guest_path)))
@@ -386,7 +405,7 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_ticker_idle_exit(
     assert ("set_limits", 4096) in events
     assert ("set_epoch_deadline", 16) in events
     assert ("inherit_network", True) in events
-    assert ("set_env", ("APP_ENV", "test-token-placeholder")) in events
+    assert ("env", [("APP_ENV", "test-token-placeholder")]) in events
     assert ("preopen_dir", ("/sandbox/in", "/sandbox/in")) in events
     assert ("set_wasi", False) in events
     assert ("define_wasi", None) in events
@@ -425,6 +444,58 @@ def test_wasm_wasmtime_epoch_timeout_interrupts_spinning_guest() -> None:
     host.register_module(WASMModuleConfig(name="spin_guest", wasm_source=_SPIN_WASM, policy=policy))
     with pytest.raises(WASMExecutionError, match="interrupt"):
         host.call_export("spin_guest", "spin")
+
+
+def _read_guest_environ(host: WASMPluginHost, module_name: str) -> tuple[int, bytes]:
+    """Read the WASI environment a guest sees through its ``env_count``, ``env_size``, and ``env_byte`` exports.
+
+    Args:
+        host: Host with the ``_ENV_READER_WAT`` guest registered.
+        module_name: Registered module name.
+
+    Returns:
+        The variable count and the raw ``KEY=VALUE\\0`` environment block.
+    """
+    count = host.call_export(module_name, "env_count")
+    size = host.call_export(module_name, "env_size")
+    block = bytes(host.call_export(module_name, "env_byte", index) for index in range(size))
+    return count, block
+
+
+@pytest.mark.parametrize(
+    ("env_vars", "expected_block"),
+    [
+        ({"APP_MODE": "edge"}, b"APP_MODE=edge\x00"),
+        ({"APP_MODE": "edge", "REGION": "eu-west", "EMPTY": ""}, b"APP_MODE=edge\x00REGION=eu-west\x00EMPTY=\x00"),
+    ],
+)
+def test_wasm_wasmtime_guest_receives_exactly_policy_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+    env_vars: dict[str, str],
+    expected_block: bytes,
+) -> None:
+    """Verify a Wasmtime WASI guest sees the policy's env_vars and none of the host environment."""
+    wasm_source = pytest.importorskip("wasmtime").wat2wasm(_ENV_READER_WAT)
+    monkeypatch.setenv("VERTEBRA_WASM_HOST_ONLY", "host-secret-placeholder")
+    host = WASMPluginHost()
+    policy = WASMSandboxPolicy(env_vars=env_vars)
+    host.register_module(WASMModuleConfig(name="env_guest", wasm_source=wasm_source, policy=policy))
+    assert _read_guest_environ(host, "env_guest") == (len(env_vars), expected_block)
+
+
+@pytest.mark.parametrize(
+    ("env_vars", "message"),
+    [
+        ({"": "value"}, "must be non-empty"),
+        ({"APP=MODE": "edge"}, "neither '=' nor NUL"),
+        ({"APP\x00MODE": "edge"}, "neither '=' nor NUL"),
+        ({"APP_MODE": "ed\x00ge"}, "must not contain NUL"),
+    ],
+)
+def test_wasm_policy_rejects_malformed_env_vars(env_vars: dict[str, str], message: str) -> None:
+    """Verify WASMSandboxPolicy rejects env_vars entries that cannot form a ``KEY=VALUE`` WASI variable."""
+    with pytest.raises(ValueError, match=message):
+        WASMSandboxPolicy(env_vars=env_vars)
 
 
 def test_wasm_exports_epoch_timeout_fails_overrunning_call() -> None:
