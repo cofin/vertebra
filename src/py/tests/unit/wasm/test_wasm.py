@@ -43,6 +43,21 @@ _ENV_READER_WAT = """
     (drop (call $get (i32.const 1024) (i32.const 4096)))
     (i32.load8_u (i32.add (i32.const 4096) (local.get $index)))))
 """
+_STDIO_ARGS_WAT = """
+(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 64) "hello\\n")
+  (func (export "say_hello") (result i32)
+    (i32.store (i32.const 0) (i32.const 64))
+    (i32.store (i32.const 4) (i32.const 6))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (i32.load (i32.const 8)))
+  (func (export "argc") (result i32)
+    (drop (call $args_sizes (i32.const 16) (i32.const 20)))
+    (i32.load (i32.const 16))))
+"""
 _PRODUCTION_POLICY = WASMSandboxPolicy(
     max_memory_bytes=16_777_216,
     max_fuel=1_000_000,
@@ -172,6 +187,8 @@ def _make_minimal_wasmtime(
                 on_increment()
 
     class _MinimalModule:
+        imports: tuple[Any, ...] = ()
+
         def __init__(self, engine: Any, raw: bytes) -> None:
             _ = (engine, raw)
 
@@ -209,6 +226,27 @@ def _make_minimal_wasmtime(
     )
 
 
+@pytest.mark.parametrize("use_minimal_wasmtime", [False, True])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        WASMSandboxPolicy(allow_network=True),
+        WASMSandboxPolicy(allowed_preopen_dirs=("/tmp",)),
+        WASMSandboxPolicy(env_vars={"API_KEY": "test-token-placeholder"}),
+    ],
+)
+def test_wasm_host_policy_rejects_unenforceable_widening_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    policy: WASMSandboxPolicy,
+    use_minimal_wasmtime: bool,
+) -> None:
+    """Verify a host policy fails closed on widening fields no runtime can enforce, with or without wasmtime."""
+    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
+
+    with pytest.raises(ImproperConfigurationError):
+        WASMPluginHost(policy=policy)
+
+
 @pytest.mark.parametrize(
     "policy",
     [
@@ -218,20 +256,33 @@ def _make_minimal_wasmtime(
         WASMSandboxPolicy(epoch_timeout_ms=250),
     ],
 )
-def test_wasm_unsupported_policy_fails_closed_on_host_and_wasmtime_register(
+def test_wasm_unsupported_policy_fails_closed_on_wasmtime_register(
     monkeypatch: pytest.MonkeyPatch,
     policy: WASMSandboxPolicy,
 ) -> None:
-    """Verify non-default WASMSandboxPolicy fields fail closed in exports_mode=False when unsupported."""
+    """Verify guest registration rejects policy fields the installed runtime cannot enforce."""
     monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime())
-
-    with pytest.raises(ImproperConfigurationError):
-        WASMPluginHost(policy=policy)
 
     host = WASMPluginHost()
     cfg = WASMModuleConfig(name="wasm_guest", wasm_source=WASM_MAGIC_HEADER, policy=policy)
     with pytest.raises(ImproperConfigurationError):
         host.register_module(cfg)
+
+
+@pytest.mark.parametrize("use_minimal_wasmtime", [False, True])
+def test_wasm_host_policy_accepts_custom_epoch_timeout_for_exports(
+    monkeypatch: pytest.MonkeyPatch,
+    use_minimal_wasmtime: bool,
+) -> None:
+    """Verify a host policy with a custom epoch_timeout_ms serves exports modules on any runtime."""
+    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
+
+    host = WASMPluginHost(policy=WASMSandboxPolicy(epoch_timeout_ms=250))
+    host.register_module(
+        WASMModuleConfig(name="ping_guest", wasm_source=WASM_MAGIC_HEADER), exports={"ping": lambda: "pong"}
+    )
+    assert host.get_module("ping_guest").policy == WASMSandboxPolicy(epoch_timeout_ms=250)
+    assert host.call_export("ping_guest", "ping") == "pong"
 
 
 @pytest.mark.parametrize("runtime", ["absent", "minimal", "installed"])
@@ -298,6 +349,8 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_ticker_idle_exit(
             events.append(("increment_epoch", None))
 
     class _FakeModule:
+        imports: tuple[Any, ...] = ()
+
         def __init__(self, engine: _FakeEngine, raw: bytes) -> None:
             _ = (engine, raw)
 
@@ -422,7 +475,8 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_ticker_idle_exit(
     assert not any(t.name == ticker_name and t.is_alive() for t in threading.enumerate())
 
     events.clear()
-    host.register_module(WASMModuleConfig(name="pure_mod", wasm_source=WASM_MAGIC_HEADER))
+    pure_policy = WASMSandboxPolicy(max_memory_bytes=4096, max_fuel=5000, epoch_timeout_ms=150)
+    host.register_module(WASMModuleConfig(name="pure_mod", wasm_source=WASM_MAGIC_HEADER, policy=pure_policy))
     assert host.call_export("pure_mod", "ok", 10) == 11
     assert ("direct_instance", None) in events
     assert not any(ev[0] == "wasi_init" for ev in events)
@@ -496,6 +550,109 @@ def test_wasm_policy_rejects_malformed_env_vars(env_vars: dict[str, str], messag
     """Verify WASMSandboxPolicy rejects env_vars entries that cannot form a ``KEY=VALUE`` WASI variable."""
     with pytest.raises(ValueError, match=message):
         WASMSandboxPolicy(env_vars=env_vars)
+
+
+def test_wasm_wasi_guest_runs_under_default_policy() -> None:
+    """Verify a WASI guest instantiates without widening fields and gets stdout but no args."""
+    wasm_source = pytest.importorskip("wasmtime").wat2wasm(_STDIO_ARGS_WAT)
+    host = WASMPluginHost()
+    host.register_module(WASMModuleConfig(name="stdio_guest", wasm_source=wasm_source))
+    assert host.call_export("stdio_guest", "say_hello") == 6
+    assert host.call_export("stdio_guest", "argc") == 0
+
+
+def test_wasm_wasi_guest_fails_closed_without_wasi_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify registering a WASI-importing guest on a runtime without WASI linking raises at registration."""
+    fake_wt = _make_minimal_wasmtime()
+    fake_wt.Module.imports = (SimpleNamespace(module="wasi_snapshot_preview1", name="fd_write"),)
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    host = WASMPluginHost()
+    with pytest.raises(ImproperConfigurationError, match="imports WASI"):
+        host.register_module(WASMModuleConfig(name="stdio_guest", wasm_source=WASM_MAGIC_HEADER))
+    assert "stdio_guest" not in host.registered_modules
+
+
+def test_wasm_module_inherits_host_policy() -> None:
+    """Verify a guest registered without a policy runs under the host policy, env_vars included."""
+    wasm_source = pytest.importorskip("wasmtime").wat2wasm(_ENV_READER_WAT)
+    host_policy = WASMSandboxPolicy(max_fuel=5_000_000, env_vars={"APP_MODE": "edge", "REGION": "eu-west"})
+    host = WASMPluginHost(policy=host_policy)
+    host.register_module(WASMModuleConfig(name="env_guest", wasm_source=wasm_source))
+    assert host.get_module("env_guest").policy == host_policy
+    assert _read_guest_environ(host, "env_guest") == (2, b"APP_MODE=edge\x00REGION=eu-west\x00")
+
+
+def test_wasm_module_narrows_host_policy(tmp_path: Path) -> None:
+    """Verify a guest policy that stays within the host policy registers and applies its own values."""
+    wasm_source = pytest.importorskip("wasmtime").wat2wasm(_ENV_READER_WAT)
+    (tmp_path / "plugins").mkdir()
+    host = WASMPluginHost(
+        policy=WASMSandboxPolicy(
+            max_fuel=5_000_000,
+            allowed_preopen_dirs=(str(tmp_path),),
+            env_vars={"APP_MODE": "edge", "REGION": "eu-west"},
+        )
+    )
+    narrowed = WASMSandboxPolicy(
+        max_fuel=1_000_000,
+        max_memory_bytes=1_048_576,
+        epoch_timeout_ms=100,
+        allowed_preopen_dirs=(str(tmp_path / "plugins"),),
+        env_vars={"APP_MODE": "staging"},
+    )
+    host.register_module(WASMModuleConfig(name="env_guest", wasm_source=wasm_source, policy=narrowed))
+    assert host.get_module("env_guest").policy == narrowed
+    assert _read_guest_environ(host, "env_guest") == (1, b"APP_MODE=staging\x00")
+
+
+_CEILING_POLICY = WASMSandboxPolicy(
+    max_memory_bytes=64 * 1024 * 1024,
+    max_fuel=1_000_000,
+    epoch_timeout_ms=200,
+    allowed_preopen_dirs=("/srv/data",),
+    env_vars={"APP_MODE": "edge"},
+)
+
+
+@_requires_wasmtime
+@pytest.mark.parametrize("exports", [None, {"add": lambda a, b: a + b}])
+@pytest.mark.parametrize(
+    ("policy", "widened"),
+    [
+        (
+            WASMSandboxPolicy(max_memory_bytes=128 * 1024 * 1024, max_fuel=100, epoch_timeout_ms=100),
+            {"max_memory_bytes"},
+        ),
+        (WASMSandboxPolicy(max_fuel=2_000_000, epoch_timeout_ms=100), {"max_fuel"}),
+        (WASMSandboxPolicy(max_fuel=100, epoch_timeout_ms=1_000), {"epoch_timeout_ms"}),
+        (WASMSandboxPolicy(max_fuel=100, epoch_timeout_ms=100, allow_network=True), {"allow_network"}),
+        (
+            WASMSandboxPolicy(max_fuel=100, epoch_timeout_ms=100, allowed_preopen_dirs=("/srv/data/../../etc",)),
+            {"allowed_preopen_dirs"},
+        ),
+        (
+            WASMSandboxPolicy(max_fuel=100, epoch_timeout_ms=100, env_vars={"API_KEY": "test-token-placeholder"}),
+            {"env_vars"},
+        ),
+        (WASMSandboxPolicy(max_fuel=2_000_000, epoch_timeout_ms=1_000), {"max_fuel", "epoch_timeout_ms"}),
+    ],
+)
+def test_wasm_module_policy_widening_host_policy_is_rejected(
+    policy: WASMSandboxPolicy,
+    widened: set[str],
+    exports: dict[str, Callable[..., Any]] | None,
+) -> None:
+    """Verify registration rejects a module policy that widens the host policy and names each widened field."""
+    host = WASMPluginHost(policy=_CEILING_POLICY)
+    cfg = WASMModuleConfig(name="wide_guest", wasm_source=_ADD_WASM, policy=policy)
+    with pytest.raises(ImproperConfigurationError, match="widens the host policy") as exc_info:
+        host.register_module(cfg, exports=exports)
+    named = {
+        field for field in WASMSandboxPolicy.__struct_fields__ if f"WASMSandboxPolicy.{field}" in str(exc_info.value)
+    }
+    assert named == widened
+    assert "wide_guest" not in host.registered_modules
 
 
 def test_wasm_exports_epoch_timeout_fails_overrunning_call() -> None:

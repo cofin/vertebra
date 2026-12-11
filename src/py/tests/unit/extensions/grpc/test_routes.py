@@ -13,6 +13,7 @@ import jwt as pyjwt
 import msgspec
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 
 import vertebra.wasm as wasm_mod
 from tests.unit._wire import StubRequester
@@ -318,7 +319,7 @@ def test_wasm_plugin_host_execution_and_missing_dependency(monkeypatch: pytest.M
     fake_wasmtime = SimpleNamespace(
         Config=lambda: SimpleNamespace(consume_fuel=False),
         Engine=lambda cfg: SimpleNamespace(config=cfg),
-        Module=lambda engine, raw: SimpleNamespace(engine=engine, raw=raw),
+        Module=lambda engine, raw: SimpleNamespace(engine=engine, raw=raw, imports=()),
         Store=_FakeStore,
         Instance=_FakeInstance,
     )
@@ -544,7 +545,7 @@ async def test_grpc_jwks_bearer_enforcement_and_agent_context_propagation(
     """Verify GrpcServiceRegistry validates RSA JWKS Bearer JWTs and propagates claims to AgentContext."""
     rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     other_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    jwk_doc = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(rsa_priv.public_key()))
+    jwk_doc = json.loads(RSAAlgorithm.to_jwk(rsa_priv.public_key()))
     jwk_doc["kid"] = "grpc-rsa-1"
     jwk_doc["alg"] = "RS256"
     jwk_doc["use"] = "sig"

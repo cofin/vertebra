@@ -31,6 +31,7 @@ __all__ = (
 
 WASM_MAGIC_HEADER: bytes = b"\x00asm\x01\x00\x00\x00"
 _EPOCH_TICK_MS: int = 10
+_WASI_IMPORT_MODULE: str = "wasi_snapshot_preview1"
 _wasmtime = import_optional("wasmtime")
 
 
@@ -101,11 +102,18 @@ class WASMSandboxPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class WASMModuleConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Configuration for a registered WebAssembly guest module."""
+    """Configuration for a registered WebAssembly guest module.
+
+    Attributes:
+        name: Registered module name.
+        wasm_source: Path to a ``.wasm`` file, or the module bytes.
+        policy: Sandbox policy of the module. ``None`` runs the module under the host policy. A
+            policy of its own may only narrow the host policy when the host was given one.
+    """
 
     name: str
     wasm_source: str | Path | bytes
-    policy: WASMSandboxPolicy = msgspec.field(default_factory=WASMSandboxPolicy)
+    policy: WASMSandboxPolicy | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.wasm_source, str):
@@ -194,17 +202,40 @@ class _EpochTicker:
 
 
 class WASMPluginHost:
-    """Host registry and sandboxed executor for WASI 0.2 WebAssembly guest modules."""
+    """Host registry and sandboxed executor for WASI 0.2 WebAssembly guest modules.
 
-    __slots__ = ("_compiled_modules", "_default_policy", "_host_exports", "_modules")
+    A host policy is both the default and the ceiling for its modules. A module registered
+    without a policy runs under the host policy, and a module policy that widens it raises
+    ``ImproperConfigurationError`` at registration. A host created without a policy runs
+    policy-less modules under ``WASMSandboxPolicy()`` and sets no ceiling.
+
+    A guest module that imports WASI is always linked against a WASI context holding only what
+    its policy grants: no environment variables beyond ``env_vars``, no preopened directories
+    beyond ``allowed_preopen_dirs``, no arguments, and no host stdio. Writes to stdout and stderr
+    succeed and are discarded.
+    """
+
+    __slots__ = ("_ceiling", "_compiled_modules", "_default_policy", "_host_exports", "_modules", "_policies")
 
     def __init__(self, policy: WASMSandboxPolicy | None = None) -> None:
+        """Create a host whose optional policy is the default and the ceiling for its modules.
+
+        Args:
+            policy: Host sandbox policy. ``None`` sets no ceiling and runs policy-less modules
+                under ``WASMSandboxPolicy()``.
+
+        Raises:
+            ImproperConfigurationError: If ``policy`` grants a widening field that no installed
+                runtime can enforce.
+        """
+        if policy is not None:
+            _require_wasi_support(policy)
+        self._ceiling = policy
         self._default_policy = policy if policy is not None else WASMSandboxPolicy()
-        if _wasmtime is not None:
-            _validate_policy_support(self._default_policy, exports_mode=False)
         self._modules: dict[str, WASMModuleConfig] = {}
+        self._policies: dict[str, WASMSandboxPolicy] = {}
         self._host_exports: dict[tuple[str, str], Callable[..., Any]] = {}
-        self._compiled_modules: dict[str, tuple[Any, Any, _EpochTicker | None]] = {}
+        self._compiled_modules: dict[str, tuple[Any, Any, _EpochTicker | None, bool]] = {}
 
     @property
     def registered_modules(self) -> tuple[str, ...]:
@@ -217,11 +248,24 @@ class WASMPluginHost:
         *,
         exports: dict[str, Callable[..., Any]] | None = None,
     ) -> None:
-        """Validate and register a WebAssembly module and its exported host/guest bindings."""
+        """Validate and register a WebAssembly module and its exported host/guest bindings.
+
+        Args:
+            config: Module configuration. A ``None`` policy inherits the host policy.
+            exports: Python callables that stand in for guest exports. When given, the module
+                runs in-process and no Wasmtime guest is compiled.
+
+        Raises:
+            ImproperConfigurationError: If the module policy widens the host policy, or the
+                active runtime cannot enforce the effective policy.
+            MissingDependencyError: If a guest module is registered without the ``wasmtime`` extra.
+            WASMExecutionError: If the guest module fails to compile.
+        """
         raw = config.load_and_validate()
+        policy = self._effective_policy(config)
         if exports is not None:
-            _validate_policy_support(config.policy, exports_mode=True)
-            self._modules[config.name] = config
+            _validate_policy_support(policy, exports_mode=True)
+            self._store_module(config, policy)
             for export_name, fn in exports.items():
                 self._host_exports[(config.name, export_name)] = fn
             return
@@ -229,7 +273,7 @@ class WASMPluginHost:
         if _wasmtime is None:
             raise MissingDependencyError("wasmtime", extra="wasmtime")
 
-        _validate_policy_support(config.policy, exports_mode=False)
+        _validate_policy_support(policy, exports_mode=False)
         wt_cfg = _wasmtime.Config()
         wt_cfg.consume_fuel = True
         epoch_interruption = _has_runtime_attr(_wasmtime.Config, "epoch_interruption", instantiate_if_missing=True)
@@ -241,22 +285,84 @@ class WASMPluginHost:
         except Exception as exc:
             msg = f"Failed to compile Wasm module {config.name!r}: {exc}"
             raise WASMExecutionError(msg) from exc
+        imports_wasi = any(imported.module == _WASI_IMPORT_MODULE for imported in module.imports)
+        if imports_wasi and not _has_wasi_runtime():
+            msg = f"Wasm module {config.name!r} imports WASI, which the active WASM runtime cannot link"
+            raise ImproperConfigurationError(msg)
+        link_wasi = imports_wasi or bool(policy.allowed_preopen_dirs or policy.env_vars or policy.allow_network)
         ticker = (
-            _EpochTicker(engine, f"vertebra-wasm-epoch-{config.name}", config.policy.epoch_timeout_ms)
+            _EpochTicker(engine, f"vertebra-wasm-epoch-{config.name}", policy.epoch_timeout_ms)
             if epoch_interruption
             and hasattr(engine, "increment_epoch")
             and _has_runtime_attr(_wasmtime.Store, "set_epoch_deadline")
             else None
         )
-        self._modules[config.name] = config
-        self._compiled_modules[config.name] = (engine, module, ticker)
+        self._store_module(config, policy)
+        self._compiled_modules[config.name] = (engine, module, ticker, link_wasi)
 
     def get_module(self, name: str) -> WASMModuleConfig:
-        """Retrieve a registered WASMModuleConfig by name."""
+        """Retrieve a registered module configuration by name.
+
+        Args:
+            name: Registered module name.
+
+        Returns:
+            The configuration with ``policy`` set to the policy the module runs under.
+
+        Raises:
+            KeyError: If no module named ``name`` is registered.
+        """
         if name not in self._modules:
             msg = f"Wasm module {name!r} is not registered"
             raise KeyError(msg)
         return self._modules[name]
+
+    def _effective_policy(self, config: WASMModuleConfig) -> WASMSandboxPolicy:
+        """Resolve the policy a module runs under and reject one that widens the host policy.
+
+        Args:
+            config: Module configuration being registered.
+
+        Returns:
+            The module's own policy, or the host default when it has none.
+
+        Raises:
+            ImproperConfigurationError: If the module policy widens the host policy.
+        """
+        if config.policy is None:
+            return self._default_policy
+        if self._ceiling is not None:
+            widened = _widened_fields(config.policy, self._ceiling)
+            if widened:
+                fields = ", ".join(f"WASMSandboxPolicy.{name}" for name in widened)
+                msg = f"Wasm module {config.name!r} policy widens the host policy: {fields}"
+                raise ImproperConfigurationError(msg)
+        return config.policy
+
+    def _store_module(self, config: WASMModuleConfig, policy: WASMSandboxPolicy) -> None:
+        """Record a registered module with the policy it runs under.
+
+        Args:
+            config: Module configuration being registered.
+            policy: Effective policy of the module.
+        """
+        self._modules[config.name] = msgspec.structs.replace(config, policy=policy)
+        self._policies[config.name] = policy
+
+    def _policy(self, name: str) -> WASMSandboxPolicy:
+        """Return the effective policy of a registered module.
+
+        Args:
+            name: Registered module name.
+
+        Returns:
+            The policy the module runs under.
+
+        Raises:
+            KeyError: If no module named ``name`` is registered.
+        """
+        self.get_module(name)
+        return self._policies[name]
 
     def call_export(
         self,
@@ -266,32 +372,32 @@ class WASMPluginHost:
         fuel_cost: int = 100,
     ) -> Any:
         """Invoke an exported function under the module's configured fuel and memory budget."""
-        cfg = self.get_module(module_name)
+        policy = self._policy(module_name)
         fn = self._host_exports.get((module_name, export_name))
         if fn is not None:
-            return self._invoke_host_export(cfg.policy, module_name, export_name, fn, *args, fuel_cost=fuel_cost)
+            return self._invoke_host_export(policy, module_name, export_name, fn, *args, fuel_cost=fuel_cost)
 
         compiled = self._compiled_modules.get(module_name)
         if compiled is None or _wasmtime is None:
             msg = f"Export {export_name!r} not found in Wasm module {module_name!r}"
             raise WASMExecutionError(msg)
 
-        engine, module, ticker = compiled
+        engine, module, ticker, link_wasi = compiled
         try:
             store = _wasmtime.Store(engine)
-            store.set_fuel(cfg.policy.max_fuel)
-            store.set_limits(memory_size=cfg.policy.max_memory_bytes)
+            store.set_fuel(policy.max_fuel)
+            store.set_limits(memory_size=policy.max_memory_bytes)
             if ticker is not None:
                 store.set_epoch_deadline(ticker.deadline_ticks)
 
             linker = None
-            if cfg.policy.allowed_preopen_dirs or cfg.policy.env_vars or cfg.policy.allow_network:
+            if link_wasi:
                 wasi_cfg = _wasmtime.WasiConfig()
-                if hasattr(wasi_cfg, "inherit_network"):
-                    wasi_cfg.inherit_network(cfg.policy.allow_network)
-                if cfg.policy.env_vars:
-                    wasi_cfg.env = list(cfg.policy.env_vars.items())
-                for preopen_dir in cfg.policy.allowed_preopen_dirs:
+                if policy.allow_network:
+                    wasi_cfg.inherit_network(True)
+                if policy.env_vars:
+                    wasi_cfg.env = list(policy.env_vars.items())
+                for preopen_dir in policy.allowed_preopen_dirs:
                     wasi_cfg.preopen_dir(preopen_dir, preopen_dir)
                 store.set_wasi(wasi_cfg)
                 linker = _wasmtime.Linker(engine)
@@ -329,14 +435,14 @@ class WASMPluginHost:
         buf = bytearray(256)
         encode_json_into(payload, buf, 0)
         mv = memoryview(buf)
-        cfg = self.get_module(module_name)
-        if len(mv) > cfg.policy.max_memory_bytes:
-            msg = f"Wasm payload size {len(mv)} exceeds max_memory_bytes ({cfg.policy.max_memory_bytes})"
+        policy = self._policy(module_name)
+        if len(mv) > policy.max_memory_bytes:
+            msg = f"Wasm payload size {len(mv)} exceeds max_memory_bytes ({policy.max_memory_bytes})"
             raise WASMExecutionError(msg)
 
         fn = self._host_exports.get((module_name, export_name))
         if fn is not None:
-            raw_out = self._invoke_host_export(cfg.policy, module_name, export_name, fn, mv, fuel_cost=fuel_cost)
+            raw_out = self._invoke_host_export(policy, module_name, export_name, fn, mv, fuel_cost=fuel_cost)
             if isinstance(raw_out, bytes | bytearray | memoryview | str):
                 if isinstance(raw_out, str):
                     return decode_json(raw_out, type=return_type)
@@ -365,14 +471,14 @@ class WASMPluginHost:
         buf = bytearray(256)
         encode_msgpack_into(payload, buf, 0)
         mv = memoryview(buf)
-        cfg = self.get_module(module_name)
-        if len(mv) > cfg.policy.max_memory_bytes:
-            msg = f"Wasm payload size {len(mv)} exceeds max_memory_bytes ({cfg.policy.max_memory_bytes})"
+        policy = self._policy(module_name)
+        if len(mv) > policy.max_memory_bytes:
+            msg = f"Wasm payload size {len(mv)} exceeds max_memory_bytes ({policy.max_memory_bytes})"
             raise WASMExecutionError(msg)
 
         fn = self._host_exports.get((module_name, export_name))
         if fn is not None:
-            raw_out = self._invoke_host_export(cfg.policy, module_name, export_name, fn, mv, fuel_cost=fuel_cost)
+            raw_out = self._invoke_host_export(policy, module_name, export_name, fn, mv, fuel_cost=fuel_cost)
             if isinstance(raw_out, bytes | bytearray | memoryview):
                 plan = TypeCodecRegistry.compile(return_type)
                 return plan.decode_buffer(raw_out, format="msgpack")
@@ -478,15 +584,83 @@ def _has_runtime_attr(target: Any, attr: str, *, instantiate_if_missing: bool = 
     return False
 
 
+def _has_wasi_runtime() -> bool:
+    """Return True if the active runtime can build a WASI context and link it into a guest."""
+    if _wasmtime is None:
+        return False
+    return (
+        _has_runtime_attr(_wasmtime, "WasiConfig")
+        and _has_runtime_attr(getattr(_wasmtime, "Linker", None), "define_wasi")
+        and _has_runtime_attr(getattr(_wasmtime, "Store", None), "set_wasi")
+    )
+
+
+def _require_wasi_support(policy: WASMSandboxPolicy) -> None:
+    """Fail closed when the active runtime cannot enforce a widening field the policy grants.
+
+    ``allow_network=True`` needs ``WasiConfig.inherit_network``, ``allowed_preopen_dirs`` needs
+    ``WasiConfig.preopen_dir``, and ``env_vars`` needs the ``WasiConfig.env`` setter. Each one
+    also needs ``Linker.define_wasi`` and ``Store.set_wasi``. Without ``wasmtime`` every widening
+    field is rejected.
+
+    Args:
+        policy: Sandbox policy to check.
+
+    Raises:
+        ImproperConfigurationError: If the runtime cannot enforce a granted widening field.
+    """
+    wasi_cls = None if _wasmtime is None else getattr(_wasmtime, "WasiConfig", None)
+    has_wasi = _has_wasi_runtime()
+    if policy.allow_network and (not has_wasi or not _has_runtime_attr(wasi_cls, "inherit_network")):
+        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allow_network=True"
+        raise ImproperConfigurationError(msg)
+    if policy.allowed_preopen_dirs and (not has_wasi or not _has_runtime_attr(wasi_cls, "preopen_dir")):
+        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allowed_preopen_dirs"
+        raise ImproperConfigurationError(msg)
+    if policy.env_vars and (not has_wasi or not _has_runtime_attr(wasi_cls, "env")):
+        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.env_vars"
+        raise ImproperConfigurationError(msg)
+
+
+def _widened_fields(policy: WASMSandboxPolicy, ceiling: WASMSandboxPolicy) -> list[str]:
+    """Return the names of the fields in which ``policy`` grants more than ``ceiling``.
+
+    A numeric limit widens when it is larger. ``allow_network`` widens when the ceiling forbids
+    it. ``allowed_preopen_dirs`` widens when a resolved directory is not inside a resolved
+    ceiling directory. ``env_vars`` widens when it holds a key the ceiling does not; values of
+    allowed keys may differ.
+
+    Args:
+        policy: Module policy being registered.
+        ceiling: Host policy.
+
+    Returns:
+        Widened field names in declaration order.
+    """
+    ceiling_dirs = [Path(directory).resolve() for directory in ceiling.allowed_preopen_dirs]
+    checks = (
+        ("max_memory_bytes", policy.max_memory_bytes > ceiling.max_memory_bytes),
+        ("max_fuel", policy.max_fuel > ceiling.max_fuel),
+        ("epoch_timeout_ms", policy.epoch_timeout_ms > ceiling.epoch_timeout_ms),
+        ("allow_network", policy.allow_network and not ceiling.allow_network),
+        (
+            "allowed_preopen_dirs",
+            any(
+                not any(Path(directory).resolve().is_relative_to(allowed) for allowed in ceiling_dirs)
+                for directory in policy.allowed_preopen_dirs
+            ),
+        ),
+        ("env_vars", not policy.env_vars.keys() <= ceiling.env_vars.keys()),
+    )
+    return [name for name, widened in checks if widened]
+
+
 def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = False) -> None:
-    """Fail closed with ImproperConfigurationError when the active runtime cannot enforce policy fields.
+    """Fail closed with ImproperConfigurationError when a module's runtime cannot enforce its policy.
 
     ``allow_network=True``, non-empty ``allowed_preopen_dirs``, and non-empty ``env_vars`` widen
     guest privilege. ``exports_mode=True`` always rejects them because Python host-export callables
-    run in-process outside any WASI sandbox. Wasmtime mode rejects each one unless the runtime
-    exposes the WASI hooks that enforce it: ``WasiConfig.inherit_network``,
-    ``WasiConfig.preopen_dir``, or the ``WasiConfig.env`` setter, plus ``Linker.define_wasi`` and
-    ``Store.set_wasi``.
+    run in-process outside any WASI sandbox. Wasmtime mode applies ``_require_wasi_support``.
 
     ``epoch_timeout_ms`` is a resource bound. Exports mode accepts any positive value and enforces
     it as a post-return deadline. Wasmtime mode rejects a non-default value unless the runtime
@@ -495,18 +669,12 @@ def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = 
     no check.
 
     Args:
-        policy: Sandbox policy to validate.
+        policy: Effective sandbox policy of the module.
         exports_mode: Whether the module runs Python host-export callables instead of a Wasmtime guest.
 
     Raises:
-        ImproperConfigurationError: If the active runtime cannot enforce a requested policy field.
+        ImproperConfigurationError: If the module's runtime cannot enforce a requested policy field.
     """
-    wasi_cls = None if _wasmtime is None else getattr(_wasmtime, "WasiConfig", None)
-    linker_cls = None if _wasmtime is None else getattr(_wasmtime, "Linker", None)
-    store_cls = None if _wasmtime is None else getattr(_wasmtime, "Store", None)
-    config_cls = None if _wasmtime is None else getattr(_wasmtime, "Config", None)
-    engine_cls = None if _wasmtime is None else getattr(_wasmtime, "Engine", None)
-
     if exports_mode:
         widening = [
             name
@@ -526,20 +694,10 @@ def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = 
             raise ImproperConfigurationError(msg)
         return
 
-    has_wasi_link = _has_runtime_attr(linker_cls, "define_wasi") and _has_runtime_attr(store_cls, "set_wasi")
-
-    if policy.allow_network and (not _has_runtime_attr(wasi_cls, "inherit_network") or not has_wasi_link):
-        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allow_network=True"
-        raise ImproperConfigurationError(msg)
-
-    if policy.allowed_preopen_dirs and (not _has_runtime_attr(wasi_cls, "preopen_dir") or not has_wasi_link):
-        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allowed_preopen_dirs"
-        raise ImproperConfigurationError(msg)
-
-    if policy.env_vars and (not _has_runtime_attr(wasi_cls, "env") or not has_wasi_link):
-        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.env_vars"
-        raise ImproperConfigurationError(msg)
-
+    _require_wasi_support(policy)
+    store_cls = None if _wasmtime is None else getattr(_wasmtime, "Store", None)
+    config_cls = None if _wasmtime is None else getattr(_wasmtime, "Config", None)
+    engine_cls = None if _wasmtime is None else getattr(_wasmtime, "Engine", None)
     if policy.epoch_timeout_ms != 500 and (
         not _has_runtime_attr(config_cls, "epoch_interruption", instantiate_if_missing=True)
         or not _has_runtime_attr(engine_cls, "increment_epoch")
