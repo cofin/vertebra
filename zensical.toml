@@ -28,7 +28,14 @@ nav = [
     { "Framework & Routing" = [
       { "Routing, Controllers & Procedures" = "usage/routing-and-handlers.md" },
       { "DI, Security & OpenAPI" = "usage/framework-features.md" },
-      { "Passkeys, OAuth & App Associations" = "usage/native-webview-identity.md" },
+      { "Passkeys, OAuth & App Associations" = [
+        { "Overview" = "usage/native-webview-identity/index.md" },
+        { "First-Party Auth Sessions" = "usage/native-webview-identity/sessions.md" },
+        { "Local Accounts, MFA & API Keys" = "usage/native-webview-identity/accounts.md" },
+        { "Passkeys" = "usage/native-webview-identity/passkeys.md" },
+        { "OAuth & OpenID Connect" = "usage/native-webview-identity/oauth.md" },
+        { "WebSocket Tokens & App Associations" = "usage/native-webview-identity/native-apps.md" },
+      ] },
       { "Queues, LiveState, Email & Telemetry" = "usage/queues-and-realtime.md" },
       { "Migrating from Litestar" = "usage/litestar-migration.md" },
     ] },

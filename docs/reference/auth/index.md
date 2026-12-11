@@ -1,6 +1,6 @@
 # Security, Identity, Passkeys & OAuth
 
-`vertebra.framework.security` and `vertebra.framework.auth` provide authentication, layered security policy, guards, rotating refresh tokens, local accounts, WebAuthn passkeys, OAuth 2.1 / OpenID Connect, and Apple and Android app associations. See [DI, Security & OpenAPI](../../usage/framework-features.md) and [Identity, Local Accounts, Passkeys & OAuth](../../usage/native-webview-identity.md) for usage guides.
+`vertebra.framework.security` and `vertebra.framework.auth` provide authentication, layered security policy, guards, rotating refresh tokens, local accounts, WebAuthn passkeys, OAuth 2.1 / OpenID Connect, and Apple and Android app associations. See [DI, Security & OpenAPI](../../usage/framework-features.md) and [Identity, Local Accounts, Passkeys & OAuth](../../usage/native-webview-identity/index.md) for usage guides.
 
 | Page | Responsibility |
 | --- | --- |
