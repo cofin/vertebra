@@ -7,6 +7,7 @@ import {
   raceWithAbort,
 } from "./agent/mcp_protocol";
 import { type CsrfFetchOptions, csrfFetch } from "./csrf";
+import { isSingleSlashRelative } from "./internal/url";
 
 export type WebMCPConfirmationMode = "auto" | "client" | "server";
 
@@ -33,7 +34,7 @@ export interface WebMCPConfirmationRequest {
   readonly args: Record<string, unknown>;
   readonly confirmationToken?: string;
   readonly reason?: string;
-  readonly signal?: AbortSignal;
+  readonly signal: AbortSignal;
   readonly requestUserInteraction?: BrowserModelContextExecuteOptions["requestUserInteraction"];
 }
 
@@ -227,13 +228,13 @@ function resolveHttpEndpoint(endpoint: string, locationInfo: { readonly href: st
 interface ConfirmationEndpoint {
   readonly template: string;
   readonly source: "option" | "manifest" | "default";
-  readonly manifestBase: string | null;
+  readonly manifestBase: URL | null;
 }
 
 function resolveConfirmationEndpoint(
   option: string | undefined,
   manifest: WebMCPManifest,
-  manifestBase: string | null,
+  manifestBase: URL | null,
 ): ConfirmationEndpoint {
   if (option !== undefined) {
     return { template: option, source: "option", manifestBase: null };
@@ -245,17 +246,8 @@ function resolveConfirmationEndpoint(
   return { template: DEFAULT_CONFIRMATION_ENDPOINT, source: "default", manifestBase: null };
 }
 
-function isSingleSlashRelative(raw: string): boolean {
-  const stripped = raw.replace(/[\t\r\n]/g, "");
-  return stripped.startsWith("/") && !stripped.startsWith("//") && !stripped.startsWith("/\\");
-}
-
-function resolveManifestConfirmationUrl(
-  expanded: string,
-  manifestBase: string | null,
-  resolvedMcp: URL | null,
-): string {
-  const reference = manifestBase !== null ? parseHttpUrl(manifestBase) : resolvedMcp;
+function resolveManifestConfirmationUrl(expanded: string, manifestBase: URL | null, resolvedMcp: URL | null): string {
+  const reference = manifestBase ?? resolvedMcp;
   if (reference === null) {
     if (isSingleSlashRelative(expanded)) {
       return expanded;
@@ -285,14 +277,15 @@ function resolveConfirmationUrl(endpoint: ConfirmationEndpoint, token: string, m
     ? template.replaceAll("{token}", encodedToken)
     : `${template.replace(/\/+$/, "")}/${encodedToken}`;
 
-  const locationInfo = getGlobalLocationOrigin();
-  const resolvedMcp = resolveHttpEndpoint(mcpEndpoint, locationInfo);
   if (endpoint.source === "manifest") {
+    const resolvedMcp = resolveHttpEndpoint(mcpEndpoint, getGlobalLocationOrigin());
     return resolveManifestConfirmationUrl(expanded, endpoint.manifestBase, resolvedMcp);
   }
   if (parseHttpUrl(expanded) !== null) {
     return expanded;
   }
+  const locationInfo = getGlobalLocationOrigin();
+  const resolvedMcp = resolveHttpEndpoint(mcpEndpoint, locationInfo);
   if (locationInfo !== null) {
     if (endpoint.source === "default" && resolvedMcp !== null && resolvedMcp.origin !== locationInfo.origin) {
       throw new MCPClientError(
@@ -375,7 +368,7 @@ async function loadWebMCPManifest(
   manifestOrOptions: WebMCPManifest | RegisterWebMCPOptions | undefined,
   resolvedOptions: RegisterWebMCPOptions,
   fetchFn: typeof fetch,
-): Promise<{ readonly manifest: WebMCPManifest; readonly manifestBase: string | null }> {
+): Promise<{ readonly manifest: WebMCPManifest; readonly manifestBase: URL | null }> {
   if (isWebMCPManifest(manifestOrOptions)) {
     return { manifest: manifestOrOptions, manifestBase: null };
   }
@@ -393,7 +386,7 @@ async function loadWebMCPManifest(
     throw new Error(`Failed to fetch WebMCP manifest from ${url}: HTTP ${resp.status}`);
   }
   const manifest = (await resp.json()) as WebMCPManifest;
-  return { manifest, manifestBase: resolveHttpEndpoint(url, getGlobalLocationOrigin())?.href ?? null };
+  return { manifest, manifestBase: resolveHttpEndpoint(url, getGlobalLocationOrigin()) };
 }
 
 function createMcpClientResolver(

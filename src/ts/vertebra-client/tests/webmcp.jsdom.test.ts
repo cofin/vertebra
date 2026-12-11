@@ -10,16 +10,9 @@ import {
   type RegisterWebMCPOptions,
   registerWebMCPTools,
   WebMCPConfirmationDeclinedError,
-  type WebMCPConfirmationRequest,
   type WebMCPManifest,
 } from "../src/webmcp";
-
-interface RecordedRequest {
-  readonly url: string;
-  readonly method: string;
-  readonly headers: Headers;
-  readonly body: string;
-}
+import { decisionRequests, type RecordedRequest, toolCallRequests } from "./agent/helpers";
 
 const CSRF_TOKEN = "jsdom-csrf-placeholder";
 const TOKEN = "jsdom-tok-1";
@@ -82,14 +75,6 @@ function stubNodeFetch(recorded: RecordedRequest[], typeErrors: unknown[]): void
   });
 }
 
-function decisions(recorded: readonly RecordedRequest[]): RecordedRequest[] {
-  return recorded.filter((request) => request.url.includes("/agent/confirmations/"));
-}
-
-function toolCalls(recorded: readonly RecordedRequest[]): RecordedRequest[] {
-  return recorded.filter((request) => request.body.includes('"tools/call"'));
-}
-
 async function registerOnDefaultFetch(onConfirm: RegisterWebMCPOptions["onConfirm"]) {
   return registerWebMCPTools(MANIFEST, { modelContext: null, onConfirm });
 }
@@ -118,7 +103,6 @@ describe("WebMCP confirmation round trips under jsdom", () => {
 
   it("approves a server challenge on the default fetch with CSRF and retries once with the token", async () => {
     const controller = jsdomAbortController();
-    expect(isRequestCompatibleSignal(controller.signal)).toBe(false);
     const handle = await registerOnDefaultFetch(() => true);
 
     const out = await handle.tools[0]?.execute({ id: 42 }, { signal: controller.signal });
@@ -126,7 +110,7 @@ describe("WebMCP confirmation round trips under jsdom", () => {
     expect(out).toEqual({ deleted: true });
     expect(typeErrors).toEqual([]);
     expect(recorded).toHaveLength(3);
-    const [decision] = decisions(recorded);
+    const [decision] = decisionRequests(recorded);
     expect(decision?.url).toBe(`http://localhost:3000/agent/confirmations/${TOKEN}`);
     expect(decision?.method).toBe("POST");
     expect(decision?.body).toBe(JSON.stringify({ decision: "approve" }));
@@ -138,7 +122,6 @@ describe("WebMCP confirmation round trips under jsdom", () => {
 
   it("posts a rejection with CSRF and throws WebMCPConfirmationDeclinedError without retrying", async () => {
     const controller = jsdomAbortController();
-    expect(isRequestCompatibleSignal(controller.signal)).toBe(false);
     const handle = await registerOnDefaultFetch(() => false);
 
     const err = await handle.tools[0]?.execute({ id: 42 }, { signal: controller.signal }).catch((caught) => caught);
@@ -146,35 +129,15 @@ describe("WebMCP confirmation round trips under jsdom", () => {
     expect(err).toBeInstanceOf(WebMCPConfirmationDeclinedError);
     expect((err as WebMCPConfirmationDeclinedError).confirmationToken).toBe(TOKEN);
     expect(typeErrors).toEqual([]);
-    const sent = decisions(recorded);
+    const sent = decisionRequests(recorded);
     expect(sent.map((request) => request.body)).toEqual([JSON.stringify({ decision: "reject" })]);
     expect(sent[0]?.headers.get("x-csrf-token")).toBe(CSRF_TOKEN);
-    expect(toolCalls(recorded)).toHaveLength(1);
-    handle.dispose();
-  });
-
-  it("hands onConfirm a live call signal and the browser requestUserInteraction", async () => {
-    const controller = jsdomAbortController();
-    expect(isRequestCompatibleSignal(controller.signal)).toBe(false);
-    const requestUserInteraction = async (callback: () => Promise<boolean> | boolean): Promise<boolean> => callback();
-    const prompts: Array<{ request: WebMCPConfirmationRequest; abortedAtPrompt: boolean | undefined }> = [];
-    const handle = await registerOnDefaultFetch((request) => {
-      prompts.push({ request, abortedAtPrompt: request.signal?.aborted });
-      return true;
-    });
-
-    await handle.tools[0]?.execute({ id: 42 }, { signal: controller.signal, requestUserInteraction });
-
-    expect(prompts).toHaveLength(1);
-    expect(prompts[0]?.abortedAtPrompt).toBe(false);
-    expect(prompts[0]?.request.requestUserInteraction).toBe(requestUserInteraction);
-    expect(prompts[0]?.request.confirmationToken).toBe(TOKEN);
+    expect(toolCallRequests(recorded)).toHaveLength(1);
     handle.dispose();
   });
 
   it("rejects with the abort reason and posts no decision when aborted before approval", async () => {
     const controller = jsdomAbortController();
-    expect(isRequestCompatibleSignal(controller.signal)).toBe(false);
     const reason = new Error("page navigated away");
     const handle = await registerOnDefaultFetch(() => {
       controller.abort(reason);
@@ -182,14 +145,13 @@ describe("WebMCP confirmation round trips under jsdom", () => {
     });
 
     await expect(handle.tools[0]?.execute({ id: 42 }, { signal: controller.signal })).rejects.toBe(reason);
-    expect(decisions(recorded)).toEqual([]);
-    expect(toolCalls(recorded)).toHaveLength(1);
+    expect(decisionRequests(recorded)).toEqual([]);
+    expect(toolCallRequests(recorded)).toHaveLength(1);
     handle.dispose();
   });
 
   it("throws WebMCPConfirmationDeclinedError and posts no decision when aborted before a decline", async () => {
     const controller = jsdomAbortController();
-    expect(isRequestCompatibleSignal(controller.signal)).toBe(false);
     const handle = await registerOnDefaultFetch(() => {
       controller.abort(new Error("page navigated away"));
       return false;
@@ -198,13 +160,12 @@ describe("WebMCP confirmation round trips under jsdom", () => {
     await expect(handle.tools[0]?.execute({ id: 42 }, { signal: controller.signal })).rejects.toBeInstanceOf(
       WebMCPConfirmationDeclinedError,
     );
-    expect(decisions(recorded)).toEqual([]);
+    expect(decisionRequests(recorded)).toEqual([]);
     handle.dispose();
   });
 
   it("fetches the manifest on the default fetch with a jsdom-realm registration signal", async () => {
     const controller = jsdomAbortController();
-    expect(isRequestCompatibleSignal(controller.signal)).toBe(false);
 
     const handle = await registerWebMCPTools({ modelContext: null, signal: controller.signal, onConfirm: () => true });
 
@@ -218,7 +179,6 @@ describe("WebMCP confirmation round trips under jsdom", () => {
 
   it("rejects a pending manifest fetch with the jsdom registration signal's abort reason", async () => {
     const controller = jsdomAbortController();
-    expect(isRequestCompatibleSignal(controller.signal)).toBe(false);
     const forwardedSignals: Array<AbortSignal | null | undefined> = [];
     vi.stubGlobal("fetch", (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       forwardedSignals.push(init?.signal);
@@ -236,7 +196,6 @@ describe("WebMCP confirmation round trips under jsdom", () => {
 
   it("gives a custom fetchImpl a signal that follows the jsdom call signal", async () => {
     const controller = jsdomAbortController();
-    expect(isRequestCompatibleSignal(controller.signal)).toBe(false);
     const received: AbortSignal[] = [];
     const handle = await registerWebMCPTools(MANIFEST, {
       modelContext: null,

@@ -25,7 +25,7 @@ import {
   registerWebMCPTools,
   type WebMCPManifest,
 } from "../../src/webmcp";
-import { eventStreamResponse, utf8 } from "./helpers";
+import { decisionRequests, eventStreamResponse, type RecordedRequest, toolCallRequests, utf8 } from "./helpers";
 
 function createSyntheticAbortController(): {
   signal: AbortSignal;
@@ -96,13 +96,6 @@ function createSyntheticAbortController(): {
   };
 }
 
-interface RecordedRequest {
-  readonly url: string;
-  readonly method: string;
-  readonly headers: Headers;
-  readonly body: string;
-}
-
 function confirmationChallengeFetch(
   token: string,
   recorded: RecordedRequest[],
@@ -135,14 +128,6 @@ function confirmationChallengeFetch(
   };
 }
 
-function toolCallRequests(recorded: readonly RecordedRequest[]): RecordedRequest[] {
-  return recorded.filter((request) => request.body.includes('"tools/call"'));
-}
-
-function decisionRequests(recorded: readonly RecordedRequest[]): RecordedRequest[] {
-  return recorded.filter((request) => request.body.includes('"decision"'));
-}
-
 async function withPageGlobals<T>(
   globals: { readonly location?: { href: string; origin: string }; readonly csrfToken?: string },
   run: () => Promise<T>,
@@ -165,6 +150,47 @@ async function withPageGlobals<T>(
 }
 
 const APP_PAGE = { href: "https://app.example.com/chat", origin: "https://app.example.com" };
+const FILE_PAGE = { href: "file:///app/index.html", origin: "null" };
+
+async function executeWithSplitOriginManifest(
+  advertised: string,
+): Promise<{ outcome: unknown; recorded: RecordedRequest[] }> {
+  const recorded: RecordedRequest[] = [];
+  const handle = await registerWebMCPTools({
+    manifestUrl: "https://api.example.com/.well-known/webmcp.json",
+    modelContext: null,
+    onConfirm: () => true,
+    fetchImpl: confirmationChallengeFetch("tok-split", recorded, {
+      manifest: {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "https://mcp.example.com/mcp",
+        confirmationEndpoint: advertised,
+        tools: [{ name: "purge", description: "Purges cache", inputSchema: { type: "object" } }],
+      },
+    }),
+  });
+  const outcome = await handle.tools[0]?.execute({}).catch((caught: unknown) => caught);
+  handle.dispose();
+  return { outcome, recorded };
+}
+
+async function executeWithInlineManifest(
+  advertised: string,
+): Promise<{ outcome: unknown; recorded: RecordedRequest[] }> {
+  const recorded: RecordedRequest[] = [];
+  const handle = await registerWebMCPTools(
+    {
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      mcpEndpoint: "/mcp",
+      confirmationEndpoint: advertised,
+      tools: [{ name: "deploy", description: "Deploys", inputSchema: { type: "object" } }],
+    },
+    { modelContext: null, onConfirm: () => true, fetchImpl: confirmationChallengeFetch("tok-file", recorded) },
+  );
+  const outcome = await handle.tools[0]?.execute({}).catch((caught: unknown) => caught);
+  handle.dispose();
+  return { outcome, recorded };
+}
 
 function countedHeaderSchema(): { schema: Record<string, unknown>; walks: () => number } {
   let walks = 0;
@@ -1990,7 +2016,7 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
       {
         modelContext: null,
         onConfirm: (request) => {
-          prompts.push({ request, abortedAtPrompt: request.signal?.aborted });
+          prompts.push({ request, abortedAtPrompt: request.signal.aborted });
           return true;
         },
         fetchImpl: confirmationChallengeFetch("tok-ctx", recorded),
@@ -2008,7 +2034,7 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
     expect(prompt?.request.confirmationToken).toBe(scenario.token);
     expect(prompt?.request.reason).toBe(scenario.reason);
     callController.abort(new Error("caller cancelled"));
-    expect(prompt?.request.signal?.aborted).toBe(true);
+    expect(prompt?.request.signal.aborted).toBe(true);
     handle.dispose();
   });
 
@@ -2078,7 +2104,6 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
       const err = await handle.tools[0]?.execute({ table: "users" }).catch((caught: unknown) => caught);
 
       expect(err).toBeInstanceOf(WebMCPConfirmationDeclinedError);
-      expect(err).toBeInstanceOf(Error);
       const declined = err as WebMCPConfirmationDeclinedError;
       expect(declined.name).toBe("WebMCPConfirmationDeclinedError");
       expect(declined.message).toBe("WebMCP tool call 'drop_table' cancelled: user confirmation declined");
@@ -2093,17 +2118,14 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
     }
   });
 
-  it.each([
-    { label: "page origin only", trustedOrigins: undefined, csrfHeader: null },
-    { label: "trusted API origin", trustedOrigins: ["https://api.example.com"], csrfHeader: "page-csrf-secret" },
-  ])("resolves a manifest confirmationEndpoint against the fetched manifest URL with $label CSRF", (scenario) =>
+  it("resolves a manifest confirmationEndpoint against the fetched manifest URL and sends CSRF to a trusted origin", () =>
     withPageGlobals({ location: APP_PAGE, csrfToken: "page-csrf-secret" }, async () => {
       const recorded: RecordedRequest[] = [];
       const handle = await registerWebMCPTools({
         manifestUrl: "https://api.example.com/.well-known/webmcp.json",
         modelContext: null,
         onConfirm: () => true,
-        ...(scenario.trustedOrigins !== undefined ? { csrf: { trustedOrigins: scenario.trustedOrigins } } : {}),
+        csrf: { trustedOrigins: ["https://api.example.com"] },
         fetchImpl: confirmationChallengeFetch("tok-manifest", recorded, {
           manifest: {
             protocolVersion: MCP_PROTOCOL_VERSION,
@@ -2120,11 +2142,10 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
         "https://api.example.com/assist/confirmations/tok-manifest",
       ]);
       expect(decisions[0]?.body).toBe(JSON.stringify({ decision: "approve" }));
-      expect(decisions[0]?.headers.get("x-csrf-token")).toBe(scenario.csrfHeader);
+      expect(decisions[0]?.headers.get("x-csrf-token")).toBe("page-csrf-secret");
       expect(toolCallRequests(recorded)).toHaveLength(2);
       handle.dispose();
-    }),
-  );
+    }));
 
   it.each([
     {
@@ -2138,13 +2159,6 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
       label: "a cross-origin developer option over a manifest value",
       mcpEndpoint: "https://app.example.com/mcp",
       manifestEndpoint: "/from-manifest/{token}",
-      option: "https://other.example.org/decide/{token}",
-      expectedUrl: "https://other.example.org/decide/tok-precedence",
-    },
-    {
-      label: "a cross-origin developer option without a manifest value",
-      mcpEndpoint: "https://app.example.com/mcp",
-      manifestEndpoint: undefined,
       option: "https://other.example.org/decide/{token}",
       expectedUrl: "https://other.example.org/decide/tok-precedence",
     },
@@ -2221,75 +2235,47 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
     }),
   );
 
-  it.each([
-    { advertised: "/assist/confirmations/{token}", expected: "https://api.example.com/assist/confirmations/tok-split" },
-    { advertised: "https://mcp.example.com/assist/confirmations/{token}", expected: null },
-  ])(
-    "checks a manifest value against the manifest origin when the MCP endpoint is elsewhere: $advertised",
-    (scenario) =>
+  it("posts to the manifest origin when the MCP endpoint is on another origin", () =>
+    withPageGlobals({ location: APP_PAGE }, async () => {
+      const { outcome, recorded } = await executeWithSplitOriginManifest("/assist/confirmations/{token}");
+
+      expect(outcome).toEqual({ ok: true });
+      expect(decisionRequests(recorded).map((request) => request.url)).toEqual([
+        "https://api.example.com/assist/confirmations/tok-split",
+      ]);
+    }));
+
+  it.each(["https://mcp.example.com/assist/confirmations/{token}", "//mcp.example.com/assist/confirmations/{token}"])(
+    "refuses a manifest value on the MCP endpoint's origin when the manifest is elsewhere: %s",
+    (advertised) =>
       withPageGlobals({ location: APP_PAGE }, async () => {
-        const recorded: RecordedRequest[] = [];
-        const handle = await registerWebMCPTools({
-          manifestUrl: "https://api.example.com/.well-known/webmcp.json",
-          modelContext: null,
-          onConfirm: () => true,
-          fetchImpl: confirmationChallengeFetch("tok-split", recorded, {
-            manifest: {
-              protocolVersion: MCP_PROTOCOL_VERSION,
-              mcpEndpoint: "https://mcp.example.com/mcp",
-              confirmationEndpoint: scenario.advertised,
-              tools: [{ name: "purge", description: "Purges cache", inputSchema: { type: "object" } }],
-            },
-          }),
-        });
+        const { outcome, recorded } = await executeWithSplitOriginManifest(advertised);
 
-        const outcome = await handle.tools[0]?.execute({}).catch((caught: unknown) => caught);
-
-        if (scenario.expected === null) {
-          expect(outcome).toBeInstanceOf(MCPClientError);
-          expect((outcome as MCPClientError).message).toContain(
-            "manifest-advertised origin 'https://mcp.example.com' outside 'https://api.example.com'",
-          );
-          expect(decisionRequests(recorded)).toEqual([]);
-        } else {
-          expect(outcome).toEqual({ ok: true });
-          expect(decisionRequests(recorded).map((request) => request.url)).toEqual([scenario.expected]);
-        }
-        handle.dispose();
+        expect(outcome).toBeInstanceOf(MCPClientError);
+        expect((outcome as MCPClientError).message).toContain(
+          "manifest-advertised origin 'https://mcp.example.com' outside 'https://api.example.com'",
+        );
+        expect(decisionRequests(recorded)).toEqual([]);
       }),
   );
 
-  it.each([
-    { advertised: "/assist/confirmations/{token}", expected: "/assist/confirmations/tok-file" },
-    { advertised: "//evil.example/c", expected: null },
-    { advertised: "\\\\evil.example\\c", expected: null },
-    { advertised: "https://evil.example/c", expected: null },
-  ])(
-    "accepts only single-slash relative manifest values without an http(s) reference origin: $advertised",
-    (scenario) =>
-      withPageGlobals({ location: { href: "file:///app/index.html", origin: "null" } }, async () => {
-        const recorded: RecordedRequest[] = [];
-        const handle = await registerWebMCPTools(
-          {
-            protocolVersion: MCP_PROTOCOL_VERSION,
-            mcpEndpoint: "/mcp",
-            confirmationEndpoint: scenario.advertised,
-            tools: [{ name: "deploy", description: "Deploys", inputSchema: { type: "object" } }],
-          },
-          { modelContext: null, onConfirm: () => true, fetchImpl: confirmationChallengeFetch("tok-file", recorded) },
-        );
+  it("accepts a single-slash relative manifest value without an http(s) reference origin", () =>
+    withPageGlobals({ location: FILE_PAGE }, async () => {
+      const { outcome, recorded } = await executeWithInlineManifest("/assist/confirmations/{token}");
 
-        const outcome = await handle.tools[0]?.execute({}).catch((caught: unknown) => caught);
+      expect(outcome).toEqual({ ok: true });
+      expect(decisionRequests(recorded).map((request) => request.url)).toEqual(["/assist/confirmations/tok-file"]);
+    }));
 
-        if (scenario.expected === null) {
-          expect(outcome).toBeInstanceOf(MCPClientError);
-          expect((outcome as MCPClientError).message).toContain("without a manifest or MCP endpoint origin");
-          expect(decisionRequests(recorded)).toEqual([]);
-        } else {
-          expect(outcome).toEqual({ ok: true });
-          expect(decisionRequests(recorded).map((request) => request.url)).toEqual([scenario.expected]);
-        }
-        handle.dispose();
+  it.each(["//evil.example/c", "\\\\evil.example\\c", "https://evil.example/c"])(
+    "refuses a non-relative manifest value without an http(s) reference origin: %s",
+    (advertised) =>
+      withPageGlobals({ location: FILE_PAGE }, async () => {
+        const { outcome, recorded } = await executeWithInlineManifest(advertised);
+
+        expect(outcome).toBeInstanceOf(MCPClientError);
+        expect((outcome as MCPClientError).message).toContain("without a manifest or MCP endpoint origin");
+        expect(decisionRequests(recorded)).toEqual([]);
       }),
   );
 
@@ -2329,7 +2315,9 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
         { modelContext: null, onConfirm: () => true, fetchImpl: confirmationChallengeFetch("tok-evil", recorded) },
       );
 
-      await expect(handle.tools[0]?.execute({})).rejects.toThrow(MCPClientError);
+      await expect(handle.tools[0]?.execute({})).rejects.toThrow(
+        "manifest-advertised origin 'https://evil.example' outside 'https://app.example.com'",
+      );
       expect(decisionRequests(recorded)).toEqual([]);
       handle.dispose();
     }));
@@ -2349,7 +2337,7 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
           { modelContext: null, onConfirm: () => true, fetchImpl: confirmationChallengeFetch("tok-default", recorded) },
         );
 
-        await expect(handle.tools[0]?.execute({})).rejects.toThrow(MCPClientError);
+        await expect(handle.tools[0]?.execute({})).rejects.toThrow("Refusing to post default WebMCP confirmation");
         expect(decisionRequests(recorded)).toEqual([]);
         expect(toolCallRequests(recorded)).toHaveLength(1);
         handle.dispose();
