@@ -144,6 +144,20 @@ def test_unified_extraction_across_all_locations() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "annotation",
+    [FromCookie[str], SkipValidation[FromCookie[str]]],
+    ids=["validated", "skip_validation"],
+)
+def test_cookie_params_read_every_cookie_line(annotation: Any) -> None:
+    """Cookies split across HTTP/2 field lines all reach cookie parameters; the first pair for a name wins."""
+    decls = [extract_param_declaration("sid", annotation), extract_param_declaration("theme", annotation)]
+    compiled = compile_request_params([decl for decl in decls if decl is not None])
+    request = _make_request(headers=[("cookie", "theme=dark"), ("cookie", 'sid="abc"; theme=light')])
+
+    assert compiled.extract_and_validate(request) == {("cookie", "sid"): "abc", ("cookie", "theme"): "dark"}
+
+
 def test_multi_consumer_distinct_names_share_single_validated_key() -> None:
     """Verify provider and handler declarations with distinct Python names share one ParamKey."""
     provider_decl = extract_param_declaration("x_tenant", FromHeader[str], require_explicit_marker=True)

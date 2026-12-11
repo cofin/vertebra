@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl
 import msgspec
 
 from vertebra.framework._exceptions import WebSocketDisconnect, WebSocketException
+from vertebra.framework.security._surface import _parse_cookies
 from vertebra.utils.serializers import decode_json, encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
@@ -141,13 +142,7 @@ class WebSocket:
     def cookies(self) -> Mapping[str, str]:
         """Cookies sent with the handshake request."""
         if self._cookies is None:
-            cookies: dict[str, str] = {}
-            for line in self._request.headers.get_all("cookie"):
-                for part in line.split(";"):
-                    name, sep, value = part.partition("=")
-                    if sep:
-                        cookies[name.strip()] = value.strip()
-            self._cookies = cookies
+            self._cookies = _parse_cookies(self._request.headers.get_all("cookie"))
         return self._cookies
 
     @property
