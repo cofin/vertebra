@@ -31,3 +31,33 @@
       heading_level: 4
       members: false
       summary: false
+::: vertebra.framework.security.refresh_tokens.TokenDelivery
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.refresh_tokens.CookieTokenResponse
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.refresh_tokens.RefreshTokenRequest
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.refresh_tokens.TokenErrorResponse
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.TokenRouteConfig
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
