@@ -320,10 +320,10 @@ pub struct AsgiProtocol {
 
 impl AsgiProtocol {
     /// Borrow method, path, and request id for error logging without allocating.
-    pub(crate) fn error_context(&self) -> (Option<&'static str>, Option<&str>, u64) {
+    pub(crate) fn error_context(&self) -> (Option<&str>, Option<&str>, u64) {
         match &self.body_source {
             AsgiBodySource::Snapshot { batch, index } => (
-                Some(batch.node(*index).method_name()),
+                Some(batch.method(*index)),
                 Some(batch.path(*index)),
                 self.request_id,
             ),

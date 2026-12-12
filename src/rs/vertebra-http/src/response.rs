@@ -22,7 +22,10 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tracing::{debug, warn};
 
-use vertebra_core::transport::{encode_headers_compact, iter_raw_headers};
+use vertebra_core::transport::{
+    MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, encode_headers_compact, iter_raw_headers,
+    method_tag_from_str,
+};
 
 use crate::access_log::{
     AccessLogEntry, AccessLogger, StructuredLogContext, extract_request_id, extract_trace_context,
@@ -32,10 +35,11 @@ use crate::assets::{AssetBody, StaticAssetResponse, stream_file};
 use crate::backpressure::{
     BackpressureController, BackpressureMetricsSnapshot, CircuitState, RejectionReason,
 };
-use crate::batcher::{PendingRequest, PendingResponse, http_version_tag, method_tag};
+use crate::batcher::{PendingRequest, PendingResponse, http_version_tag};
 use crate::compression::CompressionOffloadConfig;
 use crate::config::AllowedHostDecision;
 use crate::cors::CompiledCorsOffload;
+use crate::discovery::DiscoveryOutcome;
 use crate::dispatcher::{BridgeCorrelation, DispatchBackend, ShmDispatcher, ShmTargetError};
 use crate::grpc::{
     GRPC_HEADER_LEN, GrpcError, GrpcStatus, GrpcWireFormat, build_grpc_trailers_only_response,
@@ -50,8 +54,9 @@ use crate::payload::{
 };
 use crate::pubsub::is_private_topic;
 use crate::realtime::handle_realtime_upgrade;
-use crate::routing::{RouteResolution, ZPAGES_HANDLER_ID};
+use crate::routing::{DISCOVERY_HANDLER_ID, RouteResolution, ZPAGES_HANDLER_ID};
 use crate::server::{ServerState, StaticAssetMount};
+use crate::tls::ClientIdentity;
 use crate::ws_mount::{
     WebSocketHandshakeDecision, WsConfig, WsIncoming, WsOutgoing, build_handshake_response,
     client_offers_permessage_deflate, is_h2_websocket_connect_parts, is_websocket_upgrade_parts,
@@ -83,7 +88,7 @@ pub async fn handle_with_peer_shard(
     collector_shard: usize,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    handle_with_peer_inner(req, peer, collector_shard, false, state).await
+    handle_with_peer_inner(req, peer, collector_shard, false, None, state).await
 }
 
 /// Top-level request handler for a TLS connection pinned to a per-connection collector shard.
@@ -94,9 +99,10 @@ pub(crate) async fn handle_tls_with_peer_shard(
     req: Request<Incoming>,
     peer: SocketAddr,
     collector_shard: usize,
+    peer_identity: Option<Arc<ClientIdentity>>,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    handle_with_peer_inner(req, peer, collector_shard, true, state).await
+    handle_with_peer_inner(req, peer, collector_shard, true, peer_identity, state).await
 }
 
 async fn handle_with_peer_inner(
@@ -104,6 +110,7 @@ async fn handle_with_peer_inner(
     peer: SocketAddr,
     collector_shard: usize,
     secure: bool,
+    peer_identity: Option<Arc<ClientIdentity>>,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
     if state.config.dev_mode && hmr::is_hmr_path(req.uri().path()) {
@@ -127,6 +134,7 @@ async fn handle_with_peer_inner(
         peer,
         Some(collector_shard),
         secure,
+        peer_identity,
         state,
     )
     .await
@@ -163,11 +171,16 @@ pub async fn handle_buffered_with_peer(
         peer,
         None,
         true,
+        None,
         state,
     )
     .await
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal ingress dispatch forwards per-connection metadata without extra allocation"
+)]
 async fn dispatch_request(
     mut parts: http::request::Parts,
     body: RequestBodySource,
@@ -175,8 +188,23 @@ async fn dispatch_request(
     mut peer_addr: SocketAddr,
     collector_shard: Option<usize>,
     mut secure: bool,
+    peer_identity: Option<Arc<ClientIdentity>>,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
+    let raw_tcp_peer = peer_addr;
+    let identity_trusted = state
+        .proxy_headers
+        .as_ref()
+        .map_or(&state.config.trusted_proxies, |ph| &ph.identity_trusted);
+    let proxy_auth = crate::tls::normalize_trusted_proxy_headers(
+        &mut parts.headers,
+        raw_tcp_peer,
+        identity_trusted,
+    );
+    if identity_trusted.is_trusted(raw_tcp_peer) {
+        crate::tls::inject_xfcc_identity_headers(&mut parts.headers, &proxy_auth);
+    }
+
     if let Some(ref proxy_headers) = state.proxy_headers {
         let outcome = proxy_headers.apply(&mut parts.headers, peer_addr, secure);
         peer_addr = outcome.effective_peer;
@@ -187,6 +215,10 @@ async fn dispatch_request(
             peer_addr,
             &state.config.trusted_proxies,
         );
+    }
+
+    if let Some(identity) = peer_identity.as_deref() {
+        crate::tls::inject_verified_client_identity_headers(&mut parts.headers, identity);
     }
 
     let log_capture = state.access_logger.as_ref().and_then(|logger| {
@@ -383,30 +415,6 @@ fn try_preflight_zpages(
         .zpages_endpoint
         .preflight(&parts.method, &parts.uri, &parts.headers)?;
     Some(decision.map_err(|resp| resp.map(Either::Left)))
-}
-
-fn try_intercept_discovery(
-    parts: &http::request::Parts,
-    req_path: &str,
-    state: &ServerState,
-) -> Option<HttpResponse> {
-    if !state.discovery_cache.may_serve(req_path)
-        || !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
-    {
-        return None;
-    }
-    let disc = state.discovery_cache.serve(
-        &parts.method,
-        req_path,
-        parts
-            .headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok()),
-    )?;
-    let mut resp = Response::new(full_body(disc.body));
-    *resp.status_mut() = disc.status;
-    *resp.headers_mut() = disc.headers;
-    Some(resp)
 }
 
 fn match_sse_topic<'a>(
@@ -1071,7 +1079,16 @@ async fn dispatch_routed_request(
         parts.headers.insert(header::HOST, host_val);
     }
     let is_head = parts.method == Method::HEAD;
-    let req_method_tag = method_tag(&parts.method);
+    let req_method_tag = method_tag_from_str(parts.method.as_str());
+    let custom_method = if req_method_tag == METHOD_TAG_CUSTOM {
+        let method_str = parts.method.as_str();
+        if method_str.len() > MAX_CUSTOM_METHOD_LEN {
+            return error_response(StatusCode::NOT_IMPLEMENTED, "unsupported HTTP method");
+        }
+        Bytes::copy_from_slice(method_str.as_bytes())
+    } else {
+        Bytes::new()
+    };
     let req_version_tag = http_version_tag(parts.version);
     let headers_mp = encode_header_map_compact(&parts.headers);
     let (reply_tx, reply_rx) = oneshot::channel::<PendingResponse>();
@@ -1097,6 +1114,7 @@ async fn dispatch_routed_request(
         body: body_bytes,
         path_params: routed.path_params,
         peer_addr: (!peer_addr.ip().is_unspecified() || peer_addr.port() != 0).then_some(peer_addr),
+        custom_method,
         reply: reply_tx,
     };
 
@@ -1176,8 +1194,45 @@ async fn dispatch_request_inner(
             Err(resp) => resp,
         };
     }
-    if let Some(resp) = try_intercept_discovery(&parts, req_path, state) {
-        return resp;
+    if state.discovery_cache.may_serve(req_path)
+        && matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
+    {
+        let if_none_match = parts
+            .headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok());
+        match state
+            .discovery_cache
+            .resolve_outcome(&parts.method, req_path, if_none_match)
+        {
+            DiscoveryOutcome::Served(disc) => {
+                let mut resp = Response::new(full_body(disc.body));
+                *resp.status_mut() = disc.status;
+                *resp.headers_mut() = disc.headers;
+                return resp;
+            }
+            DiscoveryOutcome::FallbackToWorker => {
+                let _permit = if let Some(controller) = bp {
+                    match controller.try_acquire_for_path(req_path).await {
+                        Ok(permit) => Some(permit),
+                        Err(reason) => return rejection_response(reason),
+                    }
+                } else {
+                    None
+                };
+                let routed = RoutedMeta {
+                    handler_id: DISCOVERY_HANDLER_ID,
+                    path_params: Bytes::new(),
+                    is_grpc: false,
+                    is_mcp: false,
+                    peer_addr,
+                    collector_shard,
+                    secure,
+                };
+                return dispatch_routed_request(parts, body, routed, bp, state).await;
+            }
+            DiscoveryOutcome::Miss => {}
+        }
     }
     if let Some(topic) = match_sse_topic(&parts, req_path, state) {
         return Box::pin(handle_sse_subscribe(&parts, req_path, topic, bp, state)).await;
@@ -1755,6 +1810,7 @@ fn build_zpage_pending(path: &'static str) -> (PendingRequest, oneshot::Receiver
         body: Bytes::new(),
         path_params: Bytes::new(),
         peer_addr: None,
+        custom_method: Bytes::new(),
         reply: tx,
     };
     (pending, rx)
@@ -2955,6 +3011,7 @@ mod tests {
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             Some(1),
             false,
+            None,
             Arc::clone(&state),
         ));
         let pending = rx1
@@ -3201,6 +3258,7 @@ mod tests {
             trusted_proxy,
             None,
             false,
+            None,
             Arc::clone(&state),
         ));
         let pending = rx.recv().await.expect("routed request");
@@ -3245,6 +3303,7 @@ mod tests {
             trusted_proxy,
             None,
             false,
+            None,
             Arc::clone(&state),
         )
         .await
@@ -3270,6 +3329,7 @@ mod tests {
             untrusted_peer,
             None,
             false,
+            None,
             Arc::clone(&state),
         )
         .await
@@ -3291,6 +3351,7 @@ mod tests {
                 untrusted_peer,
                 None,
                 false,
+                None,
                 Arc::clone(&state),
             )
             .await
@@ -3314,6 +3375,7 @@ mod tests {
                 untrusted_peer,
                 None,
                 false,
+                None,
                 Arc::clone(&state),
             )
             .await
@@ -3339,6 +3401,7 @@ mod tests {
                 untrusted_peer,
                 None,
                 false,
+                None,
                 Arc::clone(&state),
             )
             .await
@@ -3361,6 +3424,7 @@ mod tests {
             untrusted_peer,
             None,
             false,
+            None,
             Arc::clone(&state),
         ));
         let health_pending = rx.recv().await.expect("excluded path bypasses host check");

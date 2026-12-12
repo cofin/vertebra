@@ -278,7 +278,7 @@ impl RsgiScope {
 
     #[getter]
     pub fn method<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
-        intern_http_method(py, self.batch.node(self.index).method_name())
+        intern_http_method(py, self.batch.method(self.index))
     }
 
     #[getter]
@@ -339,8 +339,32 @@ impl RsgiScope {
         format!(
             "RsgiScope(proto={:?}, method={:?}, path={:?})",
             self.meta.proto_kind.as_str(),
-            self.batch.node(self.index).method_name(),
+            self.batch.method(self.index),
             self.stripped_path(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic::SyntheticRequest;
+
+    #[test]
+    fn rsgi_scope_preserves_custom_method() {
+        Python::attach(|py| {
+            let snap = SyntheticRequest::build("PROPFIND", "/dav/doc", None, b"", b"", 1, 1, "1.1");
+            let scope = RsgiScope::from_batch(
+                &snap,
+                0,
+                "http",
+                "http",
+                "127.0.0.1:8000",
+                "127.0.0.1:0",
+                "",
+            );
+            assert_eq!(scope.method(py).to_str().unwrap(), "PROPFIND");
+            assert!(scope.__repr__().contains("PROPFIND"));
+        });
     }
 }

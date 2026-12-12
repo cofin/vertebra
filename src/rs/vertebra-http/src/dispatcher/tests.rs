@@ -53,6 +53,7 @@ async fn direct_mode_sends_batch() {
         body: bytes::Bytes::new(),
         path_params: bytes::Bytes::new(),
         peer_addr: None,
+        custom_method: bytes::Bytes::new(),
         reply: reply_tx,
     }];
 
@@ -79,6 +80,7 @@ async fn direct_mode_fnf_has_no_reply() {
         body: bytes::Bytes::new(),
         path_params: bytes::Bytes::new(),
         peer_addr: None,
+        custom_method: bytes::Bytes::new(),
         reply: reply_tx,
     }];
 
@@ -117,6 +119,7 @@ async fn shm_dispatcher_round_robin() {
             body: bytes::Bytes::new(),
             path_params: bytes::Bytes::new(),
             peer_addr: None,
+            custom_method: bytes::Bytes::new(),
             reply: reply_tx,
         }];
         dispatcher.dispatch_requests(&mut requests);
@@ -158,6 +161,7 @@ async fn shm_dispatcher_complete_through_correlation() {
         body: bytes::Bytes::new(),
         path_params: bytes::Bytes::new(),
         peer_addr: None,
+        custom_method: bytes::Bytes::new(),
         reply: reply_tx,
     }];
 
@@ -212,6 +216,7 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
             body: bytes::Bytes::from_static(b"payload"),
             path_params: bytes::Bytes::new(),
             peer_addr: None,
+            custom_method: bytes::Bytes::new(),
             reply: tx,
         });
         rxs.push(rx);
@@ -268,6 +273,7 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
         body: bytes::Bytes::new(),
         path_params: bytes::Bytes::new(),
         peer_addr: None,
+        custom_method: bytes::Bytes::new(),
         reply: tx,
     }];
     dispatcher.dispatch_requests(&mut warm_requests);
@@ -326,6 +332,7 @@ async fn shm_dispatcher_shard_sticky_affinity_and_least_loaded_spillover() {
                 body: bytes::Bytes::new(),
                 path_params: bytes::Bytes::new(),
                 peer_addr: None,
+                custom_method: bytes::Bytes::new(),
                 reply: tx,
             },
             rx,
@@ -415,6 +422,7 @@ fn make_pending_request(
             body,
             path_params: bytes::Bytes::new(),
             peer_addr: None,
+            custom_method: bytes::Bytes::new(),
             reply: tx,
         },
         rx,
@@ -1381,5 +1389,182 @@ mod sse_hub_routing {
             .await
             .unwrap()
             .unwrap();
+    }
+}
+
+#[test]
+fn bridge_dispatcher_round_trips_custom_method_propfind() {
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use vertebra_core::transport::{METHOD_TAG_CUSTOM, method_tag_from_str};
+
+    let guard = super::bridge::tests::lock_test_bridge();
+    let bridge = guard.bridge;
+    let dispatcher = Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH);
+
+    let (tx_batch, _rx_batch) = oneshot::channel();
+    let mut requests = vec![PendingRequest {
+        handler_id: 42,
+        method_tag: method_tag_from_str("PROPFIND"),
+        http_version_tag: 1,
+        flags: 0,
+        path_and_query: PathAndQuery::from_static("/dav/items"),
+        headers_mp: Bytes::new(),
+        body: Bytes::new(),
+        path_params: Bytes::new(),
+        peer_addr: Some("127.0.0.1:8080".parse().unwrap()),
+        custom_method: Bytes::from_static(b"PROPFIND"),
+        reply: tx_batch,
+    }];
+    assert_eq!(dispatcher.dispatch_requests(&mut requests), 1);
+
+    let snap = bridge
+        .poll_batch(Duration::from_millis(100))
+        .expect("bridge batch delivered");
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap.node(0).method_tag, METHOD_TAG_CUSTOM);
+    assert_eq!(snap.node(0).custom_method_len, 8);
+    assert_eq!(snap.method(0), "PROPFIND");
+
+    let (tx_single, _rx_single) = oneshot::channel();
+    let single_req = PendingRequest {
+        handler_id: 43,
+        method_tag: METHOD_TAG_CUSTOM,
+        http_version_tag: 2,
+        flags: 0,
+        path_and_query: PathAndQuery::from_static("/dav/single"),
+        headers_mp: Bytes::new(),
+        body: Bytes::new(),
+        path_params: Bytes::new(),
+        peer_addr: None,
+        custom_method: Bytes::from_static(b"PROPFIND"),
+        reply: tx_single,
+    };
+    match dispatcher.backend() {
+        DispatchBackend::Bridge(corr) => {
+            assert!(corr.dispatch_single(single_req).is_some());
+        }
+        _ => panic!("expected bridge backend"),
+    }
+    let single_snap = bridge
+        .poll_batch(Duration::from_millis(100))
+        .expect("bridge single batch delivered");
+    assert_eq!(single_snap.len(), 1);
+    assert_eq!(single_snap.node(0).method_tag, METHOD_TAG_CUSTOM);
+    assert_eq!(single_snap.method(0), "PROPFIND");
+}
+
+#[test]
+fn shm_dispatcher_round_trips_custom_method_purge_and_standard_methods() {
+    use bytes::Bytes;
+    use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+    use vertebra_core::transport::{
+        BatchSnapshot, METHOD_TAG_CUSTOM, PEER_ADDR_V4_LEN, TransportNode, method_tag_from_str,
+    };
+
+    let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 64, DEFAULT_STREAM_QUEUE_DEPTH);
+    let dispatcher = Dispatcher::from_shm(Arc::clone(&shm));
+
+    let (tx_purge, _rx_purge) = oneshot::channel();
+    let mut custom_batch = vec![PendingRequest {
+        handler_id: 101,
+        method_tag: method_tag_from_str("PURGE"),
+        http_version_tag: 1,
+        flags: 0,
+        path_and_query: PathAndQuery::from_static("/cache/key"),
+        headers_mp: Bytes::new(),
+        body: Bytes::from_static(b"ok"),
+        path_params: Bytes::new(),
+        peer_addr: Some("127.0.0.1:4321".parse().unwrap()),
+        custom_method: Bytes::from_static(b"PURGE"),
+        reply: tx_purge,
+    }];
+    assert_eq!(dispatcher.dispatch_requests(&mut custom_batch), 1);
+
+    let mut buf = vec![0u8; pair.request_ring.payload_capacity()];
+    let len = pair.request_ring.try_recv(&mut buf).expect("recv PURGE");
+    let expected_purge_len =
+        16 + std::mem::size_of::<TransportNode>() + "/cache/key".len() + 2 + PEER_ADDR_V4_LEN + 5;
+    assert_eq!(len, expected_purge_len);
+    let snap = BatchSnapshot::deserialize_from(&buf[..len]).expect("deserialize PURGE");
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap.node(0).method_tag, METHOD_TAG_CUSTOM);
+    assert_eq!(snap.node(0).custom_method_len, 5);
+    assert_eq!(snap.method(0), "PURGE");
+    assert_eq!(snap.peer_addr(0), Some("127.0.0.1:4321".parse().unwrap()));
+
+    let (tx_single, _rx_single) = oneshot::channel();
+    let single_cid = shm
+        .dispatch_to_worker(
+            0,
+            PendingRequest {
+                handler_id: 102,
+                method_tag: METHOD_TAG_CUSTOM,
+                http_version_tag: 1,
+                flags: 0,
+                path_and_query: PathAndQuery::from_static("/cache/single"),
+                headers_mp: Bytes::new(),
+                body: Bytes::new(),
+                path_params: Bytes::new(),
+                peer_addr: Some("127.0.0.1:4322".parse().unwrap()),
+                custom_method: Bytes::from_static(b"PURGE"),
+                reply: tx_single,
+            },
+        )
+        .expect("dispatch_to_worker PURGE");
+    assert!(single_cid > 0);
+    let single_len = pair
+        .request_ring
+        .try_recv(&mut buf)
+        .expect("recv single PURGE");
+    let single_snap =
+        BatchSnapshot::deserialize_from(&buf[..single_len]).expect("deserialize single PURGE");
+    assert_eq!(single_snap.node(0).method_tag, METHOD_TAG_CUSTOM);
+    assert_eq!(single_snap.node(0).custom_method_len, 5);
+    assert_eq!(single_snap.method(0), "PURGE");
+
+    let cases = [
+        ("GET", 0u8, "/g"),
+        ("TRACE", 7u8, "/t"),
+        ("CONNECT", 8u8, "/c"),
+    ];
+    let mut std_batch = Vec::with_capacity(cases.len());
+    let mut _rxs = Vec::with_capacity(cases.len());
+    for (idx, &(name, expected_tag, path)) in cases.iter().enumerate() {
+        let tag = method_tag_from_str(name);
+        assert_eq!(tag, expected_tag);
+        let (tx, rx) = oneshot::channel();
+        std_batch.push(PendingRequest {
+            handler_id: 200 + idx as u64,
+            method_tag: tag,
+            http_version_tag: 1,
+            flags: 0,
+            path_and_query: PathAndQuery::from_static(path),
+            headers_mp: Bytes::new(),
+            body: Bytes::new(),
+            path_params: Bytes::new(),
+            peer_addr: None,
+            custom_method: Bytes::new(),
+            reply: tx,
+        });
+        _rxs.push(rx);
+    }
+    assert_eq!(dispatcher.dispatch_requests(&mut std_batch), 3);
+
+    let std_len = pair
+        .request_ring
+        .try_recv(&mut buf)
+        .expect("recv standard batch");
+    let expected_std_len = 16 + 3 * std::mem::size_of::<TransportNode>() + 2 + 2 + 2;
+    assert_eq!(std_len, expected_std_len);
+    let std_snap =
+        BatchSnapshot::deserialize_from(&buf[..std_len]).expect("deserialize standard batch");
+    assert_eq!(std_snap.len(), 3);
+    for (idx, &(name, expected_tag, _)) in cases.iter().enumerate() {
+        assert_eq!(std_snap.node(idx).method_tag, expected_tag);
+        assert_eq!(std_snap.node(idx).custom_method_len, 0);
+        assert_eq!(std_snap.method(idx), name);
     }
 }

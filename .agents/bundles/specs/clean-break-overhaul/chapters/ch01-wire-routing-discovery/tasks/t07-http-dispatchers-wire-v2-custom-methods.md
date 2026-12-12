@@ -6,7 +6,7 @@ title: "Wire 64B TransportNode and PendingRequest.custom_method across vertebra-
 description: "Add custom_method to PendingRequest, wire 64-byte TransportNode custom HTTP method bytes through batcher, bridge dispatcher, SHM dispatcher, ASGI WS (updating hardcoded 56 to size_of::<TransportNode>()), realtime, and response struct literals in vertebra-http (#346)."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -59,6 +59,8 @@ tags:
   - dispatcher
   - http
   - rust
+completed_at: 2026-12-12T22:22:55Z
+blocked_reason: null
 ---
 
 # Task ch01:t07 — Wire 64B TransportNode and PendingRequest.custom_method across vertebra-http dispatchers

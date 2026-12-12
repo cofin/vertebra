@@ -263,6 +263,16 @@ class RouteNameCollisionError(ImproperConfigurationError):
     """Raised when two routes are registered with the same explicit route name."""
 
 
+class _UnrenderableMediaTypeError(ImproperConfigurationError):
+    """Raised when a handler result cannot be encoded under the route's declared media type."""
+
+    response_content_type: str
+
+    def __init__(self, detail: str, *, response_content_type: str) -> None:
+        super().__init__(detail)
+        self.response_content_type = response_content_type
+
+
 class NoRouteMatchFoundException(VertebraError):
     """Raised when reverse URL resolution fails for an unknown route name or invalid path parameters."""
 
@@ -316,11 +326,16 @@ def create_exception_response(
         )
     if debug:
         return create_debug_response(request, exc)
+    content_type = "application/json"
+    if isinstance(exc, _UnrenderableMediaTypeError):
+        base_media_type = exc.response_content_type.split(";", 1)[0].strip().lower()
+        if base_media_type in {"text/plain", "application/json"} or base_media_type.endswith("+json"):
+            content_type = exc.response_content_type
     body = encode_json_bytes({"status_code": 500, "detail": "Internal Server Error"})
     return Response(
         status=500,
         body=body,
-        headers=[("content-type", "application/json")],
+        headers=[("content-type", content_type)],
         request_id=req_id,
     )
 

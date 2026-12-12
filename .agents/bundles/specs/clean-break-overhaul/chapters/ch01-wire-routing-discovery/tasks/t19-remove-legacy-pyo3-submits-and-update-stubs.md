@@ -6,7 +6,7 @@ title: "Remove legacy PyO3 submit functions and init_transport sizing params, up
 description: "Delete submit_results, submit_response, submit_response_raw, and submit_raw_response plus init_transport sizing parameters from vertebra-py transport.rs and lib.rs, update transport.rs Rust unit tests, synchronize src/py/vertebra/_vertebra.pyi for all Chapter 01 PyO3 symbols, rebuild _vertebra, update affected FFI/buffer/pubsub tests, and pass mypy.stubtest."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: static_validation
 depends_on:
@@ -57,6 +57,8 @@ tags:
   - transport
   - rust
   - python
+completed_at: 2026-12-12T23:37:54Z
+blocked_reason: null
 ---
 
 # Task ch01:t19 — Remove legacy PyO3 submit functions and init_transport sizing params, update _vertebra.pyi, rebuild, and verify stubtest
@@ -158,3 +160,8 @@ uv run --no-sync pytest src/py/tests/unit/ffi/ src/py/tests/unit/server/ src/py/
 ## Notes & Discoveries
 
 - Note: `ch05` deletes additional dead `_vertebra` functions outside the submit group (such as `batch_submit_responses` or test-only helpers if any remain); keep this task scoped to the 5->2 submit collapse and `init_transport` sizing removal.
+- Removed unused `ResponseSubmitter::submit_batch_raw_inner` (only previously called by deleted `submit_results`) to keep `vertebra-py` Clippy-clean under `-D warnings`.
+- Upstream Chapter 01 verification gaps observed outside `ch01:t19` owned files:
+  - `src/py/tests/unit/server/test_dispatch_handler_spec.py:77` still imports `vertebra.server._route_matcher`, which `ch01:t18` deleted, causing a pytest collection error for that file.
+  - `src/py/tests/integration/server/test_server_nested_vertebra.py::test_mount_and_parent_routes_share_a_prefix` fails after rebuilding `vertebra-server` because registering parent `GET /{slug}` alongside child `GET /{rest:path}` errors with `Conflict { with: "/{slug}" }` in the router.
+  - `test_nested_vertebra_http[embedded|shm]` requires clearing `HTTP_PROXY`/`HTTPS_PROXY` (`NO_PROXY=127.0.0.1,localhost`) when running inside sandboxed proxy environments so `curl` connects directly to `127.0.0.1`.

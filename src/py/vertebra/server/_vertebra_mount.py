@@ -5,11 +5,13 @@ import functools
 import logging
 from collections.abc import Callable, Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
+from vertebra import _vertebra
 from vertebra._vertebra import Request, Response
 from vertebra.framework._exceptions import MethodNotAllowedException
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
+from vertebra.server._discovery import find_document
 from vertebra.server._dispatch import (
     _WORKER_MW_BG_TASKS,
     _WORKER_MW_SPECIAL,
@@ -24,34 +26,65 @@ from vertebra.server._exception_policy import (
 )
 from vertebra.server._handler_spec import _coerce_middleware_response, compile_handler_table
 from vertebra.server._responses import get_worker_executor
-from vertebra.server._route_matcher import (
-    DiscoveryMatch,
-    MethodNotAllowedMatch,
-    RouteMatch,
-    RouteMatcher,
-    RouteResolution,
-    match_mount_prefix,
-    mount_takes_precedence,
-)
 
 if TYPE_CHECKING:
     from vertebra.framework._app import Vertebra
     from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
     from vertebra.server._asgi._queues import AsgiResponse
+    from vertebra.server._discovery import DiscoveryDocument
 
 __all__ = ("MountedAppRunner",)
 
 _logger = logging.getLogger(__name__)
+_DISCOVERY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+class _NativeRouteMatchResult(Protocol):
+    """Typed view of ``vertebra._vertebra.RouteMatchResult``."""
+
+    @property
+    def kind(self) -> str: ...
+    @property
+    def handler_id(self) -> int | None: ...
+    @property
+    def is_mount(self) -> bool: ...
+    @property
+    def mount_index(self) -> int | None: ...
+    @property
+    def matched_prefix_len(self) -> int | None: ...
+    @property
+    def params(self) -> list[tuple[str, str]]: ...
+    @property
+    def allowed_methods(self) -> list[str]: ...
+
+
+class _NativeRouter(Protocol):
+    """Typed view of ``vertebra._vertebra.Router``."""
+
+    def add_route(self, method: str, path: str, handler_id: int) -> None: ...
+    def add_mount(self, prefix: str, mount_index: int) -> None: ...
+    def resolve(self, method: str, path: str) -> _NativeRouteMatchResult: ...
+    def allowed_methods(self, path: str) -> list[str]: ...
+    @property
+    def route_count(self) -> int: ...
+    @property
+    def mount_count(self) -> int: ...
+
+
+_NATIVE_EXT: Any = _vertebra
+Router: Callable[[], _NativeRouter] = _NATIVE_EXT.Router
+normalize_request_path: Callable[[str], str] = _NATIVE_EXT.normalize_request_path
 
 
 class MountedAppRunner:
     """Serve requests under a mount prefix through a mounted ``Vertebra`` app.
 
     The runner strips its prefix from the request its parent app sees, matches the rest
-    against the mounted app's routes, rebuilds the request for the mounted app, and runs the
-    mounted app's middleware, handlers, and exception policy. Handler and middleware tables are
-    built once at construction. The route matcher is rebuilt when the mounted app publishes a
-    discovery document, so documents published after startup are served.
+    against the mounted app's native PyO3 router, rebuilds the request for the mounted app,
+    and runs the mounted app's middleware, handlers, and exception policy. The router,
+    handler table, and middleware pipeline are compiled once at construction, while
+    discovery documents are looked up directly on the mounted app so documents published
+    after startup are served immediately.
     """
 
     __slots__ = (
@@ -62,11 +95,12 @@ class MountedAppRunner:
         "_endpoint",
         "_handlers",
         "_joined_prefix",
-        "_matcher",
         "_outer",
         "_parent_context",
         "_pipeline",
         "_prefix",
+        "_prefix_segment_count",
+        "_router",
     )
 
     def __init__(
@@ -82,7 +116,7 @@ class MountedAppRunner:
         parent_context: ExceptionDispatchContext,
         executor: ThreadPoolExecutor | None = None,
     ) -> None:
-        """Compile the mounted app's route matcher, handler table, and middleware pipeline.
+        """Compile the mounted app's native router, handler table, and middleware pipeline.
 
         Args:
             app: Mounted application served under ``prefix``.
@@ -99,13 +133,21 @@ class MountedAppRunner:
         """
         self._app = app
         self._prefix = prefix
+        self._prefix_segment_count: int | None = (
+            len([seg for seg in prefix.strip("/").split("/") if seg]) if "{" in prefix else None
+        )
         self._joined_prefix = joined_prefix
         self._context = context
         self._children: tuple[tuple[str, str, Any, str], ...] = tuple(
             sorted(children, key=lambda child: len(child[0]), reverse=True)
         )
         self._parent_context = parent_context
-        self._matcher = (app._discovery_revision, RouteMatcher.from_app(app))
+        router = Router()
+        for handler_id, info in app.handler_index.items():
+            router.add_route(info.method, info.path, handler_id)
+        for idx, (rel_prefix, _joined, _runner, _proto) in enumerate(self._children):
+            router.add_mount(rel_prefix, idx)
+        self._router = router
         self._handlers = compile_handler_table(app._handlers, exception_context=context)
         self._endpoint: NextHandler = _compile_worker_middleware_pipeline((), self._handlers, context, executor)
         self._pipeline: NextHandler = (
@@ -120,6 +162,16 @@ class MountedAppRunner:
     def children(self) -> tuple[tuple[str, str, Any, str], ...]:
         """Mounts inside the mounted app, longest relative prefix first."""
         return self._children
+
+    def _strip_prefix(self, path: str) -> str:
+        """Strip this runner's mount prefix from ``path``, returning a path starting with ``/``."""
+        if not self._prefix:
+            return path or "/"
+        if self._prefix_segment_count is not None:
+            parts = path.lstrip("/").split("/")
+            trailing = parts[self._prefix_segment_count :]
+            return "/" + "/".join(trailing) if trailing else "/"
+        return path[len(self._prefix) :] or "/"
 
     def run(self, request: Request, submit: Callable[[Any], None]) -> Coroutine[Any, Any, None]:
         """Return a coroutine that serves ``request`` inside the parent's middleware and submits the result.
@@ -142,12 +194,12 @@ class MountedAppRunner:
         Returns:
             The mounted app's response, carrying the source request ID.
         """
-        stripped = request.path[len(self._prefix) :] or "/"
+        stripped = self._strip_prefix(request.path)
         request.state["_vertebra_mount_matched"] = True
-        resolution = self._current_matcher().resolve(request.method, stripped)
-        if isinstance(resolution, RouteMatch) and self._child_for(stripped, resolution) is None:
-            handler_id = resolution.handler_id
-            path_params = resolution.raw_path_params or None
+        match = self._router.resolve(request.method, stripped)
+        if match.kind == "found" and not match.is_mount and match.handler_id is not None:
+            handler_id = match.handler_id
+            path_params: dict[str, str] | None = dict(match.params) if match.params else None
         else:
             handler_id = 0
             path_params = None
@@ -179,45 +231,42 @@ class MountedAppRunner:
                 await handle_exception_async(exc, nested, self._context, coerce_response=self._coercer),
             )
 
+    def _find_discovery_document(self, request: Request) -> "DiscoveryDocument | None":
+        """Return a published discovery document answering ``request``, or ``None``."""
+        method = request.method
+        if method not in _DISCOVERY_METHODS:
+            return None
+        docs = self._app._discovery_documents
+        if not docs:
+            return None
+        doc = find_document(docs, normalize_request_path(request.path))
+        if doc is None or (method == "OPTIONS" and not doc.preflight_headers):
+            return None
+        return doc
+
     async def _dispatch_endpoint(self, request: Request) -> Response:
-        """Route the rebuilt request to a handler, a discovery document, a 405, or the mounted 404."""
+        """Route the rebuilt request to a handler, a discovery document, a child mount, a 405, or 404."""
         if request.handler_id in self._handlers:
             return await self._endpoint(request)
-        resolution = self._current_matcher().resolve(request.method, request.path)
-        child = self._child_for(request.path, resolution)
-        if child is not None:
-            return await self._dispatch_child(child, request)
-        if isinstance(resolution, DiscoveryMatch):
-            response = _discovery_response(resolution.document, request)
+        doc = self._find_discovery_document(request)
+        if doc is not None:
+            response = _discovery_response(doc, request)
             if self._context.before_send:
                 response = cast(
                     "Response",
                     await apply_before_send_async(response, request, self._context.before_send),
                 )
             return response
-        if isinstance(resolution, MethodNotAllowedMatch):
-            exc = MethodNotAllowedException(headers={"allow": ", ".join(resolution.allowed)})
+        match = self._router.resolve(request.method, request.path)
+        if match.kind == "found" and match.is_mount and match.mount_index is not None:
+            return await self._dispatch_child(self._children[match.mount_index], request)
+        if match.kind == "method_not_allowed":
+            exc = MethodNotAllowedException(headers={"allow": ", ".join(sorted(match.allowed_methods))})
             return cast(
                 "Response",
                 await handle_exception_async(exc, request, self._context, coerce_response=self._coercer),
             )
         return await self._endpoint(request)
-
-    def _current_matcher(self) -> RouteMatcher:
-        """Return the route matcher, rebuilt first when the mounted app's discovery documents changed."""
-        revision, matcher = self._matcher
-        current = self._app._discovery_revision
-        if revision != current:
-            matcher = RouteMatcher.from_app(self._app)
-            self._matcher = (current, matcher)
-        return matcher
-
-    def _child_for(self, path: str, resolution: RouteResolution) -> tuple[str, str, Any, str] | None:
-        """Return the child mount whose relative prefix matches ``path`` and takes it over ``resolution``."""
-        for child in self._children:
-            if match_mount_prefix(path, child[0]) is not None:
-                return child if mount_takes_precedence(resolution, child[0]) else None
-        return None
 
     async def _dispatch_child(self, child: tuple[str, str, Any, str], request: Request) -> Response:
         """Serve the rebuilt request through a child mount and return a buffered response."""

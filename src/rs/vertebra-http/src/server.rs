@@ -417,13 +417,28 @@ impl ServerState {
                     .unwrap_or(0)
             }));
             let cache_weak = Arc::downgrade(&discovery_cache);
-            bridge.set_discovery_sink(Arc::new(move |update| {
+            bridge.set_discovery_event_sink(Arc::new(move |event| {
                 cache_weak
                     .upgrade()
-                    .is_some_and(|cache| cache.register_document(update.into()).is_ok())
+                    .is_some_and(|cache| cache.apply_event(event))
             }));
         }
         let ws_registry = Arc::new(WsConnectionRegistry::new());
+        let ws_config = config.ws_config.clone();
+        let ws_allowed_origins = config.ws_allowed_origins.clone();
+        let ws_supported_subprotocols = config.ws_supported_subprotocols.clone();
+        let mut ws_mounts: Vec<WsMount> = config
+            .ws_mounts
+            .iter()
+            .map(|mount| {
+                mount.into_ws_mount(
+                    &config.ws_config,
+                    &config.ws_allowed_origins,
+                    &config.ws_supported_subprotocols,
+                )
+            })
+            .collect();
+        ws_mounts.sort_by_key(|mount| std::cmp::Reverse(mount.path_prefix.len()));
 
         Self {
             router,
@@ -448,10 +463,10 @@ impl ServerState {
             sse_hub,
             pubsub_broker,
             ws_registry,
-            ws_config: WsConfig::default(),
-            ws_allowed_origins: Vec::new(),
-            ws_supported_subprotocols: Vec::new(),
-            ws_mounts: Vec::new(),
+            ws_config,
+            ws_allowed_origins,
+            ws_supported_subprotocols,
+            ws_mounts,
             realtime: None,
             http3_port: None,
         }
@@ -1032,6 +1047,7 @@ async fn serve_tls(
         tokio::time::timeout(state.config.header_read_timeout, acceptor.accept(stream))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timeout"))??;
+    let peer_identity = TlsAcceptor::peer_identity(&tls_stream).map(Arc::new);
     let io = TokioIo::new(IdleTimeoutStream::new(
         tls_stream,
         state.config.keepalive_timeout,
@@ -1042,7 +1058,10 @@ async fn serve_tls(
         io,
         service_fn(move |req: Request<Incoming>| {
             let state = Arc::clone(&state);
-            async move { handle_tls_with_peer_shard(req, peer, collector_shard, state).await }
+            let peer_identity = peer_identity.clone();
+            async move {
+                handle_tls_with_peer_shard(req, peer, collector_shard, peer_identity, state).await
+            }
         }),
     );
     watcher.watch(conn.into_owned()).await?;

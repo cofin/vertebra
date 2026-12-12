@@ -6,7 +6,7 @@ title: "Migrate TestClient routing, mounts, and WebSockets onto PyO3 Router with
 description: "Replace server._route_matcher.RouteMatcher usage across testing/_client.py, testing/_mounts.py, and testing/_websocket.py with PyO3 vertebra._vertebra.Router, enforcing Litestar path normalization (#356) and parameterized mount path_params (#349)."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -43,6 +43,8 @@ tags:
   - mounts
   - normalization
   - python
+completed_at: 2026-12-12T22:58:55Z
+blocked_reason: null
 ---
 
 # Task ch01:t14 — Migrate TestClient routing, mounts, and WebSockets onto PyO3 Router with parameterized mounts and Litestar normalization
@@ -101,3 +103,10 @@ uv run --no-sync pytest src/py/tests/unit/testing/test_client.py src/py/tests/un
 - Parameterized mounts populate `scope["path_params"]` and concrete `root_path`.
 - Litestar path normalization and custom HTTP methods pass end-to-end through `TestClient`.
 - All targeted pytest, Ruff, and Mypy checks pass.
+
+## Notes & Discoveries
+
+- `src/py/vertebra/_vertebra.pyi` does not yet expose `Router`, `RouteMatchResult`, or `normalize_request_path` stubs (deferred to `ch01:t19`); `src/py/vertebra/testing/_mounts.py` declares typed `Protocol` views and module-level bindings over `vertebra._vertebra` so `mypy --strict`, `pyright`, and `ruff` pass with zero inline `#` comments and without editing undeclared files.
+- Full workspace `make lint` was skipped to avoid auto-fixing undeclared files and failing `stubtest` before `ch01:t19` updates `_vertebra.pyi`; targeted `ruff check`, `ruff format --check`, `mypy`, `pyright`, and `pytest` (`212 passed` in targeted suites, `347 passed` across `src/py/tests/unit/testing/`) all exited `0`.
+- `_BaseTestClient._dispatch_middleware_endpoint` now resolves `request.raw_path.decode("latin-1")` rather than `request.path` so explicit `preserve_trailing_slash=True` routes (for example `GET /strict//`) preserve trailing-slash semantics when application middleware is active.
+- Nested `Vertebra` mounts forward per-request concrete `parent_root_path` and accumulated `parent_path_params` dynamically rather than relying solely on static template prefixes baked at compile time.

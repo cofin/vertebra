@@ -1579,3 +1579,69 @@ def test_worker_websocket_registry_resolves_asgi_mount_under_root_middleware(mon
 
     assert stream_frames[0][0] == 101
     assert stream_frames[1][1][6:].decode() == "asgi:/api/ws"
+
+
+@pytest.mark.usefixtures("single_shard")
+def test_worker_setup_runtime_calls_init_transport_without_sizing_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``Worker._setup_runtime`` calls ``init_transport(mode=...)`` without dead sizing env kwargs."""
+    recorded: list[dict[str, Any]] = []
+
+    def capture_init_transport(**kwargs: Any) -> None:
+        recorded.append(kwargs)
+
+    monkeypatch.setattr(worker, "init_transport", capture_init_transport)
+    monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "inprocess")
+    monkeypatch.setenv("VERTEBRA_SLOT_SIZE", "8192")
+    monkeypatch.setenv("VERTEBRA_SLOTS", "128")
+    monkeypatch.setenv("VERTEBRA_BATCH_SIZE", "32")
+
+    @get("/ping")
+    def ping() -> str:
+        return "pong"
+
+    worker_obj = Worker(Vertebra(route_handlers=[ping]))
+    runtime = worker_obj._setup_runtime()
+    try:
+        assert recorded == [{"mode": "inprocess"}]
+    finally:
+        worker_obj._shutdown_runtime(runtime)
+
+
+@pytest.mark.usefixtures("single_shard")
+def test_worker_setup_runtime_compiles_flattened_mounts_before_app_middleware_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``Worker._setup_runtime`` populates flattened mount handlers before computing async flags and root middleware."""
+    monkeypatch.setattr(worker, "init_transport", lambda **_kwargs: None)
+
+    async def sub_tag(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        response.append_header("x-sub", request.path)
+        return response
+
+    @get("/ping")
+    def sub_ping(request: Request) -> str:
+        return request.path
+
+    sub = Vertebra(route_handlers=[sub_ping], middleware=[sub_tag])
+    root = Vertebra(middleware=[_tag_root])
+    root.mount("/sub", sub)
+    _routes, _mounts, flattened = root.ingress_route_table()
+    flat_id = next(iter(flattened))
+
+    worker_obj = Worker(root)
+    runtime = worker_obj._setup_runtime()
+    try:
+        assert flat_id in runtime.compiled_handlers
+        assert runtime.has_async_handlers is True
+        assert runtime.app_middleware_pipeline is not None
+        req = Request.from_parts("GET", "/sub/ping", request_id=99, handler_id=flat_id, app=root)
+        response = asyncio.run(runtime.app_middleware_pipeline(req))
+    finally:
+        worker_obj._shutdown_runtime(runtime)
+
+    assert response.status == 200
+    assert bytes(response.body) == b"/ping"
+    headers = {k.decode().lower(): v.decode() for k, v in response.headers}
+    assert headers["x-root"] == "1"
+    assert headers["x-sub"] == "/ping"

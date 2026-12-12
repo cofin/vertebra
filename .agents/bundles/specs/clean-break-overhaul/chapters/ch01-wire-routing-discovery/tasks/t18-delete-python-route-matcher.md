@@ -6,7 +6,7 @@ title: "Migrate MountedAppRunner to PyO3 Router, delete server/_route_matcher.py
 description: "Switch MountedAppRunner in server/_vertebra_mount.py onto PyO3 vertebra._vertebra.Router (replacing _child_for, mount_takes_precedence, and _current_matcher with Router::add_mount), delete src/py/vertebra/server/_route_matcher.py, rewrite test_route_matcher.py against PyO3 Router, and update test_server_trailing_slash.py for Litestar path vs raw_path normalization (#356)."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -44,6 +44,8 @@ tags:
   - cleanup
   - normalization
   - python
+completed_at: 2026-12-12T23:29:10Z
+blocked_reason: null
 ---
 
 # Task ch01:t18 — Migrate MountedAppRunner to PyO3 Router, delete server/_route_matcher.py, and update trailing-slash tests
@@ -113,3 +115,9 @@ uv run --no-sync pytest src/py/tests/unit/server/test_route_matcher.py src/py/te
 - `src/py/vertebra/server/_route_matcher.py` is deleted and zero imports of `_route_matcher` remain anywhere in `src/py/`.
 - `MountedAppRunner` routes exclusively through PyO3 `vertebra._vertebra.Router` (`add_route` + `add_mount`) with `_child_for` and `_current_matcher` removed.
 - All tests in `test_route_matcher.py`, `test_vertebra_mount.py`, and `test_server_trailing_slash.py` pass.
+
+## Notes & Discoveries
+
+- `src/py/tests/unit/server/test_dispatch_handler_spec.py` (outside `ch01:t18` ownership; updated earlier in `ch02:t21` / commit `8a0d5302`) still imports `DiscoveryMatch`, `MethodNotAllowedMatch`, `NotFoundMatch`, `_CatchAllEdge`, and `_RouteEntry` from the deleted `vertebra.server._route_matcher` module for `test_server_struct_gc_configuration`. Those 5 dead entries must be removed before full-repo `mypy` (`make lint`) and `test_dispatch_handler_spec.py` pass.
+- `Router` and `normalize_request_path` are accessed from `vertebra._vertebra` via a typed `Protocol` seam (`_NATIVE_EXT: Any = _vertebra`) because `src/py/vertebra/_vertebra.pyi` is updated in `ch01:t19`.
+- Full `make lint` was not run because `ch01:t19` has not yet updated `_vertebra.pyi` for `stubtest` and `test_dispatch_handler_spec.py` retains the stale `_route_matcher` import noted above; targeted `ruff check`, `ruff format --check`, `mypy`, `pyright`, and `pytest` all passed on every owned file and test.

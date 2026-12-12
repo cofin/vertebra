@@ -6,7 +6,7 @@ use pyo3::exceptions::{PyIndexError, PyTypeError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyTuple};
 
 use vertebra_core::transport::BatchSnapshot;
 
@@ -311,7 +311,7 @@ fn drive_asgi_targets_inline(
                         "ASGI",
                         &err,
                         AppExceptionContext {
-                            method: Some(snap.node(idx).method_name()),
+                            method: Some(snap.method(idx)),
                             path: Some(snap.path(idx)),
                             request_id: Some(snap.node(idx).correlation_id),
                         },
@@ -339,7 +339,7 @@ fn drive_asgi_targets_inline(
                         "ASGI",
                         &err,
                         AppExceptionContext {
-                            method: Some(snap.node(idx).method_name()),
+                            method: Some(snap.method(idx)),
                             path: Some(snap.path(idx)),
                             request_id: Some(snap.node(idx).correlation_id),
                         },
@@ -460,7 +460,7 @@ fn handle_inline_native_error(
 ) -> FlushedProtocolResponse {
     if let Some(req_bound) = req_opt {
         let req = req_bound.get();
-        let method = req.batch.node(req.index).method_name();
+        let method = req.batch.method(req.index);
         let path = req.batch.path(req.index);
         prepare_native_error_response_logged(py, request_id, err, method, path)
     } else {
@@ -494,9 +494,9 @@ fn drive_native_items_inline(
     for entry in items.try_iter()? {
         let entry = entry?;
         let tup = entry.cast::<PyTuple>()?;
-        if tup.len() < 2 {
+        if tup.len() < 2 || tup.len() > 6 {
             return Err(PyTypeError::new_err(
-                "drive_native_batch items must be (request_id, coro[, status_code[, request]]) tuples",
+                "drive_native_batch items must be (request_id, coro[, status_code[, request[, raw_header[, content_type]]]]) tuples",
             ));
         }
         let request_id = tup.get_item(0)?.extract::<u64>()?;
@@ -514,6 +514,24 @@ fn drive_native_items_inline(
         let req_opt: Option<&Bound<'_, Request>> = req_item
             .as_ref()
             .and_then(|item| item.cast::<Request>().ok());
+        let raw_header_item = if tup.len() >= 5 {
+            let item = tup.get_item(4)?;
+            if item.is_none() {
+                None
+            } else {
+                Some(item.cast_into::<PyBytes>().map_err(|_| {
+                    PyTypeError::new_err("drive_native_batch raw_header must be bytes or None")
+                })?)
+            }
+        } else {
+            None
+        };
+        let content_type_item = if tup.len() >= 6 {
+            let item = tup.get_item(5)?;
+            if item.is_none() { None } else { Some(item) }
+        } else {
+            None
+        };
 
         match step_coro_once(py, &coro) {
             CoroStep::Return(ret_bound) => {
@@ -560,6 +578,8 @@ fn drive_native_items_inline(
                             request_id,
                             default_status,
                             &ret_bound,
+                            raw_header_item.as_ref(),
+                            content_type_item.as_ref(),
                         ) {
                             Ok(flushed) => ready_responses.push(flushed),
                             Err(err) => {
@@ -585,7 +605,7 @@ fn drive_native_items_inline(
                 let error_meta = req_opt.map(|rb| {
                     let r = rb.get();
                     (
-                        r.batch.node(r.index).method_name(),
+                        r.batch.method_cow(r.index),
                         r.batch.path(r.index).to_owned(),
                     )
                 });
@@ -599,6 +619,8 @@ fn drive_native_items_inline(
                         request_id,
                         default_status,
                         error_meta,
+                        raw_header: raw_header_item.map(Bound::unbind),
+                        content_type: content_type_item.map(Bound::unbind),
                     },
                     "Native",
                 )?;

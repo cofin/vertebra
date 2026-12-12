@@ -6,25 +6,29 @@ import hashlib
 import logging
 import subprocess
 import sys
-import threading
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
-from types import ModuleType
-from typing import Any
+from typing import Any, cast
 
+import msgspec
 import pytest
 from starlette.applications import Starlette
 
+import vertebra._vertebra as _native_ext
 from vertebra._vertebra import Request, Response, discovery_publish
 from vertebra.framework import Vertebra
 from vertebra.framework import _app as app_module
-from vertebra.framework._app import activate_unbound_discovery
+from vertebra.framework._app import FlattenedMountRoute, HandlerInfo, MountAncestor
+from vertebra.framework._exceptions import NotFoundException
+from vertebra.framework._websocket import WebSocket
 from vertebra.server import worker as worker_module
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._dispatch import _MOUNT_HANDLER_MASK
-from vertebra.server._mounts import resolve_mount_target
+from vertebra.server._offload import StaticMountOffloadSpec
 from vertebra.server.worker import Worker
 from vertebra.supervisor._worker import resolve_worker_targets
+
+DISCOVERY_HANDLER_ID: int = int(cast("Any", _native_ext).DISCOVERY_HANDLER_ID)
+discovery_withdraw: Callable[[str, str], bool] = cast("Any", _native_ext).discovery_withdraw
 
 _PUBLISH_WITHOUT_SERVER = (
     "from vertebra._vertebra import discovery_publish\n"
@@ -61,12 +65,20 @@ def test_discovery_publish_shared_memory_without_lease_table_returns_false(monke
         pytest.param(".well-known/x.json", '"e"', id="relative-path"),
         pytest.param("", '"e"', id="empty-path"),
         pytest.param("/" + "p" * 180, '"e"', id="path-over-180-bytes"),
-        pytest.param("/" + "p" * 179, "e" * 76, id="etag-overflows-frame"),
     ],
 )
 def test_discovery_publish_rejects_invalid_path(path: str, etag: str) -> None:
     with pytest.raises(ValueError, match="discovery"):
         discovery_publish(path, b"{}", "application/json", etag)
+
+
+def test_discovery_publish_allows_long_etag_while_withdraw_rejects_overflow() -> None:
+    long_path = "/" + "p" * 179
+    long_etag = "e" * 76
+    result = discovery_publish(long_path, b"{}", "application/json", long_etag)
+    assert isinstance(result, bool)
+    with pytest.raises(ValueError, match="discovery"):
+        discovery_withdraw(long_path, long_etag)
 
 
 def _document(**overrides: Any) -> DiscoveryDocument:
@@ -292,9 +304,19 @@ def test_worker_keeps_the_root_document_when_a_mounted_app_shadows_it(published:
         pytest.param(lambda: Starlette(), id="starlette-root"),
     ],
 )
-def test_worker_activates_apps_it_never_mounts_at_their_own_paths(
+def test_worker_does_not_activate_unmounted_apps_globally(
     published: list[tuple[str, bytes]], build_root: Callable[[], Any]
 ) -> None:
+    """Unmounted ``Vertebra`` apps are never globally tracked or activated by another worker."""
+    for removed in (
+        "_INSTANCES",
+        "_BUILDING_MOUNT_TARGET",
+        "building_mount_target",
+        "mark_mount_target",
+        "activate_unbound_discovery",
+    ):
+        assert not hasattr(app_module, removed)
+
     root = build_root()
     other = Vertebra()
     other.publish_discovery_document(_document(path="/.well-known/other"))
@@ -303,58 +325,7 @@ def test_worker_activates_apps_it_never_mounts_at_their_own_paths(
     handlers, mounts = resolve_worker_targets(root, native=True, interface="auto")
 
     with _started_runtime(Worker(handlers, mounts=mounts, app_obj=root)):
-        assert ("/.well-known/other", _document().body) in published
-
-
-def _lazy_race_app() -> Vertebra:
-    app = Vertebra()
-    app.publish_discovery_document(_document(path="/.well-known/lazy-race"))
-    return app
-
-
-@pytest.mark.parametrize("on_thread_pool", [False, True], ids=["factory-thread", "factory-thread-pool"])
-def test_unbound_activation_skips_an_app_another_thread_is_resolving_as_a_mount(
-    published: list[tuple[str, bytes]], monkeypatch: pytest.MonkeyPatch, on_thread_pool: bool
-) -> None:
-    """An app a mount factory builds stays off the bare path while another worker activates unbound apps.
-
-    An app built on the factory's own thread is covered while the factory runs. One the factory
-    builds on a thread pool is covered once ``resolve_mount_target`` returns it.
-    """
-    built, swept = threading.Barrier(2, timeout=5), threading.Barrier(2, timeout=5)
-
-    def create_app() -> Vertebra:
-        if on_thread_pool:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                return pool.submit(_lazy_race_app).result()
-        app = _lazy_race_app()
-        built.wait()
-        swept.wait()
-        return app
-
-    module = ModuleType("_vertebra_lazy_race_mount")
-    module.__dict__["create_app"] = create_app
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    other = Vertebra()
-    other.publish_discovery_document(_document(path="/.well-known/unbound-race"))
-    resolved: list[Vertebra] = []
-    resolver = threading.Thread(
-        target=lambda: resolved.append(resolve_mount_target(f"{module.__name__}:create_app()", prefix="/lazy"))
-    )
-    resolver.start()
-    if not on_thread_pool:
-        built.wait()
-        activate_unbound_discovery()
-        swept.wait()
-    resolver.join(timeout=5)
-    activate_unbound_discovery()
-    resolved[0]._activate_discovery("/lazy")
-
-    race_paths = {"/lazy/.well-known/lazy-race", "/.well-known/lazy-race", "/.well-known/unbound-race"}
-    assert [path for path, _body in published if path in race_paths] == [
-        "/.well-known/unbound-race",
-        "/lazy/.well-known/lazy-race",
-    ]
+        assert published == []
 
 
 class _FakeRequestBatch(list[Request]):
@@ -362,6 +333,14 @@ class _FakeRequestBatch(list[Request]):
 
     def _bind_app(self, app: Any) -> None:
         """Accept the root app the worker binds to every native batch."""
+
+
+class _NoWalkSingleRequestBatch(_FakeRequestBatch):
+    """Raises if iterated, verifying single-request fast paths avoid per-request walks."""
+
+    def __iter__(self) -> Iterator[Request]:
+        msg = "unexpected per-request walk on single-request mount batch"
+        raise AssertionError(msg)
 
 
 def _wsgi_ok(_environ: dict[str, Any], start_response: Any) -> list[bytes]:
@@ -383,12 +362,18 @@ def _enter_topology(monkeypatch: pytest.MonkeyPatch, ingress: str) -> None:
     monkeypatch.delenv("VERTEBRA_TRANSPORT_MODE", raising=False)
     held = ingress == "holds"
     monkeypatch.setattr(app_module, "discovery_publish", lambda *_args: held)
+    monkeypatch.setattr(app_module, "discovery_withdraw", lambda *_args: held)
 
 
-def _serve_single_root(
-    monkeypatch: pytest.MonkeyPatch, root: Vertebra, request: Request, before_batch: Callable[[], object]
+def _serve_single_root_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    root: Vertebra,
+    requests: list[Request],
+    before_batch: Callable[[], object] = lambda: None,
+    *,
+    batch_cls: type[_FakeRequestBatch] = _FakeRequestBatch,
 ) -> list[tuple[str, int]]:
-    """Run one batch holding ``request`` through a worker whose root mounts a WSGI app at ``/``.
+    """Run one batch holding ``requests`` through a worker whose root mounts a WSGI app at ``/``.
 
     Returns:
         ``(outcome, request_id)`` pairs, where the outcome is the worker's status and body, or ``mounted``.
@@ -397,16 +382,19 @@ def _serve_single_root(
 
     def next_batch(_timeout_ms: int) -> _FakeRequestBatch:
         before_batch()
-        return _FakeRequestBatch([request])
+        return batch_cls(requests)
 
     outcomes: list[tuple[str, int]] = []
 
     def answer(response: Response) -> None:
         outcomes.append((f"{response.status} {bytes(response.body).decode()}", response.request_id))
 
+    def fast_wsgi(_app: Any, batch: Any, **_kw: Any) -> None:
+        outcomes.extend(("mounted", batch[index].request_id) for index in range(len(batch)))
+
     monkeypatch.setattr(worker_module, "RequestBatch", _FakeRequestBatch)
     monkeypatch.setattr(worker_module, "get_batch", next_batch)
-    monkeypatch.setattr(worker_module, "drive_wsgi_batch", lambda _app, batch, **_kw: outcomes.append(("mounted", 7)))
+    monkeypatch.setattr(worker_module, "drive_wsgi_batch", fast_wsgi)
     monkeypatch.setattr(worker_module, "submit_response", answer)
 
     Worker(root, max_batches=1, batch_timeout_ms=10).run()
@@ -414,76 +402,323 @@ def _serve_single_root(
 
 
 @pytest.mark.parametrize(
-    ("ingress", "published_at", "method", "path", "preflight", "expected"),
+    ("method", "path", "preflight", "withdraw_mode", "expected"),
     [
-        pytest.param("rejects", "startup", "GET", "/.well-known/root", (), '200 "root"', id="published-before-startup"),
-        pytest.param("rejects", "serving", "GET", "/.well-known/root", (), '200 "root"', id="published-while-serving"),
-        pytest.param("rejects", "startup", "GET", "/other", (), "mounted", id="other-path"),
-        pytest.param("rejects", "never", "GET", "/.well-known/root", (), "mounted", id="no-documents"),
-        pytest.param(
-            "rejects", "startup", "OPTIONS", "/.well-known/root", _PREFLIGHT, "204 ", id="options-with-preflight"
-        ),
-        pytest.param(
-            "rejects", "startup", "OPTIONS", "/.well-known/root", (), "mounted", id="options-without-preflight"
-        ),
-        pytest.param("shm", "serving", "GET", "/.well-known/root", (), '200 "root"', id="shm-published-while-serving"),
-        pytest.param("rejects", "startup", "GET", "/.well-known/root//", (), '200 "root"', id="trailing-slashes"),
-        pytest.param("shm", "serving", "GET", "/.well-known/root/", (), '200 "root"', id="shm-trailing-slash"),
+        pytest.param("GET", "/.well-known/root", (), None, '200 "root"', id="get-document"),
+        pytest.param("HEAD", "/.well-known/root", (), None, "200 ", id="head-document"),
+        pytest.param("OPTIONS", "/.well-known/root", _PREFLIGHT, None, "204 ", id="options-with-preflight"),
+        pytest.param("OPTIONS", "/.well-known/root", (), None, "404 not found", id="options-without-preflight"),
+        pytest.param("GET", "/.well-known/root/", (), None, '200 "root"', id="trailing-slash"),
+        pytest.param("GET", "//.well-known//root//", (), None, '200 "root"', id="repeated-and-trailing-slashes"),
+        pytest.param("GET", "/.well-known/root", (), "keep", '200 "root"', id="withdrawn-keeps-worker-fallback"),
+        pytest.param("GET", "/.well-known/root", (), "drop", "404 not found", id="withdrawn-drops-worker-fallback"),
+        pytest.param("GET", "/.well-known/missing", (), None, "404 not found", id="missing-document"),
     ],
 )
-def test_worker_answers_root_documents_ahead_of_the_single_root_mount(
+def test_worker_routes_discovery_handler_id_requests(
     monkeypatch: pytest.MonkeyPatch,
-    ingress: str,
-    published_at: str,
     method: str,
     path: str,
     preflight: tuple[tuple[str, str], ...],
+    withdraw_mode: str | None,
     expected: str,
 ) -> None:
-    """Root documents the ingress does not hold keep precedence over an app mounted alone at ``/``.
-
-    That covers documents the embedded ingress rejects and documents a shm worker publishes after
-    startup. ``OPTIONS`` for a document without preflight headers reaches the mount, as it does past
-    the ingress.
-    """
-    _enter_topology(monkeypatch, ingress)
+    """``DISCOVERY_HANDLER_ID`` requests resolve against ``self._discovery_documents`` on the worker."""
+    _enter_topology(monkeypatch, "holds")
     root = Vertebra()
-    document = _document(path="/.well-known/root", body=b'"root"', preflight_headers=preflight)
-    if published_at == "startup":
-        root.publish_discovery_document(document)
+    root.publish_discovery_document(_document(path="/.well-known/root", body=b'"root"', preflight_headers=preflight))
 
     def before_batch() -> None:
-        if published_at == "serving":
-            root.publish_discovery_document(document)
+        if withdraw_mode == "keep":
+            root.withdraw_discovery_document("/.well-known/root", keep_worker_fallback=True)
+        elif withdraw_mode == "drop":
+            root.withdraw_discovery_document("/.well-known/root", keep_worker_fallback=False)
 
-    request = Request.from_parts(method, path, request_id=7, handler_id=_MOUNT_HANDLER_MASK)
-    assert _serve_single_root(monkeypatch, root, request, before_batch) == [(expected, 7)]
+    request = Request.from_parts(method, path, request_id=7, handler_id=DISCOVERY_HANDLER_ID)
+    assert _serve_single_root_batch(monkeypatch, root, [request], before_batch) == [(expected, 7)]
+
+
+def test_worker_mixed_batch_routes_discovery_and_single_root_mount_without_swallowing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed batches containing ``DISCOVERY_HANDLER_ID`` and ``_MOUNT_HANDLER_MASK`` answer both requests."""
+    _enter_topology(monkeypatch, "holds")
+    root = Vertebra()
+    root.publish_discovery_document(_document(path="/.well-known/root", body=b'"root"'))
+    requests = [
+        Request.from_parts("GET", "/.well-known/root", request_id=11, handler_id=DISCOVERY_HANDLER_ID),
+        Request.from_parts("GET", "/app/page", request_id=12, handler_id=_MOUNT_HANDLER_MASK),
+    ]
+    outcomes = _serve_single_root_batch(monkeypatch, root, requests)
+    assert outcomes == [('200 "root"', 11), ("200 mounted", 12)]
+
+
+def test_single_root_mount_only_batch_skips_per_request_walk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Single-request ``_MOUNT_HANDLER_MASK`` batches hit the single-root fast path with zero per-request walk."""
+    _enter_topology(monkeypatch, "holds")
+    root = Vertebra()
+    root.publish_discovery_document(_document(path="/.well-known/root", body=b'"root"'))
+    request = Request.from_parts("GET", "/other", request_id=7, handler_id=_MOUNT_HANDLER_MASK)
+    outcomes = _serve_single_root_batch(
+        monkeypatch,
+        root,
+        [request],
+        batch_cls=_NoWalkSingleRequestBatch,
+    )
+    assert outcomes == [("mounted", 7)]
 
 
 @pytest.mark.parametrize(
-    ("ingress", "published_at"),
+    ("keep_worker_fallback", "ingress_result", "expected_return", "expected_remaining"),
     [
-        pytest.param("holds", "startup", id="embedded-published-before-startup"),
-        pytest.param("holds", "serving", id="embedded-published-while-serving"),
-        pytest.param("shm", "startup", id="shm-published-before-startup"),
+        pytest.param(True, True, True, ["/.well-known/mcp.json"], id="keep-fallback-ingress-ok"),
+        pytest.param(False, True, True, [], id="drop-fallback-ingress-ok"),
+        pytest.param(False, False, True, [], id="drop-fallback-existed-locally"),
     ],
 )
-def test_single_root_fast_path_skips_the_document_walk_when_the_ingress_holds_every_document(
-    monkeypatch: pytest.MonkeyPatch, ingress: str, published_at: str
+def test_withdraw_discovery_document_updates_state_and_calls_native_withdraw(
+    monkeypatch: pytest.MonkeyPatch,
+    keep_worker_fallback: bool,
+    ingress_result: bool,
+    expected_return: bool,
+    expected_remaining: list[str],
 ) -> None:
-    """A root whose documents all reach the ingress sends every batch to the ``/`` mount without a per-request walk."""
-    _enter_topology(monkeypatch, ingress)
-    walks: list[object] = []
-    monkeypatch.setattr(worker_module, "requests_discovery_document", lambda *args: walks.append(args))
+    """``withdraw_discovery_document`` normalizes the path, updates local fallback state, and calls native withdraw."""
+    withdrawals: list[tuple[str, str]] = []
+
+    def fake_withdraw(path: str, etag: str) -> bool:
+        withdrawals.append((path, etag))
+        return ingress_result
+
+    monkeypatch.setattr(app_module, "discovery_withdraw", fake_withdraw)
+    app = Vertebra()
+    app.publish_discovery_document(_document(path="/.well-known/mcp.json"))
+    initial_revision = app._discovery_revision
+
+    result = app.withdraw_discovery_document("//.well-known//mcp.json//", keep_worker_fallback=keep_worker_fallback)
+
+    assert result is expected_return
+    assert withdrawals == [("/.well-known/mcp.json", "")]
+    assert [doc.path for doc in app.discovery_documents] == expected_remaining
+    if keep_worker_fallback:
+        assert app._discovery_revision == initial_revision
+    else:
+        assert app._discovery_revision == initial_revision + 1
+
+
+def test_withdraw_discovery_document_unknown_path_returns_ingress_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app_module, "discovery_withdraw", lambda _path, _etag: False)
+    app = Vertebra()
+    assert app.withdraw_discovery_document("/.well-known/unknown") is False
+
+
+def test_flattened_mount_structs_are_frozen_gc_tracked_msgspec_structs() -> None:
+    assert issubclass(MountAncestor, msgspec.Struct)
+    assert issubclass(FlattenedMountRoute, msgspec.Struct)
+    assert MountAncestor.__struct_config__.frozen is True
+    assert MountAncestor.__struct_config__.gc is True
+    assert FlattenedMountRoute.__struct_config__.frozen is True
+    assert FlattenedMountRoute.__struct_config__.gc is True
+
+
+def test_ingress_route_table_flattens_nested_mounts_and_records_ancestor_chains() -> None:
+    root, sub, deep = Vertebra(), Vertebra(), Vertebra()
+
+    @root.get("/health")
+    def health() -> str:
+        return "ok"
+
+    @sub.get("/")
+    def sub_root() -> str:
+        return "sub"
+
+    @deep.get("/ping")
+    def deep_ping() -> str:
+        return "pong"
+
+    sub.mount("/deep", deep)
+    root.mount("/sub", sub)
+
+    routes, mounts, flattened = root.ingress_route_table()
+    assert mounts == []
+    route_map = {(method, path): hid for method, path, hid in routes}
+    assert ("GET", "/health") in route_map
+    assert ("GET", "/sub") in route_map
+    assert ("GET", "/sub/deep/ping") in route_map
+
+    sub_flat = flattened[route_map[("GET", "/sub")]]
+    assert sub_flat.ancestors == (MountAncestor(app=sub, relative_prefix="/sub"),)
+    assert sub_flat.child_callable is sub._handlers[sub_flat.child_handler_id]
+
+    deep_flat = flattened[route_map[("GET", "/sub/deep/ping")]]
+    assert deep_flat.ancestors == (
+        MountAncestor(app=sub, relative_prefix="/sub"),
+        MountAncestor(app=deep, relative_prefix="/deep"),
+    )
+    assert deep_flat.child_handler.path == "/ping"
+    assert deep_flat.child_callable is deep._handlers[deep_flat.child_handler_id]
+
+
+def test_ingress_route_table_allocates_low_ids_even_with_high_hash_root_ids() -> None:
+    root, child = Vertebra(), Vertebra()
+
+    @child.get("/a")
+    def route_a() -> str:
+        return "a"
+
+    @child.get("/b")
+    def route_b() -> str:
+        return "b"
+
+    high_ids = (1, 2, 0xFFFE_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFFF)
+    for idx, hid in enumerate(high_ids):
+        root._handler_index[hid] = HandlerInfo(
+            handler_id=hid,
+            method="GET",
+            path=f"/root-{idx}",
+            handler_name=f"root_{idx}",
+        )
+
+    root.mount("/child", child)
+    routes, mounts, flattened = root.ingress_route_table()
+    assert mounts == []
+    assert sorted(flattened) == [3, 4]
+    assert all(1 <= flat_id < 0xFFFE_0000_0000_0000 for flat_id in flattened)
+    flattened_paths = {path for _method, path, hid in routes if hid in flattened}
+    assert flattened_paths == {"/child/a", "/child/b"}
+
+
+@pytest.mark.parametrize("self_cycle", [False, True], ids=["mutual-cycle", "self-cycle"])
+def test_ingress_route_table_rejects_cyclic_mounts(self_cycle: bool) -> None:
+    app_a = Vertebra()
+    if self_cycle:
+        app_a.mount("/self", app_a)
+    else:
+        app_b = Vertebra()
+        app_a.mount("/b", app_b)
+        app_b.mount("/a", app_a)
+
+    with pytest.raises(ValueError, match="cyclic Vertebra mount detected"):
+        app_a.ingress_route_table()
+
+
+@pytest.mark.parametrize(
+    ("raw_prefix", "expected_prefix", "expected_full_path"),
+    [
+        pytest.param(
+            "/tenants/{tenant_id:int}",
+            "/tenants/{tenant_id:int}",
+            "/tenants/{tenant_id:int}/orders/{order_id:int}",
+            id="typed-param",
+        ),
+        pytest.param(
+            "//tenants///{tenant_id:int}//",
+            "/tenants/{tenant_id:int}",
+            "/tenants/{tenant_id:int}/orders/{order_id:int}",
+            id="repeated-and-trailing-slashes",
+        ),
+        pytest.param(
+            "/orgs/{org_id}/teams/{team_id:uuid}",
+            "/orgs/{org_id}/teams/{team_id:uuid}",
+            "/orgs/{org_id}/teams/{team_id:uuid}/orders/{order_id:int}",
+            id="multiple-params",
+        ),
+    ],
+)
+def test_mount_accepts_parameterized_prefixes_and_flattens_child_routes(
+    raw_prefix: str, expected_prefix: str, expected_full_path: str
+) -> None:
+    root, child = Vertebra(), Vertebra()
+
+    @child.get("/orders/{order_id:int}")
+    def get_order(order_id: int) -> dict[str, int]:
+        return {"order_id": order_id}
+
+    root.mount(raw_prefix, child)
+    assert root.mounts[0][0] == expected_prefix
+
+    routes, mounts, flattened = root.ingress_route_table()
+    assert mounts == []
+    assert len(flattened) == 1
+    (entry,) = flattened.values()
+    assert entry.full_path == expected_full_path
+    assert entry.ancestors == (MountAncestor(app=child, relative_prefix=expected_prefix),)
+    assert ("GET", expected_full_path, entry.handler_id) in routes
+
+
+@pytest.mark.parametrize(
+    "bad_prefix",
+    [
+        pytest.param("/tenants/{id", id="unclosed-brace"),
+        pytest.param("/tenants/id}", id="unopened-brace"),
+        pytest.param("/tenants/{}", id="empty-braces"),
+        pytest.param("/tenants/{:int}", id="empty-param-name"),
+        pytest.param("/tenants/{id:}", id="empty-param-type"),
+        pytest.param("/tenants/{a{b}}", id="nested-braces"),
+        pytest.param("/tenants/pre{id}", id="partial-segment-braces"),
+    ],
+)
+def test_mount_rejects_invalid_parameterized_prefixes(bad_prefix: str) -> None:
+    root, child = Vertebra(), Vertebra()
+    with pytest.raises(ValueError, match="mount prefix"):
+        root.mount(bad_prefix, child)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        pytest.param("custom-404-status", id="custom-404-status"),
+        pytest.param("custom-404-exception", id="custom-404-exception"),
+        pytest.param("static-mounts", id="static-mounts"),
+        pytest.param("discovery-documents", id="discovery-documents"),
+        pytest.param("websocket-route", id="websocket-route"),
+        pytest.param("nested-wsgi-mount", id="nested-wsgi-mount"),
+        pytest.param("nested-lazy-mount", id="nested-lazy-mount"),
+        pytest.param("descendant-discovery", id="descendant-discovery"),
+    ],
+)
+def test_ingress_route_table_retains_fallback_mount_when_needed(reason: str) -> None:
     root = Vertebra()
-    document = _document(path="/.well-known/root", body=b'"root"')
-    if published_at == "startup":
-        root.publish_discovery_document(document)
+    if reason == "custom-404-status":
+        child = Vertebra(exception_handlers={404: lambda _req, _exc: Response(404, b"custom")})
+    elif reason == "custom-404-exception":
+        child = Vertebra(exception_handlers={NotFoundException: lambda _req, _exc: Response(404, b"custom")})
+    elif reason == "static-mounts":
+        static_spec = StaticMountOffloadSpec(
+            path_prefix="/assets",
+            directories=("/tmp",),
+            html_mode=False,
+            send_as_attachment=False,
+            headers={},
+        )
+        child = Vertebra(static_mounts=(static_spec,))
+    elif reason == "discovery-documents":
+        child = Vertebra()
+        child.publish_discovery_document(_document(path="/.well-known/child"))
+    elif reason == "websocket-route":
+        child = Vertebra()
 
-    def before_batch() -> None:
-        if published_at == "serving":
-            root.publish_discovery_document(document)
+        @child.websocket("/ws")
+        async def ws_endpoint(socket: WebSocket) -> None:
+            _ = socket
+    elif reason == "nested-wsgi-mount":
+        child = Vertebra()
+        child.mount("/legacy", _wsgi_ok, protocol="wsgi")
+    elif reason == "nested-lazy-mount":
+        child = Vertebra()
+        child.mount("/lazy", "pkg.mod:app", lazy=True)
+    else:
+        child = Vertebra()
+        deep = Vertebra()
+        deep.publish_discovery_document(_document(path="/.well-known/deep"))
+        child.mount("/deep", deep)
 
-    request = Request.from_parts("GET", "/.well-known/root", request_id=7, handler_id=_MOUNT_HANDLER_MASK)
-    assert _serve_single_root(monkeypatch, root, request, before_batch) == [("mounted", 7)]
-    assert walks == []
+    @child.get("/ping")
+    def ping() -> str:
+        return "pong"
+
+    root.mount("/sub", child)
+    routes, mounts, flattened = root.ingress_route_table()
+    assert mounts == [("/sub", 0)]
+    assert len(flattened) == 1
+    assert any(path == "/sub/ping" for _method, path, _hid in routes)

@@ -9,9 +9,9 @@ import logging
 import re
 import sys
 import threading
-from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, Buffer, Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, Final, TypeGuard
+from typing import TYPE_CHECKING, Any, Final, TypeGuard, cast
 
 import msgspec
 
@@ -25,7 +25,7 @@ from vertebra._vertebra import (
     Request,
     Response,
     TopicSubscription,
-    submit_response,
+    submit_batch_raw,
     submit_stream_frame,
     submit_topic_subscription,
 )
@@ -33,7 +33,7 @@ from vertebra._vertebra import (
     ArrowCursor as RustArrowCursor,
 )
 from vertebra.db.arrow import ArrowCursor
-from vertebra.framework._exceptions import NotFoundException, get_exception_handler
+from vertebra.framework._exceptions import NotFoundException, _UnrenderableMediaTypeError, get_exception_handler
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
     apply_before_send_async,
@@ -44,8 +44,12 @@ from vertebra.server._exception_policy import (
 from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server._loops import spawn_loop_task
 from vertebra.storage._streaming import StreamingStorageResponse
-from vertebra.typing import ImproperConfigurationError, UnsupportedBackendError
-from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders, encode_msgpack_bytes
+from vertebra.typing import UnsupportedBackendError
+from vertebra.utils.serializers import (
+    encode_json_bytes,
+    encode_json_bytes_with_encoders,
+    encode_msgpack_bytes_with_encoders,
+)
 
 if TYPE_CHECKING:
     from vertebra.framework._router import Route
@@ -67,6 +71,8 @@ __all__ = (
     "_submit_with_before_send",
     "get_worker_executor",
     "shutdown_worker_executor",
+    "submit_response",
+    "submit_response_raw",
 )
 
 log = logging.getLogger(__name__)
@@ -75,7 +81,13 @@ _WORKER_EXECUTOR: ThreadPoolExecutor | None = None
 _JSON_CONTENT_TYPE_COMPACT = b"\x0ccontent-type\x10\x00application/json"
 _RAW_BUFFER_TYPES = (bytes, bytearray, memoryview)
 _PLAIN_RETURN_TYPES: Final = (dict, list, bool, int, float, bytes, bytearray, memoryview, str, Response)
-_DIRECT_SUBMIT_TYPES: Final = (ArrowCursor, RustArrowCursor, StreamingStorageResponse)
+_DIRECT_SUBMIT_TYPES: Final = (
+    ArrowCursor,
+    RustArrowCursor,
+    StreamingStorageResponse,
+    TopicSubscription,
+    GrpcResponseStream,
+)
 _DEFAULT_EXCEPTION_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()
 _SYNTHETIC_NOT_FOUND: Final[NotFoundException] = NotFoundException()
 _JSON_MEDIA_TYPE: Final = "application/json"
@@ -85,6 +97,24 @@ _TEXT_MEDIA_TYPE: Final = "text/plain"
 
 type TypeEncoders = Mapping[Any, Callable[[Any], Any]] | None
 type BodyEncoder = Callable[[Any, TypeEncoders], bytes]
+
+
+def submit_response(response: Response) -> None:
+    """Submit a single native ``Response`` via ``submit_batch_raw``."""
+    submit_batch_raw(cast("Any", (response,)))
+
+
+def submit_response_raw(
+    request_id: int,
+    status: int,
+    body: Buffer,
+    headers_raw: Buffer | None = None,
+) -> None:
+    """Submit a single raw response tuple via ``submit_batch_raw``."""
+    if headers_raw is not None:
+        submit_batch_raw(((request_id, status, body, headers_raw),))
+        return
+    submit_batch_raw(((request_id, status, body),))
 
 
 class ResponseContentType(msgspec.Struct, frozen=True):
@@ -148,8 +178,9 @@ def _media_type_content_type(media_type: str) -> ResponseContentType:
     elif _JSON_MEDIA_TYPE_PATTERN.match(media_type):
         encode = encode_json_bytes_with_encoders
     elif media_type.startswith("text/"):
-        encode = functools.partial(_encode_text_body, media_type)
-        return _build_response_content_type(f"{media_type}; charset=utf-8", encode)
+        resolved_content_type = f"{media_type}; charset=utf-8"
+        encode = functools.partial(_encode_text_body, resolved_content_type)
+        return _build_response_content_type(resolved_content_type, encode)
     else:
         encode = functools.partial(_reject_body, media_type)
     return _build_response_content_type(media_type, encode)
@@ -157,30 +188,29 @@ def _media_type_content_type(media_type: str) -> ResponseContentType:
 
 def _encode_msgpack_body(raw: Any, type_encoders: TypeEncoders) -> bytes:
     """Encode a handler result as MessagePack."""
-    del type_encoders
-    return encode_msgpack_bytes(raw)
+    return encode_msgpack_bytes_with_encoders(raw, type_encoders)
 
 
-def _encode_text_body(media_type: str, raw: Any, type_encoders: TypeEncoders) -> bytes:
+def _encode_text_body(resolved_content_type: str, raw: Any, type_encoders: TypeEncoders) -> bytes:
     """Send a falsy result under a ``text/*`` media type as an empty body.
 
     Raises:
-        ImproperConfigurationError: If the result is truthy.
+        _UnrenderableMediaTypeError: If the result is truthy.
     """
     if not raw:
         return b""
-    return _reject_body(media_type, raw, type_encoders)
+    return _reject_body(resolved_content_type, raw, type_encoders)
 
 
-def _reject_body(media_type: str, raw: Any, type_encoders: TypeEncoders) -> bytes:
+def _reject_body(resolved_content_type: str, raw: Any, type_encoders: TypeEncoders) -> bytes:
     """Reject a result the route media type cannot encode.
 
     Raises:
-        ImproperConfigurationError: Always.
+        _UnrenderableMediaTypeError: Always.
     """
     del type_encoders
-    msg = f"unsupported media_type {media_type} for content {raw!r}"
-    raise ImproperConfigurationError(msg)
+    msg = f"unsupported media_type {resolved_content_type} for content {raw!r}"
+    raise _UnrenderableMediaTypeError(msg, response_content_type=resolved_content_type)
 
 
 def _apply_content_type(
@@ -306,13 +336,19 @@ def _has_custom_not_found(ctx: ExceptionDispatchContext) -> bool:
     )
 
 
-def _materialize_response(raw: Any, request_id: int, status_code: int) -> Response:
+def _materialize_response(
+    raw: Any,
+    request_id: int,
+    status_code: int,
+    type_encoders: TypeEncoders = None,
+) -> Response:
     """Turn a handler return value into a Response carrying the headers the raw fast path would send."""
     if isinstance(raw, (*_RAW_BUFFER_TYPES, str, Response)) or _is_potential_special_return(raw):
-        return _coerce_response(raw, request_id, status_code=status_code)
+        return _coerce_response(raw, request_id, status_code=status_code, type_encoders=type_encoders)
+    body = encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else encode_json_bytes(raw)
     return Response(
         status=status_code,
-        body=encode_json_bytes(raw),
+        body=body,
         headers=[("content-type", "application/json")],
         request_id=request_id,
     )
@@ -378,7 +414,7 @@ def _submit_with_before_send(
         response = _materialize_background_response(raw, request_id, status_code)
     else:
         bg_tasks = ()
-        response = _materialize_response(raw, request_id, status_code)
+        response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
     if ctx.has_async_before_send and scheduler is not None:
         _schedule_coros(scheduler, [_submit_before_send_async(response, request, ctx, submit, bg_tasks)])
         return
@@ -437,7 +473,13 @@ async def _guard_native_coro(
         return await handle_exception_async(exc, stub, ctx)
 
 
-def _coerce_response(raw: Any, request_id: int, *, status_code: int = 200) -> Response:
+def _coerce_response(
+    raw: Any,
+    request_id: int,
+    *,
+    status_code: int = 200,
+    type_encoders: TypeEncoders = None,
+) -> Response:
     """Turn a handler return value into a Response object."""
     if isinstance(raw, Response):
         if raw.request_id == 0:
@@ -482,7 +524,7 @@ def _coerce_response(raw: Any, request_id: int, *, status_code: int = 200) -> Re
             if isinstance(sp_body, memoryview):
                 return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
             return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
-        body = encode_json_bytes(raw)
+        body = encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else encode_json_bytes(raw)
     return Response(status=status_code, body=body, request_id=request_id)
 
 
@@ -965,6 +1007,7 @@ async def _await_async_item(
     *,
     err_method: str = "-",
     err_path: str = "-",
+    content_type: ResponseContentType | None = None,
 ) -> None:
     """Await a pre-invoked handler coroutine and submit its response or policy error response."""
     ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
@@ -983,11 +1026,13 @@ async def _await_async_item(
                 err_path=err_path,
             )
             return
+        if content_type is not None and content_type.raw is not None:
+            raw = _apply_content_type(raw, request_id, status_code, content_type, ctx.type_encoders)
         if ctx.before_send and _runs_before_send(raw):
             resolved_target = (
                 err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
             )
-            response = _materialize_response(raw, request_id, status_code)
+            response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
             active_submit(await _run_before_send_async(response, resolved_target, ctx))
             return
         if active_submit_raw is not None:
@@ -1027,14 +1072,17 @@ async def _await_async_item(
                     await _notify_direct_submit_async(ctx, resolved_target, _direct_submit_status(raw, status_code))
             return
         if active_submit_raw is not None:
-            active_submit_raw(request_id, status_code, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT)
+            encoded = (
+                encode_json_bytes_with_encoders(raw, ctx.type_encoders) if ctx.type_encoders else encode_json_bytes(raw)
+            )
+            active_submit_raw(request_id, status_code, encoded, _JSON_CONTENT_TYPE_COMPACT)
             if ctx.before_send:
                 resolved_target = (
                     err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
                 )
                 await _notify_direct_submit_async(ctx, resolved_target, status_code)
             return
-        active_submit(_coerce_response(raw, request_id, status_code=status_code))
+        active_submit(_coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders))
         if ctx.before_send:
             resolved_target = (
                 err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)

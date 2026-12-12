@@ -6,7 +6,7 @@ title: "Wire TLS peer identity, XFCC proxy headers, WsMount config, and DISCOVER
 description: "Connect TlsAcceptor::peer_identity and normalize_trusted_proxy_headers (before peer_addr overwrite) into serve_tls and dispatch_request, populate ServerState.ws_mounts: Vec<WsMount> from ServerConfig, pass parameterized mount path_params into PendingRequest, route withdrawn discovery paths to DISCOVERY_HANDLER_ID, and delete temporary discovery shims in discovery.rs and bridge.rs."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 depends_on:
@@ -65,6 +65,8 @@ tags:
   - discovery
   - mounts
   - rust
+completed_at: 2026-12-12T22:39:54Z
+blocked_reason: null
 ---
 
 # Task ch01:t09 — Wire TLS peer identity, XFCC proxy headers, WsMount config, and DISCOVERY_HANDLER_ID into server.rs and response.rs, removing transition discovery shims

@@ -6,7 +6,7 @@ title: "Wire Protocol v2 core frames (24B VRE2, 64B TransportNode, SHM discovery
 description: "Unify SHM response framing onto a 24-byte VRE2 header preserving flags on small and overflow responses (#359), expand TransportNode to 64 bytes with custom HTTP method slab bytes preserving 7 => TRACE and 8 => CONNECT (#346), and extend BatchBridge and SHM discovery channel codecs for publish and withdraw events (#347, #348)."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -55,6 +55,8 @@ tags:
   - shm
   - rust
   - core
+completed_at: 2026-12-12T22:16:41Z
+blocked_reason: null
 ---
 
 # Task ch01:t01 — Wire Protocol v2 core frames (24B VRE2, 64B TransportNode, SHM discovery codec)
@@ -175,4 +177,7 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-core --all-targets --
 
 ## Notes & Discoveries
 
-- `vertebra-http` and `vertebra-py` construct `TransportNode` literals directly; running `ch01:t02` and `ch01:t04` in Step 1 before `ch01:t01` and restoring `vertebra-http`/`vertebra-py` in Step 3 (`ch01:t07` and `ch01:t08`) ensures every task's crate-scoped checks compile cleanly.
+- `vertebra-http` and `vertebra-py` construct `TransportNode` literals directly; running `ch01:t02` and `ch01:t04` in Step 1 before `ch01:t01` and restoring `vertebra-http`/`vertebra-py` in Step 3 (`ch01:t07` and `ch01:t08`) ensures every task's crate-scoped checks compile cleanly. Workspace-wide `make lint` is therefore deferred until `ch01:t07` and `ch01:t08` complete.
+- Exported `encode_shm_discovery_publish_payload` alongside `decode_shm_discovery_publish_payload` in `src/rs/vertebra-core/src/bridge.rs` so `ch01:t11` can write `"ds"` overflow region payloads using the shared wire codec.
+- `RESPONSE_FRAME_MAGIC` is written as `0x5652_4532` (equal to `0x56_52_45_32`) to satisfy `clippy::mistyped_literal_suffixes` under `-D warnings`.
+- `ShmBatchWriter::serialize_into` now advances `slab_offset` by `node.custom_method_len as usize` after `peer_addr_len` so multi-node batches with custom HTTP methods preserve exact per-node slab offsets.

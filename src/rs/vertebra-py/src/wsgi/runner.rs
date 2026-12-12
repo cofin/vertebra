@@ -972,7 +972,7 @@ pub(super) fn execute_single_wsgi_item(
                 "WSGI",
                 &err,
                 AppExceptionContext {
-                    method: Some(error_snapshot.node(index).method_name()),
+                    method: Some(error_snapshot.method(index)),
                     path: Some(error_snapshot.path(index)),
                     request_id: Some(request_id),
                 },
@@ -985,7 +985,7 @@ pub(super) fn execute_single_wsgi_item(
                 "WSGI",
                 &err,
                 AppExceptionContext {
-                    method: Some(error_snapshot.node(index).method_name()),
+                    method: Some(error_snapshot.method(index)),
                     path: Some(error_snapshot.path(index)),
                     request_id: Some(request_id),
                 },

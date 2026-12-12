@@ -15,8 +15,8 @@ chapters:
   - ch07-frontend-hmr-and-ts-sdk
   - ch06-monolith-rewrites
   - ch08-annotations-docs-verification
-current_chapter: ch01-wire-routing-discovery
-current_task: ch01:t01
+current_chapter: ch03-sqlspec-data-plane
+current_task: ch03:t01
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -313,7 +313,7 @@ Work is partitioned into eight cohesive chapters coordinated through [the chapte
 ### Chapter Execution Checklist
 
 - [x] [8a0d530] ch02-serializers-bridge-caches — `msgspec>=0.23.0`, Unified Serializer Pool, L1/L2 `msgspec_bridge.rs`, Vectorcall Hydration & Struct GC Safety (chapters/ch02-serializers-bridge-caches/spec.md)
-- [~] ch01-wire-routing-discovery — Wire Protocol v2, PyO3 `matchit` Router, Discovery, Ingress TLS/WS Wiring & WS Bridge (chapters/ch01-wire-routing-discovery/spec.md)
+- [x] ch01-wire-routing-discovery — Wire Protocol v2, PyO3 `matchit` Router, Discovery, Ingress TLS/WS Wiring & WS Bridge (chapters/ch01-wire-routing-discovery/spec.md)
 - [~] ch03-sqlspec-data-plane — Route-Scoped Lock-Free `SQLSpecPlugin`, Direct DB-to-HTTP `RawJsonResponse`/`RawMsgPackResponse` & Driver/Pipeline Cleanups (chapters/ch03-sqlspec-data-plane/spec.md)
 - [ ] ch04-runtime-drivers-ingress-perf — DuckDB `prepare_cached`, SQLite Caches, 2-Hop Async Drivers, Storage & Ingress Fast Paths, Benchmark Parity (chapters/ch04-runtime-drivers-ingress-perf/spec.md)
 - [ ] ch05-dead-code-and-dedup — 17 MiB `BatchWriter` & Dead Code Removal, 6,674 LOC SQL Queue Consolidation, KV Store & Helper Dedup (chapters/ch05-dead-code-and-dedup/spec.md)
@@ -362,7 +362,13 @@ make bench
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Root Spec State**: `status: draft`, `state: planned`, `plan_revision: 3`, anchored at commit `ac9f8e6` on `feat/clean-break-overhaul`, paused for user review prior to execution.
-- **Completed Chapters**: None (`0 / 8`).
-- **Ready Chapters**: `ch02-serializers-bridge-caches` (`current_task: "ch02:t01"`) is ready to execute first upon approval, followed strictly sequentially by `ch01` -> `ch03` -> `ch04` -> `ch05` -> `ch07` -> `ch06` -> `ch08`.
-- **Remaining Work**: User review and approval of `plan_revision: 3`, then sequential chapter execution through `bb-execute`.
+- **Root Spec State**: `status: stable`, `state: active`, `plan_revision: 3`, anchored at base commit `ac9f8e6` on `feat/clean-break-overhaul` (paused after `ch01` for workstation migration).
+- **Completed Chapters (`2 / 8`, `44 / 243` active tasks complete, `13` consolidated deferred stubs)**:
+  - `ch02-serializers-bridge-caches` (`26 / 26`, commit `8a0d5302`): verified across Ruff, Mypy, Pyright, `_vertebra` stubtest, Rust `vertebra-py` tests, and Python serializer/bridge/GC-safety suites (`_PendingRouteSpec` in `src/py/vertebra/framework/openapi.py` updated to `gc=True` so the AST GC guard passes with zero violations).
+  - `ch01-wire-routing-discovery` (`18 / 18` active, `1` deferred stub `ch01:t12`): implemented and committed on `feat/clean-break-overhaul`; `_vertebra` and `vertebra-server` rebuilt and `mypy.stubtest vertebra._vertebra` verified inside `ch01:t19`. Two follow-up fixes remain before closing `ch01` verification cleanly:
+    - Update `src/py/tests/unit/server/test_dispatch_handler_spec.py:77` off deleted `vertebra.server._route_matcher`.
+    - Resolve flattened route conflict in `Vertebra.ingress_route_table()` (`src/py/vertebra/framework/_app.py`) causing `test_mount_and_parent_routes_share_a_prefix` to fail startup with `Conflict { with: "/{slug}" }` when parent `GET /{slug}` and root-mounted child `GET /{rest:path}` coexist.
+  - Additional surgical framework fixes committed (`eae372aa`): pinned Redoc CDN to `redoc@v2.x` in `src/py/vertebra/framework/openapi.py` and scheduled session ID rotation on `Session.clear()` when a session ID is active in `src/py/vertebra/framework/sessions.py`.
+- **Next Chapter**: `ch03-sqlspec-data-plane` (`current_task: "ch03:t01"`, `32` pending tasks), followed sequentially by `ch04` (`26`) -> `ch05` (`33`) -> `ch07` (`15`) -> `ch06` (`49`) -> `ch08` (`44`).
+- **Filed Follow-Up Issues**: `#366`–`#370` (Pydantic v2 / `attrs` / Django / SQLAlchemy ORM bridge and hydration optimizations) and `#371`–`#375` (remaining Litestar v3 alignment items).
+- **Remaining Work**: Fix the two `ch01` follow-up items above, then run `ch03` -> `ch04` -> `ch05` -> `ch07` -> `ch06` -> `ch08`, close out the spec, run range review, and open one consolidated PR from `feat/clean-break-overhaul` closing `#339`–`#356` and `#359`.

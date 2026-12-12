@@ -69,7 +69,7 @@ impl RequestTags {
 /// Encodes an HTTP method as a single byte tag for compact storage.
 #[inline]
 pub fn method_tag(method: &hyper::Method) -> u8 {
-    crate::routing::standard_method_tag(method.as_str())
+    vertebra_core::transport::method_tag_from_str(method.as_str())
 }
 
 /// Encodes an HTTP version as a single byte tag matching `TransportNode::http_version()`.
@@ -97,6 +97,8 @@ pub struct PendingRequest {
     pub path_params: bytes::Bytes,
     /// Connected client socket address when known (`None` for synthetic/internal operations).
     pub peer_addr: Option<std::net::SocketAddr>,
+    /// Custom HTTP method bytes when `method_tag == METHOD_TAG_CUSTOM` (empty for standard methods `0..=8`).
+    pub custom_method: bytes::Bytes,
     pub reply: oneshot::Sender<PendingResponse>,
 }
 
@@ -265,6 +267,7 @@ mod tests {
                 body: Bytes::from_static(b"payload"),
                 path_params: Bytes::new(),
                 peer_addr: None,
+                custom_method: Bytes::new(),
                 reply: tx,
             },
             rx,

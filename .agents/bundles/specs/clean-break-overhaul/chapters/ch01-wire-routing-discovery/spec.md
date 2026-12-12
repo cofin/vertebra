@@ -7,14 +7,14 @@ chapter_id: ch01-wire-routing-discovery
 title: "Chapter 01: Wire Protocol v2, Native Routing, Discovery & Ingress Wiring"
 description: "Ship Wire Protocol v2, expose Rust matchit Router via PyO3 deleting server/_route_matcher.py, add Litestar path normalization, parameterized mounts, flattened mounted routes, unified SHA-256 discovery, native drive_native_batch raw headers, MsgPack type_encoders via ch02's unified serializer pool, media_type 500 errors, TLS XFCC/DER and WebSocket mount ingress wiring, and ASGI WS bridge fixes."
 status: stable
-state: active
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
 depends_on_chapters:
   - ch02-serializers-bridge-caches
 replan_trigger: null
-current_task: ch01:t01
+current_task: null
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
@@ -300,25 +300,25 @@ Every concurrent step contains tasks with separate `files:` and `tests:` sets, a
 
 ### Task Checklist
 
-- [ ] `ch01:t02` — Move `matchit` Router to `vertebra-core`, Litestar normalization, parameterized mounts, and `DISCOVERY_HANDLER_ID` (`tasks/t02-core-matchit-router-normalization-mounts.md`)
-- [ ] `ch01:t03` — Fix ASGI WebSocket bridge `_SESSION_OWNERS_LOCK`, owner-checked pop, and `_forward` cancellation handling (`tasks/t03-ws-bridge-owner-pop-and-forward.md`)
-- [ ] `ch01:t04` — Prepare TLS XFCC/DER identity helpers and WebSocket mount config parsing in `vertebra-http` (`tasks/t04-ingress-tls-xfcc-and-ws-config.md`)
-- [ ] `ch01:t05` — Wire MsgPack `type_encoders` via `ch02`'s serializer pool, verify `ResponseContentType` `gc=True` (landed by `ch02:t21`), label unrenderable `media_type` 500 errors, and update `_DIRECT_SUBMIT_TYPES` (`tasks/t05-msgpack-encoders-error-media-type-direct-types.md`)
-- [ ] `ch01:t01` — Wire Protocol v2 core frames (`VRE2` 24B, `TransportNode` 64B with `7 => TRACE` / `8 => CONNECT`, SHM discovery codec) (`tasks/t01-wire-v2-core-frames-and-node.md`)
-- [ ] `ch01:t07` — Wire 64B `TransportNode` (including `src/rs/vertebra-http/src/asgi_ws.rs:383`) and `PendingRequest.custom_method` across `vertebra-http` dispatchers (`tasks/t07-http-dispatchers-wire-v2-custom-methods.md`)
-- [ ] `ch01:t08` — Update `vertebra-py` Request, synthetic builders, WSGI, and RSGI readers for 64B `TransportNode`, `BatchSnapshot::method()`, and Litestar path normalization (`tasks/t08-pyo3-request-custom-methods-and-path-norm.md`)
-- [ ] `ch01:t06` — Upgrade `WellKnownDiscoveryCache` to SHA-256 ETags, `DiscoveryOutcome::FallbackToWorker` (`may_serve` + exact-ETag withdraw), and SHM publish/withdraw updates (`tasks/t06-discovery-sha256-etag-and-shm-updates.md`)
-- [ ] `ch01:t10` — Wire `AsgiScope` normalization and mount `path_params` (bit 16), `drive_native_batch` `raw_header`/`ResponseContentType`, `asgi/batch.rs` custom methods, and `TopicSubscription` finalize check (`tasks/t10-pyo3-asgi-scope-and-drive-native-raw-header.md`)
-- [ ] `ch01:t11` — Expose PyO3 `Router` and SHM discovery publish/withdraw bindings in `vertebra-py` (`tasks/t11-pyo3-router-and-discovery-bindings.md`)
+- [x] `ch01:t02` — Move `matchit` Router to `vertebra-core`, Litestar normalization, parameterized mounts, and `DISCOVERY_HANDLER_ID` (`tasks/t02-core-matchit-router-normalization-mounts.md`)
+- [x] `ch01:t03` — Fix ASGI WebSocket bridge `_SESSION_OWNERS_LOCK`, owner-checked pop, and `_forward` cancellation handling (`tasks/t03-ws-bridge-owner-pop-and-forward.md`)
+- [x] `ch01:t04` — Prepare TLS XFCC/DER identity helpers and WebSocket mount config parsing in `vertebra-http` (`tasks/t04-ingress-tls-xfcc-and-ws-config.md`)
+- [x] `ch01:t05` — Wire MsgPack `type_encoders` via `ch02`'s serializer pool, verify `ResponseContentType` `gc=True` (landed by `ch02:t21`), label unrenderable `media_type` 500 errors, and update `_DIRECT_SUBMIT_TYPES` (`tasks/t05-msgpack-encoders-error-media-type-direct-types.md`)
+- [x] `ch01:t01` — Wire Protocol v2 core frames (`VRE2` 24B, `TransportNode` 64B with `7 => TRACE` / `8 => CONNECT`, SHM discovery codec) (`tasks/t01-wire-v2-core-frames-and-node.md`)
+- [x] `ch01:t07` — Wire 64B `TransportNode` (including `src/rs/vertebra-http/src/asgi_ws.rs:383`) and `PendingRequest.custom_method` across `vertebra-http` dispatchers (`tasks/t07-http-dispatchers-wire-v2-custom-methods.md`)
+- [x] `ch01:t08` — Update `vertebra-py` Request, synthetic builders, WSGI, and RSGI readers for 64B `TransportNode`, `BatchSnapshot::method()`, and Litestar path normalization (`tasks/t08-pyo3-request-custom-methods-and-path-norm.md`)
+- [x] `ch01:t06` — Upgrade `WellKnownDiscoveryCache` to SHA-256 ETags, `DiscoveryOutcome::FallbackToWorker` (`may_serve` + exact-ETag withdraw), and SHM publish/withdraw updates (`tasks/t06-discovery-sha256-etag-and-shm-updates.md`)
+- [x] `ch01:t10` — Wire `AsgiScope` normalization and mount `path_params` (bit 16), `drive_native_batch` `raw_header`/`ResponseContentType`, `asgi/batch.rs` custom methods, and `TopicSubscription` finalize check (`tasks/t10-pyo3-asgi-scope-and-drive-native-raw-header.md`)
+- [x] `ch01:t11` — Expose PyO3 `Router` and SHM discovery publish/withdraw bindings in `vertebra-py` (`tasks/t11-pyo3-router-and-discovery-bindings.md`)
 - [-] `ch01:t12` — Merged into `ch01:t08` (`tasks/t12-pyo3-wsgi-rsgi-custom-methods.md`)
-- [ ] `ch01:t09` — Wire TLS peer identity, XFCC proxy headers (before peer rewrite), `WsMount` config, and `DISCOVERY_HANDLER_ID` into `server.rs` and `response.rs`, removing transition discovery shims (`tasks/t09-ingress-tls-ws-and-discovery-wiring.md`)
-- [ ] `ch01:t13` — Extend `submit_batch_raw` for `Response`, enforce `BatchBridge` error propagation, align `VRE2` 24B overhead, update `asgi/protocol.rs`, and rebuild `_vertebra` (`tasks/t13-pyo3-transport-batch-raw-and-bridge-fix.md`)
-- [ ] `ch01:t14` — Migrate `TestClient` routing, mounts, and WebSockets onto PyO3 `Router` with parameterized mounts and Litestar normalization (`tasks/t14-test-client-pyo3-router-and-param-mounts.md`)
-- [ ] `ch01:t15` — Add Python submit delegates in `_responses.py` and migrate `_mount_pipeline.py` and `_asgi/_runner.py` trailers and mount `path_params` (`tasks/t15-python-submit-migration-and-asgi-trailers.md`)
-- [ ] `ch01:t16` — Flatten mounted `Vertebra` routes with full ancestor chains in `_app.py` and `main.rs`, add `withdraw_discovery_document`, delete `WeakSet`/`ContextVar`/`activate_unbound_discovery` hooks across `_app.py`, `_mounts.py`, and `worker.py`, and add `DISCOVERY_HANDLER_ID` to `_RESERVED_HANDLER_IDS` (`tasks/t16-flatten-mounted-routes-and-remove-app-hooks.md`)
-- [ ] `ch01:t17` — Replace `_with_route_content_type` async wrapper, compile flattened mount specs (with built-in + user ancestor middlewares), wire `raw_header`/`ResponseContentType` in both `_dispatch.py` and `src/py/vertebra/server/worker.py::_process_native_batch`, and drop dead sizing env vars (`tasks/t17-worker-dispatch-raw-header-discovery-flattened.md`)
-- [ ] `ch01:t18` — Migrate `MountedAppRunner` (replacing `_child_for` with `PyRouter::add_mount`), delete `server/_route_matcher.py`, and update trailing-slash tests (`tasks/t18-delete-python-route-matcher.md`)
-- [ ] `ch01:t19` — Remove legacy PyO3 submit functions and `init_transport` sizing params, update `_vertebra.pyi` and all Rust/Python tests, rebuild `_vertebra`, and pass stubtest (`tasks/t19-remove-legacy-pyo3-submits-and-update-stubs.md`)
+- [x] `ch01:t09` — Wire TLS peer identity, XFCC proxy headers (before peer rewrite), `WsMount` config, and `DISCOVERY_HANDLER_ID` into `server.rs` and `response.rs`, removing transition discovery shims (`tasks/t09-ingress-tls-ws-and-discovery-wiring.md`)
+- [x] `ch01:t13` — Extend `submit_batch_raw` for `Response`, enforce `BatchBridge` error propagation, align `VRE2` 24B overhead, update `asgi/protocol.rs`, and rebuild `_vertebra` (`tasks/t13-pyo3-transport-batch-raw-and-bridge-fix.md`)
+- [x] `ch01:t14` — Migrate `TestClient` routing, mounts, and WebSockets onto PyO3 `Router` with parameterized mounts and Litestar normalization (`tasks/t14-test-client-pyo3-router-and-param-mounts.md`)
+- [x] `ch01:t15` — Add Python submit delegates in `_responses.py` and migrate `_mount_pipeline.py` and `_asgi/_runner.py` trailers and mount `path_params` (`tasks/t15-python-submit-migration-and-asgi-trailers.md`)
+- [x] `ch01:t16` — Flatten mounted `Vertebra` routes with full ancestor chains in `_app.py` and `main.rs`, add `withdraw_discovery_document`, delete `WeakSet`/`ContextVar`/`activate_unbound_discovery` hooks across `_app.py`, `_mounts.py`, and `worker.py`, and add `DISCOVERY_HANDLER_ID` to `_RESERVED_HANDLER_IDS` (`tasks/t16-flatten-mounted-routes-and-remove-app-hooks.md`)
+- [x] `ch01:t17` — Replace `_with_route_content_type` async wrapper, compile flattened mount specs (with built-in + user ancestor middlewares), wire `raw_header`/`ResponseContentType` in both `_dispatch.py` and `src/py/vertebra/server/worker.py::_process_native_batch`, and drop dead sizing env vars (`tasks/t17-worker-dispatch-raw-header-discovery-flattened.md`)
+- [x] `ch01:t18` — Migrate `MountedAppRunner` (replacing `_child_for` with `PyRouter::add_mount`), delete `server/_route_matcher.py`, and update trailing-slash tests (`tasks/t18-delete-python-route-matcher.md`)
+- [x] `ch01:t19` — Remove legacy PyO3 submit functions and `init_transport` sizing params, update `_vertebra.pyi` and all Rust/Python tests, rebuild `_vertebra`, and pass stubtest (`tasks/t19-remove-legacy-pyo3-submits-and-update-stubs.md`)
 
 ### Chapter Verification Commands
 

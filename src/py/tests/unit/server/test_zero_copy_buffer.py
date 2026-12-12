@@ -25,9 +25,9 @@ from vertebra._vertebra import (
     _set_stream_sink,
     hydrate_rows_vectorcall,
     init_transport,
+    max_stream_frame_payload,
     submit_batch_raw,
-    submit_raw_response,
-    submit_response_raw,
+    submit_stream_frame,
 )
 from vertebra._vertebra import (
     ArrowCursor as RustArrowCursor,
@@ -90,8 +90,8 @@ def test_response_from_buffer_accepts_bytes_bytearray_and_memoryview() -> None:
     assert resp_bytes.body == b"direct-bytes"
 
 
-def test_submit_raw_response_unary_and_auto_chunked_streaming() -> None:
-    """Verify submit_raw_response returns None and chunks >16 KiB buffers with FLAG_STREAMING."""
+def test_submit_stream_frame_single_and_multi_chunk_delivery() -> None:
+    """Verify submit_stream_frame delivers single frames and splits payloads exceeding max_stream_frame_payload."""
     init_transport()
     delivered: list[tuple[int, int, int, list[tuple[bytes, bytes]], bytes]] = []
 
@@ -107,29 +107,36 @@ def test_submit_raw_response_unary_and_auto_chunked_streaming() -> None:
 
     _set_stream_sink(sink)
     try:
-        submit_raw: Any = submit_raw_response
-        assert submit_raw(1, 200, [], b"x") is None
-        small_view = memoryview(b"compact-unary-payload")
-        submit_raw_response(
-            request_id=101,
-            status=200,
-            headers=[("content-type", "application/octet-stream")],
-            body=small_view,
-            flags=STREAM_FLAG_FINAL,
-            slot_capacity=16384,
+        small_view = memoryview(b"compact-stream-payload")
+        submit_stream_frame(
+            101,
+            200,
+            STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT | STREAM_FLAG_FINAL,
+            [("content-type", "application/octet-stream")],
+            small_view,
         )
-        assert delivered == []
+        assert delivered == [
+            (
+                101,
+                200,
+                STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT | STREAM_FLAG_FINAL,
+                [(b"content-type", b"application/octet-stream")],
+                b"compact-stream-payload",
+            )
+        ]
 
-        large_payload = bytearray(i % 251 for i in range(256 * 1024))
-        submit_raw_response(
-            request_id=202,
-            status=200,
-            headers=[("content-type", "application/octet-stream"), ("x-stream", "true")],
-            body=memoryview(large_payload),
-            flags=STREAM_FLAG_FINAL,
-            slot_capacity=16384,
+        delivered.clear()
+        pattern = bytes(range(251))
+        large_size = max_stream_frame_payload() + 64 * 1024
+        large_payload = bytearray((pattern * ((large_size // len(pattern)) + 1))[:large_size])
+        submit_stream_frame(
+            202,
+            200,
+            STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT | STREAM_FLAG_FINAL,
+            [("content-type", "application/octet-stream"), ("x-stream", "true")],
+            memoryview(large_payload),
         )
-        assert len(delivered) > 16
+        assert len(delivered) >= 2
 
         reassembled = bytearray()
         for idx, (req_id, status, flags, headers, chunk) in enumerate(delivered):
@@ -176,13 +183,13 @@ def test_request_buffer_protocol_and_anchored_lifetime() -> None:
     assert bytes(view) == payload
 
 
-def test_submit_response_raw_and_batch_raw_accept_buffers() -> None:
-    """Verify submit_response_raw and submit_batch_raw accept bytes, bytearray, and memoryview."""
+def test_submit_batch_raw_accepts_buffers() -> None:
+    """Verify submit_batch_raw accepts bytes, bytearray, and memoryview across single and multi-item batches."""
     init_transport()
     req = Request.from_parts("POST", "/echo", b"echo-buffer-view")
 
-    submit_response_raw(1001, 200, req.body_view)
-    submit_response_raw(1002, 201, bytearray(b"mutable-buffer"), memoryview(b""))
+    submit_batch_raw([(1001, 200, req.body_view)])
+    submit_batch_raw([(1002, 201, bytearray(b"mutable-buffer"), memoryview(b""))])
     submit_batch_raw(
         [
             (1003, 200, b"bytes-item"),
@@ -230,7 +237,7 @@ def test_submit_batch_raw_mixed_containers_and_headers(container_kind: str) -> N
             nonlocal reentrant_fired
             for idx, entry in enumerate(items):
                 if idx == 1:
-                    submit_response_raw(1199, 200, b"reentrant-ok")
+                    submit_batch_raw(((1199, 200, b"reentrant-ok"),))
                     reentrant_fired = True
                 yielded_ids.append(entry[0])
                 yield entry
@@ -262,7 +269,7 @@ def test_submit_batch_raw_iterator_error_and_contract_validation() -> None:
     assert yielded_before_error == [1201]
     assert closed_cleanly is True
 
-    with pytest.raises(TypeError, match="submit_batch_raw items must be tuples"):
+    with pytest.raises(TypeError, match="submit_batch_raw items must be Response instances or 3/4-tuples"):
         submit_batch_raw(cast("Any", ["not-a-tuple"]))
 
     with pytest.raises(ValueError, match="submit_batch_raw tuples must have 3 or 4 elements"):
@@ -272,6 +279,50 @@ def test_submit_batch_raw_iterator_error_and_contract_validation() -> None:
         submit_batch_raw(cast("Any", [(1204, 200, 12345)]))
 
     submit_batch_raw([(1202, 200, b"recovery-item")])
+
+
+@pytest.mark.parametrize("container_kind", ["list", "tuple", "generator"])
+def test_submit_batch_raw_accepts_response_and_mixed_batches(container_kind: str) -> None:
+    """Verify submit_batch_raw accepts Response instances and mixed Response/tuple batches."""
+    init_transport()
+    mutable_body = bytearray(b"mutable-copy-check")
+    writable_view = memoryview(bytearray(b"writable-view-check"))
+    items: list[Any] = [
+        Response(200, b"hi", [("x-a", "1")], 1),
+        (2, 201, b"ok"),
+        (3, 202, mutable_body),
+        (4, 203, writable_view),
+    ]
+
+    if container_kind == "list":
+        submit_batch_raw(cast("Any", items))
+    elif container_kind == "tuple":
+        submit_batch_raw(cast("Any", tuple(items)))
+    else:
+        submit_batch_raw(cast("Any", (entry for entry in items)))
+
+    mutable_body[:] = b"X" * len(mutable_body)
+    writable_view[:] = b"Y" * len(writable_view)
+
+
+def test_submit_stream_frame_raises_runtime_error_when_sink_disconnected() -> None:
+    """Verify submit_stream_frame propagates BatchBridge Disconnected as RuntimeError."""
+    init_transport()
+    _set_stream_sink(None)
+    with pytest.raises(RuntimeError, match="failed to submit stream frame"):
+        submit_stream_frame(
+            501,
+            200,
+            STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT | STREAM_FLAG_FINAL,
+            [("content-type", "text/plain")],
+            b"chunk",
+        )
+
+
+def test_max_stream_frame_payload_matches_vre2_24b_header() -> None:
+    """Verify max_stream_frame_payload reflects 2 MiB xlarge slot minus 8B ring header and 24B VRE2 header."""
+    expected_vre2_max_payload = (2 * 1024 * 1024) - 8 - 24
+    assert max_stream_frame_payload() == expected_vre2_max_payload
 
 
 def test_serialize_fastpath_special_result_returns_zero_copy_arrow_memoryview() -> None:
@@ -390,19 +441,13 @@ async def test_async_storage_handler_submits_native_fastpath_frames(
     text_headers = [(key.decode("latin-1"), value.decode("latin-1")) for key, value in headers]
     _set_stream_sink(sink)
     try:
-        submit_raw_response(
-            request_id=303,
-            status=status,
-            headers=text_headers,
-            body=body,
-            flags=STREAM_FLAG_FINAL,
-        )
-        submit_raw_response(
-            request_id=303,
-            status=status,
-            headers=text_headers,
-            body=body,
-            flags=STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL,
+        submit_batch_raw([(303, status, body)])
+        submit_stream_frame(
+            303,
+            status,
+            STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT | STREAM_FLAG_FINAL,
+            text_headers,
+            body,
         )
         assert len(delivered) == 1
         req_id, wire_status, wire_flags, wire_headers, wire_body = delivered[0]

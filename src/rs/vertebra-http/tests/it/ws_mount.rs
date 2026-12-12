@@ -7,6 +7,7 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header};
 use http_body_util::BodyExt;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::protocol::Message;
+use vertebra_http::config::WsMountConfig;
 use vertebra_http::hmr::{HmrEvent, HmrEventKind};
 use vertebra_http::ws_mount::{
     WebSocketHandshakeDecision, WsConfig, WsConnectionRegistry, WsIncoming, WsOutgoing,
@@ -595,4 +596,194 @@ async fn asgi_websocket_http1_echo_chunked_peer_addr_rejection_and_h2_connect() 
     let _ = shutdown_tx.send(());
     server_handle.await.unwrap();
     worker_handle.abort();
+}
+
+#[test]
+fn ws_mount_config_into_ws_mount_normalizes_path_inherits_defaults_and_applies_overrides() {
+    let base_config = WsConfig {
+        max_frame_size: 4 * 1024 * 1024,
+        max_message_size: 16 * 1024 * 1024,
+        ping_interval: Duration::from_secs(15),
+        idle_timeout: Duration::from_secs(45),
+        enable_permessage_deflate: true,
+        fast_connect: false,
+    };
+    let default_origins = vec!["https://app.example.test".to_string()];
+    let default_subprotocols = vec!["json.v1".to_string()];
+
+    let inherited_cfg = WsMountConfig {
+        path_prefix: "/ws/chat/".to_string(),
+        topic: Some("chat.global".to_string()),
+        ..Default::default()
+    };
+    let inherited =
+        inherited_cfg.into_ws_mount(&base_config, &default_origins, &default_subprotocols);
+    assert_eq!(inherited.path_prefix, "/ws/chat");
+    assert_eq!(inherited.topic.as_deref(), Some("chat.global"));
+    assert_eq!(inherited.allowed_origins, default_origins);
+    assert_eq!(inherited.supported_subprotocols, default_subprotocols);
+    assert_eq!(inherited.config.max_frame_size, 4 * 1024 * 1024);
+    assert_eq!(inherited.config.max_message_size, 16 * 1024 * 1024);
+    assert_eq!(inherited.config.ping_interval, Duration::from_secs(15));
+    assert_eq!(inherited.config.idle_timeout, Duration::from_secs(45));
+    assert!(inherited.config.enable_permessage_deflate);
+    assert!(!inherited.config.fast_connect);
+
+    let overridden_cfg = WsMountConfig {
+        path_prefix: "///ws/events///".to_string(),
+        topic: None,
+        allowed_origins: vec!["https://events.example.test".to_string()],
+        supported_subprotocols: vec!["msgpack.v1".to_string()],
+        max_frame_size: Some(65_536),
+        max_message_size: Some(262_144),
+        ping_interval_secs: Some(5),
+        idle_timeout_secs: Some(30),
+        enable_permessage_deflate: Some(false),
+        fast_connect: Some(true),
+    };
+    let overridden =
+        overridden_cfg.into_ws_mount(&base_config, &default_origins, &default_subprotocols);
+    assert_eq!(overridden.path_prefix, "/ws/events");
+    assert_eq!(overridden.topic, None);
+    assert_eq!(
+        overridden.allowed_origins,
+        vec!["https://events.example.test".to_string()]
+    );
+    assert_eq!(
+        overridden.supported_subprotocols,
+        vec!["msgpack.v1".to_string()]
+    );
+    assert_eq!(overridden.config.max_frame_size, 65_536);
+    assert_eq!(overridden.config.max_message_size, 262_144);
+    assert_eq!(overridden.config.ping_interval, Duration::from_secs(5));
+    assert_eq!(overridden.config.idle_timeout, Duration::from_secs(30));
+    assert!(!overridden.config.enable_permessage_deflate);
+    assert!(overridden.config.fast_connect);
+}
+
+#[tokio::test]
+async fn server_config_ws_mounts_populate_state_enforce_origin_and_negotiate_subprotocol() {
+    use tokio::sync::oneshot;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use vertebra_http::batcher::{BatchLimit, RequestBatcher};
+    use vertebra_http::config::ServerConfig;
+    use vertebra_http::dispatcher::Dispatcher;
+    use vertebra_http::routing::{RouteTable, Router};
+    use vertebra_http::server::{self, ServerState};
+
+    let router = Arc::new(Router::from_table(RouteTable::new()).unwrap());
+    let (dispatcher, _direct_rx) = Dispatcher::new_direct(8);
+    let dispatcher = Arc::new(dispatcher);
+    let (_collector, collector_tx) =
+        RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 16);
+
+    let listener = server::bind_listener("127.0.0.1:0".parse().unwrap(), false).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = Arc::new(ServerConfig {
+        bind: addr,
+        drain_timeout: Duration::from_millis(200),
+        ws_config: WsConfig {
+            max_frame_size: 2 * 1024 * 1024,
+            ..WsConfig::default()
+        },
+        ws_allowed_origins: vec!["https://default.example.test".to_string()],
+        ws_supported_subprotocols: vec!["default.v1".to_string()],
+        ws_mounts: vec![
+            WsMountConfig {
+                path_prefix: "/ws".to_string(),
+                topic: Some("ws.general".to_string()),
+                ..Default::default()
+            },
+            WsMountConfig {
+                path_prefix: "/ws/alerts/".to_string(),
+                topic: Some("alerts.priority".to_string()),
+                allowed_origins: vec!["https://alerts.example.test".to_string()],
+                supported_subprotocols: vec!["alerts.v2".to_string()],
+                ..Default::default()
+            },
+        ],
+        ..ServerConfig::default()
+    });
+
+    let state = ServerState::new(router, dispatcher, config, vec![collector_tx]);
+    assert_eq!(state.ws_config.max_frame_size, 2 * 1024 * 1024);
+    assert_eq!(
+        state.ws_allowed_origins,
+        vec!["https://default.example.test".to_string()]
+    );
+    assert_eq!(
+        state.ws_supported_subprotocols,
+        vec!["default.v1".to_string()]
+    );
+    assert_eq!(state.ws_mounts.len(), 2);
+    assert_eq!(state.ws_mounts[0].path_prefix, "/ws/alerts");
+    assert_eq!(state.ws_mounts[0].topic.as_deref(), Some("alerts.priority"));
+    assert_eq!(state.ws_mounts[1].path_prefix, "/ws");
+    assert_eq!(state.ws_mounts[1].topic.as_deref(), Some("ws.general"));
+
+    let pubsub = Arc::clone(&state.pubsub_broker);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        server::run_with_listener_state(listener, state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    let mut bad_origin_req = format!("ws://{addr}/ws/alerts/live")
+        .into_client_request()
+        .unwrap();
+    bad_origin_req
+        .headers_mut()
+        .insert("Origin", "https://evil.example.test".parse().unwrap());
+    let bad_err = tokio_tungstenite::connect_async(bad_origin_req)
+        .await
+        .unwrap_err();
+    match bad_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected 403 Forbidden for disallowed origin, got {other:?}"),
+    }
+
+    let mut ok_req = format!("ws://{addr}/ws/alerts/live")
+        .into_client_request()
+        .unwrap();
+    ok_req
+        .headers_mut()
+        .insert("Origin", "https://alerts.example.test".parse().unwrap());
+    ok_req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        "other.v1, alerts.v2".parse().unwrap(),
+    );
+    let (mut client_ws, upgrade_resp) = tokio_tungstenite::connect_async(ok_req).await.unwrap();
+    assert_eq!(upgrade_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(
+        upgrade_resp
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("alerts.v2")
+    );
+
+    assert!(
+        pubsub
+            .pubsub_publish(
+                "alerts.priority",
+                Bytes::from_static(b"priority-ping"),
+                None
+            )
+            .is_some()
+    );
+    let msg = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+        .await
+        .expect("timed out waiting for pubsub message")
+        .expect("stream open")
+        .expect("valid ws frame");
+    assert_eq!(msg, Message::Text("priority-ping".into()));
+
+    let _ = client_ws.close(None).await;
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap();
 }

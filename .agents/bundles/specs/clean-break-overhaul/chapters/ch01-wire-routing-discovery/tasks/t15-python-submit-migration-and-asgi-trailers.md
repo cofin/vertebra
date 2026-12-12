@@ -6,7 +6,7 @@ title: "Add Python submit delegates in _responses.py and migrate _mount_pipeline
 description: "Provide thin submit_response and submit_response_raw delegates in server/_responses.py backed by submit_batch_raw, migrate _mount_pipeline.py and _asgi/_runner.py away from legacy PyO3 submit imports, route ASGI trailers through submit_stream_frame, and merge parameterized mount path_params into ASGI scopes."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -47,6 +47,8 @@ tags:
   - asgi
   - trailers
   - python
+completed_at: 2026-12-12T22:51:36Z
+blocked_reason: null
 ---
 
 # Task ch01:t15 — Add Python submit delegates in _responses.py and migrate _mount_pipeline.py and _asgi/_runner.py

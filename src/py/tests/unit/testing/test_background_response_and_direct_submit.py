@@ -19,7 +19,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.pool import StaticPool
 
 from vertebra import Provider, ProxyHeadersConfig, TypeDependency, Vertebra, get, post
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import GrpcResponseStream, Request, Response, TopicSubscription
 from vertebra.extensions.alchemy import AlchemyPlugin, AsyncAlchemyConfig
 from vertebra.framework.middleware._types import NextHandler
 from vertebra.framework.queues import BackgroundResponse, QueueConfig, QueuePlugin, task
@@ -35,6 +35,7 @@ from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
 from vertebra.server._loops import EventLoopPool
 from vertebra.server._responses import (
+    _DIRECT_SUBMIT_TYPES,
     _await_async_item,
     _notify_direct_submit,
     _submit_coerced,
@@ -905,3 +906,15 @@ async def test_background_response_preserved_when_proxy_headers_middleware_rebui
         "203.0.113.42:https:public.example.com",
         "203.0.113.42:https:public.example.com",
     ]
+
+
+@pytest.mark.parametrize(
+    "direct_type",
+    [
+        pytest.param(TopicSubscription, id="topic-subscription"),
+        pytest.param(GrpcResponseStream, id="grpc-response-stream"),
+    ],
+)
+def test_direct_submit_types_include_topic_and_grpc_streams(direct_type: type[Any]) -> None:
+    """Verify native direct-submit stream types are registered in ``_DIRECT_SUBMIT_TYPES``."""
+    assert direct_type in _DIRECT_SUBMIT_TYPES

@@ -6,7 +6,7 @@ title: "Update vertebra-py Request, synthetic builders, WSGI, and RSGI readers f
 description: "Update all TransportNode literals in vertebra-py (request.rs, synthetic.rs, rsgi/http.rs), migrate all Request, WSGI, and RSGI method_name() sites to BatchSnapshot::method() (#346), and normalize Request.path per Litestar rules while leaving raw_path untouched (#356)."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -57,6 +57,8 @@ tags:
   - custom-methods
   - normalization
   - rust
+completed_at: 2026-12-12T22:21:01Z
+blocked_reason: null
 ---
 
 # Task ch01:t08 — Update vertebra-py Request, synthetic builders, WSGI, and RSGI readers for 64B TransportNode, custom methods, and Litestar path normalization

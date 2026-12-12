@@ -347,3 +347,91 @@ def test_lazy_route_conflicting_with_live_route_raises(lazy_spec: str) -> None:
         SyncTestClient(root),
     ):
         pass
+
+
+@pytest.mark.parametrize(
+    ("request_path", "expected_room", "expected_raw_path"),
+    [
+        pytest.param("/ws/rooms/99", 99, "/ws/rooms/99", id="direct-room"),
+        pytest.param("/ws//rooms/99/", 99, "/ws//rooms/99/", id="normalized-room"),
+    ],
+)
+def test_websocket_route_lookup_via_pyo3_router(
+    request_path: str,
+    expected_room: int,
+    expected_raw_path: str,
+) -> None:
+    """Verify native WebSocket routes resolve via PyO3 ``Router`` with normalized ``path`` and raw ``raw_path``."""
+    app = Vertebra()
+
+    @app.websocket("/ws/rooms/{room_id:int}")
+    async def room(socket: WebSocket, room_id: int) -> None:
+        await socket.accept()
+        await socket.send_json(
+            {
+                "room_id": room_id,
+                "path": socket.scope["path"],
+                "raw_path": socket.scope["raw_path"].decode("latin-1"),
+            }
+        )
+
+    with SyncTestClient(app) as client:
+        with client.websocket_connect(request_path) as ws:
+            assert ws.receive_json() == {
+                "room_id": expected_room,
+                "path": "/ws/rooms/99",
+                "raw_path": expected_raw_path,
+            }
+        with pytest.raises(WebSocketDenialError) as denied, client.websocket_connect("/ws/rooms/not-int"):
+            pass
+        assert denied.value.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("request_path", "expected_scope"),
+    [
+        pytest.param(
+            "/tenants/42/events",
+            {"root_path": "/tenants/42", "path": "/events", "path_params": {"tenant_id": "42"}},
+            id="param-asgi-ws-mount",
+        ),
+        pytest.param(
+            "/tenants/abc/events",
+            None,
+            id="param-asgi-ws-mount-non-int-404",
+        ),
+    ],
+)
+def test_parameterized_websocket_mount_resolution(
+    request_path: str,
+    expected_scope: dict[str, Any] | None,
+) -> None:
+    """Verify parameterized ASGI WebSocket mounts forward concrete ``root_path`` and ``scope['path_params']``."""
+
+    async def ws_mount(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            return
+        await receive()
+        await send({"type": "websocket.accept"})
+        await send(
+            {
+                "type": "websocket.send",
+                "text": (
+                    f'{{"root_path":"{scope["root_path"]}",'
+                    f'"path":"{scope["path"]}",'
+                    f'"path_params":{{"tenant_id":"{scope["path_params"]["tenant_id"]}"}}}}'
+                ),
+            }
+        )
+
+    app = Vertebra()
+    app.mount("/tenants/{tenant_id:int}", ws_mount, protocol="asgi")
+
+    with SyncTestClient(app) as client:
+        if expected_scope is None:
+            with pytest.raises(WebSocketDenialError) as denied, client.websocket_connect(request_path):
+                pass
+            assert denied.value.status_code == 404
+        else:
+            with client.websocket_connect(request_path) as ws:
+                assert ws.receive_json() == expected_scope

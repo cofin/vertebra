@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Buffer, Callable, Generator, Iterable, Mapping, Sequence
 from types import TracebackType
-from typing import Any, Literal, Self, final, overload
+from typing import Any, Final, Literal, Self, final, overload
 
 from vertebra.framework._app import Vertebra
 from vertebra.typing import VertebraError
@@ -16,10 +16,14 @@ STREAM_FLAG_FINAL: int
 STREAM_FLAG_ERROR: int
 STREAM_FLAG_HEADERS_SENT: int
 STREAM_FLAG_TRAILERS: int
+DISCOVERY_HANDLER_ID: Final[int]
+MOUNT_HANDLER_BASE: Final[int]
 
 __all__ = [
+    "DISCOVERY_HANDLER_ID",
     "FREE_THREADED",
     "GIL_USED",
+    "MOUNT_HANDLER_BASE",
     "STREAM_FLAG_ERROR",
     "STREAM_FLAG_FINAL",
     "STREAM_FLAG_HEADERS_SENT",
@@ -91,6 +95,8 @@ __all__ = [
     "RequestBatch",
     "RequestBatchIterator",
     "Response",
+    "RouteMatchResult",
+    "Router",
     "RsgiHttpProtocol",
     "RsgiScope",
     "RsgiTransport",
@@ -150,6 +156,7 @@ __all__ = [
     "decode_pgvector_f16",
     "decode_pgvector_f32",
     "discovery_publish",
+    "discovery_withdraw",
     "drive_asgi_batch",
     "drive_native_batch",
     "drive_rsgi_batch",
@@ -195,6 +202,7 @@ __all__ = [
     "new_span_id",
     "new_trace_ids",
     "normalize_identifier",
+    "normalize_request_path",
     "ordinalize",
     "orm_to_struct_vectorcall",
     "pack_grpc_lpm_frame",
@@ -232,10 +240,6 @@ __all__ = [
     "stream_file_chunks",
     "strip_pg_jsonb_header",
     "submit_batch_raw",
-    "submit_raw_response",
-    "submit_response",
-    "submit_response_raw",
-    "submit_results",
     "submit_stream_frame",
     "submit_topic_subscription",
     "titleize",
@@ -780,36 +784,46 @@ class RateLimiter:
     def remaining(self, /, key: str) -> int: ...
     def reset_after(self, /, key: str, tokens: int = 1) -> float: ...
 
-def init_transport(
-    mode: str = "inprocess",
-    slot_size: int = 4096,
-    slots: int = 64,
-    batch_size: int = 64,
-) -> None: ...
+@final
+class RouteMatchResult:
+    def __repr__(self, /) -> str: ...
+    @property
+    def kind(self) -> str: ...
+    @property
+    def handler_id(self) -> int | None: ...
+    @property
+    def is_mount(self) -> bool: ...
+    @property
+    def mount_index(self) -> int | None: ...
+    @property
+    def matched_prefix_len(self) -> int | None: ...
+    @property
+    def params(self) -> list[tuple[str, str]]: ...
+    @property
+    def allowed_methods(self) -> list[str]: ...
+
+@final
+class Router:
+    def __new__(cls) -> Router: ...
+    def add_route(self, /, method: str, path: str, handler_id: int) -> None: ...
+    def add_mount(self, /, prefix: str, mount_index: int) -> None: ...
+    def resolve(self, /, method: str, path: str) -> RouteMatchResult: ...
+    def allowed_methods(self, /, path: str) -> list[str]: ...
+    @property
+    def route_count(self) -> int: ...
+    @property
+    def mount_count(self) -> int: ...
+
+def normalize_request_path(path: str) -> str: ...
+def init_transport(mode: str = "inprocess") -> None: ...
 def get_batch(timeout_ms: int = 100) -> RequestBatch | None: ...
 def get_request_notify_fd() -> int: ...
 def clear_request_notification() -> None: ...
 def prepare_request_sleep() -> bool: ...
 def cancel_request_sleep() -> None: ...
 def try_get_batch() -> RequestBatch | None: ...
-def submit_results(responses: list[Response]) -> None: ...
-def submit_response(response: Response) -> None: ...
-def submit_raw_response(
-    request_id: int,
-    status: int,
-    headers: list[tuple[str, str]],
-    body: Buffer,
-    flags: int = ...,
-    slot_capacity: int = 16384,
-) -> None: ...
-def submit_response_raw(
-    request_id: int,
-    status: int,
-    body: Buffer,
-    headers_raw: Buffer | None = None,
-) -> None: ...
 def submit_batch_raw(
-    items: Sequence[tuple[int, int, Buffer] | tuple[int, int, Buffer, Buffer | None]],
+    items: Sequence[Response | tuple[int, int, Buffer] | tuple[int, int, Buffer, Buffer | None]],
 ) -> None: ...
 def max_stream_frame_payload() -> int: ...
 def submit_stream_frame(
@@ -913,7 +927,11 @@ def drive_asgi_batch(
 ) -> int: ...
 def drive_native_batch(
     items: Sequence[
-        tuple[int, Awaitable[object]] | tuple[int, Awaitable[object], int] | tuple[int, Awaitable[object], int, Request]
+        tuple[int, Awaitable[object]]
+        | tuple[int, Awaitable[object], int]
+        | tuple[int, Awaitable[object], int, Request | None]
+        | tuple[int, Awaitable[object], int, Request | None, bytes | None]
+        | tuple[int, Awaitable[object], int, Request | None, bytes | None, Any | None]
     ],
     *,
     loop_obj: object = None,
@@ -2150,10 +2168,11 @@ def discovery_publish(
     path: str,
     body: Buffer,
     content_type: str,
-    etag: str,
+    etag: str = "",
     headers: Sequence[tuple[str, str]] | None = None,
     preflight_headers: Sequence[tuple[str, str]] | None = None,
 ) -> bool: ...
+def discovery_withdraw(path: str, etag: str = "") -> bool: ...
 def realtime_grant_put(
     digest: bytes,
     mount: str,

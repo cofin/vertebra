@@ -98,10 +98,35 @@ pub struct DiscoveryUpdate {
     pub preflight_headers: Vec<(String, String)>,
 }
 
-/// Discovery document callback registered by the embedded HTTP server.
+/// Discovery event handed from a worker to the HTTP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscoveryEvent {
+    Publish(DiscoveryUpdate),
+    Withdraw { path: String, etag: String },
+}
+
+impl DiscoveryEvent {
+    /// Return the discovery document path addressed by this event.
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Publish(update) => &update.path,
+            Self::Withdraw { path, .. } => path,
+        }
+    }
+}
+
+/// Discovery event callback registered by the embedded HTTP server.
 ///
-/// Returns `true` when the server holds the document after the call.
-pub type DiscoverySink = Arc<dyn Fn(DiscoveryUpdate) -> bool + Send + Sync>;
+/// Returns `true` when the event was accepted by the discovery cache.
+pub type DiscoveryEventSink = Arc<dyn Fn(DiscoveryEvent) -> bool + Send + Sync>;
+
+/// Decoded SHM broker discovery channel frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShmDiscoveryFrame {
+    Withdraw { path: String, etag: String },
+    Publish(DiscoveryUpdate),
+    PublishOverflow { shm_name: String, total_len: usize },
+}
 
 /// Ticket grant insert callback registered by the embedded HTTP server.
 ///
@@ -111,11 +136,11 @@ pub type RealtimeGrantSink = Arc<dyn Fn(GrantRecord) -> GrantPut + Send + Sync>;
 /// Distinct discovery paths [`BatchBridge`] holds before a sink is registered.
 const DISCOVERY_PENDING_MAX_PATHS: usize = 64;
 
-/// Discovery sink and the updates published before it was registered, guarded together.
+/// Discovery sink and the events queued before it was registered, guarded together.
 #[derive(Default)]
 struct DiscoveryState {
-    sink: Option<DiscoverySink>,
-    pending: Vec<DiscoveryUpdate>,
+    sink: Option<DiscoveryEventSink>,
+    pending: Vec<DiscoveryEvent>,
 }
 
 /// Boxed `Send + 'static` future returned by transport-agnostic WebTransport trait methods.
@@ -183,20 +208,31 @@ pub trait WebTransportSessionOps: Send + Sync {
 /// Shared-memory broker channel name carrying worker pub/sub publish frames.
 pub const SHM_PUBSUB_CHANNEL: &[u8] = b"__vtb_pubsub__";
 
-/// Shared-memory broker channel name carrying worker discovery withdraw frames.
+/// Shared-memory broker channel name carrying worker discovery event frames.
 pub const SHM_DISCOVERY_CHANNEL: &[u8] = b"__vtb_discovery__";
+
+/// SHM discovery channel opcode for document withdrawal (`[0x01][path_len: u8][path][etag]`).
+pub const SHM_DISCOVERY_OP_WITHDRAW: u8 = 0x01;
+
+/// SHM discovery channel opcode for inline document publish.
+pub const SHM_DISCOVERY_OP_PUBLISH: u8 = 0x02;
+
+/// SHM discovery channel opcode for named-SHM overflow document publish (`"ds"` region).
+pub const SHM_DISCOVERY_OP_PUBLISH_OVERFLOW: u8 = 0x03;
 
 /// Longest discovery document path a withdraw frame carries.
 pub const SHM_DISCOVERY_MAX_PATH_BYTES: usize = 180;
 
-/// Encode `[path_len: u8][path][etag]` for the SHM broker channel.
+const SHM_DISCOVERY_PUBLISH_HEADER_BYTES: usize = 14;
+
+/// Encode `[op=0x01][path_len: u8][path][etag]` for the SHM discovery channel.
 ///
 /// Returns `Err(total_len)` when the path exceeds [`SHM_DISCOVERY_MAX_PATH_BYTES`] or the frame
 /// exceeds [`crate::broker::CHAN_MAX_PAYLOAD_BYTES`].
-pub fn encode_shm_discovery_frame(path: &str, etag: &str) -> Result<Vec<u8>, usize> {
+pub fn encode_shm_discovery_withdraw(path: &str, etag: &str) -> Result<Vec<u8>, usize> {
     let path_bytes = path.as_bytes();
     let etag_bytes = etag.as_bytes();
-    let total_len = 1usize
+    let total_len = 2usize
         .saturating_add(path_bytes.len())
         .saturating_add(etag_bytes.len());
     if path_bytes.len() > SHM_DISCOVERY_MAX_PATH_BYTES
@@ -205,20 +241,213 @@ pub fn encode_shm_discovery_frame(path: &str, etag: &str) -> Result<Vec<u8>, usi
         return Err(total_len);
     }
     let mut frame = Vec::with_capacity(total_len);
+    frame.push(SHM_DISCOVERY_OP_WITHDRAW);
     frame.push(path_bytes.len() as u8);
     frame.extend_from_slice(path_bytes);
     frame.extend_from_slice(etag_bytes);
     Ok(frame)
 }
 
-/// Decode `[path_len: u8][path][etag]` from a raw SHM channel payload into `(path, etag)`.
-pub fn decode_shm_discovery_frame(raw: &[u8]) -> Option<(&str, &str)> {
-    let (&path_len, rest) = raw.split_first()?;
-    let (path, etag) = rest.split_at_checked(path_len as usize)?;
-    Some((
-        std::str::from_utf8(path).ok()?,
-        std::str::from_utf8(etag).ok()?,
-    ))
+fn discovery_publish_payload_len(update: &DiscoveryUpdate) -> Result<usize, usize> {
+    let mut total = SHM_DISCOVERY_PUBLISH_HEADER_BYTES
+        .saturating_add(update.path.len())
+        .saturating_add(update.content_type.len())
+        .saturating_add(update.etag.len())
+        .saturating_add(update.body.len());
+    for (name, val) in update.headers.iter().chain(update.preflight_headers.iter()) {
+        total = total
+            .saturating_add(4)
+            .saturating_add(name.len())
+            .saturating_add(val.len());
+    }
+    if u16::try_from(update.path.len()).is_err()
+        || u16::try_from(update.content_type.len()).is_err()
+        || u16::try_from(update.etag.len()).is_err()
+        || u16::try_from(update.headers.len()).is_err()
+        || u16::try_from(update.preflight_headers.len()).is_err()
+        || u32::try_from(update.body.len()).is_err()
+    {
+        return Err(total);
+    }
+    for (name, val) in update.headers.iter().chain(update.preflight_headers.iter()) {
+        if u16::try_from(name.len()).is_err() || u16::try_from(val.len()).is_err() {
+            return Err(total);
+        }
+    }
+    Ok(total)
+}
+
+fn write_discovery_publish_payload(buf: &mut Vec<u8>, update: &DiscoveryUpdate) {
+    buf.extend_from_slice(&(update.path.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(update.content_type.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(update.etag.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(update.headers.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(update.preflight_headers.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(update.body.len() as u32).to_le_bytes());
+    buf.extend_from_slice(update.path.as_bytes());
+    buf.extend_from_slice(update.content_type.as_bytes());
+    buf.extend_from_slice(update.etag.as_bytes());
+    for (name, val) in &update.headers {
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&(val.len() as u16).to_le_bytes());
+        buf.extend_from_slice(val.as_bytes());
+    }
+    for (name, val) in &update.preflight_headers {
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&(val.len() as u16).to_le_bytes());
+        buf.extend_from_slice(val.as_bytes());
+    }
+    buf.extend_from_slice(&update.body);
+}
+
+/// Encode a [`DiscoveryUpdate`] payload without opcode prefix for `"ds"` SHM overflow regions.
+pub fn encode_shm_discovery_publish_payload(update: &DiscoveryUpdate) -> Result<Vec<u8>, usize> {
+    let payload_len = discovery_publish_payload_len(update)?;
+    let mut payload = Vec::with_capacity(payload_len);
+    write_discovery_publish_payload(&mut payload, update);
+    Ok(payload)
+}
+
+/// Encode an inline `[op=0x02][path_len: u16 LE][ct_len: u16 LE][etag_len: u16 LE][headers_count: u16 LE][preflight_count: u16 LE][body_len: u32 LE][fields...]`
+/// discovery publish frame for the SHM channel.
+///
+/// Returns `Err(total_len)` when any field exceeds its wire length width or the frame exceeds
+/// [`crate::broker::CHAN_MAX_PAYLOAD_BYTES`].
+pub fn encode_shm_discovery_publish(update: &DiscoveryUpdate) -> Result<Vec<u8>, usize> {
+    let payload_len = match discovery_publish_payload_len(update) {
+        Ok(len) => len,
+        Err(len) => return Err(len.saturating_add(1)),
+    };
+    let total_len = 1usize.saturating_add(payload_len);
+    if total_len > crate::broker::CHAN_MAX_PAYLOAD_BYTES {
+        return Err(total_len);
+    }
+    let mut frame = Vec::with_capacity(total_len);
+    frame.push(SHM_DISCOVERY_OP_PUBLISH);
+    write_discovery_publish_payload(&mut frame, update);
+    Ok(frame)
+}
+
+/// Encode `[op=0x03][total_len: u64 LE][name_len: u8][shm_name]` for an out-of-line `"ds"`
+/// SHM discovery publish overflow envelope.
+pub fn encode_shm_discovery_publish_overflow(
+    shm_name: &str,
+    total_len: usize,
+) -> Result<Vec<u8>, usize> {
+    let name_bytes = shm_name.as_bytes();
+    let frame_len = 10usize.saturating_add(name_bytes.len());
+    if name_bytes.is_empty()
+        || name_bytes.len() > u8::MAX as usize
+        || frame_len > crate::broker::CHAN_MAX_PAYLOAD_BYTES
+    {
+        return Err(frame_len);
+    }
+    let mut frame = Vec::with_capacity(frame_len);
+    frame.push(SHM_DISCOVERY_OP_PUBLISH_OVERFLOW);
+    frame.extend_from_slice(&(total_len as u64).to_le_bytes());
+    frame.push(name_bytes.len() as u8);
+    frame.extend_from_slice(name_bytes);
+    Ok(frame)
+}
+
+fn take_bytes<'a>(raw: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(len)?;
+    let slice = raw.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+fn take_u16_le(raw: &[u8], pos: &mut usize) -> Option<u16> {
+    let bytes = take_bytes(raw, pos, 2)?;
+    Some(u16::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn take_string(raw: &[u8], pos: &mut usize, len: usize) -> Option<String> {
+    let bytes = take_bytes(raw, pos, len)?;
+    Some(std::str::from_utf8(bytes).ok()?.to_owned())
+}
+
+fn take_header_pairs(raw: &[u8], pos: &mut usize, count: usize) -> Option<Vec<(String, String)>> {
+    let remaining = raw.len().saturating_sub(*pos);
+    let mut pairs = Vec::with_capacity(count.min(remaining / 4));
+    for _ in 0..count {
+        let name_len = usize::from(take_u16_le(raw, pos)?);
+        let name = take_string(raw, pos, name_len)?;
+        let val_len = usize::from(take_u16_le(raw, pos)?);
+        let val = take_string(raw, pos, val_len)?;
+        pairs.push((name, val));
+    }
+    Some(pairs)
+}
+
+/// Decode a discovery publish payload shared between inline `0x02` frames and `"ds"` overflow
+/// SHM regions.
+pub fn decode_shm_discovery_publish_payload(raw: &[u8]) -> Option<DiscoveryUpdate> {
+    if raw.len() < SHM_DISCOVERY_PUBLISH_HEADER_BYTES {
+        return None;
+    }
+    let mut pos = 0usize;
+    let path_len = usize::from(take_u16_le(raw, &mut pos)?);
+    let ct_len = usize::from(take_u16_le(raw, &mut pos)?);
+    let etag_len = usize::from(take_u16_le(raw, &mut pos)?);
+    let headers_count = usize::from(take_u16_le(raw, &mut pos)?);
+    let preflight_count = usize::from(take_u16_le(raw, &mut pos)?);
+    let body_len = u32::from_le_bytes(take_bytes(raw, &mut pos, 4)?.try_into().ok()?) as usize;
+
+    let path = take_string(raw, &mut pos, path_len)?;
+    let content_type = take_string(raw, &mut pos, ct_len)?;
+    let etag = take_string(raw, &mut pos, etag_len)?;
+    let headers = take_header_pairs(raw, &mut pos, headers_count)?;
+    let preflight_headers = take_header_pairs(raw, &mut pos, preflight_count)?;
+    let body_slice = take_bytes(raw, &mut pos, body_len)?;
+    if pos != raw.len() {
+        return None;
+    }
+    Some(DiscoveryUpdate {
+        path,
+        body: bytes::Bytes::copy_from_slice(body_slice),
+        content_type,
+        etag,
+        headers,
+        preflight_headers,
+    })
+}
+
+/// Decode an opcode-framed SHM discovery channel payload into a [`ShmDiscoveryFrame`].
+pub fn decode_shm_discovery_event(raw: &[u8]) -> Option<ShmDiscoveryFrame> {
+    let (&op, rest) = raw.split_first()?;
+    match op {
+        SHM_DISCOVERY_OP_WITHDRAW => {
+            let (&path_len, tail) = rest.split_first()?;
+            let (path, etag) = tail.split_at_checked(path_len as usize)?;
+            Some(ShmDiscoveryFrame::Withdraw {
+                path: std::str::from_utf8(path).ok()?.to_owned(),
+                etag: std::str::from_utf8(etag).ok()?.to_owned(),
+            })
+        }
+        SHM_DISCOVERY_OP_PUBLISH => {
+            decode_shm_discovery_publish_payload(rest).map(ShmDiscoveryFrame::Publish)
+        }
+        SHM_DISCOVERY_OP_PUBLISH_OVERFLOW => {
+            if rest.len() < 9 {
+                return None;
+            }
+            let total_len =
+                usize::try_from(u64::from_le_bytes(rest[0..8].try_into().ok()?)).ok()?;
+            let name_len = rest[8] as usize;
+            if name_len == 0 || rest.len() != 9 + name_len {
+                return None;
+            }
+            let shm_name = std::str::from_utf8(&rest[9..9 + name_len]).ok()?.to_owned();
+            Some(ShmDiscoveryFrame::PublishOverflow {
+                shm_name,
+                total_len,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Response data sent from Python workers back to the HTTP server.
@@ -542,50 +771,63 @@ impl BatchBridge {
         (event_id != 0).then_some(event_id)
     }
 
-    /// Register the discovery document callback and deliver pending updates in insertion order.
+    /// Register the discovery event callback and deliver pending events in insertion order.
     ///
-    /// The swap and the replay run under the discovery lock, so an update published
-    /// concurrently either joins the replay or reaches the sink after it, never before an
-    /// older pending update. The sink must not call [`Self::publish_discovery`].
-    pub fn set_discovery_sink(&self, sink: DiscoverySink) {
+    /// The swap and the replay run under the discovery lock, so an event published or withdrawn
+    /// concurrently either joins the replay or reaches the sink after it, never before an older
+    /// pending event. The sink must not call [`Self::publish_discovery`] or
+    /// [`Self::withdraw_discovery`].
+    pub fn set_discovery_event_sink(&self, sink: DiscoveryEventSink) {
         let mut state = self.lock_discovery();
         state.sink = Some(Arc::clone(&sink));
-        for update in std::mem::take(&mut state.pending) {
-            sink(update);
+        for event in std::mem::take(&mut state.pending) {
+            sink(event);
         }
     }
 
-    /// Clear any registered discovery document callback and drop pending updates.
+    /// Clear any registered discovery callback and drop pending events.
     pub fn clear_discovery_sink(&self) {
         let mut state = self.lock_discovery();
         state.sink = None;
         state.pending.clear();
     }
 
-    /// Hand a discovery document to the registered sink, calling it after releasing the lock.
-    ///
-    /// Without a sink the update waits for [`Self::set_discovery_sink`], replacing any pending
-    /// update for the same path. Returns `false` when the sink rejects the document or the
-    /// pending list already holds its maximum of distinct paths.
-    pub fn publish_discovery(&self, update: DiscoveryUpdate) -> bool {
+    fn dispatch_discovery_event(&self, event: DiscoveryEvent) -> bool {
         let mut state = self.lock_discovery();
         if let Some(sink) = state.sink.clone() {
             drop(state);
-            return sink(update);
+            return sink(event);
         }
         if let Some(existing) = state
             .pending
             .iter_mut()
-            .find(|held| held.path == update.path)
+            .find(|held| held.path() == event.path())
         {
-            *existing = update;
+            *existing = event;
             return true;
         }
         if state.pending.len() >= DISCOVERY_PENDING_MAX_PATHS {
             return false;
         }
-        state.pending.push(update);
+        state.pending.push(event);
         true
+    }
+
+    /// Hand a discovery document to the registered sink, calling it after releasing the lock.
+    ///
+    /// Without a sink the update waits for [`Self::set_discovery_event_sink`], replacing any
+    /// pending event for the same path. Returns `false` when the sink rejects the document or
+    /// the pending list already holds its maximum of distinct paths.
+    pub fn publish_discovery(&self, update: DiscoveryUpdate) -> bool {
+        self.dispatch_discovery_event(DiscoveryEvent::Publish(update))
+    }
+
+    /// Hand a discovery withdraw event to the registered sink, calling it after releasing the lock.
+    ///
+    /// Without a sink the withdraw waits for [`Self::set_discovery_event_sink`], superseding any
+    /// earlier pending event for the same path.
+    pub fn withdraw_discovery(&self, path: String, etag: String) -> bool {
+        self.dispatch_discovery_event(DiscoveryEvent::Withdraw { path, etag })
     }
 
     fn lock_discovery(&self) -> MutexGuard<'_, DiscoveryState> {
@@ -723,6 +965,8 @@ impl BatchBridge {
                 headers_len: hdr_len,
                 body_offset: body_off,
                 body_len,
+                custom_method_len: 0,
+                _reserved: [0; 7],
             })?;
             Ok(())
         })();
@@ -1840,13 +2084,16 @@ mod tests {
 
         let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_ref = Arc::clone(&captured);
-        bridge.set_discovery_sink(Arc::new(move |update| {
-            let accepted = update.etag != "\"rejected\"";
-            captured_ref
-                .lock()
-                .unwrap()
-                .push((update.path, update.etag));
-            accepted
+        bridge.set_discovery_event_sink(Arc::new(move |event| match event {
+            DiscoveryEvent::Publish(update) => {
+                let accepted = update.etag != "\"rejected\"";
+                captured_ref
+                    .lock()
+                    .unwrap()
+                    .push((update.path, update.etag));
+                accepted
+            }
+            DiscoveryEvent::Withdraw { .. } => panic!("unexpected withdraw event"),
         }));
         assert!(bridge.publish_discovery(discovery_update("/.well-known/c.json", "\"c1\"")));
         assert!(!bridge.publish_discovery(discovery_update("/.well-known/c.json", "\"rejected\"")));
@@ -1865,7 +2112,7 @@ mod tests {
         bridge.clear_discovery_sink();
         assert!(bridge.publish_discovery(discovery_update("/.well-known/d.json", "\"d1\"")));
         bridge.clear_discovery_sink();
-        bridge.set_discovery_sink(Arc::new(|_| panic!("cleared updates are not delivered")));
+        bridge.set_discovery_event_sink(Arc::new(|_| panic!("cleared updates are not delivered")));
     }
 
     #[test]
@@ -1889,7 +2136,10 @@ mod tests {
             let received: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
             let sink_received = Arc::clone(&received);
             barrier.wait();
-            bridge.set_discovery_sink(Arc::new(move |update| {
+            bridge.set_discovery_event_sink(Arc::new(move |event| {
+                let DiscoveryEvent::Publish(update) = event else {
+                    panic!("unexpected withdraw event");
+                };
                 sink_received
                     .lock()
                     .unwrap()
@@ -1980,37 +2230,190 @@ mod tests {
     }
 
     #[test]
-    fn shm_discovery_frame_roundtrips_and_rejects_oversize() {
-        let frame = encode_shm_discovery_frame("/.well-known/x.json", "\"abc\"").unwrap();
+    fn shm_discovery_withdraw_roundtrips_and_rejects_oversize() {
+        let frame = encode_shm_discovery_withdraw("/.well-known/x.json", "\"abc\"").unwrap();
         assert_eq!(
-            decode_shm_discovery_frame(&frame),
-            Some(("/.well-known/x.json", "\"abc\""))
+            decode_shm_discovery_event(&frame),
+            Some(ShmDiscoveryFrame::Withdraw {
+                path: "/.well-known/x.json".to_owned(),
+                etag: "\"abc\"".to_owned(),
+            })
         );
-        let no_etag = encode_shm_discovery_frame("/x", "").unwrap();
-        assert_eq!(decode_shm_discovery_frame(&no_etag), Some(("/x", "")));
+        let no_etag = encode_shm_discovery_withdraw("/x", "").unwrap();
+        assert_eq!(
+            decode_shm_discovery_event(&no_etag),
+            Some(ShmDiscoveryFrame::Withdraw {
+                path: "/x".to_owned(),
+                etag: String::new(),
+            })
+        );
 
         let max_path = format!("/{}", "p".repeat(SHM_DISCOVERY_MAX_PATH_BYTES - 1));
-        let max_etag = "e".repeat(crate::broker::CHAN_MAX_PAYLOAD_BYTES - 1 - max_path.len());
-        let at_limit = encode_shm_discovery_frame(&max_path, &max_etag).unwrap();
+        let max_etag = "e".repeat(crate::broker::CHAN_MAX_PAYLOAD_BYTES - 2 - max_path.len());
+        let at_limit = encode_shm_discovery_withdraw(&max_path, &max_etag).unwrap();
         assert_eq!(at_limit.len(), crate::broker::CHAN_MAX_PAYLOAD_BYTES);
         assert_eq!(
-            decode_shm_discovery_frame(&at_limit),
-            Some((max_path.as_str(), max_etag.as_str()))
+            decode_shm_discovery_event(&at_limit),
+            Some(ShmDiscoveryFrame::Withdraw {
+                path: max_path.clone(),
+                etag: max_etag.clone(),
+            })
         );
 
         assert_eq!(
-            encode_shm_discovery_frame(&max_path, &format!("{max_etag}e")),
+            encode_shm_discovery_withdraw(&max_path, &format!("{max_etag}e")),
             Err(crate::broker::CHAN_MAX_PAYLOAD_BYTES + 1)
         );
         assert_eq!(
-            encode_shm_discovery_frame(&format!("{max_path}p"), ""),
-            Err(SHM_DISCOVERY_MAX_PATH_BYTES + 2)
+            encode_shm_discovery_withdraw(&format!("{max_path}p"), ""),
+            Err(SHM_DISCOVERY_MAX_PATH_BYTES + 3)
         );
 
-        assert_eq!(decode_shm_discovery_frame(&[]), None);
-        assert_eq!(decode_shm_discovery_frame(&[4, b'/', b'x']), None);
-        assert_eq!(decode_shm_discovery_frame(&[2, b'/', 0xff]), None);
-        assert_eq!(decode_shm_discovery_frame(&[1, b'/', 0xff]), None);
+        assert_eq!(decode_shm_discovery_event(&[]), None);
+        assert_eq!(
+            decode_shm_discovery_event(&[SHM_DISCOVERY_OP_WITHDRAW, 4, b'/', b'x']),
+            None
+        );
+        assert_eq!(
+            decode_shm_discovery_event(&[SHM_DISCOVERY_OP_WITHDRAW, 2, b'/', 0xff]),
+            None
+        );
+        assert_eq!(
+            decode_shm_discovery_event(&[SHM_DISCOVERY_OP_WITHDRAW, 1, b'/', 0xff]),
+            None
+        );
+    }
+
+    #[test]
+    fn discovery_event_sink_deduplicates_publish_and_withdraw_and_flushes_in_order() {
+        let bridge = make_bridge();
+        let doc_a = discovery_update("/.well-known/a.json", "\"a1\"");
+        let doc_b = discovery_update("/.well-known/b.json", "\"b1\"");
+        let doc_b2 = discovery_update("/.well-known/b.json", "\"b2\"");
+
+        assert!(bridge.publish_discovery(doc_a));
+        assert!(bridge.withdraw_discovery("/.well-known/a.json".to_owned(), "\"a1\"".to_owned()));
+        assert!(bridge.withdraw_discovery("/.well-known/b.json".to_owned(), String::new()));
+        assert!(bridge.publish_discovery(doc_b));
+        assert!(bridge.publish_discovery(doc_b2.clone()));
+
+        let captured: Arc<Mutex<Vec<DiscoveryEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_ref = Arc::clone(&captured);
+        bridge.set_discovery_event_sink(Arc::new(move |event| {
+            let accept =
+                !matches!(&event, DiscoveryEvent::Withdraw { etag, .. } if etag == "\"reject\"");
+            captured_ref.lock().unwrap().push(event);
+            accept
+        }));
+
+        assert!(bridge.withdraw_discovery("/.well-known/c.json".to_owned(), "\"c1\"".to_owned()));
+        assert!(
+            !bridge.withdraw_discovery("/.well-known/c.json".to_owned(), "\"reject\"".to_owned())
+        );
+
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![
+                DiscoveryEvent::Withdraw {
+                    path: "/.well-known/a.json".to_owned(),
+                    etag: "\"a1\"".to_owned(),
+                },
+                DiscoveryEvent::Publish(doc_b2),
+                DiscoveryEvent::Withdraw {
+                    path: "/.well-known/c.json".to_owned(),
+                    etag: "\"c1\"".to_owned(),
+                },
+                DiscoveryEvent::Withdraw {
+                    path: "/.well-known/c.json".to_owned(),
+                    etag: "\"reject\"".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn shm_discovery_event_codecs_roundtrip_and_reject_malformed() {
+        let withdraw = encode_shm_discovery_withdraw("/.well-known/x.json", "\"abc\"").unwrap();
+        assert_eq!(withdraw[0], SHM_DISCOVERY_OP_WITHDRAW);
+        assert_eq!(
+            decode_shm_discovery_event(&withdraw),
+            Some(ShmDiscoveryFrame::Withdraw {
+                path: "/.well-known/x.json".to_owned(),
+                etag: "\"abc\"".to_owned(),
+            })
+        );
+
+        let inline_doc = DiscoveryUpdate {
+            path: "/.well-known/ok".to_owned(),
+            body: bytes::Bytes::from_static(b"{\"ok\":true}"),
+            content_type: "application/json".to_owned(),
+            etag: "\"e1\"".to_owned(),
+            headers: vec![("cache-control".to_owned(), "max-age=60".to_owned())],
+            preflight_headers: vec![("access-control-allow-origin".to_owned(), "*".to_owned())],
+        };
+        let publish_frame = encode_shm_discovery_publish(&inline_doc).unwrap();
+        assert_eq!(publish_frame[0], SHM_DISCOVERY_OP_PUBLISH);
+        assert_eq!(
+            decode_shm_discovery_event(&publish_frame),
+            Some(ShmDiscoveryFrame::Publish(inline_doc.clone()))
+        );
+        assert_eq!(
+            decode_shm_discovery_publish_payload(&publish_frame[1..]),
+            Some(inline_doc)
+        );
+
+        let large_doc = DiscoveryUpdate {
+            path: "/.well-known/openapi.json".to_owned(),
+            body: bytes::Bytes::from(vec![b'a'; 1024]),
+            content_type: "application/json".to_owned(),
+            etag: "\"large\"".to_owned(),
+            headers: vec![("x-custom".to_owned(), "v".to_owned())],
+            preflight_headers: Vec::new(),
+        };
+        let err_len = encode_shm_discovery_publish(&large_doc).expect_err("must exceed 256B");
+        assert!(err_len > crate::broker::CHAN_MAX_PAYLOAD_BYTES);
+
+        let overflow_payload = encode_shm_discovery_publish_payload(&large_doc).unwrap();
+        assert_eq!(
+            decode_shm_discovery_publish_payload(&overflow_payload),
+            Some(large_doc)
+        );
+
+        let overflow_frame =
+            encode_shm_discovery_publish_overflow("/vtb-ds-1-2", overflow_payload.len()).unwrap();
+        assert_eq!(overflow_frame[0], SHM_DISCOVERY_OP_PUBLISH_OVERFLOW);
+        assert_eq!(
+            decode_shm_discovery_event(&overflow_frame),
+            Some(ShmDiscoveryFrame::PublishOverflow {
+                shm_name: "/vtb-ds-1-2".to_owned(),
+                total_len: overflow_payload.len(),
+            })
+        );
+
+        assert_eq!(decode_shm_discovery_event(&[]), None);
+        assert_eq!(decode_shm_discovery_event(&[0x99, 1, 2]), None);
+        assert_eq!(
+            decode_shm_discovery_event(&[SHM_DISCOVERY_OP_WITHDRAW, 5, b'/', b'a']),
+            None
+        );
+        assert_eq!(
+            decode_shm_discovery_event(&[SHM_DISCOVERY_OP_WITHDRAW, 2, b'/', 0xff]),
+            None
+        );
+        assert_eq!(
+            decode_shm_discovery_event(&[SHM_DISCOVERY_OP_PUBLISH, 0, 0]),
+            None
+        );
+        assert_eq!(
+            decode_shm_discovery_event(&[SHM_DISCOVERY_OP_PUBLISH_OVERFLOW, 1, 2, 3]),
+            None
+        );
+        let mut bad_utf8_overflow = overflow_frame;
+        *bad_utf8_overflow.last_mut().unwrap() = 0xff;
+        assert_eq!(decode_shm_discovery_event(&bad_utf8_overflow), None);
+        let mut trailing_publish = publish_frame;
+        trailing_publish.push(0);
+        assert_eq!(decode_shm_discovery_event(&trailing_publish), None);
     }
 
     struct MockWtStream {

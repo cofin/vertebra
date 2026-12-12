@@ -22,6 +22,7 @@ from vertebra.utils.serializers._msgpack import (
     MsgPackSerializer,
     decode_msgpack,
     encode_msgpack_bytes,
+    encode_msgpack_bytes_with_encoders,
     encode_msgpack_into,
     get_default_msgpack_serializer,
 )
@@ -74,6 +75,7 @@ __all__ = (
     "encode_json_sorted",
     "encode_jsonl",
     "encode_msgpack_bytes",
+    "encode_msgpack_bytes_with_encoders",
     "encode_msgpack_into",
     "encode_msgpack_into_arena",
     "format_json",

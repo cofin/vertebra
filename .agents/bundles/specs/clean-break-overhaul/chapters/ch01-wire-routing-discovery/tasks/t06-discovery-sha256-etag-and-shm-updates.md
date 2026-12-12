@@ -6,7 +6,7 @@ title: "Upgrade WellKnownDiscoveryCache to SHA-256 ETags, DiscoveryOutcome::Fall
 description: "Switch WellKnownDiscoveryCache ETag calculation from FNV-1a to SHA-256 (#347), return DiscoveryOutcome::{Served(DiscoveryResponse), FallbackToWorker, Miss}, withdraw on matching or empty ETag while counting withdrawn_paths in may_serve, and handle publish (inline and overflow) and withdraw SHM discovery frames (#348)."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -39,6 +39,8 @@ tags:
   - shm
   - http
   - rust
+completed_at: 2026-12-12T22:29:45Z
+blocked_reason: null
 ---
 
 # Task ch01:t06 — Upgrade WellKnownDiscoveryCache to SHA-256 ETags, DiscoveryOutcome::FallbackToWorker, and SHM publish/withdraw

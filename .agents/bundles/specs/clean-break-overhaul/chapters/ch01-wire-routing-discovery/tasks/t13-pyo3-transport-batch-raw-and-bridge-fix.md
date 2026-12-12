@@ -6,7 +6,7 @@ title: "Extend submit_batch_raw for Response, enforce BatchBridge error propagat
 description: "Extend submit_batch_raw to accept Response objects with zero-copy Bytes clone on embedded BatchBridge, ensure submit_batch_raw and submit_stream_frame never silently drop or swallow Disconnected on BatchBridge, update STREAM_FRAME_WIRE_OVERHEAD to 24B VRE2, update asgi/protocol.rs to batch.method(), rebuild _vertebra, and run Python FFI tests."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -49,6 +49,8 @@ tags:
   - wire-protocol
   - batch-bridge
   - rust
+completed_at: 2026-12-12T22:46:22Z
+blocked_reason: null
 ---
 
 # Task ch01:t13 — Extend submit_batch_raw for Response, enforce BatchBridge error propagation, align VRE2 24B overhead, update asgi/protocol.rs, and rebuild _vertebra
@@ -128,3 +130,6 @@ uv run --no-sync pytest src/py/tests/unit/ffi/test_request_from_parts.py src/py/
 ## Notes & Discoveries
 
 - `submit_results`, `submit_response`, `submit_response_raw`, and `submit_raw_response` remain exported until `ch01:t19` deletes them after Python callers migrate in `ch01:t15`–`ch01:t18`.
+- `src/py/vertebra/_vertebra.pyi` still types `submit_batch_raw` for tuple sequences until `ch01:t19` updates `_vertebra.pyi`; Python tests passing `Response` instances use `cast("Any", ...)` to keep mypy/pyright clean without touching undeclared files.
+- Full workspace `make lint` was skipped to avoid auto-fixing undeclared files and failing `stubtest` before `ch01:t19` updates `_vertebra.pyi`; targeted `cargo fmt --check`, `cargo clippy -p vertebra-py --all-targets -- -D warnings`, `ruff check`, `ruff format --check`, `mypy`, and `pyright` all passed with zero errors on touched files.
+- `make dev-ext EXT=core` was executed with `UV_CACHE_DIR=/tmp/uv-cache` inside the sandbox due to a read-only `~/.cache/uv`.

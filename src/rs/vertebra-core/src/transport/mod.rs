@@ -370,17 +370,43 @@ pub enum TransportError {
     DeserializeFailed(&'static str),
     #[error("corrupt transport segment: {0}")]
     CorruptSegment(&'static str),
+    #[error("invalid request: {0}")]
+    InvalidRequest(&'static str),
+}
+
+/// Method tag value indicating a non-standard HTTP method stored in the data slab.
+pub const METHOD_TAG_CUSTOM: u8 = 255;
+
+/// Maximum byte length of a custom HTTP method stored in the request data slab.
+pub const MAX_CUSTOM_METHOD_LEN: usize = 64;
+
+/// Map an HTTP method name to its wire tag (`0..=8` for standard methods, `255` for custom).
+#[inline]
+pub fn method_tag_from_str(method: &str) -> u8 {
+    match method.len() {
+        3 if method.eq_ignore_ascii_case("GET") => 0,
+        3 if method.eq_ignore_ascii_case("PUT") => 2,
+        4 if method.eq_ignore_ascii_case("POST") => 1,
+        4 if method.eq_ignore_ascii_case("HEAD") => 5,
+        5 if method.eq_ignore_ascii_case("PATCH") => 4,
+        5 if method.eq_ignore_ascii_case("TRACE") => 7,
+        6 if method.eq_ignore_ascii_case("DELETE") => 3,
+        7 if method.eq_ignore_ascii_case("OPTIONS") => 6,
+        7 if method.eq_ignore_ascii_case("CONNECT") => 8,
+        _ => METHOD_TAG_CUSTOM,
+    }
 }
 
 /// Compact request descriptor with slab offsets (no raw pointers).
 ///
-/// All variable-length data (path, query, headers, body, path parameters) lives in a
-/// [`DataSlab`]. This struct holds only u32 offsets and lengths. Path parameter bytes
-/// sit directly after the body, so their offset is `body_offset + body_len`.
+/// All variable-length data (path, query, headers, body, path parameters, peer address,
+/// custom HTTP method) lives in a [`DataSlab`]. This struct holds only u32 offsets and
+/// lengths. Path parameter bytes sit directly after the body, peer address bytes follow
+/// path parameters, and custom method bytes follow the peer address.
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct TransportNode {
-    /// HTTP method as a compact byte tag (0=GET, 1=POST, …).
+    /// HTTP method as a compact byte tag (0=GET, 1=POST, …, 7=TRACE, 8=CONNECT, 255=custom).
     pub method_tag: u8,
     /// HTTP version tag (0=1.0, 1=1.1, 2=2, 3=3).
     pub http_version_tag: u8,
@@ -411,6 +437,10 @@ pub struct TransportNode {
     pub body_offset: u32,
     /// Length of body bytes.
     pub body_len: u32,
+    /// Byte length of the custom HTTP method stored after the peer address (`0..=64`).
+    pub custom_method_len: u8,
+    /// Reserved alignment padding bytes (must be zero).
+    pub _reserved: [u8; 7],
 }
 
 /// [`TransportNode::request_flags`] bit: the request arrived over TLS (HTTPS, WSS, or HTTP/3).
@@ -494,6 +524,13 @@ impl TransportNode {
         self.body_offset
             .wrapping_add(self.body_len)
             .wrapping_add(self.path_params_len)
+    }
+
+    /// Slab offset of the custom HTTP method bytes, which follow the peer socket address.
+    #[inline]
+    pub const fn custom_method_offset(&self) -> u32 {
+        self.peer_addr_offset()
+            .wrapping_add(self.peer_addr_len as u32)
     }
 
     /// Convert the method tag to its string representation.
@@ -793,6 +830,7 @@ pub struct InProcessRequest {
     pub body: bytes::Bytes,
     pub path_params_raw: bytes::Bytes,
     peer_addr_raw: [u8; PEER_ADDR_V6_LEN],
+    pub custom_method: bytes::Bytes,
 }
 
 impl InProcessRequest {
@@ -828,12 +866,15 @@ impl InProcessRequest {
                 headers_len: headers_raw.len().min(u32::MAX as usize) as u32,
                 body_offset: 0,
                 body_len: body.len().min(u32::MAX as usize) as u32,
+                custom_method_len: 0,
+                _reserved: [0; 7],
             },
             path_query: InProcessPathQuery::Uri(path_and_query),
             headers_raw,
             body,
             path_params_raw,
             peer_addr_raw: [0u8; PEER_ADDR_V6_LEN],
+            custom_method: bytes::Bytes::new(),
         }
     }
 
@@ -866,13 +907,36 @@ impl InProcessRequest {
                 headers_len: headers_raw.len().min(u32::MAX as usize) as u32,
                 body_offset: 0,
                 body_len: body.len().min(u32::MAX as usize) as u32,
+                custom_method_len: 0,
+                _reserved: [0; 7],
             },
             path_query: InProcessPathQuery::Bytes { path, query },
             headers_raw,
             body,
             path_params_raw,
             peer_addr_raw: [0u8; PEER_ADDR_V6_LEN],
+            custom_method: bytes::Bytes::new(),
         }
+    }
+
+    /// Attach a custom HTTP method, rejecting lengths above [`MAX_CUSTOM_METHOD_LEN`].
+    pub fn try_with_custom_method(mut self, method: bytes::Bytes) -> Result<Self, TransportError> {
+        if method.len() > MAX_CUSTOM_METHOD_LEN {
+            return Err(TransportError::InvalidRequest(
+                "custom method exceeds max length",
+            ));
+        }
+        self.node.custom_method_len = method.len() as u8;
+        self.custom_method = method;
+        Ok(self)
+    }
+
+    /// Attach a custom HTTP method, clamping to [`MAX_CUSTOM_METHOD_LEN`].
+    pub fn with_custom_method(mut self, method: bytes::Bytes) -> Self {
+        let len = method.len().min(MAX_CUSTOM_METHOD_LEN);
+        self.node.custom_method_len = len as u8;
+        self.custom_method = method.slice(..len);
+        self
     }
 
     /// Attach a peer socket address using the compact stack encoding (`0`, `6`, or `18` bytes).
@@ -1347,6 +1411,21 @@ impl BatchSnapshot {
             if peer_addr_end > slab_len {
                 return Err(TransportError::CorruptSegment("peer addr out of bounds"));
             }
+
+            let custom_method_len = usize::from(node.custom_method_len);
+            if custom_method_len > MAX_CUSTOM_METHOD_LEN {
+                return Err(TransportError::CorruptSegment(
+                    "custom method exceeds max length",
+                ));
+            }
+            let custom_method_end = peer_addr_end.checked_add(custom_method_len).ok_or(
+                TransportError::CorruptSegment("custom method offset overflow"),
+            )?;
+            if custom_method_end > slab_len {
+                return Err(TransportError::CorruptSegment(
+                    "custom method out of bounds",
+                ));
+            }
         }
         Ok(())
     }
@@ -1637,6 +1716,77 @@ impl BatchSnapshot {
         }
     }
 
+    /// Return the HTTP method name for request `index` without allocating.
+    #[inline]
+    pub fn method(&self, index: usize) -> &str {
+        match &self.backing {
+            SnapshotBacking::Slab {
+                slab,
+                nodes,
+                #[cfg(feature = "compression")]
+                decompressed_slab,
+                ..
+            } => {
+                let n = &nodes[index];
+                if n.method_tag != METHOD_TAG_CUSTOM {
+                    return n.method_name();
+                }
+                if n.custom_method_len == 0 {
+                    return "UNKNOWN";
+                }
+                #[cfg(feature = "compression")]
+                let s = decompressed_slab.as_deref().unwrap_or(slab);
+                #[cfg(not(feature = "compression"))]
+                let s = slab;
+                Self::slice_range(s, n.custom_method_offset(), u32::from(n.custom_method_len))
+                    .and_then(|raw| std::str::from_utf8(raw).ok())
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or("UNKNOWN")
+            }
+            SnapshotBacking::InProcess { requests } => {
+                let req = &requests[index];
+                if req.node.method_tag != METHOD_TAG_CUSTOM {
+                    return req.node.method_name();
+                }
+                if req.custom_method.is_empty() {
+                    return "UNKNOWN";
+                }
+                std::str::from_utf8(&req.custom_method).unwrap_or("UNKNOWN")
+            }
+            SnapshotBacking::ShmSlot {
+                slot,
+                node_count,
+                slab_start,
+                slab_len,
+            } => {
+                let n = &Self::shm_nodes(slot, *node_count)[index];
+                if n.method_tag != METHOD_TAG_CUSTOM {
+                    return n.method_name();
+                }
+                if n.custom_method_len == 0 {
+                    return "UNKNOWN";
+                }
+                let s = Self::shm_slab_slice(slot, *slab_start, *slab_len);
+                Self::slice_range(s, n.custom_method_offset(), u32::from(n.custom_method_len))
+                    .and_then(|raw| std::str::from_utf8(raw).ok())
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or("UNKNOWN")
+            }
+        }
+    }
+
+    /// Return the HTTP method name as a `'static` `Cow`, borrowing standard HTTP verbs without
+    /// heap allocation and owning custom method names.
+    #[inline]
+    pub fn method_cow(&self, index: usize) -> std::borrow::Cow<'static, str> {
+        let node = self.node(index);
+        if node.method_tag != METHOD_TAG_CUSTOM {
+            std::borrow::Cow::Borrowed(node.method_name())
+        } else {
+            std::borrow::Cow::Owned(self.method(index).to_owned())
+        }
+    }
+
     /// Compute the serialized size for ring slot allocation.
     ///
     /// Wire format: `[flags:u32][node_count:u32][slab_len:u32][pad:u32][nodes...][slab...]`
@@ -1657,6 +1807,7 @@ impl BatchSnapshot {
                             + r.body.len()
                             + r.path_params_raw.len()
                             + r.node.peer_addr_len as usize
+                            + r.custom_method.len().min(u8::MAX as usize)
                     })
                     .sum();
                 BATCH_HEADER_SIZE + node_bytes + slab_len
@@ -1722,11 +1873,13 @@ impl BatchSnapshot {
                     let path = req.path_bytes();
                     let query = req.query_bytes();
                     let mut node = req.node;
+                    let custom_method_len = req.custom_method.len().min(u8::MAX as usize);
                     node.path_len = path.len() as u32;
                     node.query_len = query.map_or(0, <[u8]>::len) as u32;
                     node.headers_len = req.headers_raw.len() as u32;
                     node.body_len = req.body.len() as u32;
                     node.path_params_len = req.path_params_raw.len() as u32;
+                    node.custom_method_len = custom_method_len as u8;
                     writer.nodes.push(node);
                     writer.components.push(path);
                     if let Some(q) = query {
@@ -1740,6 +1893,11 @@ impl BatchSnapshot {
                     let peer_bytes = req.peer_addr_bytes();
                     if !peer_bytes.is_empty() {
                         writer.components.push(peer_bytes);
+                    }
+                    if custom_method_len > 0 {
+                        writer
+                            .components
+                            .push(&req.custom_method[..custom_method_len]);
                     }
                 }
                 writer.serialize_into(slot)
@@ -1841,8 +1999,9 @@ pub const REQUEST_OVERFLOW_MAGIC: u32 = 0x56_51_4F_56;
 /// Helper for packing multiple request components into a single contiguous slab.
 ///
 /// Per node, `components` holds the path, the query when `query_len > 0`, the headers,
-/// the body, the path parameters when `path_params_len > 0`, and the encoded peer socket
-/// address when `peer_addr_len > 0`, in that order.
+/// the body, the path parameters when `path_params_len > 0`, the encoded peer socket
+/// address when `peer_addr_len > 0`, and the custom HTTP method when `custom_method_len > 0`,
+/// in that order.
 pub struct ShmBatchWriter<'a> {
     pub nodes: Vec<TransportNode>,
     pub components: Vec<&'a [u8]>,
@@ -1892,7 +2051,8 @@ impl<'a> ShmBatchWriter<'a> {
             node.body_offset = slab_offset as u32;
             slab_offset += node.body_len as usize
                 + node.path_params_len as usize
-                + node.peer_addr_len as usize;
+                + node.peer_addr_len as usize
+                + node.custom_method_len as usize;
         }
 
         // SAFETY: `TransportNode` is `#[repr(C)]`, `Copy`, and contains only primitive integers.
@@ -2044,7 +2204,7 @@ pub fn decode_headers_raw(data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 // Compile-time layout assertions keeping `TransportNode` compact and 8-byte aligned.
 const _: () = {
-    assert!(std::mem::size_of::<TransportNode>() == 56);
+    assert!(std::mem::size_of::<TransportNode>() == 64);
     assert!(std::mem::align_of::<TransportNode>() == 8);
 };
 
@@ -2055,7 +2215,7 @@ mod tests {
     #[test]
     fn transport_node_layout_matches_ring_reader() {
         // Must match ring_reader.py _NODE_SIZE and _NODE_FMT
-        assert_eq!(std::mem::size_of::<TransportNode>(), 56);
+        assert_eq!(std::mem::size_of::<TransportNode>(), 64);
         assert_eq!(std::mem::align_of::<TransportNode>(), 8);
 
         // Verify field offsets via a zeroed node with known values
@@ -2075,10 +2235,12 @@ mod tests {
             headers_len: 600,
             body_offset: 700,
             body_len: 800,
+            custom_method_len: 8,
+            _reserved: [0; 7],
         };
 
-        // SAFETY: `TransportNode` is a 56-byte `#[repr(C)]` struct of plain integer fields.
-        let bytes: [u8; 56] = unsafe { std::mem::transmute::<TransportNode, [u8; 56]>(node) };
+        // SAFETY: `TransportNode` is a 64-byte `#[repr(C)]` struct of plain integer fields.
+        let bytes: [u8; 64] = unsafe { std::mem::transmute::<TransportNode, [u8; 64]>(node) };
 
         // method_tag at offset 0
         assert_eq!(bytes[0], 1);
@@ -2096,6 +2258,8 @@ mod tests {
         );
         // path_offset at offset 24
         assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 100);
+        // custom_method_len at offset 56
+        assert_eq!(bytes[56], 8);
     }
 
     // --- DataSlab tests ---
@@ -2257,6 +2421,8 @@ mod tests {
             headers_len: 11,
             body_offset: 20,
             body_len: 9,
+            custom_method_len: 0,
+            _reserved: [0; 7],
         }];
 
         let snapshot = BatchSnapshot::new(slab, nodes);
@@ -2388,11 +2554,13 @@ mod tests {
             headers_len: 0,
             body_offset: 0,
             body_len: 0,
+            custom_method_len: 0,
+            _reserved: [0; 7],
         };
 
         let snap = BatchSnapshot::new(slab.clone(), vec![node]);
         let size = snap.serialized_size();
-        assert_eq!(size, BATCH_HEADER_SIZE + 56 + slab.len());
+        assert_eq!(size, BATCH_HEADER_SIZE + 64 + slab.len());
 
         let mut buf = vec![0u8; size];
         snap.serialize_into(&mut buf);
@@ -2437,6 +2605,8 @@ mod tests {
                 headers_len: 0,
                 body_offset: 0,
                 body_len: 0,
+                custom_method_len: 0,
+                _reserved: [0; 7],
             })
             .collect();
 
@@ -2473,7 +2643,7 @@ mod tests {
         writer.serialize_into(&mut wire);
 
         let snap = BatchSnapshot::deserialize_from(&wire).expect("deserialize");
-        assert_eq!(size_of::<TransportNode>(), 56);
+        assert_eq!(size_of::<TransportNode>(), 64);
         assert_eq!(snap.body(0), b"body");
         assert_eq!(snap.path_params_raw(0), params.as_ref());
         assert_eq!(snap.path(1), "/two");
@@ -2678,6 +2848,8 @@ mod tests {
             headers_len: 0,
             body_offset: 0,
             body_len: 0,
+            custom_method_len: 0,
+            _reserved: [0; 7],
         };
         let snap = Arc::new(BatchSnapshot::new(slab, vec![node]));
 
@@ -2740,6 +2912,8 @@ mod tests {
                 headers_len: 0,
                 body_offset: 0,
                 body_len: 0,
+                custom_method_len: 0,
+                _reserved: [0; 7],
             };
 
             let snap = BatchSnapshot::new(slab, vec![node]);
@@ -2887,5 +3061,214 @@ mod tests {
             ..Default::default()
         };
         assert!(BatchSnapshot::validate_nodes(&[oob_node], 4).is_err());
+    }
+
+    #[test]
+    fn custom_method_tags_roundtrip_and_validation() {
+        use std::borrow::Cow;
+
+        for (name, expected_tag) in [
+            ("GET", 0),
+            ("get", 0),
+            ("POST", 1),
+            ("PUT", 2),
+            ("DELETE", 3),
+            ("PATCH", 4),
+            ("HEAD", 5),
+            ("OPTIONS", 6),
+            ("TRACE", 7),
+            ("trace", 7),
+            ("CONNECT", 8),
+            ("connect", 8),
+            ("PROPFIND", METHOD_TAG_CUSTOM),
+            ("MKCOL", METHOD_TAG_CUSTOM),
+            ("PURGE", METHOD_TAG_CUSTOM),
+        ] {
+            assert_eq!(method_tag_from_str(name), expected_tag);
+        }
+
+        let peer: std::net::SocketAddr = "198.51.100.7:8080".parse().unwrap();
+        let reqs = vec![
+            InProcessRequest::new(
+                method_tag_from_str("GET"),
+                1,
+                1,
+                10,
+                bytes::Bytes::from_static(b"/get"),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+            ),
+            InProcessRequest::new(
+                method_tag_from_str("TRACE"),
+                1,
+                2,
+                11,
+                bytes::Bytes::from_static(b"/trace"),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+            ),
+            InProcessRequest::new(
+                method_tag_from_str("CONNECT"),
+                1,
+                3,
+                12,
+                bytes::Bytes::from_static(b"/connect"),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+            ),
+            InProcessRequest::new(
+                method_tag_from_str("PROPFIND"),
+                1,
+                4,
+                13,
+                bytes::Bytes::from_static(b"/dav"),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                bytes::Bytes::from_static(b"<xml/>"),
+                encode_path_params([("dir", "docs")]),
+            )
+            .with_peer_addr(Some(peer))
+            .try_with_custom_method(bytes::Bytes::from_static(b"PROPFIND"))
+            .expect("valid custom method"),
+            InProcessRequest::new(
+                method_tag_from_str("MKCOL"),
+                1,
+                5,
+                14,
+                bytes::Bytes::from_static(b"/dav/new"),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+            )
+            .with_custom_method(bytes::Bytes::from_static(b"MKCOL")),
+            InProcessRequest::new(
+                method_tag_from_str("PURGE"),
+                1,
+                6,
+                15,
+                bytes::Bytes::from_static(b"/cache"),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+            )
+            .try_with_custom_method(bytes::Bytes::from_static(b"PURGE"))
+            .expect("valid custom method"),
+        ];
+
+        let assert_methods = |snap: &BatchSnapshot| {
+            let expected = [
+                ("GET", false),
+                ("TRACE", false),
+                ("CONNECT", false),
+                ("PROPFIND", true),
+                ("MKCOL", true),
+                ("PURGE", true),
+            ];
+            for (idx, (want, is_owned)) in expected.iter().enumerate() {
+                assert_eq!(snap.method(idx), *want);
+                let cow = snap.method_cow(idx);
+                assert_eq!(cow.as_ref(), *want);
+                if *is_owned {
+                    assert!(matches!(cow, Cow::Owned(_)));
+                } else {
+                    assert!(matches!(cow, Cow::Borrowed(_)));
+                }
+            }
+            assert_eq!(snap.peer_addr(3), Some(peer));
+        };
+
+        let inproc = BatchSnapshot::from_inprocess(reqs);
+        assert_methods(&inproc);
+
+        let mut wire = vec![0u8; inproc.serialized_size()];
+        let written = inproc.serialize_into(&mut wire);
+        assert_eq!(written, wire.len());
+        let slab_snap = BatchSnapshot::deserialize_from(&wire).expect("slab deserialize");
+        assert_methods(&slab_snap);
+
+        let layout = crate::buffer::RingLayout::new(4096, 4, crate::buffer::ChannelMode::Spsc);
+        let region =
+            Arc::new(crate::shm::ShmRegion::create(layout.total_size).expect("create spsc shm"));
+        // SAFETY: `region` was freshly created with `layout.total_size` bytes for exclusive init.
+        let ring = Arc::new(unsafe {
+            crate::channel::SpscRing::initialize(region, layout, std::process::id(), 1)
+                .expect("init spsc ring")
+        });
+        ring.try_send(&wire, 0).expect("send to spsc");
+        let view = ring.try_recv_view().expect("recv spsc view");
+        let shm_snap = BatchSnapshot::from_spsc_slot(view).expect("shm snapshot");
+        assert_methods(&shm_snap);
+
+        let too_long = bytes::Bytes::from(vec![b'X'; MAX_CUSTOM_METHOD_LEN + 1]);
+        let err = InProcessRequest::new(
+            METHOD_TAG_CUSTOM,
+            1,
+            1,
+            1,
+            bytes::Bytes::from_static(b"/"),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+        )
+        .try_with_custom_method(too_long.clone())
+        .expect_err("must reject custom method > 64 bytes");
+        assert!(matches!(
+            err,
+            TransportError::InvalidRequest("custom method exceeds max length")
+        ));
+
+        let clamped = InProcessRequest::new(
+            METHOD_TAG_CUSTOM,
+            1,
+            1,
+            1,
+            bytes::Bytes::from_static(b"/"),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+        )
+        .with_custom_method(too_long);
+        assert_eq!(clamped.custom_method.len(), MAX_CUSTOM_METHOD_LEN);
+        assert_eq!(
+            clamped.node.custom_method_len as usize,
+            MAX_CUSTOM_METHOD_LEN
+        );
+
+        let overlong_node = TransportNode {
+            method_tag: METHOD_TAG_CUSTOM,
+            custom_method_len: (MAX_CUSTOM_METHOD_LEN + 1) as u8,
+            ..Default::default()
+        };
+        assert!(matches!(
+            BatchSnapshot::validate_nodes(&[overlong_node], 128),
+            Err(TransportError::CorruptSegment(
+                "custom method exceeds max length"
+            ))
+        ));
+
+        let oob_node = TransportNode {
+            method_tag: METHOD_TAG_CUSTOM,
+            body_offset: 0,
+            body_len: 4,
+            peer_addr_len: PEER_ADDR_V4_LEN as u8,
+            custom_method_len: 8,
+            ..Default::default()
+        };
+        assert!(matches!(
+            BatchSnapshot::validate_nodes(&[oob_node], 12),
+            Err(TransportError::CorruptSegment(
+                "custom method out of bounds"
+            ))
+        ));
     }
 }

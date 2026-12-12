@@ -6,7 +6,7 @@ title: "Wire MsgPack type_encoders via ch02 pool, verify ResponseContentType gc=
 description: "Add encode_msgpack_bytes_with_encoders in utils/serializers/_msgpack.py backed by ch02's unified thread-local pool (#350), verify ResponseContentType retains gc=True landed by ch02:t21, label unrenderable 500 errors with the route resolved media_type (#351), register TopicSubscription and GrpcResponseStream in _DIRECT_SUBMIT_TYPES, and thread ResponseContentType through _await_async_item."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -51,6 +51,8 @@ tags:
   - direct-submit
   - gc-safety
   - python
+completed_at: 2026-12-12T22:06:48Z
+blocked_reason: null
 ---
 
 # Task ch01:t05 — Wire MsgPack type_encoders via ch02 pool, verify ResponseContentType gc=True, label media_type 500 errors, and update _DIRECT_SUBMIT_TYPES

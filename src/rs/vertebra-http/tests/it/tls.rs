@@ -7,6 +7,7 @@
 use std::io::Write;
 use std::sync::Arc;
 
+use http::{HeaderMap, HeaderValue};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use rustls::{NamedGroup, PeerIncompatible, ProtocolVersion, SupportedProtocolVersion};
@@ -14,7 +15,11 @@ use tempfile::NamedTempFile;
 
 use vertebra_core::tls::TlsProfile;
 use vertebra_http::config::TlsConfig;
-use vertebra_http::tls::{ClientAuthMode, MtlsConfig, TlsAcceptor};
+use vertebra_http::tls::{
+    ClientAuthMode, ClientIdentity, IpCidr, MtlsConfig, ProxyAuthMetadata, TlsAcceptor,
+    TrustedProxyConfig, extract_client_identity_from_der, inject_verified_client_identity_headers,
+    inject_xfcc_identity_headers, normalize_trusted_proxy_headers, strip_untrusted_proxy_headers,
+};
 
 fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -497,4 +502,379 @@ async fn compatible_profile_accepts_tls12_and_classical_groups() {
 #[test]
 fn tls_config_defaults_to_the_compatible_profile() {
     assert_eq!(TlsConfig::default().profile, TlsProfile::Compatible);
+}
+
+#[test]
+fn untrusted_peer_strips_spoofed_mtls_subject_and_sha256_headers() {
+    let proxy_config = TrustedProxyConfig {
+        trusted_cidrs: vec![IpCidr::parse("10.0.0.0/8").unwrap()],
+    };
+    let untrusted_peer = "203.0.113.42:54321".parse().unwrap();
+
+    for mode in ["normalize", "strip"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-vertebra-mtls-subject",
+            HeaderValue::from_static("CN=spoofed-admin"),
+        );
+        headers.insert(
+            "x-vertebra-mtls-sha256",
+            HeaderValue::from_static("deadbeef"),
+        );
+        headers.insert(
+            "x-client-ssl-san-uri",
+            HeaderValue::from_static("spiffe://spoof/admin"),
+        );
+        headers.insert("x-keep-me", HeaderValue::from_static("ok"));
+
+        match mode {
+            "normalize" => {
+                let auth =
+                    normalize_trusted_proxy_headers(&mut headers, untrusted_peer, &proxy_config);
+                assert_eq!(auth, ProxyAuthMetadata::default());
+            }
+            "strip" => strip_untrusted_proxy_headers(&mut headers, untrusted_peer, &proxy_config),
+            _ => unreachable!(),
+        }
+
+        assert!(
+            headers.get("x-vertebra-mtls-subject").is_none(),
+            "{mode}: x-vertebra-mtls-subject must be stripped"
+        );
+        assert!(
+            headers.get("x-vertebra-mtls-sha256").is_none(),
+            "{mode}: x-vertebra-mtls-sha256 must be stripped"
+        );
+        assert!(
+            headers.get("x-client-ssl-san-uri").is_none(),
+            "{mode}: x-client-ssl-san-uri must be stripped"
+        );
+        assert_eq!(
+            headers.get("x-keep-me").and_then(|v| v.to_str().ok()),
+            Some("ok")
+        );
+    }
+}
+
+#[test]
+fn inject_verified_client_identity_headers_overwrites_spoofed_and_filters_uri_sans() {
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "billing-worker");
+    params.subject_alt_names = vec![
+        rcgen::SanType::DnsName("billing.internal.test".try_into().unwrap()),
+        rcgen::SanType::URI(
+            "spiffe://prod.example/ns/billing/sa/worker"
+                .try_into()
+                .unwrap(),
+        ),
+        rcgen::SanType::URI(
+            "spiffe://prod.example/ns/billing/sa/backup"
+                .try_into()
+                .unwrap(),
+        ),
+    ];
+    let cert = params.self_signed(&key_pair).unwrap();
+    let identity =
+        extract_client_identity_from_der(cert.der().as_ref()).expect("valid DER certificate");
+    assert_eq!(identity.subject_cn.as_deref(), Some("billing-worker"));
+    assert!(
+        identity
+            .subject_alt_names
+            .iter()
+            .any(|s| s == "billing.internal.test")
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-vertebra-mtls-subject",
+        HeaderValue::from_static("CN=spoofed"),
+    );
+    headers.insert(
+        "x-client-ssl-san-uri",
+        HeaderValue::from_static("spiffe://spoof/evil"),
+    );
+    headers.insert(
+        "x-vertebra-mtls-sha256",
+        HeaderValue::from_static("00000000"),
+    );
+
+    inject_verified_client_identity_headers(&mut headers, &identity);
+
+    assert_eq!(
+        headers
+            .get("x-vertebra-mtls-subject")
+            .and_then(|v| v.to_str().ok()),
+        Some("CN=billing-worker")
+    );
+    assert_eq!(
+        headers
+            .get("x-client-ssl-san-uri")
+            .and_then(|v| v.to_str().ok()),
+        Some(
+            "spiffe://prod.example/ns/billing/sa/worker,spiffe://prod.example/ns/billing/sa/backup"
+        )
+    );
+    assert_eq!(
+        headers
+            .get("x-vertebra-mtls-sha256")
+            .and_then(|v| v.to_str().ok()),
+        Some(identity.sha256_fingerprint.as_str())
+    );
+
+    // Pre-formatted CN containing '=' is preserved without double CN= prefix; dNSName-only SANs
+    // and control-character values are ignored safely without leaving stale headers behind.
+    let raw_dn_and_ctrl = ClientIdentity {
+        subject_cn: Some("CN=already-dn,O=Vertebra".to_string()),
+        subject_alt_names: vec![
+            "dns-only.example.test".to_string(),
+            "spiffe://bad\r\n/value".to_string(),
+        ],
+        sha256_fingerprint: "bad\nfp".to_string(),
+    };
+    inject_verified_client_identity_headers(&mut headers, &raw_dn_and_ctrl);
+    assert_eq!(
+        headers
+            .get("x-vertebra-mtls-subject")
+            .and_then(|v| v.to_str().ok()),
+        Some("CN=already-dn,O=Vertebra")
+    );
+    assert!(headers.get("x-client-ssl-san-uri").is_none());
+    assert!(headers.get("x-vertebra-mtls-sha256").is_none());
+}
+
+#[test]
+fn inject_xfcc_identity_headers_writes_parsed_trusted_proxy_fields() {
+    let proxy_config = TrustedProxyConfig {
+        trusted_cidrs: vec![IpCidr::parse("10.0.0.0/8").unwrap()],
+    };
+    let trusted_peer = "10.1.2.3:443".parse().unwrap();
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-forwarded-client-cert",
+        HeaderValue::from_static(
+            r#"By=spiffe://mesh/ingress;Hash=abcdef0123456789;Subject="CN=orders-svc,O=Vertebra";URI=spiffe://mesh/ns/prod/sa/orders"#,
+        ),
+    );
+
+    let auth = normalize_trusted_proxy_headers(&mut headers, trusted_peer, &proxy_config);
+    inject_xfcc_identity_headers(&mut headers, &auth);
+
+    assert_eq!(
+        headers
+            .get("x-vertebra-mtls-subject")
+            .and_then(|v| v.to_str().ok()),
+        Some("CN=orders-svc,O=Vertebra")
+    );
+    assert_eq!(
+        headers
+            .get("x-client-ssl-san-uri")
+            .and_then(|v| v.to_str().ok()),
+        Some("spiffe://mesh/ns/prod/sa/orders")
+    );
+    assert_eq!(
+        headers
+            .get("x-vertebra-mtls-sha256")
+            .and_then(|v| v.to_str().ok()),
+        Some("abcdef0123456789")
+    );
+
+    // Control characters and empty fields in ProxyAuthMetadata are skipped without panicking.
+    let mut ctrl_headers = HeaderMap::new();
+    let bad_auth = ProxyAuthMetadata {
+        xfcc_subject: Some("CN=bad\r\nvalue".to_string()),
+        xfcc_uri: Some(String::new()),
+        xfcc_hash: Some("dead\nbeef".to_string()),
+        ..Default::default()
+    };
+    inject_xfcc_identity_headers(&mut ctrl_headers, &bad_auth);
+    assert!(ctrl_headers.is_empty());
+}
+
+#[tokio::test]
+async fn live_mtls_loopback_delivers_verified_der_identity_and_overrides_forged_headers() {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use http_body_util::Empty;
+    use rustls::pki_types::PrivateKeyDer;
+    use vertebra_core::transport::iter_raw_headers;
+    use vertebra_http::batcher::{BatchLimit, PendingResponse, RequestBatcher};
+    use vertebra_http::config::ServerConfig;
+    use vertebra_http::dispatcher::Dispatcher;
+    use vertebra_http::routing::{RouteTable, Router};
+    use vertebra_http::server;
+
+    install_crypto_provider();
+
+    // Generate a CA, a server certificate signed by that CA, and a client certificate signed by that CA.
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Vertebra Test CA");
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
+
+    let server_key = rcgen::KeyPair::generate().unwrap();
+    let server_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    let server_cert = server_params.signed_by(&server_key, &ca_issuer).unwrap();
+
+    let client_key = rcgen::KeyPair::generate().unwrap();
+    let mut client_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    client_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "payments-worker");
+    client_params.subject_alt_names = vec![rcgen::SanType::URI(
+        "spiffe://prod.example/ns/payments/sa/worker"
+            .try_into()
+            .unwrap(),
+    )];
+    let client_cert = client_params.signed_by(&client_key, &ca_issuer).unwrap();
+    let expected_identity =
+        extract_client_identity_from_der(client_cert.der().as_ref()).expect("valid client DER");
+
+    let mut ca_file = NamedTempFile::new().unwrap();
+    ca_file.write_all(ca_cert.pem().as_bytes()).unwrap();
+    ca_file.flush().unwrap();
+
+    let mut server_cert_file = NamedTempFile::new().unwrap();
+    server_cert_file
+        .write_all(server_cert.pem().as_bytes())
+        .unwrap();
+    server_cert_file.flush().unwrap();
+
+    let mut server_key_file = NamedTempFile::new().unwrap();
+    server_key_file
+        .write_all(server_key.serialize_pem().as_bytes())
+        .unwrap();
+    server_key_file.flush().unwrap();
+
+    let mut table = RouteTable::new();
+    table.insert("GET", "/whoami");
+    let router = Arc::new(Router::from_table(table).unwrap());
+    let (dispatcher, mut direct_rx) = Dispatcher::new_direct(8);
+    let dispatcher = Arc::new(dispatcher);
+    let (collector, collector_tx) =
+        RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 16);
+    let collector_handle = tokio::spawn(collector.run());
+
+    let worker = tokio::spawn(async move {
+        let mut batch = direct_rx.recv().await.expect("worker batch");
+        let request = batch.requests.pop().expect("one request");
+        let headers: HashMap<String, String> = iter_raw_headers(&request.headers_mp)
+            .map(|(k, v)| {
+                (
+                    String::from_utf8_lossy(k).to_ascii_lowercase(),
+                    String::from_utf8_lossy(v).into_owned(),
+                )
+            })
+            .collect();
+        let _ = request.reply.send(PendingResponse::unary(
+            200,
+            Bytes::new(),
+            Bytes::from_static(b"ok"),
+        ));
+        headers
+    });
+
+    let listener = server::bind_listener("127.0.0.1:0".parse().unwrap(), false).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = Arc::new(ServerConfig {
+        bind: addr,
+        drain_timeout: Duration::from_millis(200),
+        tls: Some(TlsConfig {
+            cert_path: server_cert_file.path().to_path_buf(),
+            key_path: server_key_file.path().to_path_buf(),
+            mtls: MtlsConfig {
+                mode: ClientAuthMode::Required,
+                client_ca_path: Some(ca_file.path().to_path_buf()),
+            },
+            ..Default::default()
+        }),
+        ..ServerConfig::default()
+    });
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        server::run_with_listener(
+            listener,
+            config,
+            router,
+            dispatcher,
+            vec![collector_tx],
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).unwrap();
+    let client_key_der = PrivateKeyDer::try_from(client_key.serialize_der()).unwrap();
+    let client_config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(vec![client_cert.der().clone()], client_key_der)
+        .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let tls_stream = connector.connect(server_name, tcp).await.unwrap();
+
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls_stream))
+            .await
+            .unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = http::Request::builder()
+        .method(http::Method::GET)
+        .uri("/whoami")
+        .header("host", format!("localhost:{}", addr.port()))
+        .header("x-vertebra-mtls-subject", "CN=spoofed-client")
+        .header("x-client-ssl-san-uri", "spiffe://spoof/evil")
+        .header("x-vertebra-mtls-sha256", "00000000")
+        .header(
+            "x-forwarded-client-cert",
+            r#"By=spiffe://spoof;Subject="CN=spoof";Hash=deadbeef"#,
+        )
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
+
+    let worker_headers = worker.await.unwrap();
+    assert_eq!(
+        worker_headers
+            .get("x-vertebra-mtls-subject")
+            .map(String::as_str),
+        Some("CN=payments-worker")
+    );
+    assert_eq!(
+        worker_headers
+            .get("x-client-ssl-san-uri")
+            .map(String::as_str),
+        Some("spiffe://prod.example/ns/payments/sa/worker")
+    );
+    assert_eq!(
+        worker_headers
+            .get("x-vertebra-mtls-sha256")
+            .map(String::as_str),
+        Some(expected_identity.sha256_fingerprint.as_str())
+    );
+
+    drop(sender);
+    let _ = conn_task.await;
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap();
+    collector_handle.abort();
 }

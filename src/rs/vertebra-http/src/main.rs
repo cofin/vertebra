@@ -235,6 +235,27 @@ fn build_route_table_from_app(py: Python<'_>, app: &Bound<'_, PyAny>) -> PyResul
         let _ = ensure_fn.call0()?;
     }
 
+    if app_obj.hasattr("ingress_route_table")? {
+        type IngressRouteSpec = (String, String, u64);
+        type IngressMountSpec = (String, usize);
+
+        let table_tuple = app_obj.call_method0("ingress_route_table")?;
+        let routes: Vec<IngressRouteSpec> = table_tuple.get_item(0)?.extract()?;
+        let mounts: Vec<IngressMountSpec> = table_tuple.get_item(1)?.extract()?;
+
+        for (method, path, handler_id) in routes {
+            table.insert_with_id(&method, &path, handler_id);
+            info!(method = %method, path = %path, handler_id, "registered route");
+        }
+
+        for (prefix, mount_idx) in mounts {
+            table.insert_mount_prefix_indexed(&prefix, mount_idx);
+            info!(prefix = %prefix, mount_idx, "registered mount prefix");
+        }
+
+        return Ok(table);
+    }
+
     let handler_index = app_obj.getattr("handler_index")?;
     let dict = handler_index.cast::<PyDict>()?;
 

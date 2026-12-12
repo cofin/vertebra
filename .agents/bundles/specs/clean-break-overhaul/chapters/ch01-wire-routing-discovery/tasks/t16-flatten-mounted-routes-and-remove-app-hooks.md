@@ -6,7 +6,7 @@ title: "Flatten mounted Vertebra routes with ancestor chains in _app.py and main
 description: "Add MountAncestor and FlattenedMountRoute (msgspec.Struct) plus Vertebra.ingress_route_table() flattening eagerly mounted Vertebra routes into ingress RouteTable in main.rs, allow parameterized mount prefixes (#349), add withdraw_discovery_document, atomically delete WeakSet/ContextVar/activate_unbound_discovery/_worker_discovery_paths across _app.py, _mounts.py, and worker.py, and route DISCOVERY_HANDLER_ID via worker _RESERVED_HANDLER_IDS (#347, #348)."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 depends_on:
@@ -65,6 +65,8 @@ tags:
   - framework
   - rust
   - python
+completed_at: 2026-12-12T23:02:05Z
+blocked_reason: null
 ---
 
 # Task ch01:t16 — Flatten mounted Vertebra routes with ancestor chains in _app.py and main.rs, add withdraw_discovery_document, delete WeakSet/ContextVar hooks, and add DISCOVERY_HANDLER_ID to worker _RESERVED_HANDLER_IDS

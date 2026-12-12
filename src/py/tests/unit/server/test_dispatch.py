@@ -2,9 +2,10 @@
 
 import asyncio
 import gc
+import hashlib
 import threading
 import weakref
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, cast
 
@@ -15,14 +16,21 @@ from vertebra._vertebra import Request, Response, init_transport
 from vertebra.framework._app import Vertebra
 from vertebra.framework._router import Router, get
 from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
-from vertebra.server import _responses
+from vertebra.server import _dispatch, _responses
 from vertebra.server import worker as worker_mod
+from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._dispatch import (
     _MOUNT_HANDLER_MASK,
+    _WORKER_MW_BG_TASKS,
+    _WORKER_MW_SPECIAL,
+    DISCOVERY_HANDLER_ID,
     _compile_worker_middleware_pipeline,
+    _run_worker_middleware_request,
+    compile_flattened_mount_spec,
     dispatch_batch,
     partition_batch,
     shutdown_worker_executor,
+    strip_mount_prefix,
 )
 from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._handler_spec import compile_handler_table
@@ -1116,3 +1124,283 @@ def test_dispatch_batch_raises_without_scheduler_when_middleware_configured(mode
             app_middleware=app_mw,
             app_middleware_pipeline=precompiled,
         )
+
+
+def test_discovery_handler_id_batch_serves_document_and_304_etag() -> None:
+    """``DISCOVERY_HANDLER_ID`` serves matching discovery documents (including 304 SHA-256 ETag) and 404s missing paths."""
+    assert not hasattr(_dispatch, "requests_discovery_document")
+    body = b'{"name":"demo"}'
+    expected_etag = f'"{hashlib.sha256(body).hexdigest()}"'
+    doc = DiscoveryDocument(path="/.well-known/agent.json", body=body)
+    docs = {doc.path: doc}
+
+    req_ok = Request.from_parts(
+        "GET",
+        "/.well-known//agent.json/",
+        request_id=71,
+        handler_id=DISCOVERY_HANDLER_ID,
+    )
+    req_304 = Request.from_parts(
+        "GET",
+        "/.well-known/agent.json",
+        request_id=72,
+        handler_id=DISCOVERY_HANDLER_ID,
+        headers=[("if-none-match", expected_etag)],
+    )
+    req_missing = Request.from_parts(
+        "GET",
+        "/.well-known/missing.json",
+        request_id=73,
+        handler_id=DISCOVERY_HANDLER_ID,
+    )
+
+    plan = partition_batch([req_ok, req_304, req_missing], {}, (), discovery_documents=docs)
+    assert [req.request_id for _idx, req, _doc in plan.discovery] == [71, 72]
+    assert [req.request_id for _idx, req in plan.unmatched] == [73]
+
+    submitted: list[Response] = []
+    dispatch_batch(plan, (), submit=submitted.append)
+    by_id = {resp.request_id: resp for resp in submitted}
+    assert by_id[71].status == 200
+    assert bytes(by_id[71].body) == body
+    assert dict(by_id[71].headers)[b"ETag"] == expected_etag.encode()
+    assert by_id[72].status == 304
+    assert bytes(by_id[72].body) == b""
+    assert by_id[73].status == 404
+
+
+def test_strip_mount_prefix_parameterized_and_cumulative_root_path() -> None:
+    """``strip_mount_prefix`` counts prefix segments and records cumulative concrete ``root_path`` in ``state``."""
+    child = Vertebra()
+    req = Request.from_parts(
+        "GET",
+        "/tenants/42/orders/9?expand=items",
+        request_id=81,
+        handler_id=5,
+        path_params={"tenant_id": "42", "order_id": "9"},
+    )
+    stripped_req, cumulative = strip_mount_prefix(
+        req,
+        "/tenants/{tenant_id:int}",
+        child,
+        handler_id=9,
+    )
+    assert stripped_req.path == "/orders/9"
+    assert stripped_req.raw_query == b"expand=items"
+    assert stripped_req.path_params == {"tenant_id": "42", "order_id": "9"}
+    assert stripped_req.handler_id == 9
+    assert stripped_req.app is child
+    assert cumulative == "/tenants/42"
+    assert stripped_req.state["root_path"] == "/tenants/42"
+
+
+@pytest.mark.anyio
+async def test_compile_flattened_mount_spec_ancestor_middleware_and_sync_to_thread() -> None:
+    """Flattened mount specs preserve ancestor middleware header mutation, sync_to_thread leaves, and parameterized mounts."""
+    caller_thread_id = threading.get_ident()
+    seen_threads: list[int] = []
+
+    async def sub_mark(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        response.append_header("x-sub-mw", f"{request.path}|{request.state.get('root_path', '')}")
+        return response
+
+    @get("/orders/{order_id:int}", sync_to_thread=True)
+    def order_detail(request: Request, order_id: int) -> str:
+        seen_threads.append(threading.get_ident())
+        return f"{order_id}:{request.path}:{request.state.get('root_path', '')}"
+
+    @get("/pure/{item_id:int}")
+    def pure_leaf(item_id: int) -> dict[str, int]:
+        return {"item_id": item_id}
+
+    sub = Vertebra(route_handlers=[order_detail], middleware=[sub_mark])
+    pure_sub = Vertebra(route_handlers=[pure_leaf])
+    root = Vertebra()
+    root.mount("/tenants/{tenant_id:int}", sub)
+    root.mount("/pure", pure_sub)
+    _routes, _mounts, flattened = root.ingress_route_table()
+
+    entries_by_path = {entry.full_path: entry for entry in flattened.values()}
+    order_entry = entries_by_path["/tenants/{tenant_id:int}/orders/{order_id:int}"]
+    pure_entry = entries_by_path["/pure/pure/{item_id:int}"]
+
+    order_spec = compile_flattened_mount_spec(
+        order_entry,
+        resolve_middlewares=lambda app: worker_mod._resolve_app_middlewares(app, rust_offload_active=False),
+        build_exception_context=lambda app: worker_mod._build_exception_context(
+            app, getattr(app, "error_handler", None)
+        ),
+    )
+    pure_spec = compile_flattened_mount_spec(
+        pure_entry,
+        resolve_middlewares=lambda app: worker_mod._resolve_app_middlewares(app, rust_offload_active=False),
+        build_exception_context=lambda app: worker_mod._build_exception_context(
+            app, getattr(app, "error_handler", None)
+        ),
+    )
+
+    assert not pure_spec.is_async
+    pure_req = Request.from_parts(
+        "GET", "/pure/pure/7", request_id=90, handler_id=pure_entry.handler_id, path_params={"item_id": "7"}
+    )
+    assert pure_spec.invoker(pure_req) == {"item_id": 7}
+
+    order_req = Request.from_parts(
+        "GET",
+        "/tenants/42/orders/9",
+        request_id=91,
+        handler_id=order_entry.handler_id,
+        path_params={"tenant_id": "42", "order_id": "9"},
+    )
+    response = await order_spec.invoker(order_req)
+    assert isinstance(response, Response)
+    assert response.status == 200
+    assert bytes(response.body) == b"9:/orders/9:/tenants/42"
+    headers = {k.decode().lower(): v.decode() for k, v in response.headers}
+    assert headers["content-type"] == "text/plain; charset=utf-8"
+    assert headers["x-sub-mw"] == "/orders/9|/tenants/42"
+    assert seen_threads and seen_threads[0] != caller_thread_id
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("with_root_pipeline", [False, True], ids=["no-root-pipeline", "with-root-pipeline"])
+async def test_compile_flattened_mount_spec_streams_with_and_without_root_pipeline(
+    with_root_pipeline: bool,
+) -> None:
+    """Flattened streaming routes deliver all 3 unbuffered chunks both with and without root ``app_middleware_pipeline``."""
+
+    async def sub_tag(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        response.append_header("x-sub-stream", request.path)
+        return response
+
+    async def root_tag(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        response.append_header("x-root-stream", request.path)
+        return response
+
+    async def chunks() -> AsyncIterator[bytes]:
+        for chunk in (b"one", b"two", b"three"):
+            yield chunk
+
+    @get("/stream")
+    async def stream_handler() -> tuple[int, list[tuple[str, str]], AsyncIterator[bytes]]:
+        return 200, [("content-type", "text/plain")], chunks()
+
+    sub = Vertebra(route_handlers=[stream_handler], middleware=[sub_tag])
+    root = Vertebra(middleware=[root_tag] if with_root_pipeline else None)
+    root.mount("/sub", sub)
+    _routes, _mounts, flattened = root.ingress_route_table()
+    flat_id, entry = next(iter(flattened.items()))
+
+    spec = compile_flattened_mount_spec(
+        entry,
+        resolve_middlewares=lambda app: worker_mod._resolve_app_middlewares(app, rust_offload_active=False),
+        build_exception_context=lambda app: worker_mod._build_exception_context(
+            app, getattr(app, "error_handler", None)
+        ),
+    )
+    req = Request.from_parts("GET", "/sub/stream", request_id=92, handler_id=flat_id, app=root)
+
+    if with_root_pipeline:
+        captured_frames: list[tuple[int, int, list[tuple[bytes, bytes]], bytes]] = []
+        from vertebra._vertebra import _set_stream_sink
+
+        init_transport()
+
+        def sink(_req_id: int, status: int, flags: int, headers: list[tuple[bytes, bytes]], body: bytes) -> bool:
+            captured_frames.append((status, flags, headers, body))
+            return True
+
+        _set_stream_sink(sink)
+        try:
+            pipeline = _compile_worker_middleware_pipeline(
+                [root_tag],
+                {flat_id: spec},
+                ExceptionDispatchContext(),
+                None,
+            )
+            submitted: list[Response] = []
+            await _run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), submitted.append)
+        finally:
+            _set_stream_sink(None)
+
+        assert submitted == []
+        header_map = {k.decode().lower(): v.decode() for k, v in captured_frames[0][2]}
+        assert header_map["x-sub-stream"] == "/stream"
+        assert header_map["x-root-stream"] == "/sub/stream"
+        assert [body for _s, _f, _h, body in captured_frames if body] == [b"one", b"two", b"three"]
+    else:
+        raw = await spec.invoker(req)
+        assert isinstance(raw, tuple)
+        status, headers, body_iter = raw
+        assert status == 200
+        header_map = {
+            (k.decode() if isinstance(k, bytes) else k).lower(): (v.decode() if isinstance(v, bytes) else v)
+            for k, v in headers
+        }
+        assert header_map["x-sub-stream"] == "/stream"
+        collected = [chunk async for chunk in body_iter]
+        assert collected == [b"one", b"two", b"three"]
+
+
+@pytest.mark.anyio
+async def test_compile_flattened_mount_spec_ancestor_exception_clears_worker_mw_contextvars() -> None:
+    """When ancestor middleware raises, ``_WORKER_MW_SPECIAL`` and ``_WORKER_MW_BG_TASKS`` are cleared before exception handling."""
+
+    class _BoomError(Exception):
+        pass
+
+    async def explode_after_populate(request: Request, call_next: NextHandler) -> Response:
+        del request, call_next
+        bg = _WORKER_MW_BG_TASKS.get()
+        sp = _WORKER_MW_SPECIAL.get()
+        if bg is not None:
+            bg.append(lambda: None)
+        if sp is not None:
+            sp.append((Response(200, b"", None, 93), b"sentinel", 200))
+        raise _BoomError
+
+    def handle_boom(request: Request, exc: _BoomError) -> Response:
+        del exc
+        return Response(418, request.path.encode(), [("content-type", "text/plain")], request.request_id)
+
+    @get("/boom")
+    def boom_leaf() -> str:
+        return "ok"
+
+    sub = Vertebra(
+        route_handlers=[boom_leaf],
+        middleware=[explode_after_populate],
+        exception_handlers={_BoomError: handle_boom},
+    )
+    root = Vertebra()
+    root.mount("/sub", sub)
+    _routes, _mounts, flattened = root.ingress_route_table()
+    flat_id, entry = next(iter(flattened.items()))
+
+    spec = compile_flattened_mount_spec(
+        entry,
+        resolve_middlewares=lambda app: worker_mod._resolve_app_middlewares(app, rust_offload_active=False),
+        build_exception_context=lambda app: worker_mod._build_exception_context(
+            app, getattr(app, "error_handler", None)
+        ),
+    )
+
+    bg_tasks: list[Any] = []
+    special_slot: list[tuple[Response, Any, int]] = []
+    bg_tok = _WORKER_MW_BG_TASKS.set(bg_tasks)
+    sp_tok = _WORKER_MW_SPECIAL.set(special_slot)
+    try:
+        req = Request.from_parts("GET", "/sub/boom", request_id=93, handler_id=flat_id, app=root)
+        response = await spec.invoker(req)
+    finally:
+        _WORKER_MW_SPECIAL.reset(sp_tok)
+        _WORKER_MW_BG_TASKS.reset(bg_tok)
+
+    assert isinstance(response, Response)
+    assert response.status == 418
+    assert bytes(response.body) == b"/boom"
+    assert bg_tasks == []
+    assert special_slot == []

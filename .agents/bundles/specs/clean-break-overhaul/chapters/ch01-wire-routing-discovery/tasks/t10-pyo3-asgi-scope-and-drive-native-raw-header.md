@@ -6,7 +6,7 @@ title: "Wire AsgiScope normalization and mount path_params, drive_native_batch r
 description: "Normalize AsgiScope path before strip_root_path while keeping raw_path untouched (#356), clear deleted_known bit 16 and decode mount path_params via path_params_dict (#349), migrate asgi/batch.rs method_name sites and widen ProtocolFinalizer::Native::error_meta, extend drive_native_batch for raw_header and ResponseContentType (#354), and recognize TopicSubscription in asgi/finalize.rs."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -48,6 +48,8 @@ tags:
   - normalization
   - batch-dispatch
   - rust
+completed_at: 2026-12-12T22:28:24Z
+blocked_reason: null
 ---
 
 # Task ch01:t10 — Wire AsgiScope normalization and mount path_params, drive_native_batch raw_header/ResponseContentType, custom methods in asgi/batch.rs, and TopicSubscription finalize

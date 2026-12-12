@@ -21,6 +21,7 @@ use vertebra_core::ipc::{
     FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, FLAG_TRAILERS,
 };
 use vertebra_core::tiered_ring::TieredRingConfig;
+use vertebra_core::transport::ring_pair::RESPONSE_HEADER_SIZE;
 use vertebra_core::transport::{Backend, Transport, TransportError, encode_headers_compact};
 
 use crate::asgi::{FlushedProtocolResponse, PreparedRawBody, encode_py_headers_into};
@@ -39,10 +40,9 @@ static SHM_RESPONSE_LOCK: ShmResponseLock = ShmResponseLock {
     locked: Mutex::new(false),
     cv: Condvar::new(),
 };
-const STREAM_FRAME_WIRE_OVERHEAD: usize = 22;
-const RAW_RESPONSE_SLOT_HEADER_LEN: usize = 16;
-const RAW_RESPONSE_FRAME_OVERHEAD: usize = RAW_RESPONSE_SLOT_HEADER_LEN + 4;
-const RAW_RESPONSE_MIN_SLOT_CAPACITY: usize = RAW_RESPONSE_SLOT_HEADER_LEN + 64;
+const DEFAULT_INPROCESS_SLAB_CAPACITY: usize = 4096 * 64;
+const DEFAULT_INPROCESS_ARENA_CAPACITY: usize = 64;
+const DEFAULT_INPROCESS_CHANNEL_DEPTH: usize = 4;
 
 struct ShmResponseGuard;
 
@@ -97,13 +97,8 @@ pub(crate) fn shm_transport_initialized() -> bool {
 /// - `mode="shm"`: Reads `VERTEBRA_*` env vars to reconstruct a `RingPair`
 ///   from inherited file descriptors. Used by forked worker processes.
 #[pyfunction]
-#[pyo3(name = "init_transport", signature = (mode="inprocess", slot_size=4096, slots=64, batch_size=64))]
-pub fn init_transport(
-    mode: &str,
-    slot_size: usize,
-    slots: usize,
-    batch_size: usize,
-) -> PyResult<()> {
+#[pyo3(name = "init_transport", signature = (mode="inprocess"))]
+pub fn init_transport(mode: &str) -> PyResult<()> {
     match mode {
         "shm" => {
             #[cfg(unix)]
@@ -133,11 +128,12 @@ pub fn init_transport(
             }
         }
         _ => {
-            let slab_capacity = slot_size * slots;
-            let arena_capacity = batch_size;
-            let channel_depth = 4;
-
-            match BatchBridge::init(arena_capacity, slab_capacity, channel_depth, 1) {
+            match BatchBridge::init(
+                DEFAULT_INPROCESS_ARENA_CAPACITY,
+                DEFAULT_INPROCESS_SLAB_CAPACITY,
+                DEFAULT_INPROCESS_CHANNEL_DEPTH,
+                1,
+            ) {
                 Ok(()) => Ok(()),
                 Err("bridge already initialized") => Ok(()),
                 Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string())),
@@ -413,63 +409,6 @@ impl ResponseSubmitter {
         Ok(())
     }
 
-    pub fn submit_batch_raw_inner(
-        py: Python<'_>,
-        items: &[(u64, u16, &[u8], &[u8])],
-    ) -> PyResult<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-
-        if let Some(transport) = SHM_TRANSPORT.get() {
-            let _shm_guard = lock_shm_response(py);
-            let mut pending = false;
-            for (req_id, status, headers_raw, body) in items {
-                send_shm_response_inline_or_detached(
-                    py,
-                    transport,
-                    &mut pending,
-                    *req_id,
-                    *status,
-                    headers_raw,
-                    body,
-                )
-                .map_err(map_shm_submit_err)?;
-            }
-            flush_shm_response_notification(transport, &mut pending)
-                .map_err(|e| map_shm_submit_err((true, e)))?;
-            return Ok(());
-        }
-
-        let bridge = BatchBridge::get().ok_or_else(|| {
-            PyRuntimeError::new_err("transport not initialized; call init_transport() first")
-        })?;
-
-        let mut total_bytes = 0usize;
-        let mut bridge_responses = Vec::with_capacity(items.len());
-        for (req_id, status, headers_raw, body) in items {
-            total_bytes = total_bytes
-                .saturating_add(headers_raw.len())
-                .saturating_add(body.len());
-            bridge_responses.push(BridgeResponse {
-                request_id: *req_id,
-                status: *status,
-                headers_raw: if headers_raw.is_empty() {
-                    Bytes::new()
-                } else {
-                    Bytes::copy_from_slice(headers_raw)
-                },
-                body: if body.is_empty() {
-                    Bytes::new()
-                } else {
-                    Bytes::copy_from_slice(body)
-                },
-            });
-        }
-
-        submit_bridge_responses(py, bridge, bridge_responses, total_bytes)
-    }
-
     /// Submit owned flushed protocol responses, moving `Vec<u8>` headers and owned bodies zero-copy on Embedded mode.
     pub(crate) fn submit_batch_flushed(
         py: Python<'_>,
@@ -577,11 +516,6 @@ impl ResponseSubmitter {
             if (frame.flags & FLAG_STREAMING) == 0 {
                 return Err(PyValueError::new_err(
                     "stream frame flags must include STREAM_FLAG_STREAMING",
-                ));
-            }
-            if frame.headers_raw.len() > u16::MAX as usize {
-                return Err(PyValueError::new_err(
-                    "stream frame headers exceed 65535 bytes",
                 ));
             }
         }
@@ -765,7 +699,7 @@ fn default_max_stream_frame_payload() -> usize {
     layout
         .slot_size
         .saturating_sub(8)
-        .saturating_sub(STREAM_FRAME_WIRE_OVERHEAD)
+        .saturating_sub(RESPONSE_HEADER_SIZE)
 }
 
 #[inline]
@@ -817,7 +751,7 @@ fn for_each_stream_chunk<E>(
     Ok(())
 }
 
-/// Return the maximum combined compact-header and body byte payload of a single `VRSF` stream frame.
+/// Return the maximum combined compact-header and body byte payload of a single `VRE2` stream frame.
 #[pyfunction]
 #[pyo3(name = "max_stream_frame_payload")]
 pub fn max_stream_frame_payload() -> usize {
@@ -905,122 +839,13 @@ pub fn set_stream_sink_py(_py: Python<'_>, sink: Option<Py<PyAny>>) -> PyResult<
     Ok(())
 }
 
-/// Submit processed responses back to the HTTP server.
-#[pyfunction]
-#[pyo3(name = "submit_results")]
-pub fn submit_results(py: Python<'_>, responses: Vec<Py<Response>>) -> PyResult<()> {
-    if responses.is_empty() {
-        return Ok(());
-    }
-    if SHM_TRANSPORT.get().is_some() {
-        let mut prepared = Vec::with_capacity(responses.len());
-        for py_resp in &responses {
-            let resp = py_resp.borrow(py);
-            prepared.push((
-                resp.request_id,
-                resp.status,
-                encode_headers_compact(&resp.headers),
-                resp.body.clone(),
-            ));
-        }
-        let items: Vec<(u64, u16, &[u8], &[u8])> = prepared
-            .iter()
-            .map(|(id, st, h, b)| (*id, *st, h.as_slice(), b.as_ref()))
-            .collect();
-        return ResponseSubmitter::submit_batch_raw_inner(py, &items);
-    }
-
-    let bridge = BatchBridge::get().ok_or_else(|| {
-        PyRuntimeError::new_err("transport not initialized; call init_transport() first")
-    })?;
-    let mut total_bytes = 0usize;
-    let mut bridge_responses = Vec::with_capacity(responses.len());
-    for py_resp in &responses {
-        let resp = py_resp.borrow(py);
-        let headers_vec = encode_headers_compact(&resp.headers);
-        let headers_raw = if headers_vec.is_empty() {
-            Bytes::new()
-        } else {
-            Bytes::from(headers_vec)
-        };
-        let body = resp.body.clone();
-        total_bytes = total_bytes
-            .saturating_add(headers_raw.len())
-            .saturating_add(body.len());
-        bridge_responses.push(BridgeResponse {
-            request_id: resp.request_id,
-            status: resp.status,
-            headers_raw,
-            body,
-        });
-    }
-    submit_bridge_responses(py, bridge, bridge_responses, total_bytes)
-}
-
-/// Submit a single processed response back to the HTTP server.
-#[pyfunction]
-#[pyo3(name = "submit_response", signature = (response))]
-pub fn submit_response(py: Python<'_>, response: Py<Response>) -> PyResult<()> {
-    let resp = response.borrow(py);
-    let request_id = resp.request_id;
-    let status = resp.status;
-    let headers_vec = encode_headers_compact(&resp.headers);
-    let body = resp.body.clone();
-    drop(resp);
-
-    if SHM_TRANSPORT.get().is_some() {
-        return ResponseSubmitter::submit_raw_inner(py, request_id, status, &headers_vec, &body);
-    }
-
-    let bridge = BatchBridge::get().ok_or_else(|| {
-        PyRuntimeError::new_err("transport not initialized; call init_transport() first")
-    })?;
-    let headers_raw = if headers_vec.is_empty() {
-        Bytes::new()
-    } else {
-        Bytes::from(headers_vec)
-    };
-    let payload_len = headers_raw.len().saturating_add(body.len());
-    let bridge_resp = BridgeResponse {
-        request_id,
-        status,
-        headers_raw,
-        body,
-    };
-    let res = if payload_len <= INLINE_SUBMIT_THRESHOLD {
-        bridge.submit_response(bridge_resp)
-    } else {
-        py.detach(|| bridge.submit_response(bridge_resp))
-    };
-    res.map_err(|e| PyRuntimeError::new_err(format!("failed to submit response: {e}")))?;
-    Ok(())
-}
-
-/// Submit a raw response directly without allocating a `Response` pyclass instance.
-#[pyfunction]
-#[pyo3(name = "submit_response_raw", signature = (request_id, status, body, headers_raw=None))]
-pub fn submit_response_raw(
-    py: Python<'_>,
-    request_id: u64,
-    status: u16,
-    body: &Bound<'_, PyAny>,
-    headers_raw: Option<&Bound<'_, PyAny>>,
-) -> PyResult<()> {
-    with_buffer_slice(py, body, |body_slice| match headers_raw {
-        Some(hdr) if !hdr.is_none() => with_buffer_slice(py, hdr, |hdr_slice| {
-            ResponseSubmitter::submit_raw_inner(py, request_id, status, hdr_slice, body_slice)
-        }),
-        _ => ResponseSubmitter::submit_raw_inner(py, request_id, status, b"", body_slice),
-    })
-}
-
 type RawBatchTupleParts<'py> = (u64, u16, Bound<'py, PyAny>, Option<Bound<'py, PyAny>>);
 
 #[inline]
 fn extract_batch_tuple_parts<'py>(item: &Bound<'py, PyAny>) -> PyResult<RawBatchTupleParts<'py>> {
-    let tup = item
-        .cast::<PyTuple>()
-        .map_err(|_| PyTypeError::new_err("submit_batch_raw items must be tuples"))?;
+    let tup = item.cast::<PyTuple>().map_err(|_| {
+        PyTypeError::new_err("submit_batch_raw items must be Response instances or 3/4-tuples")
+    })?;
     let len = tup.len();
     if len != 3 && len != 4 {
         return Err(PyValueError::new_err(
@@ -1056,6 +881,21 @@ fn prepare_raw_body(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Prepared
     })
 }
 
+enum ShmBatchBytes {
+    Prepared(PreparedRawBody),
+    Bytes(Bytes),
+}
+
+impl ShmBatchBytes {
+    #[inline]
+    fn as_slice<'a>(&'a self, py: Python<'a>) -> &'a [u8] {
+        match self {
+            Self::Prepared(prepared) => prepared.as_slice(py),
+            Self::Bytes(bytes) => bytes.as_ref(),
+        }
+    }
+}
+
 fn submit_batch_raw_shm(
     py: Python<'_>,
     transport: &Transport,
@@ -1082,13 +922,29 @@ fn submit_batch_raw_shm(
         items.len().unwrap_or(8)
     };
 
-    let mut prepared: Vec<(u64, u16, PreparedRawBody, PreparedRawBody)> = Vec::with_capacity(cap);
+    let mut prepared: Vec<(u64, u16, ShmBatchBytes, ShmBatchBytes)> = Vec::with_capacity(cap);
     let mut prepare_one = |item: Bound<'_, PyAny>| -> PyResult<()> {
+        if let Ok(py_resp) = item.cast::<Response>() {
+            let resp = py_resp.borrow();
+            let headers_vec = encode_headers_compact(&resp.headers);
+            let headers = if headers_vec.is_empty() {
+                ShmBatchBytes::Prepared(PreparedRawBody::Empty)
+            } else {
+                ShmBatchBytes::Prepared(PreparedRawBody::Owned(headers_vec))
+            };
+            let body = if resp.body.is_empty() {
+                ShmBatchBytes::Prepared(PreparedRawBody::Empty)
+            } else {
+                ShmBatchBytes::Bytes(resp.body.clone())
+            };
+            prepared.push((resp.request_id, resp.status, body, headers));
+            return Ok(());
+        }
         let (req_id, status, body_obj, headers_obj) = extract_batch_tuple_parts(&item)?;
-        let body = prepare_raw_body(py, &body_obj)?;
+        let body = ShmBatchBytes::Prepared(prepare_raw_body(py, &body_obj)?);
         let headers = match headers_obj {
-            Some(ref hdr) => prepare_raw_body(py, hdr)?,
-            None => PreparedRawBody::Empty,
+            Some(ref hdr) => ShmBatchBytes::Prepared(prepare_raw_body(py, hdr)?),
+            None => ShmBatchBytes::Prepared(PreparedRawBody::Empty),
         };
         prepared.push((req_id, status, body, headers));
         Ok(())
@@ -1134,7 +990,7 @@ fn submit_batch_raw_shm(
     Ok(())
 }
 
-/// Submit a batch of raw responses directly without allocating `Response` pyclass instances.
+/// Submit a batch of `Response` instances or raw `(request_id, status, body[, headers_raw])` tuples.
 #[pyfunction]
 #[pyo3(name = "submit_batch_raw", signature = (items))]
 pub fn submit_batch_raw(py: Python<'_>, items: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -1154,6 +1010,26 @@ pub fn submit_batch_raw(py: Python<'_>, items: &Bound<'_, PyAny>) -> PyResult<()
     let mut total_bytes = 0usize;
     let mut bridge_responses = Vec::with_capacity(cap);
     let mut collect_one = |item: Bound<'_, PyAny>| -> PyResult<()> {
+        if let Ok(py_resp) = item.cast::<Response>() {
+            let resp = py_resp.borrow();
+            let headers_vec = encode_headers_compact(&resp.headers);
+            let headers_raw = if headers_vec.is_empty() {
+                Bytes::new()
+            } else {
+                Bytes::from(headers_vec)
+            };
+            let body = resp.body.clone();
+            total_bytes = total_bytes
+                .saturating_add(headers_raw.len())
+                .saturating_add(body.len());
+            bridge_responses.push(BridgeResponse {
+                request_id: resp.request_id,
+                status: resp.status,
+                headers_raw,
+                body,
+            });
+            return Ok(());
+        }
         let (req_id, status, body_obj, headers_obj) = extract_batch_tuple_parts(&item)?;
         with_buffer_slice(py, &body_obj, |body_slice| {
             let mut push_with_hdr = |hdr_slice: &[u8]| -> PyResult<()> {
@@ -1187,6 +1063,10 @@ pub fn submit_batch_raw(py: Python<'_>, items: &Bound<'_, PyAny>) -> PyResult<()
         for item in list.iter() {
             collect_one(item)?;
         }
+    } else if let Ok(tup) = items.cast::<PyTuple>() {
+        for item in tup.iter() {
+            collect_one(item)?;
+        }
     } else {
         for item in items.try_iter()? {
             collect_one(item?)?;
@@ -1197,174 +1077,7 @@ pub fn submit_batch_raw(py: Python<'_>, items: &Bound<'_, PyAny>) -> PyResult<()
         return Ok(());
     }
 
-    let res = if total_bytes <= INLINE_SUBMIT_THRESHOLD {
-        bridge.submit_responses(bridge_responses)
-    } else {
-        py.detach(|| bridge.submit_responses(bridge_responses))
-    };
-    res.map_err(|e| PyRuntimeError::new_err(format!("failed to submit responses: {e}")))?;
-    Ok(())
-}
-
-/// Submit a raw buffer-protocol response over SHM or the embedded stream bridge.
-#[pyfunction]
-#[pyo3(
-    name = "submit_raw_response",
-    signature = (request_id, status, headers, body, flags=FLAG_FINAL, slot_capacity=16384)
-)]
-pub fn submit_raw_response(
-    py: Python<'_>,
-    request_id: u64,
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: &Bound<'_, PyAny>,
-    flags: u16,
-    slot_capacity: usize,
-) -> PyResult<()> {
-    let py_buf = PyBuffer::<u8>::get(body)?;
-    let (py_buf_guard, owned_fallback): (Option<PyBuffer<u8>>, Option<Vec<u8>>) =
-        if py_buf.readonly() && py_buf.is_c_contiguous() {
-            (Some(py_buf), None)
-        } else {
-            let owned = py_buf.to_vec(py)?;
-            drop(py_buf);
-            (None, Some(owned))
-        };
-
-    let body_slice: &[u8] = match (&py_buf_guard, &owned_fallback) {
-        (_, Some(vec)) => vec.as_slice(),
-        (Some(py_buf), None) => {
-            let len = py_buf.item_count();
-            if len == 0 {
-                &[]
-            } else {
-                // SAFETY: `py_buf` is readonly and C-contiguous (`owned_fallback` is `None`),
-                // `len > 0` guarantees `buf_ptr()` is non-null and valid for `len` bytes, and
-                // `py_buf_guard` remains alive until the end of `submit_raw_response`.
-                unsafe { std::slice::from_raw_parts(py_buf.buf_ptr() as *const u8, len) }
-            }
-        }
-        (None, None) => unreachable!(),
-    };
-
-    let cap = slot_capacity.max(RAW_RESPONSE_MIN_SLOT_CAPACITY);
-    let headers_overhead: usize = headers.iter().map(|(k, v)| 4 + k.len() + v.len()).sum();
-    let first_overhead = RAW_RESPONSE_FRAME_OVERHEAD.saturating_add(headers_overhead);
-    let single_size = first_overhead.saturating_add(body_slice.len());
-
-    if single_size <= cap && (flags & FLAG_STREAMING) == 0 {
-        if let Some(transport) = SHM_TRANSPORT.get() {
-            let headers_raw = encode_headers_compact(&headers);
-            py.detach(|| -> Result<(), (bool, TransportError)> {
-                let _shm_guard = lock_shm_response_detached();
-                let mut pending_notify = false;
-                send_shm_response_detached(
-                    transport,
-                    &mut pending_notify,
-                    request_id,
-                    status,
-                    &headers_raw,
-                    body_slice,
-                )
-                .map_err(|e| (false, e))?;
-                flush_shm_response_notification(transport, &mut pending_notify)
-                    .map_err(|e| (true, e))?;
-                Ok(())
-            })
-            .map_err(map_shm_submit_err)?;
-        }
-
-        return Ok(());
-    }
-
-    let first_max_body = cap.saturating_sub(first_overhead).max(1);
-    let subsequent_max_body = cap.saturating_sub(RAW_RESPONSE_FRAME_OVERHEAD).max(1);
-    let mut first_headers_raw = if SHM_TRANSPORT.get().is_some() || BatchBridge::get().is_some() {
-        Some(encode_headers_compact(&headers))
-    } else {
-        None
-    };
-
-    let mut offset = 0usize;
-    let total = body_slice.len();
-    let mut is_first = true;
-
-    while offset < total || is_first {
-        let max_chunk = if is_first {
-            first_max_body
-        } else {
-            subsequent_max_body
-        };
-        let end = (offset + max_chunk).min(total);
-        let chunk = &body_slice[offset..end];
-        let is_last = end >= total;
-
-        let mut chunk_flags = FLAG_STREAMING;
-        if is_first {
-            chunk_flags |= FLAG_HEADERS_SENT;
-        }
-        if is_last {
-            if (flags & FLAG_STREAMING) == 0 || (flags & FLAG_FINAL) != 0 {
-                chunk_flags |= FLAG_FINAL;
-            }
-            chunk_flags |= flags & (FLAG_TRAILERS | FLAG_ERROR);
-        }
-
-        if let Some(transport) = SHM_TRANSPORT.get() {
-            let headers_vec = if is_first {
-                first_headers_raw.take().unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            submit_shm_stream_frames(
-                py,
-                transport,
-                request_id,
-                status,
-                &[StreamFramePart {
-                    flags: chunk_flags,
-                    headers_raw: &headers_vec,
-                    body: chunk,
-                }],
-            )?;
-        } else if let Some(bridge) = BatchBridge::get() {
-            let headers_raw = if is_first {
-                first_headers_raw
-                    .take()
-                    .filter(|v| !v.is_empty())
-                    .map_or_else(Bytes::new, Bytes::from)
-            } else {
-                Bytes::new()
-            };
-            let stream_frame = ResponseStreamFrame {
-                request_id,
-                status,
-                flags: chunk_flags,
-                headers_raw,
-                body: if chunk.is_empty() {
-                    Bytes::new()
-                } else {
-                    Bytes::copy_from_slice(chunk)
-                },
-            };
-            match py.detach(|| bridge.submit_stream_frame(stream_frame)) {
-                Ok(StreamDelivery::Accepted) | Err(TransportError::Disconnected) => {}
-                Ok(StreamDelivery::Closed) => {
-                    return Err(PyConnectionResetError::new_err("stream closed by peer"));
-                }
-                Err(err) => {
-                    return Err(PyRuntimeError::new_err(format!(
-                        "failed to submit stream frame: {err}"
-                    )));
-                }
-            }
-        }
-
-        offset = end;
-        is_first = false;
-    }
-
-    Ok(())
+    submit_bridge_responses(py, bridge, bridge_responses, total_bytes)
 }
 
 fn send_shm_stream_frame_detached(
@@ -1508,7 +1221,7 @@ pub(crate) fn lock_test_bridge() -> TestBridgeGuard {
     let guard = TEST_BRIDGE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    init_transport("inprocess", 4096, 64, 64).expect("init inprocess bridge");
+    init_transport("inprocess").expect("init inprocess bridge");
     let bridge = BatchBridge::get().expect("bridge initialized");
     bridge.clear_batch_response_sink();
     bridge.clear_response_sink();
@@ -1919,19 +1632,14 @@ mod tests {
     }
 
     #[test]
-    fn submit_results_and_submit_response_preserve_zero_copy_bodies_on_bridge() {
+    fn submit_batch_raw_preserves_zero_copy_response_bodies_on_bridge() {
         let guard = lock_test_bridge();
         let bridge = guard.bridge;
         pyo3::Python::attach(|py| {
             let batch_captured: Arc<Mutex<Vec<BridgeResponse>>> = Arc::new(Mutex::new(Vec::new()));
-            let single_captured: Arc<Mutex<Vec<BridgeResponse>>> = Arc::new(Mutex::new(Vec::new()));
             let bc = Arc::clone(&batch_captured);
             bridge.set_batch_response_sink(Arc::new(move |resps| {
                 bc.lock().unwrap().extend(resps);
-            }));
-            let sc = Arc::clone(&single_captured);
-            bridge.set_response_sink(Arc::new(move |resp| {
-                sc.lock().unwrap().push(resp);
             }));
 
             let body_a = Bytes::from(b"batch-body-a".to_vec());
@@ -1949,7 +1657,8 @@ mod tests {
                 },
             )
             .expect("create response a");
-            submit_results(py, vec![resp_a]).expect("submit_results");
+            let list_batch = PyList::new(py, [resp_a]).expect("create response list");
+            submit_batch_raw(py, list_batch.as_any()).expect("submit_batch_raw list");
 
             let resp_b = Py::new(
                 py,
@@ -1961,10 +1670,11 @@ mod tests {
                 },
             )
             .expect("create response b");
-            submit_response(py, resp_b).expect("submit_response");
+            let tuple_batch = PyTuple::new(py, [resp_b]).expect("create response tuple");
+            submit_batch_raw(py, tuple_batch.as_any()).expect("submit_batch_raw tuple");
 
             let batch = batch_captured.lock().unwrap();
-            assert_eq!(batch.len(), 1);
+            assert_eq!(batch.len(), 2);
             assert_eq!(batch[0].request_id, 41);
             assert_eq!(batch[0].status, 201);
             assert_eq!(batch[0].body.as_ptr(), body_a_ptr);
@@ -1972,14 +1682,11 @@ mod tests {
                 batch[0].headers_raw.as_ref(),
                 encode_headers_compact(&[(b"x-mode".to_vec(), b"batch".to_vec())]).as_slice()
             );
-
-            let single = single_captured.lock().unwrap();
-            assert_eq!(single.len(), 1);
-            assert_eq!(single[0].request_id, 42);
-            assert_eq!(single[0].status, 202);
-            assert_eq!(single[0].body.as_ptr(), body_b_ptr);
+            assert_eq!(batch[1].request_id, 42);
+            assert_eq!(batch[1].status, 202);
+            assert_eq!(batch[1].body.as_ptr(), body_b_ptr);
             assert_eq!(
-                single[0].headers_raw.as_ref(),
+                batch[1].headers_raw.as_ref(),
                 encode_headers_compact(&[(b"x-mode".to_vec(), b"single".to_vec())]).as_slice()
             );
         });
@@ -2258,7 +1965,9 @@ batch = (
                 |args: &Bound<'_, PyTuple>, _| -> PyResult<()> {
                     let py = args.py();
                     let body = PyBytes::new(py, b"reentrant-ok");
-                    submit_response_raw(py, 1199, 200, body.as_any(), None)
+                    let inner = (1199u64, 200u16, body).into_pyobject(py)?;
+                    let batch = PyTuple::new(py, [inner])?;
+                    submit_batch_raw(py, batch.as_any())
                 },
             )
             .expect("create reentrant submit closure");
@@ -2395,6 +2104,11 @@ bad_arity = [(1203, 200)]
             let type_err = submit_batch_raw(py, &bad_not_tuple)
                 .expect_err("non-tuple item must raise TypeError");
             assert!(type_err.is_instance_of::<PyTypeError>(py));
+            assert!(
+                type_err
+                    .to_string()
+                    .contains("submit_batch_raw items must be Response instances or 3/4-tuples")
+            );
             let bad_arity = locals.get_item("bad_arity").unwrap().unwrap();
             let val_err =
                 submit_batch_raw(py, &bad_arity).expect_err("2-tuple item must raise ValueError");
@@ -2408,6 +2122,152 @@ bad_arity = [(1203, 200)]
                 drain_tuples(),
                 vec![(1202, 200, Vec::new(), b"recovery-item".to_vec())]
             );
+        });
+    }
+
+    #[test]
+    fn submit_batch_raw_accepts_response_zero_copy_and_mixed_tuples_on_bridge() {
+        let guard = lock_test_bridge();
+        let bridge = guard.bridge;
+        let delivered: Arc<Mutex<Vec<BridgeResponse>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_buf = Arc::clone(&delivered);
+        bridge.set_batch_response_sink(Arc::new(move |resps| {
+            sink_buf.lock().unwrap().extend(resps);
+        }));
+
+        pyo3::Python::attach(|py| {
+            let body_bytes = Bytes::from(b"zero-copy-response-body".to_vec());
+            let body_ptr = body_bytes.as_ptr();
+            let py_resp = Py::new(
+                py,
+                Response {
+                    status: 200,
+                    body: body_bytes,
+                    headers: vec![(b"x-a".to_vec(), b"1".to_vec())],
+                    request_id: 1,
+                },
+            )
+            .expect("create Response");
+
+            let locals = pyo3::types::PyDict::new(py);
+            locals.set_item("resp", py_resp).expect("set resp");
+            py.run(
+                c"
+ba = bytearray(b'mutable-body')
+mv = memoryview(bytearray(b'writable-mv'))
+mixed_batch = [
+    resp,
+    (2, 201, b'ok'),
+    (3, 202, ba),
+    (4, 203, mv),
+]
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("build mixed batch");
+
+            let mixed_batch = locals.get_item("mixed_batch").unwrap().unwrap();
+            submit_batch_raw(py, &mixed_batch).expect("submit mixed batch");
+
+            py.run(
+                c"
+ba[:] = b'XXXXXXXXXXXX'
+mv[:] = b'YYYYYYYYYYY'
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("mutate writable buffers after submit");
+
+            let batch = delivered.lock().unwrap();
+            assert_eq!(batch.len(), 4);
+            assert_eq!(batch[0].request_id, 1);
+            assert_eq!(batch[0].status, 200);
+            assert_eq!(batch[0].body.as_ptr(), body_ptr);
+            assert_eq!(
+                batch[0].headers_raw.as_ref(),
+                encode_headers_compact(&[(b"x-a".to_vec(), b"1".to_vec())]).as_slice()
+            );
+            assert_eq!(batch[1].request_id, 2);
+            assert_eq!(batch[1].status, 201);
+            assert!(batch[1].headers_raw.is_empty());
+            assert_eq!(batch[1].body.as_ref(), b"ok");
+            assert_eq!(batch[2].request_id, 3);
+            assert_eq!(batch[2].body.as_ref(), b"mutable-body");
+            assert_eq!(batch[3].request_id, 4);
+            assert_eq!(batch[3].body.as_ref(), b"writable-mv");
+        });
+    }
+
+    #[test]
+    fn submit_batch_raw_shm_accepts_response_and_mixed_tuples() {
+        let pair = Arc::new(RingPair::create(RingPairConfig::default()).expect("create ring pair"));
+        let transport = Transport::new_shared_memory(Arc::clone(&pair));
+
+        pyo3::Python::attach(|py| {
+            let py_resp = Py::new(
+                py,
+                Response {
+                    status: 200,
+                    body: Bytes::from_static(b"shm-resp-body"),
+                    headers: vec![(b"x-a".to_vec(), b"1".to_vec())],
+                    request_id: 1,
+                },
+            )
+            .expect("create Response");
+            let empty_resp = Py::new(
+                py,
+                Response {
+                    status: 204,
+                    body: Bytes::new(),
+                    headers: Vec::new(),
+                    request_id: 2,
+                },
+            )
+            .expect("create empty Response");
+
+            let locals = pyo3::types::PyDict::new(py);
+            locals.set_item("resp", py_resp).expect("set resp");
+            locals
+                .set_item("empty_resp", empty_resp)
+                .expect("set empty_resp");
+            py.run(
+                c"mixed = [resp, empty_resp, (3, 201, b'tuple-ok')]",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("create mixed shm batch");
+
+            let mixed = locals.get_item("mixed").unwrap().unwrap();
+            submit_batch_raw_shm(py, &transport, &mixed).expect("submit mixed shm batch");
+
+            let mut received = Vec::new();
+            while let Some(resp) = pair
+                .response_rings
+                .try_recv_response()
+                .expect("drain shm responses")
+            {
+                received.push(resp);
+            }
+            assert_eq!(received.len(), 3);
+            assert_eq!(received[0].correlation_id, 1);
+            assert_eq!(received[0].status, 200);
+            assert_eq!(
+                received[0].headers_raw.as_ref(),
+                encode_headers_compact(&[(b"x-a".to_vec(), b"1".to_vec())]).as_slice()
+            );
+            assert_eq!(received[0].body.as_ref(), b"shm-resp-body");
+
+            assert_eq!(received[1].correlation_id, 2);
+            assert_eq!(received[1].status, 204);
+            assert!(received[1].headers_raw.is_empty());
+            assert!(received[1].body.is_empty());
+
+            assert_eq!(received[2].correlation_id, 3);
+            assert_eq!(received[2].status, 201);
+            assert!(received[2].headers_raw.is_empty());
+            assert_eq!(received[2].body.as_ref(), b"tuple-ok");
         });
     }
 }

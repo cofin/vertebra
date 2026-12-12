@@ -10,9 +10,10 @@ use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::OnceLockExt;
 use pyo3::types::{PyBytes, PyDict, PyString};
 
+use vertebra_core::router::normalize_request_path;
 use vertebra_core::transport::{
-    BatchSnapshot, TransportNode, encode_headers_compact, encode_path_params, encode_peer_addr,
-    iter_raw_headers,
+    BatchSnapshot, MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, TransportNode, encode_headers_compact,
+    encode_path_params, encode_peer_addr, iter_raw_headers, method_tag_from_str,
 };
 
 use crate::asgi::AsgiScope;
@@ -177,13 +178,21 @@ fn build_synthetic_snapshot_with_peer(
     let path_bytes = clean_path.as_bytes();
     let query_bytes = clean_query.as_bytes();
     let (peer_buf, peer_len) = encode_peer_addr(Some(addr));
+    let method_tag = method_tag_from_str(method);
+    let custom_method_bytes: &[u8] = if method_tag == METHOD_TAG_CUSTOM {
+        let raw = method.as_bytes();
+        &raw[..raw.len().min(MAX_CUSTOM_METHOD_LEN)]
+    } else {
+        b""
+    };
     let mut slab = Vec::with_capacity(
         path_bytes.len()
             + query_bytes.len()
             + headers_raw.len()
             + body.len()
             + path_params_raw.len()
-            + peer_len as usize,
+            + peer_len as usize
+            + custom_method_bytes.len(),
     );
 
     let path_offset = 0u32;
@@ -203,9 +212,10 @@ fn build_synthetic_snapshot_with_peer(
     slab.extend_from_slice(body);
     slab.extend_from_slice(path_params_raw);
     slab.extend_from_slice(&peer_buf[..peer_len as usize]);
+    slab.extend_from_slice(custom_method_bytes);
 
     let node = TransportNode {
-        method_tag: SyntheticRequest::method_tag(method),
+        method_tag,
         http_version_tag: SyntheticRequest::http_version_tag(http_version),
         request_flags,
         peer_addr_len: peer_len,
@@ -220,6 +230,8 @@ fn build_synthetic_snapshot_with_peer(
         headers_len,
         body_offset,
         body_len,
+        custom_method_len: custom_method_bytes.len() as u8,
+        _reserved: [0; 7],
     };
 
     Arc::new(BatchSnapshot::new(slab, vec![node]))
@@ -261,6 +273,13 @@ impl Request {
         if !matches!(http_version, "1.0" | "1.1" | "2" | "3") {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "unsupported http_version {http_version:?}; expected \"1.0\", \"1.1\", \"2\", or \"3\""
+            )));
+        }
+        if method_tag_from_str(method) == METHOD_TAG_CUSTOM && method.len() > MAX_CUSTOM_METHOD_LEN
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "custom HTTP method length {} exceeds maximum of {MAX_CUSTOM_METHOD_LEN} bytes",
+                method.len()
             )));
         }
         let request_id = request_id.unwrap_or_else(next_synthetic_request_id);
@@ -326,14 +345,14 @@ impl Request {
 
     #[getter]
     fn method<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
-        let name = self.batch.node(self.index).method_name();
+        let name = self.batch.method(self.index);
         intern_http_method(py, name)
     }
 
     #[getter]
     fn path<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
-        let path = self.batch.path(self.index);
-        PyString::new(py, path)
+        let path = normalize_request_path(self.batch.path(self.index));
+        PyString::new(py, path.as_ref())
     }
 
     #[getter]
@@ -676,7 +695,7 @@ impl Request {
         let n = self.batch.node(self.index);
         format!(
             "Request(method={:?}, path={:?}, handler_id={}, request_id={})",
-            n.method_name(),
+            self.batch.method(self.index),
             self.batch.path(self.index),
             n.handler_id,
             n.correlation_id,
@@ -934,5 +953,116 @@ except ValueError:
 
             py.run(script.as_c_str(), None, Some(&locals)).unwrap();
         });
+    }
+
+    #[test]
+    fn request_from_parts_custom_methods_and_path_normalization() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("Request", py.get_type::<Request>())
+                .unwrap();
+
+            let script = CString::new(
+                r#"
+req_custom = Request.from_parts("PROPFIND", "/dav/doc")
+assert req_custom.method == "PROPFIND"
+assert "PROPFIND" in repr(req_custom)
+
+req_custom_peer = Request.from_parts(
+    "PROPFIND",
+    "/dav/doc",
+    path_params={"item": "doc"},
+    client=("203.0.113.5", 54321),
+)
+assert req_custom_peer.method == "PROPFIND"
+assert req_custom_peer.client == ("203.0.113.5", 54321)
+assert req_custom_peer.path_params == {"item": "doc"}
+
+req_trace = Request.from_parts("TRACE", "/diag")
+assert req_trace.method == "TRACE"
+
+req_connect = Request.from_parts("CONNECT", "/tunnel")
+assert req_connect.method == "CONNECT"
+
+try:
+    Request.from_parts("X" * 65, "/dav")
+    raise AssertionError("expected ValueError for overlong custom method")
+except ValueError:
+    pass
+
+req_norm = Request.from_parts("GET", "/users//42/")
+assert req_norm.path == "/users/42"
+assert req_norm.raw_path == b"/users//42/"
+
+req_root = Request.from_parts("GET", "///")
+assert req_root.path == "/"
+assert req_root.raw_path == b"///"
+
+req_clean = Request.from_parts("GET", "/users/42")
+assert req_clean.path == "/users/42"
+assert req_clean.raw_path == b"/users/42"
+"#,
+            )
+            .unwrap();
+
+            py.run(script.as_c_str(), None, Some(&locals)).unwrap();
+        });
+    }
+
+    #[test]
+    fn build_synthetic_snapshot_with_peer_encodes_custom_method_and_standard_tags() {
+        let addr: std::net::SocketAddr = "203.0.113.5:54321".parse().unwrap();
+        let params = encode_path_params([("id", "42")]);
+        let custom = build_synthetic_snapshot_with_peer(
+            "PROPFIND",
+            "/dav/doc",
+            b"",
+            b"body",
+            1,
+            2,
+            "1.1",
+            0,
+            &params,
+            Some(addr),
+        );
+        let node = custom.node(0);
+        assert_eq!(node.method_tag, METHOD_TAG_CUSTOM);
+        assert_eq!(node.custom_method_len, 8);
+        assert_eq!(node._reserved, [0; 7]);
+        assert_eq!(custom.method(0), "PROPFIND");
+        assert_eq!(custom.peer_addr(0), Some(addr));
+
+        let trace = build_synthetic_snapshot_with_peer(
+            "TRACE",
+            "/diag",
+            b"",
+            b"",
+            2,
+            2,
+            "1.1",
+            0,
+            b"",
+            Some(addr),
+        );
+        assert_eq!(trace.node(0).method_tag, 7);
+        assert_eq!(trace.node(0).custom_method_len, 0);
+        assert_eq!(trace.method(0), "TRACE");
+
+        let connect = build_synthetic_snapshot_with_peer(
+            "CONNECT",
+            "/tunnel",
+            b"",
+            b"",
+            3,
+            2,
+            "1.1",
+            0,
+            b"",
+            Some(addr),
+        );
+        assert_eq!(connect.node(0).method_tag, 8);
+        assert_eq!(connect.node(0).custom_method_len, 0);
+        assert_eq!(connect.method(0), "CONNECT");
     }
 }

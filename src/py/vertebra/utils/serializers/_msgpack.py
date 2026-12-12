@@ -22,7 +22,7 @@ from vertebra.utils.serializers._schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Callable
+    from collections.abc import Buffer, Callable, Mapping
 
     from typing_extensions import TypeForm
 
@@ -30,6 +30,7 @@ __all__ = (
     "MsgPackSerializer",
     "decode_msgpack",
     "encode_msgpack_bytes",
+    "encode_msgpack_bytes_with_encoders",
     "encode_msgpack_into",
     "get_default_msgpack_serializer",
 )
@@ -171,6 +172,36 @@ class MsgPackSerializer:
         return decoder.decode(raw)
 
 
+class _MsgPackTypeEncodersHook:
+    """Hashable ``enc_hook`` callable dispatching custom MessagePack type encoders with MRO fallback."""
+
+    __slots__ = ("_key", "_map")
+
+    def __init__(self, type_encoders: Mapping[Any, Callable[[Any], Any]]) -> None:
+        key = tuple(type_encoders.items())
+        self._key: Final[tuple[tuple[Any, Callable[[Any], Any]], ...]] = key
+        self._map: Final[dict[Any, Callable[[Any], Any]]] = dict(key)
+
+    def __hash__(self) -> int:
+        return hash(self._key)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _MsgPackTypeEncodersHook):
+            return NotImplemented
+        return self._key == other._key
+
+    def __call__(self, value: Any) -> Any:
+        value_type = type(value)
+        encoder = self._map.get(value_type)
+        if encoder is not None:
+            return encoder(value)
+        for base in value_type.__mro__[1:]:
+            encoder = self._map.get(base)
+            if encoder is not None:
+                return encoder(value)
+        return _normalize_msgpack_enc_value(value)
+
+
 def get_default_msgpack_serializer() -> MsgPackSerializer:
     """Return the default msgspec-backed MessagePack serializer."""
     return MsgPackSerializer.default()
@@ -179,6 +210,17 @@ def get_default_msgpack_serializer() -> MsgPackSerializer:
 def encode_msgpack_bytes(value: Any) -> bytes:
     """Encode Python data directly into MessagePack bytes."""
     return get_default_msgpack_serializer().encode_bytes(value)
+
+
+def encode_msgpack_bytes_with_encoders(
+    data: Any,
+    type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
+) -> bytes:
+    """Encode Python data into MessagePack bytes using custom type encoders with default fallback."""
+    if not type_encoders:
+        return encode_msgpack_bytes(data)
+    hook = _MsgPackTypeEncodersHook(type_encoders)
+    return get_thread_msgpack_encoder(enc_hook=hook).encode(data)
 
 
 def encode_msgpack_into(value: Any, buffer: bytearray, offset: int = 0) -> None:

@@ -7,23 +7,23 @@ sub-application mounting, handler ID indexing, and startup/shutdown lifecycle ho
 from __future__ import annotations
 
 import contextlib
-import contextvars
 import functools
 import inspect
 import logging
 import os
 import threading
-import weakref
 from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 
+import vertebra._vertebra as _native_ext
 from vertebra._vertebra import Request, Response, discovery_publish
 from vertebra.framework._config import AppConfig, CrossOriginIsolationMode, CrossOriginIsolationPolicy
 from vertebra.framework._exceptions import (
     ExceptionHandler,
     NoRouteMatchFoundException,
+    NotFoundException,
     RouteNameCollisionError,
 )
 from vertebra.framework._plugins import (
@@ -89,21 +89,19 @@ if TYPE_CHECKING:
 
 __all__ = (
     "CrossOriginIsolationPolicy",
+    "FlattenedMountRoute",
     "HandlerInfo",
     "LifecycleHook",
+    "MountAncestor",
     "State",
     "Vertebra",
     "_make_handler_id",
-    "activate_unbound_discovery",
-    "building_mount_target",
-    "mark_mount_target",
 )
 
 logger = logging.getLogger(__name__)
-_INSTANCES: weakref.WeakSet[Vertebra] = weakref.WeakSet()
-_BUILDING_MOUNT_TARGET: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "_vertebra_building_mount_target", default=False
-)
+_RESERVED_HANDLER_ID_BASE: int = 0xFFFE_0000_0000_0000
+discovery_withdraw: Callable[[str, str], bool] = cast("Any", _native_ext).discovery_withdraw
+normalize_request_path: Callable[[str], str] = cast("Any", _native_ext).normalize_request_path
 
 
 class State(dict[str, Any]):
@@ -120,6 +118,94 @@ class HandlerInfo(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
     path: str
     handler_name: str
     sync_to_thread: bool = False
+
+
+class MountAncestor(msgspec.Struct, frozen=True):
+    """Mounted ``Vertebra`` ancestor along a flattened route's mount chain."""
+
+    app: Vertebra
+    relative_prefix: str
+
+
+class FlattenedMountRoute(msgspec.Struct, frozen=True):
+    """Mounted ``Vertebra`` route flattened into the root ingress routing table."""
+
+    handler_id: int
+    method: str
+    full_path: str
+    ancestors: tuple[MountAncestor, ...]
+    child_handler_id: int
+    child_handler: HandlerInfo
+    child_callable: Callable[..., Any]
+
+
+def _normalize_mount_prefix(prefix: str) -> str:
+    """Normalize and validate a mount prefix, permitting typed parameter segments.
+
+    Args:
+        prefix: Raw mount prefix such as ``"/api"`` or ``"/tenants/{tenant_id:int}"``.
+
+    Returns:
+        Empty string for root mounts or a leading-slash path without repeated or trailing slashes.
+
+    Raises:
+        ValueError: If any parameter segment contains unmatched braces, empty names, or empty types.
+    """
+    cleaned = prefix.strip()
+    if not cleaned:
+        return ""
+    if not cleaned.startswith("/"):
+        cleaned = f"/{cleaned}"
+    while "//" in cleaned:
+        cleaned = cleaned.replace("//", "/")
+    cleaned = cleaned.rstrip("/")
+    if not cleaned:
+        return ""
+    for segment in cleaned[1:].split("/"):
+        if "{" not in segment and "}" not in segment:
+            continue
+        if not (segment.startswith("{") and segment.endswith("}")):
+            msg = f"Invalid parameterized mount prefix segment {segment!r} in {prefix!r}"
+            raise ValueError(msg)
+        inner = segment[1:-1]
+        if "{" in inner or "}" in inner:
+            msg = f"Nested braces are not allowed in mount prefix segment {segment!r} in {prefix!r}"
+            raise ValueError(msg)
+        inner = inner.strip()
+        if not inner:
+            msg = f"Empty parameter segment in mount prefix {prefix!r}"
+            raise ValueError(msg)
+        if ":" in inner:
+            name, param_type = inner.split(":", 1)
+            if not name.strip() or not param_type.strip():
+                msg = f"Invalid parameter expression {segment!r} in mount prefix {prefix!r}"
+                raise ValueError(msg)
+    return cleaned
+
+
+def _join_mount_prefix(parent_prefix: str, relative_prefix: str) -> str:
+    """Join two normalized mount prefixes without duplicate or trailing slashes."""
+    if not parent_prefix:
+        return relative_prefix
+    if not relative_prefix:
+        return parent_prefix
+    joined = f"{parent_prefix}{relative_prefix}"
+    while "//" in joined:
+        joined = joined.replace("//", "/")
+    return joined.rstrip("/")
+
+
+def _join_route_path(prefix: str, route_path: str) -> str:
+    """Join a normalized mount prefix with a child route path."""
+    if not prefix:
+        joined = route_path
+    elif route_path == "/":
+        joined = prefix
+    else:
+        joined = f"{prefix}{route_path}"
+    while "//" in joined:
+        joined = joined.replace("//", "/")
+    return joined or "/"
 
 
 class Vertebra:
@@ -151,7 +237,6 @@ class Vertebra:
         "_handlers",
         "_middleware",
         "_mount_paths",
-        "_mount_target",
         "_mounts",
         "_openapi_builder",
         "_openapi_config",
@@ -176,7 +261,6 @@ class Vertebra:
         "_websocket_handlers",
         "_websocket_routes",
         "_welcome_route_active",
-        "_worker_discovery_paths",
     )
 
     def __init__(
@@ -295,10 +379,7 @@ class Vertebra:
         self._discovery_documents: dict[str, DiscoveryDocument] = {}
         self._discovery_lock = threading.Lock()
         self._discovery_revision = 0
-        self._worker_discovery_paths: set[str] = set()
         self._mount_paths: tuple[tuple[str, tuple[Vertebra, ...]], ...] = ()
-        self._mount_target = _BUILDING_MOUNT_TARGET.get()
-        _INSTANCES.add(self)
         self._openapi_config: Any = app_config.openapi_config
         self._openapi_builder: Any = None
         self._dependencies: dict[DependencyKey, Provider] = coerce_dependencies(app_config.dependencies)
@@ -531,6 +612,105 @@ class Vertebra:
         """All mounted sub-applications as (prefix, app, protocol) tuples."""
         return tuple(self._mounts)
 
+    def ingress_route_table(
+        self,
+    ) -> tuple[list[tuple[str, str, int]], list[tuple[str, int]], dict[int, FlattenedMountRoute]]:
+        """Build flattened ingress routes, fallback mounts, and flattened route metadata.
+
+        Eagerly mounted ``Vertebra`` sub-applications (including nested hierarchies) are flattened
+        into ``routes`` with sequential handler IDs strictly below the reserved handler ID range.
+        Fallback mount entries are retained whenever a mounted app or any descendant requires
+        unmatched-path dispatch (custom 404 handlers, static mounts, discovery documents,
+        WebSocket routes, or non-``Vertebra`` / lazy nested mounts).
+
+        Returns:
+            Tuple of ``(routes, mounts, flattened)`` where ``routes`` holds
+            ``(method, path, handler_id)`` entries, ``mounts`` holds ``(prefix, mount_idx)``
+            fallback entries, and ``flattened`` maps flattened handler IDs to
+            ``FlattenedMountRoute`` records.
+
+        Raises:
+            ValueError: If a cyclic ``Vertebra`` mount graph is detected or the flattened handler
+                ID space is exhausted.
+        """
+        routes: list[tuple[str, str, int]] = [
+            (info.method, info.path, handler_id) for handler_id, info in self._handler_index.items()
+        ]
+        used_ids: set[int] = {handler_id for _, _, handler_id in routes}
+        next_id = 1
+        mounts: list[tuple[str, int]] = []
+        flattened: dict[int, FlattenedMountRoute] = {}
+
+        def _allocate_flat_id() -> int:
+            nonlocal next_id
+            while next_id in used_ids:
+                next_id += 1
+            if next_id >= _RESERVED_HANDLER_ID_BASE:
+                msg = "Flattened handler ID space exhausted below reserved handler ID range"
+                raise ValueError(msg)
+            flat_id = next_id
+            used_ids.add(flat_id)
+            next_id += 1
+            return flat_id
+
+        def _flatten_vertebra(
+            child_app: Vertebra,
+            joined_prefix: str,
+            ancestors: tuple[MountAncestor, ...],
+            seen_app_ids: set[int],
+        ) -> bool:
+            child_id = id(child_app)
+            if child_id in seen_app_ids:
+                msg = "cyclic Vertebra mount detected"
+                raise ValueError(msg)
+            next_seen = seen_app_ids | {child_id}
+
+            needs_fallback = (
+                404 in child_app._exception_handlers
+                or NotFoundException in child_app._exception_handlers
+                or bool(child_app._static_mounts)
+                or bool(child_app._discovery_documents)
+                or bool(child_app._websocket_routes)
+            )
+
+            for child_hid, info in child_app._handler_index.items():
+                full_path = _join_route_path(joined_prefix, info.path)
+                flat_id = _allocate_flat_id()
+                routes.append((info.method, full_path, flat_id))
+                flattened[flat_id] = FlattenedMountRoute(
+                    handler_id=flat_id,
+                    method=info.method,
+                    full_path=full_path,
+                    ancestors=ancestors,
+                    child_handler_id=child_hid,
+                    child_handler=info,
+                    child_callable=child_app._handlers[child_hid],
+                )
+
+            for nested_prefix, nested_target, _nested_protocol in child_app._mounts:
+                if isinstance(nested_target, Vertebra):
+                    norm_nested = _normalize_mount_prefix(nested_prefix)
+                    nested_joined = _join_mount_prefix(joined_prefix, norm_nested)
+                    nested_ancestors = (*ancestors, MountAncestor(app=nested_target, relative_prefix=norm_nested))
+                    if _flatten_vertebra(nested_target, nested_joined, nested_ancestors, next_seen):
+                        needs_fallback = True
+                else:
+                    needs_fallback = True
+
+            return needs_fallback
+
+        root_seen = {id(self)}
+        for mount_idx, (prefix, target, _protocol) in enumerate(self._mounts):
+            if isinstance(target, Vertebra):
+                norm_prefix = _normalize_mount_prefix(prefix)
+                ancestors = (MountAncestor(app=target, relative_prefix=norm_prefix),)
+                if _flatten_vertebra(target, norm_prefix, ancestors, root_seen):
+                    mounts.append((prefix, mount_idx))
+            else:
+                mounts.append((prefix, mount_idx))
+
+        return routes, mounts, flattened
+
     @property
     def static_mounts(self) -> tuple[StaticMountOffloadSpec, ...]:
         """All configured static file mounts emitted to Rust offload."""
@@ -599,10 +779,9 @@ class Vertebra:
     def publish_discovery_document(self, document: DiscoveryDocument) -> bool:
         """Store a discovery document and hand it to the ingress under every path the app is served at.
 
-        A later document at the same path replaces the earlier one. Until the worker activates the
-        app at its mount paths the document stays local. Mounts register their own Python route for
-        the path, which answers whenever the ingress does not hold the document. A path where an
-        enclosing app already holds a document keeps that document.
+        A later document at the same normalized path replaces the earlier one. Until the worker
+        activates the app at its mount paths the document stays local. A path where an enclosing
+        app already holds a document keeps that document.
 
         Args:
             document: The document to publish.
@@ -614,18 +793,49 @@ class Vertebra:
         Raises:
             ValueError: The document path joined with a mount path exceeds the ingress limit.
         """
+        normalized_path = normalize_request_path(document.path)
         with self._discovery_lock:
-            self._discovery_documents[document.path] = document
+            self._discovery_documents[normalized_path] = document
             self._discovery_revision += 1
             mount_paths = self._mount_paths
         held = {
             mount_path: self._send_discovery_document(document, mount_path)
             for mount_path, ancestors in mount_paths
-            if not self._is_shadowed(f"{mount_path}{document.path}", ancestors)
+            if not self._is_shadowed(f"{mount_path}{normalized_path}", ancestors)
         }
-        if "" in held:
-            self._track_root_document(document.path, held=held[""])
         return bool(held) and all(held.values())
+
+    def withdraw_discovery_document(self, path: str, *, keep_worker_fallback: bool = True) -> bool:
+        """Withdraw a discovery document from the ingress cache.
+
+        Args:
+            path: Absolute document path to withdraw.
+            keep_worker_fallback: When ``True`` (default), keep the document in
+                ``self._discovery_documents`` so worker ``DISCOVERY_HANDLER_ID`` fallback still
+                serves it dynamically. When ``False``, also remove it locally.
+
+        Returns:
+            ``True`` when the document existed locally or the withdrawal reached the ingress.
+
+        Raises:
+            ValueError: If ``path`` is not a valid discovery path.
+        """
+        normalized_path = normalize_request_path(path)
+        with self._discovery_lock:
+            existed = normalized_path in self._discovery_documents
+            if not keep_worker_fallback and existed:
+                del self._discovery_documents[normalized_path]
+                self._discovery_revision += 1
+            mount_paths = self._mount_paths
+        if mount_paths:
+            withdrawn = any(
+                discovery_withdraw(f"{mount_path}{normalized_path}", "")
+                for mount_path, ancestors in mount_paths
+                if not self._is_shadowed(f"{mount_path}{normalized_path}", ancestors)
+            )
+        else:
+            withdrawn = discovery_withdraw(normalized_path, "")
+        return existed or withdrawn
 
     def extend_dependencies(self, dependencies: DependencyInput) -> DIRegistry:
         """Merge additional dependencies into the application's frozen DIRegistry after init."""
@@ -1310,7 +1520,7 @@ class Vertebra:
             lazy: When ``True`` (default) and ``sub_app`` is an import string, defer
                 importing until worker startup. When ``False``, resolve immediately.
         """
-        norm_prefix = normalize_prefix(prefix)
+        norm_prefix = _normalize_mount_prefix(prefix)
         resolved_sub_app = sub_app
         if isinstance(sub_app, str):
             mounts_mod = import_module("vertebra.server._mounts")
@@ -1646,38 +1856,28 @@ class Vertebra:
         Args:
             mount_path: Joined prefix the app is served at, ``""`` for the root.
             ancestors: Enclosing ``Vertebra`` apps, outermost first, whose documents take precedence.
-            preloaded: The ingress already holds the stored documents at the root, as a shared-memory
-                server reads the root app's documents when it starts.
+            preloaded: Unused compatibility flag retained for callers.
         """
+        _ = preloaded
         with self._discovery_lock:
             if any(path == mount_path for path, _ancestors in self._mount_paths):
                 return
             self._mount_paths = (*self._mount_paths, (mount_path, ancestors))
-            documents = tuple(self._discovery_documents.values())
-        for document in documents:
-            if self._is_shadowed(f"{mount_path}{document.path}", ancestors):
+            documents = tuple(self._discovery_documents.items())
+        for doc_path, document in documents:
+            if self._is_shadowed(f"{mount_path}{doc_path}", ancestors):
                 continue
             try:
-                held = self._send_discovery_document(document, mount_path)
+                self._send_discovery_document(document, mount_path)
             except ValueError as exc:
-                held = False
-                logger.warning("Skipped discovery document %s%s of %r: %s", mount_path, document.path, self, exc)
-            if not mount_path:
-                self._track_root_document(document.path, held=held or preloaded)
-
-    def _track_root_document(self, path: str, *, held: bool) -> None:
-        """Record whether the ingress holds this app's document at root ``path`` or the worker must answer it."""
-        with self._discovery_lock:
-            if held:
-                self._worker_discovery_paths.discard(path)
-            else:
-                self._worker_discovery_paths.add(path)
+                logger.warning("Skipped discovery document %s%s of %r: %s", mount_path, doc_path, self, exc)
 
     @staticmethod
     def _send_discovery_document(document: DiscoveryDocument, mount_path: str) -> bool:
-        """Hand ``document`` to the ingress at ``mount_path`` joined with its path."""
+        """Hand ``document`` to the ingress at ``mount_path`` joined with its normalized path."""
+        doc_path = normalize_request_path(document.path)
         return discovery_publish(
-            f"{mount_path}{document.path}",
+            f"{mount_path}{doc_path}",
             document.body,
             document.content_type,
             document.etag,
@@ -1910,47 +2110,6 @@ class Vertebra:
             return handler_fn(*args, **kwargs)
 
         return _sync_wrapper
-
-
-@contextlib.contextmanager
-def building_mount_target() -> Generator[None]:
-    """Mark every ``Vertebra`` app constructed in this context on this thread as a mount target.
-
-    Wrap the import or factory call that produces a mount target. ``activate_unbound_discovery``
-    never activates a mount target at its own paths, so an app one worker thread is still
-    resolving cannot be published at its bare paths by another worker thread's unbound pass.
-    The mark follows the current context, so an app built on another thread, such as one a
-    factory builds on a thread pool, is covered only once ``mark_mount_target`` marks it as the
-    resolved target.
-    """
-    token = _BUILDING_MOUNT_TARGET.set(True)
-    try:
-        yield
-    finally:
-        _BUILDING_MOUNT_TARGET.reset(token)
-
-
-def mark_mount_target(target: object) -> None:
-    """Mark ``target`` as a mount target when it is a ``Vertebra`` app.
-
-    Args:
-        target: A resolved mount target of any interface.
-    """
-    if isinstance(target, Vertebra):
-        target._mount_target = True
-
-
-def activate_unbound_discovery() -> None:
-    """Activate every live ``Vertebra`` app that no mount activated and no mount target resolution built.
-
-    Apps the worker never mounts, such as one built in the app module for other code to serve,
-    keep publishing their discovery documents at the paths they declare. Apps built inside
-    ``building_mount_target``, including any built while a lazily mounted module imports, publish
-    only under the mount paths their worker activates.
-    """
-    for app in tuple(_INSTANCES):
-        if not app._mount_paths and not app._mount_target:
-            app._activate_discovery("")
 
 
 class _RouteLayers(msgspec.Struct, frozen=True):

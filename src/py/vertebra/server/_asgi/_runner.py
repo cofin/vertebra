@@ -22,12 +22,6 @@ from vertebra._vertebra import (
     Response as _NativeResponse,
 )
 from vertebra._vertebra import (
-    submit_raw_response as _native_submit_raw_response,
-)
-from vertebra._vertebra import (
-    submit_response as _native_submit_response,
-)
-from vertebra._vertebra import (
     submit_stream_frame as _native_submit_stream_frame,
 )
 from vertebra.server._asgi._queues import (
@@ -46,6 +40,7 @@ from vertebra.server._asgi._queues import (
 from vertebra.server._fastpath import PayloadTooLargeError, attach_framework_fastpath
 from vertebra.server._fastpath_core import get_attached_fastpath
 from vertebra.server._loops import EventLoopPool
+from vertebra.server._responses import submit_response as _native_submit_response
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
@@ -300,6 +295,7 @@ class AsgiRunner:
         "_on_chunk",
         "_owned_pool",
         "_owns_loop",
+        "_param_mount_segments",
     )
 
     def __init__(
@@ -312,6 +308,11 @@ class AsgiRunner:
         on_chunk: ChunkCallback | None = None,
     ) -> None:
         self._mount_prefix = mount_prefix.rstrip("/")
+        self._param_mount_segments: tuple[str, ...] | None = (
+            tuple(segment for segment in self._mount_prefix.split("/") if segment)
+            if ("{" in self._mount_prefix or "/:" in self._mount_prefix)
+            else None
+        )
         self._app = app
         wrapped_app = (
             attach_framework_fastpath(app, mount_prefix=self._mount_prefix, protocol="asgi")
@@ -459,7 +460,7 @@ class AsgiRunner:
 
     def spawn_batch(self, requests: RequestBatch | Iterable[Request]) -> list[Any]:
         """Drive a batch of ASGI requests via Rust drive_asgi_batch or chunk-callback tasks."""
-        if self._on_chunk is None:
+        if self._on_chunk is None and self._param_mount_segments is None:
             if isinstance(requests, RequestBatch):
                 if len(requests) == 0:
                     return []
@@ -554,9 +555,24 @@ class AsgiRunner:
             self._owned_pool = None
             self._loop = None
 
+    def _resolve_root_path(self, request: Request) -> str | None:
+        """Return the concrete ``root_path`` for ``request``, expanding parameterized mount prefixes."""
+        if not self._mount_prefix:
+            return None
+        if self._param_mount_segments is None:
+            return self._mount_prefix
+        path_segments = [segment for segment in request.path.split("/") if segment]
+        prefix_count = len(self._param_mount_segments)
+        if len(path_segments) < prefix_count:
+            return self._mount_prefix
+        for tmpl, actual in zip(self._param_mount_segments, path_segments, strict=False):
+            if not (tmpl.startswith("{") and tmpl.endswith("}")) and not tmpl.startswith(":") and tmpl != actual:
+                return self._mount_prefix
+        return "/" + "/".join(path_segments[:prefix_count])
+
     def _build_scope(self, request: Request) -> AsgiScope:
         """Build a native ``AsgiScope`` from ``request`` and apply lifespan state."""
-        scope = request.asgi_scope(self._mount_prefix or None)
+        scope = request.asgi_scope(self._resolve_root_path(request))
         if self._lifespan_state:
             scope["state"] = self._lifespan_state.copy()
         return scope
@@ -594,15 +610,14 @@ class AsgiRunner:
             return request.body or b""
 
     def _emit_trailers(self, resp: AsgiResponse, request_id: int) -> None:
-        """Submit trailing HTTP headers via ``submit_raw_response``."""
+        """Submit trailing HTTP headers via ``submit_stream_frame``."""
         req_id = resp.request_id or request_id
-        trailer_pairs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in resp.trailers]
-        _native_submit_raw_response(
+        _native_submit_stream_frame(
             req_id,
             resp.status,
-            trailer_pairs,
+            STREAM_FLAG_STREAMING | STREAM_FLAG_TRAILERS | STREAM_FLAG_FINAL,
+            resp.trailers,
             b"",
-            FLAG_TRAILERS | FLAG_FINAL,
         )
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:

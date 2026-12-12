@@ -777,3 +777,23 @@ def test_wsgi_environ_single_pass_materialization_shadowing_and_non_canonical_ex
     assert copied["custom.extra"] == "extra-val"
     assert "HTTP_X_TRACE" not in copied
     assert "REMOTE_PORT" not in copied
+
+
+@pytest.mark.parametrize("method", ["PROPFIND", "PURGE", "TRACE"])
+def test_wsgi_custom_method_round_trip(method: str) -> None:
+    """Custom HTTP methods round-trip through WsgiEnviron and WsgiAdapter."""
+    seen: list[str] = []
+
+    def echo_method_app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
+        seen.append(environ["REQUEST_METHOD"])
+        start_response("207 Multi-Status", [("Content-Type", "text/plain")])
+        return [environ["REQUEST_METHOD"].encode("ascii")]
+
+    env = WsgiEnviron.from_parts(method=method, path="/dav/root")
+    assert env["REQUEST_METHOD"] == method
+
+    adapter = WsgiAdapter(echo_method_app)
+    resp = adapter.handle_request(Request.from_parts(method, "/dav/root", request_id=77))
+    assert resp.status == 207
+    assert bytes(resp.body) == method.encode("ascii")
+    assert seen == [method]

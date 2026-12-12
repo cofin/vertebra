@@ -24,7 +24,12 @@ from vertebra.server._discovery import DiscoveryDocument
 
 def describe(name):
     def handler(request: Request) -> dict[str, object]:
-        return {"route": name, "path": request.path, "params": dict(request.path_params)}
+        return {
+            "route": name,
+            "path": request.path,
+            "raw_path": request.raw_path.decode("latin-1"),
+            "params": dict(request.path_params),
+        }
 
     return handler
 
@@ -207,7 +212,12 @@ def test_trailing_slashes_route_like_the_test_client_and_litestar(
         if (method, target) in shared:
             assert (status, _route_name(body) if status < 400 else None) == shared[method, target], label
 
-    assert json.loads(served["GET", "/users//"][2]) == {"route": "users", "path": "/users//", "params": {}}
+    assert json.loads(served["GET", "/users//"][2]) == {
+        "route": "users",
+        "path": "/users",
+        "raw_path": "/users//",
+        "params": {},
+    }
     assert json.loads(served["GET", "/files/a/b/"][2])["params"] == {"rest": "a/b"}
     assert _route_name(served["GET", "/strict//"][2]) == "strict-slash"
     assert served["GET", "/.well-known/doc/"][2] == b'{"doc":true}'

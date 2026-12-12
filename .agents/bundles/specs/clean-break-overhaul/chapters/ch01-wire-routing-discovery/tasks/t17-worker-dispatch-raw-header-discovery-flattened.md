@@ -6,7 +6,7 @@ title: "Replace _with_route_content_type async wrapper, compile flattened mount 
 description: "Replace the _with_route_content_type async wrapper closure in _handler_spec.py with pure ResponseContentType metadata attachment, remove the base_is_async guard in _wrap_route_middleware_spec, forward spec.content_type.raw_header and spec.content_type to drive_native_batch and _await_async_item from both _dispatch.py and worker.py::_process_native_batch (#354), compile flattened Vertebra mount specs with full ancestor built-in/user middleware and Request prefix stripping, remove requests_discovery_document from _dispatch.py (#347, #348), migrate submit imports, and drop VERTEBRA_SLOT_SIZE/VERTEBRA_SLOTS/VERTEBRA_BATCH_SIZE."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -66,6 +66,8 @@ tags:
   - flattened-mounts
   - discovery
   - python
+completed_at: 2026-12-12T23:17:31Z
+blocked_reason: null
 ---
 
 # Task ch01:t17 — Replace _with_route_content_type async wrapper, compile flattened mount specs with ancestor built-ins, wire raw_header/ResponseContentType in _dispatch.py and worker.py, and drop dead sizing env vars
@@ -220,3 +222,6 @@ uv run --no-sync pytest src/py/tests/integration/server/test_server_nested_verte
 ## Notes & Discoveries
 
 - Remember that `test_worker.py`, `test_worker_exceptions.py`, and `test_dispatch_exceptions_and_guards.py` monkeypatch `worker.submit_response`, `worker.submit_response_raw`, `_dispatch.submit_response`, and `_dispatch.submit_response_raw`; importing those delegates from `vertebra.server._responses` keeps every monkeypatch intact.
+- Installed `litestar==2.25.0` returns `application/json` for `Literal["a", "b"]`, whereas `_attach_route_content_type` aligns with Litestar v3 `#5198` / `#5343` (inferring `text/plain; charset=utf-8` for all-`str`/`bytes` `Literal` and unwrapping PEP 695 `TypeAliasType`). `Literal["a", "b"]` was moved out of the Litestar 2.x parity case list into dedicated `test_literal_and_type_alias_content_type` coverage in `src/py/tests/unit/framework/test_response_content_type.py`.
+- Until `ch01:t19` updates `src/py/vertebra/_vertebra.pyi`, `_dispatch.py` and `worker.py` bind `DISCOVERY_HANDLER_ID` / `normalize_request_path` via `cast("Any", _native_ext)` and cast 6-tuple `drive_native_batch` lists so mypy and pyright stay clean.
+- Upstream `ch01:t16` caveat observed during verification: `test_server_nested_vertebra.py::test_nested_vertebra_http[embedded]`, `test_nested_vertebra_http[shm]`, and `test_mount_shadows_parent_catch_all_at_its_prefix` all pass (HTTP/1.1 + HTTP/2 when loopback proxy env vars are unset), while `test_mount_and_parent_routes_share_a_prefix` fails at `vertebra-server` startup with `Error: Conflict { with: "/{slug}" }` because `Vertebra.ingress_route_table()` (`src/py/vertebra/framework/_app.py`, owned by `ch01:t16`) flattens overlapping child routes (`GET /admin` and root-mounted `GET /{rest:path}`) alongside parent `GET /admin` and `GET /{slug}`. Recorded in `.agents/bundles/knowledge/domains/server/server-runtime-limitations.md`.

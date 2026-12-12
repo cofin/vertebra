@@ -4,7 +4,7 @@ import inspect
 import logging
 import threading
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any
 
@@ -291,9 +291,9 @@ def test_native_batch_keeps_flat_invoker_and_maps_bare_async_http_exception(
     assert flat.__qualname__ == missing.__qualname__
     flat.close()
 
-    driven: list[tuple[int, Any, int, Request]] = []
+    driven: list[tuple[Any, ...]] = []
 
-    def fake_drive_native_batch(items: list[tuple[int, Any, int, Request]], *, loop_obj: Any = None) -> int:
+    def fake_drive_native_batch(items: Sequence[tuple[Any, ...]], *, loop_obj: Any = None) -> int:
         del loop_obj
         driven.extend(items)
         return len(items)
@@ -305,11 +305,12 @@ def test_native_batch_keeps_flat_invoker_and_maps_bare_async_http_exception(
     plan = BatchDispatchPlan(async_native=[(0, req, spec)])
     dispatch_batch(plan, [], None)
     assert len(driven) == 1
-    req_id, coro, status_code, driven_req = driven[0]
+    req_id, coro, status_code, driven_req, *rest = driven[0]
     assert req_id == 41
     assert status_code == 200
     assert driven_req is req
     assert coro.__qualname__ == missing.__qualname__
+    assert rest[0] == b"\x0ccontent-type\x10\x00application/json"
     coro.close()
 
     monkeypatch.undo()

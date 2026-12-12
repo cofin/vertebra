@@ -5,23 +5,23 @@ import contextvars
 import dataclasses
 import functools
 import inspect
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
-from collections.abc import Set as AbstractSet
+import types
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, TypeAliasType, Union, cast, get_args, get_origin, get_type_hints
 
 import msgspec
 from msgspec.inspect import is_struct
 
+import vertebra._vertebra as _native_ext
 from vertebra._vertebra import (
     Request,
     RequestBatch,
     Response,
     drive_native_batch,
     submit_batch_raw,
-    submit_response,
-    submit_response_raw,
 )
+from vertebra.framework._app import FlattenedMountRoute, MountAncestor, State, Vertebra
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
 from vertebra.server._discovery import DiscoveryDocument, find_document
@@ -34,11 +34,16 @@ from vertebra.server._exception_policy import (
 from vertebra.server._handler_spec import (
     HandlerSpec,
     _coerce_middleware_response,
+    _is_server_exception,
     _resolve_async_storage_for_middleware,
+    _resolve_bound_route,
+    compile_handler_spec,
 )
 from vertebra.server._responses import (
+    _DEFAULT_CONTENT_TYPE,
     _DEFAULT_EXCEPTION_CONTEXT,
     _DIRECT_SUBMIT_TYPES,
+    ResponseContentType,
     _apply_background_overrides,
     _apply_content_type,
     _AsyncErrorStub,
@@ -60,8 +65,10 @@ from vertebra.server._responses import (
     _submit_with_before_send,
     get_worker_executor,
     shutdown_worker_executor,
+    submit_response,
+    submit_response_raw,
 )
-from vertebra.server._route_matcher import _DISCOVERY_METHODS
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
@@ -74,13 +81,19 @@ __all__ = (
     "_discovery_response",
     "_run_worker_middleware_request",
     "_try_submit_native_special_return",
+    "compile_flattened_mount_spec",
     "dispatch_batch",
     "get_worker_executor",
     "partition_batch",
-    "requests_discovery_document",
     "shutdown_worker_executor",
+    "strip_mount_prefix",
 )
 
+DISCOVERY_HANDLER_ID: int = int(cast("Any", _native_ext).DISCOVERY_HANDLER_ID)
+normalize_request_path: Callable[[str], str] = cast("Any", _native_ext).normalize_request_path
+_DISCOVERY_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
+_REBIND_PARAM_NAMES: frozenset[str] = frozenset({"request", "app", "state"})
+_REBIND_ANNOTATION_TYPES: tuple[type, ...] = (Request, Vertebra, State)
 _MOUNT_HANDLER_MASK = 0xFFFF_0000_0000_0000
 _MOUNT_INDEX_MASK = 0xFFFF
 _ZPAGES_HANDLER_ID: int = 0xFFFE_0000_0000_0001
@@ -109,28 +122,6 @@ class BatchDispatchPlan(msgspec.Struct, frozen=True):
     """Requests with no matching route or mount `(batch_index, request)`."""
 
 
-def requests_discovery_document(
-    batch: Iterable[Request], discovery_documents: Mapping[str, DiscoveryDocument], paths: AbstractSet[str]
-) -> bool:
-    """Return whether any request in ``batch`` asks for a root discovery document whose path is in ``paths``.
-
-    ``GET`` and ``HEAD`` ask for any document at their path. ``OPTIONS`` asks only for a document
-    with preflight headers, as in the ingress, so other preflights reach CORS and routing.
-
-    Args:
-        batch: Requests the ingress delivered.
-        discovery_documents: The root app's live discovery documents keyed by path.
-        paths: Root document paths the worker answers because the ingress may not hold them.
-
-    Returns:
-        ``True`` when at least one request in ``batch`` is answered by a document, else ``False``.
-    """
-    return any(
-        (document := _requested_document(request, discovery_documents)) is not None and document.path in paths
-        for request in batch
-    )
-
-
 def _requested_document(
     request: Request, discovery_documents: Mapping[str, DiscoveryDocument]
 ) -> DiscoveryDocument | None:
@@ -138,7 +129,7 @@ def _requested_document(
     method = request.method
     if method not in _DISCOVERY_METHODS:
         return None
-    document = find_document(discovery_documents, request.path)
+    document = find_document(discovery_documents, normalize_request_path(request.path))
     if document is None or (method == "OPTIONS" and not document.preflight_headers):
         return None
     return document
@@ -153,11 +144,12 @@ def partition_batch(
 ) -> BatchDispatchPlan:
     """Classify each request in a batch into sync, threaded sync, async, discovery, mount, or unmatched groups.
 
-    A ``GET`` or ``HEAD`` request that matches no root handler goes to the discovery group when the
-    root app holds a document at its path, ahead of any mount, so the root keeps precedence over a
-    mounted app publishing the same path. ``OPTIONS`` goes there only when that document has
-    preflight headers, as in the ingress. Requests matching a root handler never consult the
-    documents.
+    Requests stamped with ``DISCOVERY_HANDLER_ID`` consult ``discovery_documents`` using the
+    normalized path and fall into ``unmatched`` when absent. A ``GET`` or ``HEAD`` request that
+    matches no root handler goes to the discovery group when the root app holds a document at its
+    path, ahead of any mount, so the root keeps precedence over a mounted app publishing the same
+    path. ``OPTIONS`` goes there only when that document has preflight headers, as in the ingress.
+    Requests matching a root handler never consult the documents.
 
     Args:
         batch: Requests the ingress delivered.
@@ -180,6 +172,14 @@ def partition_batch(
 
     for idx, request in enumerate(batch):
         hid = request.handler_id
+        if hid == DISCOVERY_HANDLER_ID:
+            document = _requested_document(request, discovery_documents) if discovery_documents else None
+            if document is not None:
+                discovery.append((idx, request, document))
+            else:
+                unmatched.append((idx, request))
+            continue
+
         spec = get_handler(hid)
         if spec is not None:
             if spec.is_async:
@@ -424,7 +424,9 @@ def dispatch_batch(
                 if not use_default_native:
                     msg = "dispatch_batch requires an EventLoopPool scheduler for async handlers or RSGI mounts"
                     raise RuntimeError(msg)
-        native_items: list[tuple[int, Any, int, Request]] = []
+        native_items: list[
+            tuple[int, Any, int, Request] | tuple[int, Any, int, Request, bytes | None, ResponseContentType]
+        ] = []
         async_coros: list[Coroutine[Any, Any, None]] = []
         for _idx, request, spec in partitioned.async_native:
             req_id = request.request_id
@@ -442,7 +444,7 @@ def dispatch_batch(
             has_custom_pipeline = effective_ctx.has_custom_pipeline
             use_default_native = native_eligible and not has_custom_pipeline and not effective_ctx.type_encoders
             if use_default_native:
-                native_items.append((req_id, coro, spec.status_code, request))
+                native_items.append(_make_native_async_item(req_id, coro, spec.status_code, request, spec.content_type))
                 continue
             if has_custom_pipeline:
                 async_coros.append(
@@ -454,6 +456,7 @@ def dispatch_batch(
                         active_submit_raw,
                         spec.status_code,
                         exception_context=effective_ctx,
+                        content_type=spec.content_type,
                     )
                 )
             elif spec.error_method is not None and spec.error_path is not None:
@@ -468,6 +471,7 @@ def dispatch_batch(
                         exception_context=effective_ctx,
                         err_method=spec.error_method,
                         err_path=spec.error_path,
+                        content_type=spec.content_type,
                     )
                 )
             else:
@@ -480,6 +484,7 @@ def dispatch_batch(
                         active_submit_raw,
                         spec.status_code,
                         exception_context=effective_ctx,
+                        content_type=spec.content_type,
                     )
                 )
         if native_items:
@@ -487,7 +492,7 @@ def dispatch_batch(
                 submit_batch_raw(raw_batch)
                 raw_batch.clear()
             drive_native_batch(
-                native_items,
+                cast("Any", native_items),
                 loop_obj=scheduler.primary_loop if scheduler is not None else None,
             )
         if async_coros:
@@ -579,6 +584,20 @@ def dispatch_batch(
 
     if raw_batch:
         submit_batch_raw(raw_batch)
+
+
+def _make_native_async_item(
+    req_id: int,
+    coro: Any,
+    status_code: int,
+    request: Request,
+    content_type: ResponseContentType,
+) -> tuple[int, Any, int, Request] | tuple[int, Any, int, Request, bytes | None, ResponseContentType]:
+    """Build the compact 4-tuple or content-typed 6-tuple handed to ``drive_native_batch``."""
+    raw_header = content_type.raw_header
+    if raw_header is not None or content_type.encode is not None:
+        return (req_id, coro, status_code, request, raw_header, content_type)
+    return (req_id, coro, status_code, request)
 
 
 def _dispatch_discovery_items(
@@ -915,3 +934,243 @@ def _build_middleware_batch_coros(
         contexts_premerged=contexts_premerged,
     )
     return [_run_worker_middleware_request(pipeline, request, dispatch_ctx, active_submit) for request in requests]
+
+
+def strip_mount_prefix(
+    request: Request,
+    prefix: str,
+    child_app: Vertebra,
+    *,
+    handler_id: int | None = None,
+    prior_root_path: str = "",
+) -> tuple[Request, str]:
+    """Strip a mounted ``Vertebra`` prefix from ``request`` and rebind it to ``child_app``.
+
+    Segments are counted from ``prefix`` so parameterized prefixes such as
+    ``"/tenants/{tenant_id:int}"`` strip concrete path segments like ``"/tenants/42"`` while
+    recording the cumulative concrete prefix in ``child.state["root_path"]``.
+
+    Args:
+        request: Incoming request carrying the outer path.
+        prefix: Relative mount prefix for ``child_app`` (may contain path parameters).
+        child_app: Mounted ``Vertebra`` application to bind onto the rebuilt request.
+        handler_id: Optional handler ID override for the rebuilt request.
+        prior_root_path: Concrete root path already stripped by outer mount ancestors.
+
+    Returns:
+        Tuple of ``(child_request, cumulative_root_path)``.
+    """
+    seg_count = len([seg for seg in prefix.strip("/").split("/") if seg])
+    if seg_count > 0:
+        parts = request.path.lstrip("/").split("/")
+        concrete_parts = parts[:seg_count]
+        trailing_parts = parts[seg_count:]
+        concrete = "/" + "/".join(concrete_parts) if concrete_parts and concrete_parts[0] else ""
+        stripped = "/" + "/".join(trailing_parts) if trailing_parts else "/"
+    else:
+        concrete = ""
+        stripped = request.path or "/"
+    raw_query = request.raw_query
+    target = f"{stripped}?{raw_query.decode('latin-1')}" if raw_query else stripped
+    child = Request.from_parts(
+        request.method,
+        target,
+        body=request.body,
+        request_id=request.request_id,
+        handler_id=request.handler_id if handler_id is None else handler_id,
+        headers=request.headers.asgi_items(),
+        tls=request.scheme == "https",
+        path_params=request.path_params or None,
+        app=child_app,
+        client=request.client,
+        http_version=request.http_version,
+    )
+    cumulative_root = f"{prior_root_path}{concrete}"
+    if cumulative_root:
+        child.state["root_path"] = cumulative_root
+    return child, cumulative_root
+
+
+def _annotation_references_types(annotation: Any, targets: tuple[type, ...]) -> bool:
+    """Return True when ``annotation`` subclasses any target type after unwrapping aliases, ``Annotated``, and unions."""
+    while isinstance(annotation, TypeAliasType):
+        annotation = annotation.__value__
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _annotation_references_types(get_args(annotation)[0], targets)
+    if origin is Union or origin is types.UnionType:
+        return any(_annotation_references_types(member, targets) for member in get_args(annotation))
+    candidate = origin if origin is not None else annotation
+    return isinstance(candidate, type) and issubclass(candidate, targets)
+
+
+def _leaf_needs_request_rebinding(handler: Callable[..., Any], leaf_spec: HandlerSpec) -> bool:
+    """Return True when a flattened leaf handler or its route layers may inspect ``Request``, ``app``, or ``State``."""
+    if leaf_spec.exception_context is not None and leaf_spec.exception_context.has_custom_pipeline:
+        return True
+    bound_route = _resolve_bound_route(handler, None)
+    if bound_route is not None and (bound_route.guards or bound_route.middleware or bound_route.dependencies):
+        return True
+    bound_app_ctx = getattr(handler, "__vertebra_app_di_context__", None)
+    if bound_app_ctx is not None:
+        app_state = bound_app_ctx.seeds.get(State)
+        if isinstance(app_state, Mapping) and app_state.get("inertia_plugin") is not None:
+            return True
+    if any(name in _REBIND_PARAM_NAMES for name in leaf_spec.param_names):
+        return True
+    if not leaf_spec.has_params:
+        return False
+    try:
+        hints = get_type_hints(handler, include_extras=True)
+    except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+        return True
+    for name in leaf_spec.param_names:
+        annotation = hints.get(name)
+        if annotation is not None and _annotation_references_types(annotation, _REBIND_ANNOTATION_TYPES):
+            return True
+    return False
+
+
+def compile_flattened_mount_spec(
+    entry: FlattenedMountRoute,
+    *,
+    resolve_middlewares: "Callable[[Vertebra], tuple[MiddlewareCallable, ...]]",
+    build_exception_context: Callable[[Vertebra], ExceptionDispatchContext],
+    executor: ThreadPoolExecutor | None = None,
+    raise_server_exceptions: bool = False,
+) -> HandlerSpec:
+    """Compile a flattened mounted ``Vertebra`` route with its full ancestor middleware and exception chain.
+
+    Pure leaf handlers whose ancestors declare no middleware or custom exception policy and that do
+    not inspect ``Request``, ``app``, or ``State`` return their compiled leaf ``HandlerSpec``
+    directly with zero request rebinding overhead.
+
+    Args:
+        entry: Flattened mount route metadata emitted by ``Vertebra.ingress_route_table``.
+        resolve_middlewares: Callable resolving built-in and user middleware for an ancestor app.
+        build_exception_context: Callable building ``ExceptionDispatchContext`` for an ancestor app.
+        executor: Optional thread-pool executor for ``sync_to_thread`` leaf handlers.
+        raise_server_exceptions: When True, re-raise 5xx server exceptions instead of mapping them.
+
+    Returns:
+        Compiled ``HandlerSpec`` ready for worker dispatch under ``entry.handler_id``.
+    """
+    ancestor_configs = [
+        (
+            ancestor,
+            resolve_middlewares(ancestor.app),
+            build_exception_context(ancestor.app),
+        )
+        for ancestor in entry.ancestors
+    ]
+    leaf_ctx = ancestor_configs[-1][2]
+    leaf_spec = compile_handler_spec(
+        entry.child_callable,
+        exception_context=leaf_ctx,
+        raise_server_exceptions=raise_server_exceptions,
+    )
+    needs_rebinding = any(
+        bool(mws) or ctx.has_custom_pipeline for _ancestor, mws, ctx in ancestor_configs
+    ) or _leaf_needs_request_rebinding(entry.child_callable, leaf_spec)
+    if not needs_rebinding:
+        return leaf_spec
+
+    leaf_endpoint = _compile_worker_middleware_pipeline((), {entry.handler_id: leaf_spec}, leaf_ctx, executor)
+    next_level: NextHandler = leaf_endpoint
+    last_idx = len(ancestor_configs) - 1
+    for idx in range(last_idx, -1, -1):
+        ancestor, ancestor_mws, ancestor_ctx = ancestor_configs[idx]
+        level_pipeline: NextHandler = compile_middleware_chain(ancestor_mws, next_level) if ancestor_mws else next_level
+        is_leaf = idx == last_idx
+
+        def _make_ancestor_step(
+            bound_ancestor: MountAncestor,
+            bound_pipeline: "NextHandler",
+            bound_ctx: ExceptionDispatchContext,
+            bound_is_leaf: bool,
+        ) -> "NextHandler":
+            async def _ancestor_step(req: Request) -> Response:
+                raw_prior = req.state.get("root_path", "")
+                prior_root = raw_prior if isinstance(raw_prior, str) else ""
+                child_req, _cumulative_root = strip_mount_prefix(
+                    req,
+                    bound_ancestor.relative_prefix,
+                    bound_ancestor.app,
+                    handler_id=entry.handler_id,
+                    prior_root_path=prior_root,
+                )
+                try:
+                    response = await bound_pipeline(child_req)
+                except Exception as exc:
+                    if raise_server_exceptions and _is_server_exception(exc):
+                        raise
+                    bg_tasks = _WORKER_MW_BG_TASKS.get()
+                    if bg_tasks is not None:
+                        bg_tasks.clear()
+                    special_slot = _WORKER_MW_SPECIAL.get()
+                    if special_slot is not None:
+                        special_slot.clear()
+                    coercer = functools.partial(
+                        _coerce_middleware_response,
+                        type_encoders=bound_ctx.type_encoders,
+                        background_tasks=bg_tasks,
+                    )
+                    return cast(
+                        "Response",
+                        await handle_exception_async(exc, child_req, bound_ctx, coerce_response=coercer),
+                    )
+                if not bound_is_leaf and bound_ctx.before_send:
+                    response = cast(
+                        "Response",
+                        await apply_before_send_async(response, child_req, bound_ctx.before_send),
+                    )
+                return response
+
+            return _ancestor_step
+
+        next_level = _make_ancestor_step(ancestor, level_pipeline, ancestor_ctx, is_leaf)
+
+    outer_chain = next_level
+
+    async def _invoke_flattened(request: Request) -> Any:
+        if _WORKER_MW_SPECIAL.get() is not None:
+            return await outer_chain(request)
+        bg_tasks: list[Any] = []
+        special_slot: list[tuple[Response, Any, int]] = []
+        token = _WORKER_MW_BG_TASKS.set(bg_tasks)
+        special_token = _WORKER_MW_SPECIAL.set(special_slot)
+        try:
+            response: Any = await outer_chain(request)
+            if special_slot and response is special_slot[-1][0]:
+                sentinel_resp, special_raw, _ = special_slot[-1]
+                response = _merge_special_response_headers(
+                    special_raw,
+                    status_code=sentinel_resp.status,
+                    extra_headers=list(sentinel_resp.headers),
+                )
+            elif _is_background_response(response):
+                response = _coerce_middleware_response(
+                    response,
+                    request.request_id,
+                    status_code=leaf_spec.status_code,
+                    type_encoders=leaf_ctx.type_encoders,
+                    background_tasks=bg_tasks,
+                )
+        finally:
+            _WORKER_MW_SPECIAL.reset(special_token)
+            _WORKER_MW_BG_TASKS.reset(token)
+        if bg_tasks:
+            bg_cls = ensure_module("vertebra.framework.queues.background").BackgroundResponse
+            return bg_cls(content=response, background=tuple(bg_tasks))
+        return response
+
+    return HandlerSpec(
+        has_params=leaf_spec.has_params,
+        is_async=True,
+        param_names=leaf_spec.param_names,
+        invoker=_invoke_flattened,
+        sync_to_thread=False,
+        status_code=leaf_spec.status_code,
+        content_type=_DEFAULT_CONTENT_TYPE,
+        exception_context=None,
+    )

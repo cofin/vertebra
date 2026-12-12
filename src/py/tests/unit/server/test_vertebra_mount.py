@@ -747,3 +747,60 @@ def test_partition_batch_sends_options_to_a_document_only_with_preflight_headers
         "mount": [idx for idx, _req in plan.mounts.get("", [])],
     }
     assert groups == {"discovery": [], "mount": []} | {expected_group: [0]}
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/tenants/42/items/7", {"item_id": 7, "path": "/items/7"}),
+        ("/tenants/42", {"item_id": 0, "path": "/"}),
+    ],
+)
+async def test_handle_strips_parameterized_prefix_and_binds_child_params(
+    path: str,
+    expected: dict[str, int | str],
+) -> None:
+    """A parameterized mount prefix strips by segment count and passes dict path params to ``Request.from_parts``."""
+
+    @get("/")
+    def index(request: Request) -> dict[str, int | str]:
+        return {"item_id": 0, "path": request.path}
+
+    @get("/items/{item_id:int}")
+    def read_item(request: Request, item_id: int) -> dict[str, int | str]:
+        return {"item_id": item_id, "path": request.path}
+
+    sub = Vertebra(route_handlers=[index, read_item])
+    runner = _runner(sub, prefix="/tenants/{tenant_id:int}")
+    response = await runner.handle(Request.from_parts("GET", path))
+    assert response.status == 200
+    assert decode_json(bytes(response.body)) == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "preflight", "expected_status", "expected_body"),
+    [
+        ("GET", (), 200, b'{"doc":"mounted"}'),
+        ("OPTIONS", (("access-control-allow-origin", "*"),), 204, b""),
+        ("OPTIONS", (), 200, b"child-options"),
+    ],
+    ids=["get-doc-wins", "options-preflight-wins", "options-without-preflight-falls-through"],
+)
+async def test_mounted_discovery_document_precedence_over_root_child(
+    method: str,
+    preflight: tuple[tuple[str, str], ...],
+    expected_status: int,
+    expected_body: bytes,
+) -> None:
+    """Mounted discovery documents beat child mounts for ``GET`` and preflight ``OPTIONS`` only."""
+    child = Vertebra(
+        route_handlers=[Route(method="OPTIONS", path="/.well-known/x.json", handler=lambda: "child-options")]
+    )
+    sub = Vertebra()
+    sub.mount("/", child)
+    sub.publish_discovery_document(
+        DiscoveryDocument(path="/.well-known/x.json", body=b'{"doc":"mounted"}', preflight_headers=preflight)
+    )
+    root = _mounted(sub)
+    response = await _root_runner(root).handle(Request.from_parts(method, "/sub/.well-known/x.json"))
+    assert (response.status, bytes(response.body)) == (expected_status, expected_body)

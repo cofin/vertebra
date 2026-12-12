@@ -6,7 +6,7 @@ title: "Expose PyO3 Router and SHM discovery publish/withdraw bindings in verteb
 description: "Create vertebra-py/src/router.rs wrapping vertebra_core::router::Router, upgrade vertebra-py/src/discovery.rs off encode_shm_discovery_frame onto SHM inline/overflow publish and discovery_withdraw (#347, #348), and register all new bindings in vertebra-py/src/lib.rs."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -43,6 +43,8 @@ tags:
   - matchit
   - discovery
   - rust
+completed_at: 2026-12-12T22:29:56Z
+blocked_reason: null
 ---
 
 # Task ch01:t11 — Expose PyO3 Router and SHM discovery publish/withdraw bindings in vertebra-py

@@ -118,6 +118,12 @@ sources:
 - id: dispatch-mw-py
   resource: repo:src/py/vertebra/server/_dispatch.py::_run_worker_middleware_request
   title: Streamed placeholder recognized by identity
+- id: app-ingress-table-py
+  resource: repo:src/py/vertebra/framework/_app.py::Vertebra.ingress_route_table
+  title: Flattened mounted Vertebra route table emission
+- id: server-main-rs
+  resource: repo:src/rs/vertebra-http/src/main.rs
+  title: Ingress router registration of flattened routes and fallback mounts
 - id: dispatch-partition-py
   resource: repo:src/py/vertebra/server/_dispatch.py::partition_batch
   title: Root discovery documents answered ahead of mounts
@@ -155,6 +161,7 @@ sources:
 - Streamed results under Python middleware stay streamed only while middleware returns the placeholder `Response` object itself; a middleware that returns a new `Response` drops the stream, and a dropped mount stream cancels the mounted app. Mutate headers in place (`set_header`, `append_header`) [^dispatch-mw-py].
 - Trailers on an async body iterator or from an ASGI app reach every HTTP/2 and HTTP/3 client; cleartext HTTP/2 needs `VERTEBRA_H2C=1`, since `serve_plain` otherwise speaks HTTP/1.1 only. Over HTTP/1.1, hyper 1.13 sends them only when the request carries `TE: trailers` and the chunked response lists each field in a `Trailer` header; otherwise the response ends without them. Python compression middleware leaves streamed bodies uncompressed [^http3-rs] [^plain-server-rs] [^server-guide].
 - WebSocket root targets: two top-level mounts at `/` resolve silently to the last one, while an ASGI or RSGI app at `/` inside a mounted `Vertebra` app beside another `/` target stops the worker with `WorkerStartupError("/", "websocket")` [^server-worker-py].
+- Flattened mounted `Vertebra` route conflicts: when an eagerly mounted `Vertebra` app declares a route whose flattened full path overlaps or conflicts in `matchit` with a parent route (such as a root-mounted catch-all `/{rest:path}` alongside parent `/{slug}`, or duplicate `GET /admin`), `Vertebra.ingress_route_table()` currently emits both routes and `vertebra-server` startup aborts with `Conflict` (`test_mount_and_parent_routes_share_a_prefix`) until `ingress_route_table()` skips or falls back colliding child routes [^app-ingress-table-py] [^server-main-rs].
 <!-- truth: end -->
 
 ## Operational Context
@@ -195,3 +202,5 @@ Current server architecture and streaming transport details live in [ASGI, RSGI 
 [^http3-rs]: `src/rs/vertebra-http/src/http3.rs` — HTTP/3 response trailers sent with `send_trailers`.
 [^plain-server-rs]: `src/rs/vertebra-http/src/server.rs` — Cleartext connections served as HTTP/1.1 unless h2c prior knowledge is enabled.
 [^server-guide]: `docs/usage/server-and-workers.md` — Trailer delivery by protocol and streamed compression.
+[^app-ingress-table-py]: `src/py/vertebra/framework/_app.py::Vertebra.ingress_route_table` — Flattened mounted `Vertebra` route table emission.
+[^server-main-rs]: `src/rs/vertebra-http/src/main.rs` — Ingress router registration of flattened routes and fallback mounts.

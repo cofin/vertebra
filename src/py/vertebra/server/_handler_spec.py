@@ -6,7 +6,7 @@ import functools
 import inspect
 import types
 from collections.abc import Callable, Mapping, Sequence
-from typing import Annotated, Any, AnyStr, Union, cast, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, AnyStr, Literal, TypeAliasType, Union, cast, get_args, get_origin, get_type_hints
 
 import msgspec
 
@@ -111,7 +111,7 @@ class HandlerSpec(msgspec.Struct, frozen=True):
     error_path: str | None = None
     """Static literal route path cached for lazy async error metadata."""
     content_type: ResponseContentType = _DEFAULT_CONTENT_TYPE
-    """Route ``content-type`` headers for plain results; async invokers already return them as responses."""
+    """Route ``content-type`` headers and body encoder for plain handler results."""
 
 
 def compile_handler_spec(
@@ -147,7 +147,7 @@ def compile_handler_spec(
         spec = msgspec.structs.replace(spec, exception_context=merged_ctx)
     bound_route = _resolve_bound_route(handler, route)
     if bound_route is not None and bound_route.method != WEBSOCKET_METHOD:
-        spec = _with_route_content_type(spec, bound_route)
+        spec = _attach_route_content_type(spec, bound_route)
     if bound_route is not None and bound_route.method and bound_route.method != "ANY" and "{" not in bound_route.path:
         spec = msgspec.structs.replace(
             spec,
@@ -1036,6 +1036,8 @@ def _may_return_type(handler: Callable[..., Any], target_cls: type) -> bool:
 
 def _annotation_admits_type(annotation: Any, target_cls: type) -> bool:
     """Return True when a resolved annotation, union member, or ``Annotated`` base can hold ``target_cls``."""
+    while isinstance(annotation, TypeAliasType):
+        annotation = annotation.__value__
     if annotation is Any:
         return True
     origin = get_origin(annotation)
@@ -1047,60 +1049,52 @@ def _annotation_admits_type(annotation: Any, target_cls: type) -> bool:
         return _annotation_admits_type(get_args(annotation)[0], target_cls)
     if origin is Union or origin is types.UnionType:
         return any(_annotation_admits_type(member, target_cls) for member in get_args(annotation))
+    if origin is Literal:
+        return any(isinstance(arg, target_cls) for arg in get_args(annotation))
     if isinstance(origin, type):
         return issubclass(target_cls, origin)
     return True
 
 
-def _with_route_content_type(spec: HandlerSpec, route: Route) -> HandlerSpec:
+def _attach_route_content_type(spec: HandlerSpec, route: Route) -> HandlerSpec:
     """Attach the route's content types and body encoder, decided once from ``media_type`` or the return annotation.
 
-    The rules follow Litestar 2.x: an explicit ``media_type`` wins; otherwise a ``str``, ``bytes``, or
-    ``AnyStr`` annotation selects ``text/plain`` and any other annotation except a ``Response`` selects
-    ``application/json``. An unannotated handler keeps sending no ``content-type`` for byte results.
-    Asynchronous invokers return the header-carrying ``Response`` themselves because the native
-    coroutine driver submits plain ``str`` and byte results without headers.
+    An explicit ``media_type`` wins; otherwise a ``str``, ``bytes``, ``AnyStr``, or all-``str``/``bytes``
+    ``Literal`` annotation (after unwrapping ``Annotated`` and PEP 695 ``TypeAliasType``) selects
+    ``text/plain``, and any other annotation except a ``Response`` selects ``application/json``.
+    An unannotated handler keeps sending no ``content-type`` for byte results. Both sync and async
+    dispatchers apply ``spec.content_type`` directly without wrapping ``spec.invoker``.
     """
-    annotation: Any = inspect.Signature.empty
     if route.media_type is not None:
         content_type = _media_type_content_type(route.media_type)
     else:
         try:
-            annotation = get_type_hints(route.handler, include_extras=True).get("return", inspect.Signature.empty)
+            annotation: Any = get_type_hints(route.handler, include_extras=True).get("return", inspect.Signature.empty)
         except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
             return spec
+        while isinstance(annotation, TypeAliasType):
+            annotation = annotation.__value__
         if annotation is inspect.Signature.empty or _annotation_is_subclass(annotation, Response):
             return spec
         if annotation is AnyStr or _annotation_is_subclass(annotation, (str, bytes)):
             content_type = _media_type_content_type(_TEXT_MEDIA_TYPE)
         else:
             content_type = _build_response_content_type(_JSON_MEDIA_TYPE)
-    if not spec.is_async or not (
-        content_type.encode is not None
-        or annotation is inspect.Signature.empty
-        or any(_annotation_admits_type(annotation, cls) for cls in (str, *_RAW_BUFFER_TYPES))
-    ):
-        return msgspec.structs.replace(spec, content_type=content_type)
-    base_invoker = spec.invoker
-    status_code = spec.status_code
-    type_encoders = spec.exception_context.type_encoders if spec.exception_context is not None else None
-
-    async def _apply_async(awaitable: Any, request_id: int) -> Any:
-        return _apply_content_type(await awaitable, request_id, status_code, content_type, type_encoders)
-
-    def _invoke_with_content_type(request: Any) -> Any:
-        return _apply_async(base_invoker(request), request.request_id)
-
-    return msgspec.structs.replace(spec, invoker=_invoke_with_content_type, content_type=content_type)
+    return msgspec.structs.replace(spec, content_type=content_type)
 
 
 def _annotation_is_subclass(annotation: Any, target: type | tuple[type, ...]) -> bool:
-    """Return True when an annotation, its ``Annotated`` base, or every union member subclasses ``target``."""
+    """Return True when an annotation, its ``Annotated`` base, alias target, literal values, or union members match ``target``."""
+    while isinstance(annotation, TypeAliasType):
+        annotation = annotation.__value__
     origin = get_origin(annotation)
     if origin is Annotated:
         return _annotation_is_subclass(get_args(annotation)[0], target)
     if origin is Union or origin is types.UnionType:
         return all(_annotation_is_subclass(member, target) for member in get_args(annotation))
+    if origin is Literal:
+        args = get_args(annotation)
+        return bool(args) and all(isinstance(arg, target) for arg in args)
     candidate = origin if origin is not None else annotation
     return isinstance(candidate, type) and issubclass(candidate, target)
 
@@ -1257,8 +1251,7 @@ def _wrap_route_middleware_spec(
                 raw = base_invoker(request)
             if inspect.isawaitable(raw):
                 raw = await raw
-            if not base_is_async:
-                raw = _apply_content_type(raw, request.request_id, status_code, content_type, type_encoders)
+            raw = _apply_content_type(raw, request.request_id, status_code, content_type, type_encoders)
         except Exception as exc:
             if raise_server_exceptions and _is_server_exception(exc):
                 raise

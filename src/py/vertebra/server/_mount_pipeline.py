@@ -7,7 +7,7 @@ import logging
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Coroutine, Iterable
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from vertebra._vertebra import Request, Response, WsgiFileWrapper, submit_response
+from vertebra._vertebra import Request, Response, WsgiFileWrapper
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
 from vertebra.server._asgi._queues import (
     DEFAULT_STREAM_HIGH_WATERMARK,
@@ -20,7 +20,7 @@ from vertebra.server._dispatch import _WORKER_MW_SPECIAL, _run_worker_middleware
 from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._loops import get_loop_task_set, spawn_loop_task
 from vertebra.server._mounts import _AsgiMountRunner
-from vertebra.server._responses import get_worker_executor
+from vertebra.server._responses import get_worker_executor, submit_response
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server._wsgi._adapter import WsgiAdapter, WsgiError
 

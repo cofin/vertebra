@@ -6,7 +6,7 @@ title: "Move matchit Router to vertebra-core with Litestar normalization, parame
 description: "Relocate the matchit Router and RouteTable from vertebra-http into vertebra-core::router (re-exported by vertebra-http::routing) while preserving ZPAGES/REALTIME/WEBSOCKET handler IDs, RouteResolution, catch_all_depth <= mount.depth, and trailing_slash_forms, adding Litestar path normalization (#356), parameterized mount prefixes (#349), and DISCOVERY_HANDLER_ID."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -46,6 +46,8 @@ tags:
   - normalization
   - mounts
   - rust
+completed_at: 2026-12-12T22:07:08Z
+blocked_reason: null
 ---
 
 # Task ch01:t02 — Move matchit Router to vertebra-core with Litestar normalization, parameterized mounts, and DISCOVERY_HANDLER_ID

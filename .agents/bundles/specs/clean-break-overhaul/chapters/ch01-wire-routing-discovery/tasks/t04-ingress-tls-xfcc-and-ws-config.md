@@ -6,7 +6,7 @@ title: "Prepare TLS XFCC/DER identity helpers and WebSocket mount config parsing
 description: "Add verified mTLS and XFCC header injection plus anti-spoofing protection in tls.rs matching live ClientIdentity fields, and wire VERTEBRA_TLS_CLIENT_AUTH/CA, WsMountConfig (matching live server::WsMount and ws_mount::WsConfig), and VERTEBRA_WS_* parsing into config.rs and OffloadPlanPayload."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -51,6 +51,8 @@ tags:
   - websocket
   - config
   - rust
+completed_at: 2026-12-12T22:06:21Z
+blocked_reason: null
 ---
 
 # Task ch01:t04 — Prepare TLS XFCC/DER identity helpers and WebSocket mount config parsing in vertebra-http
@@ -160,3 +162,5 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http --all-targets --
 ## Notes & Discoveries
 
 - `src/py/vertebra/agent/core/identity.py:114` reads `x-vertebra-mtls-subject` (`CN=...`) and `src/py/vertebra/extensions/litestar/security/ingress.py:42` reads `x-client-ssl-san-uri`; keep header names exact lowercase matches.
+- `ServerConfig::from_env` now invokes `apply_tls_env` before `VERTEBRA_OFFLOAD_CONFIG` so `OffloadPlanPayload.mtls` applies onto `self.tls` when TLS environment variables are configured, while `apply_ws_env` runs afterward so explicit `VERTEBRA_WS_ALLOWED_ORIGINS` / `VERTEBRA_WS_SUPPORTED_SUBPROTOCOLS` override offload JSON defaults.
+- Full workspace `make lint` was deferred to the chapter verifier because concurrent workers had uncommitted formatting diffs outside `ch01:t04` (`tests/it/router.rs`); `rustfmt --edition 2024 --check` on all 5 owned files, `cargo clippy --all-targets --features tls,http3,compression -- -D warnings`, `cargo check --all-targets --features tls,compression`, and all targeted `config::tests`, `tls::tests`, `it tls`, and `it ws_mount` tests exited 0.

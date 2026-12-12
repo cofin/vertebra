@@ -302,7 +302,7 @@ impl WsgiEnviron {
     fn build_static_key(&mut self, py: Python<'_>, key: &str) -> PyResult<Option<Py<PyAny>>> {
         let obj: Py<PyAny> = match key {
             "REQUEST_METHOD" => {
-                crate::request::intern_http_method(py, self.batch.node(self.index).method_name())
+                crate::request::intern_http_method(py, self.batch.method(self.index))
                     .into_any()
                     .unbind()
             }
@@ -998,7 +998,7 @@ impl WsgiEnviron {
     pub fn __repr__(&self) -> String {
         format!(
             "WsgiEnviron(method={:?}, path={:?})",
-            self.batch.node(self.index).method_name(),
+            self.batch.method(self.index),
             self.batch.path(self.index)
         )
     }
@@ -1097,5 +1097,21 @@ mod tests {
         assert_eq!(env_root.config.server_name, "internal");
         assert_eq!(env_root.config.server_port, 9000);
         assert_eq!(env_root.config.url_scheme, "http");
+    }
+
+    #[test]
+    fn wsgi_environ_preserves_custom_method() {
+        Python::attach(|py| {
+            let snap = SyntheticRequest::build("PROPFIND", "/dav/doc", None, b"", b"", 1, 1, "1.1");
+            let mut env =
+                WsgiEnviron::new(snap, 0, "localhost".to_string(), 8000, "http".to_string());
+            let method = env
+                .__getitem__(py, "REQUEST_METHOD")
+                .expect("REQUEST_METHOD")
+                .extract::<String>(py)
+                .expect("string");
+            assert_eq!(method, "PROPFIND");
+            assert!(env.__repr__().contains("PROPFIND"));
+        });
     }
 }

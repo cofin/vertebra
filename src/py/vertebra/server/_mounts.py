@@ -19,15 +19,14 @@ from vertebra._vertebra import (
 from vertebra._vertebra import (
     RequestBatch,
     drive_asgi_batch,
-    submit_response,
     submit_stream_frame,
 )
-from vertebra.framework._app import building_mount_target, mark_mount_target
 from vertebra.server._asgi._queues import AsgiResponse
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._fastpath import attach_framework_fastpath
 from vertebra.server._loops import EventLoopPool
 from vertebra.server._protocol import InterfaceMode, detect_interface
+from vertebra.server._responses import submit_response
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server._wsgi._adapter import WsgiAdapter
 from vertebra.typing import ImproperConfigurationError, VertebraError
@@ -107,11 +106,7 @@ def resolve_mount_target(target: Any, *, prefix: str = "") -> Any:
     """Resolve a mount target, importing ``module:attr`` strings lazily and passing live objects through.
 
     Supports both direct attributes (``pkg.mod:app``) and zero-argument factory
-    callables denoted with trailing parentheses (``pkg.mod:create_app()``). ``Vertebra`` apps
-    built on this thread while the import or factory runs, and a ``Vertebra`` app the string
-    resolves to, count as mount targets before this returns, so ``activate_unbound_discovery``
-    never publishes them at their bare paths. Apps a factory builds on other threads are covered
-    only when they are the resolved target.
+    callables denoted with trailing parentheses (``pkg.mod:create_app()``).
 
     Args:
         target: Live application object or ``module:attr`` import specification string.
@@ -128,18 +123,14 @@ def resolve_mount_target(target: Any, *, prefix: str = "") -> Any:
     if not isinstance(target, str):
         return target
     cleaned = validate_mount_target_spec(target, prefix=prefix)
-    with building_mount_target():
-        if cleaned.endswith("()"):
-            raw = import_app(cleaned[:-2], call_factory=False)
-            if not callable(raw):
-                location = f" for prefix {prefix!r}" if prefix else ""
-                msg = f"Mount factory target{location} is not callable: {target!r}"
-                raise ValueError(msg)
-            resolved = raw()
-        else:
-            resolved = import_app(cleaned)
-    mark_mount_target(resolved)
-    return resolved
+    if cleaned.endswith("()"):
+        raw = import_app(cleaned[:-2], call_factory=False)
+        if not callable(raw):
+            location = f" for prefix {prefix!r}" if prefix else ""
+            msg = f"Mount factory target{location} is not callable: {target!r}"
+            raise ValueError(msg)
+        return raw()
+    return import_app(cleaned)
 
 
 def parse_mount_spec(raw: str) -> MountSpec:

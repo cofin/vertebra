@@ -13,7 +13,7 @@ use tracing::{debug, error, warn};
 use vertebra_core::bridge::{BatchBridge, BridgeResponse, StreamDelivery};
 use vertebra_core::buffer::CacheLine;
 use vertebra_core::protocol::flags;
-use vertebra_core::transport::{InProcessRequest, node_request_flags};
+use vertebra_core::transport::{InProcessRequest, METHOD_TAG_CUSTOM, node_request_flags};
 
 use super::correlation::{CorrelationId, InFlightRequests};
 use super::streams::{DEFAULT_STREAM_QUEUE_DEPTH, ResponseStreamRegistry};
@@ -181,6 +181,9 @@ impl BridgeCorrelation {
             req.path_params,
         )
         .with_peer_addr(req.peer_addr);
+        if req.method_tag == METHOD_TAG_CUSTOM {
+            inproc_req = inproc_req.with_custom_method(req.custom_method);
+        }
         inproc_req.node.request_flags = node_request_flags(req.flags);
 
         if let Err(e) = bridge.submit_inprocess_batch(vec![inproc_req]) {
@@ -473,6 +476,9 @@ pub(super) fn dispatch_bridge_vec(
             req.path_params,
         )
         .with_peer_addr(req.peer_addr);
+        if req.method_tag == METHOD_TAG_CUSTOM {
+            inproc_req = inproc_req.with_custom_method(req.custom_method);
+        }
         inproc_req.node.request_flags = node_request_flags(req.flags);
         inproc_reqs.push(inproc_req);
     }
@@ -511,14 +517,14 @@ pub(super) fn dispatch_bridge_vec(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     static TEST_BRIDGE_LOCK: Mutex<()> = Mutex::new(());
 
-    struct TestBridgeGuard {
+    pub(in crate::dispatcher) struct TestBridgeGuard {
         _guard: std::sync::MutexGuard<'static, ()>,
-        bridge: &'static BatchBridge,
+        pub(in crate::dispatcher) bridge: &'static BatchBridge,
     }
 
     impl Drop for TestBridgeGuard {
@@ -530,7 +536,7 @@ mod tests {
         }
     }
 
-    fn lock_test_bridge() -> TestBridgeGuard {
+    pub(in crate::dispatcher) fn lock_test_bridge() -> TestBridgeGuard {
         let guard = TEST_BRIDGE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -562,6 +568,7 @@ mod tests {
             body: Bytes::new(),
             path_params: Bytes::new(),
             peer_addr: None,
+            custom_method: Bytes::new(),
             reply: tx,
         };
         (req, rx)

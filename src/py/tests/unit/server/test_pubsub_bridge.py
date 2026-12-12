@@ -115,7 +115,7 @@ def test_pubsub_publish_embedded_mode_allows_large_payload_without_sink(
     monkeypatch.delenv("VERTEBRA_TRANSPORT_MODE", raising=False)
     monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
     monkeypatch.delenv("VERTEBRA_BROKER_SHM_SIZE", raising=False)
-    init_transport("inprocess", 4096, 16, 16)
+    init_transport("inprocess")
 
     assert pubsub_publish("alerts", payload, "embedded-key") is None
 
@@ -123,7 +123,7 @@ def test_pubsub_publish_embedded_mode_allows_large_payload_without_sink(
 def test_pubsub_publish_rejects_non_buffer_payload(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify non-buffer, non-string payloads raise ``TypeError``."""
     monkeypatch.delenv("VERTEBRA_TRANSPORT_MODE", raising=False)
-    init_transport("inprocess", 4096, 16, 16)
+    init_transport("inprocess")
 
     with pytest.raises(TypeError):
         pubsub_publish("alerts", cast("Any", 12345))

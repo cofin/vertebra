@@ -755,3 +755,13 @@ async def test_rsgi_adapter_run_single_keeps_bytes_responses() -> None:
     resp = await RsgiAdapter(bytes_app).run_single(Request.from_parts("GET", "/", request_id=89))
     assert (resp.status, bytes(resp.body), resp.request_id) == (201, b"payload", 89)
     assert (b"x-kind", b"bytes") in resp.headers
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["PROPFIND", "PURGE", "TRACE"])
+async def test_rsgi_custom_method_round_trip(method: str) -> None:
+    """Custom HTTP methods round-trip through RsgiScope and RsgiAdapter."""
+    app = SampleRsgiApp()
+    resp = await RsgiAdapter(cast("Any", app)).run_single(Request.from_parts(method, "/str", request_id=90))
+    assert resp.status == 200
+    assert bytes(resp.body) == f"hello:{method}".encode("ascii")

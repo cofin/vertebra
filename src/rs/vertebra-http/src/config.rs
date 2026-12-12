@@ -19,7 +19,7 @@ use crate::http3::Http3Config;
 use crate::multipart::MultipartLimits;
 use crate::payload::PayloadLimits;
 use crate::profile::ProfileConfig;
-use crate::tls::{MtlsConfig, ProxyHeadersOffloadConfig, TrustedProxyConfig};
+use crate::tls::{ClientAuthMode, MtlsConfig, ProxyHeadersOffloadConfig, TrustedProxyConfig};
 pub use crate::zpages::ZPagesConfig;
 
 /// Static asset mount specification offloaded from Python frameworks.
@@ -399,6 +399,54 @@ fn split_host_and_port(raw: &str) -> Option<(&str, Option<&str>)> {
     Some((trimmed, None))
 }
 
+/// Startup-configured WebSocket mount specification offloaded to Rust.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WsMountConfig {
+    pub path_prefix: String,
+    pub topic: Option<String>,
+    pub allowed_origins: Vec<String>,
+    pub supported_subprotocols: Vec<String>,
+    pub max_frame_size: Option<usize>,
+    pub max_message_size: Option<usize>,
+    pub ping_interval_secs: Option<u64>,
+    pub idle_timeout_secs: Option<u64>,
+    pub enable_permessage_deflate: Option<bool>,
+    pub fast_connect: Option<bool>,
+}
+
+impl WsMountConfig {
+    /// Convert into a runtime `WsMount`, normalizing `path_prefix` and applying defaults.
+    pub fn into_ws_mount(
+        &self,
+        base_config: &crate::ws_mount::WsConfig,
+        default_origins: &[String],
+        default_subprotocols: &[String],
+    ) -> crate::server::WsMount {
+        let mut mount = crate::server::WsMount::new(self.path_prefix.as_str());
+        mount.topic = self.topic.clone();
+        mount.allowed_origins = if self.allowed_origins.is_empty() {
+            default_origins.to_vec()
+        } else {
+            self.allowed_origins.clone()
+        };
+        mount.supported_subprotocols = if self.supported_subprotocols.is_empty() {
+            default_subprotocols.to_vec()
+        } else {
+            self.supported_subprotocols.clone()
+        };
+        mount.config = base_config.with_overrides(
+            self.max_frame_size,
+            self.max_message_size,
+            self.ping_interval_secs,
+            self.idle_timeout_secs,
+            self.enable_permessage_deflate,
+            self.fast_connect,
+        );
+        mount
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct OffloadPlanPayload {
@@ -413,6 +461,10 @@ struct OffloadPlanPayload {
     pub discovery: Vec<DiscoveryDocumentConfig>,
     pub payload_limits: Option<PayloadLimits>,
     pub realtime_mounts: Vec<RealtimeMountConfig>,
+    pub ws_allowed_origins: Vec<String>,
+    pub ws_supported_subprotocols: Vec<String>,
+    pub ws_mounts: Vec<WsMountConfig>,
+    pub mtls: Option<MtlsConfig>,
 }
 
 /// Top-level server configuration.
@@ -507,6 +559,14 @@ pub struct ServerConfig {
     pub realtime_mounts: Vec<RealtimeMountConfig>,
     /// Enable unauthenticated public `/__vertebra/sse/{topic}` and `/__vertebra/ws/{topic}` routes.
     pub enable_public_realtime: bool,
+    /// Base WebSocket frame, message, compression, and watchdog configuration.
+    pub ws_config: crate::ws_mount::WsConfig,
+    /// Default allowed `Origin` values for WebSocket mounts.
+    pub ws_allowed_origins: Vec<String>,
+    /// Default supported `Sec-WebSocket-Protocol` values for WebSocket mounts.
+    pub ws_supported_subprotocols: Vec<String>,
+    /// Startup-configured WebSocket mount definitions.
+    pub ws_mounts: Vec<WsMountConfig>,
 }
 
 /// Runtime topology for Vertebra.
@@ -621,6 +681,10 @@ impl Default for ServerConfig {
             discovery: Vec::new(),
             realtime_mounts: Vec::new(),
             enable_public_realtime: false,
+            ws_config: crate::ws_mount::WsConfig::default(),
+            ws_allowed_origins: Vec::new(),
+            ws_supported_subprotocols: Vec::new(),
+            ws_mounts: Vec::new(),
         }
     }
 }
@@ -665,6 +729,20 @@ impl ServerConfig {
                 .map_err(<serde_json::Error as serde::de::Error>::custom)?;
             self.realtime_mounts = parsed.realtime_mounts;
         }
+        if !parsed.ws_allowed_origins.is_empty() {
+            self.ws_allowed_origins = parsed.ws_allowed_origins;
+        }
+        if !parsed.ws_supported_subprotocols.is_empty() {
+            self.ws_supported_subprotocols = parsed.ws_supported_subprotocols;
+        }
+        if !parsed.ws_mounts.is_empty() {
+            self.ws_mounts = parsed.ws_mounts;
+        }
+        if let Some(mtls) = parsed.mtls
+            && let Some(ref mut tls) = self.tls
+        {
+            tls.mtls = mtls;
+        }
         Ok(())
     }
 
@@ -695,11 +773,14 @@ impl ServerConfig {
         Ok(())
     }
 
-    /// Read `VERTEBRA_TLS_CERT`, `VERTEBRA_TLS_KEY`, and `VERTEBRA_TLS_PROFILE`.
+    /// Read `VERTEBRA_TLS_CERT`, `VERTEBRA_TLS_KEY`, `VERTEBRA_TLS_PROFILE`,
+    /// `VERTEBRA_TLS_CLIENT_AUTH`, and `VERTEBRA_TLS_CLIENT_CA`.
     ///
     /// An unset or blank `VERTEBRA_TLS_PROFILE` selects `TlsProfile::Compatible`. An
-    /// unrecognized profile name, or the `strict` profile without both a certificate and a
-    /// key, is an error so the server never starts with a different profile than requested.
+    /// unrecognized profile name, the `strict` profile without both a certificate and a key,
+    /// an unrecognized client auth mode, or `optional`/`required` client auth without both
+    /// `VERTEBRA_TLS_CLIENT_CA` and server certificate/key is an error so the server never
+    /// starts with weaker TLS settings than requested.
     fn apply_tls_env<F>(&mut self, get_env: F) -> Result<(), String>
     where
         F: Fn(&str) -> Option<String>,
@@ -710,12 +791,45 @@ impl ServerConfig {
             }
             None => TlsProfile::default(),
         };
+        let client_auth = match get_env("VERTEBRA_TLS_CLIENT_AUTH")
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty())
+        {
+            None => ClientAuthMode::None,
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "none" => ClientAuthMode::None,
+                "optional" => ClientAuthMode::Optional,
+                "required" => ClientAuthMode::Required,
+                _ => {
+                    return Err(format!(
+                        "VERTEBRA_TLS_CLIENT_AUTH: unknown client auth mode {raw:?}; expected `none`, `optional`, or `required`"
+                    ));
+                }
+            },
+        };
+        let client_ca_path = get_env("VERTEBRA_TLS_CLIENT_CA")
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty())
+            .map(std::path::PathBuf::from);
+        if client_auth != ClientAuthMode::None && client_ca_path.is_none() {
+            let mode_name = match client_auth {
+                ClientAuthMode::Optional => "optional",
+                ClientAuthMode::Required => "required",
+                ClientAuthMode::None => "none",
+            };
+            return Err(format!(
+                "VERTEBRA_TLS_CLIENT_AUTH={mode_name} requires VERTEBRA_TLS_CLIENT_CA"
+            ));
+        }
         match (get_env("VERTEBRA_TLS_CERT"), get_env("VERTEBRA_TLS_KEY")) {
             (Some(cert), Some(key)) => {
                 self.tls = Some(TlsConfig {
                     cert_path: cert.into(),
                     key_path: key.into(),
-                    mtls: MtlsConfig::default(),
+                    mtls: MtlsConfig {
+                        mode: client_auth,
+                        client_ca_path,
+                    },
                     profile,
                 });
             }
@@ -724,6 +838,16 @@ impl ServerConfig {
                     "VERTEBRA_TLS_PROFILE=strict requires both VERTEBRA_TLS_CERT and VERTEBRA_TLS_KEY"
                         .to_string(),
                 );
+            }
+            _ if client_auth != ClientAuthMode::None => {
+                let mode_name = match client_auth {
+                    ClientAuthMode::Optional => "optional",
+                    ClientAuthMode::Required => "required",
+                    ClientAuthMode::None => "none",
+                };
+                return Err(format!(
+                    "VERTEBRA_TLS_CLIENT_AUTH={mode_name} requires both VERTEBRA_TLS_CERT and VERTEBRA_TLS_KEY"
+                ));
             }
             (Some(_), None) | (None, Some(_)) => {
                 eprintln!(
@@ -792,6 +916,9 @@ impl ServerConfig {
         config.reuse_port = env_flag("VERTEBRA_REUSE_PORT");
         config.enable_h2c_prior_knowledge = env_flag("VERTEBRA_H2C");
         config.enable_public_realtime = env_flag("VERTEBRA_PUBLIC_REALTIME");
+        // TLS config (parsed before offload JSON so OffloadPlanPayload.mtls can apply onto self.tls)
+        config.apply_tls_env(|key| std::env::var(key).ok())?;
+
         if let Ok(raw_offload) = std::env::var("VERTEBRA_OFFLOAD_CONFIG")
             && !raw_offload.trim().is_empty()
             && let Err(e) = config.apply_offload_json(&raw_offload)
@@ -813,9 +940,6 @@ impl ServerConfig {
                 }
             }
         }
-
-        // TLS config
-        config.apply_tls_env(|key| std::env::var(key).ok())?;
 
         // Topology config
         let explicit_topology = std::env::var("VERTEBRA_TOPOLOGY").ok().and_then(|v| {
@@ -964,6 +1088,7 @@ impl ServerConfig {
         config.apply_limits_env(|key| std::env::var(key).ok());
         config.apply_zpages_env(|key| std::env::var(key).ok());
         config.apply_trusted_proxies_env(|key| std::env::var(key).ok());
+        config.apply_ws_env(|key| std::env::var(key).ok());
         Ok(config)
     }
 
@@ -1058,6 +1183,18 @@ impl ServerConfig {
         self.trusted_proxies.trusted_cidrs = cidrs;
     }
 
+    fn apply_ws_env<F>(&mut self, get_env: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(raw) = get_env("VERTEBRA_WS_ALLOWED_ORIGINS") {
+            self.ws_allowed_origins = parse_csv_env_list(&raw);
+        }
+        if let Some(raw) = get_env("VERTEBRA_WS_SUPPORTED_SUBPROTOCOLS") {
+            self.ws_supported_subprotocols = parse_csv_env_list(&raw);
+        }
+    }
+
     fn apply_limits_env<F>(&mut self, get_env: F)
     where
         F: Fn(&str) -> Option<String>,
@@ -1121,6 +1258,14 @@ impl ServerConfig {
             }
         }
     }
+}
+
+fn parse_csv_env_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 fn env_flag(key: &str) -> bool {
@@ -2079,5 +2224,173 @@ mod tests {
             no_redirect.evaluate("/api", Some("www.example.com")),
             AllowedHostDecision::Reject
         );
+    }
+
+    #[test]
+    fn tls_env_parses_mtls_modes_and_rejects_invalid_or_incomplete_settings() {
+        for raw in ["", "   ", "none", "NONE"] {
+            let mut cfg = ServerConfig::default();
+            cfg.apply_tls_env(|key| match key {
+                "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+                "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+                "VERTEBRA_TLS_CLIENT_AUTH" => Some(raw.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            let tls = cfg.tls.expect("tls configured");
+            assert_eq!(tls.mtls.mode, ClientAuthMode::None, "{raw:?}");
+            assert_eq!(tls.mtls.client_ca_path, None);
+        }
+
+        for (raw, expected_mode) in [
+            ("optional", ClientAuthMode::Optional),
+            ("Optional", ClientAuthMode::Optional),
+            ("required", ClientAuthMode::Required),
+            (" REQUIRED ", ClientAuthMode::Required),
+        ] {
+            let mut cfg = ServerConfig::default();
+            cfg.apply_tls_env(|key| match key {
+                "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+                "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+                "VERTEBRA_TLS_CLIENT_AUTH" => Some(raw.to_string()),
+                "VERTEBRA_TLS_CLIENT_CA" => Some("/certs/ca.pem".to_string()),
+                _ => None,
+            })
+            .unwrap();
+            let tls = cfg.tls.expect("tls configured");
+            assert_eq!(tls.mtls.mode, expected_mode, "{raw:?}");
+            assert_eq!(
+                tls.mtls.client_ca_path,
+                Some(std::path::PathBuf::from("/certs/ca.pem"))
+            );
+        }
+
+        for mode in ["optional", "required"] {
+            let mut missing_ca = ServerConfig::default();
+            let err = missing_ca
+                .apply_tls_env(|key| match key {
+                    "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+                    "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+                    "VERTEBRA_TLS_CLIENT_AUTH" => Some(mode.to_string()),
+                    _ => None,
+                })
+                .expect_err("mTLS mode without CA must fail loud");
+            assert!(err.contains("VERTEBRA_TLS_CLIENT_CA"), "{err}");
+            assert!(missing_ca.tls.is_none());
+
+            let mut missing_cert = ServerConfig::default();
+            let err = missing_cert
+                .apply_tls_env(|key| match key {
+                    "VERTEBRA_TLS_CLIENT_AUTH" => Some(mode.to_string()),
+                    "VERTEBRA_TLS_CLIENT_CA" => Some("/certs/ca.pem".to_string()),
+                    _ => None,
+                })
+                .expect_err("mTLS mode without cert/key must fail loud");
+            assert!(err.contains("VERTEBRA_TLS_CERT"), "{err}");
+            assert!(err.contains("VERTEBRA_TLS_KEY"), "{err}");
+            assert!(missing_cert.tls.is_none());
+        }
+
+        let mut invalid = ServerConfig::default();
+        let err = invalid
+            .apply_tls_env(|key| match key {
+                "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+                "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+                "VERTEBRA_TLS_CLIENT_AUTH" => Some("bogus".to_string()),
+                "VERTEBRA_TLS_CLIENT_CA" => Some("/certs/ca.pem".to_string()),
+                _ => None,
+            })
+            .expect_err("unknown VERTEBRA_TLS_CLIENT_AUTH must fail loud");
+        assert!(err.contains("VERTEBRA_TLS_CLIENT_AUTH"), "{err}");
+        assert!(err.contains("\"bogus\""), "{err}");
+        assert!(invalid.tls.is_none());
+    }
+
+    #[test]
+    fn ws_env_parses_comma_separated_origins_and_subprotocols() {
+        let mut cfg = ServerConfig::default();
+        assert!(cfg.ws_allowed_origins.is_empty());
+        assert!(cfg.ws_supported_subprotocols.is_empty());
+
+        cfg.apply_ws_env(|key| match key {
+            "VERTEBRA_WS_ALLOWED_ORIGINS" => {
+                Some("https://a.test, ,  https://b.test  ,".to_string())
+            }
+            "VERTEBRA_WS_SUPPORTED_SUBPROTOCOLS" => Some(" json.v1 , , msgpack.v1 ".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            cfg.ws_allowed_origins,
+            vec!["https://a.test".to_string(), "https://b.test".to_string()]
+        );
+        assert_eq!(
+            cfg.ws_supported_subprotocols,
+            vec!["json.v1".to_string(), "msgpack.v1".to_string()]
+        );
+    }
+
+    #[test]
+    fn apply_offload_json_parses_ws_mounts_and_mtls_while_accepting_minimal_payloads() {
+        let mut minimal = ServerConfig::default();
+        minimal.apply_offload_json("{}").unwrap();
+        assert!(minimal.ws_mounts.is_empty());
+        assert!(minimal.ws_allowed_origins.is_empty());
+        assert!(minimal.ws_supported_subprotocols.is_empty());
+
+        let mut cfg = ServerConfig {
+            tls: Some(TlsConfig {
+                cert_path: "/certs/server.pem".into(),
+                key_path: "/certs/server.key".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let payload = r#"{
+            "ws_allowed_origins": ["https://a.test"],
+            "ws_supported_subprotocols": ["json.v1"],
+            "ws_mounts": [
+                {
+                    "path_prefix": "/ws/chat/",
+                    "topic": "chat.room",
+                    "ping_interval_secs": 10,
+                    "idle_timeout_secs": 40,
+                    "fast_connect": true
+                }
+            ],
+            "mtls": {
+                "mode": "required",
+                "client_ca_path": "/certs/client-ca.pem"
+            }
+        }"#;
+        cfg.apply_offload_json(payload).unwrap();
+
+        assert_eq!(cfg.ws_allowed_origins, vec!["https://a.test".to_string()]);
+        assert_eq!(cfg.ws_supported_subprotocols, vec!["json.v1".to_string()]);
+        assert_eq!(cfg.ws_mounts.len(), 1);
+        let mount = cfg.ws_mounts[0].into_ws_mount(
+            &cfg.ws_config,
+            &cfg.ws_allowed_origins,
+            &cfg.ws_supported_subprotocols,
+        );
+        assert_eq!(mount.path_prefix, "/ws/chat");
+        assert_eq!(mount.topic.as_deref(), Some("chat.room"));
+        assert_eq!(mount.allowed_origins, vec!["https://a.test".to_string()]);
+        assert_eq!(mount.supported_subprotocols, vec!["json.v1".to_string()]);
+        assert_eq!(mount.config.ping_interval, Duration::from_secs(10));
+        assert_eq!(mount.config.idle_timeout, Duration::from_secs(40));
+        assert!(mount.config.fast_connect);
+
+        let tls = cfg.tls.expect("tls configured");
+        assert_eq!(tls.mtls.mode, ClientAuthMode::Required);
+        assert_eq!(
+            tls.mtls.client_ca_path,
+            Some(std::path::PathBuf::from("/certs/client-ca.pem"))
+        );
+
+        // When TLS is not configured, mtls in offload JSON is ignored cleanly.
+        let mut plaintext = ServerConfig::default();
+        plaintext.apply_offload_json(payload).unwrap();
+        assert!(plaintext.tls.is_none());
+        assert_eq!(plaintext.ws_mounts.len(), 1);
     }
 }

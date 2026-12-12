@@ -6,7 +6,7 @@ title: "Fix ASGI WebSocket bridge _SESSION_OWNERS_LOCK, owner-checked pop, and _
 description: "Introduce _SESSION_OWNERS_LOCK guarding all _SESSION_OWNERS reads, writes, and owner-checked pops in AsgiWebSocketRegistry, and handle asyncio.CancelledError and RuntimeError cleanly inside _forward(self, owner, req) using self._submit_raw(req.request_id, 410, b'')."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -36,6 +36,8 @@ tags:
   - asgi
   - concurrency
   - python
+completed_at: 2026-12-12T22:01:35Z
+blocked_reason: null
 ---
 
 # Task ch01:t03 — Fix ASGI WebSocket bridge _SESSION_OWNERS_LOCK, owner-checked pop, and _forward cancellation

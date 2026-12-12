@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import msgspec
@@ -110,13 +110,15 @@ def _process(
     def fake_submit_batch_raw(items: list[tuple[Any, ...]]) -> None:
         harness.raw.extend((item[0], item[1], bytes(item[2]), *item[3:]) for item in items)
 
-    def fake_drive_native_batch(items: list[tuple[int, Any, int, Any]], *, loop_obj: Any = None) -> int:
+    def fake_drive_native_batch(items: Sequence[tuple[Any, ...]], *, loop_obj: Any = None) -> int:
         if not allow_drive_native:
-            for _req_id, coro, _status, _req in items:
+            for item in items:
+                _req_id, coro, _status, _req, *_ = item
                 coro.close()
             msg = "custom pipeline routes must not use drive_native_batch"
             raise AssertionError(msg)
-        for req_id, coro, status, req in items:
+        for item in items:
+            req_id, coro, status, req, *_ = item
             harness.driven.append(req_id)
             try:
                 result = loop_obj.run_until_complete(coro)

@@ -11,13 +11,13 @@ import os
 import signal
 import threading
 from collections.abc import Callable, Coroutine, Generator, Iterable, Mapping, Sequence
-from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 
+import vertebra._vertebra as _native_ext
 from vertebra._vertebra import (
     Request as _NativeRequest,
 )
@@ -36,13 +36,11 @@ from vertebra._vertebra import (
     prepare_request_sleep,
     shutdown_wsgi_executor,
     submit_batch_raw,
-    submit_response,
-    submit_response_raw,
     submit_stream_frame,
     try_get_batch,
 )
 from vertebra.extensions.litestar.plugin import enter_litestar_server_lifespan
-from vertebra.framework._app import Vertebra, activate_unbound_discovery
+from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework.middleware._builtin import build_builtin_middlewares
 from vertebra.server._asgi._runner import AsgiLifespan, AsgiRunner
@@ -51,15 +49,17 @@ from vertebra.server._asgi._ws_bridge import (
     AsgiWebSocketRequest,
     AsgiWebSocketTarget,
 )
+from vertebra.server._discovery import find_document
 from vertebra.server._dispatch import (
     _REALTIME_HANDLER_ID,
     _WEBSOCKET_HANDLER_ID,
     _ZPAGES_HANDLER_ID,
     _compile_worker_middleware_pipeline,
+    _discovery_response,
     _run_worker_middleware_request,
+    compile_flattened_mount_spec,
     dispatch_batch,
     partition_batch,
-    requests_discovery_document,
     shutdown_worker_executor,
 )
 from vertebra.server._exception_policy import ExceptionDispatchContext
@@ -104,6 +104,8 @@ from vertebra.server._responses import (
     _submit_coerced,
     _submit_exception,
     _submit_with_before_send,
+    submit_response,
+    submit_response_raw,
 )
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server._rsgi._websocket import RsgiWebSocketApp
@@ -126,6 +128,7 @@ if TYPE_CHECKING:
     from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
     from vertebra.framework.queues.service import QueueService
     from vertebra.server._discovery import DiscoveryDocument
+    from vertebra.server._responses import ResponseContentType
 
 __all__ = (
     "Worker",
@@ -138,7 +141,12 @@ _INLINE_DRAIN_BUDGET = 16
 _LOOP_POOL_ZPAGES_NAME = "worker"
 _DEFAULT_LOOP_TELEMETRY_INTERVAL_SECONDS = 1.0
 _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS = 5.0
-_RESERVED_HANDLER_IDS = frozenset({_ZPAGES_HANDLER_ID, _REALTIME_HANDLER_ID, _WEBSOCKET_HANDLER_ID})
+_DISCOVERY_HANDLER_ID: int = int(cast("Any", _native_ext).DISCOVERY_HANDLER_ID)
+_normalize_request_path: Callable[[str], str] = cast("Any", _native_ext).normalize_request_path
+_DISCOVERY_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
+_RESERVED_HANDLER_IDS = frozenset(
+    {_ZPAGES_HANDLER_ID, _REALTIME_HANDLER_ID, _WEBSOCKET_HANDLER_ID, _DISCOVERY_HANDLER_ID}
+)
 _REALTIME_TASK_NAME = "vertebra.realtime.operation"
 _WEBSOCKET_TASK_NAME = "vertebra.websocket.operation"
 
@@ -166,7 +174,6 @@ class Worker:
         "_shm_policy",
         "_stop_event",
         "_worker_count",
-        "_worker_discovery_paths",
         "_ws_bridge",
         "_zpage_tasks",
         "_zpages",
@@ -214,9 +221,6 @@ class Worker:
         self._has_custom_not_found: bool = _has_custom_not_found(self._exception_context)
         self._discovery_documents: Mapping[str, DiscoveryDocument] = (
             app_obj._discovery_documents if isinstance(app_obj, Vertebra) else {}
-        )
-        self._worker_discovery_paths: AbstractSet[str] = (
-            app_obj._worker_discovery_paths if isinstance(app_obj, Vertebra) else frozenset()
         )
         self._worker_count = worker_count
         self._before_extensions = before_extensions
@@ -347,19 +351,22 @@ class Worker:
         configure_worker_affinity(worker_idx, enable_pinning=pin_enabled)
 
         transport_mode = os.environ.get("VERTEBRA_TRANSPORT_MODE", "inprocess")
-        slot_size = int(os.environ.get("VERTEBRA_SLOT_SIZE", "4096"))
-        slots = int(os.environ.get("VERTEBRA_SLOTS", "64"))
-        batch_size = int(os.environ.get("VERTEBRA_BATCH_SIZE", "64"))
 
-        init_transport(
-            mode=transport_mode,
-            slot_size=slot_size,
-            slots=slots,
-            batch_size=batch_size,
-        )
+        init_transport(mode=transport_mode)
 
         shard_count = resolve_loop_shards(audit_report=self._gil_report)
         compiled_handlers = compile_handler_table(self._handlers, exception_context=self._exception_context)
+        if isinstance(self._app_obj, Vertebra):
+            _routes, _mounts, flattened = self._app_obj.ingress_route_table()
+            for flat_id, entry in flattened.items():
+                compiled_handlers[flat_id] = compile_flattened_mount_spec(
+                    entry,
+                    resolve_middlewares=lambda app: _resolve_app_middlewares(app, rust_offload_active=False),
+                    build_exception_context=lambda app: _build_exception_context(
+                        app, getattr(app, "error_handler", None)
+                    ),
+                    executor=None,
+                )
         configured_iface = _resolve_configured_interface()
         raw_native = os.environ.get("VERTEBRA_NATIVE", "1").strip().lower()
         native_mode = raw_native not in {"0", "false", "no", "off"}
@@ -459,7 +466,7 @@ class Worker:
         """Start the root app, enter mount lifespans, build mount runners, start co-located workers, and mark ready.
 
         Each ``Vertebra`` app's discovery documents are activated at its joined prefixes before its
-        lifespan starts. Apps the mount tree never reaches are then activated at their own paths.
+        lifespan starts.
         """
         loop_pool = runtime.loop_pool
         lifespan_loop = self._lifespan_loop(runtime)
@@ -475,7 +482,6 @@ class Worker:
         self._enter_mount_lifespans(
             runtime, id(self._app_obj), lifespan_states, parent_joined="", ancestors=root_ancestors
         )
-        activate_unbound_discovery()
 
         top_level_runners = self._build_mount_runners(
             runtime,
@@ -1052,13 +1058,11 @@ class Worker:
                 self._handle_reserved_request(batch[0], loop_pool)
                 return
 
+            has_reserved = batch_len > 1 and any(req.handler_id in _RESERVED_HANDLER_IDS for req in batch)
             if (
                 (single_root_asgi is not None or single_root_rsgi is not None or single_root_wsgi is not None)
                 and isinstance(batch, RequestBatch)
-                and not (
-                    self._worker_discovery_paths
-                    and requests_discovery_document(batch, self._discovery_documents, self._worker_discovery_paths)
-                )
+                and not has_reserved
             ):
                 if single_root_asgi is not None:
                     drive_asgi_batch(
@@ -1081,6 +1085,17 @@ class Worker:
                 elif single_root_wsgi is not None:
                     drive_wsgi_batch(single_root_wsgi.app, batch, root_path="")
                 return
+
+            if has_reserved:
+                remaining: list[Any] = []
+                for req in batch:
+                    if req.handler_id in _RESERVED_HANDLER_IDS:
+                        self._handle_reserved_request(req, loop_pool)
+                    else:
+                        remaining.append(req)
+                if not remaining:
+                    return
+                batch = remaining
 
             partitioned = partition_batch(
                 batch, compiled_handlers, mount_runners, discovery_documents=self._discovery_documents
@@ -1144,7 +1159,9 @@ class Worker:
                 and loop_pool.size == 1
             )
         )
-        async_native_items: list[tuple[int, Any, int, Any]] | None = None
+        async_native_items: (
+            list[tuple[int, Any, int, Any] | tuple[int, Any, int, Any, bytes | None, ResponseContentType]] | None
+        ) = None
         async_coros: list[Coroutine[Any, Any, None]] | None = None
         for req in batch:
             hid = req.handler_id
@@ -1182,7 +1199,12 @@ class Worker:
                 if drive_native_enabled and not has_custom_pipeline and not effective_ctx.type_encoders:
                     if async_native_items is None:
                         async_native_items = []
-                    async_native_items.append((req_id, coro, spec.status_code, req))
+                    ct = spec.content_type
+                    raw_header = ct.raw_header
+                    if raw_header is not None or ct.encode is not None:
+                        async_native_items.append((req_id, coro, spec.status_code, req, raw_header, ct))
+                    else:
+                        async_native_items.append((req_id, coro, spec.status_code, req))
                 else:
                     if async_coros is None:
                         async_coros = []
@@ -1196,6 +1218,7 @@ class Worker:
                                 submit_response_raw,
                                 status_code=spec.status_code,
                                 exception_context=effective_ctx,
+                                content_type=spec.content_type,
                             )
                         )
                     elif spec.error_method is not None and spec.error_path is not None:
@@ -1210,6 +1233,7 @@ class Worker:
                                 exception_context=effective_ctx,
                                 err_method=spec.error_method,
                                 err_path=spec.error_path,
+                                content_type=spec.content_type,
                             )
                         )
                     else:
@@ -1222,6 +1246,7 @@ class Worker:
                                 submit_response_raw,
                                 status_code=spec.status_code,
                                 exception_context=effective_ctx,
+                                content_type=spec.content_type,
                             )
                         )
                 continue
@@ -1286,19 +1311,45 @@ class Worker:
         if raw_items:
             submit_batch_raw(raw_items)
         if async_native_items:
-            drive_native_batch(async_native_items, loop_obj=loop_pool.primary_loop)
+            drive_native_batch(cast("Any", async_native_items), loop_obj=loop_pool.primary_loop)
         if async_coros:
             _schedule_coros(loop_pool, async_coros)
 
     def _handle_reserved_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
-        """Route a reserved-handler request to WebSocket, realtime, or z-page handlers."""
+        """Route a reserved-handler request to discovery, WebSocket, realtime, or z-page handlers."""
         handler_id = req.handler_id
-        if handler_id == _WEBSOCKET_HANDLER_ID:
+        if handler_id == _DISCOVERY_HANDLER_ID:
+            self._handle_discovery_request(req, loop_pool)
+        elif handler_id == _WEBSOCKET_HANDLER_ID:
             self._handle_websocket_request(req, loop_pool)
         elif handler_id == _REALTIME_HANDLER_ID:
             self._handle_realtime_request(req, loop_pool)
         else:
             self._handle_zpage_request(req, loop_pool)
+
+    def _handle_discovery_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
+        """Serve a worker-fallback discovery request routed via ``DISCOVERY_HANDLER_ID``."""
+        norm_path = _normalize_request_path(req.path)
+        document = find_document(self._discovery_documents, norm_path) if req.method in _DISCOVERY_METHODS else None
+        if document is not None and (req.method != "OPTIONS" or document.preflight_headers):
+            response = _discovery_response(document, req)
+            if self._exception_context.before_send:
+                _submit_with_before_send(
+                    response,
+                    req,
+                    req.request_id,
+                    response.status,
+                    self._exception_context,
+                    submit_response,
+                    loop_pool,
+                )
+            else:
+                submit_response(response)
+            return
+        if self._has_custom_not_found:
+            _submit_exception(NotFoundException(), req, self._exception_context, submit_response, loop_pool)
+            return
+        submit_response(Response(404, b"not found", None, req.request_id))
 
     def _build_asgi_websocket_registry(
         self,

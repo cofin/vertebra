@@ -281,10 +281,10 @@ pub struct RsgiHttpProtocol {
 
 impl RsgiHttpProtocol {
     /// Borrow method, path, and request id for error logging without allocating.
-    pub(crate) fn error_context(&self) -> (Option<&'static str>, Option<&str>, u64) {
+    pub(crate) fn error_context(&self) -> (Option<&str>, Option<&str>, u64) {
         match &self.body_source {
             RsgiBodySource::Snapshot { batch, index } => (
-                Some(batch.node(*index).method_name()),
+                Some(batch.method(*index)),
                 Some(batch.path(*index)),
                 self.request_id,
             ),
@@ -1147,7 +1147,7 @@ fn drive_rsgi_targets_inline(
                     "RSGI",
                     &err,
                     AppExceptionContext {
-                        method: Some(snap.node(idx).method_name()),
+                        method: Some(snap.method(idx)),
                         path: Some(snap.path(idx)),
                         request_id: Some(snap.node(idx).correlation_id),
                     },
@@ -1193,7 +1193,7 @@ fn drive_rsgi_targets_inline(
                     "RSGI",
                     &err,
                     AppExceptionContext {
-                        method: Some(snap.node(idx).method_name()),
+                        method: Some(snap.method(idx)),
                         path: Some(snap.path(idx)),
                         request_id: Some(snap.node(idx).correlation_id),
                     },
@@ -1434,6 +1434,8 @@ mod tests {
                     headers_len: 0,
                     body_offset: 0,
                     body_len: 0,
+                    custom_method_len: 0,
+                    _reserved: [0; 7],
                 }],
                 components: vec![b"/v2/secure", b"", b""],
                 flags: 0,
