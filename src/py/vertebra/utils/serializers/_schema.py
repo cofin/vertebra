@@ -7,9 +7,10 @@ import threading
 import uuid as _uuid_mod
 from collections.abc import Callable, Iterable
 from decimal import Decimal
-from typing import Any, ClassVar, Final, cast
+from typing import Any, ClassVar, Final, Literal, cast
 
 import msgspec
+import msgspec.inspect
 
 from vertebra import typing as vertebra_typing
 from vertebra.typing import (
@@ -26,22 +27,110 @@ from vertebra.utils.type_guards import (
     dataclass_to_dict,
     is_attrs_instance,
     is_dataclass_instance,
-    is_msgspec_struct,
 )
 
 __all__ = (
     "BaseStruct",
     "CamelizedBaseStruct",
+    "DecimalFormat",
+    "EncoderOrder",
     "FrozenBaseStruct",
     "FrozenCamelizedStruct",
+    "JsonUuidFormat",
+    "MsgPackUuidFormat",
+    "get_thread_json_encoder",
+    "get_thread_msgpack_encoder",
     "is_uuid_instance",
     "normalize_fallback_value",
     "resolve_uuid_utils_type",
     "schema_components",
 )
 
+type DecimalFormat = Literal["string", "number"] | Callable[[Decimal], Any]
+type JsonUuidFormat = Literal["canonical", "hex"]
+type MsgPackUuidFormat = Literal["canonical", "hex", "bytes"]
+type EncoderOrder = Literal["deterministic", "sorted"] | None
+
+_MAX_THREAD_ENCODERS: Final[int] = 64
 _UNLOADED_UUID_TYPE: Final[object] = object()
 _UUID_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
+
+
+class _ThreadEncoderPool(threading.local):
+    """Per-thread cache of configured msgspec JSON and MsgPack encoders."""
+
+    json_encoders: dict[tuple[Any, Any, str, EncoderOrder], msgspec.json.Encoder]
+    msgpack_encoders: dict[tuple[Any, Any, str], msgspec.msgpack.Encoder]
+
+    def __init__(self) -> None:
+        self.json_encoders = {}
+        self.msgpack_encoders = {}
+
+
+_THREAD_ENCODER_POOL: Final[_ThreadEncoderPool] = _ThreadEncoderPool()
+
+
+def get_thread_json_encoder(
+    *,
+    enc_hook: Callable[[Any], Any] | None = None,
+    decimal_format: DecimalFormat = "string",
+    uuid_format: JsonUuidFormat = "canonical",
+    order: EncoderOrder = None,
+) -> msgspec.json.Encoder:
+    """Return a thread-local msgspec JSON encoder for the requested configuration."""
+    pool = _THREAD_ENCODER_POOL.json_encoders
+    key: tuple[Any, Any, str, EncoderOrder] = (enc_hook, decimal_format, uuid_format, order)
+    try:
+        encoder = pool.get(key)
+    except TypeError:
+        return msgspec.json.Encoder(
+            enc_hook=enc_hook,
+            decimal_format=decimal_format,
+            uuid_format=uuid_format,
+            order=order,
+        )
+    if encoder is not None:
+        return encoder
+    encoder = msgspec.json.Encoder(
+        enc_hook=enc_hook,
+        decimal_format=decimal_format,
+        uuid_format=uuid_format,
+        order=order,
+    )
+    if len(pool) >= _MAX_THREAD_ENCODERS:
+        del pool[next(iter(pool))]
+    pool[key] = encoder
+    return encoder
+
+
+def get_thread_msgpack_encoder(
+    *,
+    enc_hook: Callable[[Any], Any] | None = None,
+    decimal_format: DecimalFormat = "string",
+    uuid_format: MsgPackUuidFormat = "canonical",
+) -> msgspec.msgpack.Encoder:
+    """Return a thread-local msgspec MsgPack encoder for the requested configuration."""
+    pool = _THREAD_ENCODER_POOL.msgpack_encoders
+    key: tuple[Any, Any, str] = (enc_hook, decimal_format, uuid_format)
+    try:
+        encoder = pool.get(key)
+    except TypeError:
+        return msgspec.msgpack.Encoder(
+            enc_hook=enc_hook,
+            decimal_format=decimal_format,
+            uuid_format=uuid_format,
+        )
+    if encoder is not None:
+        return encoder
+    encoder = msgspec.msgpack.Encoder(
+        enc_hook=enc_hook,
+        decimal_format=decimal_format,
+        uuid_format=uuid_format,
+    )
+    if len(pool) >= _MAX_THREAD_ENCODERS:
+        del pool[next(iter(pool))]
+    pool[key] = encoder
+    return encoder
 
 
 def resolve_uuid_utils_type() -> type[Any] | None:
@@ -83,7 +172,7 @@ def normalize_fallback_value(value: Any, *, format_name: str) -> Any:
         return dataclass_to_dict(value)
     if is_attrs_instance(value):
         return vertebra_typing.attrs_asdict(value, recurse=True)
-    if is_msgspec_struct(value):
+    if msgspec.inspect.is_struct(value):
         return _dump_msgspec_fields(value)
     numpy_value = numpy_array_enc_hook(value)
     if numpy_value is not value:

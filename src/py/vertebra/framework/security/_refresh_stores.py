@@ -732,12 +732,9 @@ class KVRefreshTokenStore:
         if raw is None:
             return None
         try:
-            decoded = decode_json(raw, type=RefreshTokenRecord)
+            return decode_json(raw, type=RefreshTokenRecord)
         except (msgspec.DecodeError, ValueError):
             return None
-        if not isinstance(decoded, RefreshTokenRecord):
-            return None
-        return decoded
 
     async def _load_index(self, key: str) -> dict[str, float]:
         raw = await self._store.get(key)

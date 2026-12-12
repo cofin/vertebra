@@ -25,6 +25,7 @@ from vertebra.agent.a2a.push import PushNotificationDispatcher
 from vertebra.agent.a2a.service import TASK_NOT_FOUND, A2AService
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import JSONRPCException
+from vertebra.cache import SyncCacheStore
 from vertebra.utils.http_client import HttpAddressDeniedError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -510,3 +511,57 @@ async def test_a2a_push_dispatcher_sends_to_validated_url_and_blocks_dns_rebindi
     with pytest.raises(ValueError, match="disallowed IP"):
         await dispatcher.dispatch("task-pin-1", event)
     assert len(webhook.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "configs",
+    [
+        [
+            PushNotificationConfig(
+                id="cfg-plain",
+                url="https://hooks.example.com/plain",
+            ),
+        ],
+        [
+            PushNotificationConfig(
+                id="cfg-auth",
+                url="https://hooks.example.com/auth",
+                token="test-token-placeholder",
+                authentication=PushNotificationAuthenticationInfo(
+                    schemes=("Bearer", "Basic"),
+                    credentials="test-token-placeholder",
+                ),
+            ),
+            PushNotificationConfig(
+                id="cfg-secondary",
+                url="https://hooks.example.com/secondary",
+                token="test-token-placeholder",
+            ),
+        ],
+    ],
+    ids=["single-plain-config", "multiple-authenticated-configs"],
+)
+def test_named_configs_roundtrip_via_sync_cache_store(configs: list[PushNotificationConfig]) -> None:
+    """Backing SyncCacheStore round-trips dict[str, PushNotificationConfig] directly via typed decode_json."""
+    store = SyncCacheStore("memory://")
+    writer = PushNotificationDispatcher(allow_insecure_webhooks=True, store=store)
+    reader = PushNotificationDispatcher(allow_insecure_webhooks=True, store=store)
+    owner_id = "tenant-a:alice"
+    task_id = "task-cache-roundtrip"
+
+    assert reader.named_configs(task_id, owner_id) == ()
+    for config in configs:
+        saved = writer.add_config(task_id, config, owner_id)
+        assert saved == config
+
+    loaded = reader.named_configs(task_id, owner_id)
+    assert loaded == tuple(sorted(configs, key=lambda item: item.id or ""))
+    for config in configs:
+        assert config.id is not None
+        assert reader.get_named_config(task_id, config.id, owner_id) == config
+
+    assert reader.named_configs(task_id, "tenant-a:bob") == ()
+    for config in configs:
+        assert config.id is not None
+        reader.delete_named_config(task_id, config.id, owner_id)
+    assert writer.named_configs(task_id, owner_id) == ()

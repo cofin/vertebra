@@ -2411,7 +2411,7 @@ class _CoroRunner(Protocol):
     def __call__[T](self, coro: Coroutine[Any, Any, T], /) -> T: ...
 
 
-class _CapturedDirectResult(msgspec.Struct, frozen=True, gc=False):
+class _CapturedDirectResult(msgspec.Struct, frozen=True):
     """Synchronous direct-submit capture paired with an optional ``on_direct_submit`` status code."""
 
     capture: "_ResponseCapture"

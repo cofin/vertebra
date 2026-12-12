@@ -68,7 +68,7 @@ __all__ = [
 _logger = logging.getLogger(__name__)
 
 
-class MCPBindingsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class MCPBindingsConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Opt into public static discovery, HTTP bearer authorization, and per-tool scope step-up."""
 
     server_card: MCPServerCard | None = None

@@ -43,7 +43,7 @@ type PoolerMode = Literal["direct", "transaction", "session", "statement", "auto
 _DSN_PASSWORD_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(password\s*=\s*)('[^']*'|\"[^\"]*\"|\S+)")
 
 
-class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
+class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     """PostgreSQL configuration supporting Cloud SQL, AlloyDB, and PgBouncer/PgCat/pgdog poolers."""
 
     dialect: ClassVar[str] = "postgres"

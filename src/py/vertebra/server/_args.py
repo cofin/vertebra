@@ -62,7 +62,7 @@ type _PostGuardReader = Callable[
 ]
 
 
-class _ParamPlan(msgspec.Struct, frozen=True, gc=False):
+class _ParamPlan(msgspec.Struct, frozen=True):
     """Pre-compiled extraction plan for a single handler parameter."""
 
     name: str

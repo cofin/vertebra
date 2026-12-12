@@ -146,7 +146,7 @@ class ProtoServiceSpec(msgspec.Struct, frozen=True, gc=False):
     methods: tuple[ProtoMethodSpec, ...]
 
 
-class ProtoSpec(msgspec.Struct, frozen=True, gc=False):
+class ProtoSpec(msgspec.Struct, frozen=True):
     """Complete parsed representation of a .proto v3 schema with codegen IR conversion."""
 
     package: str
@@ -437,9 +437,20 @@ class ProtobufGenerator(SchemaEmitter):
         """Parse a .proto v3 schema into a ProtoSpec with ObjectType and RouteMetadata IR."""
         return ProtobufParser.parse(proto_source)
 
+    @staticmethod
+    def _is_flat_primitive_message(msg_spec: ProtoMessageSpec) -> bool:
+        return all(
+            not f.repeated and f.map_value_type is None and f.proto_type in _PROTO_TO_PYTHON_TYPE
+            for f in msg_spec.fields
+        )
+
     @classmethod
     def load_runtime_types(cls, proto_source: str | Path) -> dict[str, type[msgspec.Struct]]:
-        """Dynamically construct msgspec.Struct classes (frozen=True, gc=False) from a .proto v3 schema."""
+        """Dynamically construct msgspec.Struct classes from a .proto v3 schema.
+
+        Messages with strictly flat scalar primitive fields use ``gc=False``; messages containing
+        repeated fields, maps, or nested message references retain ``gc=True``.
+        """
         spec = ProtobufParser.parse(proto_source)
         created: dict[str, type[msgspec.Struct]] = {}
         for msg_name, msg_spec in spec.messages.items():
@@ -461,12 +472,19 @@ class ProtobufGenerator(SchemaEmitter):
                     required_fields.append((f.name, py_type))
             fields_def.extend(required_fields)
             fields_def.extend(optional_fields)
-            struct_cls = msgspec.defstruct(
-                msg_name,
-                fields_def,
-                frozen=True,
-                gc=False,
-            )
+            if cls._is_flat_primitive_message(msg_spec):
+                struct_cls = msgspec.defstruct(
+                    msg_name,
+                    fields_def,
+                    frozen=True,
+                    gc=False,
+                )
+            else:
+                struct_cls = msgspec.defstruct(
+                    msg_name,
+                    fields_def,
+                    frozen=True,
+                )
             created[msg_name] = struct_cls
         return created
 
@@ -489,7 +507,10 @@ class ProtobufGenerator(SchemaEmitter):
         for msg_name, msg_spec in spec.messages.items():
             lines.append("")
             lines.append("")
-            lines.append(f"class {msg_name}(msgspec.Struct, frozen=True, gc=False):")
+            if cls._is_flat_primitive_message(msg_spec):
+                lines.append(f"class {msg_name}(msgspec.Struct, frozen=True, gc=False):")
+            else:
+                lines.append(f"class {msg_name}(msgspec.Struct, frozen=True):")
             if not msg_spec.fields:
                 lines.append("    pass")
                 continue

@@ -80,7 +80,7 @@ def parse_byte_range(range_header: str | None, total_size: int) -> ByteRange | N
     return ByteRange(start, end, total_size)
 
 
-class StreamingStorageResponse(msgspec.Struct, frozen=True, gc=False):
+class StreamingStorageResponse(msgspec.Struct, frozen=True):
     """Zero-copy chunked HTTP response descriptor backed by ObjectStore."""
 
     store: SyncObjectStore | AsyncObjectStore | None = None

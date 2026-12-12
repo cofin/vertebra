@@ -1953,7 +1953,7 @@ def activate_unbound_discovery() -> None:
             app._activate_discovery("")
 
 
-class _RouteLayers(msgspec.Struct, frozen=True, gc=False):
+class _RouteLayers(msgspec.Struct, frozen=True):
     """Route-own layer overrides captured before merging application-level layers."""
 
     exception_handlers: dict[int | type[Exception], ExceptionHandler]

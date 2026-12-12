@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import threading
 from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
 
+import attrs
 import msgspec
+import pydantic
 import pytest
 
 from vertebra import Vertebra
@@ -642,3 +647,129 @@ async def test_protocol_backed_identity_and_control_dispatch(config: QueueConfig
     assert retried is not None
     assert await service.run_next() == "processed:order-1"
     await service.close()
+
+
+@dataclass(frozen=True)
+class _IdentityLeaf:
+    """Nested dataclass for arguments_identity normalization tests."""
+
+    z_value: float | Decimal
+    a_label: str
+
+
+@dataclass(frozen=True)
+class _IdentityEnvelope:
+    """Outer dataclass containing nested dataclasses, dicts, and lists."""
+
+    meta: dict[str, Any]
+    leaf: _IdentityLeaf
+    items: list[_IdentityLeaf]
+
+
+class _IdentityStruct(msgspec.Struct):
+    """Msgspec Struct payload for arguments_identity normalization tests."""
+
+    z_value: float | Decimal
+    a_label: str
+    optional: int | msgspec.UnsetType = msgspec.UNSET
+
+
+@attrs.define
+class _IdentityAttrs:
+    """Attrs payload for arguments_identity normalization tests."""
+
+    z_value: float | Decimal
+    a_label: str
+
+
+class _IdentityPydantic(pydantic.BaseModel):
+    """Pydantic payload for arguments_identity normalization tests."""
+
+    z_value: float | Decimal
+    a_label: str
+
+
+def _identity_target(payload: Any) -> None:
+    """Signature holder for arguments_identity unit tests."""
+
+
+_IDENTITY_SIGNATURE = inspect.signature(_identity_target)
+
+
+def test_arguments_identity_normalizes_nested_dataclasses_and_structured_types() -> None:
+    """Nested dataclasses, Structs, attrs, and Pydantic models normalize deterministically to dict-equivalent keys."""
+    leaf = _IdentityLeaf(z_value=1.5, a_label="ok")
+    dc_first = _IdentityEnvelope(meta={"b": 2, "a": 1}, leaf=leaf, items=[leaf])
+    dc_reordered = _IdentityEnvelope(meta={"a": 1, "b": 2}, leaf=leaf, items=[leaf])
+    equiv_dict = {
+        "items": [{"a_label": "ok", "z_value": 1.5}],
+        "leaf": {"a_label": "ok", "z_value": 1.5},
+        "meta": {"a": 1, "b": 2},
+    }
+
+    key_first = arguments_identity("dc.task", _IDENTITY_SIGNATURE, (dc_first,), {})
+    key_repeat = arguments_identity("dc.task", _IDENTITY_SIGNATURE, (dc_first,), {})
+    key_reordered = arguments_identity("dc.task", _IDENTITY_SIGNATURE, (dc_reordered,), {})
+    key_dict = arguments_identity("dc.task", _IDENTITY_SIGNATURE, (equiv_dict,), {})
+
+    assert key_first == key_repeat == key_reordered == key_dict
+
+    leaf_dict_key = arguments_identity("struct.task", _IDENTITY_SIGNATURE, ({"a_label": "ok", "z_value": 1.5},), {})
+    assert (
+        arguments_identity("struct.task", _IDENTITY_SIGNATURE, (_IdentityStruct(z_value=1.5, a_label="ok"),), {})
+        == leaf_dict_key
+    )
+    assert (
+        arguments_identity("struct.task", _IDENTITY_SIGNATURE, (_IdentityAttrs(z_value=1.5, a_label="ok"),), {})
+        == leaf_dict_key
+    )
+    assert (
+        arguments_identity("struct.task", _IDENTITY_SIGNATURE, (_IdentityPydantic(z_value=1.5, a_label="ok"),), {})
+        == leaf_dict_key
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_number",
+    [
+        pytest.param(math.nan, id="float-nan"),
+        pytest.param(math.inf, id="float-inf"),
+        pytest.param(-math.inf, id="float-neg-inf"),
+        pytest.param(Decimal("NaN"), id="decimal-nan"),
+        pytest.param(Decimal("Infinity"), id="decimal-inf"),
+        pytest.param(Decimal("-Infinity"), id="decimal-neg-inf"),
+    ],
+)
+@pytest.mark.parametrize(
+    "wrap_payload",
+    [
+        pytest.param(lambda num: _IdentityLeaf(z_value=num, a_label="top"), id="dataclass-top"),
+        pytest.param(
+            lambda num: _IdentityEnvelope(
+                meta={"ok": 1},
+                leaf=_IdentityLeaf(z_value=num, a_label="nested"),
+                items=[],
+            ),
+            id="dataclass-nested",
+        ),
+        pytest.param(
+            lambda num: [_IdentityLeaf(z_value=num, a_label="in-list")],
+            id="dataclass-in-list",
+        ),
+        pytest.param(
+            lambda num: {"k": _IdentityLeaf(z_value=num, a_label="in-dict")},
+            id="dataclass-in-dict",
+        ),
+        pytest.param(lambda num: _IdentityStruct(z_value=num, a_label="struct"), id="msgspec-struct"),
+        pytest.param(lambda num: _IdentityAttrs(z_value=num, a_label="attrs"), id="attrs"),
+        pytest.param(lambda num: _IdentityPydantic(z_value=num, a_label="pydantic"), id="pydantic"),
+    ],
+)
+def test_arguments_identity_rejects_non_finite_values_in_structured_types(
+    bad_number: float | Decimal,
+    wrap_payload: Any,
+) -> None:
+    """Non-finite floats and Decimals inside dataclasses, Structs, attrs, or Pydantic models raise TaskIdentityError."""
+    payload = wrap_payload(bad_number)
+    with pytest.raises(TaskIdentityError):
+        arguments_identity("dc.bad", _IDENTITY_SIGNATURE, (payload,), {})

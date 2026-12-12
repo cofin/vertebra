@@ -17,7 +17,7 @@ __all__ = (
 )
 
 
-class ValkeyConfig(BaseRESPConfig, frozen=True, gc=False, kw_only=True):
+class ValkeyConfig(BaseRESPConfig, frozen=True, kw_only=True):
     """Configuration for Valkey 8.0+ / 9.0+ standalone, Sentinel, Cluster, and GCP Memorystore."""
 
     dialect: ClassVar[str] = "valkey"

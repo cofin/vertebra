@@ -10,6 +10,7 @@ import typing
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import msgspec
+from msgspec.inspect import is_struct_type
 
 from vertebra._vertebra import Request
 from vertebra.framework.di import (
@@ -67,7 +68,7 @@ type ProcedureKind = Literal["query", "mutation", "subscription"]
 type DependencyInput = Mapping[DependencyKey, Provider | Callable[..., Any]] | Sequence[Provider] | None
 
 
-class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class Procedure(msgspec.Struct, frozen=True, kw_only=True):
     """Typed RPC procedure definition (query, mutation, or subscription)."""
 
     name: str
@@ -175,7 +176,7 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 if binding.marker is not None or unwrapped in (Request, DIContext, Procedure):
                     continue
                 if inspect.isclass(binding.annotation) and (
-                    issubclass(binding.annotation, msgspec.Struct)
+                    is_struct_type(binding.annotation)
                     or dataclasses.is_dataclass(binding.annotation)
                     or hasattr(binding.annotation, "__pydantic_validator__")
                     or hasattr(binding.annotation, "__attrs_attrs__")
@@ -905,7 +906,7 @@ type _ProcGuardArgKind = Literal[
 _GUARD_DI_SCOPES: Final[frozenset[str]] = frozenset({"app", "request"})
 
 
-class _ProcGuardArg(msgspec.Struct, frozen=True, gc=False):
+class _ProcGuardArg(msgspec.Struct, frozen=True):
     """Pre-compiled positional argument descriptor for one procedure guard parameter."""
 
     kind: _ProcGuardArgKind
@@ -922,7 +923,7 @@ class _ProcGuardArg(msgspec.Struct, frozen=True, gc=False):
     """Whether the resolved DI key corresponds to a seed provider."""
 
 
-class _ProcGuardPlan(msgspec.Struct, frozen=True, gc=False):
+class _ProcGuardPlan(msgspec.Struct, frozen=True):
     """Pre-compiled execution plan for a single procedure guard."""
 
     guard: Callable[..., Any]

@@ -20,7 +20,7 @@ __all__ = (
 )
 
 
-class SybaseConfig(BaseDatabaseConfig, frozen=True, gc=False):
+class SybaseConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for the native SAP ASE / Sybase (TDS 5.0) driver."""
 
     dialect: ClassVar[str] = "sybase"

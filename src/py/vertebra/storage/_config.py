@@ -494,7 +494,7 @@ class R2Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return f"r2://{self.bucket}", opts
 
 
-class HTTPConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class HTTPConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration for HTTP/WebDAV object storage."""
 
     url: str

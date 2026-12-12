@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import msgspec
 import msgspec.inspect
+from msgspec.inspect import is_struct_type
 
 from vertebra.extensions.grpc.status import GrpcMethodKind
 
@@ -70,7 +71,7 @@ class ProtobufSchemaGenerator:
         seen: dict[str, str],
     ) -> None:
         """Recursively collect proto3 message definitions for struct_cls and any nested Struct fields."""
-        if not (isinstance(struct_cls, type) and issubclass(struct_cls, msgspec.Struct)):
+        if not is_struct_type(struct_cls):
             return
         if struct_cls.__name__ in seen:
             return

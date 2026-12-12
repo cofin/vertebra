@@ -83,7 +83,7 @@ _CORE_METHODS = frozenset(
 _UNPINNED_REVISIONS = frozenset({"beta", "draft", "head", "latest", "main", "master", "stable"})
 
 
-class ExtensionToolStep(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ExtensionToolStep(msgspec.Struct, frozen=True, kw_only=True):
     """Report an extension prerequisite or admit a verified continuation."""
 
     result: dict[str, Any] | None = None
@@ -92,14 +92,14 @@ class ExtensionToolStep(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     allow_continuation: bool = True
 
 
-class ExtensionCatalogScope(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ExtensionCatalogScope(msgspec.Struct, frozen=True, kw_only=True):
     """Narrow an existing catalog and optionally describe its selected tools."""
 
     tools: Mapping[str, str | None]
     resources: frozenset[str]
 
 
-class ExtensionBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ExtensionBinding(msgspec.Struct, frozen=True, kw_only=True):
     """Bind one pinned extension to explicit server-owned operations and policy.
 
     Handlers and hooks receive the verified request context supplied by the host.
@@ -221,7 +221,7 @@ class ExtensionBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return self.peer_validator(frozen_settings)
 
 
-class MCPExtensionRegistry(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class MCPExtensionRegistry(msgspec.Struct, frozen=True, kw_only=True):
     """An immutable collection of complete extension bindings in registration order."""
 
     bindings: tuple[ExtensionBinding, ...] = ()

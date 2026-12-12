@@ -113,7 +113,7 @@ def resolve_tns_alias(contents: str, alias: str) -> OracleConnectDescriptor | No
     return OracleConnectDescriptor.resolve_tns_alias(contents, alias)
 
 
-class OracleWallet(FrozenBaseStruct, frozen=True, gc=False):
+class OracleWallet(FrozenBaseStruct, frozen=True):
     """In-memory representation of an Oracle Autonomous Database Cloud Wallet."""
 
     tnsnames_ora: str = ""

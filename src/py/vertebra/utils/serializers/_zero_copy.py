@@ -6,9 +6,10 @@ import dataclasses
 import inspect
 import struct
 import threading
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 import msgspec
+from msgspec.inspect import is_struct_type
 
 from vertebra._vertebra import (
     hydrate_one_vectorcall,
@@ -16,6 +17,12 @@ from vertebra._vertebra import (
     instantiate_struct_vectorcall,
     orm_to_struct_vectorcall,
     pack_grpc_lpm_frame,
+)
+from vertebra.utils.serializers._json import _normalize_supported_value
+from vertebra.utils.serializers._msgpack import _normalize_msgpack_enc_value
+from vertebra.utils.serializers._schema import (
+    get_thread_json_encoder,
+    get_thread_msgpack_encoder,
 )
 
 if TYPE_CHECKING:
@@ -53,36 +60,28 @@ type TypeAdapterKind = Literal[
 def encode_json_into_arena(
     value: Any,
     *,
-    enc_hook: Callable[[Any], Any],
+    enc_hook: Callable[[Any], Any] | None = None,
     offset: int = 0,
 ) -> memoryview:
     """Encode value into the thread-local JSON bytearray arena at offset and return a memoryview."""
-    buf = _ARENA.json_buf
-    enc = _get_thread_json_encoder(enc_hook)
-    try:
-        enc.encode_into(value, buf, offset)
-    except BufferError:
-        buf = bytearray(4096)
-        _ARENA.json_buf = buf
-        enc.encode_into(value, buf, offset)
+    active_hook = _normalize_supported_value if enc_hook is None else enc_hook
+    buf = _acquire_writable_arena_buf("json_buf", offset)
+    enc = get_thread_json_encoder(enc_hook=active_hook)
+    enc.encode_into(value, buf, offset)
     return memoryview(buf)
 
 
 def encode_msgpack_into_arena(
     value: Any,
     *,
-    enc_hook: Callable[[Any], Any],
+    enc_hook: Callable[[Any], Any] | None = None,
     offset: int = 0,
 ) -> memoryview:
     """Encode value into the thread-local MsgPack bytearray arena at offset and return a memoryview."""
-    buf = _ARENA.msgpack_buf
-    enc = _get_thread_msgpack_encoder(enc_hook)
-    try:
-        enc.encode_into(value, buf, offset)
-    except BufferError:
-        buf = bytearray(4096)
-        _ARENA.msgpack_buf = buf
-        enc.encode_into(value, buf, offset)
+    active_hook = _normalize_msgpack_enc_value if enc_hook is None else enc_hook
+    buf = _acquire_writable_arena_buf("msgpack_buf", offset)
+    enc = get_thread_msgpack_encoder(enc_hook=active_hook)
+    enc.encode_into(value, buf, offset)
     return memoryview(buf)
 
 
@@ -121,12 +120,12 @@ def encode_grpc_frame_into(
         _LPM_STRUCT.pack_into(buf, 0, int(compressed), len(json_bytes))
         return memoryview(buf)
 
-    active_hook = enc_hook or _default_zero_copy_enc_hook
+    active_hook = _default_zero_copy_enc_hook if enc_hook is None else enc_hook
     if "json" in format:
-        enc_json = _get_thread_json_encoder(active_hook)
+        enc_json = get_thread_json_encoder(enc_hook=active_hook)
         enc_json.encode_into(value, buf, GRPC_LPM_HEADER_LEN)
     else:
-        enc_mp = _get_thread_msgpack_encoder(active_hook)
+        enc_mp = get_thread_msgpack_encoder(enc_hook=active_hook)
         enc_mp.encode_into(value, buf, GRPC_LPM_HEADER_LEN)
 
     payload_len = len(buf) - GRPC_LPM_HEADER_LEN
@@ -199,7 +198,7 @@ def decode_grpc_frames(
     return items
 
 
-class TypeCodecPlan(msgspec.Struct, frozen=True, gc=False):
+class TypeCodecPlan(msgspec.Struct, frozen=True):
     """Pre-compiled zero-copy decode, encode, and row-hydration plan for a target type."""
 
     target_type: Any
@@ -286,20 +285,32 @@ class TypeCodecPlan(msgspec.Struct, frozen=True, gc=False):
 class TypeCodecRegistry:
     """Thread-safe registry compiling and caching TypeCodecPlan instances per Python type."""
 
-    _cache: dict[Any, TypeCodecPlan] = {}
-    _lock = threading.Lock()
+    _MAX_CACHE_SIZE: Final[int] = 1024
+    _cache: ClassVar[dict[Any, TypeCodecPlan]] = {}
+    _lock: ClassVar[threading.Lock] = threading.Lock()
 
     @classmethod
     def compile(cls, target_type: Any = Any) -> TypeCodecPlan:
         """Return a cached or newly compiled TypeCodecPlan for target_type."""
         key = Any if target_type is None else target_type
-        cached = cls._cache.get(key)
+        try:
+            cached = cls._cache.get(key)
+        except TypeError:
+            return cls._build_plan(key)
         if cached is not None:
             return cached
 
         plan = cls._build_plan(key)
         with cls._lock:
-            cls._cache[key] = plan
+            current = cls._cache
+            existing = current.get(key)
+            if existing is not None:
+                return existing
+            updated = dict(current)
+            if len(updated) >= cls._MAX_CACHE_SIZE:
+                del updated[next(iter(updated))]
+            updated[key] = plan
+            cls._cache = updated
         return plan
 
     @classmethod
@@ -324,18 +335,16 @@ class TypeCodecRegistry:
         json_dec: Callable[[Any], Any]
         mp_dec: Callable[[Any], Any]
 
-        if is_cls and issubclass(target_type, msgspec.Struct):
+        if is_struct_type(target_type):
             json_dec = msgspec.json.Decoder(target_type).decode
             mp_dec = msgspec.msgpack.Decoder(target_type).decode
-            json_enc = msgspec.json.Encoder(enc_hook=_default_zero_copy_enc_hook).encode
-            mp_enc = msgspec.msgpack.Encoder(enc_hook=_default_zero_copy_enc_hook).encode
             return TypeCodecPlan(
                 target_type=target_type,
                 kind="msgspec",
                 json_decoder=json_dec,
                 msgpack_decoder=mp_dec,
-                json_encoder=json_enc,
-                msgpack_encoder=mp_enc,
+                json_encoder=_encode_zero_copy_json,
+                msgpack_encoder=_encode_zero_copy_msgpack,
             )
 
         pyd_validator = getattr(target_type, "__pydantic_validator__", None) if is_cls else None
@@ -345,19 +354,19 @@ class TypeCodecRegistry:
             val_python = pyd_validator.validate_python
             to_json = pyd_serializer.to_json
             mp_raw_dec = msgspec.msgpack.decode
-            mp_enc = msgspec.msgpack.Encoder(enc_hook=_default_zero_copy_enc_hook).encode
 
             def _pyd_json_dec(buf: Any, _vj: Any = val_json) -> Any:
-                try:
+                if isinstance(buf, bytes | bytearray | str):
                     return _vj(buf)
-                except TypeError:
-                    return _vj(bytes(buf))
+                return _vj(bytes(buf))
 
             def _pyd_mp_dec(buf: Any, _vp: Any = val_python, _md: Any = mp_raw_dec) -> Any:
                 return _vp(_md(buf))
 
-            def _pyd_mp_enc(v: Any, _ps: Any = pyd_serializer, _me: Any = mp_enc) -> bytes:
-                return cast("bytes", _me(_ps.to_python(v, mode="json")))
+            def _pyd_mp_enc(v: Any, _ps: Any = pyd_serializer) -> bytes:
+                return get_thread_msgpack_encoder(enc_hook=_default_zero_copy_enc_hook).encode(
+                    _ps.to_python(v, mode="json")
+                )
 
             return TypeCodecPlan(
                 target_type=target_type,
@@ -405,34 +414,25 @@ class TypeCodecRegistry:
                 json_dec = _attrs_json_dec
                 mp_dec = _attrs_mp_dec
 
-            def _attrs_enc_hook(obj: Any) -> Any:
-                if hasattr(obj, "__attrs_attrs__"):
-                    return {a.name: getattr(obj, a.name) for a in obj.__attrs_attrs__}
-                return _default_zero_copy_enc_hook(obj)
-
-            json_enc = msgspec.json.Encoder(enc_hook=_attrs_enc_hook).encode
-            mp_enc = msgspec.msgpack.Encoder(enc_hook=_attrs_enc_hook).encode
             return TypeCodecPlan(
                 target_type=target_type,
                 kind="attrs",
                 json_decoder=json_dec,
                 msgpack_decoder=mp_dec,
-                json_encoder=json_enc,
-                msgpack_encoder=mp_enc,
+                json_encoder=_encode_attrs_json,
+                msgpack_encoder=_encode_attrs_msgpack,
             )
 
         if is_cls and dataclasses.is_dataclass(target_type):
             json_dec = msgspec.json.Decoder(target_type).decode
             mp_dec = msgspec.msgpack.Decoder(target_type).decode
-            json_enc = msgspec.json.Encoder(enc_hook=_default_zero_copy_enc_hook).encode
-            mp_enc = msgspec.msgpack.Encoder(enc_hook=_default_zero_copy_enc_hook).encode
             return TypeCodecPlan(
                 target_type=target_type,
                 kind="dataclass",
                 json_decoder=json_dec,
                 msgpack_decoder=mp_dec,
-                json_encoder=json_enc,
-                msgpack_encoder=mp_enc,
+                json_encoder=_encode_zero_copy_json,
+                msgpack_encoder=_encode_zero_copy_msgpack,
             )
 
         if target_type is Any:
@@ -441,8 +441,8 @@ class TypeCodecRegistry:
                 kind="generic",
                 json_decoder=msgspec.json.decode,
                 msgpack_decoder=msgspec.msgpack.decode,
-                json_encoder=msgspec.json.Encoder(enc_hook=_default_zero_copy_enc_hook).encode,
-                msgpack_encoder=msgspec.msgpack.Encoder(enc_hook=_default_zero_copy_enc_hook).encode,
+                json_encoder=_encode_zero_copy_json,
+                msgpack_encoder=_encode_zero_copy_msgpack,
             )
 
         try:
@@ -464,8 +464,8 @@ class TypeCodecRegistry:
             kind="generic",
             json_decoder=json_dec,
             msgpack_decoder=mp_dec,
-            json_encoder=msgspec.json.Encoder(enc_hook=_default_zero_copy_enc_hook).encode,
-            msgpack_encoder=msgspec.msgpack.Encoder(enc_hook=_default_zero_copy_enc_hook).encode,
+            json_encoder=_encode_zero_copy_json,
+            msgpack_encoder=_encode_zero_copy_msgpack,
         )
 
 
@@ -476,47 +476,71 @@ class _ThreadLocalArena(threading.local):
         self.json_buf = bytearray(4096)
         self.msgpack_buf = bytearray(4096)
         self.grpc_buf = bytearray(4096)
-        self.json_encoder: msgspec.json.Encoder | None = None
-        self.msgpack_encoder: msgspec.msgpack.Encoder | None = None
 
 
 _ARENA = _ThreadLocalArena()
 
 
-def _get_thread_json_encoder(enc_hook: Callable[[Any], Any]) -> msgspec.json.Encoder:
-    """Return the thread-local msgspec JSON Encoder."""
-    enc = _ARENA.json_encoder
-    if enc is None:
-        enc = msgspec.json.Encoder(enc_hook=enc_hook)
-        _ARENA.json_encoder = enc
-    return enc
-
-
-def _get_thread_msgpack_encoder(enc_hook: Callable[[Any], Any]) -> msgspec.msgpack.Encoder:
-    """Return the thread-local msgspec MsgPack Encoder."""
-    enc = _ARENA.msgpack_encoder
-    if enc is None:
-        enc = msgspec.msgpack.Encoder(enc_hook=enc_hook)
-        _ARENA.msgpack_encoder = enc
-    return enc
+def _acquire_writable_arena_buf(
+    attr_name: Literal["json_buf", "msgpack_buf", "grpc_buf"],
+    offset: int,
+) -> bytearray:
+    """Return a writable thread-local arena bytearray, rotating in O(1) if a memoryview is held."""
+    buf: bytearray = getattr(_ARENA, attr_name)
+    probe_floor = max(offset, 0)
+    try:
+        if len(buf) > probe_floor:
+            buf.pop()
+        else:
+            buf.append(0)
+            buf.pop()
+    except BufferError:
+        buf = bytearray(max(4096, offset))
+        setattr(_ARENA, attr_name, buf)
+    if offset > 0 and len(buf) < offset:
+        buf.extend(b"\x00" * (offset - len(buf)))
+    return buf
 
 
 def _acquire_writable_grpc_buf(target_buf: bytearray | None) -> bytearray:
     """Return a writable bytearray with at least 5 header bytes, rotating the thread-local buffer if locked."""
     if target_buf is not None:
+        if len(target_buf) > GRPC_LPM_HEADER_LEN:
+            target_buf.pop()
+        else:
+            target_buf.append(0)
+            target_buf.pop()
         if len(target_buf) < GRPC_LPM_HEADER_LEN:
             target_buf.extend(b"\x00" * (GRPC_LPM_HEADER_LEN - len(target_buf)))
         return target_buf
-    buf = _ARENA.grpc_buf
-    try:
-        if len(buf) < GRPC_LPM_HEADER_LEN:
-            buf.extend(b"\x00" * (GRPC_LPM_HEADER_LEN - len(buf)))
-        else:
-            del buf[GRPC_LPM_HEADER_LEN:]
-    except BufferError:
-        buf = bytearray(GRPC_LPM_HEADER_LEN)
-        _ARENA.grpc_buf = buf
-    return buf
+    return _acquire_writable_arena_buf("grpc_buf", GRPC_LPM_HEADER_LEN)
+
+
+def _encode_zero_copy_json(value: Any) -> bytes:
+    """Encode value to JSON bytes using the calling thread's pooled encoder."""
+    return get_thread_json_encoder(enc_hook=_default_zero_copy_enc_hook).encode(value)
+
+
+def _encode_zero_copy_msgpack(value: Any) -> bytes:
+    """Encode value to MessagePack bytes using the calling thread's pooled encoder."""
+    return get_thread_msgpack_encoder(enc_hook=_default_zero_copy_enc_hook).encode(value)
+
+
+def _attrs_enc_hook(obj: Any) -> Any:
+    """Fallback encoder hook converting attrs instances into field mappings."""
+    if hasattr(obj, "__attrs_attrs__"):
+        return {a.name: getattr(obj, a.name) for a in obj.__attrs_attrs__}
+    return _default_zero_copy_enc_hook(obj)
+
+
+def _encode_attrs_json(value: Any) -> bytes:
+    """Encode attrs value to JSON bytes using the calling thread's pooled encoder."""
+    return get_thread_json_encoder(enc_hook=_attrs_enc_hook).encode(value)
+
+
+def _encode_attrs_msgpack(value: Any) -> bytes:
+    """Encode attrs value to MessagePack bytes using the calling thread's pooled encoder."""
+    return get_thread_msgpack_encoder(enc_hook=_attrs_enc_hook).encode(value)
 
 
 def _default_zero_copy_enc_hook(val: Any) -> Any:

@@ -58,7 +58,7 @@ class EmailAttachment(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     content_id: str | None = None
 
 
-class EmailMessage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class EmailMessage(msgspec.Struct, frozen=True, kw_only=True):
     """Outbound transactional email message."""
 
     subject: str
@@ -76,7 +76,7 @@ class EmailMessage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     metadata: dict[str, str] = msgspec.field(default_factory=dict)
 
 
-class EmailReceipt(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class EmailReceipt(msgspec.Struct, frozen=True, kw_only=True):
     """Delivery confirmation receipt returned by an email transport."""
 
     message_id: str
@@ -85,7 +85,7 @@ class EmailReceipt(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     raw_response: dict[str, Any] = msgspec.field(default_factory=dict)
 
 
-class WebhookEvent(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class WebhookEvent(msgspec.Struct, frozen=True, kw_only=True):
     """Typed representation of an incoming provider delivery or bounce webhook."""
 
     provider: EmailBackendType

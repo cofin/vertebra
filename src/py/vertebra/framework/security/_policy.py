@@ -169,7 +169,7 @@ class OptionalPolicy(AuthenticationPolicy, frozen=True, gc=False, kw_only=True):
             raise ImproperConfigurationError(msg)
 
 
-class PresentedCredential[T](msgspec.Struct, frozen=True, gc=False):
+class PresentedCredential[T](msgspec.Struct, frozen=True):
     """Raw credential extracted from a request transport slot before verification."""
 
     value: T
@@ -181,7 +181,7 @@ class PresentedCredential[T](msgspec.Struct, frozen=True, gc=False):
         return f"PresentedCredential(value=<redacted>, slot={self.slot!r}, mechanism={self.mechanism!r})"
 
 
-class Authenticated[T](msgspec.Struct, frozen=True, gc=False):
+class Authenticated[T](msgspec.Struct, frozen=True):
     """Successful authentication outcome carrying a principal, evidence, and optional credential restrictions."""
 
     principal: T

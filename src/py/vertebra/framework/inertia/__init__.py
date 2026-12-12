@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import msgspec
+from msgspec.inspect import is_struct
 
 from vertebra.build._assets import AssetManifest, EarlyHintsSpec, ResolvedAssetTags
 from vertebra.framework._plugins import InitPlugin
@@ -273,7 +274,7 @@ class InertiaResponse(msgspec.Struct, frozen=True):
 
     def __post_init__(self) -> None:
         """Convert top-level ``msgspec.Struct`` props preserving ``rename=`` aliases or copy mappings into a dict."""
-        if isinstance(self.props, msgspec.Struct):
+        if is_struct(self.props):
             converted = msgspec.to_builtins(self.props)
             if not isinstance(converted, dict):
                 msg = f"InertiaResponse.props struct must serialize to a mapping, got {type(converted).__name__}"

@@ -63,7 +63,7 @@ class SessionNotFoundError(Exception):
     """Raised when an agent session is not found or owner access is unauthorized."""
 
 
-class ChatRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True, forbid_unknown_fields=True):
+class ChatRequest(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     """Request payload for starting or continuing an agent conversation turn."""
 
     message: str
@@ -80,7 +80,7 @@ class ChatRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True, forbid_un
     """Optional caller-supplied dynamic context, ignored unless `allow_client_dynamic_context=True`."""
 
 
-class TurnResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class TurnResult(msgspec.Struct, frozen=True, kw_only=True):
     """Synchronous outcome of an agent turn."""
 
     session_id: str
@@ -109,7 +109,7 @@ class ConfirmationDecisionRequest(msgspec.Struct, frozen=True, gc=False, kw_only
     reason: str | None = None
 
 
-class SessionHistory(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class SessionHistory(msgspec.Struct, frozen=True, kw_only=True):
     """Conversation history for an owner-scoped agent session."""
 
     session_id: str
@@ -528,7 +528,7 @@ class AgentChatController(StreamHostMixin):
         return ANONYMOUS_OWNER
 
 
-class _QueuedTurn(msgspec.Struct, gc=False, kw_only=True):
+class _QueuedTurn(msgspec.Struct, kw_only=True):
     """Owner and lifecycle state for a process-local turn stream."""
 
     owner: str

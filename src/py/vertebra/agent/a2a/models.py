@@ -8,7 +8,7 @@ from typing import Any, Literal, cast
 import msgspec
 
 from vertebra.typing import FrozenCamelizedStruct
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import encode_json_bytes, to_json_builtins
 from vertebra.utils.validation import contains_control_or_whitespace
 
 __all__ = (
@@ -209,7 +209,7 @@ class TaskPushNotificationConfig(FrozenCamelizedStruct, frozen=True, kw_only=Tru
     config: PushNotificationConfig
 
 
-class A2ASendOptions(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class A2ASendOptions(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration shared by both A2A message operations."""
 
     return_immediately: bool = False
@@ -219,7 +219,7 @@ class A2ASendOptions(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     metadata: dict[str, Any] | None = None
 
 
-class A2ATaskPage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class A2ATaskPage(msgspec.Struct, frozen=True, kw_only=True):
     """A page of visible tasks and its cursor metadata."""
 
     tasks: tuple[Task, ...]
@@ -401,7 +401,7 @@ class AgentCard(FrozenCamelizedStruct, frozen=True, kw_only=True):
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize AgentCard to a camelCase Python dictionary."""
-        card = cast("dict[str, Any]", decode_json(encode_json_bytes(self)))
+        card = cast("dict[str, Any]", to_json_builtins(self))
         card.setdefault("version", self.version)
         for interface in card.get("supportedInterfaces", ()):
             if interface.get("tenant") is None:

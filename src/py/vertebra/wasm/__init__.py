@@ -15,8 +15,8 @@ from vertebra.utils.serializers import (
     TypeCodecRegistry,
     decode_json,
     decode_msgpack,
-    encode_json_into,
-    encode_msgpack_into,
+    encode_json_into_arena,
+    encode_msgpack_into_arena,
 )
 
 __all__ = (
@@ -39,7 +39,7 @@ class WASMExecutionError(RuntimeError):
     """Raised when a WebAssembly guest module traps or exceeds its fuel/memory budget."""
 
 
-class WASMHttpEnvelope(msgspec.Struct, frozen=True, gc=False, array_like=True):
+class WASMHttpEnvelope(msgspec.Struct, frozen=True, array_like=True):
     """Compact array-like WASI HTTP request envelope for zero-copy Wasm guest dispatch."""
 
     method: str
@@ -48,7 +48,7 @@ class WASMHttpEnvelope(msgspec.Struct, frozen=True, gc=False, array_like=True):
     body: bytes = b""
 
 
-class WASMHttpResponse(msgspec.Struct, frozen=True, gc=False, array_like=True):
+class WASMHttpResponse(msgspec.Struct, frozen=True, array_like=True):
     """Compact array-like WASI HTTP response envelope returned by Wasm guest handlers."""
 
     status: int = 200
@@ -56,7 +56,7 @@ class WASMHttpResponse(msgspec.Struct, frozen=True, gc=False, array_like=True):
     body: bytes = b""
 
 
-class WASMSandboxPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class WASMSandboxPolicy(msgspec.Struct, frozen=True, kw_only=True):
     """Capability-based WASI 0.2 sandbox policy for untrusted Wasm plugins and agent tools.
 
     ``allow_network``, ``allowed_preopen_dirs``, and ``env_vars`` widen guest privilege. A module
@@ -109,7 +109,7 @@ class WASMSandboxPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 raise ValueError(msg)
 
 
-class WASMModuleConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class WASMModuleConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration for a registered WebAssembly guest module."""
 
     name: str
@@ -459,32 +459,43 @@ class WASMPluginHost:
         return_type: Any = Any,
         fuel_cost: int = 100,
     ) -> Any:
-        """Encode payload into a reusable buffer via msgspec.json.Encoder.encode_into and decode the guest response."""
-        buf = bytearray(256)
-        encode_json_into(payload, buf, 0)
-        mv = memoryview(buf)
-        policy = self._policy(module_name)
-        if len(mv) > policy.max_memory_bytes:
-            msg = f"Wasm payload size {len(mv)} exceeds max_memory_bytes ({policy.max_memory_bytes})"
-            raise WASMExecutionError(msg)
+        """Encode payload into the thread-local JSON arena and decode the guest response."""
+        mv = encode_json_into_arena(payload)
+        arena_buf = mv.obj
+        raw_out_view: memoryview | None = None
+        try:
+            policy = self._policy(module_name)
+            if len(mv) > policy.max_memory_bytes:
+                msg = f"Wasm payload size {len(mv)} exceeds max_memory_bytes ({policy.max_memory_bytes})"
+                raise WASMExecutionError(msg)
 
-        fn = self._host_exports.get((module_name, export_name))
-        if fn is not None:
-            raw_out = self._invoke_host_export(policy, module_name, export_name, fn, mv, fuel_cost=fuel_cost)
-            if isinstance(raw_out, bytes | bytearray | memoryview | str):
-                if isinstance(raw_out, str):
-                    return decode_json(raw_out, type=return_type)
-                plan = TypeCodecRegistry.compile(return_type)
-                return plan.decode_buffer(raw_out, format="json")
-            if return_type is not Any and not isinstance(raw_out, return_type):
-                return msgspec.convert(raw_out, type=return_type)
-            return raw_out
-
-        raw_res = self.call_export(module_name, export_name, bytes(mv), fuel_cost=fuel_cost)
-        if isinstance(raw_res, bytes | bytearray | memoryview):
-            plan = TypeCodecRegistry.compile(return_type)
-            return plan.decode_buffer(raw_res, format="json")
-        return decode_json(str(raw_res), type=return_type)
+            fn = self._host_exports.get((module_name, export_name))
+            if fn is not None:
+                raw_out = self._invoke_host_export(policy, module_name, export_name, fn, mv, fuel_cost=fuel_cost)
+                if isinstance(raw_out, memoryview) and raw_out.obj is arena_buf:
+                    raw_out_view = raw_out
+                if isinstance(raw_out, bytes | bytearray | memoryview | str):
+                    if isinstance(raw_out, str):
+                        result = decode_json(raw_out, type=return_type)
+                    else:
+                        plan = TypeCodecRegistry.compile(return_type)
+                        result = plan.decode_buffer(raw_out, format="json")
+                elif return_type is not Any and not isinstance(raw_out, return_type):
+                    result = msgspec.convert(raw_out, type=return_type)
+                else:
+                    result = raw_out
+            else:
+                raw_res = self.call_export(module_name, export_name, bytes(mv), fuel_cost=fuel_cost)
+                if isinstance(raw_res, bytes | bytearray | memoryview):
+                    plan = TypeCodecRegistry.compile(return_type)
+                    result = plan.decode_buffer(raw_res, format="json")
+                else:
+                    result = decode_json(raw_res if isinstance(raw_res, str) else str(raw_res), type=return_type)
+            return _detach_arena_view(result, arena_buf, return_type)
+        finally:
+            if raw_out_view is not None:
+                raw_out_view.release()
+            mv.release()
 
     def call_msgpack(
         self,
@@ -495,30 +506,40 @@ class WASMPluginHost:
         return_type: Any = Any,
         fuel_cost: int = 100,
     ) -> Any:
-        """Encode payload into a reusable buffer via msgspec.msgpack.Encoder.encode_into and decode the guest response."""
-        buf = bytearray(256)
-        encode_msgpack_into(payload, buf, 0)
-        mv = memoryview(buf)
-        policy = self._policy(module_name)
-        if len(mv) > policy.max_memory_bytes:
-            msg = f"Wasm payload size {len(mv)} exceeds max_memory_bytes ({policy.max_memory_bytes})"
-            raise WASMExecutionError(msg)
+        """Encode payload into the thread-local MessagePack arena and decode the guest response."""
+        mv = encode_msgpack_into_arena(payload)
+        arena_buf = mv.obj
+        raw_out_view: memoryview | None = None
+        try:
+            policy = self._policy(module_name)
+            if len(mv) > policy.max_memory_bytes:
+                msg = f"Wasm payload size {len(mv)} exceeds max_memory_bytes ({policy.max_memory_bytes})"
+                raise WASMExecutionError(msg)
 
-        fn = self._host_exports.get((module_name, export_name))
-        if fn is not None:
-            raw_out = self._invoke_host_export(policy, module_name, export_name, fn, mv, fuel_cost=fuel_cost)
-            if isinstance(raw_out, bytes | bytearray | memoryview):
-                plan = TypeCodecRegistry.compile(return_type)
-                return plan.decode_buffer(raw_out, format="msgpack")
-            if return_type is not Any and not isinstance(raw_out, return_type):
-                return msgspec.convert(raw_out, type=return_type)
-            return raw_out
-
-        raw_res = self.call_export(module_name, export_name, bytes(mv), fuel_cost=fuel_cost)
-        if isinstance(raw_res, bytes | bytearray | memoryview):
-            plan = TypeCodecRegistry.compile(return_type)
-            return plan.decode_buffer(raw_res, format="msgpack")
-        return decode_msgpack(bytes(raw_res), type=return_type)
+            fn = self._host_exports.get((module_name, export_name))
+            if fn is not None:
+                raw_out = self._invoke_host_export(policy, module_name, export_name, fn, mv, fuel_cost=fuel_cost)
+                if isinstance(raw_out, memoryview) and raw_out.obj is arena_buf:
+                    raw_out_view = raw_out
+                if isinstance(raw_out, bytes | bytearray | memoryview):
+                    plan = TypeCodecRegistry.compile(return_type)
+                    result = plan.decode_buffer(raw_out, format="msgpack")
+                elif return_type is not Any and not isinstance(raw_out, return_type):
+                    result = msgspec.convert(raw_out, type=return_type)
+                else:
+                    result = raw_out
+            else:
+                raw_res = self.call_export(module_name, export_name, bytes(mv), fuel_cost=fuel_cost)
+                if isinstance(raw_res, bytes | bytearray | memoryview):
+                    plan = TypeCodecRegistry.compile(return_type)
+                    result = plan.decode_buffer(raw_res, format="msgpack")
+                else:
+                    result = decode_msgpack(bytes(raw_res), type=return_type)
+            return _detach_arena_view(result, arena_buf, return_type)
+        finally:
+            if raw_out_view is not None:
+                raw_out_view.release()
+            mv.release()
 
     def dispatch_http(
         self,
@@ -626,6 +647,15 @@ class WASMPluginHost:
             msg = f"Export {export_name!r} not found in Wasm module {module_name!r}"
             raise WASMExecutionError(msg)
         return exports_map[export_name]
+
+
+def _detach_arena_view(result: Any, arena_buf: Any, return_type: Any) -> Any:
+    """Copy a returned memoryview aliasing ``arena_buf`` so releasing the arena view never invalidates it."""
+    if isinstance(result, memoryview) and result.obj is arena_buf:
+        copied = bytes(result)
+        result.release()
+        return memoryview(copied) if return_type is memoryview else copied
+    return result
 
 
 def _has_runtime_attr(target: Any, attr: str, *, instantiate_if_missing: bool = False) -> bool:

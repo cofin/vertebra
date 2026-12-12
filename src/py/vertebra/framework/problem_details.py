@@ -76,7 +76,7 @@ class ProblemDetailsException(HTTPException):
             return ""
 
 
-class ProblemDetailsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ProblemDetailsConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Immutable configuration for RFC 9457 Problem Details exception handling."""
 
     enable_for_all_http_exceptions: bool = False

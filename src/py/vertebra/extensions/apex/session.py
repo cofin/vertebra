@@ -56,7 +56,7 @@ class OraclePoolLike(Protocol):
         ...
 
 
-class ApexSessionContext(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ApexSessionContext(msgspec.Struct, frozen=True, kw_only=True):
     """Identity, VPD namespace, and session context for Oracle APEX."""
 
     app_id: int
@@ -83,7 +83,7 @@ class ApexSessionContext(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                     raise ValueError(msg)
 
 
-class ApexHandoffClaims(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ApexHandoffClaims(msgspec.Struct, frozen=True, kw_only=True):
     """Signed session handoff claims minted by an Oracle APEX page orauthentication callback."""
 
     app_id: int

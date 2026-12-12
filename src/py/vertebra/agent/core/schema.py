@@ -486,7 +486,7 @@ class SchemaBuilder:
                     fields.append((param_name, field_type, default_val))
 
         struct_name = f"_{getattr(fn, '__name__', 'Tool').lstrip('_') or 'Tool'}Input"
-        param_struct = msgspec.defstruct(struct_name, fields, kw_only=True, gc=False)
+        param_struct = msgspec.defstruct(struct_name, fields, kw_only=True)
         (_,), component_defs = schema_components(
             (param_struct,),
             schema_hook=self._fallback_schema_hook,

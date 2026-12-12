@@ -5,8 +5,10 @@ from __future__ import annotations
 import importlib
 import subprocess
 import sys
+import threading
 import warnings
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any, cast, get_args, get_origin
 
@@ -21,6 +23,7 @@ from litestar.testing import TestClient
 from sqlspec.extensions.litestar import SQLSpecPlugin as LitestarSQLSpecPlugin
 
 import vertebra.extensions.sqlspec as sqlspec_ext
+import vertebra.extensions.sqlspec._driver.config as sqlspec_driver_config
 from vertebra.db.adapters.bigquery import AsyncBigQueryDriver, BigQueryConfig, SyncBigQueryDriver
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
@@ -876,3 +879,64 @@ def test_create_sqlspec_plugin_vertebra_empty_config_raises() -> None:
     """Verify create_sqlspec_plugin(framework='vertebra') with no configs raises ImproperConfigurationError."""
     with pytest.raises(ImproperConfigurationError, match="at least one database configuration"):
         create_sqlspec_plugin(framework="vertebra")
+
+
+def test_adapter_init_param_names_concurrent_barrier_and_cap() -> None:
+    """Verify _adapter_init_param_names is thread-safe under 8 concurrent callers and caps cache size at 512."""
+    thread_count = 8
+    total_classes = 520
+    per_thread = total_classes // thread_count
+
+    def _make_adapter_cls(idx: int) -> type[Any]:
+        def _init(self: Any, dsn: str, share_pool: bool = False, replicas: Any = None) -> None:
+            _ = (self, dsn, share_pool, replicas)
+
+        return type(f"_DynamicAdapter{idx}", (), {"__init__": _init})
+
+    dynamic_classes = [_make_adapter_cls(idx) for idx in range(total_classes)]
+    barrier = threading.Barrier(thread_count)
+
+    def _worker(worker_id: int) -> list[frozenset[str]]:
+        start = worker_id * per_thread
+        chunk = dynamic_classes[start : start + per_thread]
+        barrier.wait()
+        return [sqlspec_driver_config._adapter_init_param_names(adapter_cls) for adapter_cls in chunk]
+
+    with ThreadPoolExecutor(max_workers=thread_count) as pool:
+        futures = [pool.submit(_worker, idx) for idx in range(thread_count)]
+        observed_results = [params for future in futures for params in future.result(timeout=15)]
+
+    assert len(observed_results) == total_classes
+    assert all(params == frozenset({"self", "dsn", "share_pool", "replicas"}) for params in observed_results)
+    assert len(sqlspec_driver_config._ADAPTER_INIT_PARAMS_CACHE) <= sqlspec_driver_config._MAX_ADAPTER_INIT_CACHE
+    assert sqlspec_driver_config._MAX_ADAPTER_INIT_CACHE == 512
+
+
+@pytest.mark.parametrize(
+    ("unhashable_adapter", "expected_params"),
+    [
+        (
+            type("_UnhashableMeta", (type,), {"__hash__": None})(
+                "_UnhashableAdapter",
+                (),
+                {"__init__": lambda self, is_replica=False: None},
+            ),
+            frozenset({"self", "is_replica"}),
+        ),
+        (
+            type("_UnhashableBadInitMeta", (type,), {"__hash__": None})(
+                "_UnhashableBadInitAdapter",
+                (),
+                {"__init__": 42},
+            ),
+            frozenset(),
+        ),
+    ],
+    ids=["unhashable-valid-init", "unhashable-invalid-init"],
+)
+def test_adapter_init_param_names_handles_unhashable_classes(
+    unhashable_adapter: type[Any],
+    expected_params: frozenset[str],
+) -> None:
+    """Verify _adapter_init_param_names handles unhashable adapter classes without raising TypeError."""
+    assert sqlspec_driver_config._adapter_init_param_names(unhashable_adapter) == expected_params

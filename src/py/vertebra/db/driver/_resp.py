@@ -155,7 +155,7 @@ def is_resp_auth_rejection(exc: BaseException) -> bool:
     )
 
 
-class BaseRESPConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
+class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     """Shared frozen configuration base for Redis and Valkey RESP3 adapters."""
 
     dialect: ClassVar[str] = "resp"

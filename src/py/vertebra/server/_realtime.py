@@ -51,7 +51,7 @@ _SHARED_LOCK = threading.Lock()
 _SHARED: dict[tuple[tuple[str, int], ...], RealtimeConnections] = {}
 
 
-class RealtimeRequest(msgspec.Struct, frozen=True, gc=False):
+class RealtimeRequest(msgspec.Struct, frozen=True):
     """A realtime operation copied out of its worker request batch."""
 
     path: str
@@ -304,7 +304,7 @@ def shared_connections(mounts: Sequence[tuple[str, LiveStateTicketMount]]) -> Re
         return connections
 
 
-class _Entry(msgspec.Struct, frozen=True, gc=False):
+class _Entry(msgspec.Struct, frozen=True):
     mount: LiveStateTicketMount
     socket: RoomSocket
     loop: asyncio.AbstractEventLoop

@@ -68,7 +68,7 @@ DB2_DIALECT_TAG: Final[int] = 15
 SYBASE_DIALECT_TAG: Final[int] = 16
 
 
-class BaseDatabaseConfig(FrozenBaseStruct, frozen=True, gc=False):
+class BaseDatabaseConfig(FrozenBaseStruct, frozen=True):
     """Base configuration struct for built-in Vertebra database and cache drivers."""
 
     dialect_tag: ClassVar[int] = 0

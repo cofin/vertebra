@@ -87,7 +87,7 @@ type TypeEncoders = Mapping[Any, Callable[[Any], Any]] | None
 type BodyEncoder = Callable[[Any, TypeEncoders], bytes]
 
 
-class ResponseContentType(msgspec.Struct, frozen=True, gc=False):
+class ResponseContentType(msgspec.Struct, frozen=True):
     """Route-level ``content-type`` headers and body encoder for plain handler results."""
 
     raw: str | None = None

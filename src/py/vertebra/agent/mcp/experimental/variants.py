@@ -25,7 +25,7 @@ SERVER_VARIANT_META = "io.modelcontextprotocol/server-variant"
 type VariantAuthorizer = Callable[[str, AgentContext], bool]
 
 
-class ServerVariant(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ServerVariant(msgspec.Struct, frozen=True, kw_only=True):
     """An application-defined subset of the registered tools and resource URIs."""
 
     identifier: str

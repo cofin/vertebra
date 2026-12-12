@@ -1535,18 +1535,15 @@ class QueueService:
 
         env: TaskEnvelope | None = None
         raw_payload = raw.get("payload")
-        if isinstance(raw_payload, (bytes, bytearray)) and raw_payload:
+        if isinstance(raw_payload, (bytes, bytearray, memoryview, str)) and raw_payload:
             with contextlib.suppress(msgspec.DecodeError, msgspec.ValidationError):
-                env = msgspec.convert(decode_json(bytes(raw_payload)), type=TaskEnvelope)
-        elif isinstance(raw_payload, str) and raw_payload:
-            with contextlib.suppress(msgspec.DecodeError, msgspec.ValidationError):
-                env = msgspec.convert(decode_json(raw_payload.encode("utf-8")), type=TaskEnvelope)
+                env = decode_json(raw_payload, type=TaskEnvelope)
 
         raw_result = raw.get("result")
         decoded_result: Any = raw_result
-        if isinstance(raw_result, (bytes, bytearray)):
+        if isinstance(raw_result, (bytes, bytearray, memoryview)):
             try:
-                decoded_result = decode_json(bytes(raw_result))
+                decoded_result = decode_json(raw_result)
             except msgspec.DecodeError:
                 decoded_result = bytes(raw_result)
 

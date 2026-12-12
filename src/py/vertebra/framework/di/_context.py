@@ -1018,7 +1018,7 @@ _EMPTY_SEEDS_VIEW: Final[MappingProxyType[DependencyKey, Any]] = MappingProxyTyp
 _EMPTY_PARAMS: Final[Mapping[ParamKey, Any]] = MappingProxyType({})
 
 
-class _TeardownEntry(msgspec.Struct, frozen=True, gc=False):
+class _TeardownEntry(msgspec.Struct, frozen=True):
     """Immutable descriptor for one entered sync or async generator in a LIFO teardown stack."""
 
     generator: Any

@@ -12,7 +12,7 @@ import click
 from vertebra.agent.acp.client import ACPClient
 from vertebra.agent.acp.models import ACPSessionUpdate
 from vertebra.cli.plugin_registry import VertebraGroup
-from vertebra.utils.serializers import decode_json, encode_json_bytes, format_json
+from vertebra.utils.serializers import format_json, to_json_builtins
 
 __all__ = (
     "acp",
@@ -83,7 +83,7 @@ async def _run_connect_prompt(
     chunks: list[str] = []
 
     def on_update(update: ACPSessionUpdate) -> None:
-        updates.append(decode_json(encode_json_bytes(update)))
+        updates.append(to_json_builtins(update))
         if (
             update.session_update == "agent_message_chunk"
             and update.content is not None

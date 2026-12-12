@@ -155,7 +155,7 @@ class ResolvedAssetTags(msgspec.Struct, frozen=True, gc=False):
         return "\n".join(self.tags)
 
 
-class AssetManifest(msgspec.Struct, frozen=True, gc=False):
+class AssetManifest(msgspec.Struct, frozen=True):
     """Parsed Vite/Rolldown asset manifest with cycle-safe recursive dependency resolution."""
 
     entries: dict[str, ManifestEntry] = msgspec.field(default_factory=dict)

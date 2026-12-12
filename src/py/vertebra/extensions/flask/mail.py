@@ -33,7 +33,7 @@ class MailConfig(msgspec.Struct, frozen=True, gc=False):
     suppress_send: bool = False
 
 
-class MailMessage(msgspec.Struct, frozen=True, gc=False):
+class MailMessage(msgspec.Struct, frozen=True):
     """Structured outbound email message."""
 
     subject: str

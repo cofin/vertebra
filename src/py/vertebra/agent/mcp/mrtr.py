@@ -34,6 +34,7 @@ from urllib.parse import urlsplit
 
 import anyio
 import msgspec
+from msgspec.inspect import is_struct_type
 
 from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext, current_agent_context
@@ -147,7 +148,7 @@ class MCPStepContinuation(msgspec.Struct, frozen=True, kw_only=True):
     """Optional server-owned continuation state attached when the round was issued."""
 
 
-class MCPContinuationRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class MCPContinuationRecord(msgspec.Struct, frozen=True, kw_only=True):
     """Store a grant and its deadline independently of the retry's JSON-RPC ID."""
 
     digest: bytes
@@ -330,7 +331,7 @@ def normalize_elicit_schema(
             wrapped_any["required"] = [field_name]
         return wrapped_any, field_name
 
-    if isinstance(inner, type) and (issubclass(inner, msgspec.Struct) or dataclasses.is_dataclass(inner)):
+    if is_struct_type(inner) or (isinstance(inner, type) and dataclasses.is_dataclass(inner)):
         try:
             (root_schema,), defs = schema_components((inner,))
         except (TypeError, ValueError, AttributeError, msgspec.EncodeError):
@@ -888,7 +889,7 @@ def _expects_mapping_or_struct(tp: Any) -> bool:
     origin = get_origin(inner)
     if inner in (Any, dict) or origin in (dict, Mapping):
         return True
-    return isinstance(inner, type) and (issubclass(inner, msgspec.Struct) or dataclasses.is_dataclass(inner))
+    return is_struct_type(inner) or (isinstance(inner, type) and dataclasses.is_dataclass(inner))
 
 
 def _expects_mapping_or_any(tp: Any) -> bool:

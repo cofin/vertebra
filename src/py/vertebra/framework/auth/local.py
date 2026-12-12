@@ -790,7 +790,7 @@ class LocalBearerIdentityResolver:
         return Authenticated(principal=principal, evidence=evidence)
 
 
-class LocalAuthConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class LocalAuthConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Aggregate configuration for first-party local authentication."""
 
     issuer: str = "vertebra"

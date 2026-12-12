@@ -98,7 +98,7 @@ class HybridLogicalClock:
         return self.pack()
 
 
-class StateDeltaFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, array_like=True):
+class StateDeltaFrame(msgspec.Struct, frozen=True, kw_only=True, array_like=True):
     """Decoded representation of a Live Event State wire frame."""
 
     opcode: StateOpcode

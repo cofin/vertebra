@@ -116,7 +116,7 @@ class OAuthEndpoints(msgspec.Struct, frozen=True, gc=False):
             _https_uri(self.revocation_endpoint)
 
 
-class OAuthProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class OAuthProvider(msgspec.Struct, frozen=True, kw_only=True):
     """An explicitly registered client and its provider and redirect policy."""
 
     issuer: str
@@ -513,7 +513,7 @@ class MemoryOAuthTransactionStore:
         return self._transactions.take(key, now=now, match=lambda record: record.binding == binding)
 
 
-class OAuthCompletion[T](msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class OAuthCompletion[T](msgspec.Struct, frozen=True, kw_only=True):
     """A browser session or an opaque app handoff redirect after verification."""
 
     session: T | None = None

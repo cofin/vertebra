@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
+import datetime
+import decimal
+import enum
 import sys
 import threading
+import tomllib
 import types
 import uuid
 from pathlib import Path
@@ -12,7 +17,7 @@ from typing import Annotated, Any, cast
 import msgspec
 import pytest
 
-from vertebra.typing import MissingDependencyError
+from vertebra.typing import NUMPY_INSTALLED, CamelizedBaseStruct, MissingDependencyError
 from vertebra.utils import module_loader as module_loader_mod
 from vertebra.utils.config_tools import (
     SingletonMeta,
@@ -35,8 +40,31 @@ from vertebra.utils.module_loader import (
     module_to_os_path,
     reset_dependency_cache,
 )
-from vertebra.utils.serializers import JSONSerializer, MsgPackSerializer
-from vertebra.utils.serializers._schema import is_uuid_instance
+from vertebra.utils.serializers import (
+    JSONSerializer,
+    MsgPackSerializer,
+    decode_json,
+    decode_json_lines,
+    encode_json_bytes,
+    encode_json_lines,
+    encode_jsonl,
+    to_json_builtins,
+)
+from vertebra.utils.serializers import _json as json_serializer_mod
+from vertebra.utils.serializers import _numpy as numpy_serializer_mod
+from vertebra.utils.serializers import _schema as schema_serializer_mod
+from vertebra.utils.serializers._numpy import numpy_array_enc_hook, reset_numpy_type_cache
+from vertebra.utils.serializers._schema import (
+    get_thread_json_encoder,
+    get_thread_msgpack_encoder,
+    is_uuid_instance,
+    normalize_fallback_value,
+)
+from vertebra.utils.type_guards import (
+    get_msgspec_rename_config,
+    is_msgspec_struct,
+    is_msgspec_struct_type,
+)
 from vertebra.utils.uuids import (
     nanoid,
     uuid3,
@@ -378,7 +406,7 @@ def test_serializer_typed_decoder_cache_is_bounded_and_handles_unhashable_types(
 
     for idx in range(1100):
         dyn_struct = msgspec.defstruct(f"DynPayload{idx}", [("value", int)])
-        decoded = serializer.decode(raw_payload, type=dyn_struct)
+        decoded: Any = serializer.decode(raw_payload, type=dyn_struct)
         assert decoded.value == 7
 
     assert len(serializer._typed_decoders) <= 1024
@@ -449,3 +477,381 @@ def test_import_optional_waits_for_concurrent_initializing_module(
         assert getattr(results[0], "READY_ATTR", None) == "initialized"
     sys.modules.pop(mod_name, None)
     reset_dependency_cache(mod_name)
+
+
+class _GuardSampleStruct(msgspec.Struct):
+    value: int = 1
+
+
+class _GuardCamelStruct(msgspec.Struct, rename="camel"):
+    user_id: int = 1
+
+
+@dataclasses.dataclass
+class _GuardSampleDataclass:
+    value: int = 1
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expected_struct", "expected_struct_type"),
+    [
+        (_GuardSampleStruct, True, True),
+        (_GuardSampleStruct(value=7), True, False),
+        (dict, False, False),
+        ({"a": 1}, False, False),
+        (_GuardSampleDataclass, False, False),
+        (_GuardSampleDataclass(value=7), False, False),
+        (int, False, False),
+        (42, False, False),
+        (list[int], False, False),
+        (object(), False, False),
+        (None, False, False),
+    ],
+)
+def test_msgspec_struct_type_guards(
+    candidate: Any,
+    expected_struct: bool,
+    expected_struct_type: bool,
+) -> None:
+    """Verify is_msgspec_struct and is_msgspec_struct_type delegate cleanly to msgspec.inspect."""
+    assert is_msgspec_struct(candidate) is expected_struct
+    assert is_msgspec_struct_type(candidate) is expected_struct_type
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expected_rename"),
+    [
+        (_GuardCamelStruct, "camel"),
+        (_GuardCamelStruct(user_id=3), "camel"),
+        (_GuardSampleStruct, None),
+        (dict, None),
+        (list[int], None),
+        (None, None),
+    ],
+)
+def test_get_msgspec_rename_config_handles_structs_and_non_structs(
+    candidate: Any,
+    expected_rename: str | None,
+) -> None:
+    """Verify get_msgspec_rename_config returns rename mode for Structs and None otherwise."""
+    assert get_msgspec_rename_config(candidate) == expected_rename
+
+
+def test_numpy_array_enc_hook_caches_types_across_repeated_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify numpy_array_enc_hook converts arrays/scalars and resolves NumPy at most once."""
+    if not NUMPY_INSTALLED:
+        pytest.skip("numpy is not installed in the active environment")
+
+    np = ensure_numpy()
+
+    reset_numpy_type_cache()
+    call_count = 0
+
+    def _counting_import_optional(name: str) -> Any:
+        nonlocal call_count
+        call_count += 1
+        return import_optional(name)
+
+    monkeypatch.setattr(numpy_serializer_mod, "import_optional", _counting_import_optional)
+    try:
+        arr = np.array([1, 2, 3])
+        scalar = np.int64(42)
+        sentinel = object()
+
+        assert numpy_array_enc_hook(arr) == [1, 2, 3]
+        encoded_scalar = numpy_array_enc_hook(scalar)
+        assert encoded_scalar == 42
+        assert type(encoded_scalar) is int
+        assert numpy_array_enc_hook(sentinel) is sentinel
+        assert numpy_array_enc_hook(np.array([4, 5])) == [4, 5]
+        assert call_count == 1
+    finally:
+        reset_numpy_type_cache()
+
+
+def test_numpy_array_enc_hook_skips_cache_when_numpy_not_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify NUMPY_INSTALLED=False returns the value immediately without calling import_optional."""
+    reset_numpy_type_cache()
+    called = False
+
+    def _unexpected_import(name: str) -> Any:
+        nonlocal called
+        called = True
+        return None
+
+    monkeypatch.setattr(numpy_serializer_mod, "NUMPY_INSTALLED", False)
+    monkeypatch.setattr(numpy_serializer_mod, "import_optional", _unexpected_import)
+    try:
+        sentinel = {"key": "value"}
+        assert numpy_array_enc_hook(sentinel) is sentinel
+        assert called is False
+        assert numpy_serializer_mod._NumpyTypeCache.types is numpy_serializer_mod._UNLOADED_NUMPY_TYPES
+    finally:
+        reset_numpy_type_cache()
+
+
+def test_numpy_array_enc_hook_is_thread_safe_under_concurrent_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 8 concurrent threads resolve NumPy types once under lock and convert payloads cleanly."""
+    if not NUMPY_INSTALLED:
+        pytest.skip("numpy is not installed in the active environment")
+
+    np = ensure_numpy()
+
+    reset_numpy_type_cache()
+    workers = 8
+    barrier = threading.Barrier(workers)
+    call_count = 0
+    count_lock = threading.Lock()
+
+    def _counting_import_optional(name: str) -> Any:
+        nonlocal call_count
+        with count_lock:
+            call_count += 1
+        return import_optional(name)
+
+    monkeypatch.setattr(numpy_serializer_mod, "import_optional", _counting_import_optional)
+    results: list[tuple[Any, Any]] = []
+    results_lock = threading.Lock()
+
+    def _worker(idx: int) -> None:
+        arr = np.array([idx, idx + 1])
+        scalar = np.int64(idx * 10)
+        barrier.wait(timeout=5.0)
+        encoded = (numpy_array_enc_hook(arr), numpy_array_enc_hook(scalar))
+        with results_lock:
+            results.append(encoded)
+
+    threads = [threading.Thread(target=_worker, args=(idx,)) for idx in range(workers)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+        assert len(results) == workers
+        assert sorted(results) == [([idx, idx + 1], idx * 10) for idx in range(workers)]
+        assert call_count == 1
+    finally:
+        reset_numpy_type_cache()
+
+
+@pytest.mark.parametrize(
+    "section_path",
+    [
+        ("project", "dependencies"),
+        ("dependency-groups", "doc"),
+    ],
+)
+def test_pyproject_declares_msgspec_minimum_version(section_path: tuple[str, str]) -> None:
+    """Verify pyproject.toml pins msgspec>=0.23.0 in project dependencies and doc dependency-group."""
+    pyproject_path = find_pyproject_toml(Path(__file__).resolve())
+    assert pyproject_path is not None
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    deps: list[str] = data[section_path[0]][section_path[1]]
+    assert "msgspec>=0.23.0" in deps
+
+
+class _UnhashableHook:
+    """Callable object defining __eq__ without __hash__ to verify uncached fallback."""
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+    def __call__(self, value: Any) -> Any:
+        return str(value)
+
+
+class _SampleColor(enum.Enum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class _SampleRecord(CamelizedBaseStruct):
+    first_name: str
+    amount: decimal.Decimal
+    record_id: uuid.UUID
+    created_at: datetime.datetime
+    record_date: datetime.date
+    color: _SampleColor
+
+
+class _SimpleStruct(msgspec.Struct):
+    idx: int
+    label: str
+
+
+def test_thread_encoder_pool_keys_reuses_isolates_caps_and_handles_unhashable() -> None:
+    """Verify thread-local JSON and MsgPack encoder pools key, reuse, isolate across threads, cap at 64, and fall back."""
+    default_json = get_thread_json_encoder()
+    assert get_thread_json_encoder() is default_json
+    assert get_thread_json_encoder(decimal_format="number") is not default_json
+    assert get_thread_json_encoder(uuid_format="hex") is not default_json
+    assert get_thread_json_encoder(order="sorted") is not default_json
+    assert get_thread_json_encoder(order="deterministic") is not default_json
+
+    def _custom_hook(value: Any) -> Any:
+        return str(value)
+
+    hooked_json = get_thread_json_encoder(enc_hook=_custom_hook)
+    assert hooked_json is not default_json
+    assert get_thread_json_encoder(enc_hook=_custom_hook) is hooked_json
+
+    default_mp = get_thread_msgpack_encoder()
+    assert get_thread_msgpack_encoder() is default_mp
+    assert get_thread_msgpack_encoder(decimal_format="number") is not default_mp
+    assert get_thread_msgpack_encoder(uuid_format="bytes") is not default_mp
+    assert get_thread_msgpack_encoder(enc_hook=_custom_hook) is not default_mp
+
+    unhashable = _UnhashableHook()
+    uncached_json_1 = get_thread_json_encoder(enc_hook=unhashable)
+    uncached_json_2 = get_thread_json_encoder(enc_hook=unhashable)
+    assert uncached_json_1 is not uncached_json_2
+    assert get_thread_json_encoder(decimal_format=unhashable).encode(decimal.Decimal("2.5")) == b'"2.5"'
+
+    uncached_mp_1 = get_thread_msgpack_encoder(enc_hook=unhashable)
+    uncached_mp_2 = get_thread_msgpack_encoder(enc_hook=unhashable)
+    assert uncached_mp_1 is not uncached_mp_2
+    assert get_thread_msgpack_encoder(decimal_format=unhashable).encode(decimal.Decimal("2.5"))
+
+    other_json_ids: list[int] = []
+    other_mp_ids: list[int] = []
+    cap_results: list[tuple[int, int]] = []
+
+    def _worker() -> None:
+        other_json_ids.append(id(get_thread_json_encoder()))
+        other_mp_ids.append(id(get_thread_msgpack_encoder()))
+        for idx in range(75):
+
+            def _make_hook(tag: int) -> Any:
+                def _hook(value: Any) -> Any:
+                    return f"{tag}:{value}"
+
+                return _hook
+
+            get_thread_json_encoder(enc_hook=_make_hook(idx))
+            get_thread_msgpack_encoder(enc_hook=_make_hook(idx))
+        cap_results.append(
+            (
+                len(schema_serializer_mod._THREAD_ENCODER_POOL.json_encoders),
+                len(schema_serializer_mod._THREAD_ENCODER_POOL.msgpack_encoders),
+            ),
+        )
+
+    worker = threading.Thread(target=_worker)
+    worker.start()
+    worker.join(timeout=10.0)
+
+    assert other_json_ids == [other_json_ids[0]]
+    assert other_json_ids[0] != id(default_json)
+    assert other_mp_ids[0] != id(default_mp)
+    assert cap_results == [(64, 64)]
+
+
+def test_json_serializer_decimal_uuid_formats_and_dedicated_eager_encoder() -> None:
+    """Verify decimal_format/uuid_format options, dedicated _encoder separation, and _sorted_encoder removal."""
+    sample_uuid = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    sample_decimal = decimal.Decimal("1.5")
+
+    default_serializer = JSONSerializer.default()
+    assert default_serializer.encode_bytes(sample_decimal) == b'"1.5"'
+    assert default_serializer.encode_bytes(sample_uuid) == b'"12345678-1234-5678-1234-567812345678"'
+    assert not hasattr(default_serializer, "_sorted_encoder")
+
+    pooled_default = get_thread_json_encoder(
+        enc_hook=json_serializer_mod._normalize_supported_value,
+        decimal_format="string",
+        uuid_format="canonical",
+    )
+    assert default_serializer._encoder is not pooled_default
+    assert default_serializer.encode_sorted({"b": 1, "a": 2}) == b'{"a":2,"b":1}'
+
+    custom_serializer = JSONSerializer(decimal_format="number", uuid_format="hex")
+    assert custom_serializer.encode_bytes(sample_decimal) == b"1.5"
+    assert custom_serializer.encode_bytes(sample_uuid) == b'"12345678123456781234567812345678"'
+    assert custom_serializer.encode_sorted({"z": sample_decimal, "a": sample_uuid}) == (
+        b'{"a":"12345678123456781234567812345678","z":1.5}'
+    )
+
+    buf = bytearray()
+    custom_serializer.encode_into({"d": sample_decimal}, buf)
+    assert bytes(buf) == b'{"d":1.5}'
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b'{"idx":7,"label":"ok"}',
+        bytearray(b'{"idx":7,"label":"ok"}'),
+        memoryview(b'{"idx":7,"label":"ok"}'),
+        '{"idx":7,"label":"ok"}',
+    ],
+)
+def test_decode_json_and_get_decoder_support_zero_copy_buffers_and_str(payload: Any) -> None:
+    """Verify decode_json and JSONSerializer.get_decoder accept Buffer and str inputs without intermediate copies."""
+    decoded_untyped = decode_json(payload)
+    assert decoded_untyped == {"idx": 7, "label": "ok"}
+
+    decoded_typed = decode_json(payload, type=_SimpleStruct)
+    assert decoded_typed == _SimpleStruct(idx=7, label="ok")
+
+    serializer = JSONSerializer()
+    compiled_struct = serializer.get_decoder(_SimpleStruct)
+    compiled_any = serializer.get_decoder(Any)
+    compiled_obj = serializer.get_decoder(object)
+    assert compiled_struct(payload) == _SimpleStruct(idx=7, label="ok")
+    assert compiled_any(payload) == {"idx": 7, "label": "ok"}
+    assert compiled_obj(payload) == {"idx": 7, "label": "ok"}
+    assert serializer.get_decoder(_SimpleStruct) == compiled_struct
+
+    unhashable_target = Annotated[int, {"x": 1}]
+    assert serializer.get_decoder(unhashable_target)(b"99") == 99
+    assert decode_json(b"raw", decode_bytes=False) == b"raw"
+
+
+def test_encode_and_decode_json_lines_round_trip_and_edge_cases() -> None:
+    """Verify encode_json_lines, decode_json_lines, and encode_jsonl handle empty, blank-line, and typed payloads."""
+    assert encode_json_lines([]) == b""
+    assert encode_json_lines([{"a": 1}]) == b'{"a":1}\n'
+    assert encode_jsonl([{"a": 1}], as_bytes=True) == b'{"a":1}'
+    assert encode_jsonl([], as_bytes=True) == b""
+    assert encode_jsonl([], as_bytes=False) == ""
+
+    assert decode_json_lines("") == []
+    assert decode_json_lines(b"") == []
+    assert decode_json_lines('\n{"a":1}\n   \n{"a":2}\n') == [{"a": 1}, {"a": 2}]
+
+    records = [_SimpleStruct(idx=1, label="one"), _SimpleStruct(idx=2, label="two")]
+    ndjson = encode_json_lines(records)
+    assert ndjson == b'{"idx":1,"label":"one"}\n{"idx":2,"label":"two"}\n'
+    assert decode_json_lines(ndjson, type=_SimpleStruct) == records
+    assert decode_json_lines(memoryview(ndjson), type=_SimpleStruct) == records
+    assert decode_json_lines(ndjson.decode("utf-8"), type=_SimpleStruct) == records
+
+    unhashable_target = Annotated[int, {"x": 1}]
+    assert decode_json_lines(b"1\n2\n", type=unhashable_target) == [1, 2]
+
+
+def test_to_json_builtins_matches_json_roundtrip_and_rejects_unsupported() -> None:
+    """Verify to_json_builtins matches decode_json(encode_json_bytes(...)) and raises TypeError on unknown types."""
+    record = _SampleRecord(
+        first_name="Ada",
+        amount=decimal.Decimal("12.34"),
+        record_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        created_at=datetime.datetime(2026, 4, 1, 12, 30, 0, tzinfo=datetime.UTC),
+        record_date=datetime.date(2026, 4, 1),
+        color=_SampleColor.RED,
+    )
+    assert to_json_builtins(record) == decode_json(encode_json_bytes(record))
+    assert normalize_fallback_value(_SimpleStruct(idx=3, label="three"), format_name="JSON") == {
+        "idx": 3,
+        "label": "three",
+    }
+    assert normalize_fallback_value(decimal.Decimal("1.5"), format_name="JSON") == 1.5
+
+    with pytest.raises(TypeError, match="unsupported JSON value"):
+        to_json_builtins(object())

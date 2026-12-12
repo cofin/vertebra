@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
+from msgspec.inspect import is_struct
 
 from vertebra._vertebra import (
     Request,
@@ -91,7 +92,7 @@ _WORKER_MW_SPECIAL: contextvars.ContextVar[list[tuple[Response, Any, int]] | Non
 )
 
 
-class BatchDispatchPlan(msgspec.Struct, frozen=True, gc=False):
+class BatchDispatchPlan(msgspec.Struct, frozen=True):
     """Result of partitioning a batch into dispatch groups."""
 
     sync_native: list[tuple[int, Request, HandlerSpec]] = msgspec.field(default_factory=list)
@@ -652,7 +653,7 @@ def _try_submit_native_special_return(
         return _dispatch_special_return(raw, request_id, submit_response, status_code=default_status)
     if isinstance(raw, _DIRECT_SUBMIT_TYPES):
         return _dispatch_special_return(raw, request_id, submit_response, status_code=default_status)
-    if isinstance(raw, msgspec.Struct):
+    if is_struct(raw):
         if getattr(type(raw), "to_fastpath_tuple", None) is None:
             return False
     elif dataclasses.is_dataclass(raw):

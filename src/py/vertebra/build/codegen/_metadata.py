@@ -89,7 +89,7 @@ class ChannelKeyAllocator:
         return "_".join(segments) if segments else "root"
 
 
-class RouteMetadata(msgspec.Struct, frozen=True, gc=False):
+class RouteMetadata(msgspec.Struct, frozen=True):
     """Codegen metadata derived from a registered HTTP or WebSocket route."""
 
     operation_id: str

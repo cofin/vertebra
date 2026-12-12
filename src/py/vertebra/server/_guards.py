@@ -78,7 +78,7 @@ type _GuardArgKind = Literal[
 ]
 
 
-class _GuardArg(msgspec.Struct, frozen=True, gc=False):
+class _GuardArg(msgspec.Struct, frozen=True):
     """Pre-compiled argument binding descriptor for a single callable guard parameter."""
 
     kind: _GuardArgKind
@@ -90,7 +90,7 @@ class _GuardArg(msgspec.Struct, frozen=True, gc=False):
     scope_index: int = -1
 
 
-class _GuardPlan(msgspec.Struct, frozen=True, gc=False):
+class _GuardPlan(msgspec.Struct, frozen=True):
     """Pre-compiled execution plan for a single route guard."""
 
     guard: Callable[..., Any]

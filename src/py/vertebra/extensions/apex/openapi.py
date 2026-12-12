@@ -39,7 +39,7 @@ class ORDSTransportProtocol(Protocol):
         ...
 
 
-class ORDSEndpointSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ORDSEndpointSpec(msgspec.Struct, frozen=True, kw_only=True):
     """Metadata for an Oracle REST Data Services (ORDS) endpoint."""
 
     module_name: str
@@ -51,7 +51,7 @@ class ORDSEndpointSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     input_schema: dict[str, Any] = msgspec.field(default_factory=dict)
 
 
-class DualityViewSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class DualityViewSpec(msgspec.Struct, frozen=True, kw_only=True):
     """Metadata for an Oracle 26ai JSON Relational Duality View."""
 
     view_name: str

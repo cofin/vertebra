@@ -26,7 +26,7 @@ __all__ = (
 )
 
 
-class DB2Config(BaseDatabaseConfig, frozen=True, gc=False):
+class DB2Config(BaseDatabaseConfig, frozen=True):
     """Configuration for synchronous and asynchronous IBM Db2 LUW DRDA drivers."""
 
     dialect: ClassVar[str] = "db2"

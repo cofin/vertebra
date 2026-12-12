@@ -60,7 +60,7 @@ _DEFAULT_PORTS: Final = {"http": "80", "https": "443", "ws": "80", "wss": "443"}
 _SCHEME_FOR_WEBSOCKET: Final = {"ws": "http", "wss": "https"}
 
 
-class WebSocketRouteMatch(msgspec.Struct, frozen=True, gc=False):
+class WebSocketRouteMatch(msgspec.Struct, frozen=True):
     """A native WebSocket route matched for one request path."""
 
     entry: "_RouteEntry"

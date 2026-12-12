@@ -39,7 +39,6 @@ class WebMCPConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 class WebMCPToolDescriptor(
     msgspec.Struct,
     frozen=True,
-    gc=False,
     kw_only=True,
     rename={
         "input_schema": "inputSchema",
@@ -70,7 +69,6 @@ class WebMCPToolDescriptor(
 class WebMCPManifest(
     msgspec.Struct,
     frozen=True,
-    gc=False,
     kw_only=True,
     rename={
         "protocol_version": "protocolVersion",

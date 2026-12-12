@@ -8,6 +8,7 @@ import logging
 from typing import TYPE_CHECKING, Any, cast, get_args, get_origin, get_type_hints
 
 import msgspec
+from msgspec.inspect import is_struct_type
 
 from vertebra.agent.core.context import AgentContext, bind_agent_context, reset_agent_context
 from vertebra.agent.core.identity import caller_identity_from_principal, extract_bearer_token
@@ -398,7 +399,7 @@ class GrpcServiceRegistry:
 
     @staticmethod
     def _supports_msgpack(msg_cls: object) -> bool:
-        return isinstance(msg_cls, type) and issubclass(msg_cls, msgspec.Struct)
+        return is_struct_type(msg_cls)
 
     def _resolve_codec(
         self,
@@ -532,7 +533,7 @@ def _is_protobuf_type(candidate: Any) -> bool:
 
 def _is_supported_message_type(candidate: Any) -> bool:
     """Return True if candidate is a msgspec.Struct subclass or a Protobuf message class."""
-    return (isinstance(candidate, type) and issubclass(candidate, msgspec.Struct)) or _is_protobuf_type(candidate)
+    return is_struct_type(candidate) or _is_protobuf_type(candidate)
 
 
 def _unwrap_stream_type(annotation: Any) -> tuple[bool, type[Any]]:

@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 __all__ = ("VertebraConfig",)
 
 
-class VertebraConfig(msgspec.Struct, frozen=True, gc=False):
+class VertebraConfig(msgspec.Struct, frozen=True):
     """Configuration for the Vertebra Flask extension."""
 
     compile_routes: bool = True

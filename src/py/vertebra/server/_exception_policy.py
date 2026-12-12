@@ -54,7 +54,7 @@ _NOTIFIED_LOCK: Final[threading.Lock] = threading.Lock()
 _NOTIFIED_EXCEPTIONS: weakref.WeakSet[BaseException] = weakref.WeakSet()
 
 
-class ExceptionDispatchContext(msgspec.Struct, frozen=True, gc=False):
+class ExceptionDispatchContext(msgspec.Struct, frozen=True):
     """Precomputed exception handling, hook, and debug context for native request dispatch."""
 
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] = msgspec.field(default_factory=dict)
@@ -427,7 +427,7 @@ def _is_async_callable(fn: Any) -> bool:
 _DEFAULT_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()
 
 
-class _PreparedExceptionDispatch(msgspec.Struct, frozen=True, gc=False):
+class _PreparedExceptionDispatch(msgspec.Struct, frozen=True):
     """Pre-resolved non-I/O exception metadata shared by sync and async exception pipelines."""
 
     ctx: ExceptionDispatchContext

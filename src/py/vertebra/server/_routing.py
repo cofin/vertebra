@@ -110,7 +110,7 @@ def convert_path_params(
     return converted
 
 
-class ExtractedRoute(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ExtractedRoute(msgspec.Struct, frozen=True, kw_only=True):
     """Framework-neutral compiled route descriptor indexed by stable uint64 handler_id."""
 
     handler_id: int

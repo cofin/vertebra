@@ -45,7 +45,7 @@ type EventAuthorizer = Callable[[str, Mapping[str, Any] | None, AgentContext], b
 type EventMatcher = Callable[[EventOccurrence, Mapping[str, Any], AgentContext], bool]
 
 
-class EventType(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class EventType(msgspec.Struct, frozen=True, kw_only=True):
     """Describe the poll input arguments and delivered payload."""
 
     name: str
@@ -54,7 +54,7 @@ class EventType(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     description: str | None = None
 
 
-class EventOccurrence(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class EventOccurrence(msgspec.Struct, frozen=True, kw_only=True):
     """One immutable event envelope with an upstream-stable deduplication ID."""
 
     event_id: str
@@ -62,7 +62,7 @@ class EventOccurrence(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     data: dict[str, Any]
 
 
-class EventPoll(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class EventPoll(msgspec.Struct, frozen=True, kw_only=True):
     """A bounded batch with the source's internal resume position."""
 
     events: tuple[EventOccurrence, ...]

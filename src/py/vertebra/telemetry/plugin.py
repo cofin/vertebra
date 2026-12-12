@@ -52,7 +52,7 @@ class OpenSpanInfo(FrozenBaseStruct, frozen=True):
     """Wall-clock timestamp in nanoseconds when the span opened."""
 
 
-class TelemetryConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class TelemetryConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration for TelemetryPlugin span buffering, W3C trace propagation, and logging."""
 
     service_name: str = "vertebra"

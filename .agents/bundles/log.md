@@ -1,5 +1,9 @@
 # Bundle Activity Log
 
+## 2026-12-12
+
+- 2026-12-12 `archive`: perf-headroom (Non-Breaking Performance and Cleanup Headroom) — superseded by clean-break-overhaul; research preserved under specs/clean-break-overhaul/research/ and removed from specs/
+
 ## 2026-12-11
 
 - 2026-12-11 `plan`: Planned 10 specs at revision 2, all `planned` and awaiting approval. The 0.12.0 release already shipped GitHub issues #305–#315, so nine specs close only the verified gaps; `aistudio-acp-relay` fixes the AI Studio web export's missing ACP WebSocket relay. Specs: `aistudio-acp-relay`, `passkey-signup`, `refresh-token-rotation`, `sqlspec-native-plugin`, `static-files-plugin`, `live-state-viewer-projection`, `webmcp-server-confirmation`, `wasm-exports-policy-parity`, `spa-build-config` (3 chapters), and `testclient-mounts-websockets`. Each passed independent review, with a second round on every spec that had a Critical or Important finding.

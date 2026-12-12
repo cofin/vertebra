@@ -122,7 +122,7 @@ class WebSocketConnectAuthorization(msgspec.Struct, frozen=True, kw_only=True):
         msgspec.structs.force_setattr(self, "claims", FrozenDict.from_mapping(self.claims))
 
 
-class IssuedWebSocketConnectToken(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class IssuedWebSocketConnectToken(msgspec.Struct, frozen=True, kw_only=True):
     """Reveal-once connect token paired with its immutable authorization record."""
 
     token: str
@@ -139,7 +139,7 @@ class IssuedWebSocketConnectToken(msgspec.Struct, frozen=True, gc=False, kw_only
         return f"IssuedWebSocketConnectToken(token='<redacted>', authorization={self.authorization!r})"
 
 
-class WebSocketHandshakeResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class WebSocketHandshakeResult(msgspec.Struct, frozen=True, kw_only=True):
     """Outcome of WebSocket transport, origin, and connect token validation."""
 
     authorized: bool

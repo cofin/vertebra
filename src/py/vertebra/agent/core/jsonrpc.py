@@ -57,7 +57,7 @@ def truncate_method_name(method: str, limit: int = MAX_REFLECTED_METHOD_LENGTH) 
     return method[:limit] if len(method) > limit else method
 
 
-class JSONRPCError(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class JSONRPCError(msgspec.Struct, frozen=True, kw_only=True):
     """JSON-RPC 2.0 error object."""
 
     code: int
@@ -72,7 +72,7 @@ class JSONRPCError(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return payload
 
 
-class JSONRPCRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True, forbid_unknown_fields=True):
+class JSONRPCRequest(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     """JSON-RPC 2.0 request or notification envelope."""
 
     method: str
@@ -96,7 +96,7 @@ class JSONRPCRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True, forbid
         return not self.has_id
 
 
-class JSONRPCResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class JSONRPCResponse(msgspec.Struct, frozen=True, kw_only=True):
     """JSON-RPC 2.0 response envelope."""
 
     jsonrpc: str = "2.0"
@@ -112,6 +112,15 @@ class JSONRPCResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         else:
             payload["result"] = self.result
         return payload
+
+
+class _RawJSONRPCEnvelope(msgspec.Struct, frozen=True):
+    """Raw JSON-RPC 2.0 envelope deferring ``params`` decoding via ``msgspec.Raw``."""
+
+    jsonrpc: Any = None
+    method: Any = None
+    params: msgspec.Raw | msgspec.UnsetType = msgspec.UNSET
+    id: Any = msgspec.UNSET
 
 
 class JSONRPCException(Exception):
@@ -159,7 +168,15 @@ def parse_request(data: Any, *, require_object_params: bool = True) -> JSONRPCRe
             request_id=req_id,
         )
     params = data.get("params")
-    if require_object_params and params is not None and not isinstance(params, dict):
+    if isinstance(params, msgspec.Raw):
+        if require_object_params:
+            stripped_params = bytes(params).strip()
+            if stripped_params != b"null" and not stripped_params.startswith(b"{"):
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message="Invalid params: expected JSON object"),
+                    request_id=req_id,
+                )
+    elif require_object_params and params is not None and not isinstance(params, dict):
         raise JSONRPCException(
             JSONRPCError(code=INVALID_PARAMS, message="Invalid params: expected JSON object"),
             request_id=req_id,
@@ -171,6 +188,69 @@ def parse_request(data: Any, *, require_object_params: bool = True) -> JSONRPCRe
         id=req_id,
         has_id=has_id,
     )
+
+
+def _parse_raw_envelope(source: _RawJSONRPCEnvelope | msgspec.Raw) -> JSONRPCRequest:
+    """Validate a raw JSON-RPC 2.0 envelope or batch item without decoding ``params``."""
+    if isinstance(source, msgspec.Raw):
+        if not bytes(source).lstrip().startswith(b"{"):
+            raise JSONRPCException(JSONRPCError(code=INVALID_REQUEST, message="Invalid request envelope"))
+        try:
+            envelope = decode_json(source, type=_RawJSONRPCEnvelope)
+        except msgspec.DecodeError as exc:
+            raise JSONRPCException(JSONRPCError(code=INVALID_REQUEST, message="Invalid request envelope")) from exc
+    else:
+        envelope = source
+
+    has_id = envelope.id is not msgspec.UNSET
+    raw_id = envelope.id if has_id else None
+    if has_id and raw_id is not None and (isinstance(raw_id, bool) or not isinstance(raw_id, (str, int))):
+        raise JSONRPCException(JSONRPCError(code=INVALID_REQUEST, message="Invalid request envelope"))
+    req_id: str | int | None = raw_id if has_id else None
+    method = envelope.method
+    if envelope.jsonrpc != "2.0" or not isinstance(method, str) or not method:
+        raise JSONRPCException(
+            JSONRPCError(code=INVALID_REQUEST, message="Invalid request envelope"),
+            request_id=req_id,
+        )
+    params: Any = None if envelope.params is msgspec.UNSET else envelope.params
+    return JSONRPCRequest(
+        method=method,
+        jsonrpc="2.0",
+        params=params,
+        id=req_id,
+        has_id=has_id,
+    )
+
+
+def _decode_raw_params(
+    raw_params: msgspec.Raw,
+    *,
+    require_object_params: bool,
+    request_id: str | int | None,
+) -> Any:
+    """Validate and decode a deferred ``msgspec.Raw`` params payload right before invocation."""
+    stripped = bytes(raw_params).strip()
+    if stripped == b"null":
+        return None
+    if require_object_params and not stripped.startswith(b"{"):
+        raise JSONRPCException(
+            JSONRPCError(code=INVALID_PARAMS, message="Invalid params: expected JSON object"),
+            request_id=request_id,
+        )
+    try:
+        decoded = decode_json(raw_params)
+    except msgspec.DecodeError as exc:
+        raise JSONRPCException(
+            JSONRPCError(code=INVALID_PARAMS, message="Invalid params: malformed JSON"),
+            request_id=request_id,
+        ) from exc
+    if require_object_params and decoded is not None and not isinstance(decoded, dict):
+        raise JSONRPCException(
+            JSONRPCError(code=INVALID_PARAMS, message="Invalid params: expected JSON object"),
+            request_id=request_id,
+        )
+    return decoded
 
 
 type HandlerCallable = Callable[..., Coroutine[Any, Any, Any] | Any]
@@ -239,6 +319,16 @@ class JSONRPCRouter:
         context: Any = None,
     ) -> dict[str, Any] | None:
         """Dispatch a single JSON-RPC request and return the response dictionary or None."""
+        return await self._dispatch_request(request, context, require_object_params=False)
+
+    async def _dispatch_request(
+        self,
+        request: JSONRPCRequest,
+        context: Any,
+        *,
+        require_object_params: bool,
+    ) -> dict[str, Any] | None:
+        """Dispatch a validated request, decoding deferred ``msgspec.Raw`` params only for known methods."""
         entry = self._handlers.get(request.method)
         if entry is None:
             if request.is_notification:
@@ -253,7 +343,14 @@ class JSONRPCRouter:
             }
 
         try:
-            result = await self._invoke_handler(entry[0], entry[1], request.params, context)
+            params = request.params
+            if isinstance(params, msgspec.Raw):
+                params = _decode_raw_params(
+                    params,
+                    require_object_params=require_object_params,
+                    request_id=request.id,
+                )
+            result = await self._invoke_handler(entry[0], entry[1], params, context)
         except JSONRPCException as exc:
             if request.is_notification:
                 return None
@@ -286,7 +383,8 @@ class JSONRPCRouter:
         context: Any = None,
     ) -> bytes | None:
         """Parse raw payload bytes, dispatch requests, and return encoded response bytes."""
-        if not raw_bytes or not raw_bytes.strip():
+        stripped = raw_bytes.lstrip() if raw_bytes else b""
+        if not stripped:
             error_resp = {
                 "jsonrpc": "2.0",
                 "id": None,
@@ -294,51 +392,18 @@ class JSONRPCRouter:
             }
             return encode_json_bytes(error_resp)
 
-        try:
-            parsed = decode_json(raw_bytes)
-        except msgspec.DecodeError:
-            error_resp = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": PARSE_ERROR, "message": "Parse error: invalid JSON"},
-            }
-            return encode_json_bytes(error_resp)
-
-        if isinstance(parsed, list):
-            if not parsed:
+        if stripped.startswith(b"{"):
+            try:
+                envelope = decode_json(raw_bytes, type=_RawJSONRPCEnvelope)
+            except msgspec.DecodeError:
                 error_resp = {
                     "jsonrpc": "2.0",
                     "id": None,
-                    "error": {"code": INVALID_REQUEST, "message": "Invalid request: empty batch"},
+                    "error": {"code": PARSE_ERROR, "message": "Parse error: invalid JSON"},
                 }
                 return encode_json_bytes(error_resp)
-
-            batch_results: list[dict[str, Any] | None] = [None] * len(parsed)
-
-            async def process_entry(index: int, item: Any) -> None:
-                try:
-                    req = parse_request(item, require_object_params=True)
-                except JSONRPCException as exc:
-                    batch_results[index] = {
-                        "jsonrpc": "2.0",
-                        "id": exc.request_id,
-                        "error": exc.error.to_dict(),
-                    }
-                    return
-                batch_results[index] = await self.dispatch(req, context)
-
-            async with anyio.create_task_group() as tg:
-                for idx, entry in enumerate(parsed):
-                    tg.start_soon(process_entry, idx, entry)
-
-            valid_responses = [res for res in batch_results if res is not None]
-            if not valid_responses:
-                return None
-            return encode_json_bytes(valid_responses)
-
-        if isinstance(parsed, dict):
             try:
-                req = parse_request(parsed, require_object_params=True)
+                req = _parse_raw_envelope(envelope)
             except JSONRPCException as exc:
                 err_payload: dict[str, Any] = {
                     "jsonrpc": "2.0",
@@ -346,10 +411,61 @@ class JSONRPCRouter:
                     "error": exc.error.to_dict(),
                 }
                 return encode_json_bytes(err_payload)
-            resp = await self.dispatch(req, context)
+            resp = await self._dispatch_request(req, context, require_object_params=True)
             if resp is None:
                 return None
             return encode_json_bytes(resp)
+
+        if stripped.startswith(b"["):
+            try:
+                raw_items = decode_json(raw_bytes, type=list[msgspec.Raw])
+            except msgspec.DecodeError:
+                error_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": PARSE_ERROR, "message": "Parse error: invalid JSON"},
+                }
+                return encode_json_bytes(error_resp)
+            if not raw_items:
+                error_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": INVALID_REQUEST, "message": "Invalid request: empty batch"},
+                }
+                return encode_json_bytes(error_resp)
+
+            batch_results: list[dict[str, Any] | None] = [None] * len(raw_items)
+
+            async def process_entry(index: int, raw_item: msgspec.Raw) -> None:
+                try:
+                    req = _parse_raw_envelope(raw_item)
+                except JSONRPCException as exc:
+                    batch_results[index] = {
+                        "jsonrpc": "2.0",
+                        "id": exc.request_id,
+                        "error": exc.error.to_dict(),
+                    }
+                    return
+                batch_results[index] = await self._dispatch_request(req, context, require_object_params=True)
+
+            async with anyio.create_task_group() as tg:
+                for idx, raw_item in enumerate(raw_items):
+                    tg.start_soon(process_entry, idx, raw_item)
+
+            valid_responses = [res for res in batch_results if res is not None]
+            if not valid_responses:
+                return None
+            return encode_json_bytes(valid_responses)
+
+        try:
+            decode_json(raw_bytes)
+        except msgspec.DecodeError:
+            error_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": PARSE_ERROR, "message": "Parse error: invalid JSON"},
+            }
+            return encode_json_bytes(error_resp)
 
         error_resp = {
             "jsonrpc": "2.0",

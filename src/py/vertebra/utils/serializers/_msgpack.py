@@ -10,11 +10,21 @@ import os
 import pathlib
 import threading
 import uuid as _uuid_mod
-from typing import Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, overload
 
-from msgspec.msgpack import Decoder, Encoder
+from msgspec.msgpack import Decoder
 
-from vertebra.utils.serializers._schema import normalize_fallback_value
+from vertebra.utils.serializers._schema import (
+    DecimalFormat,
+    MsgPackUuidFormat,
+    get_thread_msgpack_encoder,
+    normalize_fallback_value,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Buffer, Callable
+
+    from typing_extensions import TypeForm
 
 __all__ = (
     "MsgPackSerializer",
@@ -31,15 +41,29 @@ _MAX_TYPED_DECODERS: Final[int] = 1024
 class MsgPackSerializer:
     """Msgspec-based MessagePack serializer supporting custom hooks and typed decoding."""
 
-    __slots__ = ("_decoder", "_decoder_lock", "_encoder", "_typed_decoders")
+    __slots__ = (
+        "_decimal_format",
+        "_decoder",
+        "_decoder_lock",
+        "_ext_decoders",
+        "_typed_decoders",
+        "_uuid_format",
+    )
 
     _default: ClassVar[MsgPackSerializer | None] = None
 
-    def __init__(self) -> None:
-        self._encoder: Final[Encoder] = Encoder(enc_hook=_normalize_msgpack_enc_value)
+    def __init__(
+        self,
+        *,
+        decimal_format: DecimalFormat = "string",
+        uuid_format: MsgPackUuidFormat = "canonical",
+    ) -> None:
+        self._decimal_format: Final[DecimalFormat] = decimal_format
+        self._uuid_format: Final[MsgPackUuidFormat] = uuid_format
         self._decoder: Final[Decoder[Any]] = Decoder(dec_hook=_normalize_msgpack_dec_value)
         self._decoder_lock: Final[threading.Lock] = threading.Lock()
         self._typed_decoders: dict[Any, Decoder[Any]] = {}
+        self._ext_decoders: dict[tuple[Any, Any], Decoder[Any]] = {}
 
     @classmethod
     def default(cls) -> MsgPackSerializer:
@@ -56,14 +80,76 @@ class MsgPackSerializer:
 
     def encode_bytes(self, value: Any) -> bytes:
         """Encode Python data directly into MessagePack bytes."""
-        return self._encoder.encode(value)
+        encoder = get_thread_msgpack_encoder(
+            enc_hook=_normalize_msgpack_enc_value,
+            decimal_format=self._decimal_format,
+            uuid_format=self._uuid_format,
+        )
+        return encoder.encode(value)
 
     def encode_into(self, value: Any, buffer: bytearray, offset: int = 0) -> None:
         """Encode Python data directly into a pre-allocated ``bytearray`` at ``offset``."""
-        self._encoder.encode_into(value, buffer, offset)
+        encoder = get_thread_msgpack_encoder(
+            enc_hook=_normalize_msgpack_enc_value,
+            decimal_format=self._decimal_format,
+            uuid_format=self._uuid_format,
+        )
+        encoder.encode_into(value, buffer, offset)
 
-    def decode(self, raw: bytes | bytearray | memoryview, *, type: Any = Any) -> Any:
+    @overload
+    def decode[T](
+        self,
+        raw: Buffer,
+        *,
+        type: TypeForm[T],
+        ext_hook: Callable[[int, memoryview], Any] | None = ...,
+    ) -> T: ...
+
+    @overload
+    def decode(
+        self,
+        raw: Buffer,
+        *,
+        type: Any = ...,
+        ext_hook: Callable[[int, memoryview], Any] | None = ...,
+    ) -> Any: ...
+
+    def decode(
+        self,
+        raw: Buffer,
+        *,
+        type: Any = Any,
+        ext_hook: Callable[[int, memoryview], Any] | None = None,
+    ) -> Any:
         """Decode MessagePack bytes into Python data, optionally into a typed schema."""
+        if ext_hook is not None:
+            cache_key = (type, ext_hook)
+            try:
+                decoder = self._ext_decoders.get(cache_key)
+            except TypeError:
+                return Decoder(
+                    type=type,
+                    dec_hook=_normalize_msgpack_dec_value,
+                    ext_hook=ext_hook,
+                ).decode(raw)
+            if decoder is not None:
+                return decoder.decode(raw)
+            with self._decoder_lock:
+                current_ext = self._ext_decoders
+                decoder = current_ext.get(cache_key)
+                if decoder is None:
+                    decoder = Decoder(
+                        type=type,
+                        dec_hook=_normalize_msgpack_dec_value,
+                        ext_hook=ext_hook,
+                    )
+                    updated_ext = dict(current_ext)
+                    if len(updated_ext) >= _MAX_TYPED_DECODERS:
+                        del updated_ext[next(iter(updated_ext))]
+                    updated_ext[cache_key] = decoder
+                    self._ext_decoders = updated_ext
+            return decoder.decode(raw)
+
         if type is Any or type is object:
             return self._decoder.decode(raw)
         try:
@@ -100,9 +186,32 @@ def encode_msgpack_into(value: Any, buffer: bytearray, offset: int = 0) -> None:
     get_default_msgpack_serializer().encode_into(value, buffer, offset)
 
 
-def decode_msgpack(raw: bytes | bytearray | memoryview, *, type: Any = Any) -> Any:
+@overload
+def decode_msgpack[T](
+    raw: Buffer,
+    *,
+    type: TypeForm[T],
+    ext_hook: Callable[[int, memoryview], Any] | None = ...,
+) -> T: ...
+
+
+@overload
+def decode_msgpack(
+    raw: Buffer,
+    *,
+    type: Any = ...,
+    ext_hook: Callable[[int, memoryview], Any] | None = ...,
+) -> Any: ...
+
+
+def decode_msgpack(
+    raw: Buffer,
+    *,
+    type: Any = Any,
+    ext_hook: Callable[[int, memoryview], Any] | None = None,
+) -> Any:
     """Decode MessagePack bytes into Python data, optionally into a typed schema."""
-    return get_default_msgpack_serializer().decode(raw, type=type)
+    return get_default_msgpack_serializer().decode(raw, type=type, ext_hook=ext_hook)
 
 
 def _normalize_msgpack_enc_value(value: Any) -> Any:

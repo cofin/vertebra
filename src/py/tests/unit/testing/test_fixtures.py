@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import anyio
 import msgspec
 import pytest
 
+import vertebra.testing.fixtures as fixtures_mod
 from vertebra.testing import (
     FixtureError,
     load_fixture,
@@ -222,3 +224,60 @@ def test_missing_fixture_raises_file_not_found_listing_searched_suffixes(tmp_pat
 
     with pytest.raises(FileNotFoundError, match="nonexistent.json"):
         open_fixture_sync(tmp_path, "nonexistent.json")
+
+
+@pytest.mark.parametrize(
+    ("raw_jsonl", "expected"),
+    [
+        ("", []),
+        ("   \n\t\n  ", []),
+        (
+            '\n{"id": 1, "name": "first"}\n   \n{"id": 2, "name": "second"}\n\n',
+            [{"id": 1, "name": "first"}, {"id": 2, "name": "second"}],
+        ),
+        (
+            '{"id": 1}\r\n\r\n{"id": 2}\r\n',
+            [{"id": 1}, {"id": 2}],
+        ),
+    ],
+    ids=["empty", "whitespace-only", "blank-lines-around-and-between", "crlf-blank-lines"],
+)
+def test_jsonl_single_pass_decode_lines(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_jsonl: str,
+    expected: list[dict[str, Any]],
+) -> None:
+    """Parse valid JSONL fixtures in a single C-level decode_json_lines call."""
+    (tmp_path / "stream.jsonl").write_text(raw_jsonl, encoding="utf-8")
+    real_decode_lines = fixtures_mod.decode_json_lines
+    call_count = 0
+
+    def _counting_decode_lines(data: Any, *, type: Any = Any) -> list[Any]:
+        nonlocal call_count
+        call_count += 1
+        return real_decode_lines(data, type=type)
+
+    monkeypatch.setattr(fixtures_mod, "decode_json_lines", _counting_decode_lines)
+    assert open_fixture_sync(tmp_path, "stream") == expected
+    assert call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("raw_jsonl", "expected_line"),
+    [
+        ("{broken}\n", 1),
+        ('{"ok": 1}\n{broken}\n', 2),
+        ('\n{"ok": 1}\n   \n{broken}\n{"ok": 2}\n', 4),
+    ],
+    ids=["line-1", "line-2", "line-4-after-blanks"],
+)
+def test_jsonl_malformed_reports_exact_line_number(
+    tmp_path: Path,
+    raw_jsonl: str,
+    expected_line: int,
+) -> None:
+    """Report the exact 1-based line number when a JSONL fixture contains malformed JSON."""
+    (tmp_path / "broken.jsonl").write_text(raw_jsonl, encoding="utf-8")
+    with pytest.raises(FixtureError, match=f"Invalid JSONL at line {expected_line}"):
+        open_fixture_sync(tmp_path, "broken")

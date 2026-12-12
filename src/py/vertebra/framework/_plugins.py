@@ -24,6 +24,7 @@ from typing import (
 )
 
 import msgspec
+from msgspec.inspect import is_struct_type
 
 from vertebra.typing import Empty
 from vertebra.utils.serializers import schema_components
@@ -53,7 +54,7 @@ __all__ = (
 )
 
 
-class FieldDefinition(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class FieldDefinition(msgspec.Struct, frozen=True, kw_only=True):
     """Normalized description of a typed parameter or model field annotation."""
 
     annotation: Any
@@ -392,7 +393,7 @@ class MsgspecDIPlugin(DIPlugin, OpenAPISchemaPlugin, SerializationPlugin):
 
     def has_typed_init(self, type_: Any) -> bool:
         """Return True when ``type_`` is a concrete ``msgspec.Struct`` subclass."""
-        return isinstance(type_, type) and issubclass(type_, msgspec.Struct) and type_ is not msgspec.Struct
+        return is_struct_type(type_) and type_ is not msgspec.Struct
 
     def get_typed_init(self, type_: Any) -> tuple[inspect.Signature, dict[str, Any]]:
         """Synthesize an ``inspect.Signature`` and resolved type hints for a ``msgspec.Struct``."""

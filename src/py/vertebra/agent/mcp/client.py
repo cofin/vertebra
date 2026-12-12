@@ -185,7 +185,7 @@ class CallToolResult(msgspec.Struct, frozen=True, kw_only=True):
         if not text.strip():
             msg = "CallToolResult contains neither structured_content nor text content to decode"
             raise ValueError(msg)
-        return cast("T", decode_json(text, type=target_type))
+        return decode_json(text, type=target_type)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this result back into a standard MCP ``tools/call`` wire dictionary."""

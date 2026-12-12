@@ -9,9 +9,10 @@ import threading
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Self, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, Self, cast
 
 import msgspec
+from msgspec.inspect import is_struct
 
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
@@ -431,7 +432,7 @@ class _AdapterLifecycleMixin:
     def _build_standalone_driver_config(driver_config: Any) -> Any:
         """Return `driver_config` with any shared `broker` cleared for standalone connection creation."""
         if (
-            isinstance(driver_config, msgspec.Struct)
+            is_struct(driver_config)
             and "broker" in driver_config.__struct_fields__
             and getattr(driver_config, "broker", None) is not None
         ):
@@ -519,7 +520,7 @@ class _AdapterLifecycleMixin:
                 if broker is not None and "broker" not in extra_fields and hasattr(base_cfg, "broker"):
                     extra_fields["broker"] = broker
                 if extra_fields:
-                    if isinstance(base_cfg, msgspec.Struct):
+                    if is_struct(base_cfg):
                         return msgspec.structs.replace(base_cfg, **extra_fields)
                     return build_fn(raw_url, None, extra_fields)
                 return base_cfg
@@ -543,7 +544,7 @@ class _AdapterLifecycleMixin:
                     base_from_url = from_url_fn(url_val)
                     if broker is not None and "broker" not in merged_kwargs and "broker" in struct_fields:
                         merged_kwargs["broker"] = broker
-                    if merged_kwargs and isinstance(base_from_url, msgspec.Struct):
+                    if merged_kwargs and is_struct(base_from_url):
                         return msgspec.structs.replace(base_from_url, **merged_kwargs)
                     return base_from_url
                 if "dsn" in struct_fields and "dsn" not in merged_kwargs:
@@ -597,7 +598,7 @@ class _AdapterLifecycleMixin:
         cfg_overrides.update({k: v for k, v in overrides.items() if k not in cls._ADAPTER_META_KEYS})
 
         has_url_override = any(alias in cfg_overrides for alias in cls._URL_ALIAS_KEYS)
-        if not has_url_override and isinstance(adapter.driver_config, msgspec.Struct):
+        if not has_url_override and is_struct(adapter.driver_config):
             struct_fields = set(adapter.driver_config.__struct_fields__)
             struct_updates = {k: v for k, v in cfg_overrides.items() if k in struct_fields}
             extra_kwargs = {k: v for k, v in cfg_overrides.items() if k not in struct_fields}
@@ -1168,17 +1169,35 @@ def _build_companion_index(*, name: str, table: str, schema: str | None, ddl: st
     return _FallbackCompanionIndex(name=name, table=table, schema=schema, ddl=ddl)
 
 
+_ADAPTER_INIT_PARAMS_LOCK: Final[threading.Lock] = threading.Lock()
+_MAX_ADAPTER_INIT_CACHE: Final[int] = 512
 _ADAPTER_INIT_PARAMS_CACHE: dict[type[Any], frozenset[str]] = {}
 
 
 def _adapter_init_param_names(adapter_cls: type[Any]) -> frozenset[str]:
     """Return cached ``__init__`` parameter names for an adapter class."""
-    cached = _ADAPTER_INIT_PARAMS_CACHE.get(adapter_cls)
+    global _ADAPTER_INIT_PARAMS_CACHE
+    try:
+        cached = _ADAPTER_INIT_PARAMS_CACHE.get(adapter_cls)
+    except TypeError:
+        try:
+            return frozenset(inspect.signature(adapter_cls.__init__).parameters)
+        except (TypeError, ValueError):
+            return frozenset()
     if cached is not None:
         return cached
     try:
         params = frozenset(inspect.signature(adapter_cls.__init__).parameters)
     except (TypeError, ValueError):
         params = frozenset()
-    _ADAPTER_INIT_PARAMS_CACHE[adapter_cls] = params
+    with _ADAPTER_INIT_PARAMS_LOCK:
+        current = _ADAPTER_INIT_PARAMS_CACHE
+        existing = current.get(adapter_cls)
+        if existing is not None:
+            return existing
+        updated = dict(current)
+        while len(updated) >= _MAX_ADAPTER_INIT_CACHE:
+            del updated[next(iter(updated))]
+        updated[adapter_cls] = params
+        _ADAPTER_INIT_PARAMS_CACHE = updated
     return params

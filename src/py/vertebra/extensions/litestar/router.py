@@ -36,7 +36,7 @@ __all__ = (
 _EXECUTED_AUTOWIRE_PLUGINS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
-class ExtractedRoute(_BaseExtractedRoute, frozen=True, gc=False, kw_only=True):
+class ExtractedRoute(_BaseExtractedRoute, frozen=True, kw_only=True):
     """Pre-compiled Litestar route entry indexed by stable uint64 handler_id."""
 
     route: Any = None

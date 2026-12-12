@@ -20,7 +20,7 @@ __all__ = (
 )
 
 
-class ChangeEvent(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
+class ChangeEvent(FrozenBaseStruct, frozen=True, kw_only=True):
     """Immutable change-feed envelope carrying a decoded event payload."""
 
     event_id: int

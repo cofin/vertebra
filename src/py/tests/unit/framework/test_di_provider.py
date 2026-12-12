@@ -11,6 +11,13 @@ from typing import Annotated, Any
 import msgspec
 import pytest
 
+from vertebra.framework._app import _RouteLayers
+from vertebra.framework._plugins import FieldDefinition, MsgspecDIPlugin
+from vertebra.framework._router import Route
+from vertebra.framework.auth.accounts import LocalAccountState, PasswordPolicy, _LocalAccountStateBase
+from vertebra.framework.auth.api_keys import APIKeyConfig
+from vertebra.framework.auth.local import LocalAuthConfig
+from vertebra.framework.auth.oauth import OAuthCompletion, OAuthProvider
 from vertebra.framework.di import (
     DEFAULT_SCOPES,
     CaptiveDependencyError,
@@ -41,10 +48,21 @@ from vertebra.framework.di import (
     inspect_callable_bindings,
     provide,
 )
-from vertebra.framework.di._registry import coerce_dependencies
+from vertebra.framework.di._context import _TeardownEntry
+from vertebra.framework.di._registry import ProviderPlan, ValueGraphDivergence, coerce_dependencies
+from vertebra.framework.email.base import EmailMessage, EmailReceipt, WebhookEvent
+from vertebra.framework.email.providers import HttpResponseData
+from vertebra.framework.htmx import HTMXResponse
+from vertebra.framework.live import StateDeltaFrame
 from vertebra.framework.params import FromQuery, SkipValidation
 from vertebra.framework.params._markers import _SkipValidation
-from vertebra.framework.procedures import Procedure, ProcedureRouter
+from vertebra.framework.problem_details import ProblemDetailsConfig
+from vertebra.framework.procedures import Procedure, ProcedureRouter, _ProcGuardArg, _ProcGuardPlan
+from vertebra.framework.realtime_auth import RealtimeSession, RealtimeTicket, RoomSocket, _UpgradeHeaders
+from vertebra.framework.security._config import RateLimitConfig
+from vertebra.framework.security._policy import Authenticated, PresentedCredential
+from vertebra.framework.security.websocket import IssuedWebSocketConnectToken, WebSocketHandshakeResult
+from vertebra.framework.sessions import ServerSideSessionConfig
 from vertebra.typing import VertebraError
 
 
@@ -985,3 +1003,69 @@ async def test_di_type_resolution_generators_inject_markers_and_scopes() -> None
     assert isinstance(read_dsn, Procedure)
     assert await rpc.call("read_dsn") == "postgres://rpc-primary"
     await rpc.aclose()
+
+
+@pytest.mark.parametrize(
+    "struct_cls",
+    [
+        _RouteLayers,
+        FieldDefinition,
+        Route,
+        PasswordPolicy,
+        _LocalAccountStateBase,
+        LocalAccountState,
+        APIKeyConfig,
+        LocalAuthConfig,
+        OAuthProvider,
+        OAuthCompletion,
+        _TeardownEntry,
+        Dependency,
+        InjectionParameter,
+        RequestParameter,
+        InjectionTarget,
+        DependencyBinding,
+        Provider,
+        ValueGraphDivergence,
+        ProviderPlan,
+        EmailMessage,
+        EmailReceipt,
+        WebhookEvent,
+        HttpResponseData,
+        HTMXResponse,
+        StateDeltaFrame,
+        ProblemDetailsConfig,
+        Procedure,
+        _ProcGuardArg,
+        _ProcGuardPlan,
+        RealtimeSession,
+        RealtimeTicket,
+        RoomSocket,
+        _UpgradeHeaders,
+        RateLimitConfig,
+        PresentedCredential,
+        Authenticated,
+        IssuedWebSocketConnectToken,
+        WebSocketHandshakeResult,
+        ServerSideSessionConfig,
+    ],
+    ids=lambda cls: cls.__name__,
+)
+def test_cyclic_capable_framework_structs_enable_gc(struct_cls: type[msgspec.Struct]) -> None:
+    """Audited cyclic-capable framework structs enable GC tracking."""
+    assert struct_cls.__struct_config__.gc is True
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expected"),
+    [
+        (SampleStruct, True),
+        (msgspec.Struct, False),
+        (SampleService, False),
+        (int, False),
+        ("not-a-type", False),
+    ],
+    ids=["concrete_struct", "base_struct", "plain_class", "builtin_type", "non_type"],
+)
+def test_msgspec_di_plugin_has_typed_init(candidate: Any, expected: bool) -> None:
+    """MsgspecDIPlugin recognizes concrete msgspec.Struct subclasses via is_struct_type."""
+    assert MsgspecDIPlugin().has_typed_init(candidate) is expected

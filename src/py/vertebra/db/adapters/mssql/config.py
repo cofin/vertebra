@@ -30,7 +30,7 @@ from vertebra.typing import ImproperConfigurationError
 __all__ = ("MSSQLConfig",)
 
 
-class MSSQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
+class MSSQLConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for the native SQL Server (TDS 7.4) driver."""
 
     dialect: ClassVar[str] = "mssql"

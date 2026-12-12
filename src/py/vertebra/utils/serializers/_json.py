@@ -12,24 +12,34 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload
 import msgspec
 from msgspec.json import Decoder, Encoder
 
-from vertebra.utils.serializers._schema import normalize_fallback_value
+from vertebra.utils.serializers._schema import (
+    DecimalFormat,
+    JsonUuidFormat,
+    get_thread_json_encoder,
+    normalize_fallback_value,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Buffer, Callable, Iterable, Mapping
+
+    from typing_extensions import TypeForm
 
 __all__ = (
     "JSONSerializer",
     "convert_date_to_iso",
     "convert_datetime_to_gmt_iso",
     "decode_json",
+    "decode_json_lines",
     "encode_json",
     "encode_json_bytes",
     "encode_json_bytes_with_encoders",
     "encode_json_into",
+    "encode_json_lines",
     "encode_json_sorted",
     "encode_jsonl",
     "format_json",
     "get_default_json_serializer",
+    "to_json_builtins",
 )
 
 _DEFAULT_LOCK: Final[threading.Lock] = threading.Lock()
@@ -42,13 +52,23 @@ _CUSTOM_ENCODERS: dict[tuple[tuple[Any, Callable[[Any], Any]], ...], Encoder] = 
 class JSONSerializer:
     """Msgspec-based JSON serializer."""
 
-    __slots__ = ("_decoder", "_decoder_lock", "_encoder", "_sorted_encoder", "_typed_decoders")
+    __slots__ = ("_decimal_format", "_decoder", "_decoder_lock", "_encoder", "_typed_decoders", "_uuid_format")
 
     _default: ClassVar[JSONSerializer | None] = None
 
-    def __init__(self) -> None:
-        self._encoder: Final[Encoder] = Encoder(enc_hook=_normalize_supported_value)
-        self._sorted_encoder: Final[Encoder] = Encoder(enc_hook=_normalize_supported_value, order="sorted")
+    def __init__(
+        self,
+        *,
+        decimal_format: DecimalFormat = "string",
+        uuid_format: JsonUuidFormat = "canonical",
+    ) -> None:
+        self._decimal_format: Final[DecimalFormat] = decimal_format
+        self._uuid_format: Final[JsonUuidFormat] = uuid_format
+        self._encoder: Final[Encoder] = Encoder(
+            enc_hook=_normalize_supported_value,
+            decimal_format=decimal_format,
+            uuid_format=uuid_format,
+        )
         self._decoder: Final[Decoder[Any]] = Decoder()
         self._decoder_lock: Final[threading.Lock] = threading.Lock()
         self._typed_decoders: dict[Any, Decoder[Any]] = {}
@@ -69,52 +89,111 @@ class JSONSerializer:
 
     def encode_bytes(self, data: Any) -> bytes:
         """Encode Python data directly into UTF-8 JSON bytes."""
-        return self._encoder.encode(data)
+        encoder = get_thread_json_encoder(
+            enc_hook=_normalize_supported_value,
+            decimal_format=self._decimal_format,
+            uuid_format=self._uuid_format,
+        )
+        return encoder.encode(data)
 
     def encode_sorted(self, data: Any) -> bytes:
         """Encode data to UTF-8 JSON with mapping keys and struct fields in sorted order."""
-        return self._sorted_encoder.encode(data)
+        encoder = get_thread_json_encoder(
+            enc_hook=_normalize_supported_value,
+            decimal_format=self._decimal_format,
+            uuid_format=self._uuid_format,
+            order="sorted",
+        )
+        return encoder.encode(data)
 
     def encode_into(self, data: Any, buffer: bytearray, offset: int = 0) -> None:
         """Encode Python data directly into a pre-allocated ``bytearray`` at ``offset`` with zero allocation."""
-        self._encoder.encode_into(data, buffer, offset)
+        encoder = get_thread_json_encoder(
+            enc_hook=_normalize_supported_value,
+            decimal_format=self._decimal_format,
+            uuid_format=self._uuid_format,
+        )
+        encoder.encode_into(data, buffer, offset)
+
+    def encode_lines(self, items: Iterable[Any]) -> bytes:
+        """Encode an iterable of records into newline-delimited JSON bytes."""
+        encoder = get_thread_json_encoder(
+            enc_hook=_normalize_supported_value,
+            decimal_format=self._decimal_format,
+            uuid_format=self._uuid_format,
+        )
+        return encoder.encode_lines(items)
 
     def encode_jsonl(self, items: Iterable[Any], *, as_bytes: bool = False) -> str | bytes:
-        """Encode an iterable of records into newline-delimited JSON using a single reusable buffer."""
-        buf = bytearray()
-        encode_into = self._encoder.encode_into
-        first = True
-        for item in items:
-            if not first:
-                buf.append(10)
-            encode_into(item, buf, len(buf))
-            first = False
-        return bytes(buf) if as_bytes else buf.decode("utf-8")
+        """Encode an iterable of records into newline-delimited JSON without a trailing newline."""
+        encoded = self.encode_lines(items).removesuffix(b"\n")
+        return encoded if as_bytes else encoded.decode("utf-8")
 
-    def decode(self, data: str | bytes, *, decode_bytes: bool = True, type: Any = Any) -> Any:
-        """Decode JSON string or bytes into Python data, optionally into a typed schema."""
-        if isinstance(data, bytes) and not decode_bytes:
-            return data
-        raw = data if isinstance(data, bytes) else data.encode("utf-8")
-        if type is Any or type is object:
-            return self._decoder.decode(raw)
+    def _resolve_decoder(self, target_type: Any) -> Decoder[Any]:
+        """Return a cached msgspec Decoder for ``target_type``, or a fresh one when unhashable."""
+        if target_type is Any or target_type is object:
+            return self._decoder
         try:
-            decoder = self._typed_decoders.get(type)
+            decoder = self._typed_decoders.get(target_type)
         except TypeError:
-            return Decoder(type=type).decode(raw)
+            return Decoder(type=target_type)
         if decoder is not None:
-            return decoder.decode(raw)
+            return decoder
         with self._decoder_lock:
             current = self._typed_decoders
-            decoder = current.get(type)
+            decoder = current.get(target_type)
             if decoder is None:
-                decoder = Decoder(type=type)
+                decoder = Decoder(type=target_type)
                 updated = dict(current)
                 if len(updated) >= _MAX_TYPED_DECODERS:
                     del updated[next(iter(updated))]
-                updated[type] = decoder
+                updated[target_type] = decoder
                 self._typed_decoders = updated
-        return decoder.decode(raw)
+        return decoder
+
+    @overload
+    def get_decoder[T](self, target_type: TypeForm[T]) -> Callable[[Buffer | str], T]: ...
+
+    @overload
+    def get_decoder(self, target_type: Any = Any) -> Callable[[Buffer | str], Any]: ...
+
+    def get_decoder(self, target_type: Any = Any) -> Callable[[Buffer | str], Any]:
+        """Return a compiled decode callable for ``target_type``."""
+        return self._resolve_decoder(target_type).decode
+
+    @overload
+    def decode[T](
+        self,
+        data: Buffer | str,
+        *,
+        decode_bytes: Literal[True] = ...,
+        type: TypeForm[T],
+    ) -> T: ...
+
+    @overload
+    def decode(
+        self,
+        data: Buffer | str,
+        *,
+        decode_bytes: bool = ...,
+        type: Any = ...,
+    ) -> Any: ...
+
+    def decode(self, data: Buffer | str, *, decode_bytes: bool = True, type: Any = Any) -> Any:
+        """Decode JSON buffer or string into Python data, optionally into a typed schema."""
+        if not decode_bytes and isinstance(data, bytes):
+            return data
+        return self._resolve_decoder(type).decode(data)
+
+    @overload
+    def decode_lines[T](self, data: Buffer | str, *, type: TypeForm[T]) -> list[T]: ...
+
+    @overload
+    def decode_lines(self, data: Buffer | str, *, type: Any = ...) -> list[Any]: ...
+
+    def decode_lines(self, data: Buffer | str, *, type: Any = Any) -> list[Any]:
+        """Decode newline-delimited JSON buffer or string into a list of values."""
+        return self._resolve_decoder(type).decode_lines(data)
 
 
 def convert_datetime_to_gmt_iso(value: datetime.datetime) -> str:
@@ -213,6 +292,11 @@ def encode_json(data: Any, *, as_bytes: bool = False) -> str | bytes:
     return encoded if as_bytes else encoded.decode("utf-8")
 
 
+def encode_json_lines(items: Iterable[Any]) -> bytes:
+    """Encode an iterable of records into newline-delimited JSON bytes."""
+    return get_default_json_serializer().encode_lines(items)
+
+
 @overload
 def encode_jsonl(items: Iterable[Any], *, as_bytes: Literal[False] = ...) -> str: ...
 
@@ -230,9 +314,45 @@ def encode_jsonl(items: Iterable[Any], *, as_bytes: bool = False) -> str | bytes
     return get_default_json_serializer().encode_jsonl(items, as_bytes=as_bytes)
 
 
-def decode_json(data: str | bytes, *, decode_bytes: bool = True, type: Any = Any) -> Any:
+@overload
+def decode_json[T](
+    data: Buffer | str,
+    *,
+    decode_bytes: Literal[True] = ...,
+    type: TypeForm[T],
+) -> T: ...
+
+
+@overload
+def decode_json(
+    data: Buffer | str,
+    *,
+    decode_bytes: bool = ...,
+    type: Any = ...,
+) -> Any: ...
+
+
+def decode_json(data: Buffer | str, *, decode_bytes: bool = True, type: Any = Any) -> Any:
     """Decode JSON input into Python data, optionally into a typed schema."""
     return get_default_json_serializer().decode(data, decode_bytes=decode_bytes, type=type)
+
+
+@overload
+def decode_json_lines[T](data: Buffer | str, *, type: TypeForm[T]) -> list[T]: ...
+
+
+@overload
+def decode_json_lines(data: Buffer | str, *, type: Any = ...) -> list[Any]: ...
+
+
+def decode_json_lines(data: Buffer | str, *, type: Any = Any) -> list[Any]:
+    """Decode newline-delimited JSON input into a list of values."""
+    return get_default_json_serializer().decode_lines(data, type=type)
+
+
+def to_json_builtins(data: Any) -> Any:
+    """Convert Python data into JSON-compatible builtin containers and primitives."""
+    return msgspec.to_builtins(data, str_keys=True, enc_hook=_normalize_supported_value)
 
 
 def format_json(value: Any, *, indent: int = 2) -> str:

@@ -464,7 +464,7 @@ class PushNotificationDispatcher:
                 return {}
             return dict(configs)
         raw = self._store.get(key)
-        return msgspec.convert(decode_json(raw), dict[str, PushNotificationConfig]) if raw is not None else {}
+        return decode_json(raw, type=dict[str, PushNotificationConfig]) if raw is not None else {}
 
     def _save_named_configs(self, task_id: str, owner_id: str, configs: dict[str, PushNotificationConfig]) -> None:
         key = self._named_key(task_id, owner_id)

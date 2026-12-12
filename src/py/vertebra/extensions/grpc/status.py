@@ -62,7 +62,7 @@ class GrpcError(Exception):
         self.status_details = status_details
 
 
-class GrpcContext(msgspec.Struct, frozen=True, gc=False):
+class GrpcContext(msgspec.Struct, frozen=True):
     """Invocation context carrying peer address, request metadata, optional deadline, and verified identity."""
 
     peer: str = ""
@@ -81,7 +81,7 @@ class GrpcMethodKind(enum.Enum):
     BIDI_STREAMING = "bidi_streaming"
 
 
-class GrpcMethodSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class GrpcMethodSpec(msgspec.Struct, frozen=True, kw_only=True):
     """Introspected metadata for a decorated @grpc_method handler."""
 
     service: str

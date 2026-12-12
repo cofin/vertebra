@@ -81,7 +81,6 @@ type Parts = Annotated[tuple[PartJson, ...], msgspec.Meta(min_length=1)]
 class _Wire(
     msgspec.Struct,
     frozen=True,
-    gc=False,
     kw_only=True,
     omit_defaults=True,
     rename="camel",

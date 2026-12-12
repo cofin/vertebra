@@ -10,7 +10,7 @@ from dataclasses import is_dataclass as dataclasses_is_dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast, is_typeddict, runtime_checkable
 
 import msgspec
-from msgspec import Struct
+from msgspec.inspect import is_struct, is_struct_type
 
 from vertebra import typing as vertebra_typing
 from vertebra.typing import (
@@ -22,6 +22,8 @@ from vertebra.typing import (
 )
 
 if TYPE_CHECKING:
+    from msgspec import Struct
+
     from vertebra.typing import BaseModel
 
 __all__ = (
@@ -119,22 +121,12 @@ def is_pydantic_model_type(obj: Any) -> TypeGuard[type[BaseModel]]:
 
 def is_msgspec_struct(obj: Any) -> TypeGuard[Struct]:
     """Check if a value is a ``msgspec.Struct`` class or instance."""
-    if isinstance(obj, type):
-        try:
-            return issubclass(obj, Struct)
-        except TypeError:
-            return False
-    return isinstance(obj, Struct)
+    return is_struct(obj) or is_struct_type(obj)
 
 
 def is_msgspec_struct_type(obj: Any) -> TypeGuard[type[Struct]]:
     """Check if ``obj`` is a ``msgspec.Struct`` subclass rather than an instance."""
-    if not isinstance(obj, type):
-        return False
-    try:
-        return issubclass(obj, Struct)
-    except TypeError:
-        return False
+    return is_struct_type(obj)
 
 
 def is_coroutine_callable(obj: Any) -> bool:
@@ -231,7 +223,7 @@ def is_schema_or_dict_sequence(obj: Any) -> TypeGuard[Sequence[Any]]:
 def get_msgspec_rename_config(schema_type: Any) -> str | None:
     """Inspect a ``msgspec.Struct`` type and return its field rename configuration (``'camel'``, ``'kebab'``, ``'pascal'``, or ``None``)."""
     target = schema_type if isinstance(schema_type, type) else type(schema_type)
-    if not is_msgspec_struct(target):
+    if not is_struct_type(target):
         return None
     struct_config = getattr(target, "__struct_config__", None)
     if struct_config is not None:

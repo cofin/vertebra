@@ -110,7 +110,7 @@ class RequestLoggingOffloadSpec(msgspec.Struct, frozen=True, gc=False):
     format: str | None = None
 
 
-class OffloadPlan(msgspec.Struct, frozen=True, gc=False):
+class OffloadPlan(msgspec.Struct, frozen=True):
     """Complete startup offload plan extracted from a host web application."""
 
     compression: CompressionOffloadSpec | None = None

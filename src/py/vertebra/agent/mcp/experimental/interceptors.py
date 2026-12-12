@@ -36,7 +36,7 @@ type InterceptorAuthorizer = Callable[[str, AgentContext], bool | Awaitable[bool
 type Observation = Callable[[], Awaitable[None]]
 
 
-class Interceptor(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class Interceptor(msgspec.Struct, frozen=True, kw_only=True):
     """Register one provider operation for the incoming tool request phase."""
 
     name: str

@@ -163,6 +163,18 @@ impl WsgiInput {
         crate::msgspec_bridge::decode_msgspec_from_slice(py, remaining, target_type, format)
     }
 
+    /// Decode the unread slice of this `WsgiInput` directly via a pre-compiled decoder callable without a `PyBytes` copy.
+    pub fn decode_with<'py>(
+        &mut self,
+        py: Python<'py>,
+        decoder: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let data = self.source.as_slice();
+        let remaining = &data[self.pos.min(data.len())..];
+        self.pos = data.len();
+        crate::msgspec_bridge::decode_with_from_slice(py, remaining, decoder)
+    }
+
     /// Decode the unread slice of this `WsgiInput` directly via `pydantic-core` `validate_json`.
     pub fn decode_pydantic_json<'py>(
         slf: Bound<'py, Self>,
@@ -177,7 +189,12 @@ impl WsgiInput {
             (borrow.source.clone(), start)
         };
         let rem = &source_clone.as_slice()[start..];
-        crate::msgspec_bridge::decode_pydantic_from_buffer(py, slf.as_ptr(), validator_or_type, rem)
+        crate::msgspec_bridge::decode_pydantic_from_buffer(
+            py,
+            std::ptr::null_mut(),
+            validator_or_type,
+            rem,
+        )
     }
 
     /// Decode a unary 5-byte LPM gRPC body from `WsgiInput` in zero copy.

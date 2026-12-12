@@ -30,7 +30,7 @@ from vertebra.agent.acp.models import (
 from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_positive_int
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import to_json_builtins
 
 __all__ = (
     "ACPClient",
@@ -780,4 +780,4 @@ def _is_within_root(path: Path, root: Path) -> bool:
 
 
 def _to_wire_dict(value: Any) -> dict[str, Any]:
-    return cast("dict[str, Any]", decode_json(encode_json_bytes(value)))
+    return cast("dict[str, Any]", to_json_builtins(value))

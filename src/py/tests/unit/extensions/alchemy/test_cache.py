@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import decimal
 import importlib
 import importlib.util
 import time
+import uuid
 from typing import TYPE_CHECKING, Annotated, Literal
 
 import msgspec
@@ -18,7 +21,7 @@ from advanced_alchemy.service import (
     SQLAlchemyAsyncRepositoryService,
     SQLAlchemySyncRepositoryService,
 )
-from sqlalchemy import Integer, String, create_engine
+from sqlalchemy import Date, DateTime, Integer, Numeric, String, Time, Uuid, create_engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -35,6 +38,7 @@ from vertebra.extensions.alchemy import (
     msgspec_model_deserializer,
     msgspec_model_serializer,
 )
+from vertebra.utils.serializers import encode_msgpack_bytes
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -56,6 +60,34 @@ class _CachedUser(_CacheBase):
 class _UserDto(msgspec.Struct, frozen=True, gc=False):
     id: int
     name: str
+
+
+class _DomainCacheBase(DeclarativeBase):
+    pass
+
+
+class _CachedDomainRecord(_DomainCacheBase):
+    __tablename__ = "cached_domain_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    external_id: Mapped[uuid.UUID] = mapped_column(Uuid)
+    naive_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=False))
+    utc_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+    offset_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+    event_date: Mapped[dt.date] = mapped_column(Date)
+    event_time: Mapped[dt.time] = mapped_column(Time)
+    amount: Mapped[decimal.Decimal] = mapped_column(Numeric(12, 4))
+
+
+class _DomainRecordDto(msgspec.Struct, frozen=True, gc=False):
+    id: int
+    external_id: uuid.UUID
+    naive_at: dt.datetime
+    utc_at: dt.datetime
+    offset_at: dt.datetime
+    event_date: dt.date
+    event_time: dt.time
+    amount: decimal.Decimal
 
 
 @pydantic.dataclasses.dataclass
@@ -245,6 +277,111 @@ def test_msgspec_model_serializer_and_deserializer_roundtrip(fmt: Literal["msgpa
 
     decoded_raw = msgspec_model_deserializer(encoded, None, format=fmt)
     assert decoded_raw == {"id": 11, "name": "Katherine Johnson"}
+
+
+@pytest.mark.parametrize("fmt", ["msgpack", "json"])
+def test_msgspec_model_serializer_domain_types_roundtrip(fmt: Literal["msgpack", "json"]) -> None:
+    """Domain column types round-trip with exact Python types via MessagePack Ext codes and JSON markers."""
+    external_id = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    naive_at = dt.datetime(2026, 4, 15, 9, 30, 45, 123456)
+    utc_at = dt.datetime(2026, 4, 15, 9, 30, 45, 654321, tzinfo=dt.UTC)
+    offset_tz = dt.timezone(dt.timedelta(hours=5, minutes=30))
+    offset_at = dt.datetime(2026, 4, 15, 15, 0, 45, 987654, tzinfo=offset_tz)
+    event_date = dt.date(2026, 4, 15)
+    event_time = dt.time(14, 22, 33, 444555)
+    amount = decimal.Decimal("9876543.2105")
+
+    record = _CachedDomainRecord(
+        id=42,
+        external_id=external_id,
+        naive_at=naive_at,
+        utc_at=utc_at,
+        offset_at=offset_at,
+        event_date=event_date,
+        event_time=event_time,
+        amount=amount,
+    )
+    encoded = msgspec_model_serializer(record, format=fmt)
+    markers = (b"__vtb_uuid__", b"__vtb_dt__", b"__vtb_date__", b"__vtb_time__", b"__vtb_dec__")
+    if fmt == "msgpack":
+        for marker in markers:
+            assert marker not in encoded
+    else:
+        for marker in markers:
+            assert marker in encoded
+
+    decoded_model = msgspec_model_deserializer(encoded, _CachedDomainRecord, format=fmt)
+    assert isinstance(decoded_model, _CachedDomainRecord)
+    assert decoded_model.id == 42
+    assert type(decoded_model.external_id) is uuid.UUID
+    assert decoded_model.external_id == external_id
+    assert type(decoded_model.naive_at) is dt.datetime
+    assert decoded_model.naive_at == naive_at
+    assert decoded_model.naive_at.tzinfo is None
+    assert type(decoded_model.utc_at) is dt.datetime
+    assert decoded_model.utc_at == utc_at
+    assert decoded_model.utc_at.tzinfo == dt.UTC
+    assert type(decoded_model.offset_at) is dt.datetime
+    assert decoded_model.offset_at == offset_at
+    assert decoded_model.offset_at.utcoffset() == dt.timedelta(hours=5, minutes=30)
+    assert type(decoded_model.event_date) is dt.date
+    assert decoded_model.event_date == event_date
+    assert type(decoded_model.event_time) is dt.time
+    assert decoded_model.event_time == event_time
+    assert type(decoded_model.amount) is decimal.Decimal
+    assert decoded_model.amount == amount
+
+    decoded_dto = msgspec_model_deserializer(encoded, _DomainRecordDto, format=fmt)
+    assert decoded_dto == _DomainRecordDto(
+        id=42,
+        external_id=external_id,
+        naive_at=naive_at,
+        utc_at=utc_at,
+        offset_at=offset_at,
+        event_date=event_date,
+        event_time=event_time,
+        amount=amount,
+    )
+
+    decoded_raw = msgspec_model_deserializer(encoded, None, format=fmt)
+    assert isinstance(decoded_raw, dict)
+    assert "__aa_model__" not in decoded_raw
+    assert "__aa_table__" not in decoded_raw
+    assert decoded_raw == {
+        "id": 42,
+        "external_id": external_id,
+        "naive_at": naive_at,
+        "utc_at": utc_at,
+        "offset_at": offset_at,
+        "event_date": event_date,
+        "event_time": event_time,
+        "amount": amount,
+    }
+    assert type(decoded_raw["external_id"]) is uuid.UUID
+    assert type(decoded_raw["naive_at"]) is dt.datetime
+    assert type(decoded_raw["utc_at"]) is dt.datetime
+    assert type(decoded_raw["offset_at"]) is dt.datetime
+    assert type(decoded_raw["event_date"]) is dt.date
+    assert type(decoded_raw["event_time"]) is dt.time
+    assert type(decoded_raw["amount"]) is decimal.Decimal
+
+
+def test_msgspec_model_deserializer_msgpack_skips_dict_marker_scan() -> None:
+    """MessagePack decode path preserves literal marker-shaped dicts without scanning."""
+    literal_marker = {"__vtb_uuid__": "12345678-1234-5678-1234-567812345678"}
+    encoded = msgspec_model_serializer({"payload": literal_marker}, format="msgpack")
+
+    decoded = msgspec_model_deserializer(encoded, None, format="msgpack")
+    assert decoded == {"payload": literal_marker}
+
+
+@pytest.mark.parametrize("ext_code", [6, 42, 127])
+def test_msgspec_model_deserializer_rejects_unknown_msgpack_ext_code(ext_code: int) -> None:
+    """Unknown MessagePack extension codes raise cleanly during deserialization."""
+    encoded = encode_msgpack_bytes({"bad": msgspec.msgpack.Ext(ext_code, b"payload")})
+
+    with pytest.raises((NotImplementedError, msgspec.DecodeError)):
+        msgspec_model_deserializer(encoded, None, format="msgpack")
 
 
 @pytest.mark.anyio

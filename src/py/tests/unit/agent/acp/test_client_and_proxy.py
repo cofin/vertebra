@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import enum
 import os
 import subprocess
 import sys
+import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import anyio
+import msgspec
 import pytest
 
 import vertebra.agent as agent_pkg
+import vertebra.agent.acp.client as acp_client_mod
+import vertebra.agent.acp.proxy as acp_proxy_mod
+import vertebra.utils.serializers as serializers_mod
 from vertebra import Vertebra, WebSocketDisconnect
 from vertebra.agent.a2a.models import Message, TextPart
 from vertebra.agent.acp.client import (
@@ -24,7 +31,14 @@ from vertebra.agent.acp.client import (
     WorkspaceFilesystemHandler,
 )
 from vertebra.agent.acp.connection import ACPProtocolError, create_memory_acp_pair
-from vertebra.agent.acp.models import ACPConfig, ACPMCPServerConfig
+from vertebra.agent.acp.models import (
+    ACPClientCapabilities,
+    ACPConfig,
+    ACPContentBlock,
+    ACPFilesystemCapabilities,
+    ACPMCPServerConfig,
+    ACPPermissionOutcome,
+)
 from vertebra.agent.acp.proxy import ACPProxyConfig, ACPProxyMount
 from vertebra.agent.agents import Agent, AgentMessage
 from vertebra.agent.bridges.acp import acp_to_a2a, acp_to_tools, agent_to_acp
@@ -40,7 +54,7 @@ from vertebra.framework.security.websocket import (
 )
 from vertebra.testing import AsyncTestClient
 from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
 
 class _StaticProvider:
@@ -564,3 +578,109 @@ async def test_acp_transports_reject_reopen_after_aclose(monkeypatch: pytest.Mon
     with pytest.raises(ACPTransportClosedError):
         await ws_transport.send(b"{}")
     assert ws_calls == 0
+
+
+class _WireSampleStatus(enum.StrEnum):
+    ACTIVE = "active"
+
+
+class _WireSamplePayload(msgspec.Struct, frozen=True, kw_only=True, rename="camel", omit_defaults=True):
+    request_id: uuid.UUID
+    created_at: datetime.datetime
+    status: _WireSampleStatus
+    optional_note: str | None = None
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_keys", "omitted_keys"),
+    [
+        (
+            ACPClientCapabilities(fs=ACPFilesystemCapabilities(read_text_file=True)),
+            {"fs"},
+            {"terminal", "_meta"},
+        ),
+        (
+            ACPPermissionOutcome(outcome="selected", option_id="opt-1"),
+            {"outcome", "optionId"},
+            set(),
+        ),
+        (
+            ACPContentBlock(type="text", text="hello", mime_type="text/plain"),
+            {"type", "text", "mimeType"},
+            {"data", "uri", "name", "title", "description", "resource"},
+        ),
+        (
+            _WireSamplePayload(
+                request_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+                created_at=datetime.datetime(2026, 4, 5, 6, 7, 8, tzinfo=datetime.UTC),
+                status=_WireSampleStatus.ACTIVE,
+            ),
+            {"requestId", "createdAt", "status"},
+            {"optionalNote"},
+        ),
+    ],
+    ids=["client-capabilities", "permission-outcome", "content-block", "camel-datetime-uuid-enum"],
+)
+def test_client_to_wire_dict_omits_defaults_and_preserves_camel_case_without_json_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+    payload: Any,
+    expected_keys: set[str],
+    omitted_keys: set[str],
+) -> None:
+    """Client _to_wire_dict uses to_json_builtins directly and matches JSON roundtrip output."""
+    expected_bytes = encode_json_bytes(payload)
+    expected_dict = decode_json(expected_bytes)
+
+    def _fail_roundtrip(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("JSON encode/decode roundtrip must not be called")
+
+    monkeypatch.setattr(serializers_mod, "encode_json_bytes", _fail_roundtrip)
+    monkeypatch.setattr(serializers_mod, "decode_json", _fail_roundtrip)
+
+    result = acp_client_mod._to_wire_dict(payload)
+    assert result == expected_dict
+    assert expected_keys <= set(result)
+    assert omitted_keys.isdisjoint(result)
+    assert encode_json_bytes(result) == expected_bytes
+
+
+def test_proxy_resolve_injected_mcp_servers_omits_defaults_without_json_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ACPProxyMount._resolve_injected_mcp_servers converts MCP configs via to_json_builtins without JSON roundtrip."""
+    static_server = ACPMCPServerConfig(name="static", type="http", url="https://static.example.com/mcp")
+    dynamic_server = ACPMCPServerConfig(name="dynamic", type="sse", url="https://dynamic.example.com/sse")
+    raw_server = {"name": "raw", "type": "http", "url": "https://raw.example.com/mcp"}
+
+    expected = [
+        decode_json(encode_json_bytes(static_server)),
+        decode_json(encode_json_bytes(dynamic_server)),
+        dict(raw_server),
+    ]
+    expected_bytes = encode_json_bytes(expected)
+
+    async def _unused_backend(_ctx: AgentContext) -> Any:
+        raise AssertionError("backend_factory should not be invoked")
+
+    mount = ACPProxyMount(
+        _unused_backend,
+        config=ACPProxyConfig(
+            injected_mcp_servers=(static_server,),
+            mcp_server_injector=lambda _ctx: (dynamic_server, raw_server),
+        ),
+    )
+
+    def _fail_roundtrip(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("JSON encode/decode roundtrip must not be called")
+
+    monkeypatch.setattr(acp_proxy_mod, "encode_json_bytes", _fail_roundtrip)
+    monkeypatch.setattr(acp_proxy_mod, "decode_json", _fail_roundtrip)
+
+    resolved = mount._resolve_injected_mcp_servers(AgentContext())
+    assert resolved == expected
+    assert encode_json_bytes(resolved) == expected_bytes
+    for entry in resolved[:2]:
+        assert "args" not in entry
+        assert "headers" not in entry
+        assert "env" not in entry
+        assert "command" not in entry

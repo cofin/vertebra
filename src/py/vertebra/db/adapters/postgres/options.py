@@ -349,7 +349,7 @@ class _TargetOptions(msgspec.Struct, frozen=True, gc=False):
         return bool(self.cloud_sql_instance or self.alloydb_instance_uri)
 
 
-class _AuthOptions(msgspec.Struct, frozen=True, gc=False):
+class _AuthOptions(msgspec.Struct, frozen=True):
     """Resolved PostgreSQL identity, password or token, and IAM auth options."""
 
     user: str
@@ -371,7 +371,7 @@ class _TlsOptions(msgspec.Struct, frozen=True, gc=False):
     channel_binding: str
 
 
-class _PoolOptions(msgspec.Struct, frozen=True, gc=False):
+class _PoolOptions(msgspec.Struct, frozen=True):
     """Resolved PostgreSQL connection, session GUC, pooler, and pool sizing options."""
 
     connect_timeout: float

@@ -109,7 +109,7 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
         return format_traceparent(self.trace_id, self.span_id, self.trace_flags)
 
 
-class SpanData(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class SpanData(msgspec.Struct, frozen=True, kw_only=True):
     """Lightweight span record exported through SpanExporter."""
 
     name: str

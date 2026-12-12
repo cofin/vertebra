@@ -127,7 +127,7 @@ class WebViewOriginPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             raise ValueError("WebView browser origins must be exact HTTPS or explicit loopback origins")
 
 
-class RealtimeSession(msgspec.Struct, frozen=True, gc=False):
+class RealtimeSession(msgspec.Struct, frozen=True):
     """A verified principal, the absolute expiry of their session, and an optional security epoch."""
 
     principal: Principal
@@ -139,7 +139,7 @@ class RealtimeSession(msgspec.Struct, frozen=True, gc=False):
         return "RealtimeSession(<redacted>)"
 
 
-class RealtimeTicket(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class RealtimeTicket(msgspec.Struct, frozen=True, kw_only=True):
     """A server-side grant bound to the same application, mount, browser origin, and topic."""
 
     digest: bytes
@@ -244,7 +244,7 @@ class _ServerIngressSink:
 _SERVER_INGRESS_SINK = _ServerIngressSink()
 
 
-class RoomSocket(msgspec.Struct, frozen=True, gc=False):
+class RoomSocket(msgspec.Struct, frozen=True):
     """An authorized room connection served by the Vertebra ingress."""
 
     room: LiveStateRoom
@@ -913,7 +913,7 @@ class _TicketRequest(msgspec.Struct, frozen=True, gc=False, forbid_unknown_field
     topic: Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
 
 
-class _UpgradeHeaders(msgspec.Struct, frozen=True, gc=False):
+class _UpgradeHeaders(msgspec.Struct, frozen=True):
     """Request headers split once into credentials and the fields a room policy may read."""
 
     origin: str | None

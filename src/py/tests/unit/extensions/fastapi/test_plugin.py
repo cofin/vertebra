@@ -98,6 +98,8 @@ from vertebra.extensions.fastapi import (
 )
 from vertebra.extensions.fastapi.fastpath import (
     BUFFERED_RESPONSE_TYPES,
+    CompiledRoute,
+    dispatch_handler_direct,
 )
 from vertebra.extensions.fastapi.queues import (
     QueueService as FastAPIQueueService,
@@ -1615,3 +1617,263 @@ def test_fastapi_fastpath_import_does_not_load_starlette_extension_and_registers
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_fastapi_compiled_route_gc_enabled() -> None:
+    """Verify CompiledRoute enables cyclic GC tracking because it references endpoints and callables."""
+    assert CompiledRoute.__struct_config__.gc is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("raw_body", "expected_status", "expected_error_type"),
+    [
+        pytest.param(b'{"sku":"GPU-H200","quantity":4}', 201, None, id="valid-struct"),
+        pytest.param(b'{"sku":"GPU-H200"', 422, "json_invalid", id="invalid-json"),
+        pytest.param(b'{"sku":"GPU-H200","quantity":"bad"}', 422, "value_error", id="schema-mismatch"),
+    ],
+)
+async def test_fastapi_compiled_route_msgspec_body_decoder_and_no_double_decode(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_body: bytes,
+    expected_status: int,
+    expected_error_type: str | None,
+) -> None:
+    """Verify CompiledRoute caches msgspec body_decoder, uses Request.decode_with, and never double-decodes on 422."""
+    app, _ = _make_mock_fastapi_app()
+    plugin = VertebraPlugin(app)
+    table = RouteCompiler().compile(app)
+    matched = table.match("POST", "/orders/77")
+    assert matched is not None
+
+    compiled_route = plugin.compiled_routes[matched.handler_id]
+    assert compiled_route.body_is_msgspec is True
+    assert compiled_route.body_decoder is not None
+
+    def _forbid_decoder(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("msgspec.json.Decoder must not be constructed per request")
+
+    monkeypatch.setattr(msgspec.json, "Decoder", _forbid_decoder)
+
+    async def noop_receive() -> dict[str, Any]:
+        raise AssertionError("receive() must not be called when AsgiScope has body bytes")
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    fastpath: DirectRouteDispatcher = app.__vertebra_fastpath__
+    scope = AsgiScope.from_parts(
+        method="POST",
+        path="/orders/77",
+        query_string="tenant=globex",
+        body=raw_body,
+    )
+    res = await fastpath.dispatch(scope, noop_receive, noop_send)
+    assert res is not None
+    status, _headers, resp_body = res
+    assert status == expected_status
+    if expected_error_type is None:
+        assert decode_json(bytes(resp_body), type=_OrderOutput) == _OrderOutput(
+            order_id=77,
+            sku="GPU-H200",
+            quantity=4,
+            tenant="globex:admin",
+        )
+    else:
+        err_payload = decode_json(bytes(resp_body))
+        assert err_payload["detail"][0]["type"] == expected_error_type
+
+    cached_decoder = compiled_route.body_decoder
+    seen_types: list[type[Any]] = []
+
+    def _counting_decoder(buf: Any) -> Any:
+        seen_types.append(type(buf))
+        return cached_decoder(buf)
+
+    tracked_route = msgspec.structs.replace(compiled_route, body_decoder=_counting_decoder)
+    direct_scope = AsgiScope.from_parts(
+        method="POST",
+        path="/orders/77",
+        query_string="tenant=globex",
+        body=raw_body,
+    )
+    direct_res = await dispatch_handler_direct(
+        tracked_route,
+        scope=direct_scope,
+        path_params={"order_id": 77},
+        body=raw_body,
+        receive=noop_receive,
+        send=noop_send,
+    )
+    assert direct_res is not None
+    assert direct_res[0] == expected_status
+    assert seen_types == [memoryview]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("use_native_scope", "raw_body", "expected_status"),
+    [
+        pytest.param(True, b'{"name":"ssd","qty":3}', 200, id="native-valid"),
+        pytest.param(True, b'{"name":"ssd","qty":"bad"}', 422, id="native-validation-error"),
+        pytest.param(True, b'{"name":', 422, id="native-invalid-json"),
+        pytest.param(False, b'{"name":"ssd","qty":3}', 200, id="dict-scope-valid"),
+        pytest.param(False, b'{"name":"ssd","qty":"bad"}', 422, id="dict-scope-validation-error"),
+    ],
+)
+async def test_fastapi_compiled_route_pydantic_body_decoder_and_422(
+    use_native_scope: bool,
+    raw_body: bytes,
+    expected_status: int,
+) -> None:
+    """Verify CompiledRoute caches Pydantic validate_json and propagates native ValidationError directly to 422."""
+    app = FastAPI(title="Pydantic Body Decoder Test")
+    plugin = VertebraPlugin(app)
+
+    @app.post("/items")
+    async def create_item(payload: _PydanticItem) -> dict[str, Any]:
+        return {"name": payload.name, "qty": payload.qty}
+
+    plugin.ensure_finalized(app)
+    assert plugin.router_table is not None
+    matched = plugin.router_table.match("POST", "/items")
+    assert matched is not None
+    compiled = plugin.compiled_routes[matched.handler_id]
+    assert compiled.body_is_pydantic is True
+    assert compiled.body_decoder == _PydanticItem.__pydantic_validator__.validate_json
+
+    cached_decoder = compiled.body_decoder
+    assert cached_decoder is not None
+    fallback_calls = 0
+
+    def _tracked_decoder(buf: Any) -> Any:
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return cached_decoder(buf)
+
+    tracked = msgspec.structs.replace(compiled, body_decoder=_tracked_decoder)
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": raw_body, "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    scope: Any = (
+        AsgiScope.from_parts(method="POST", path="/items", body=raw_body)
+        if use_native_scope
+        else {"type": "http", "method": "POST", "path": "/items", "query_string": b"", "headers": []}
+    )
+    res = await dispatch_handler_direct(
+        tracked,
+        scope=scope,
+        path_params={},
+        body=raw_body,
+        receive=noop_receive,
+        send=noop_send,
+    )
+    assert res is not None
+    status, _headers, resp_body = res
+    assert status == expected_status
+    if expected_status == 200:
+        assert decode_json(bytes(resp_body)) == {"name": "ssd", "qty": 3}
+    else:
+        assert "detail" in decode_json(bytes(resp_body))
+    assert fallback_calls == (0 if use_native_scope else 1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("body_type", "raw_body", "expected_status", "expected_payload"),
+    [
+        pytest.param(
+            list[_OrderInput],
+            b'[{"sku":"A1","quantity":2}]',
+            200,
+            {"count": 1, "first_sku": "A1"},
+            id="list-of-structs-valid",
+        ),
+        pytest.param(
+            list[_OrderInput],
+            b'[{"sku":"A1","quantity":"bad"}]',
+            422,
+            None,
+            id="list-of-structs-invalid",
+        ),
+        pytest.param(
+            dict[str, int],
+            b'{"apples":3,"pears":5}',
+            200,
+            {"sum": 8},
+            id="dict-str-int-valid",
+        ),
+        pytest.param(
+            dict[str, int],
+            b'{"apples":"three"}',
+            422,
+            None,
+            id="dict-str-int-invalid",
+        ),
+    ],
+)
+async def test_fastapi_compiled_route_typed_generic_body_decoder(
+    body_type: Any,
+    raw_body: bytes,
+    expected_status: int,
+    expected_payload: dict[str, Any] | None,
+) -> None:
+    """Verify non-Struct typed bodies pre-compile a msgspec body_decoder and decode via Request.decode_with."""
+
+    async def handle_batch(payload: Any) -> dict[str, Any]:
+        if isinstance(payload, list):
+            return {"count": len(payload), "first_sku": payload[0].sku}
+        return {"sum": sum(payload.values())}
+
+    handle_batch.__annotations__ = {"payload": body_type, "return": dict[str, Any]}
+    routes = [
+        SimpleNamespace(
+            path="/batch",
+            endpoint=handle_batch,
+            methods=["POST"],
+            status_code=200,
+            name="handle_batch",
+            dependant=None,
+            body_field=SimpleNamespace(name="payload", type_=body_type),
+            response_field=None,
+        )
+    ]
+    app = SimpleNamespace(
+        routes=routes,
+        user_middleware=[],
+        exception_handlers={},
+        dependency_overrides={},
+        openapi_url="/openapi.json",
+        openapi=lambda: {"openapi": "3.1.0", "info": {"title": "Batch API", "version": "1.0.0"}, "paths": {}},
+        state=SimpleNamespace(),
+        router=SimpleNamespace(routes=routes, default_response_class=None),
+    )
+    plugin = VertebraPlugin(app)
+    table = RouteCompiler().compile(app)
+    matched = table.match("POST", "/batch")
+    assert matched is not None
+    compiled = plugin.compiled_routes[matched.handler_id]
+    assert compiled.body_is_msgspec is False
+    assert compiled.body_is_pydantic is False
+    assert compiled.body_decoder is not None
+
+    async def noop_receive() -> dict[str, Any]:
+        raise AssertionError("receive() must not be called")
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    fastpath: DirectRouteDispatcher = app.__vertebra_fastpath__
+    scope = AsgiScope.from_parts(method="POST", path="/batch", body=raw_body)
+    res = await fastpath.dispatch(scope, noop_receive, noop_send)
+    assert res is not None
+    status, _headers, resp_body = res
+    assert status == expected_status
+    if expected_payload is not None:
+        assert decode_json(bytes(resp_body)) == expected_payload
+    else:
+        assert "detail" in decode_json(bytes(resp_body))

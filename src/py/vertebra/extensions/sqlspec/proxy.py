@@ -785,7 +785,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
 
         if isinstance(res, (bytes, bytearray, memoryview)):
             try:
-                resp = cast("BrokerRPCResponse", decode_msgpack(res, type=BrokerRPCResponse))
+                resp = decode_msgpack(res, type=BrokerRPCResponse)
             except (msgspec.DecodeError, msgspec.ValidationError, TypeError, ValueError) as exc:
                 msg = f"Malformed broker RPC response frame: {exc}"
                 raise DataError(msg) from exc
@@ -1412,7 +1412,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
 
         if isinstance(res, (bytes, bytearray, memoryview)):
             try:
-                resp = cast("BrokerRPCResponse", decode_msgpack(res, type=BrokerRPCResponse))
+                resp = decode_msgpack(res, type=BrokerRPCResponse)
             except (msgspec.DecodeError, msgspec.ValidationError, TypeError, ValueError) as exc:
                 msg = f"Malformed broker RPC response frame: {exc}"
                 raise DataError(msg) from exc

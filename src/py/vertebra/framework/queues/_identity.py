@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import math
 from collections.abc import Mapping
@@ -9,9 +10,13 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
+import msgspec.inspect
 
+from vertebra import typing as vertebra_typing
 from vertebra.framework.queues.base import TaskIdentityError, TaskIdentityTooLargeError
+from vertebra.typing import PYDANTIC_INSTALLED
 from vertebra.utils.serializers import encode_json_sorted
+from vertebra.utils.type_guards import is_attrs_instance, is_dataclass_instance
 
 if TYPE_CHECKING:
     import inspect
@@ -25,29 +30,49 @@ __all__ = (
 DEFAULT_MAX_IDENTITY_BYTES: Final[int] = 65_536
 
 
-def _validate_finite_floats(value: Any) -> None:
+def _normalize_identity_value(value: Any) -> Any:
+    """Validate finite numeric values and normalize structured payloads for canonical hashing."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
     if isinstance(value, float):
         if not math.isfinite(value):
             msg = f"Non-finite float value {value!r} is not valid JSON"
             raise ValueError(msg)
-        return
+        return value
     if isinstance(value, Decimal):
         if not value.is_finite():
             msg = f"Non-finite Decimal value {value!r} is not valid JSON"
             raise ValueError(msg)
-        return
+        return value
     if isinstance(value, Mapping):
-        for key, item in value.items():
-            _validate_finite_floats(key)
-            _validate_finite_floats(item)
-        return
-    if isinstance(value, (list, tuple, set, frozenset)):
-        for item in value:
-            _validate_finite_floats(item)
-        return
-    if isinstance(value, msgspec.Struct):
-        for field_name in value.__struct_fields__:
-            _validate_finite_floats(getattr(value, field_name))
+        return {_normalize_identity_value(key): _normalize_identity_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_normalize_identity_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_identity_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        normalized_items = [_normalize_identity_value(item) for item in value]
+        try:
+            return set(normalized_items)
+        except TypeError:
+            return sorted(normalized_items, key=encode_json_sorted)
+    if msgspec.inspect.is_struct(value):
+        return {
+            field_name: _normalize_identity_value(field_value)
+            for field_name in value.__struct_fields__
+            if (field_value := getattr(value, field_name)) is not msgspec.UNSET
+        }
+    if is_dataclass_instance(value):
+        return {
+            field.name: _normalize_identity_value(getattr(value, field.name)) for field in dataclasses.fields(value)
+        }
+    if is_attrs_instance(value):
+        return _normalize_identity_value(vertebra_typing.attrs_asdict(value, recurse=False))
+    if PYDANTIC_INSTALLED and isinstance(value, vertebra_typing.BaseModel):
+        model: Any = value
+        dumped = model.model_dump() if hasattr(model, "model_dump") else model.dict()
+        return _normalize_identity_value(dumped)
+    return value
 
 
 def task_identity(task_name: str) -> str:
@@ -78,8 +103,8 @@ def arguments_identity(
         "arguments": dict(bound.arguments),
     }
     try:
-        _validate_finite_floats(canonical_payload)
-        encoded = encode_json_sorted(canonical_payload)
+        normalized_payload = _normalize_identity_value(canonical_payload)
+        encoded = encode_json_sorted(normalized_payload)
     except (TypeError, ValueError, msgspec.EncodeError) as exc:
         msg = f"Task {task_name!r} arguments cannot be serialized for unique_by='arguments' identity: {exc}"
         raise TaskIdentityError(msg) from exc

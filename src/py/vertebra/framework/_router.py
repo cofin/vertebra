@@ -101,7 +101,7 @@ class ParamSpec(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
     """Normalized converter type tag (for example ``'str'``, ``'int'``, ``'uuid'``, or ``'path'``)."""
 
 
-class Route(msgspec.Struct, frozen=True, gc=False):
+class Route(msgspec.Struct, frozen=True):
     """HTTP route definition binding method, path, handler, dependencies, guards, and layered metadata."""
 
     method: str

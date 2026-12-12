@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
 import anyio.to_thread
-import msgspec
+from msgspec.inspect import is_struct
 
 from vertebra.extensions._web.asgi_headers import set_content_length
 from vertebra.extensions._web.fastpath_base import (
@@ -50,7 +50,7 @@ __all__ = (
 )
 
 
-class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
+class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     """Pre-compiled per-route dispatch metadata for Starlette endpoint invocation."""
 
     method: str
@@ -221,7 +221,7 @@ async def dispatch_handler_direct(
     if special is not None:
         return _strip_head_body(special, method)
 
-    if isinstance(response, (dict, list, msgspec.Struct)):
+    if isinstance(response, (dict, list)) or is_struct(response):
         payload = encode_json_bytes(response)
         return _strip_head_body(
             (

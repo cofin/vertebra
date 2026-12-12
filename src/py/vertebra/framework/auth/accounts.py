@@ -219,7 +219,7 @@ class PasswordPolicyDecision(msgspec.Struct, frozen=True):
         return not self.violations
 
 
-class PasswordPolicy(msgspec.Struct, frozen=True, gc=False):
+class PasswordPolicy(msgspec.Struct, frozen=True):
     """Length-first NIST-aligned password policy without brittle composition rules."""
 
     minimum_length: int = 12
@@ -334,7 +334,7 @@ class LifecycleRejected(msgspec.Struct, frozen=True, gc=False):
     detail: str = "The request is invalid."
 
 
-class _LocalAccountStateBase(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class _LocalAccountStateBase(msgspec.Struct, frozen=True, kw_only=True):
     """Shared projection fields for local account state."""
 
     account_id: str
@@ -357,14 +357,14 @@ class _LocalAccountStateBase(msgspec.Struct, frozen=True, gc=False, kw_only=True
 
 if TYPE_CHECKING:
 
-    class LocalAccountState(_LocalAccountStateBase, Generic[UserT], frozen=True, gc=False, kw_only=True):
+    class LocalAccountState(_LocalAccountStateBase, Generic[UserT], frozen=True, kw_only=True):
         """Application-owned account projection used across authentication and lifecycle services."""
 
         user: UserT | None = None
 
 else:
 
-    class LocalAccountState[UserT](_LocalAccountStateBase, frozen=True, gc=False, kw_only=True):
+    class LocalAccountState[UserT](_LocalAccountStateBase, frozen=True, kw_only=True):
         """Application-owned account projection used across authentication and lifecycle services."""
 
         user: UserT | None = None

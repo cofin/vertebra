@@ -60,7 +60,7 @@ type ToolApprovalHandler = Callable[
 ]
 
 
-class ModelDelta(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
+class ModelDelta(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     """Incremental chunk produced by a model provider during chat streaming."""
 
     event_type: Literal["delta", "thought", "tool_call", "usage"]
@@ -119,7 +119,7 @@ class BatchedModelProvider(Protocol):
         ...
 
 
-class AgentStreamFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
+class AgentStreamFrame(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     """Wire frame streamed to subscribers during an active agent turn."""
 
     turn_id: str
@@ -188,7 +188,7 @@ class RetryPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return float(max(0.0, delay + random.uniform(-jitter, jitter)))
 
 
-class TurnRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class TurnRequest(msgspec.Struct, frozen=True, kw_only=True):
     """Input payload initiating a conversation turn."""
 
     prompt: str = ""
@@ -225,7 +225,7 @@ class TurnRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return self.history or self.messages
 
 
-class TurnResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class TurnResponse(msgspec.Struct, frozen=True, kw_only=True):
     """Result of completing or pausing an agent conversation turn."""
 
     turn_id: str

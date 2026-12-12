@@ -13,6 +13,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol, Union, get_args, get_origin, runtime_checkable
 
 import msgspec
+from msgspec.inspect import is_struct
 
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import Response as NativeResponse
@@ -63,7 +64,7 @@ _BUFFERED_RESPONSE_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-class CompiledRouteBase(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class CompiledRouteBase(msgspec.Struct, frozen=True, kw_only=True):
     """Shared base struct for pre-compiled framework fastpath routes."""
 
     handler_id: int
@@ -79,7 +80,7 @@ class CompiledRouteBase(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Ordered ``(param_name, converter_name)`` pairs extracted from the route pattern."""
 
 
-class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
+class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     """Framework-neutral compiled fastpath route descriptor."""
 
     method: str = "GET"
@@ -126,7 +127,7 @@ def serialize_fastpath_special_result(
             ],
             raw_arrow,
         )
-    if isinstance(result, msgspec.Struct):
+    if is_struct(result):
         to_fastpath_tuple = getattr(type(result), "to_fastpath_tuple", None)
         if to_fastpath_tuple is not None:
             serialized: tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] = to_fastpath_tuple(result)
@@ -222,7 +223,7 @@ class RouteDispatchProvider(Protocol):
         ...
 
 
-class QueryParamSpec(msgspec.Struct, frozen=True, gc=False):
+class QueryParamSpec(msgspec.Struct, frozen=True):
     """Compiled scalar query parameter extraction specification for ``CompiledHandlerPlan``."""
 
     name: str
@@ -235,7 +236,7 @@ class QueryParamSpec(msgspec.Struct, frozen=True, gc=False):
     """Default parameter value or ``UNSET_DEFAULT`` when required."""
 
 
-class CompiledHandlerPlan(msgspec.Struct, frozen=True, gc=False):
+class CompiledHandlerPlan(msgspec.Struct, frozen=True):
     """Zero-allocation compiled signature execution plan for pure route handlers."""
 
     fn: Callable[..., Any]

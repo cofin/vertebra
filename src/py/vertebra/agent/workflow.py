@@ -27,7 +27,7 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.live import LiveState, LiveStateRoom
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 from vertebra.utils.sync_tools import SyncLoopShardedResource
 
 if TYPE_CHECKING:
@@ -59,7 +59,7 @@ _PLAN_DOCUMENT_FIELDS = ("plan", "action_versions")
 _TERMINAL_WORKFLOW_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 
-class WorkflowStepResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class WorkflowStepResult(msgspec.Struct, frozen=True, kw_only=True):
     """Result of an individual workflow step execution."""
 
     step_name: str
@@ -74,7 +74,7 @@ class WorkflowStepResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Wall-clock execution time of the step in milliseconds."""
 
 
-class WorkflowCheckpoint(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class WorkflowCheckpoint(msgspec.Struct, frozen=True, kw_only=True):
     """Snapshot of a workflow execution state for pause and resume capabilities."""
 
     run_id: str
@@ -105,7 +105,7 @@ class WorkflowCheckpoint(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return checkpoint
 
 
-class WorkflowAction(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class WorkflowAction(msgspec.Struct, frozen=True, kw_only=True):
     """Application-owned tool, revision, and visibility policy for workflow plans."""
 
     tool: Tool
@@ -152,7 +152,7 @@ class WorkflowOutputBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True,
         return value
 
 
-class WorkflowPlanStep(msgspec.Struct, frozen=True, gc=False, kw_only=True, forbid_unknown_fields=True):
+class WorkflowPlanStep(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     """Model-authored reference to a registered action and its prerequisites."""
 
     id: str
@@ -162,7 +162,7 @@ class WorkflowPlanStep(msgspec.Struct, frozen=True, gc=False, kw_only=True, forb
     bindings: dict[str, WorkflowOutputBinding] = msgspec.field(default_factory=dict)
 
 
-class WorkflowPlan(msgspec.Struct, frozen=True, gc=False, kw_only=True, forbid_unknown_fields=True):
+class WorkflowPlan(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     """Serializable workflow definition supplied by an application or model."""
 
     name: str
@@ -209,7 +209,7 @@ class WorkflowReservation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     lease_expires_at: float | None = None
 
 
-class WorkflowPlanCheckpoint(WorkflowCheckpoint, frozen=True, gc=False, kw_only=True):
+class WorkflowPlanCheckpoint(WorkflowCheckpoint, frozen=True, kw_only=True):
     """Owner-scoped snapshot for an executable workflow revision."""
 
     plan: WorkflowPlan
@@ -298,7 +298,7 @@ class WorkflowContext:
         return self.state.get(key, default)
 
 
-class WorkflowStep(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class WorkflowStep(msgspec.Struct, frozen=True, kw_only=True):
     """Declarative step within a workflow DAG."""
 
     name: str
@@ -616,7 +616,7 @@ class WorkflowEngine:
         if outcome not in ("completed", "not_applied", "failed"):
             raise ValueError("Unknown workflow reconciliation outcome")
         run = _PlanRun(self, store, context, {})
-        recovered = decode_json(encode_json_bytes(output)) if outcome == "completed" else None
+        recovered = to_json_builtins(output) if outcome == "completed" else None
 
         def reconcile(current: WorkflowPlanCheckpoint) -> WorkflowPlanCheckpoint:
             reservation = current.reservations.get(step_id)
@@ -1177,7 +1177,7 @@ class _PlanRun:
             span = telemetry.span_plan_node(run_id, step.id, step.action) if telemetry is not None else nullcontext()
             with span, anyio.fail_after(timeout):
                 output = await self._invoke_tool(tool, arguments, context)
-                output = decode_json(encode_json_bytes(output))
+                output = to_json_builtins(output)
         except anyio.get_cancelled_exc_class():
             with anyio.CancelScope(shield=True):
                 await self._commit_outcome(

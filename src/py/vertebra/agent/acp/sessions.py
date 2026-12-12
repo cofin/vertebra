@@ -6,7 +6,7 @@ import base64
 from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import anyio
 import msgspec
@@ -28,7 +28,7 @@ __all__ = (
 )
 
 
-class ACPSessionMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ACPSessionMetadata(msgspec.Struct, frozen=True, kw_only=True):
     """Persistent metadata for one ACP interactive session."""
 
     session_id: str
@@ -53,7 +53,7 @@ class ACPSessionMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return info
 
 
-class ACPSessionPage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ACPSessionPage(msgspec.Struct, frozen=True, kw_only=True):
     """Cursor-paginated slice of ``ACPSessionMetadata`` records."""
 
     sessions: tuple[ACPSessionMetadata, ...] = ()
@@ -188,7 +188,7 @@ class KVACPSessionIndex:
         raw = await self._store.get(self._entry_key(owner, session_id))
         if raw is None:
             return None
-        return cast("ACPSessionMetadata", decode_json(raw, type=ACPSessionMetadata))
+        return decode_json(raw, type=ACPSessionMetadata)
 
     async def delete(self, owner: str, session_id: str) -> None:
         """Delete session metadata and remove its ID from the owner's index."""

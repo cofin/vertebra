@@ -15,7 +15,9 @@ import pytest
 
 from vertebra._vertebra import SharedCache
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.cache._keys import _ENVELOPE_MAGIC, _decode_envelope, _encode_envelope
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
+from vertebra.utils.serializers import encode_msgpack_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -1248,3 +1250,55 @@ def test_memory_cache_concurrent_operations_no_deadlock_under_lock() -> None:
         assert store.get("shared_counter") == str(worker_count * iterations).encode("utf-8")
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(
+    ("payload", "deadline"),
+    [
+        (b"", None),
+        (b"cached-value", None),
+        (b"\x00\x01\xfe\xffbinary", 123.45),
+    ],
+)
+@pytest.mark.parametrize("buffer_kind", ["bytes", "bytearray", "memoryview", "sliced_memoryview"])
+def test_cache_envelope_roundtrip_and_buffer_types(
+    payload: bytes,
+    deadline: float | None,
+    buffer_kind: str,
+) -> None:
+    """Envelope encoding writes magic plus msgpack in one buffer and decoding accepts memoryview inputs."""
+    encoded = _encode_envelope(payload, deadline)
+    assert encoded == _ENVELOPE_MAGIC + encode_msgpack_bytes((deadline, payload))
+
+    raw_input: bytes | bytearray | memoryview
+    if buffer_kind == "bytes":
+        raw_input = encoded
+    elif buffer_kind == "bytearray":
+        raw_input = bytearray(encoded)
+    elif buffer_kind == "memoryview":
+        raw_input = memoryview(encoded)
+    else:
+        raw_input = memoryview(b"PAD" + encoded + b"END")[3 : 3 + len(encoded)]
+
+    decoded_deadline, decoded_payload = _decode_envelope(raw_input)
+    assert decoded_deadline == deadline
+    assert decoded_payload == payload
+    if isinstance(raw_input, memoryview):
+        assert bytes(raw_input) == encoded
+
+
+@pytest.mark.parametrize(
+    "bad_frame",
+    [
+        b"",
+        _ENVELOPE_MAGIC[:-1],
+        b"VTBSTORE\x02" + encode_msgpack_bytes((None, b"x")),
+        b"BADMAGIC!" + encode_msgpack_bytes((123.45, b"x")),
+        memoryview(b"BADMAGIC!" + encode_msgpack_bytes((None, b"x"))),
+        memoryview(_ENVELOPE_MAGIC[:4]),
+    ],
+)
+def test_cache_envelope_rejects_truncated_or_bad_magic(bad_frame: bytes | memoryview) -> None:
+    """Truncated or bad-magic envelopes raise ``ValueError`` for bytes and memoryview inputs."""
+    with pytest.raises(ValueError, match="Invalid cache object envelope magic or version"):
+        _decode_envelope(bad_frame)

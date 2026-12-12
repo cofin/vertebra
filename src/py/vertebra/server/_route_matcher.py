@@ -205,14 +205,14 @@ def mount_takes_precedence(resolution: RouteResolution, prefix: str) -> bool:
     return prefix_len >= catchall_len
 
 
-class _RouteEntry(msgspec.Struct, frozen=True, gc=False):
+class _RouteEntry(msgspec.Struct, frozen=True):
     """Compiled route target stored at a trie terminal or catch-all edge."""
 
     route: Route
     handler_id: int
 
 
-class _CatchAllEdge(msgspec.Struct, frozen=True, gc=False):
+class _CatchAllEdge(msgspec.Struct, frozen=True):
     """Terminal ``{name:path}`` catch-all edge on a trie node."""
 
     param_name: str

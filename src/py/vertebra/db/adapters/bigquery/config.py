@@ -28,7 +28,7 @@ DEFAULT_BIGQUERY_REST_ENDPOINT: Final[str] = "https://bigquery.googleapis.com"
 DEFAULT_BIGQUERY_STORAGE_ENDPOINT: Final[str] = "https://bigquerystorage.googleapis.com:443"
 
 
-class BigQueryConfig(BaseDatabaseConfig, frozen=True, gc=False):
+class BigQueryConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for `SyncBigQueryDriver` and `AsyncBigQueryDriver`."""
 
     dialect: ClassVar[str] = "bigquery"
@@ -270,7 +270,7 @@ class BigQueryConfig(BaseDatabaseConfig, frozen=True, gc=False):
         return opts
 
 
-class BigQueryDryRunResult(FrozenBaseStruct, frozen=True, gc=False):
+class BigQueryDryRunResult(FrozenBaseStruct, frozen=True):
     """FinOps cost estimation and output schema metadata returned by `dry_run()`."""
 
     total_bytes_processed: int

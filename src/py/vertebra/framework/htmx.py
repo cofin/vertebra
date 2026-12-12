@@ -104,7 +104,7 @@ class HTMXRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return None
 
 
-class HTMXResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class HTMXResponse(msgspec.Struct, frozen=True, kw_only=True):
     """HTML fragment response with typed HX-* response headers."""
 
     html: str

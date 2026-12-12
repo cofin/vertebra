@@ -56,7 +56,7 @@ class MySQLStatementConfig(FrozenBaseStruct, frozen=True, gc=False):
     statement_cache_size: int = 128
 
 
-class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
+class MySQLConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for `SyncMySQLDriver` and `AsyncMySQLDriver`.
 
     `ssl_mode` holds only what the caller set; `None` means unset. `canonical_ssl_mode` resolves the
@@ -693,7 +693,7 @@ def is_mysql_auth_rejection(exc: BaseException) -> bool:
     )
 
 
-class _ParsedCloudSQLDSN(msgspec.Struct, frozen=True, gc=False):
+class _ParsedCloudSQLDSN(msgspec.Struct, frozen=True):
     """Parsed components of a `cloudsql://` MySQL DSN."""
 
     instance: str

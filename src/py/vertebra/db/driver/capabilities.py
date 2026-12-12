@@ -37,7 +37,7 @@ __all__ = (
 )
 
 
-class NotificationEvent(FrozenBaseStruct, frozen=True, gc=False):
+class NotificationEvent(FrozenBaseStruct, frozen=True):
     """Pub/sub notification frame emitted by a ``SyncNotificationSource`` or ``AsyncNotificationSource``."""
 
     channel: str

@@ -465,7 +465,7 @@ class BufferedAPIKeyUsage:
         await self.flush(force=True)
 
 
-class APIKeyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class APIKeyConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration for API-key storage, pepper, header extraction, and usage buffering."""
 
     store: APIKeyStore

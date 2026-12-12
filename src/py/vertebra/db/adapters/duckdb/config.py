@@ -192,7 +192,7 @@ class DuckDBSecretConfig(FrozenBaseStruct, frozen=True, gc=True):
         return f"[{', '.join(items)}]"
 
 
-class DuckDBConfig(BaseDatabaseConfig, frozen=True, gc=False):
+class DuckDBConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for the embedded DuckDB analytical engine."""
 
     dialect: ClassVar[str] = "duckdb"

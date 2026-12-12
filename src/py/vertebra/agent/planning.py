@@ -41,7 +41,7 @@ PlanNodeStatus = Literal[
 ]
 
 
-class PlanNode(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class PlanNode(msgspec.Struct, frozen=True, kw_only=True):
     """Hierarchical goal, subtask, or action item in a PlanTree."""
 
     id: str
@@ -308,7 +308,7 @@ class WorkflowPlanner:
         return plan
 
 
-class _PlanTreeCheckpoint(msgspec.Struct, frozen=True, gc=False, kw_only=True, rename={"root_id": "rootId"}):
+class _PlanTreeCheckpoint(msgspec.Struct, frozen=True, kw_only=True, rename={"root_id": "rootId"}):
     """Wire document for a serialized PlanTree."""
 
     root_id: str = "root"

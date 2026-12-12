@@ -60,7 +60,7 @@ def convert_werkzeug_rule(rule_str: str) -> tuple[str, tuple[tuple[str, str], ..
     return converted, tuple(converters)
 
 
-class RouteEntry(msgspec.Struct, frozen=True, gc=False):
+class RouteEntry(msgspec.Struct, frozen=True):
     """Metadata for a compiled Flask route rule."""
 
     rule: str

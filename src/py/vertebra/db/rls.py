@@ -38,7 +38,7 @@ class TenantScopeConfig(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
             validate_identifier(self.parameter_cast, "parameter_cast", allow_dots=False)
 
 
-class TenantPredicate(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
+class TenantPredicate(FrozenBaseStruct, frozen=True, kw_only=True):
     """Render a tenant predicate with a bound value and an optional ANSI cast."""
 
     table_alias: str = ""

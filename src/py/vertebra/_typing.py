@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import enum
 import sys
+import threading
 from collections.abc import Awaitable, Callable, Mapping
 from enum import Enum
 from importlib.util import find_spec
@@ -149,8 +150,10 @@ class OptionalDependency:
             if self._cached_generation == gen:
                 return self._cached_value
             value = _default_module_available(self.module_name)
-            self._cached_value = value
-            self._cached_generation = gen
+            with _DEPENDENCY_CACHE_LOCK:
+                if gen == _DEPENDENCY_CACHE_GENERATION:
+                    self._cached_value = value
+                    self._cached_generation = gen
             return value
         return module_available(self.module_name)
 
@@ -208,10 +211,14 @@ class _FallbackBaseModel:
 
 _MISSING_MODULE: Final = object()
 _DEPENDENCY_CACHE_GENERATION: int = 0
+_DEPENDENCY_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
+_LAZY_ATTR_LOCK: Final[threading.Lock] = threading.Lock()
+_dependency_cache: dict[str, bool] = {}
 
 
 def module_available(module_name: str) -> bool:
     """Return True if the given module can be resolved."""
+    global _dependency_cache
     cached_mod = sys.modules.get(module_name, _MISSING_MODULE)
     if cached_mod is None:
         return False
@@ -222,12 +229,17 @@ def module_available(module_name: str) -> bool:
     if cached is not None:
         return cached
 
+    generation = _DEPENDENCY_CACHE_GENERATION
     try:
         is_available = find_spec(module_name) is not None
     except (ModuleNotFoundError, ValueError):
         is_available = False
 
-    _dependency_cache[module_name] = is_available
+    with _DEPENDENCY_CACHE_LOCK:
+        if generation == _DEPENDENCY_CACHE_GENERATION:
+            updated = dict(_dependency_cache)
+            updated[module_name] = is_available
+            _dependency_cache = updated
     return is_available
 
 
@@ -236,12 +248,16 @@ _default_module_available = module_available
 
 def reset_dependency_cache(module_name: str | None = None) -> None:
     """Clear cached availability flags for one module or the entire cache."""
-    global _DEPENDENCY_CACHE_GENERATION
-    _DEPENDENCY_CACHE_GENERATION += 1
-    if module_name is None:
-        _dependency_cache.clear()
-        return
-    _dependency_cache.pop(module_name, None)
+    global _DEPENDENCY_CACHE_GENERATION, _dependency_cache
+    with _DEPENDENCY_CACHE_LOCK:
+        _DEPENDENCY_CACHE_GENERATION += 1
+        if module_name is None:
+            _dependency_cache = {}
+            return
+        if module_name in _dependency_cache:
+            updated = dict(_dependency_cache)
+            updated.pop(module_name, None)
+            _dependency_cache = updated
 
 
 def dependency_flag(module_name: str) -> OptionalDependency:
@@ -261,8 +277,6 @@ PYDANTIC_INSTALLED = dependency_flag("pydantic")
 UVLOOP_INSTALLED = dependency_flag("uvloop")
 UUID_UTILS_INSTALLED = dependency_flag("uuid_utils")
 
-_dependency_cache: dict[str, bool] = {}
-
 
 def _attrs_has_stub(obj: Any) -> bool:
     """Placeholder implementation for attrs.has."""
@@ -280,29 +294,39 @@ _MSGSPEC_TYPING_ATTRS = frozenset(
     }
 )
 
+_LAZY_TYPING_ATTRS = _MSGSPEC_TYPING_ATTRS | frozenset(
+    {
+        "AttrsInstance",
+        "BaseModel",
+        "NumpyArray",
+        "attrs_asdict",
+        "attrs_has",
+    }
+)
+
 if TYPE_CHECKING:
     import msgspec
     from msgspec import Struct
 
-    class BaseStruct(Struct, gc=False, omit_defaults=True, repr_omit_defaults=True):
-        """Mutable GC-free base struct for state objects."""
+    class BaseStruct(Struct, omit_defaults=True, repr_omit_defaults=True):
+        """Mutable base struct for state objects with default cyclic-GC tracking."""
 
         def to_dict(self) -> dict[str, Any]:
             """Convert struct fields to a Python dictionary."""
             return msgspec.structs.asdict(self)
 
     class CamelizedBaseStruct(BaseStruct, rename="camel"):
-        """Mutable GC-free base struct with camelCase wire field names."""
+        """Mutable base struct with camelCase wire field names and default cyclic-GC tracking."""
 
-    class FrozenBaseStruct(Struct, frozen=True, gc=False, omit_defaults=True, repr_omit_defaults=True):
-        """Immutable GC-free base struct for configs, metadata, and wire models."""
+    class FrozenBaseStruct(Struct, frozen=True, omit_defaults=True, repr_omit_defaults=True):
+        """Immutable base struct for configs, metadata, and wire models with default cyclic-GC tracking."""
 
         def to_dict(self) -> dict[str, Any]:
             """Convert struct fields to a Python dictionary."""
             return msgspec.structs.asdict(self)
 
     class FrozenCamelizedStruct(FrozenBaseStruct, rename="camel", frozen=True):
-        """Immutable GC-free base struct with camelCase wire field names."""
+        """Immutable base struct with camelCase wire field names and default cyclic-GC tracking."""
 
     BaseModel = _FallbackBaseModel
     AttrsInstance: Any = Any
@@ -313,79 +337,84 @@ if TYPE_CHECKING:
 
 def __getattr__(name: str) -> Any:
     """Lazy-resolve optional third-party types and helpers on first access."""
-    if name in _MSGSPEC_TYPING_ATTRS:
-        import msgspec as _msgspec
-        from msgspec import Struct as _RealStruct
+    if name not in _LAZY_TYPING_ATTRS:
+        msg = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(msg)
 
-        class _BaseStruct(_RealStruct, gc=False, omit_defaults=True, repr_omit_defaults=True):
-            """Mutable GC-free base struct for state objects."""
+    with _LAZY_ATTR_LOCK:
+        module_globals = globals()
+        if name in module_globals:
+            return module_globals[name]
 
-            def to_dict(self) -> dict[str, Any]:
-                """Convert struct fields to a Python dictionary."""
-                return _msgspec.structs.asdict(self)
+        if name in _MSGSPEC_TYPING_ATTRS:
+            import msgspec as _msgspec
+            from msgspec import Struct as _RealStruct
 
-        class _CamelizedBaseStruct(_BaseStruct, rename="camel"):
-            """Mutable GC-free base struct with camelCase wire field names."""
+            class _BaseStruct(_RealStruct, omit_defaults=True, repr_omit_defaults=True):
+                """Mutable base struct for state objects with default cyclic-GC tracking."""
 
-        class _FrozenBaseStruct(_RealStruct, frozen=True, gc=False, omit_defaults=True, repr_omit_defaults=True):
-            """Immutable GC-free base struct for configs, metadata, and wire models."""
+                def to_dict(self) -> dict[str, Any]:
+                    """Convert struct fields to a Python dictionary."""
+                    return _msgspec.structs.asdict(self)
 
-            def to_dict(self) -> dict[str, Any]:
-                """Convert struct fields to a Python dictionary."""
-                return _msgspec.structs.asdict(self)
+            class _CamelizedBaseStruct(_BaseStruct, rename="camel"):
+                """Mutable base struct with camelCase wire field names and default cyclic-GC tracking."""
 
-        class _FrozenCamelizedStruct(_FrozenBaseStruct, rename="camel", frozen=True):
-            """Immutable GC-free base struct with camelCase wire field names."""
+            class _FrozenBaseStruct(_RealStruct, frozen=True, omit_defaults=True, repr_omit_defaults=True):
+                """Immutable base struct for configs, metadata, and wire models with default cyclic-GC tracking."""
 
-        _BaseStruct.__name__ = _BaseStruct.__qualname__ = "BaseStruct"
-        _CamelizedBaseStruct.__name__ = _CamelizedBaseStruct.__qualname__ = "CamelizedBaseStruct"
-        _FrozenBaseStruct.__name__ = _FrozenBaseStruct.__qualname__ = "FrozenBaseStruct"
-        _FrozenCamelizedStruct.__name__ = _FrozenCamelizedStruct.__qualname__ = "FrozenCamelizedStruct"
+                def to_dict(self) -> dict[str, Any]:
+                    """Convert struct fields to a Python dictionary."""
+                    return _msgspec.structs.asdict(self)
 
-        globals()["Struct"] = _RealStruct
-        globals()["BaseStruct"] = _BaseStruct
-        globals()["CamelizedBaseStruct"] = _CamelizedBaseStruct
-        globals()["FrozenBaseStruct"] = _FrozenBaseStruct
-        globals()["FrozenCamelizedStruct"] = _FrozenCamelizedStruct
-        return globals()[name]
+            class _FrozenCamelizedStruct(_FrozenBaseStruct, rename="camel", frozen=True):
+                """Immutable base struct with camelCase wire field names and default cyclic-GC tracking."""
 
-    if name == "BaseModel":
-        resolved: Any = _FallbackBaseModel
-        if PYDANTIC_INSTALLED:
-            with contextlib.suppress(ImportError):
-                from pydantic import BaseModel as _RealBaseModel
+            _BaseStruct.__name__ = _BaseStruct.__qualname__ = "BaseStruct"
+            _CamelizedBaseStruct.__name__ = _CamelizedBaseStruct.__qualname__ = "CamelizedBaseStruct"
+            _FrozenBaseStruct.__name__ = _FrozenBaseStruct.__qualname__ = "FrozenBaseStruct"
+            _FrozenCamelizedStruct.__name__ = _FrozenCamelizedStruct.__qualname__ = "FrozenCamelizedStruct"
 
-                resolved = _RealBaseModel
-        globals()["BaseModel"] = resolved
-        return resolved
+            module_globals["Struct"] = _RealStruct
+            module_globals["BaseStruct"] = _BaseStruct
+            module_globals["CamelizedBaseStruct"] = _CamelizedBaseStruct
+            module_globals["FrozenBaseStruct"] = _FrozenBaseStruct
+            module_globals["FrozenCamelizedStruct"] = _FrozenCamelizedStruct
+            return module_globals[name]
 
-    if name in {"AttrsInstance", "attrs_asdict", "attrs_has"}:
-        resolved_instance: Any = Any
-        resolved_asdict: Callable[..., Any] = attrs_asdict_stub
-        resolved_has: Callable[[Any], bool] = _attrs_has_stub
-        if ATTRS_INSTALLED:
-            with contextlib.suppress(ImportError):
-                from attrs import AttrsInstance as _RealAttrsInstance
-                from attrs import asdict as _real_attrs_asdict
-                from attrs import has as _real_attrs_has
+        if name == "BaseModel":
+            resolved: Any = _FallbackBaseModel
+            if PYDANTIC_INSTALLED:
+                with contextlib.suppress(ImportError):
+                    from pydantic import BaseModel as _RealBaseModel
 
-                resolved_instance = _RealAttrsInstance
-                resolved_asdict = _real_attrs_asdict
-                resolved_has = _real_attrs_has
-        globals()["AttrsInstance"] = resolved_instance
-        globals()["attrs_asdict"] = resolved_asdict
-        globals()["attrs_has"] = resolved_has
-        return globals()[name]
+                    resolved = _RealBaseModel
+            module_globals["BaseModel"] = resolved
+            return resolved
 
-    if name == "NumpyArray":
+        if name in {"AttrsInstance", "attrs_asdict", "attrs_has"}:
+            resolved_instance: Any = Any
+            resolved_asdict: Callable[..., Any] = attrs_asdict_stub
+            resolved_has: Callable[[Any], bool] = _attrs_has_stub
+            if ATTRS_INSTALLED:
+                with contextlib.suppress(ImportError):
+                    from attrs import AttrsInstance as _RealAttrsInstance
+                    from attrs import asdict as _real_attrs_asdict
+                    from attrs import has as _real_attrs_has
+
+                    resolved_instance = _RealAttrsInstance
+                    resolved_asdict = _real_attrs_asdict
+                    resolved_has = _real_attrs_has
+            module_globals["AttrsInstance"] = resolved_instance
+            module_globals["attrs_asdict"] = resolved_asdict
+            module_globals["attrs_has"] = resolved_has
+            return module_globals[name]
+
         resolved_np: Any = Any
         if NUMPY_INSTALLED:
             with contextlib.suppress(ImportError):
                 from numpy import ndarray as _RealNumpyArray
 
                 resolved_np = _RealNumpyArray
-        globals()["NumpyArray"] = resolved_np
+        module_globals["NumpyArray"] = resolved_np
         return resolved_np
-
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)

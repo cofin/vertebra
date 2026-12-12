@@ -87,7 +87,7 @@ __all__ = (
 )
 
 
-class ProcedureParam(msgspec.Struct, frozen=True, gc=False):
+class ProcedureParam(msgspec.Struct, frozen=True):
     """Metadata for a single schema-visible parameter on a @procedure function."""
 
     name: str
@@ -96,7 +96,7 @@ class ProcedureParam(msgspec.Struct, frozen=True, gc=False):
     optional: bool = False
 
 
-class ProcedureInfo(msgspec.Struct, frozen=True, gc=False):
+class ProcedureInfo(msgspec.Struct, frozen=True):
     """Metadata record for a registered @procedure RPC callable."""
 
     name: str

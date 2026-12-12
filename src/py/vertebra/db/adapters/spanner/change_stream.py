@@ -40,7 +40,7 @@ class SpannerChildPartition(FrozenBaseStruct, frozen=True, gc=False, kw_only=Tru
     """Record sequence string ordering the split or merge record."""
 
 
-class SpannerChangeStreamRecord(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
+class SpannerChangeStreamRecord(FrozenBaseStruct, frozen=True, kw_only=True):
     """Typed Cloud Spanner Change Stream record covering data changes, heartbeats, and child partitions."""
 
     record_type: Literal["data_change", "heartbeat", "child_partitions"]

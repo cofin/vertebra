@@ -18,6 +18,7 @@ from vertebra.utils.serializers import encode_msgpack_bytes
 from vertebra.wasm import (
     WASM_MAGIC_HEADER,
     WASMExecutionError,
+    WASMHttpEnvelope,
     WASMHttpResponse,
     WASMModuleConfig,
     WASMPluginHost,
@@ -874,3 +875,133 @@ def test_wasm_epoch_ticker_recovers_after_thread_start_failure(monkeypatch: pyte
         with pytest.raises(WASMExecutionError, match="thread start failed"):
             host.call_export("tick_mod", "wait_tick")
     _assert_ticker_ticks_then_exits(host)
+
+
+@pytest.mark.parametrize(
+    "struct_cls",
+    [WASMHttpEnvelope, WASMHttpResponse, WASMSandboxPolicy, WASMModuleConfig],
+)
+def test_wasm_structs_enable_gc(struct_cls: type[msgspec.Struct]) -> None:
+    """Verify WASM envelope, policy, and module config structs run with GC tracking enabled."""
+    assert struct_cls.__struct_config__.gc is True
+
+
+@pytest.mark.parametrize("call_path", ["call_json", "call_msgpack"])
+@pytest.mark.parametrize("echo_kind", ["direct", "subview"])
+def test_wasm_arena_reuse_and_echo_memoryview_detachment(call_path: str, echo_kind: str) -> None:
+    """Verify repeated calls reuse the thread-local arena and detach aliased memoryview outputs cleanly."""
+    seen_arena_ids: list[int] = []
+
+    def _echo(mv: memoryview) -> memoryview:
+        seen_arena_ids.append(id(mv.obj))
+        return mv if echo_kind == "direct" else mv[:]
+
+    host = WASMPluginHost()
+    host.register_module(
+        WASMModuleConfig(name="arena_guest", wasm_source=WASM_MAGIC_HEADER),
+        exports={"echo": _echo},
+    )
+    caller = getattr(host, call_path)
+
+    first = caller("arena_guest", "echo", MyStruct(id=1, data="first"), return_type=MyStruct)
+    second = caller("arena_guest", "echo", MyStruct(id=2, data="second-payload"), return_type=MyStruct)
+    assert first == MyStruct(id=1, data="first")
+    assert second == MyStruct(id=2, data="second-payload")
+    assert len(seen_arena_ids) == 2
+    assert seen_arena_ids[0] == seen_arena_ids[1]
+
+    raw_first = caller("arena_guest", "echo", MyStruct(id=3, data="mv-one"), return_type=memoryview)
+    assert isinstance(raw_first, memoryview)
+    first_snapshot = bytes(raw_first)
+    raw_second = caller("arena_guest", "echo", MyStruct(id=4, data="mv-two-longer"), return_type=memoryview)
+    assert isinstance(raw_second, memoryview)
+    assert bytes(raw_first) == first_snapshot
+    assert bytes(raw_first) != bytes(raw_second)
+    assert id(raw_first.obj) != seen_arena_ids[0]
+    assert id(raw_second.obj) != seen_arena_ids[0]
+    assert len(set(seen_arena_ids)) == 1
+
+
+@pytest.mark.parametrize("call_path", ["call_json", "call_msgpack"])
+def test_wasm_arena_detaches_aliased_memoryview_for_any_return_type(
+    monkeypatch: pytest.MonkeyPatch,
+    call_path: str,
+) -> None:
+    """Verify an aliased memoryview returned when ``return_type is Any`` is copied to bytes and arena is unpinned."""
+    seen_arena_ids: list[int] = []
+
+    def _echo(mv: memoryview) -> memoryview:
+        seen_arena_ids.append(id(mv.obj))
+        return mv[:]
+
+    class _PassthroughPlan:
+        def decode_buffer(self, buf: Any, *, format: str = "json") -> Any:
+            _ = format
+            return buf
+
+    host = WASMPluginHost()
+    host.register_module(
+        WASMModuleConfig(name="alias_guest", wasm_source=WASM_MAGIC_HEADER),
+        exports={"echo": _echo},
+    )
+    monkeypatch.setattr(wasm_mod.TypeCodecRegistry, "compile", classmethod(lambda _cls, _t: _PassthroughPlan()))
+
+    caller = getattr(host, call_path)
+    first = caller("alias_guest", "echo", MyStruct(id=10, data="alpha"), return_type=Any)
+    second = caller("alias_guest", "echo", MyStruct(id=20, data="beta-longer"), return_type=Any)
+    assert isinstance(first, bytes)
+    assert isinstance(second, bytes)
+    assert first != second
+    assert len(seen_arena_ids) == 2
+    assert seen_arena_ids[0] == seen_arena_ids[1]
+
+
+@pytest.mark.parametrize("call_path", ["call_json", "call_msgpack"])
+def test_wasm_arena_releases_on_memory_and_timeout_errors(call_path: str) -> None:
+    """Verify max_memory_bytes and epoch_timeout_ms errors release the arena view so later calls reuse it."""
+    seen_arena_ids: list[int] = []
+    delay = [0.0]
+
+    def _export(mv: memoryview) -> bytes:
+        seen_arena_ids.append(id(mv.obj))
+        if delay[0] > 0.0:
+            time.sleep(delay[0])
+        return bytes(mv)
+
+    host = WASMPluginHost()
+    host.register_module(
+        WASMModuleConfig(
+            name="bounded_guest",
+            wasm_source=WASM_MAGIC_HEADER,
+            policy=WASMSandboxPolicy(max_memory_bytes=64, epoch_timeout_ms=20),
+        ),
+        exports={"echo": _export},
+    )
+    caller = getattr(host, call_path)
+
+    ok_before = caller("bounded_guest", "echo", MyStruct(id=1, data="ok"), return_type=MyStruct)
+    assert ok_before == MyStruct(id=1, data="ok")
+
+    with pytest.raises(WASMExecutionError, match="max_memory_bytes"):
+        caller("bounded_guest", "echo", MyStruct(id=2, data="x" * 128), return_type=MyStruct)
+
+    delay[0] = 0.05
+    with pytest.raises(WASMExecutionError, match="epoch_timeout_ms"):
+        caller("bounded_guest", "echo", MyStruct(id=3, data="slow"), return_type=MyStruct)
+
+    delay[0] = 0.0
+    ok_after = caller("bounded_guest", "echo", MyStruct(id=4, data="ok"), return_type=MyStruct)
+    assert ok_after == MyStruct(id=4, data="ok")
+    assert len(seen_arena_ids) == 3
+    assert len(set(seen_arena_ids)) == 1
+
+
+def test_wasm_call_json_decodes_str_host_export_directly() -> None:
+    """Verify call_json decodes string host-export responses directly without extra bytes/str conversions."""
+    host = WASMPluginHost()
+    host.register_module(
+        WASMModuleConfig(name="str_guest", wasm_source=WASM_MAGIC_HEADER),
+        exports={"echo_str": lambda mv: bytes(mv).decode("utf-8")},
+    )
+    result = host.call_json("str_guest", "echo_str", MyStruct(id=7, data="str-out"), return_type=MyStruct)
+    assert result == MyStruct(id=7, data="str-out")

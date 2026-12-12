@@ -922,7 +922,7 @@ class A2AHttpHandler:
         identifier = envelope.id
         if identifier is msgspec.UNSET:
             return None, True, envelope.method, envelope.params
-        return cast("str | int | None", identifier), False, envelope.method, envelope.params
+        return identifier, False, envelope.method, envelope.params
 
     def _decode_rpc_operation(
         self,

@@ -390,6 +390,15 @@ impl Request {
         crate::msgspec_bridge::decode_msgspec_from_buffer(py, slf.as_ptr(), target_type, format)
     }
 
+    /// Decode this request's body directly from its SHM PEP 3118 buffer via a pre-compiled decoder callable without a `PyBytes` copy.
+    pub fn decode_with<'py>(
+        slf: Bound<'py, Self>,
+        decoder: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        crate::msgspec_bridge::decode_with_from_buffer(py, slf.as_ptr(), decoder)
+    }
+
     /// Decode this request's body directly from its SHM PEP 3118 buffer via `pydantic-core` `validate_json`.
     pub fn decode_pydantic_json<'py>(
         slf: Bound<'py, Self>,

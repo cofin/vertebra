@@ -6,6 +6,8 @@ import sys
 import threading
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from enum import Enum
 from typing import Any
 
 import msgspec
@@ -25,7 +27,7 @@ from vertebra.agent import (
     TurnRequest,
     build_tools,
 )
-from vertebra.agent.confirmation import ConfirmationCapacityError
+from vertebra.agent.confirmation import ConfirmationCapacityError, ConfirmationTicket
 from vertebra.db.driver import DatabaseError
 from vertebra.typing import ToolPolicyError, VertebraError
 
@@ -664,3 +666,79 @@ def test_confirmation_gate_batch_consume_is_all_or_nothing() -> None:
         consumed = gate.get_ticket(token)
         assert consumed is not None
         assert consumed.status == "consumed"
+
+
+class _TicketEnum(Enum):
+    CRITICAL = "critical"
+
+
+class _TicketPayload(msgspec.Struct, frozen=True):
+    severity: _TicketEnum
+    at: datetime
+    tags: list[str]
+
+
+def test_confirmation_ticket_to_dict_returns_detached_json_builtins_and_gc_enabled() -> None:
+    """ConfirmationTicket runs with GC enabled and returns detached JSON-compatible builtins."""
+    assert ConfirmationTicket.__struct_config__.gc is True
+
+    tags = ["db", "prod"]
+    nested_meta: dict[str, Any] = {"items": [1, 2]}
+    payload = _TicketPayload(
+        severity=_TicketEnum.CRITICAL,
+        at=datetime(2026, 3, 4, 5, 6, 7, tzinfo=UTC),
+        tags=tags,
+    )
+    ticket = ConfirmationTicket(
+        token="test-token-placeholder",
+        tool_name="drop_db",
+        call_id="call_detached",
+        arguments={"payload": payload, "meta": nested_meta},
+    )
+
+    as_dict = ticket.to_dict()
+    assert as_dict["token"] == "test-token-placeholder"
+    assert as_dict["arguments"] == {
+        "payload": {
+            "severity": "critical",
+            "at": "2026-03-04T05:06:07Z",
+            "tags": ["db", "prod"],
+        },
+        "meta": {"items": [1, 2]},
+    }
+
+    as_dict["arguments"]["meta"]["items"].append(99)
+    as_dict["arguments"]["payload"]["tags"].append("mutated")
+    assert nested_meta == {"items": [1, 2]}
+    assert tags == ["db", "prod"]
+    assert ticket.arguments["meta"] == {"items": [1, 2]}
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        (
+            _ApprovalStruct(values={"count": 1}),
+            _ApprovalStruct(values={"count": 1}),
+            True,
+        ),
+        (
+            _ApprovalStruct(values={"count": 1}),
+            _ApprovalStruct(values={"count": True}),
+            False,
+        ),
+        (
+            _ApprovalStruct(values={"count": 1}),
+            {"values": {"count": 1}},
+            False,
+        ),
+    ],
+    ids=["equal-struct", "scalar-type-mismatch", "struct-vs-dict"],
+)
+def test_confirmation_gate_arguments_equal_uses_struct_inspection(
+    left: Any,
+    right: Any,
+    expected: bool,
+) -> None:
+    """ConfirmationGate.arguments_equal handles msgspec.Struct values recursively."""
+    assert ConfirmationGate.arguments_equal(left, right) is expected

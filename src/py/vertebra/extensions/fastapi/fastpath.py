@@ -51,7 +51,7 @@ from vertebra.server._fastpath_core import (
     has_custom_exception_handlers,
     serialize_buffered_response,
 )
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes, get_default_json_serializer
 from vertebra.utils.type_guards import (
     is_coroutine_callable,
     is_msgspec_struct_type,
@@ -74,7 +74,7 @@ _DEFAULT_JSON_RESPONSE_CLASS_NAMES: frozenset[str] = frozenset({"JSONResponse", 
 _FASTPATH_ATTEMPTED_KEY = "_vertebra_fastpath_attempted"
 
 
-class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
+class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     """Pre-compiled per-route dispatch metadata for zero-jsonable_encoder FastAPI execution."""
 
     method: str
@@ -133,6 +133,9 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
 
     body_default: Any = UNSET_DEFAULT
     """Default value for an optional request body parameter, or ``UNSET_DEFAULT`` when required."""
+
+    body_decoder: Callable[[Any], Any] | None = None
+    """Optional pre-compiled JSON body decoder callable bound to ``body_type``."""
 
     @property
     def needs_request(self) -> bool:
@@ -425,23 +428,36 @@ def _decode_body_payload(
     body: bytes,
 ) -> Any:
     body_type = compiled.body_type
+    body_decoder = compiled.body_decoder
     if compiled.body_is_msgspec:
-        if native_req is not None and len(body) > 0:
-            try:
-                return native_req.decode_msgspec(body_type)
-            except (msgspec.DecodeError, msgspec.ValidationError, TypeError, ValueError, RuntimeError, AttributeError):
-                pass
+        if body_decoder is not None:
+            if native_req is not None and len(body) > 0:
+                try:
+                    return native_req.decode_with(body_decoder)
+                except (TypeError, RuntimeError, AttributeError):
+                    pass
+            return body_decoder(body)
         return decode_json(body, type=body_type)
 
     if compiled.body_is_pydantic:
         if native_req is not None and len(body) > 0:
             try:
                 return native_req.decode_pydantic_json(body_type)
-            except (TypeError, ValueError, RuntimeError, AttributeError):
+            except (TypeError, RuntimeError, AttributeError):
                 pass
+        if body_decoder is not None:
+            return body_decoder(body)
         validator = getattr(body_type, "__pydantic_validator__", None)
         if validator is not None:
             return validator.validate_json(body)
+
+    if body_decoder is not None:
+        if native_req is not None and len(body) > 0:
+            try:
+                return native_req.decode_with(body_decoder)
+            except (TypeError, RuntimeError, AttributeError):
+                pass
+        return body_decoder(body)
 
     return decode_json(body)
 
@@ -671,6 +687,30 @@ def _build_response_serializer(
     return None, True
 
 
+def _build_body_decoder(
+    body_param_name: str | None,
+    body_type: Any,
+    *,
+    body_is_msgspec: bool,
+    body_is_pydantic: bool,
+) -> Callable[[Any], Any] | None:
+    """Pre-compile a JSON body decoder callable bound to ``body_type`` at route compile time."""
+    if body_param_name is None:
+        return None
+    if body_is_msgspec:
+        return get_default_json_serializer().get_decoder(body_type)
+    if body_is_pydantic:
+        validator = getattr(body_type, "__pydantic_validator__", None)
+        validate_json = getattr(validator, "validate_json", None) if validator is not None else None
+        return cast("Callable[[Any], Any]", validate_json) if callable(validate_json) else None
+    if body_type is not Any and body_type is not inspect.Parameter.empty:
+        try:
+            return get_default_json_serializer().get_decoder(body_type)
+        except TypeError:
+            return None
+    return None
+
+
 def _compile_routes_from_table(
     router_table: RouterTable,
     app: Any,
@@ -796,6 +836,14 @@ def _compile_routes_from_table(
         ret_ann = hints.get("return", sig.return_annotation if sig is not None else Any)
         resp_serializer, resp_supported = _build_response_serializer(entry.route, entry.response_field, ret_ann)
         explicit_sync = getattr(endpoint, "__vertebra_sync_to_thread__", None)
+        body_is_msgspec = is_msgspec_struct_type(body_type)
+        body_is_pydantic = is_pydantic_model_type(body_type)
+        body_decoder = _build_body_decoder(
+            body_param_name,
+            body_type,
+            body_is_msgspec=body_is_msgspec,
+            body_is_pydantic=body_is_pydantic,
+        )
 
         compiled[handler_id] = CompiledRoute(
             handler_id=handler_id,
@@ -813,13 +861,14 @@ def _compile_routes_from_table(
             query_params=tuple(query_params),
             body_param_name=body_param_name,
             body_type=body_type,
-            body_is_msgspec=is_msgspec_struct_type(body_type),
-            body_is_pydantic=is_pydantic_model_type(body_type),
+            body_is_msgspec=body_is_msgspec,
+            body_is_pydantic=body_is_pydantic,
             response_serializer=resp_serializer,
             sync_to_thread=None if explicit_sync is None else bool(explicit_sync),
             has_unsupported_params=has_unsupported_params,
             has_unsupported_response_model=not resp_supported,
             body_default=body_default,
+            body_decoder=body_decoder,
         )
     return compiled
 

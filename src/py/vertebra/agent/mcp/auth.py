@@ -408,7 +408,7 @@ class MCPAuthPolicy:
         return _challenge_response(status, "Bearer " + ", ".join(fields), origin)
 
 
-class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class OAuthClientRegistration(msgspec.Struct, frozen=True, kw_only=True):
     """Credentials explicitly registered with one authorization server or IdP."""
 
     metadata: OAuthServerMetadata
@@ -482,7 +482,7 @@ class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
             data.update({"client_id": self.client_id, "client_secret": secret})
 
 
-class EnterpriseIdentity(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class EnterpriseIdentity(msgspec.Struct, frozen=True, kw_only=True):
     """Enterprise SSO identity and issuer-specific verification for the ID-JAG exchange."""
 
     registration: OAuthClientRegistration

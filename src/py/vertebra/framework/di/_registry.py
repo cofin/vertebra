@@ -44,7 +44,7 @@ __all__ = (
 )
 
 
-class ValueGraphDivergence(msgspec.Struct, frozen=True, gc=False):
+class ValueGraphDivergence(msgspec.Struct, frozen=True):
     """Structured record describing a provider graph mismatch across two registries in a shared scope."""
 
     key: DependencyKey
@@ -61,7 +61,7 @@ class ValueGraphDivergence(msgspec.Struct, frozen=True, gc=False):
     """Human-readable explanation of the mismatch."""
 
 
-class ProviderPlan(msgspec.Struct, frozen=True, gc=False):
+class ProviderPlan(msgspec.Struct, frozen=True):
     """Compiled dependency resolution plan for a single registered provider.
 
     ``default_params`` lists only static defaults. A parameter whose default comes from a ``msgspec.Struct``

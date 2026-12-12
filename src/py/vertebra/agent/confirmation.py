@@ -12,10 +12,11 @@ from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 import msgspec
+from msgspec.inspect import is_struct
 
 from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.typing import VertebraError
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import to_json_builtins
 
 __all__ = (
     "ConfirmationCapacityError",
@@ -28,7 +29,7 @@ class ConfirmationCapacityError(VertebraError, RuntimeError):
     """Raised when ConfirmationGate reaches max_tickets without prunable entries."""
 
 
-class ConfirmationTicket(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ConfirmationTicket(msgspec.Struct, frozen=True, kw_only=True):
     """Pending authorization ticket issued for a mutating tool call."""
 
     token: str
@@ -56,7 +57,7 @@ class ConfirmationTicket(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def to_dict(self) -> dict[str, Any]:
         """Convert ticket to standard dictionary."""
-        return cast("dict[str, Any]", decode_json(encode_json_bytes(self)))
+        return cast("dict[str, Any]", to_json_builtins(self))
 
 
 class ConfirmationGate:
@@ -293,7 +294,7 @@ class ConfirmationGate:
             return len(left) == len(right) and all(
                 item in right_items and ConfirmationGate.arguments_equal(item, right_items[item]) for item in left
             )
-        if isinstance(left, msgspec.Struct):
+        if is_struct(left):
             return all(
                 ConfirmationGate.arguments_equal(getattr(left, field.name), getattr(right, field.name))
                 for field in msgspec.structs.fields(left)

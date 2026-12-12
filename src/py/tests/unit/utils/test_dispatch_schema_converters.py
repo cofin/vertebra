@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import threading
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, TypedDict, cast
+from types import MappingProxyType, SimpleNamespace
+from typing import Any, NotRequired, TypedDict, cast
 from uuid import UUID
 
 import msgspec
@@ -34,6 +38,7 @@ from vertebra.framework.openapi import (
     render_swagger_html,
 )
 from vertebra.typing import UNSET, CamelizedBaseStruct, Empty
+from vertebra.utils import schema as schema_mod
 from vertebra.utils.dispatch import TypeDispatcher
 from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema, to_value_type, transform_dict_keys
 from vertebra.utils.serializers import schema_components
@@ -709,3 +714,201 @@ def test_transform_dict_keys_caches_repeated_keys_and_skips_scalars() -> None:
         {"userId": 2, "displayName": "grace", "isActive": False, "score": 8.0, "meta": b"ok"},
     ]
     assert len(calls) == 5
+
+
+class _SampleTypedDictWithOptional(TypedDict):
+    user_id: int
+    user_name: str
+    note: NotRequired[str]
+
+
+class _CoercibleStruct(msgspec.Struct, frozen=True, gc=False):
+    user_id: str
+    user_name: str
+
+
+@dataclasses.dataclass
+class _CoercibleDataclass:
+    user_id: str
+    user_name: str
+    extra: Any = UNSET
+
+
+class _CustomMapping(Mapping[str, Any]):
+    """Read-only Mapping implementation exercising non-dict TypedDict conversion."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = data
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+@pytest.mark.parametrize(
+    ("source_factory", "expected"),
+    [
+        (lambda: {"user_id": "42", "user_name": "Ada"}, {"user_id": 42, "user_name": "Ada"}),
+        (
+            lambda: MappingProxyType({"user_id": "42", "user_name": "Ada"}),
+            {"user_id": 42, "user_name": "Ada"},
+        ),
+        (
+            lambda: _CustomMapping({"user_id": "42", "user_name": "Ada", "note": "vip"}),
+            {"user_id": 42, "user_name": "Ada", "note": "vip"},
+        ),
+        (
+            lambda: _CoercibleStruct(user_id="42", user_name="Ada"),
+            {"user_id": 42, "user_name": "Ada"},
+        ),
+        (
+            lambda: _CoercibleDataclass(user_id="42", user_name="Ada"),
+            {"user_id": 42, "user_name": "Ada"},
+        ),
+        (
+            lambda: SimpleNamespace(user_id="42", user_name="Ada"),
+            {"user_id": 42, "user_name": "Ada"},
+        ),
+        (
+            lambda: SimpleNamespace(user_id="42", user_name="Ada", note="attr-note"),
+            {"user_id": 42, "user_name": "Ada", "note": "attr-note"},
+        ),
+        (
+            lambda: iter([("user_id", "42"), ("user_name", "Ada")]),
+            {"user_id": 42, "user_name": "Ada"},
+        ),
+    ],
+    ids=[
+        "dict",
+        "mapping-proxy",
+        "custom-mapping-with-optional",
+        "msgspec-struct",
+        "dataclass",
+        "plain-attributes-missing-optional",
+        "plain-attributes-with-optional",
+        "iterable-of-pairs",
+    ],
+)
+def test_typed_dict_conversion_coerces_and_preserves_optional_keys(
+    source_factory: Any,
+    expected: dict[str, Any],
+) -> None:
+    """Verify to_schema and to_value_type validate and coerce TypedDict inputs across supported sources."""
+    from_schema: _SampleTypedDictWithOptional = to_schema(
+        source_factory(),
+        schema_type=_SampleTypedDictWithOptional,
+    )
+    from_value: _SampleTypedDictWithOptional = to_value_type(
+        source_factory(),
+        _SampleTypedDictWithOptional,
+    )
+    assert from_schema == expected
+    assert from_value == expected
+    assert isinstance(from_schema["user_id"], int)
+    assert isinstance(from_value["user_id"], int)
+    if "note" not in expected:
+        assert "note" not in from_schema
+        assert "note" not in from_value
+
+
+@pytest.mark.parametrize(
+    "invalid_source",
+    [
+        {"user_name": "Ada"},
+        MappingProxyType({"user_name": "Ada"}),
+        _CustomMapping({"user_id": "not-an-int", "user_name": "Ada"}),
+        {"user_id": "not-an-int", "user_name": "Ada"},
+        SimpleNamespace(user_name="Ada"),
+        SimpleNamespace(user_id="not-an-int", user_name="Ada"),
+        123,
+    ],
+    ids=[
+        "dict-missing-required",
+        "proxy-missing-required",
+        "custom-mapping-invalid-field",
+        "dict-invalid-field",
+        "attrs-missing-required",
+        "attrs-invalid-field",
+        "scalar-non-object",
+    ],
+)
+def test_typed_dict_conversion_rejects_missing_or_invalid_fields(invalid_source: Any) -> None:
+    """Verify to_schema and to_value_type raise msgspec.ValidationError on invalid TypedDict inputs."""
+    with pytest.raises(msgspec.ValidationError):
+        to_schema(invalid_source, schema_type=_SampleTypedDictWithOptional)
+    with pytest.raises(msgspec.ValidationError):
+        to_value_type(invalid_source, _SampleTypedDictWithOptional)
+
+
+def test_typeform_targets_for_unions_and_parameterized_generics() -> None:
+    """Verify TypeForm targets (unions and parameterized generics) convert and type-check cleanly."""
+    union_res: int | str = to_value_type("42", int | str)
+    list_res: list[int] = to_value_type(["1", "2", "3"], list[int])
+    dict_res: dict[str, int] = to_schema({"count": "7"}, schema_type=dict[str, int])
+    assert union_res == "42"
+    assert list_res == [1, 2, 3]
+    assert dict_res == {"count": 7}
+
+
+def test_msgspec_field_cache_concurrent_eviction_stays_bounded() -> None:
+    """Verify 8 threads hydrating 1,050 dynamic structs never raise and cap _MSGSPEC_FIELD_CACHE at 1,024."""
+    thread_count = 8
+    total_structs = 1050
+    dynamic_structs = [msgspec.defstruct(f"_DynamicCacheStruct_{i}", (("value", int),)) for i in range(total_structs)]
+    barrier = threading.Barrier(thread_count)
+
+    def _worker(worker_idx: int) -> None:
+        barrier.wait()
+        for offset in range(total_structs):
+            idx = (worker_idx * 131 + offset) % total_structs
+            struct_cls = dynamic_structs[idx]
+            hydrated: Any = to_schema({"value": str(idx)}, schema_type=struct_cls)
+            assert hydrated.value == idx
+
+    with ThreadPoolExecutor(max_workers=thread_count) as pool:
+        futures = [pool.submit(_worker, i) for i in range(thread_count)]
+        for future in futures:
+            future.result()
+
+    assert len(schema_mod._MSGSPEC_FIELD_CACHE) <= 1024
+
+
+def test_type_dispatcher_concurrent_lookup_and_registration() -> None:
+    """Verify concurrent TypeDispatcher MRO lookups and registrations remain race-free."""
+    dispatcher = TypeDispatcher[str]()
+    dispatcher.register_all(((_Animal, "animal"), (_Dog, "dog")))
+    subclasses = [type(f"_DynamicDog_{i}", (_Dog,), {}) for i in range(64)]
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+
+    def _reader(worker_idx: int) -> None:
+        barrier.wait()
+        for round_idx in range(200):
+            cls = subclasses[(worker_idx + round_idx) % len(subclasses)]
+            resolved = dispatcher.get(cls)
+            assert resolved in {"dog", f"custom-{cls.__name__}"}
+            instance_resolved = dispatcher.get(cls())
+            assert instance_resolved in {"dog", f"custom-{cls.__name__}"}
+
+    def _writer(worker_idx: int) -> None:
+        barrier.wait()
+        start = (worker_idx % 2) * 32
+        for cls in subclasses[start : start + 32]:
+            dispatcher.register(cls, f"custom-{cls.__name__}")
+            if start == 0:
+                dispatcher.clear_cache()
+
+    with ThreadPoolExecutor(max_workers=thread_count) as pool:
+        futures = [pool.submit(_reader if idx < 6 else _writer, idx) for idx in range(thread_count)]
+        for future in futures:
+            future.result()
+
+    for cls in subclasses:
+        assert dispatcher[cls] == f"custom-{cls.__name__}"
+    assert dispatcher[_Bulldog] == "dog"
+    assert _Unrelated not in dispatcher

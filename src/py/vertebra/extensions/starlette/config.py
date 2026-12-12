@@ -9,7 +9,7 @@ import msgspec
 __all__ = ("VertebraConfig",)
 
 
-class VertebraConfig(msgspec.Struct, frozen=True, gc=False):
+class VertebraConfig(msgspec.Struct, frozen=True):
     """Configuration controlling Starlette Rust accelerations, fastpath dispatch, and ecosystem bridges."""
 
     offload_compression: bool = True

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import struct
 import time
+import weakref
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import jwt as pyjwt
 import msgspec
@@ -23,6 +25,7 @@ from vertebra.extensions.grpc import (
     GrpcContext,
     GrpcError,
     GrpcMethodKind,
+    GrpcMethodSpec,
     GrpcPlugin,
     GrpcServiceRegistry,
     GrpcStatus,
@@ -993,3 +996,52 @@ def test_grpc_plugin_rejects_registry_options_beside_a_supplied_registry(options
     """Options that configure the plugin's own registry are refused when the caller supplies one."""
     with pytest.raises(ValueError, match="not both"):
         GrpcPlugin(GrpcServiceRegistry(), **options)
+
+
+class _CycleAnchor:
+    """Weak-referenceable helper holding a back-reference to a cyclic struct instance."""
+
+    owner: Any = None
+
+
+@pytest.mark.parametrize(
+    ("struct_cls", "build_cycle"),
+    [
+        pytest.param(
+            GrpcContext,
+            lambda anchor: GrpcContext(peer="127.0.0.1:50051", metadata=cast("Any", {"anchor": anchor})),
+            id="grpc-context",
+        ),
+        pytest.param(
+            GrpcMethodSpec,
+            lambda anchor: GrpcMethodSpec(
+                service="EchoService",
+                package="vertebra.echo",
+                method_name="EchoUnary",
+                full_path="/vertebra.echo.EchoService/EchoUnary",
+                kind=GrpcMethodKind.UNARY,
+                input_type=EchoRequest,
+                output_type=EchoResponse,
+                handler=cast("Any", anchor),
+            ),
+            id="grpc-method-spec",
+        ),
+    ],
+)
+def test_grpc_structs_enable_gc_and_collect_cyclic_references(
+    struct_cls: type[msgspec.Struct],
+    build_cycle: Any,
+) -> None:
+    """GrpcContext and GrpcMethodSpec enable cyclic GC and reclaim reference cycles."""
+    assert struct_cls.__struct_config__.gc is True
+
+    anchor = _CycleAnchor()
+    anchor_ref = weakref.ref(anchor)
+    instance = build_cycle(anchor)
+    anchor.owner = instance
+
+    del instance
+    del anchor
+    gc.collect()
+
+    assert anchor_ref() is None

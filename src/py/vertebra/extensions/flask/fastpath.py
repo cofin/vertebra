@@ -27,7 +27,7 @@ __all__ = (
 )
 
 
-class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
+class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     """Pre-compiled Flask fastpath execution plan for a single view function."""
 
     endpoint: str

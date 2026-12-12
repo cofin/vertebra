@@ -40,7 +40,7 @@ type SettlementListener = Callable[[Task], None]
 type EvictionListener = Callable[[str], None]
 
 
-class TaskReservation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class TaskReservation(msgspec.Struct, frozen=True, kw_only=True):
     """A message's assigned task and immutable outcome once work settles."""
 
     key: MessageKey
@@ -486,7 +486,7 @@ _LOGGER = logging.getLogger(__name__)
 _EARLIEST = datetime.min.replace(tzinfo=UTC)
 
 
-class _TaskRecord(msgspec.Struct, gc=False):
+class _TaskRecord(msgspec.Struct):
     """A stored task with its owner, last write time, and listing position."""
 
     task: Task

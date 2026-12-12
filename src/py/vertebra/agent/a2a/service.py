@@ -88,7 +88,7 @@ from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
+from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted, to_json_builtins
 
 if TYPE_CHECKING:
     from vertebra.agent.mcp.registry import ToolRegistry
@@ -1540,7 +1540,7 @@ class A2AService(StreamHostMixin):
         entry = self._recent_events.get(id(frame))
         if entry is not None and entry[0] is frame:
             return entry[1]
-        return cast("A2ATaskUpdate", decode_json(frame.data, type=A2ATaskUpdate))
+        return decode_json(frame.data, type=A2ATaskUpdate)
 
     def _close_stream(self, task_id: str) -> None:
         """Release an evicted task's replay buffer and its hub topics."""
@@ -1685,7 +1685,7 @@ HUB_WIRE: ContextVar[HubWireRequest | None] = ContextVar("vertebra_a2a_hub_wire"
 
 def serialize_struct(obj: Any) -> dict[str, Any]:
     """Serialize msgspec Struct to a standard Python dictionary."""
-    return cast("dict[str, Any]", decode_json(encode_json_bytes(obj)))
+    return cast("dict[str, Any]", to_json_builtins(obj))
 
 
 _EVENT_MEMO_SIZE = 1024

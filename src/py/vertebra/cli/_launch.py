@@ -227,7 +227,7 @@ def load_logging_pyproject_config(project_dir: Path | None = None) -> dict[str, 
     return config
 
 
-class ServerLaunchEnv(msgspec.Struct, frozen=True, gc=False):
+class ServerLaunchEnv(msgspec.Struct, frozen=True):
     """Server environment configuration for running or developing Vertebra applications."""
 
     app_path: str

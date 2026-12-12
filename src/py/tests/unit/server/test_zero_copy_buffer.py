@@ -5,8 +5,13 @@ from __future__ import annotations
 import gc
 import itertools
 import os
+import struct
+import weakref
+from collections.abc import Buffer, Iterator, Mapping
 from typing import Any, cast
 
+import msgspec
+import pydantic
 import pytest
 
 from vertebra._storage import StorageBuffer
@@ -16,7 +21,9 @@ from vertebra._vertebra import (
     STREAM_FLAG_STREAMING,
     Request,
     Response,
+    WsgiInput,
     _set_stream_sink,
+    hydrate_rows_vectorcall,
     init_transport,
     submit_batch_raw,
     submit_raw_response,
@@ -406,3 +413,321 @@ async def test_async_storage_handler_submits_native_fastpath_frames(
         assert wire_body == expected_body
     finally:
         _set_stream_sink(None)
+
+
+class _DecodeItem(msgspec.Struct, frozen=True, gc=False):
+    id: int
+    name: str
+
+
+class _TaggedItem(msgspec.Struct, frozen=True, gc=False, tag=True):
+    id: int
+    name: str
+
+
+class _TaggedAlt(msgspec.Struct, frozen=True, gc=False, tag=True):
+    code: str
+    active: bool
+
+
+class _PydanticItem(pydantic.BaseModel):
+    id: int
+    name: str
+
+
+class _DefaultedRow(msgspec.Struct, frozen=True, gc=False):
+    a: int
+    b: str = "default-b"
+    c: int = 99
+
+
+class _KwOnlyRow(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    first: int
+    middle: str = "mid"
+    last: int
+
+
+class _ExplodingMapping(Mapping[str, Any]):
+    def __init__(self, data: dict[str, Any], fail_key: str | None = None, *, b: str | None = None) -> None:
+        self._data = data
+        self._fail_key = fail_key
+        if b is not None:
+            self.b = b
+
+    def __getitem__(self, key: str) -> Any:
+        if self._fail_key is not None and key == self._fail_key:
+            msg = f"boom accessing {key}"
+            raise RuntimeError(msg)
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+class _BufferCapturingValidator:
+    def __init__(self) -> None:
+        self.seen_types: list[type[Any]] = []
+        self.seen_readonly: list[bool] = []
+        self.seen_bytes: list[bytes] = []
+
+    def validate_json(self, buf: Buffer) -> dict[str, Any]:
+        self.seen_types.append(type(buf))
+        if isinstance(buf, memoryview):
+            self.seen_readonly.append(buf.readonly)
+        else:
+            self.seen_readonly.append(False)
+        raw = bytes(buf)
+        self.seen_bytes.append(raw)
+        return cast("dict[str, Any]", msgspec.json.decode(buf))
+
+
+@pytest.mark.parametrize("source_kind", ["request", "wsgi"])
+def test_decode_with_zero_copy_memoryview_and_decoders(source_kind: str) -> None:
+    """Verify Request.decode_with and WsgiInput.decode_with pass read-only memoryviews to pre-compiled decoders."""
+    expected = _DecodeItem(id=7, name="alpha")
+    seen_views: list[tuple[bool, bool, bytes]] = []
+
+    def _inspect_and_decode(decoder: Any) -> Any:
+        def _wrapper(buf: Buffer) -> Any:
+            seen_views.append((isinstance(buf, memoryview), isinstance(buf, memoryview) and buf.readonly, bytes(buf)))
+            return decoder(buf)
+
+        return _wrapper
+
+    if source_kind == "request":
+        payload = msgspec.json.encode(expected)
+        json_decoder = msgspec.json.Decoder(_DecodeItem).decode
+        req = Request.from_parts("POST", "/decode-with", payload)
+        assert req.decode_with(json_decoder) == expected
+        assert req.decode_with(_inspect_and_decode(json_decoder)) == expected
+        assert seen_views == [(True, True, payload)]
+    else:
+        payload = msgspec.msgpack.encode(expected)
+        msgpack_decoder = msgspec.msgpack.Decoder(_DecodeItem).decode
+        wsgi_direct = WsgiInput(payload)
+        assert wsgi_direct.decode_with(msgpack_decoder) == expected
+        assert wsgi_direct.read() == b""
+
+        wsgi_inspected = WsgiInput(payload)
+        assert wsgi_inspected.decode_with(_inspect_and_decode(msgpack_decoder)) == expected
+        assert wsgi_inspected.read() == b""
+        assert seen_views == [(True, True, payload)]
+
+
+def test_wsgi_input_decode_with_partial_read_decodes_remaining_and_hits_eof() -> None:
+    """Verify partially read WsgiInput.decode_with decodes only unread bytes and advances cursor to EOF."""
+    expected = _DecodeItem(id=11, name="partial")
+    body = msgspec.msgpack.encode(expected)
+    wsgi_in = WsgiInput(b"XX" + body)
+    assert wsgi_in.read(2) == b"XX"
+
+    seen: list[tuple[bool, bool, bytes]] = []
+    msgpack_decoder = msgspec.msgpack.Decoder(_DecodeItem).decode
+
+    def _capture(buf: Buffer) -> _DecodeItem:
+        seen.append((isinstance(buf, memoryview), isinstance(buf, memoryview) and buf.readonly, bytes(buf)))
+        return msgpack_decoder(buf)
+
+    assert wsgi_in.decode_with(_capture) == expected
+    assert seen == [(True, True, body)]
+    assert wsgi_in.read() == b""
+
+
+@pytest.mark.parametrize("source_kind", ["request", "wsgi"])
+def test_decode_with_empty_body_and_exception_propagation(source_kind: str) -> None:
+    """Verify empty bodies pass an empty read-only memoryview and propagate decoder errors."""
+    seen: list[tuple[bool, bool, int]] = []
+
+    def _record_empty(buf: Buffer) -> int:
+        assert isinstance(buf, memoryview)
+        seen.append((True, buf.readonly, len(buf)))
+        return len(buf)
+
+    def _raise_value_error(_buf: Buffer) -> Any:
+        msg = "custom decoder error"
+        raise ValueError(msg)
+
+    json_decoder = msgspec.json.Decoder(_DecodeItem).decode
+
+    def _make_target() -> Request | WsgiInput:
+        if source_kind == "request":
+            return Request.from_parts("POST", "/empty", b"")
+        return WsgiInput(b"")
+
+    assert _make_target().decode_with(_record_empty) == 0
+    assert seen == [(True, True, 0)]
+
+    with pytest.raises(msgspec.DecodeError):
+        _make_target().decode_with(json_decoder)
+
+    with pytest.raises(ValueError, match="custom decoder error"):
+        _make_target().decode_with(_raise_value_error)
+
+
+@pytest.mark.parametrize("source_kind", ["request", "wsgi"])
+@pytest.mark.parametrize("bad_decoder", [None, 123, "not-callable"])
+def test_decode_with_non_callable_raises_type_error(source_kind: str, bad_decoder: Any) -> None:
+    """Verify non-callable decoder arguments raise TypeError without leaking memoryviews."""
+    target: Request | WsgiInput = (
+        Request.from_parts("POST", "/bad", b"{}") if source_kind == "request" else WsgiInput(b"{}")
+    )
+    with pytest.raises(TypeError):
+        target.decode_with(bad_decoder)
+
+
+def test_request_decode_msgspec_generic_union_caching_and_dynamic_struct_gc() -> None:
+    """Verify GenericAlias and UnionType decode caches repeat cleanly and dynamic defstruct types collect."""
+    list_type = list[_DecodeItem]
+    union_type = _TaggedItem | _TaggedAlt
+
+    list_payload = msgspec.json.encode([_DecodeItem(id=1, name="one"), _DecodeItem(id=2, name="two")])
+    for _ in range(3):
+        req = Request.from_parts("POST", "/list", list_payload)
+        assert req.decode_msgspec(list_type) == [_DecodeItem(id=1, name="one"), _DecodeItem(id=2, name="two")]
+
+    union_payload_a = msgspec.json.encode(_TaggedItem(id=9, name="nine"))
+    union_payload_b = msgspec.json.encode(_TaggedAlt(code="ok", active=True))
+    for _ in range(3):
+        req_a = Request.from_parts("POST", "/union-a", union_payload_a)
+        req_b = Request.from_parts("POST", "/union-b", union_payload_b)
+        assert req_a.decode_msgspec(union_type) == _TaggedItem(id=9, name="nine")
+        assert req_b.decode_msgspec(union_type) == _TaggedAlt(code="ok", active=True)
+
+    def _exercise_dynamic_struct() -> weakref.ReferenceType[type[msgspec.Struct]]:
+        dynamic_cls = msgspec.defstruct(
+            "TempDynamicDecodeStruct",
+            [("count", int), ("label", str)],
+            frozen=True,
+            gc=False,
+        )
+        req = Request.from_parts("POST", "/dyn", b'{"count":5,"label":"ephemeral"}')
+        decoded: Any = req.decode_msgspec(dynamic_cls)
+        assert decoded.count == 5
+        assert decoded.label == "ephemeral"
+        return weakref.ref(dynamic_cls)
+
+    ref = _exercise_dynamic_struct()
+    gc.collect()
+    gc.collect()
+    assert ref() is None
+
+
+@pytest.mark.parametrize("source_kind", ["request", "wsgi", "grpc_lpm", "grpc_unframed"])
+def test_decode_pydantic_valid_and_invalid_payloads(source_kind: str) -> None:
+    """Verify Pydantic decoding across Request, WsgiInput, and gRPC JSON handles valid and invalid payloads."""
+    valid_json = b'{"id":42,"name":"valid"}'
+    invalid_json = b'{"id":"not-an-int","name":"bad"}'
+
+    def _frame_lpm(raw: bytes) -> bytes:
+        return struct.pack(">BI", 0, len(raw)) + raw
+
+    def _decode(raw: bytes) -> _PydanticItem:
+        if source_kind == "request":
+            return Request.from_parts("POST", "/pydantic", raw).decode_pydantic_json(_PydanticItem)
+        if source_kind == "wsgi":
+            return WsgiInput(raw).decode_pydantic_json(_PydanticItem)
+        if source_kind == "grpc_lpm":
+            return Request.from_parts("POST", "/grpc", _frame_lpm(raw)).decode_grpc(_PydanticItem, "json")
+        return Request.from_parts("POST", "/grpc-unframed", raw).decode_grpc(_PydanticItem, "json")
+
+    result = _decode(valid_json)
+    assert result == _PydanticItem(id=42, name="valid")
+
+    with pytest.raises(pydantic.ValidationError):
+        _decode(invalid_json)
+
+
+@pytest.mark.parametrize("prefix_len", [0, 2])
+def test_wsgi_input_decode_pydantic_json_passes_unread_memoryview(prefix_len: int) -> None:
+    """Verify WsgiInput.decode_pydantic_json delivers unread non-empty memoryviews to buffer-accepting validators."""
+    payload = b'{"id":99,"name":"unread-slice"}'
+    prefix = b"AB"[:prefix_len]
+    wsgi_in = WsgiInput(prefix + payload)
+    if prefix_len > 0:
+        assert wsgi_in.read(prefix_len) == prefix
+
+    validator = _BufferCapturingValidator()
+    decoded = wsgi_in.decode_pydantic_json(validator)
+    assert decoded == {"id": 99, "name": "unread-slice"}
+    assert validator.seen_types == [memoryview]
+    assert validator.seen_readonly == [True]
+    assert validator.seen_bytes == [payload]
+    assert wsgi_in.read() == b""
+
+
+@pytest.mark.parametrize(
+    ("schema_type", "columns", "rows", "expected"),
+    [
+        (
+            _DefaultedRow,
+            ["a", "b", "c"],
+            [(1, "x", 2), (3, "y", 4)],
+            [_DefaultedRow(a=1, b="x", c=2), _DefaultedRow(a=3, b="y", c=4)],
+        ),
+        (
+            _DefaultedRow,
+            ["c", "a", "b"],
+            [(20, 10, "perm")],
+            [_DefaultedRow(a=10, b="perm", c=20)],
+        ),
+        (
+            _DefaultedRow,
+            ["a"],
+            [(7,)],
+            [_DefaultedRow(a=7, b="default-b", c=99)],
+        ),
+        (
+            _DefaultedRow,
+            ["a", "c"],
+            [(8, 12)],
+            [_DefaultedRow(a=8, b="default-b", c=12)],
+        ),
+        (
+            _KwOnlyRow,
+            ["last", "first"],
+            [(30, 5)],
+            [_KwOnlyRow(first=5, middle="mid", last=30)],
+        ),
+        (
+            _KwOnlyRow,
+            ["middle", "last", "first"],
+            [("custom", 40, 6)],
+            [_KwOnlyRow(first=6, middle="custom", last=40)],
+        ),
+    ],
+)
+def test_hydrate_rows_vectorcall_column_permutations_and_defaults(
+    schema_type: type[Any],
+    columns: list[str],
+    rows: list[tuple[Any, ...]],
+    expected: list[Any],
+) -> None:
+    """Verify hydrate_rows_vectorcall handles identity, permuted, trailing-default, middle-default, and kw_only rows."""
+    assert hydrate_rows_vectorcall(schema_type, rows, columns) == expected
+
+
+def test_hydrate_rows_vectorcall_40_field_mapping_and_error_propagation() -> None:
+    """Verify hydrate_rows_vectorcall handles 40-field mappings and propagates non-KeyError mapping errors."""
+    field_specs = [(f"f{i}", int) for i in range(40)]
+    wide_struct = msgspec.defstruct("WideMappingStruct", field_specs, frozen=True, gc=False)
+    wide_data = {f"f{i}": i * 3 for i in reversed(range(40))}
+    wide_mapping = _ExplodingMapping(wide_data)
+    hydrated = hydrate_rows_vectorcall(wide_struct, [wide_data, wide_mapping])
+    assert len(hydrated) == 2
+    for row_obj in hydrated:
+        for i in range(40):
+            assert getattr(row_obj, f"f{i}") == i * 3
+
+    key_error_fallback = _ExplodingMapping({"a": 5, "c": 15}, b="from-attr")
+    assert hydrate_rows_vectorcall(_DefaultedRow, [key_error_fallback]) == [_DefaultedRow(a=5, b="from-attr", c=15)]
+
+    exploding_mapping = _ExplodingMapping({"a": 5, "b": "ok", "c": 15}, fail_key="b", b="must-not-fallback")
+    with pytest.raises(RuntimeError, match="boom accessing b"):
+        hydrate_rows_vectorcall(_DefaultedRow, [exploding_mapping])
+
+    wide_exploding = _ExplodingMapping(wide_data, fail_key="f39")
+    with pytest.raises(RuntimeError, match="boom accessing f39"):
+        hydrate_rows_vectorcall(wide_struct, [wide_exploding])

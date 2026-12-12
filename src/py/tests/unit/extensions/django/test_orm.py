@@ -4,21 +4,31 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from types import ModuleType, SimpleNamespace
+from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import django
 import msgspec
 import pyarrow as pa
+import pydantic
 import pytest
 from django.conf import settings
 from django.db.backends.base.base import BaseDatabaseWrapper
 
+from vertebra._vertebra import hydrate_rows_vectorcall, orm_to_struct_vectorcall
 from vertebra.db import DatabaseRegistry, provide_driver
 from vertebra.db.adapters.bigquery import BigQueryConfig
 from vertebra.db.adapters.spanner import SpannerConfig, SyncSpannerDriver
 from vertebra.db.dbapi import SyncDBAPIConnection
-from vertebra.extensions.django import ArrowManager, ArrowQuerySet, ORMBridge
+from vertebra.extensions.django import (
+    ArrowManager,
+    ArrowQuerySet,
+    ORMBridge,
+    model_to_struct,
+    models_to_structs,
+    rows_to_structs,
+)
+from vertebra.extensions.django import orm as django_orm_module
 from vertebra.extensions.django.db.backends.mysql import DatabaseWrapper as MySQLDatabaseWrapper
 from vertebra.extensions.django.db.backends.mysql.base import _format_to_qmark
 from vertebra.extensions.django.db.backends.oracle import DatabaseWrapper as OracleDatabaseWrapper
@@ -626,3 +636,307 @@ def test_django_db_wrapper_is_usable_and_set_autocommit(
     assert conn.autocommit is False
     wrapper._set_autocommit(True)
     assert conn.autocommit is True
+
+
+class OrderRecordWithDefault(msgspec.Struct, frozen=True, gc=False):
+    """Hydrated order DTO with a default quantity."""
+
+    id: int
+    sku: str
+    qty: int = 1
+
+
+class OrderPydanticModel(pydantic.BaseModel):
+    """Pydantic model for Django ORM bridge fallback tests."""
+
+    id: int
+    sku: str
+    qty: int = 1
+
+
+class PlainOrderModel:
+    """Plain Python class for Django ORM bridge fallback tests."""
+
+    def __init__(self, id: int, sku: str, qty: int = 1) -> None:
+        self.id = id
+        self.sku = sku
+        self.qty = qty
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, PlainOrderModel):
+            return NotImplemented
+        return (self.id, self.sku, self.qty) == (other.id, other.sku, other.qty)
+
+
+@pytest.mark.parametrize(
+    ("rows", "struct_type", "columns", "expected", "expect_zero_copy_rows"),
+    [
+        (
+            [(1, "A-100", 10), (2, "B-200", 25)],
+            OrderRecord,
+            None,
+            [OrderRecord(id=1, sku="A-100", qty=10), OrderRecord(id=2, sku="B-200", qty=25)],
+            True,
+        ),
+        (
+            [(10, "A-100", 1), (25, "B-200", 2)],
+            OrderRecord,
+            ("qty", "sku", "id"),
+            [OrderRecord(id=1, sku="A-100", qty=10), OrderRecord(id=2, sku="B-200", qty=25)],
+            True,
+        ),
+        (
+            [[1, "A-100", 10], [2, "B-200", 25]],
+            OrderRecord,
+            ("id", "sku", "qty"),
+            [OrderRecord(id=1, sku="A-100", qty=10), OrderRecord(id=2, sku="B-200", qty=25)],
+            True,
+        ),
+        (
+            [{"id": 1, "sku": "A-100", "qty": 10}, {"qty": 25, "id": 2, "sku": "B-200"}],
+            OrderRecord,
+            None,
+            [OrderRecord(id=1, sku="A-100", qty=10), OrderRecord(id=2, sku="B-200", qty=25)],
+            True,
+        ),
+        (
+            [{"id": 1, "sku": "A-100", "qty": 10, "extra": "ignored"}],
+            OrderRecord,
+            None,
+            [OrderRecord(id=1, sku="A-100", qty=10)],
+            False,
+        ),
+        (
+            [{"id": 1, "sku": "A-100", "qty": 99}],
+            OrderRecordWithDefault,
+            ("id", "sku"),
+            [OrderRecordWithDefault(id=1, sku="A-100", qty=1)],
+            False,
+        ),
+        (
+            [{"id": 1, "sku": "A-100", "extra": 99}],
+            OrderRecordWithDefault,
+            None,
+            [OrderRecordWithDefault(id=1, sku="A-100", qty=1)],
+            False,
+        ),
+        (
+            [
+                {"id": 1, "sku": "A-100", "qty": 10},
+                {"id": 2, "sku": "B-200", "qty": 25, "extra": "late"},
+            ],
+            OrderRecord,
+            None,
+            [OrderRecord(id=1, sku="A-100", qty=10), OrderRecord(id=2, sku="B-200", qty=25)],
+            False,
+        ),
+        (
+            [
+                MappingProxyType({"id": 1, "sku": "A-100", "qty": 10, "extra": "ignored"}),
+                MappingProxyType({"id": 2, "sku": "B-200", "qty": 25, "extra": "ignored"}),
+            ],
+            OrderRecord,
+            None,
+            [OrderRecord(id=1, sku="A-100", qty=10), OrderRecord(id=2, sku="B-200", qty=25)],
+            True,
+        ),
+    ],
+    ids=[
+        "tuples-identity",
+        "tuples-permuted",
+        "lists-identity",
+        "dicts-matching-keys",
+        "dicts-extra-column-columns-none",
+        "dicts-explicit-column-subset",
+        "dicts-same-length-mismatched-keys",
+        "dicts-later-row-extra-column",
+        "non-dict-mapping-proxy",
+    ],
+)
+def test_rows_to_structs_zero_copy_and_projection_edges(
+    monkeypatch: pytest.MonkeyPatch,
+    rows: list[Any],
+    struct_type: type[Any],
+    columns: tuple[str, ...] | None,
+    expected: list[Any],
+    expect_zero_copy_rows: bool,
+) -> None:
+    """rows_to_structs forwards matching tuple/list/dict rows directly and projects extra-key dicts safely."""
+    seen_rows: list[Any] = []
+
+    def _spy_hydrate_rows(schema: type[Any], input_rows: Any, cols: Any = None) -> list[Any]:
+        seen_rows.append(input_rows)
+        return hydrate_rows_vectorcall(schema, input_rows, cols)
+
+    monkeypatch.setattr(django_orm_module, "hydrate_rows_vectorcall", _spy_hydrate_rows)
+
+    result = rows_to_structs(rows, struct_type, columns=columns)
+    assert result == expected
+    assert len(seen_rows) == 1
+    if expect_zero_copy_rows:
+        assert seen_rows[0] is rows
+    else:
+        assert seen_rows[0] is not rows
+
+
+def test_rows_to_structs_empty_and_non_struct_targets() -> None:
+    """rows_to_structs handles empty inputs, Pydantic models, and plain classes without tuple rebuilds."""
+    assert rows_to_structs([], OrderRecord) == []
+
+    tuple_rows = [(1, "A-100", 10), (2, "B-200", 25)]
+    list_rows = [[1, "A-100", 10], [2, "B-200", 25]]
+    dict_rows = [{"id": 1, "sku": "A-100", "qty": 10, "extra": True}, {"id": 2, "sku": "B-200"}]
+
+    assert rows_to_structs(tuple_rows, OrderPydanticModel) == [
+        OrderPydanticModel(id=1, sku="A-100", qty=10),
+        OrderPydanticModel(id=2, sku="B-200", qty=25),
+    ]
+    assert rows_to_structs(list_rows, PlainOrderModel, columns=("id", "sku", "qty")) == [
+        PlainOrderModel(id=1, sku="A-100", qty=10),
+        PlainOrderModel(id=2, sku="B-200", qty=25),
+    ]
+    assert rows_to_structs(dict_rows, OrderPydanticModel) == [
+        OrderPydanticModel(id=1, sku="A-100", qty=10),
+        OrderPydanticModel(id=2, sku="B-200", qty=1),
+    ]
+    assert rows_to_structs(dict_rows, PlainOrderModel, columns=("id", "sku", "qty")) == [
+        PlainOrderModel(id=1, sku="A-100", qty=10),
+        PlainOrderModel(id=2, sku="B-200", qty=1),
+    ]
+
+    with pytest.raises(TypeError, match="qty"):
+        rows_to_structs([{"id": 1, "sku": "A-100", "extra": 99}], OrderRecord)
+
+
+@pytest.mark.parametrize(
+    ("instance", "struct_type", "fields", "expected"),
+    [
+        (
+            {"id": 1, "sku": "A-100", "qty": 10},
+            OrderRecord,
+            None,
+            OrderRecord(id=1, sku="A-100", qty=10),
+        ),
+        (
+            {"id": 1, "sku": "A-100", "qty": 10, "extra": "drop"},
+            OrderRecord,
+            None,
+            OrderRecord(id=1, sku="A-100", qty=10),
+        ),
+        (
+            {"id": 1, "sku": "A-100", "qty": 99},
+            OrderRecordWithDefault,
+            ("id", "sku"),
+            OrderRecordWithDefault(id=1, sku="A-100", qty=1),
+        ),
+        (
+            {"id": 1, "sku": "A-100", "extra": 99},
+            OrderRecordWithDefault,
+            None,
+            OrderRecordWithDefault(id=1, sku="A-100", qty=1),
+        ),
+        (
+            MappingProxyType({"id": 1, "sku": "A-100", "qty": 10, "extra": "drop"}),
+            OrderRecord,
+            None,
+            OrderRecord(id=1, sku="A-100", qty=10),
+        ),
+        (
+            SimpleNamespace(id=1, sku="A-100", qty=10, extra="ignored"),
+            OrderRecord,
+            None,
+            OrderRecord(id=1, sku="A-100", qty=10),
+        ),
+        (
+            {"id": 1, "sku": "A-100", "qty": 10, "extra": "drop"},
+            OrderPydanticModel,
+            None,
+            OrderPydanticModel(id=1, sku="A-100", qty=10),
+        ),
+        (
+            SimpleNamespace(id=1, sku="A-100", qty=10),
+            OrderPydanticModel,
+            None,
+            OrderPydanticModel(id=1, sku="A-100", qty=10),
+        ),
+        (
+            {"id": 1, "sku": "A-100", "qty": 10, "extra": "drop"},
+            PlainOrderModel,
+            ("id", "sku", "qty"),
+            PlainOrderModel(id=1, sku="A-100", qty=10),
+        ),
+        (
+            SimpleNamespace(id=1, sku="A-100", qty=10),
+            PlainOrderModel,
+            ("id", "sku", "qty"),
+            PlainOrderModel(id=1, sku="A-100", qty=10),
+        ),
+    ],
+    ids=[
+        "struct-dict-exact",
+        "struct-dict-extra-keys-fields-none",
+        "struct-dict-explicit-field-subset",
+        "struct-dict-same-length-mismatched-keys",
+        "struct-non-dict-mapping-proxy",
+        "struct-orm-object",
+        "pydantic-dict-extra-keys",
+        "pydantic-orm-object",
+        "plain-class-dict-explicit-fields",
+        "plain-class-orm-object",
+    ],
+)
+def test_model_to_struct_mappings_and_objects(
+    instance: Any,
+    struct_type: type[Any],
+    fields: tuple[str, ...] | None,
+    expected: Any,
+) -> None:
+    """model_to_struct projects mappings and model-like objects into Struct, Pydantic, and plain targets."""
+    assert model_to_struct(instance, struct_type, fields=fields) == expected
+
+
+def test_models_to_structs_batches_orm_objects_in_single_ffi_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """models_to_structs projects ORM object sequences in one orm_to_struct_vectorcall call."""
+    calls: list[Any] = []
+
+    def _spy_orm_vectorcall(schema: type[Any], obj: Any, fields: Any = None) -> Any:
+        calls.append(obj)
+        return orm_to_struct_vectorcall(schema, obj, fields)
+
+    monkeypatch.setattr(django_orm_module, "orm_to_struct_vectorcall", _spy_orm_vectorcall)
+
+    orm_objects = (
+        SimpleNamespace(id=1, sku="A-100", qty=10),
+        SimpleNamespace(id=2, sku="B-200", qty=25),
+    )
+    projected = models_to_structs(orm_objects, OrderRecord)
+    assert projected == [
+        OrderRecord(id=1, sku="A-100", qty=10),
+        OrderRecord(id=2, sku="B-200", qty=25),
+    ]
+    assert len(calls) == 1
+    assert calls[0] is orm_objects
+
+    gen_projected = models_to_structs((item for item in orm_objects), OrderRecord)
+    assert gen_projected == projected
+    assert len(calls) == 2
+
+    assert models_to_structs([], OrderRecord) == []
+    assert models_to_structs(
+        [
+            {"id": 1, "sku": "A-100", "qty": 10},
+            {"id": 2, "sku": "B-200", "qty": 25, "extra": "drop"},
+        ],
+        OrderRecord,
+    ) == [
+        OrderRecord(id=1, sku="A-100", qty=10),
+        OrderRecord(id=2, sku="B-200", qty=25),
+    ]
+    assert models_to_structs(orm_objects, OrderPydanticModel) == [
+        OrderPydanticModel(id=1, sku="A-100", qty=10),
+        OrderPydanticModel(id=2, sku="B-200", qty=25),
+    ]
+    assert models_to_structs(orm_objects, PlainOrderModel, fields=("id", "sku", "qty")) == [
+        PlainOrderModel(id=1, sku="A-100", qty=10),
+        PlainOrderModel(id=2, sku="B-200", qty=25),
+    ]

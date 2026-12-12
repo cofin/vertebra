@@ -22,8 +22,9 @@ from vertebra.agent.a2a import (
     TaskStatus,
     TextPart,
 )
-from vertebra.agent.a2a.models import AgentProvider
+from vertebra.agent.a2a.models import A2ASendOptions, A2ATaskPage, AgentProvider
 from vertebra.agent.a2a.sdk import A2ABindingsConfig
+from vertebra.agent.a2a.service import serialize_struct
 from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp import MCPConfig, MCPCore, ToolRegistry
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
@@ -420,3 +421,77 @@ def test_a2a_card_and_provider_reject_non_http_urls(bad_url: str) -> None:
         AgentProvider(organization="Org", url=bad_url)
     with pytest.raises(ValueError):
         AgentCard(name="agent").resolve_for_request(base_url=bad_url)
+
+
+@pytest.mark.parametrize(
+    ("card", "expected_keys", "expected_tenants"),
+    [
+        (
+            AgentCard(name="minimal-agent"),
+            {"name", "version", "capabilities"},
+            [],
+        ),
+        (
+            AgentCard(
+                name="multi-tenant-agent",
+                description="Handles multi-tenant requests",
+                version="2.1",
+                supported_interfaces=(
+                    AgentInterface(url="https://example.com/a2a", protocol_binding="JSONRPC", tenant=None),
+                    AgentInterface(url="https://example.com/acme/a2a", protocol_binding="JSONRPC", tenant="acme"),
+                ),
+            ),
+            {"name", "description", "version", "capabilities", "supportedInterfaces"},
+            [None, "acme"],
+        ),
+    ],
+    ids=["minimal-defaults-omitted", "interfaces-tenant-cleanup"],
+)
+def test_agent_card_to_dict_matches_camel_case_wire_shape(
+    card: AgentCard,
+    expected_keys: set[str],
+    expected_tenants: list[str | None],
+) -> None:
+    """AgentCard.to_dict produces camelCase wire shape with defaults omitted and null tenant stripped."""
+    wire = card.to_dict()
+    assert set(wire.keys()) == expected_keys
+    assert wire["version"] == card.version
+    assert decode_json(encode_json_bytes(wire)) == decode_json(card.to_json_bytes())
+    interfaces = wire.get("supportedInterfaces", ())
+    assert len(interfaces) == len(expected_tenants)
+    for iface_dict, expected_tenant in zip(interfaces, expected_tenants, strict=True):
+        if expected_tenant is None:
+            assert "tenant" not in iface_dict
+        else:
+            assert iface_dict["tenant"] == expected_tenant
+
+
+@pytest.mark.parametrize(
+    "struct_cls",
+    [A2ASendOptions, A2ATaskPage],
+    ids=["A2ASendOptions", "A2ATaskPage"],
+)
+def test_cyclic_a2a_structs_enable_gc(struct_cls: type[A2ASendOptions] | type[A2ATaskPage]) -> None:
+    """A2A structs containing arbitrary dicts or nested tasks enable cyclic GC tracking."""
+    assert struct_cls.__struct_config__.gc is True
+
+
+def test_serialize_struct_matches_json_wire_shape() -> None:
+    """serialize_struct converts A2A structs to camelCase builtin dicts matching JSON wire shape."""
+    msg = Message(
+        message_id="msg-serialize-1",
+        role="user",
+        parts=(TextPart(text="hello"), DataPart(data={"count": 3})),
+        context_id="ctx-1",
+        metadata={"source": "unit"},
+    )
+    task = Task(
+        task_id="task-serialize-1",
+        status=TaskStatus(state="completed", message=msg),
+        owner_id="tenant-a:alice",
+    )
+    serialized = serialize_struct(task)
+    assert serialized["taskId"] == "task-serialize-1"
+    assert serialized["ownerId"] == "tenant-a:alice"
+    assert serialized["status"]["message"]["messageId"] == "msg-serialize-1"
+    assert decode_json(encode_json_bytes(serialized)) == decode_json(encode_json_bytes(task))

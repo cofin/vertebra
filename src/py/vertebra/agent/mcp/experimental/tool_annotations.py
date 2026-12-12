@@ -50,7 +50,7 @@ class TrustAnnotation(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_
     evidence_ref: EvidenceReference | None = None
 
 
-class ActionMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True, rename="camel"):
+class ActionMetadata(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True, rename="camel"):
     """Describe declared tool behavior without modifying runtime approval."""
 
     input_metadata: dict[str, str] | None = None

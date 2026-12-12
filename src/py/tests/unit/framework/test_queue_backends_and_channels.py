@@ -46,6 +46,7 @@ from vertebra.extensions.litestar.queues.backend import StoreQueueBackend, Store
 from vertebra.extensions.litestar.queues.shm_backend import SharedQueueBackendConfig
 from vertebra.framework.queues import (
     AsyncRESPStreamClient,
+    DeadLetterEntry,
     MemoryQueueBackend,
     OracleQueueBackend,
     PostgreSQLQueueBackend,
@@ -56,6 +57,7 @@ from vertebra.framework.queues import (
     SharedQueueBackend,
     SpannerQueueBackend,
     TaskEnvelope,
+    TaskResultRecord,
     ValkeyQueueBackend,
     task,
 )
@@ -1466,3 +1468,248 @@ def test_decode_entry_envelope_valid_payload_and_overrides() -> None:
     with_attempt_only = sql_queue_mod.decode_entry_envelope(entry, attempt_override=4)
     assert with_attempt_only.attempt == 4
     assert with_attempt_only.receipt_handle is None
+
+
+def _to_payload_variant(raw: bytes, kind: Literal["bytes", "bytearray", "memoryview", "str"]) -> Any:
+    if kind == "bytes":
+        return raw
+    if kind == "bytearray":
+        return bytearray(raw)
+    if kind == "memoryview":
+        return memoryview(raw)
+    return raw.decode("utf-8")
+
+
+@pytest.mark.parametrize("payload_kind", ["bytes", "bytearray", "memoryview", "str"])
+def test_decode_envelope_bytes_and_entry_accept_buffer_and_str(
+    payload_kind: Literal["bytes", "bytearray", "memoryview", "str"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """decode_envelope_bytes and decode_entry_envelope decode buffer and str payloads in a single pass."""
+    original = TaskEnvelope(
+        task_id="job-buf-1",
+        task_name="orders.sync",
+        lane="io",
+        args=(10, "ok"),
+        kwargs={"priority": "high"},
+        attempt=2,
+        max_retries=4,
+    )
+    raw = encode_json_bytes(original)
+    payload = _to_payload_variant(raw, payload_kind)
+
+    def _forbid_convert(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        msg = "two-pass msgspec.convert must not be called"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(msgspec, "convert", _forbid_convert)
+
+    decoded = sql_queue_mod.decode_envelope_bytes(payload)
+    assert isinstance(decoded, TaskEnvelope)
+    assert decoded == original
+
+    entry = QueueEntry(
+        job_id="job-buf-1",
+        queue="io",
+        task_name="orders.sync",
+        payload=cast("Any", payload),
+        attempt=3,
+        max_attempts=4,
+    )
+    from_entry = sql_queue_mod.decode_entry_envelope(entry, receipt_handle="job-buf-1:3")
+    assert isinstance(from_entry, TaskEnvelope)
+    assert from_entry.task_id == "job-buf-1"
+    assert from_entry.args == (10, "ok")
+    assert from_entry.kwargs == {"priority": "high"}
+    assert from_entry.attempt == 3
+    assert from_entry.receipt_handle == "job-buf-1:3"
+
+
+@pytest.mark.parametrize(
+    ("raw_corrupt", "payload_kind", "expected_exc"),
+    [
+        pytest.param(b"{not-valid-json", "bytes", msgspec.DecodeError, id="bytes-corrupt"),
+        pytest.param(b"{not-valid-json", "bytearray", msgspec.DecodeError, id="bytearray-corrupt"),
+        pytest.param(b"{not-valid-json", "memoryview", msgspec.DecodeError, id="memoryview-corrupt"),
+        pytest.param(b"{not-valid-json", "str", msgspec.DecodeError, id="str-corrupt"),
+        pytest.param(b"{}", "bytes", msgspec.ValidationError, id="bytes-missing-fields"),
+        pytest.param(b"{}", "bytearray", msgspec.ValidationError, id="bytearray-missing-fields"),
+        pytest.param(b"{}", "memoryview", msgspec.ValidationError, id="memoryview-missing-fields"),
+        pytest.param(b"{}", "str", msgspec.ValidationError, id="str-missing-fields"),
+    ],
+)
+def test_decode_envelope_bytes_and_entry_reject_corrupt_or_incomplete_payload(
+    raw_corrupt: bytes,
+    payload_kind: Literal["bytes", "bytearray", "memoryview", "str"],
+    expected_exc: type[Exception],
+) -> None:
+    """decode_envelope_bytes and decode_entry_envelope raise DecodeError on corrupt JSON or missing fields."""
+    bad_payload = _to_payload_variant(raw_corrupt, payload_kind)
+    with pytest.raises(expected_exc):
+        sql_queue_mod.decode_envelope_bytes(bad_payload)
+
+    entry = QueueEntry(
+        job_id="job-bad-buf",
+        queue="io",
+        task_name="orders.sync",
+        payload=cast("Any", bad_payload),
+        attempt=1,
+        max_attempts=3,
+    )
+    with pytest.raises(msgspec.DecodeError) as exc_info:
+        sql_queue_mod.decode_entry_envelope(entry)
+    assert isinstance(exc_info.value.__cause__, expected_exc)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("payload_kind", ["str", "bytes"])
+async def test_resp_queue_single_pass_typed_decode_for_str_and_bytes(
+    payload_kind: Literal["str", "bytes"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RESPStreamQueueBackend decodes str and bytes payloads without msgspec.convert."""
+
+    class _SyncKVReader:
+        def __init__(self, kv: dict[str, tuple[Any, float | None]]) -> None:
+            self._kv = kv
+
+        def get(self, key: str) -> str | bytes | None:
+            item = self._kv.get(key)
+            return None if item is None else item[0]
+
+        def close(self) -> None:
+            return
+
+    client = FakeRedisStreamClient()
+    sync_client = _SyncKVReader(client._kv)
+    backend = RedisQueueBackend(
+        QueueConfig(backend_url="redis://127.0.0.1:6379/0"),
+        client=client,
+        sync_client=cast("Any", sync_client),
+    )
+
+    def _forbid_convert(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        msg = "two-pass msgspec.convert must not be called"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(msgspec, "convert", _forbid_convert)
+
+    envelope = TaskEnvelope(
+        task_id="resp-single-1",
+        task_name="billing.sync",
+        lane="io",
+        args=(7,),
+        kwargs={"mode": "fast"},
+        attempt=2,
+        max_retries=3,
+    )
+    env_payload = _to_payload_variant(encode_json_bytes(envelope), payload_kind)
+    decoded_env = backend._decode_envelope({"payload": env_payload}, "1700000000-0")
+    assert isinstance(decoded_env, TaskEnvelope)
+    assert decoded_env.task_id == "resp-single-1"
+    assert decoded_env.args == (7,)
+    assert decoded_env.kwargs == {"mode": "fast"}
+    assert decoded_env.receipt_handle == "1700000000-0"
+
+    with pytest.raises(ValueError, match="Missing payload"):
+        backend._decode_envelope({"payload": b"" if payload_kind == "bytes" else ""}, "1700000000-1")
+
+    result_record = TaskResultRecord(
+        task_id="resp-single-1",
+        status="completed",
+        result={"sum": 99},
+        completed_at=1234.5,
+    )
+    result_payload = _to_payload_variant(encode_json_bytes(result_record), payload_kind)
+    client._kv[f"{backend._prefix}:result:resp-single-1"] = (result_payload, None)
+
+    sync_res = backend.get_result("resp-single-1")
+    async_res = await backend.aget_result("resp-single-1")
+    assert isinstance(sync_res, TaskResultRecord)
+    assert isinstance(async_res, TaskResultRecord)
+    assert sync_res == result_record
+    assert async_res == result_record
+
+    dlq_entry = DeadLetterEntry(
+        dlq_id="dlq-single-1",
+        envelope=envelope,
+        error_type="TimeoutError",
+        error_message="upstream timeout",
+        failed_at=100.0,
+    )
+    dlq_payload = _to_payload_variant(encode_json_bytes(dlq_entry), payload_kind)
+    dlq_key = f"{backend._prefix}:dlq"
+    client._streams[dlq_key].append(("1-0", {"dlq_id": "dlq-single-1", "payload": dlq_payload}))
+
+    listed = await backend.list_dlq()
+    assert len(listed) == 1
+    assert isinstance(listed[0], DeadLetterEntry)
+    assert listed[0].dlq_id == "dlq-single-1"
+    assert listed[0].envelope == envelope
+
+    replayed = await backend.replay_dlq("dlq-single-1")
+    assert isinstance(replayed, TaskEnvelope)
+    assert replayed.task_id == "resp-single-1"
+    assert replayed.attempt == 1
+    assert await backend.list_dlq() == []
+
+    client._streams[dlq_key].append(("2-0", {"dlq_id": "dlq-single-2", "payload": dlq_payload}))
+    purged = await backend.purge_terminal(older_than_seconds=60.0)
+    assert purged == 1
+    assert await backend.list_dlq() == []
+
+    await backend.close()
+
+
+@pytest.mark.parametrize("payload_kind", ["bytes", "bytearray", "memoryview", "str"])
+@pytest.mark.parametrize("result_kind", ["bytes", "bytearray", "memoryview"])
+def test_queue_service_coerce_task_record_single_pass_buffer_and_str(
+    payload_kind: Literal["bytes", "bytearray", "memoryview", "str"],
+    result_kind: Literal["bytes", "bytearray", "memoryview"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QueueService._coerce_task_record decodes buffer/str payloads and buffer results in a single pass."""
+
+    def _forbid_convert(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        msg = "two-pass msgspec.convert must not be called"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(msgspec, "convert", _forbid_convert)
+
+    envelope = TaskEnvelope(
+        task_id="svc-rec-1",
+        task_name="reports.generate",
+        lane="io",
+        args=("q1",),
+        kwargs={"format": "csv"},
+        enqueued_at=42.5,
+        idempotency_key="idem-42",
+    )
+    raw_row = {
+        "task_id": "svc-rec-1",
+        "status": "completed",
+        "lane": "io",
+        "payload": _to_payload_variant(encode_json_bytes(envelope), payload_kind),
+        "result": _to_payload_variant(b'{"rows": 12}', result_kind),
+    }
+
+    record = QueueService._coerce_task_record(raw_row)
+    assert record.envelope == envelope
+    assert record.task_name == "reports.generate"
+    assert record.idempotency_key == "idem-42"
+    assert record.enqueued_at == 42.5
+    assert record.result == {"rows": 12}
+
+    raw_non_json = {
+        "task_id": "svc-rec-2",
+        "status": "completed",
+        "lane": "io",
+        "payload": _to_payload_variant(b"{corrupt", payload_kind),
+        "result": _to_payload_variant(b"opaque-binary-result", result_kind),
+    }
+    fallback_record = QueueService._coerce_task_record(raw_non_json)
+    assert fallback_record.envelope is None
+    assert fallback_record.result == b"opaque-binary-result"

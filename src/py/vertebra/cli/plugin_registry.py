@@ -64,7 +64,7 @@ _AUTODISCOVER_ATTRS: tuple[str, ...] = (
 )
 
 
-class VertebraEnv(msgspec.Struct, frozen=True, gc=False):
+class VertebraEnv(msgspec.Struct, frozen=True):
     """Resolved application environment injected into CLI commands and plugins."""
 
     app_path: str

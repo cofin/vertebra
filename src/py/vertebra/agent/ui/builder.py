@@ -193,7 +193,7 @@ class Table(msgspec.Struct, frozen=True):
             msgspec.structs.force_setattr(self, "rows", tuple(frozen_rows))
 
 
-class FormField(msgspec.Struct, frozen=True, gc=False):
+class FormField(msgspec.Struct, frozen=True):
     """Declarative input field descriptor nested inside ``Form``."""
 
     name: str

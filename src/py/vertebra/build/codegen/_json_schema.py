@@ -36,7 +36,7 @@ _STRING_FORMATS: frozenset[str] = frozenset({"uuid", "date-time", "date", "time"
 """JSON Schema string formats the codegen IR carries on ``PrimitiveType.format``."""
 
 
-class ParameterResolution(msgspec.Struct, frozen=True, gc=False):
+class ParameterResolution(msgspec.Struct, frozen=True):
     """Normalized parameter metadata extracted from Litestar v2 and v3 Annotated markers."""
 
     name: str

@@ -26,7 +26,7 @@ __all__ = (
 )
 
 
-class MongoDBConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
+class MongoDBConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     """Configuration for ``SyncMongoDBDriver`` and ``AsyncMongoDBDriver``.
 
     Supports MongoDB, MongoDB Atlas, Amazon DocumentDB, Azure Cosmos DB for MongoDB, Percona Server

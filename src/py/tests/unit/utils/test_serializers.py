@@ -12,7 +12,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Any
 
+import attrs
 import msgspec
+import pydantic
 import pytest
 
 from vertebra._vertebra import (
@@ -45,14 +47,18 @@ from vertebra.utils.serializers import (
     encode_json,
     encode_json_bytes,
     encode_json_bytes_with_encoders,
+    encode_json_into_arena,
     encode_json_sorted,
     encode_jsonl,
     encode_msgpack_bytes,
     encode_msgpack_into,
+    encode_msgpack_into_arena,
     get_default_json_serializer,
     get_default_msgpack_serializer,
 )
 from vertebra.utils.serializers import _json as _json_mod
+from vertebra.utils.serializers import _schema as _schema_mod
+from vertebra.utils.serializers import _zero_copy as _zero_copy_mod
 
 
 class MyEnum(enum.Enum):
@@ -281,9 +287,9 @@ class SampleFrozenCamelItem(FrozenCamelizedStruct, frozen=True):
     ids=["base", "camel", "frozen", "frozen-camel"],
 )
 def test_base_struct_hierarchy_shared_struct_config(cls: type[Any]) -> None:
-    """Verify BaseStruct hierarchy classes disable GC tracking and omit defaults."""
+    """Verify BaseStruct hierarchy classes enable GC tracking and omit defaults."""
     cfg = cls.__struct_config__
-    assert cfg.gc is False
+    assert cfg.gc is True
     assert cfg.omit_defaults is True
     assert cfg.repr_omit_defaults is True
 
@@ -300,10 +306,22 @@ def test_base_struct_hierarchy_configs_immutability_and_wire_encoding() -> None:
     frozen_base = SampleFrozenItem(item_name="gamma")
     frozen_camel = SampleFrozenCamelItem(item_name="delta")
 
-    assert not gc.is_tracked(mutable_base)
-    assert not gc.is_tracked(mutable_camel)
-    assert not gc.is_tracked(frozen_base)
-    assert not gc.is_tracked(frozen_camel)
+    class _TrackedBase(BaseStruct):
+        items: list[str]
+
+    class _TrackedCamel(CamelizedBaseStruct):
+        items: list[str]
+
+    class _TrackedFrozen(FrozenBaseStruct, frozen=True):
+        items: list[str]
+
+    class _TrackedFrozenCamel(FrozenCamelizedStruct, frozen=True):
+        items: list[str]
+
+    assert gc.is_tracked(_TrackedBase(items=["alpha"])) is True
+    assert gc.is_tracked(_TrackedCamel(items=["beta"])) is True
+    assert gc.is_tracked(_TrackedFrozen(items=["gamma"])) is True
+    assert gc.is_tracked(_TrackedFrozenCamel(items=["delta"])) is True
 
     mutable_base.optional_tag = "updated"
     assert mutable_base.to_dict() == {"item_name": "alpha", "optional_tag": "updated"}
@@ -548,7 +566,7 @@ def test_typed_decoder_cache_handles_unhashable_target_and_enforces_cap(
     raw_item = encode_fn({"x": 1})
     dynamic_types = [msgspec.defstruct(f"_CapStruct_{idx}", [("x", int)]) for idx in range(1030)]
     for struct_type in dynamic_types:
-        decoded = serializer.decode(raw_item, type=struct_type)
+        decoded: Any = serializer.decode(raw_item, type=struct_type)
         assert decoded.x == 1
 
     assert len(serializer._typed_decoders) == 1024
@@ -675,7 +693,7 @@ def test_serializers_concurrent_barrier_reads_and_writes() -> None:
     thread_structs = [msgspec.defstruct(f"_ThreadStruct_{idx}", [("v", int)]) for idx in range(thread_count)]
 
     def _worker(tid: int) -> None:
-        local_struct = thread_structs[tid]
+        local_struct: Any = thread_structs[tid]
         local_json = encode_json_bytes({"v": tid})
         local_mp = encode_msgpack_bytes({"v": tid})
 
@@ -702,3 +720,276 @@ def test_serializers_concurrent_barrier_reads_and_writes() -> None:
         futures = [pool.submit(_worker, idx) for idx in range(thread_count)]
         for future in futures:
             future.result(timeout=15.0)
+
+
+class _SamplePydanticPayload(pydantic.BaseModel):
+    """Pydantic model used to verify zero-copy memoryview decoding and msgpack encoding."""
+
+    item_id: int
+    token: str
+
+
+@attrs.define
+class _SampleAttrsPayload:
+    """Attrs class used to verify calling-thread pooled encoding in TypeCodecRegistry."""
+
+    item_id: int
+    token: str
+
+
+class _ArenaTag:
+    """Custom non-native type used to exercise explicit enc_hook dispatch in arena helpers."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+
+
+def test_msgpack_serializer_drops_dead_encoder_and_honors_format_options() -> None:
+    """Verify MsgPackSerializer drops dead _encoder and honors decimal_format and uuid_format."""
+    assert "_encoder" not in MsgPackSerializer.__slots__
+    default_ser = MsgPackSerializer()
+    assert not hasattr(default_ser, "_encoder")
+
+    sample_uuid = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    sample_dec = decimal.Decimal("12.50")
+
+    str_ser = MsgPackSerializer(decimal_format="string", uuid_format="canonical")
+    assert decode_msgpack(str_ser.encode_bytes({"d": sample_dec, "u": sample_uuid})) == {
+        "d": "12.50",
+        "u": "12345678-1234-5678-1234-567812345678",
+    }
+
+    num_hex_ser = MsgPackSerializer(decimal_format="number", uuid_format="hex")
+    assert decode_msgpack(num_hex_ser.encode_bytes({"d": sample_dec, "u": sample_uuid})) == {
+        "d": 12.5,
+        "u": "12345678123456781234567812345678",
+    }
+
+    bytes_ser = MsgPackSerializer(uuid_format="bytes")
+    out_buf = bytearray()
+    bytes_ser.encode_into({"u": sample_uuid}, out_buf)
+    assert decode_msgpack(out_buf) == {"u": sample_uuid.bytes}
+
+
+def test_msgpack_ext_hook_decode_caching_cap_and_unhashable_fallback() -> None:
+    """Verify decode_msgpack supports ext_hook, caches per (type, ext_hook) up to 1024, and handles unhashables."""
+    ext_payload = msgspec.msgpack.encode(msgspec.msgpack.Ext(7, b"test-token-placeholder"))
+
+    def _decode_ext(code: int, data: memoryview) -> tuple[int, bytes]:
+        return (code, bytes(data))
+
+    assert decode_msgpack(ext_payload, ext_hook=_decode_ext) == (7, b"test-token-placeholder")
+
+    serializer = MsgPackSerializer()
+    assert serializer.decode(ext_payload, ext_hook=_decode_ext) == (7, b"test-token-placeholder")
+    cache_key = (Any, _decode_ext)
+    first_decoder = serializer._ext_decoders[cache_key]
+    first_snapshot = serializer._ext_decoders
+
+    assert serializer.decode(ext_payload, ext_hook=_decode_ext) == (7, b"test-token-placeholder")
+    assert serializer._ext_decoders is first_snapshot
+    assert serializer._ext_decoders[cache_key] is first_decoder
+
+    class _UnhashableExtHook:
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+        def __call__(self, code: int, data: memoryview) -> str:
+            return f"{code}:{bytes(data).decode('utf-8')}"
+
+    assert serializer.decode(ext_payload, ext_hook=_UnhashableExtHook()) == "7:test-token-placeholder"
+    assert len(serializer._ext_decoders) == 1
+
+    unhashable_target: Any = Annotated[Any, {"meta": "unhashable"}]
+    assert serializer.decode(ext_payload, type=unhashable_target, ext_hook=_decode_ext) == (
+        7,
+        b"test-token-placeholder",
+    )
+    assert len(serializer._ext_decoders) == 1
+
+    capped_serializer = MsgPackSerializer()
+    hooks: list[Any] = []
+    for idx in range(1030):
+
+        def _make_hook(tag: int) -> Any:
+            return lambda code, data: f"{tag}:{code}:{bytes(data).decode('utf-8')}"
+
+        hook = _make_hook(idx)
+        hooks.append(hook)
+        assert capped_serializer.decode(ext_payload, ext_hook=hook) == f"{idx}:7:test-token-placeholder"
+
+    assert len(capped_serializer._ext_decoders) == 1024
+    assert (Any, hooks[0]) not in capped_serializer._ext_decoders
+    assert (Any, hooks[5]) not in capped_serializer._ext_decoders
+    assert (Any, hooks[6]) in capped_serializer._ext_decoders
+    assert (Any, hooks[-1]) in capped_serializer._ext_decoders
+
+
+@pytest.mark.parametrize(
+    ("encode_arena_fn", "decode_fn"),
+    [
+        (encode_json_into_arena, decode_json),
+        (encode_msgpack_into_arena, decode_msgpack),
+    ],
+    ids=["json-arena", "msgpack-arena"],
+)
+def test_arena_encode_default_and_explicit_hooks_rotate_pinned_views_once(
+    encode_arena_fn: Any,
+    decode_fn: Any,
+) -> None:
+    """Verify arena encoders default enc_hook, avoid stale hook pinning, and invoke hook once on view rotation."""
+    sample_uuid = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    default_view = encode_arena_fn({"u": sample_uuid, "token": "test-token-placeholder"})
+    try:
+        assert decode_fn(default_view) == {"u": str(sample_uuid), "token": "test-token-placeholder"}
+    finally:
+        default_view.release()
+
+    calls_h1 = 0
+    calls_h2 = 0
+
+    def _h1(obj: Any) -> Any:
+        nonlocal calls_h1
+        calls_h1 += 1
+        if isinstance(obj, _ArenaTag):
+            return f"h1:{obj.label}"
+        raise TypeError(type(obj).__name__)
+
+    def _h2(obj: Any) -> Any:
+        nonlocal calls_h2
+        calls_h2 += 1
+        if isinstance(obj, _ArenaTag):
+            return f"h2:{obj.label}"
+        raise TypeError(type(obj).__name__)
+
+    mv1 = encode_arena_fn({"v": _ArenaTag("first")}, enc_hook=_h1)
+    try:
+        snapshot_mv1 = bytes(mv1)
+        mv2 = encode_arena_fn({"v": _ArenaTag("second")}, enc_hook=_h2)
+        try:
+            assert bytes(mv1) == snapshot_mv1
+            assert decode_fn(mv1) == {"v": "h1:first"}
+            assert decode_fn(mv2) == {"v": "h2:second"}
+            assert calls_h1 == 1
+            assert calls_h2 == 1
+        finally:
+            mv2.release()
+    finally:
+        mv1.release()
+
+
+def test_arena_encode_rotates_empty_exported_bytearray_and_propagates_locked_target_buf() -> None:
+    """Verify empty exported arena buffers rotate cleanly and locked caller target_buf raises BufferError."""
+    empty_buf = bytearray()
+    _zero_copy_mod._ARENA.json_buf = empty_buf
+    empty_view = memoryview(empty_buf)
+    try:
+        encoded = encode_json_into_arena({"ok": True})
+        try:
+            assert decode_json(encoded) == {"ok": True}
+            assert _zero_copy_mod._ARENA.json_buf is not empty_buf
+        finally:
+            encoded.release()
+    finally:
+        empty_view.release()
+
+    for initial_size in (5, 16):
+        caller_buf = bytearray(initial_size)
+        locked_view = memoryview(caller_buf)
+        try:
+            with pytest.raises(BufferError):
+                encode_grpc_frame_into({"k": "v"}, target_buf=caller_buf)
+        finally:
+            locked_view.release()
+
+
+def test_type_codec_plan_gc_pydantic_memoryview_and_bounded_registry() -> None:
+    """Verify TypeCodecPlan enables GC, decodes Pydantic from memoryview, and caps TypeCodecRegistry._cache."""
+    assert TypeCodecPlan.__struct_config__.gc is True
+
+    pyd_plan = TypeCodecRegistry.compile(_SamplePydanticPayload)
+    assert pyd_plan.kind == "pydantic"
+    assert gc.is_tracked(pyd_plan) is True
+
+    raw_json = b'{"item_id": 7, "token": "test-token-placeholder"}'
+    decoded_mv = pyd_plan.decode_buffer(memoryview(raw_json), format="json")
+    assert decoded_mv == _SamplePydanticPayload(item_id=7, token="test-token-placeholder")
+    assert pyd_plan.decode_buffer(bytearray(raw_json), format="json") == decoded_mv
+    assert pyd_plan.decode_buffer(raw_json.decode("utf-8"), format="json") == decoded_mv
+
+    mp_bytes = pyd_plan.encode(decoded_mv, format="msgpack")
+    assert pyd_plan.decode_buffer(memoryview(mp_bytes), format="msgpack") == decoded_mv
+
+    attrs_plan = TypeCodecRegistry.compile(_SampleAttrsPayload)
+    assert attrs_plan.kind == "attrs"
+    attrs_obj = _SampleAttrsPayload(item_id=11, token="test-token-placeholder")
+    assert attrs_plan.decode_buffer(attrs_plan.encode(attrs_obj, format="json"), format="json") == attrs_obj
+    assert attrs_plan.decode_buffer(attrs_plan.encode(attrs_obj, format="msgpack"), format="msgpack") == attrs_obj
+
+    unhashable_target: Any = Annotated[int, {"meta": "unhashable"}]
+    unhashable_plan = TypeCodecRegistry.compile(unhashable_target)
+    assert unhashable_plan.decode_buffer(b"99", format="json") == 99
+
+    original_cache = TypeCodecRegistry._cache
+    try:
+        TypeCodecRegistry._cache = {}
+        dynamic_types = [msgspec.defstruct(f"_RegistryCapStruct_{idx}", [("x", int)]) for idx in range(1030)]
+        for struct_type in dynamic_types:
+            plan = TypeCodecRegistry.compile(struct_type)
+            assert plan.kind == "msgspec"
+
+        assert len(TypeCodecRegistry._cache) == 1024
+        assert dynamic_types[0] not in TypeCodecRegistry._cache
+        assert dynamic_types[5] not in TypeCodecRegistry._cache
+        assert dynamic_types[6] in TypeCodecRegistry._cache
+        assert dynamic_types[-1] in TypeCodecRegistry._cache
+    finally:
+        TypeCodecRegistry._cache = original_cache
+
+
+def test_type_codec_registry_concurrent_barrier_uses_calling_thread_pooled_encoders() -> None:
+    """Verify compiled TypeCodecPlan resolves calling-thread pooled encoders concurrently across 8 threads."""
+    struct_plan = TypeCodecRegistry.compile(MyStruct)
+    pyd_plan = TypeCodecRegistry.compile(_SamplePydanticPayload)
+    attrs_plan = TypeCodecRegistry.compile(_SampleAttrsPayload)
+
+    assert struct_plan.json_encoder is _zero_copy_mod._encode_zero_copy_json
+    assert struct_plan.msgpack_encoder is _zero_copy_mod._encode_zero_copy_msgpack
+    assert attrs_plan.json_encoder is _zero_copy_mod._encode_attrs_json
+    assert attrs_plan.msgpack_encoder is _zero_copy_mod._encode_attrs_msgpack
+
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+
+    def _worker(tid: int) -> tuple[int, int, int]:
+        barrier.wait(timeout=5.0)
+        sample_struct = MyStruct(id=tid, data=f"t-{tid}")
+        sample_pyd = _SamplePydanticPayload(item_id=tid, token=f"token-{tid}")
+        sample_attrs = _SampleAttrsPayload(item_id=tid, token=f"attrs-{tid}")
+        for _ in range(25):
+            assert struct_plan.decode_buffer(struct_plan.encode(sample_struct, format="json")) == sample_struct
+            assert (
+                struct_plan.decode_buffer(struct_plan.encode(sample_struct, format="msgpack"), format="msgpack")
+                == sample_struct
+            )
+            assert pyd_plan.decode_buffer(pyd_plan.encode(sample_pyd, format="msgpack"), format="msgpack") == sample_pyd
+            assert attrs_plan.decode_buffer(attrs_plan.encode(sample_attrs, format="json")) == sample_attrs
+            assert (
+                attrs_plan.decode_buffer(attrs_plan.encode(sample_attrs, format="msgpack"), format="msgpack")
+                == sample_attrs
+            )
+        json_pool = _schema_mod._THREAD_ENCODER_POOL.json_encoders
+        mp_pool = _schema_mod._THREAD_ENCODER_POOL.msgpack_encoders
+        return (
+            id(json_pool[(_zero_copy_mod._default_zero_copy_enc_hook, "string", "canonical", None)]),
+            id(mp_pool[(_zero_copy_mod._default_zero_copy_enc_hook, "string", "canonical")]),
+            id(json_pool[(_zero_copy_mod._attrs_enc_hook, "string", "canonical", None)]),
+        )
+
+    with ThreadPoolExecutor(max_workers=thread_count) as pool:
+        futures = [pool.submit(_worker, idx) for idx in range(thread_count)]
+        encoder_ids = [future.result(timeout=15.0) for future in futures]
+
+    assert len({row[0] for row in encoder_ids}) == thread_count
+    assert len({row[1] for row in encoder_ids}) == thread_count
+    assert len({row[2] for row in encoder_ids}) == thread_count

@@ -11,7 +11,7 @@ requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
     "anyio>=4.0",
-    "msgspec>=0.18",
+    "msgspec>=0.23.0",
     "pyyaml>=6.0",
     "rich>=13.0",
     "rich-click>=1.7",
@@ -199,7 +199,7 @@ dev = [
 doc = [
     "anyio>=4.0",
     "mkdocstrings-python>=2.0.3",
-    "msgspec>=0.18",
+    "msgspec>=0.23.0",
     "pymdown-extensions>=10.16",
     "rich>=13.0",
     "rich-click>=1.7",

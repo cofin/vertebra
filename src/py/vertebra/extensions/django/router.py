@@ -40,7 +40,7 @@ def convert_django_pattern(
     return converted, converters
 
 
-class RouteEntry(msgspec.Struct, frozen=True, gc=False):
+class RouteEntry(msgspec.Struct, frozen=True):
     """Metadata for a compiled Django URL pattern."""
 
     pattern: str

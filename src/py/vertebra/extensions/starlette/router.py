@@ -33,7 +33,7 @@ __all__ = (
 )
 
 
-class ExtractedRoute(BaseExtractedRoute, frozen=True, gc=False, kw_only=True):
+class ExtractedRoute(BaseExtractedRoute, frozen=True, kw_only=True):
     """Pre-compiled Starlette route descriptor indexed by stable uint64 handler_id."""
 
     route: Any = None

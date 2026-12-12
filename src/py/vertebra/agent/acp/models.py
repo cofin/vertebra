@@ -237,7 +237,7 @@ class ACPAvailableCommand(msgspec.Struct, frozen=True, gc=False, kw_only=True, o
     input_hint: str | None = None
 
 
-class ACPMCPServerConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
+class ACPMCPServerConfig(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     """Client-supplied MCP server descriptor passed in ``session/new`` or ``session/load``."""
 
     name: str

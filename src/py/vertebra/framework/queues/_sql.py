@@ -66,9 +66,8 @@ def envelope_to_queue_entry(envelope: TaskEnvelope) -> QueueEntry:
 
 
 def decode_envelope_bytes(payload: Any) -> TaskEnvelope:
-    """Decode a JSON `str` or `bytes` column payload into a `TaskEnvelope`."""
-    payload_data = payload.encode("utf-8") if isinstance(payload, str) else payload
-    return msgspec.convert(decode_json(payload_data), type=TaskEnvelope)
+    """Decode a JSON `str` or buffer column payload into a `TaskEnvelope`."""
+    return decode_json(payload, type=TaskEnvelope)
 
 
 def decode_entry_envelope(
@@ -77,7 +76,7 @@ def decode_entry_envelope(
     """Decode a `QueueEntry` payload into a `TaskEnvelope`, raising on corrupt payloads."""
     attempt = entry.attempt if attempt_override is None else attempt_override
     try:
-        env = msgspec.convert(decode_json(entry.payload), type=TaskEnvelope)
+        env = decode_json(entry.payload, type=TaskEnvelope)
     except (msgspec.DecodeError, msgspec.ValidationError) as exc:
         msg = f"Failed to decode queue payload for job {entry.job_id!r} (task {entry.task_name!r}): {exc}"
         raise msgspec.DecodeError(msg) from exc

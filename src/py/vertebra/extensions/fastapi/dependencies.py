@@ -53,7 +53,7 @@ class RequestParamValidationError(ValueError):
         super().__init__(errors[0]["msg"] if errors else "Request validation failed")
 
 
-class CompiledDependantNode(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class CompiledDependantNode(msgspec.Struct, frozen=True, kw_only=True):
     """Single flattened node in a topological FastAPI dependency execution plan."""
 
     name: str | None
@@ -90,7 +90,7 @@ class CompiledDependantNode(msgspec.Struct, frozen=True, gc=False, kw_only=True)
     """Ordered ``(name, converter, default_or_unset)`` scalar query parameter specs."""
 
 
-class CompiledDependantPlan(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class CompiledDependantPlan(msgspec.Struct, frozen=True, kw_only=True):
     """Topological execution plan for a FastAPI route's Depends() graph."""
 
     nodes: tuple[CompiledDependantNode, ...]

@@ -87,7 +87,7 @@ __all__ = (
 )
 
 
-class HandlerSpec(msgspec.Struct, frozen=True, gc=False):
+class HandlerSpec(msgspec.Struct, frozen=True):
     """Pre-compiled dispatch specification and invoker for a route handler."""
 
     has_params: bool
@@ -191,7 +191,7 @@ def compile_handler_table(
     return compiled
 
 
-class _ResolvedHandlerContext(msgspec.Struct, frozen=True, gc=False):
+class _ResolvedHandlerContext(msgspec.Struct, frozen=True):
     """Compile-time route, DI registry, and scope metadata resolved in step 1 of spec compilation."""
 
     handler: Callable[..., Any]
@@ -209,7 +209,7 @@ class _ResolvedHandlerContext(msgspec.Struct, frozen=True, gc=False):
     route_exception_context: ExceptionDispatchContext | None
 
 
-class _CompiledHandlerPlan(msgspec.Struct, frozen=True, gc=False):
+class _CompiledHandlerPlan(msgspec.Struct, frozen=True):
     """Compile-time parameter, guard, and DI scope plan produced in step 2 of spec compilation."""
 
     handler: Callable[..., Any]

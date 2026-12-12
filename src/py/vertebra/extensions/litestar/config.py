@@ -7,7 +7,7 @@ import msgspec
 __all__ = ("VertebraConfig",)
 
 
-class VertebraConfig(msgspec.Struct, frozen=True, gc=False):
+class VertebraConfig(msgspec.Struct, frozen=True):
     """Configuration controlling Litestar accelerations and runtime hooks."""
 
     offload_compression: bool = True

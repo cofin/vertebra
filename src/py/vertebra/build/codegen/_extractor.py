@@ -12,6 +12,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, Generator, Iterable, 
 from typing import Any, get_args, get_origin
 
 import msgspec
+from msgspec.inspect import is_struct_type
 
 from vertebra.build.codegen._ir import (
     AnnotatedType,
@@ -214,4 +215,4 @@ class TypeExtractor:
             self._building.remove(model)
 
     def _is_msgspec_struct(self, annotation: type[Any]) -> bool:
-        return issubclass(annotation, msgspec.Struct)
+        return is_struct_type(annotation)

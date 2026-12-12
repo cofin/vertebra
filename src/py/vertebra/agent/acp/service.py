@@ -63,7 +63,7 @@ from vertebra.agent.runtime import AgentRuntime, AgentStreamFrame, TurnRequest, 
 from vertebra.agent.sessions import AgentSessionStore, MemorySessionStore
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.utils.http_client import AsyncHttpClient
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import to_json_builtins
 
 __all__ = (
     "ACPAuthHandler",
@@ -1301,7 +1301,7 @@ class _OwnedDiscoveredMCP(DiscoveredMCPTools):
 
 
 def _to_wire_dict(value: Any) -> dict[str, Any]:
-    return cast("dict[str, Any]", decode_json(encode_json_bytes(value)))
+    return cast("dict[str, Any]", to_json_builtins(value))
 
 
 async def _send_session_update(connection: ACPConnection, session_id: str, update: ACPSessionUpdate) -> None:

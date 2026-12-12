@@ -74,7 +74,7 @@ class StructuredView:
         return _view
 
 
-class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
+class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     """Pre-compiled Django fastpath execution plan for a single view."""
 
     name: str

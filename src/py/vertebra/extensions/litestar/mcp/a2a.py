@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 __all__ = ["LitestarA2AMount"]
 
 
-class LitestarA2AMount(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class LitestarA2AMount(msgspec.Struct, frozen=True, kw_only=True):
     """Configure an upstream A2A mount using its protoc-generated AgentCard."""
 
     agent_card: AgentCard

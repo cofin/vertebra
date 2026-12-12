@@ -34,7 +34,7 @@ from vertebra.agent.core.schema import Tool, ToolArgumentError, ToolCall
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes, to_json_builtins
 from vertebra.utils.validation import FrozenDict
 
 if TYPE_CHECKING:
@@ -681,7 +681,7 @@ class GeminiLiveBridge:
 
     @staticmethod
     def _normalize_tool_output(output: Any) -> dict[str, Any]:
-        wire = decode_json(encode_json_bytes(output))
+        wire = to_json_builtins(output)
         if isinstance(wire, Mapping):
             return dict(wire)
         return {"result": wire}

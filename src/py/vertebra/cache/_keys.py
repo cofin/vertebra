@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import Any, cast
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
+from vertebra.utils.serializers import decode_msgpack, encode_msgpack_into
 
 __all__ = (
     "_capped_driver_keys",
@@ -44,6 +44,7 @@ _SHM_DIGEST_BYTES = 16
 _SHM_NS_DIGEST_BYTES = 12
 _SHM_KEY_SEP = b"~"
 _ENVELOPE_MAGIC = b"VTBSTORE\x01"
+_ENVELOPE_MAGIC_VIEW = memoryview(_ENVELOPE_MAGIC)
 _VALKEY_SCHEMES = frozenset({"valkey", "valkeys"})
 _REDIS_SCHEMES = frozenset({"redis", "rediss"})
 _OBJECT_SCHEMES = frozenset({"s3", "gs", "az", "r2", "oci", "file"})
@@ -253,18 +254,19 @@ def _is_redis_int_error(exc: Exception) -> bool:
 
 def _encode_envelope(value: bytes, deadline: float | None) -> bytes:
     """Encode an object-storage cache payload and optional deadline using centralized msgpack."""
-    return _ENVELOPE_MAGIC + encode_msgpack_bytes((deadline, value))
+    buf = bytearray(_ENVELOPE_MAGIC)
+    encode_msgpack_into((deadline, value), buf, len(_ENVELOPE_MAGIC))
+    return bytes(buf)
 
 
-def _decode_envelope(raw: bytes) -> tuple[float | None, bytes]:
+def _decode_envelope(raw: bytes | bytearray | memoryview) -> tuple[float | None, bytes]:
     """Decode an object-storage cache envelope into ``(deadline, payload)``."""
-    if not raw.startswith(_ENVELOPE_MAGIC):
-        msg = "Invalid cache object envelope magic or version"
-        raise ValueError(msg)
-    return cast(
-        "tuple[float | None, bytes]",
-        decode_msgpack(raw[len(_ENVELOPE_MAGIC) :], type=tuple[float | None, bytes]),
-    )
+    with memoryview(raw) as view:
+        magic_len = len(_ENVELOPE_MAGIC)
+        if len(view) < magic_len or view[:magic_len] != _ENVELOPE_MAGIC_VIEW:
+            msg = "Invalid cache object envelope magic or version"
+            raise ValueError(msg)
+        return decode_msgpack(view[magic_len:], type=tuple[float | None, bytes])
 
 
 def _capped_driver_keys(driver_key: str) -> tuple[str, str]:

@@ -21,6 +21,7 @@ from collections.abc import (
 from typing import Annotated, Any, Final, Literal, TypeVar, Union, get_args, get_origin
 
 import msgspec
+from msgspec.inspect import is_struct_type
 
 from vertebra.typing import Empty, VertebraError
 from vertebra.utils.module_loader import ensure_module
@@ -231,7 +232,7 @@ class DIContextClosedError(DIResolutionError):
     """Raised when an operation is attempted on a closed ``DIContext``."""
 
 
-class Dependency(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
+class Dependency(msgspec.Struct, frozen=True, cache_hash=True):
     """Explicit dependency injection marker attached via ``typing.Annotated``."""
 
     key: DependencyKey | None = None
@@ -289,7 +290,7 @@ class Dependency(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
         raise DIRegistrationError(msg)
 
 
-class InjectionParameter(msgspec.Struct, frozen=True, gc=False):
+class InjectionParameter(msgspec.Struct, frozen=True):
     """Public descriptor for a single dependency-injected parameter on an ``InjectionTarget``."""
 
     name: str
@@ -310,7 +311,7 @@ class InjectionParameter(msgspec.Struct, frozen=True, gc=False):
     """Whether an absent provider or seed may fall back cleanly."""
 
 
-class RequestParameter(msgspec.Struct, frozen=True, gc=False):
+class RequestParameter(msgspec.Struct, frozen=True):
     """Public descriptor for a single request parameter consumed by an ``InjectionTarget``."""
 
     name: str
@@ -329,7 +330,7 @@ class RequestParameter(msgspec.Struct, frozen=True, gc=False):
     """Whether the parameter must be present on incoming requests."""
 
 
-class InjectionTarget(msgspec.Struct, frozen=True, gc=False):
+class InjectionTarget(msgspec.Struct, frozen=True):
     """Public validation target representing a callable's dependency and request parameters."""
 
     name: str
@@ -437,7 +438,7 @@ class InjectionTarget(msgspec.Struct, frozen=True, gc=False):
         )
 
 
-class DependencyBinding(msgspec.Struct, frozen=True, gc=False):
+class DependencyBinding(msgspec.Struct, frozen=True):
     """Precomputed parameter descriptor produced by callable inspection.
 
     ``default`` holds a static default value shared by every call. ``default_factory`` is set instead when the
@@ -470,7 +471,7 @@ class DependencyBinding(msgspec.Struct, frozen=True, gc=False):
     """True for ``*args`` or ``**kwargs`` parameters."""
 
 
-class Provider(msgspec.Struct, frozen=True, gc=False):
+class Provider(msgspec.Struct, frozen=True):
     """Immutable dependency provider descriptor with scope, return type, and callable flags."""
 
     fn: Callable[..., Any] | None = None
@@ -752,7 +753,7 @@ def inspect_callable_bindings(
             has_typed_init = getattr(plugin, "has_typed_init", None)
             if callable(has_typed_init) and has_typed_init(fn):
                 sig, hints = plugin.get_typed_init(fn)
-                factory_map = _struct_factory_map(fn) if issubclass(fn, msgspec.Struct) else None
+                factory_map = _struct_factory_map(fn) if is_struct_type(fn) else None
                 return _bindings_from_signature(
                     sig,
                     hints,
@@ -761,7 +762,7 @@ def inspect_callable_bindings(
                     factory_map=factory_map,
                 )
 
-        if issubclass(fn, msgspec.Struct) and fn is not msgspec.Struct:
+        if is_struct_type(fn) and fn is not msgspec.Struct:
             return _bindings_from_struct(fn)
 
         if fn.__init__ is object.__init__:

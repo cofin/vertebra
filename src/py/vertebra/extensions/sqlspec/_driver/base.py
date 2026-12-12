@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from types import GenericAlias
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -41,6 +41,7 @@ from vertebra.extensions.sqlspec._driver.contexts import _DriverAsyncCursorConte
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, ensure_pyarrow, import_optional
 from vertebra.utils.serializers import TypeCodecRegistry
+from vertebra.utils.type_guards import is_typed_dict
 
 try:
     from sqlspec import SQLResult, StackResult, StatementStack
@@ -865,14 +866,16 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         """Optionally convert hydrated dict rows into a target `schema_type`."""
         if not rows or schema_type is None or schema_type is dict:
             return rows
+        if is_typed_dict(schema_type):
+            return cast("list[Any]", msgspec.convert(rows, type=GenericAlias(list, (schema_type,))))
         first = rows[0]
         if isinstance(first, schema_type):
             return rows
         plan = TypeCodecRegistry.compile(schema_type)
         if type(first) is dict or isinstance(first, dict):
-            cols = tuple(first.keys())
-            tuple_rows = [tuple(row.get(col) for col in cols) for row in rows]
-            return plan.hydrate_rows(tuple_rows, cols)
+            return plan.hydrate_rows(rows)
+        if isinstance(first, Mapping):
+            return plan.hydrate_rows(rows, tuple(first.keys()))
         return cast("list[Any]", msgspec.convert(rows, type=GenericAlias(list, (schema_type,))))
 
 

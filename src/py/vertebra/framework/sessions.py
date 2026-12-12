@@ -136,7 +136,7 @@ class Session(MutableMapping[str, Any]):
         self._session_id = session_id
 
 
-class ServerSideSessionConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ServerSideSessionConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Immutable configuration for HMAC-signed server-side HTTP sessions."""
 
     secret: str | bytes

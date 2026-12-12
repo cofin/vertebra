@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeAliasType,
 from uuid import UUID
 
 import msgspec
+from msgspec.inspect import is_struct_type
 
 from vertebra.framework.di._core import Dependency
 from vertebra.framework.params._markers import (
@@ -41,7 +42,7 @@ __all__ = (
 )
 
 
-class ParamDeclaration(msgspec.Struct, frozen=True, gc=False):
+class ParamDeclaration(msgspec.Struct, frozen=True):
     """Normalized request parameter or body declaration for one consumer parameter.
 
     ``default`` is a static value. ``default_factory`` is set instead when the consumer is a ``msgspec.Struct``
@@ -386,7 +387,7 @@ def _is_structured_body_type(annotation: Any) -> bool:
     """Return True when annotation is a structured payload type decoded from request body."""
     if inspect.isclass(annotation):
         return (
-            issubclass(annotation, msgspec.Struct)
+            is_struct_type(annotation)
             or dataclasses.is_dataclass(annotation)
             or hasattr(annotation, "__pydantic_validator__")
             or hasattr(annotation, "__attrs_attrs__")

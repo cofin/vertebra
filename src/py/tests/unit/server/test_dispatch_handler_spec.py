@@ -1,5 +1,7 @@
 """Tests for vertebra.server._handler_spec compilation, argument resolution, DI, and guards."""
 
+import gc
+import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Annotated, Any, cast
 
@@ -41,8 +43,46 @@ from vertebra.framework.params import (
     SkipValidation,
 )
 from vertebra.framework.security import Principal, SecurityContext, requires_role
-from vertebra.server._dispatch import partition_batch
-from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
+from vertebra.server._args import _ParamPlan
+from vertebra.server._asgi._queues import AsgiResponse
+from vertebra.server._asgi._websocket import WebSocketHandshakeResult
+from vertebra.server._dispatch import BatchDispatchPlan, partition_batch
+from vertebra.server._exception_policy import ExceptionDispatchContext, _PreparedExceptionDispatch
+from vertebra.server._fastpath_core import (
+    CompiledHandlerPlan,
+    CompiledRoute,
+    CompiledRouteBase,
+    QueryParamSpec,
+    serialize_fastpath_special_result,
+)
+from vertebra.server._guards import _GuardArg, _GuardPlan
+from vertebra.server._handler_spec import (
+    HandlerSpec,
+    _CompiledHandlerPlan,
+    _ResolvedHandlerContext,
+    compile_handler_spec,
+    compile_handler_table,
+)
+from vertebra.server._offload import (
+    AllowedHostsOffloadSpec,
+    CompressionOffloadSpec,
+    CorsOffloadSpec,
+    OffloadPlan,
+    OpenApiOffloadSpec,
+    ProxyHeadersOffloadSpec,
+    RequestLoggingOffloadSpec,
+)
+from vertebra.server._realtime import RealtimeRequest, _Entry
+from vertebra.server._responses import ResponseContentType, _AsyncErrorStub
+from vertebra.server._route_matcher import (
+    DiscoveryMatch,
+    MethodNotAllowedMatch,
+    NotFoundMatch,
+    _CatchAllEdge,
+    _RouteEntry,
+)
+from vertebra.server._routing import ExtractedRoute
+from vertebra.server._websocket_routes import WebSocketRouteMatch
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
 
 
@@ -888,3 +928,134 @@ def test_compile_path_extractor_untyped_reuses_path_params_and_falls_back(
     bad_req = _make_request(path="/wrong/prefix")
     with pytest.raises(NotFoundException):
         extractor(bad_req)
+
+
+class _CycleCarrier:
+    """Weakref-capable callable used to form reference cycles through compiled server structs."""
+
+    def __init__(self) -> None:
+        self.target: Any = None
+
+    def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
+        return self.target
+
+
+class _FastpathTupleStruct(msgspec.Struct, frozen=True):
+    """Struct exposing ``to_fastpath_tuple`` for fastpath special-result dispatch tests."""
+
+    payload: bytes
+
+    def to_fastpath_tuple(self) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+        return (201, [(b"content-type", b"text/plain")], self.payload)
+
+
+class _PlainStruct(msgspec.Struct, frozen=True):
+    """Plain struct without ``to_fastpath_tuple``."""
+
+    value: str
+
+
+@pytest.mark.parametrize(
+    ("struct_cls", "expected_gc"),
+    [
+        pytest.param(_ParamPlan, True, id="param_plan"),
+        pytest.param(AsgiResponse, True, id="asgi_response"),
+        pytest.param(WebSocketHandshakeResult, True, id="websocket_handshake_result"),
+        pytest.param(BatchDispatchPlan, True, id="batch_dispatch_plan"),
+        pytest.param(ExceptionDispatchContext, True, id="exception_dispatch_context"),
+        pytest.param(_PreparedExceptionDispatch, True, id="prepared_exception_dispatch"),
+        pytest.param(CompiledRouteBase, True, id="compiled_route_base"),
+        pytest.param(CompiledRoute, True, id="compiled_route"),
+        pytest.param(QueryParamSpec, True, id="query_param_spec"),
+        pytest.param(CompiledHandlerPlan, True, id="compiled_handler_plan"),
+        pytest.param(_GuardArg, True, id="guard_arg"),
+        pytest.param(_GuardPlan, True, id="guard_plan"),
+        pytest.param(HandlerSpec, True, id="handler_spec"),
+        pytest.param(_ResolvedHandlerContext, True, id="resolved_handler_context"),
+        pytest.param(_CompiledHandlerPlan, True, id="compiled_handler_plan_internal"),
+        pytest.param(OffloadPlan, True, id="offload_plan"),
+        pytest.param(RealtimeRequest, True, id="realtime_request"),
+        pytest.param(_Entry, True, id="realtime_entry"),
+        pytest.param(ResponseContentType, True, id="response_content_type"),
+        pytest.param(_RouteEntry, True, id="route_entry"),
+        pytest.param(_CatchAllEdge, True, id="catch_all_edge"),
+        pytest.param(ExtractedRoute, True, id="extracted_route"),
+        pytest.param(WebSocketRouteMatch, True, id="websocket_route_match"),
+        pytest.param(CompressionOffloadSpec, False, id="compression_offload_spec_acyclic"),
+        pytest.param(CorsOffloadSpec, False, id="cors_offload_spec_acyclic"),
+        pytest.param(OpenApiOffloadSpec, False, id="openapi_offload_spec_acyclic"),
+        pytest.param(ProxyHeadersOffloadSpec, False, id="proxy_headers_offload_spec_acyclic"),
+        pytest.param(AllowedHostsOffloadSpec, False, id="allowed_hosts_offload_spec_acyclic"),
+        pytest.param(RequestLoggingOffloadSpec, False, id="request_logging_offload_spec_acyclic"),
+        pytest.param(_AsyncErrorStub, False, id="async_error_stub_acyclic"),
+        pytest.param(DiscoveryMatch, False, id="discovery_match_acyclic"),
+        pytest.param(MethodNotAllowedMatch, False, id="method_not_allowed_match_acyclic"),
+        pytest.param(NotFoundMatch, False, id="not_found_match_acyclic"),
+    ],
+)
+def test_server_struct_gc_configuration(struct_cls: type[msgspec.Struct], expected_gc: bool) -> None:
+    """Cyclic-capable server structs enable cyclic GC while verified acyclic structs keep gc=False."""
+    assert struct_cls.__struct_config__.gc is expected_gc
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        pytest.param(
+            lambda carrier: CompiledHandlerPlan(
+                fn=carrier,
+                is_async=False,
+                status_code=200,
+                media_type="application/json",
+                path_param_names=(),
+                query_params=(),
+                body_param=None,
+                body_type=Any,
+                json_headers=(),
+                text_headers=(),
+                raw_bytes_headers=(),
+            ),
+            id="compiled_handler_plan_cycle",
+        ),
+        pytest.param(
+            lambda carrier: HandlerSpec(
+                has_params=False,
+                is_async=False,
+                param_names=(),
+                invoker=carrier,
+            ),
+            id="handler_spec_cycle",
+        ),
+    ],
+)
+def test_server_struct_reference_cycle_is_collected(factory: Callable[[_CycleCarrier], Any]) -> None:
+    """Reference cycles passing through CompiledHandlerPlan or HandlerSpec are collected by gc.collect()."""
+    carrier = _CycleCarrier()
+    holder = factory(carrier)
+    carrier.target = holder
+    ref = weakref.ref(carrier)
+    del holder
+    del carrier
+    gc.collect()
+    assert ref() is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(
+            _FastpathTupleStruct(payload=b"ok"),
+            (201, [(b"content-type", b"text/plain")], b"ok"),
+            id="struct_with_fastpath_tuple",
+        ),
+        pytest.param(_PlainStruct(value="plain"), None, id="plain_struct"),
+        pytest.param({"value": "plain"}, None, id="dict_non_struct"),
+        pytest.param(None, None, id="none"),
+    ],
+)
+def test_serialize_fastpath_special_result_uses_is_struct(
+    value: Any,
+    expected: tuple[int, list[tuple[bytes, bytes]], bytes] | None,
+) -> None:
+    """serialize_fastpath_special_result identifies fastpath structs via msgspec.inspect.is_struct."""
+    assert serialize_fastpath_special_result(value) == expected

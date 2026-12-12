@@ -6,7 +6,7 @@ import datetime as dt
 import decimal
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, Self, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast, overload
 
 import msgspec
 
@@ -186,6 +186,7 @@ def msgspec_model_serializer(
     mapper = sa_inspect(value.__class__, raiseerr=False)
 
     if mapper is not None:
+        encode_value = _encode_column_value if format == "json" else _encode_msgpack_column_value
         data: dict[str, object] = {
             _MODEL_KEY: value.__class__.__name__,
             _TABLE_KEY: getattr(value.__class__, "__tablename__", value.__class__.__name__),
@@ -193,14 +194,14 @@ def msgspec_model_serializer(
         for column in mapper.columns:
             if getattr(column, "_insert_sentinel", False):
                 continue
-            data[column.key] = _encode_column_value(getattr(value, column.key))
+            data[column.key] = encode_value(getattr(value, column.key))
         payload: object = data
     else:
         payload = value
 
     if format == "json":
-        return bytes(encode_json_bytes(payload))
-    return bytes(encode_msgpack_bytes(payload))
+        return encode_json_bytes(payload)
+    return encode_msgpack_bytes(payload)
 
 
 def msgspec_model_deserializer[T](
@@ -210,19 +211,27 @@ def msgspec_model_deserializer[T](
     format: Literal["msgpack", "json"] = "msgpack",
 ) -> T | object:
     """Deserialize MessagePack or JSON bytes into a detached SQLAlchemy model, schema, or raw value."""
-    raw_obj: object = decode_json(data) if format == "json" else decode_msgpack(data)
+    is_json = format == "json"
+    raw_obj: object = decode_json(data) if is_json else decode_msgpack(data, ext_hook=_decode_msgpack_ext)
 
     if schema_type is None:
         if isinstance(raw_obj, dict):
             raw_dict = cast("dict[object, object]", raw_obj)
-            return {str(k): _decode_column_value(v) for k, v in raw_dict.items() if k not in (_MODEL_KEY, _TABLE_KEY)}
+            if is_json:
+                return {
+                    str(k): _decode_column_value(v) for k, v in raw_dict.items() if k not in (_MODEL_KEY, _TABLE_KEY)
+                }
+            return {str(k): v for k, v in raw_dict.items() if k not in (_MODEL_KEY, _TABLE_KEY)}
         return raw_obj
 
     if not isinstance(raw_obj, dict):
         return msgspec.convert(raw_obj, type=schema_type)
 
     raw_mapping = cast("dict[object, object]", raw_obj)
-    parsed: dict[str, object] = {str(k): _decode_column_value(v) for k, v in raw_mapping.items()}
+    if is_json:
+        parsed: dict[str, object] = {str(k): _decode_column_value(v) for k, v in raw_mapping.items()}
+    else:
+        parsed = {str(k): v for k, v in raw_mapping.items()}
     serialized_model = parsed.pop(_MODEL_KEY, None)
     parsed.pop(_TABLE_KEY, None)
 
@@ -558,6 +567,11 @@ def create_cache_config(
 
 _MODEL_KEY = "__aa_model__"
 _TABLE_KEY = "__aa_table__"
+_EXT_UUID: Final[int] = 1
+_EXT_DATETIME: Final[int] = 2
+_EXT_DATE: Final[int] = 3
+_EXT_TIME: Final[int] = 4
+_EXT_DECIMAL: Final[int] = 5
 
 
 def _normalize_ttl(expiration_time: int | None) -> float | None:
@@ -565,6 +579,37 @@ def _normalize_ttl(expiration_time: int | None) -> float | None:
     if expiration_time is None or expiration_time <= 0:
         return None
     return float(expiration_time)
+
+
+def _encode_msgpack_column_value(value: object) -> object:
+    """Convert non-primitive column values into compact MessagePack ``Ext`` payloads."""
+    if isinstance(value, uuid.UUID):
+        return msgspec.msgpack.Ext(_EXT_UUID, value.bytes)
+    if isinstance(value, dt.datetime):
+        return msgspec.msgpack.Ext(_EXT_DATETIME, value.isoformat().encode("ascii"))
+    if isinstance(value, dt.date):
+        return msgspec.msgpack.Ext(_EXT_DATE, value.isoformat().encode("ascii"))
+    if isinstance(value, dt.time):
+        return msgspec.msgpack.Ext(_EXT_TIME, value.isoformat().encode("ascii"))
+    if isinstance(value, decimal.Decimal):
+        return msgspec.msgpack.Ext(_EXT_DECIMAL, str(value).encode("ascii"))
+    return value
+
+
+def _decode_msgpack_ext(code: int, data: memoryview) -> object:
+    """Restore compact MessagePack ``Ext`` payloads back to Python domain types."""
+    if code == _EXT_UUID:
+        return uuid.UUID(bytes=bytes(data))
+    if code == _EXT_DATETIME:
+        return dt.datetime.fromisoformat(bytes(data).decode("ascii"))
+    if code == _EXT_DATE:
+        return dt.date.fromisoformat(bytes(data).decode("ascii"))
+    if code == _EXT_TIME:
+        return dt.time.fromisoformat(bytes(data).decode("ascii"))
+    if code == _EXT_DECIMAL:
+        return decimal.Decimal(bytes(data).decode("ascii"))
+    msg = f"Unsupported MessagePack extension code: {code}"
+    raise NotImplementedError(msg)
 
 
 def _encode_column_value(value: object) -> object:

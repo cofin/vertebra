@@ -39,7 +39,7 @@ __all__ = (
 )
 
 
-class HttpResponseData(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class HttpResponseData(msgspec.Struct, frozen=True, kw_only=True):
     """Raw HTTP response data returned by HttpTransportClient."""
 
     status_code: int

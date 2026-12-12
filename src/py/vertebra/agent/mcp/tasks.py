@@ -803,7 +803,7 @@ _SLOT_BITS = 32
 type _TransitionRule = Callable[[TaskRecord], dict[str, Any] | None]
 
 
-class _StoredTask(msgspec.Struct, frozen=True, gc=False):
+class _StoredTask(msgspec.Struct, frozen=True):
     """Cache value of one task: the record and its creation time in milliseconds."""
 
     task: TaskRecord

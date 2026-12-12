@@ -28,6 +28,7 @@ from vertebra.framework.params import (
     FromQuery,
     HeaderParameter,
     JSONBody,
+    KwargDefinition,
     LayerParameters,
     MsgPackBody,
     ParamConflictError,
@@ -1136,3 +1137,31 @@ def test_compile_positional_extractor_returns_none_when_ineligible(case: str) ->
     else:
         compiled = compile_request_params([q_decl])
         assert compiled.compile_positional_extractor((("query", "absent"),)) is None
+
+
+@pytest.mark.parametrize(
+    "struct_cls",
+    [
+        ParamDeclaration,
+        KwargDefinition,
+        ParameterKwarg,
+        QueryParameter,
+        HeaderParameter,
+        CookieParameter,
+        PathParameter,
+        BodyKwarg,
+    ],
+    ids=lambda cls: cls.__name__,
+)
+def test_param_marker_and_declaration_structs_enable_gc(struct_cls: type[msgspec.Struct]) -> None:
+    """Parameter declarations and marker descriptors enable GC tracking."""
+    assert struct_cls.__struct_config__.gc is True
+
+
+def test_compiled_request_params_struct_enables_gc() -> None:
+    """Dynamically defined RequestParamsStruct enables GC tracking."""
+    decl = extract_param_declaration("limit", FromQuery[int])
+    assert decl is not None
+    compiled = compile_request_params([decl])
+    assert compiled.validation_struct is not None
+    assert compiled.validation_struct.__struct_config__.gc is True

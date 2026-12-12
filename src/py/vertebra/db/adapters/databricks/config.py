@@ -24,7 +24,7 @@ __all__ = (
 )
 
 
-class DatabricksConfig(BaseDatabaseConfig, frozen=True, gc=False):
+class DatabricksConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for ``SyncDatabricksDriver`` and ``AsyncDatabricksDriver``."""
 
     dialect: ClassVar[str] = "databricks"

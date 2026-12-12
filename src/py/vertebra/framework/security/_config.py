@@ -107,7 +107,7 @@ class CsrfConfig(msgspec.Struct, frozen=True, kw_only=True):
         )
 
 
-class RateLimitConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class RateLimitConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Rate limit configuration supporting process-local Rust token buckets and shared async stores.
 
     When ``store`` is ``None``, requests are checked synchronously against a process-local

@@ -77,7 +77,7 @@ _UNKNOWN_PROVIDER: Final = object()
 _RPC_NAMES: dict[str, dict[str, tuple[str, dict[str, str]]]] = {"a2a": {}, "acp": {}, "mcp": {}}
 
 
-class AgentAuditEvent(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class AgentAuditEvent(msgspec.Struct, frozen=True, kw_only=True):
     """Structured audit event emitted to LogSink for every completed span."""
 
     event_type: str

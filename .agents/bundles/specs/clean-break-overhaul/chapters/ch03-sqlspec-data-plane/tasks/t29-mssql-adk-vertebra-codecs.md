@@ -1,0 +1,60 @@
+---
+type: Task
+id: "ch03:t29"
+chapter_id: ch03-sqlspec-data-plane
+title: "Superseded: MSSQL ADK codecs consolidated into ch03:t27"
+description: "Deferred placeholder superseded by consolidated task ch03:t27 (t27-mysql-mssql-spanner-adk-vertebra-codecs.md), which covers MySQL, MSSQL, and Spanner ADK codec swaps in one pass."
+worksheet_format: compact
+status: stable
+state: deferred
+priority: P2
+verification_strategy: regression_tdd
+depends_on: []
+read_set: []
+files: []
+tests: []
+estimated_loc: 0
+plan_revision: 3
+plan_commit: ac9f8e6
+state_revision: 1
+claimed_by: null
+claimed_at: null
+commit: null
+sources:
+  - id: mssql-adk-common
+    resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/adk/_common.py"
+    title: "MSSQL ADK shared serialization helpers"
+tags:
+  - sqlspec
+  - adk
+  - deferred
+---
+
+# Task ch03:t29: Superseded by `ch03:t27`
+
+## Objective & Scope Boundary
+
+Deferred during plan revision 2. MSSQL ADK codec swaps (`_common.py`, `artifact.py`, `memory.py`, `session.py`) are consolidated into `ch03:t27` (`tasks/t27-mysql-mssql-spanner-adk-vertebra-codecs.md`)[^mssql-adk-common].
+
+## Bounded Read Manifest
+
+- None (consolidated into `ch03:t27`).
+
+## Contracts & Edge Cases
+
+- No execution required; all MSSQL ADK codec work executes in `ch03:t27`.
+
+## Test Matrix
+
+- Covered by `ch03:t27`.
+
+## Verification
+
+```bash
+# Deferred: verified by ch03:t27 and ch03:t32
+true
+```
+
+## Acceptance Criteria
+
+- [ ] Superseded by `ch03:t27`.

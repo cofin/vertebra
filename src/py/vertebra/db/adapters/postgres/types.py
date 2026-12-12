@@ -66,7 +66,7 @@ class PostgresColumn(msgspec.Struct, frozen=True, gc=False):
         _validate_int(self.attribute_number, "attribute_number", _I16_MIN, _I16_MAX)
 
 
-class PostgresQueryResult(msgspec.Struct, frozen=True, gc=False):
+class PostgresQueryResult(msgspec.Struct, frozen=True):
     """Owned PostgreSQL single-statement or simple-query result payload."""
 
     columns: tuple[PostgresColumn, ...]
@@ -146,7 +146,7 @@ class PgInterval(msgspec.Struct, frozen=True, gc=False):
         _validate_int(self.microseconds, "microseconds", _I64_MIN, _I64_MAX)
 
 
-class PgArray(msgspec.Struct, frozen=True, gc=False):
+class PgArray(msgspec.Struct, frozen=True):
     """Lossless PostgreSQL multidimensional array with explicit lower bounds and element OID."""
 
     values: tuple[PostgresValue, ...]
@@ -190,7 +190,7 @@ class PgArray(msgspec.Struct, frozen=True, gc=False):
             _reject_nested_parameter(item)
 
 
-class PgComposite(msgspec.Struct, frozen=True, gc=False):
+class PgComposite(msgspec.Struct, frozen=True):
     """Lossless PostgreSQL composite or record value with ordered field names and OIDs."""
 
     type_oid: int
@@ -317,7 +317,7 @@ class PgTemporal(msgspec.Struct, frozen=True, gc=False):
                 raise ValueError(msg)
 
 
-class PgJSON(msgspec.Struct, frozen=True, gc=False):
+class PgJSON(msgspec.Struct, frozen=True):
     """Explicit PostgreSQL JSON/JSONB wrapper distinguishing JSON null from SQL NULL."""
 
     value: PostgresJsonValue
@@ -419,7 +419,7 @@ class PgVector(msgspec.Struct, frozen=True, gc=False):
             msgspec.structs.force_setattr(self, "values", tuple(float(x) for x in self.values))
 
 
-class PgParameter(msgspec.Struct, frozen=True, gc=False):
+class PgParameter(msgspec.Struct, frozen=True):
     """Explicit outer query parameter binding value with target PostgreSQL type OID."""
 
     value: PostgresValue
@@ -452,7 +452,7 @@ class PostgresErrorInfo(msgspec.Struct, frozen=True, gc=False):
         _validate_diagnostics(self.diagnostics)
 
 
-class PostgresPipelineOperation(msgspec.Struct, frozen=True, gc=False):
+class PostgresPipelineOperation(msgspec.Struct, frozen=True):
     """Single extended-query operation inside a single-Sync PostgreSQL pipeline batch."""
 
     sql: str
@@ -484,7 +484,7 @@ class PostgresPipelineOperation(msgspec.Struct, frozen=True, gc=False):
                     raise ValueError(msg)
 
 
-class PostgresPipelineOutcome(msgspec.Struct, frozen=True, gc=False):
+class PostgresPipelineOutcome(msgspec.Struct, frozen=True):
     """Ordered per-operation outcome from a single-Sync PostgreSQL pipeline batch."""
 
     index: int

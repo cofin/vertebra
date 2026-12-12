@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 __all__ = ("VertebraConfig",)
 
 
-class VertebraConfig(msgspec.Struct, frozen=True, gc=False):
+class VertebraConfig(msgspec.Struct, frozen=True):
     """Configuration for the Vertebra Django extension."""
 
     root_urlconf: str | None = None

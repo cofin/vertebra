@@ -439,7 +439,6 @@ def compile_request_params(
             "RequestParamsStruct",
             struct_fields,
             kw_only=True,
-            gc=False,
         )
 
     return RequestParams(

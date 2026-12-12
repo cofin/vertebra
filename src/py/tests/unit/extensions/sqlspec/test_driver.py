@@ -8,9 +8,13 @@ import importlib
 import subprocess
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, assert_type, cast
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict, assert_type, cast
 
+import msgspec
+import pydantic
 import pytest
 from sqlspec.core import SQL, ParameterStyle, ParameterStyleConfig, StatementConfig
 from sqlspec.driver import (
@@ -2001,3 +2005,122 @@ async def test_base_drivers_resolve_direct_statement_config_and_folded_helpers(
     assert BaseSyncDriver._arrow_call_options(_with_batch, 64) == {"batch_size": 64}
     assert BaseSyncDriver._arrow_call_options(_without_batch, 64) == {}
     assert BaseSyncDriver._arrow_call_options(_with_batch, None) == {}
+
+
+class _HydratedStruct(msgspec.Struct, frozen=True, gc=False):
+    """Frozen msgspec Struct with optional default field for driver hydration tests."""
+
+    id: int
+    name: str
+    tag: str = "default"
+
+
+class _HydratedPydanticModel(pydantic.BaseModel):
+    """Pydantic model for driver hydration tests."""
+
+    id: int
+    name: str
+    tag: str = "default"
+
+
+@dataclass(frozen=True)
+class _HydratedDataclass:
+    """Dataclass for driver hydration tests."""
+
+    id: int
+    name: str
+    tag: str = "default"
+
+
+class _HydratedTypedDict(TypedDict, total=False):
+    """TypedDict for driver hydration tests."""
+
+    id: int
+    name: str
+    tag: str
+
+
+@pytest.mark.parametrize(
+    ("schema_type", "rows", "expected"),
+    [
+        (
+            _HydratedStruct,
+            [{"name": "alpha", "id": 1, "tag": "t1"}, {"id": 2, "name": "beta"}],
+            [
+                _HydratedStruct(id=1, name="alpha", tag="t1"),
+                _HydratedStruct(id=2, name="beta", tag="default"),
+            ],
+        ),
+        (
+            _HydratedStruct,
+            [{"id": 1, "name": "alpha"}, {"tag": "t2", "name": "beta", "id": 2}],
+            [
+                _HydratedStruct(id=1, name="alpha", tag="default"),
+                _HydratedStruct(id=2, name="beta", tag="t2"),
+            ],
+        ),
+        (
+            _HydratedPydanticModel,
+            [{"name": "alpha", "id": 1, "tag": "t1"}, {"id": 2, "name": "beta"}],
+            [
+                _HydratedPydanticModel(id=1, name="alpha", tag="t1"),
+                _HydratedPydanticModel(id=2, name="beta", tag="default"),
+            ],
+        ),
+        (
+            _HydratedDataclass,
+            [{"name": "alpha", "id": 1, "tag": "t1"}, {"id": 2, "name": "beta"}],
+            [
+                _HydratedDataclass(id=1, name="alpha", tag="t1"),
+                _HydratedDataclass(id=2, name="beta", tag="default"),
+            ],
+        ),
+        (
+            _HydratedTypedDict,
+            [{"id": 1, "name": "alpha", "tag": "t1"}, {"id": 2, "name": "beta"}],
+            [
+                {"id": 1, "name": "alpha", "tag": "t1"},
+                {"id": 2, "name": "beta"},
+            ],
+        ),
+        (
+            _HydratedStruct,
+            [
+                MappingProxyType({"id": 1, "name": "alpha", "tag": "t1"}),
+                MappingProxyType({"id": 2, "name": "beta", "tag": "t2"}),
+            ],
+            [
+                _HydratedStruct(id=1, name="alpha", tag="t1"),
+                _HydratedStruct(id=2, name="beta", tag="t2"),
+            ],
+        ),
+    ],
+    ids=[
+        "struct-permuted-and-default",
+        "struct-heterogeneous-omitted-first",
+        "pydantic-model-with-default",
+        "dataclass-with-default",
+        "typed-dict-msgspec-convert",
+        "non-dict-mapping-proxy",
+    ],
+)
+def test_hydrate_rows_schema_direct_vectorcall_and_typed_dict(
+    schema_type: type[Any],
+    rows: list[Any],
+    expected: list[Any],
+) -> None:
+    """BaseSyncDriver._hydrate_rows_schema hydrates dicts, mappings, and TypedDict without tuple rebuilds."""
+    result = BaseSyncDriver._hydrate_rows_schema(rows, schema_type)
+    assert result == expected
+    if schema_type is not _HydratedTypedDict:
+        assert all(isinstance(item, schema_type) for item in result)
+
+
+def test_hydrate_rows_schema_passthrough_and_already_hydrated() -> None:
+    """BaseSyncDriver._hydrate_rows_schema short-circuits empty, dict, None, and pre-hydrated rows."""
+    assert BaseSyncDriver._hydrate_rows_schema([], _HydratedStruct) == []
+    raw = [{"id": 1, "name": "alpha"}]
+    assert BaseSyncDriver._hydrate_rows_schema(raw, None) is raw
+    assert BaseSyncDriver._hydrate_rows_schema(raw, dict) is raw
+    hydrated = [_HydratedStruct(id=1, name="alpha")]
+    assert BaseSyncDriver._hydrate_rows_schema(hydrated, _HydratedStruct) is hydrated
