@@ -7,6 +7,8 @@ description: "Merged into ch06:t40 (240 combined LOC) so vertebra-http/src/confi
 worksheet_format: compact
 status: stable
 state: deferred
+deferred_by: user
+deferred_reason: "Consolidated into sibling task during plan review"
 priority: low
 verification_strategy: static_validation
 depends_on: []

@@ -17,7 +17,7 @@ parent_prd: null
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 8a0d5302
 created_at: "2026-12-12T16:56:02Z"
 tags:
   - serializers
@@ -234,32 +234,32 @@ Core feature and bridge tasks (`t01`–`t20`) each own `1` to `3` production fil
 
 ### Task Checklist
 
-- [x] ch02:t01 — Bump `msgspec>=0.23.0`, adopt `is_struct`/`is_struct_type` in `type_guards.py` & cache NumPy handles (tasks/t01-msgspec-floor-guards-numpy.md)
-- [x] ch02:t02 — Flip `BaseStruct`/`FrozenBaseStruct` to `gc=True` & lock `_typing.py` and `TypeDispatcher` caches (tasks/t02-typing-gc-default-and-core-locks.md)
-- [x] ch02:t03 — Adopt `TypeForm`, `TypedDict` `msgspec.convert`, and lock `_MSGSPEC_FIELD_CACHE` in `utils/schema.py` (tasks/t03-schema-typeddict-typeform-and-lock.md)
-- [x] ch02:t04 — Unify thread-local encoder pool & upgrade `_json.py` (`decimal_format`, `Buffer | str`, `encode_lines`/`decode_lines`, `to_json_builtins`) (tasks/t04-thread-local-encoder-pool-and-json-codecs.md)
-- [x] ch02:t05 — Wire `_msgpack.py` (`ext_hook`, unified pool) & `_zero_copy.py` (O(1) export probe, bounded `TypeCodecRegistry._cache`, `memoryview` Pydantic fix) (tasks/t05-msgpack-pool-ext-and-zero-copy-arena.md)
-- [x] ch02:t06 — Adopt `msgspec.Raw` in `agent/core/jsonrpc.py` & normalize dataclass queue keys in `queues/_identity.py` (tasks/t06-jsonrpc-raw-and-queue-dataclass-keys.md)
-- [x] ch02:t07 — Eliminate envelope buffer copies in `cache/_keys.py`, `extensions/broker/dbrpc.py`, and `wasm/__init__.py` (tasks/t07-envelope-buffer-copy-reduction.md)
-- [x] ch02:t08 — Rebuild `msgspec_bridge.rs` with L1/L2/LRU caches, `TypeDispatchEntry`, frozen `CachedCallableBox`, `KeyError` check, `kw_len > 32` & `PyList` critical sections (tasks/t08-msgspec-bridge-l1-l2-lru-and-safety.md)
-- [x] ch02:t09 — Add `ColumnPermutationPlan` positional vectorcall, cached `__pydantic_validator__`, zero-copy `decode_pydantic_from_buffer` & `decode_with` helpers in `msgspec_bridge.rs` (tasks/t09-msgspec-bridge-permutation-pydantic-decode-with.md)
-- [x] ch02:t10 — Expose `Request.decode_with` & `WsgiInput.decode_with` and update `_vertebra.pyi` stubs (tasks/t10-request-wsgi-decode-with-and-stubs.md)
-- [x] ch02:t11 — Remove per-row tuple rebuilds in `sqlspec/_driver/base.py` and `django/orm.py` (tasks/t11-sqlspec-django-no-tuple-rebuilds.md)
-- [x] ch02:t12 — Cache compiled `body_decoder` on FastAPI `CompiledRoute` via `request.decode_with` (tasks/t12-fastapi-compiled-route-decoder.md)
-- [x] ch02:t13 — Adopt `msgspec.msgpack.Ext` in `extensions/alchemy/cache.py` (tasks/t13-alchemy-cache-msgpack-ext.md)
-- [x] ch02:t14 — Batch OpenAPI `schema_components` resolution in `framework/openapi.py` (tasks/t14-openapi-batch-schema-components.md)
-- [x] ch02:t15 — Switch queue backends (`_sql.py`, `_resp.py`, `service.py`) to single-pass typed `decode_json` (tasks/t15-queues-single-pass-typed-decode.md)
-- [x] ch02:t16 — Replace A2A encode-decode roundtrips with `to_json_builtins` and typed `decode_json` (tasks/t16-a2a-to-builtins-and-typed-decode.md)
-- [x] ch02:t17 — Replace ACP client, service, and proxy encode-decode roundtrips with `to_json_builtins` (tasks/t17-acp-to-builtins.md)
-- [x] ch02:t18 — Replace confirmation, workflow, and Gemini Live encode-decode roundtrips with `to_json_builtins` (tasks/t18-agent-workflow-confirmation-gemini-to-builtins.md)
-- [x] ch02:t19 — Replace CLI ACP roundtrip with `to_json_builtins` & adopt `decode_json_lines` in `testing/fixtures.py` (tasks/t19-cli-acp-to-builtins-and-fixture-decode-lines.md)
-- [x] ch02:t20 — Lock remaining shared module caches (`sqlspec/_driver/config.py`, `django/db/backends/__init__.py`, `framework/vite.py`) (tasks/t20-lock-remaining-module-caches.md)
-- [x] ch02:t21 — Audit explicit `gc=False` structs & `is_struct` checks across `vertebra.server` (tasks/t21-gc-audit-server.md)
-- [x] ch02:t22 — Audit explicit `gc=False` structs & `is_struct` checks across `vertebra.framework` (tasks/t22-gc-audit-framework.md)
-- [x] ch02:t23 — Audit explicit `gc=False` structs & `is_struct` checks across `vertebra.db` (tasks/t23-gc-audit-db.md)
-- [x] ch02:t24 — Audit explicit `gc=False` structs & `is_struct` checks across `vertebra.extensions` (tasks/t24-gc-audit-extensions.md)
-- [x] ch02:t25 — Audit explicit `gc=False` structs & `is_struct` checks across `vertebra.agent` (tasks/t25-gc-audit-agent.md)
-- [x] ch02:t26 — Audit explicit `gc=False` structs across `build`/`cli`/`storage`/`telemetry`/`testing` & add repo-wide AST GC regression test (tasks/t26-gc-audit-build-cli-storage-telemetry-and-guard.md)
+- [x] [8a0d530] ch02:t01 — Bump `msgspec>=0.23.0`, adopt `is_struct`/`is_struct_type` in `type_guards.py` & cache NumPy handles (tasks/t01-msgspec-floor-guards-numpy.md)
+- [x] [8a0d530] ch02:t02 — Flip `BaseStruct`/`FrozenBaseStruct` to `gc=True` & lock `_typing.py` and `TypeDispatcher` caches (tasks/t02-typing-gc-default-and-core-locks.md)
+- [x] [8a0d530] ch02:t03 — Adopt `TypeForm`, `TypedDict` `msgspec.convert`, and lock `_MSGSPEC_FIELD_CACHE` in `utils/schema.py` (tasks/t03-schema-typeddict-typeform-and-lock.md)
+- [x] [8a0d530] ch02:t04 — Unify thread-local encoder pool & upgrade `_json.py` (`decimal_format`, `Buffer | str`, `encode_lines`/`decode_lines`, `to_json_builtins`) (tasks/t04-thread-local-encoder-pool-and-json-codecs.md)
+- [x] [8a0d530] ch02:t05 — Wire `_msgpack.py` (`ext_hook`, unified pool) & `_zero_copy.py` (O(1) export probe, bounded `TypeCodecRegistry._cache`, `memoryview` Pydantic fix) (tasks/t05-msgpack-pool-ext-and-zero-copy-arena.md)
+- [x] [8a0d530] ch02:t06 — Adopt `msgspec.Raw` in `agent/core/jsonrpc.py` & normalize dataclass queue keys in `queues/_identity.py` (tasks/t06-jsonrpc-raw-and-queue-dataclass-keys.md)
+- [x] [8a0d530] ch02:t07 — Eliminate envelope buffer copies in `cache/_keys.py`, `extensions/broker/dbrpc.py`, and `wasm/__init__.py` (tasks/t07-envelope-buffer-copy-reduction.md)
+- [x] [8a0d530] ch02:t08 — Rebuild `msgspec_bridge.rs` with L1/L2/LRU caches, `TypeDispatchEntry`, frozen `CachedCallableBox`, `KeyError` check, `kw_len > 32` & `PyList` critical sections (tasks/t08-msgspec-bridge-l1-l2-lru-and-safety.md)
+- [x] [8a0d530] ch02:t09 — Add `ColumnPermutationPlan` positional vectorcall, cached `__pydantic_validator__`, zero-copy `decode_pydantic_from_buffer` & `decode_with` helpers in `msgspec_bridge.rs` (tasks/t09-msgspec-bridge-permutation-pydantic-decode-with.md)
+- [x] [8a0d530] ch02:t10 — Expose `Request.decode_with` & `WsgiInput.decode_with` and update `_vertebra.pyi` stubs (tasks/t10-request-wsgi-decode-with-and-stubs.md)
+- [x] [8a0d530] ch02:t11 — Remove per-row tuple rebuilds in `sqlspec/_driver/base.py` and `django/orm.py` (tasks/t11-sqlspec-django-no-tuple-rebuilds.md)
+- [x] [8a0d530] ch02:t12 — Cache compiled `body_decoder` on FastAPI `CompiledRoute` via `request.decode_with` (tasks/t12-fastapi-compiled-route-decoder.md)
+- [x] [8a0d530] ch02:t13 — Adopt `msgspec.msgpack.Ext` in `extensions/alchemy/cache.py` (tasks/t13-alchemy-cache-msgpack-ext.md)
+- [x] [8a0d530] ch02:t14 — Batch OpenAPI `schema_components` resolution in `framework/openapi.py` (tasks/t14-openapi-batch-schema-components.md)
+- [x] [8a0d530] ch02:t15 — Switch queue backends (`_sql.py`, `_resp.py`, `service.py`) to single-pass typed `decode_json` (tasks/t15-queues-single-pass-typed-decode.md)
+- [x] [8a0d530] ch02:t16 — Replace A2A encode-decode roundtrips with `to_json_builtins` and typed `decode_json` (tasks/t16-a2a-to-builtins-and-typed-decode.md)
+- [x] [8a0d530] ch02:t17 — Replace ACP client, service, and proxy encode-decode roundtrips with `to_json_builtins` (tasks/t17-acp-to-builtins.md)
+- [x] [8a0d530] ch02:t18 — Replace confirmation, workflow, and Gemini Live encode-decode roundtrips with `to_json_builtins` (tasks/t18-agent-workflow-confirmation-gemini-to-builtins.md)
+- [x] [8a0d530] ch02:t19 — Replace CLI ACP roundtrip with `to_json_builtins` & adopt `decode_json_lines` in `testing/fixtures.py` (tasks/t19-cli-acp-to-builtins-and-fixture-decode-lines.md)
+- [x] [8a0d530] ch02:t20 — Lock remaining shared module caches (`sqlspec/_driver/config.py`, `django/db/backends/__init__.py`, `framework/vite.py`) (tasks/t20-lock-remaining-module-caches.md)
+- [x] [8a0d530] ch02:t21 — Audit explicit `gc=False` structs & `is_struct` checks across `vertebra.server` (tasks/t21-gc-audit-server.md)
+- [x] [8a0d530] ch02:t22 — Audit explicit `gc=False` structs & `is_struct` checks across `vertebra.framework` (tasks/t22-gc-audit-framework.md)
+- [x] [8a0d530] ch02:t23 — Audit explicit `gc=False` structs & `is_struct` checks across `vertebra.db` (tasks/t23-gc-audit-db.md)
+- [x] [8a0d530] ch02:t24 — Audit explicit `gc=False` structs & `is_struct` checks across `vertebra.extensions` (tasks/t24-gc-audit-extensions.md)
+- [x] [8a0d530] ch02:t25 — Audit explicit `gc=False` structs & `is_struct` checks across `vertebra.agent` (tasks/t25-gc-audit-agent.md)
+- [x] [8a0d530] ch02:t26 — Audit explicit `gc=False` structs across `build`/`cli`/`storage`/`telemetry`/`testing` & add repo-wide AST GC regression test (tasks/t26-gc-audit-build-cli-storage-telemetry-and-guard.md)
 
 ### Execution Order
 

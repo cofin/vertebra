@@ -7,6 +7,8 @@ description: "Merged into ch06:t48 (255 combined LOC) so vertebra-core/src/broke
 worksheet_format: compact
 status: stable
 state: deferred
+deferred_by: user
+deferred_reason: "Consolidated into sibling task during plan review"
 priority: low
 verification_strategy: static_validation
 depends_on: []

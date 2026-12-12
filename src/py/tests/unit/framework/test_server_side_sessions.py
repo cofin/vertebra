@@ -216,10 +216,14 @@ def test_session_mutable_mapping_and_state_flags() -> None:
 
     session.clear()
     assert len(session) == 0
-    assert (session.modified, session.cleared, session.rotated) == (True, True, False)
+    assert (session.modified, session.cleared, session.rotated) == (True, True, True)
 
     session["fresh"] = True
-    assert (session.modified, session.cleared, session.rotated) == (True, False, False)
+    assert (session.modified, session.cleared, session.rotated) == (True, False, True)
+
+    anonymous = Session({"tmp": 1})
+    anonymous.clear()
+    assert (anonymous.modified, anonymous.cleared, anonymous.rotated) == (True, True, False)
 
     session.rotate_id()
     assert (session.modified, session.cleared, session.rotated) == (True, False, True)
@@ -455,6 +459,48 @@ def test_emptying_existing_session_deletes_store_key_and_expires_cookie() -> Non
         assert "Max-Age=0" in expired_headers[0]
         assert "Expires=Thu, 01 Jan 1970 00:00:00 GMT" in expired_headers[0]
         assert "session" not in client.cookies
+
+
+def test_clear_and_repopulate_rotates_session_id() -> None:
+    """Clearing an active session and writing new keys rotates the session ID and deletes the prior store key."""
+    spy = _SpyStore()
+    config = ServerSideSessionConfig(secret=_TEST_SECRET, secure=False, renew_on_access=False)
+
+    @post("/login")
+    async def login(session: TypeDependency[Session]) -> dict[str, str]:
+        session["user"] = "alice"
+        return {"user": "alice"}
+
+    @post("/switch")
+    async def switch_user(session: TypeDependency[Session]) -> dict[str, Any]:
+        old_sid = session.session_id
+        session.clear()
+        session["user"] = "bob"
+        return {"old_sid": old_sid, "rotated": session.rotated}
+
+    @get("/me")
+    async def me(session: TypeDependency[Session]) -> dict[str, Any]:
+        return {"data": session.to_dict(), "sid": session.session_id}
+
+    app = Vertebra(
+        route_handlers=[login, switch_user, me],
+        plugins=[StoresPlugin({"sessions": spy}), SessionPlugin(config)],
+    )
+
+    with SyncTestClient(app) as client:
+        client.post("/login")
+        first_sid = client.get("/me").json()["sid"]
+        assert isinstance(first_sid, str)
+
+        switch_resp = client.post("/switch")
+        assert switch_resp.status_code == 200
+        assert switch_resp.json() == {"old_sid": first_sid, "rotated": True}
+        assert f"session:{first_sid}" in spy.delete_calls
+
+        after = client.get("/me").json()
+        assert after["data"] == {"user": "bob"}
+        assert isinstance(after["sid"], str)
+        assert after["sid"] != first_sid
 
 
 @pytest.mark.parametrize(

@@ -113,10 +113,12 @@ class Session(MutableMapping[str, Any]):
         return f"Session(session_id={self._session_id!r}, keys={list(self._data)!r}, modified={self._modified!r})"
 
     def clear(self) -> None:
-        """Remove all session entries and mark the session cleared and modified."""
+        """Remove all session entries, mark cleared, and schedule ID rotation if a session ID is active."""
         self._data.clear()
         self._modified = True
         self._cleared = True
+        if self._session_id is not None:
+            self._rotated = True
 
     def rotate_id(self) -> None:
         """Request session ID rotation on response to prevent session fixation after privilege changes."""

@@ -241,6 +241,8 @@ def test_configurable_docs_portal_and_route_annotated_webmcp() -> None:
     assert "/asyncapi.json" in rendered["/docs"]
     assert "SwaggerUIBundle" in rendered["/swagger"]
     assert "<redoc" in rendered["/redoc"]
+    assert "https://cdn.jsdelivr.net/npm/redoc@v2.x/bundles/redoc.standalone.js" in rendered["/redoc"]
+    assert "redoc@next" not in rendered["/redoc"]
     assert "<elements-api" in rendered["/elements"]
     assert "<rapi-doc" in rendered["/rapidoc"]
     assert "asyncapi" in rendered["/asyncapi"]

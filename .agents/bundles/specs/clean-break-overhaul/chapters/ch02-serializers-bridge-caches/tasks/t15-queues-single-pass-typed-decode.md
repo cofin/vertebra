@@ -29,7 +29,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 8a0d5302
 sources:
   - id: queues-sql
     resource: "repo:src/py/vertebra/framework/queues/_sql.py::decode_envelope_bytes"

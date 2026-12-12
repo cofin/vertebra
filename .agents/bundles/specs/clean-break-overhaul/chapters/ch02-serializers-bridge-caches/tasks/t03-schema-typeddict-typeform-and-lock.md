@@ -27,7 +27,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 8a0d5302
 sources:
   - id: utils-schema
     resource: "repo:src/py/vertebra/utils/schema.py::to_schema"

@@ -7,6 +7,8 @@ description: "Deferred after review because post-ch05:t01 bridge.rs has only ~70
 worksheet_format: compact
 status: stable
 state: deferred
+deferred_by: user
+deferred_reason: "Consolidated into sibling task during plan review"
 priority: low
 verification_strategy: static_validation
 depends_on: []

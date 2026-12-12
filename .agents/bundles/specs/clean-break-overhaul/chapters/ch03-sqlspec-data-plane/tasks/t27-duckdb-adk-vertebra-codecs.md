@@ -7,6 +7,8 @@ description: "Deferred placeholder superseded by consolidated task ch03:t26 (t26
 worksheet_format: compact
 status: stable
 state: deferred
+deferred_by: user
+deferred_reason: "Consolidated into sibling task during plan review"
 priority: P2
 verification_strategy: regression_tdd
 depends_on: []

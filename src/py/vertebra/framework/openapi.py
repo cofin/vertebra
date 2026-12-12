@@ -291,7 +291,7 @@ def render_redoc_html(
     """Render the HTML document for Redoc."""
     cfg = config or RedocDocsConfig()
     js_src = (
-        cfg.bundle_js_path if cfg.offline else "https://cdn.jsdelivr.net/npm/redoc@next/bundles/redoc.standalone.js"
+        cfg.bundle_js_path if cfg.offline else "https://cdn.jsdelivr.net/npm/redoc@v2.x/bundles/redoc.standalone.js"
     )
     safe_title = html.escape(title)
     return (

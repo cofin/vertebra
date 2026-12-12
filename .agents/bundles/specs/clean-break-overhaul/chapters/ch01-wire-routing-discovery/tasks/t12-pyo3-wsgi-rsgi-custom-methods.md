@@ -7,6 +7,8 @@ description: "Merged into ch01:t08 (180 combined LOC) so all vertebra-py Request
 worksheet_format: compact
 status: stable
 state: deferred
+deferred_by: user
+deferred_reason: "Consolidated into sibling task during plan review"
 priority: low
 verification_strategy: static_validation
 depends_on: []
