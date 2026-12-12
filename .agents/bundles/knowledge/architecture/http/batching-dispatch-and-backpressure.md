@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-10T22:36:00Z"
+    commit: 045964f1
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -24,49 +27,49 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-http-src-body-rs
-    resource: src/rs/vertebra-http/src/body.rs
+    resource: repo:src/rs/vertebra-http/src/body.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/body.rs)"
   - id: src-vertebra-http-src-response-rs
-    resource: src/rs/vertebra-http/src/response.rs
+    resource: repo:src/rs/vertebra-http/src/response.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/response.rs)"
   - id: src-vertebra-http-src-batcher-rs
-    resource: src/rs/vertebra-http/src/batcher.rs
+    resource: repo:src/rs/vertebra-http/src/batcher.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/batcher.rs)"
   - id: src-vertebra-http-src-backpressure-rs
-    resource: src/rs/vertebra-http/src/backpressure.rs
+    resource: repo:src/rs/vertebra-http/src/backpressure.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/backpressure.rs)"
   - id: src-vertebra-http-src-dispatcher-mod-rs
-    resource: src/rs/vertebra-http/src/dispatcher/mod.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/mod.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/mod.rs)"
   - id: src-vertebra-http-src-dispatcher-direct-rs
-    resource: src/rs/vertebra-http/src/dispatcher/direct.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/direct.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/direct.rs)"
   - id: src-vertebra-http-src-dispatcher-bridge-rs
-    resource: src/rs/vertebra-http/src/dispatcher/bridge.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/bridge.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/bridge.rs)"
   - id: src-vertebra-http-src-dispatcher-shm-rs
-    resource: src/rs/vertebra-http/src/dispatcher/shm.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/shm.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm.rs)"
   - id: src-vertebra-http-src-dispatcher-types-rs
-    resource: src/rs/vertebra-http/src/dispatcher/types.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/types.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/types.rs)"
   - id: src-vertebra-http-src-dispatcher-correlation-rs
-    resource: src/rs/vertebra-http/src/dispatcher/correlation.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/correlation.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/correlation.rs)"
   - id: src-vertebra-http-src-dispatcher-shm-reader-rs
-    resource: src/rs/vertebra-http/src/dispatcher/shm_reader.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/shm_reader.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs)"
   - id: src-vertebra-http-src-main-rs
-    resource: src/rs/vertebra-http/src/main.rs
+    resource: repo:src/rs/vertebra-http/src/main.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
   - id: src-vertebra-http-src-dispatcher-streams-rs
-    resource: src/rs/vertebra-http/src/dispatcher/streams.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/streams.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/streams.rs)"
   - id: src-vertebra-http-src-workers-supervisor-rs
-    resource: src/rs/vertebra-http/src/workers/supervisor.rs
+    resource: repo:src/rs/vertebra-http/src/workers/supervisor.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/workers/supervisor.rs)"
   - id: src-vertebra-http-src-server-rs
-    resource: src/rs/vertebra-http/src/server.rs
+    resource: repo:src/rs/vertebra-http/src/server.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/server.rs)"
 ---
 
@@ -101,7 +104,7 @@ flowchart LR
 ## `RequestBatcher` & `BatchLimit` (`batcher.rs`)
 
 - **Connection-Pinned Sharded Pool**: [`RequestBatcher::spawn_pool`](../../../../../src/rs/vertebra-http/src/batcher.rs) spawns `1..=8` Tokio tasks aligned to consumer parallelism (`workers.count.clamp(1, 8)` in `Shm`, `py_threads.clamp(1, 8)` in `Embedded`, channel capacity 16,384), tagging each task with `shard_idx`. Each accepted connection pins its collector shard index at accept time so requests from the same connection avoid per-request atomic round-robin counters. `BatchLimit::default()` caps each batch at 64 items.
-- **Double-Buffered Coalescing**: Each task keeps two `Vec<PendingRequest>` buffers (`pending` and `draining`) to preserve capacity without reallocation. It awaits the first item, drains ready items via `try_recv()`, and yields once (`tokio::task::yield_now().await`) only when `pending.len() < max_size && (dispatcher.in_flight() > 0 || !rx.is_empty())`—so single-connection requests flush with zero yield latency while concurrent tasks woken in the same `epoll_wait` batch coalesce before dispatch.
+- **Double-Buffered Coalescing**: Each task keeps two `Vec<PendingRequest>` buffers (`pending` and `draining`) to preserve capacity without reallocation. It awaits the first item, drains ready items via `try_recv()`, and yields once (`tokio::task::yield_now().await`) only when the channel is still open, `pending.len() < max_size`, and the channel holds queued items or a sender holds a reserved permit (`!rx.is_empty() || rx.capacity() < rx.max_capacity()`). Requests in flight elsewhere never trigger the yield, so a lone request flushes with zero yield latency while concurrent senders woken in the same `epoll_wait` batch coalesce before dispatch.
 
 ## Dispatcher Backends (`dispatcher/`)
 
@@ -114,7 +117,7 @@ flowchart LR
 ## Shared-Memory Dispatch (`dispatcher/shm.rs`, `correlation.rs`, `shm_reader.rs`, `streams.rs`)
 
 - **Sharded Correlation & Health**: [`ShmDispatcher`](../../../../../src/rs/vertebra-http/src/dispatcher/shm.rs)[^src-vertebra-http-src-dispatcher-shm-rs] allocates 8 `Mutex<InFlightRequests>` shards (`65,536 / 8 = 8,192` slots each), tracks per-worker health and cache-line-padded `in_flight` counts, and sweeps entries older than 30 s every 1 s (`sweep_worker` fails in-flight requests and closes streams on worker crash). [`InFlightRequests`](../../../../../src/rs/vertebra-http/src/dispatcher/correlation.rs)[^src-vertebra-http-src-dispatcher-correlation-rs] uses a generation-tagged slab encoding `(generation << 32) | (slot << 8) | shard` with `insert_with_now` to share one timestamp per batch.
-- **Shard-Affinitized Routing & Scratch Reuse**: `dispatch_shm_vec_from_shard_with_scratch` routes batcher shard `i` to `home = i % worker_count` (sticking to `last_worker` when `prev_active == 0`, and falling back to the healthiest least-loaded worker if `home` is unhealthy, full, or `in_flight > 64`) and aligns the correlation shard (`worker_idx & SHM_CORRELATION_MASK`) so `(Batcher i, Worker i, Reader i)` run disjointly. Each batcher task reuses a per-task `ShmDispatchScratch` (`staged`, `nodes`, `components`, `rejected_replies`) across batches, writes directly into the request ring via `try_send_with` (spilling single requests `> 64 KiB` to a named `VQOV` overflow segment), and signals `notify_request_if_sleeping()` once per batch via Dekker `consumer_sleeping`.
+- **Shard-Affinitized Routing & Scratch Reuse**: `dispatch_shm_vec_from_shard_with_scratch` routes batcher shard `i` to `home = i % worker_count` (sticking to `last_worker` when `prev_active == 0`, and falling back to the healthiest least-loaded worker if `home` is unhealthy, full, or `in_flight > 64`) and aligns the correlation shard (`worker_idx & SHM_CORRELATION_MASK`) so `(Batcher i, Worker i, Reader i)` run disjointly. Each batcher task reuses a per-task `ShmDispatchScratch` (`staged`, `nodes`, `components`, `rejected_replies`) across batches (`components` borrows request bytes, so `recycle_slice_vec` clears it and rebuilds the `Vec<&[u8]>` from its raw parts under the next batch's lifetime, keeping the heap capacity), writes directly into the request ring via `try_send_with` (spilling single requests `> 64 KiB` to a named `VQOV` overflow segment), and signals `notify_request_if_sleeping()` once per batch via Dekker `consumer_sleeping`.
 - **Response Readers & Reclamation**: [`ResponseReaderRegistry`](../../../../../src/rs/vertebra-http/src/dispatcher/shm_reader.rs)[^src-vertebra-http-src-dispatcher-shm-reader-rs] spawns one Tokio task per worker, draining zero-copy via `drain_frames_with` (auto-opening and unlinking `VROV` segments `> 2 MiB`), releasing the correlation mutex before `tx.send`, and yielding once before arming Dekker `prepare_response_sleep`. [`Supervisor`](../../../../../src/rs/vertebra-http/src/workers/supervisor.rs)[^src-vertebra-http-src-workers-supervisor-rs] calls `readers.stop_and_join_worker(worker_id).await` **before** `RingPair::reclaim()`, and `main.rs` calls `stop_and_join_all().await` on shutdown.
 - **Per-Stream Isolation (`StreamPumpTable`)**: Multi-frame `VRSF` streams flow through [`ResponseStreamRegistry`](../../../../../src/rs/vertebra-http/src/dispatcher/streams.rs)[^src-vertebra-http-src-dispatcher-streams-rs] (`stream_queue_depth`, default 64). Each reader delivers the first frame synchronously and stages continuations into a per-stream bounded `mpsc` `StreamPump` (`DEFAULT_STREAM_QUEUE_DEPTH = 64`). A slow client backpressures only its own pump (aborting with `500` `FLAG_STREAMING | FLAG_ERROR` on saturation) without blocking other requests on the response ring.
 

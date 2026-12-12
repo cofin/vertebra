@@ -14,16 +14,16 @@ generated:
   at: '2026-11-21T01:16:00Z'
 sources:
 - id: sqlite-cursor
-  resource: src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor
+  resource: repo:src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor
   title: Reference native cursor implementation
 - id: dbapi-module
-  resource: src/py/vertebra/db/dbapi/_sync.py
+  resource: repo:src/py/vertebra/db/dbapi/_sync.py
   title: DB-API exception classes, module globals, and connection
 - id: sqlspec-base
-  resource: src/py/vertebra/extensions/sqlspec/_driver/base.py::BaseSyncDriver
+  resource: repo:src/py/vertebra/extensions/sqlspec/_driver/base.py::BaseSyncDriver
   title: SQLSpec adapter base yielding the native cursor
 - id: driver-common
-  resource: src/py/vertebra/db/driver/_common.py::CommonDriverMixin
+  resource: repo:src/py/vertebra/db/driver/_common.py::CommonDriverMixin
   title: Lease acquisition at connection checkout
 verified:
 - by: agent:flow-executor

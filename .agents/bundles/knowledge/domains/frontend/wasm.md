@@ -24,16 +24,16 @@ verified:
     commit: 067fa901
 sources:
   - id: src-wasm-init-py
-    resource: src/py/vertebra/wasm/__init__.py
+    resource: repo:src/py/vertebra/wasm/__init__.py
     title: "Python implementation module (src/py/vertebra/wasm/__init__.py)"
   - id: src-src-wasm-ts
-    resource: src/ts/vertebra-client/src/wasm.ts
+    resource: repo:src/ts/vertebra-client/src/wasm.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/wasm.ts)"
   - id: src-tests-wasm-test-ts
-    resource: src/ts/vertebra-client/tests/wasm.test.ts
+    resource: repo:src/ts/vertebra-client/tests/wasm.test.ts
     title: "TypeScript client module (src/ts/vertebra-client/tests/wasm.test.ts)"
   - id: src-pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: "Optional [wasmtime] dependency declaration in pyproject.toml"
 ---
 

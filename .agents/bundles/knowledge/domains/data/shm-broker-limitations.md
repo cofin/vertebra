@@ -24,34 +24,34 @@ verified:
   commit: 1b191388
 sources:
 - id: broker-engines
-  resource: src/py/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery
+  resource: repo:src/py/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery
   title: Native engine capsule module discovery list
 - id: broker-transport
-  resource: src/py/vertebra/extensions/broker/transport.py::AsyncBrokerTransport
+  resource: repo:src/py/vertebra/extensions/broker/transport.py::AsyncBrokerTransport
   title: Async SHM broker transport contract
 - id: broker-lease
-  resource: src/py/vertebra/extensions/broker/_lease.py::AsyncConnectionLease
+  resource: repo:src/py/vertebra/extensions/broker/_lease.py::AsyncConnectionLease
   title: Sync and async broker lease protocols and connection lease wrappers
 - id: broker-stream
-  resource: src/py/vertebra/extensions/broker/_stream.py::AsyncBrokerStream
+  resource: repo:src/py/vertebra/extensions/broker/_stream.py::AsyncBrokerStream
   title: Sync and async DBRPC broker stream iterators
 - id: broker-capsule
-  resource: src/rs/vertebra-db/src/broker_capsule.rs::BrokerEngineCapsule
+  resource: repo:src/rs/vertebra-db/src/broker_capsule.rs::BrokerEngineCapsule
   title: Versioned C-ABI vtable and ABI version constant for native engine capsules
 - id: core-broker
-  resource: src/rs/vertebra-core/src/broker/mod.rs::MAX_POOL_PARTITIONS
+  resource: repo:src/rs/vertebra-core/src/broker/mod.rs::MAX_POOL_PARTITIONS
   title: Compile-time SHM lease partition table limit and dialect tags
 - id: core-shm
-  resource: src/rs/vertebra-core/src/shm.rs::ShmOwnerHeader
+  resource: repo:src/rs/vertebra-core/src/shm.rs::ShmOwnerHeader
   title: Named POSIX SHM owner header and macOS PSHMNAMLEN length limit
 - id: core-cleanup
-  resource: src/rs/vertebra-core/src/cleanup.rs::MAX_OWNED_SEGMENTS
+  resource: repo:src/rs/vertebra-core/src/cleanup.rs::MAX_OWNED_SEGMENTS
   title: Async-signal-safe owned SHM segment tracking limit
 - id: core-attach
-  resource: src/rs/vertebra-core/src/broker_attach.rs::AttachError
+  resource: repo:src/rs/vertebra-core/src/broker_attach.rs::AttachError
   title: Unix UDS SCM_RIGHTS permission and secret authentication errors
 - id: dbapi-sync
-  resource: src/py/vertebra/db/dbapi/_sync.py::SyncDBAPIConnection
+  resource: repo:src/py/vertebra/db/dbapi/_sync.py::SyncDBAPIConnection
   title: Statement-autocommit enforcement on standalone DB-API connections
 ---
 

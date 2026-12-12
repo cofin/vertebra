@@ -23,28 +23,28 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-http-src-workers-factory-rs
-    resource: src/rs/vertebra-http/src/workers/factory.rs
+    resource: repo:src/rs/vertebra-http/src/workers/factory.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/workers/factory.rs)"
   - id: src-vertebra-http-src-workers-supervisor-rs
-    resource: src/rs/vertebra-http/src/workers/supervisor.rs
+    resource: repo:src/rs/vertebra-http/src/workers/supervisor.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/workers/supervisor.rs)"
   - id: src-vertebra-http-src-main-rs
-    resource: src/rs/vertebra-http/src/main.rs
+    resource: repo:src/rs/vertebra-http/src/main.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
   - id: src-vertebra-http-src-dispatcher-shm-rs
-    resource: src/rs/vertebra-http/src/dispatcher/shm.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/shm.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm.rs)"
   - id: src-vertebra-core-src-process-rs
-    resource: src/rs/vertebra-core/src/process.rs
+    resource: repo:src/rs/vertebra-core/src/process.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/process.rs)"
   - id: src-vertebra-core-src-cleanup-rs
-    resource: src/rs/vertebra-core/src/cleanup.rs
+    resource: repo:src/rs/vertebra-core/src/cleanup.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/cleanup.rs)"
   - id: src-vertebra-core-src-transport-ring-pair-rs
-    resource: src/rs/vertebra-core/src/transport/ring_pair.rs
+    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs)"
   - id: src-vertebra-core-src-channel-rs
-    resource: src/rs/vertebra-core/src/channel.rs
+    resource: repo:src/rs/vertebra-core/src/channel.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/channel.rs)"
 ---
 

@@ -25,76 +25,76 @@ verified:
   commit: 067fa901
 sources:
 - id: src-vertebra-core-src-text-rs
-  resource: src/rs/vertebra-core/src/text.rs
+  resource: repo:src/rs/vertebra-core/src/text.rs
   title: Rust implementation module (src/rs/vertebra-core/src/text.rs)
 - id: src-vertebra-core-src-id-rs
-  resource: src/rs/vertebra-core/src/id.rs
+  resource: repo:src/rs/vertebra-core/src/id.rs
   title: Rust implementation module (src/rs/vertebra-core/src/id.rs)
 - id: src-vertebra-py-src-text-rs
-  resource: src/rs/vertebra-py/src/text.rs
+  resource: repo:src/rs/vertebra-py/src/text.rs
   title: Rust implementation module (src/rs/vertebra-py/src/text.rs)
 - id: src-utils-init-py
-  resource: src/py/vertebra/utils/__init__.py
+  resource: repo:src/py/vertebra/utils/__init__.py
   title: Python implementation module (src/py/vertebra/utils/__init__.py)
 - id: src-utils-text-py
-  resource: src/py/vertebra/utils/text.py
+  resource: repo:src/py/vertebra/utils/text.py
   title: Python implementation module (src/py/vertebra/utils/text.py)
 - id: src-utils-humanize-py
-  resource: src/py/vertebra/utils/humanize.py
+  resource: repo:src/py/vertebra/utils/humanize.py
   title: Python implementation module (src/py/vertebra/utils/humanize.py)
 - id: src-utils-uuids-py
-  resource: src/py/vertebra/utils/uuids.py
+  resource: repo:src/py/vertebra/utils/uuids.py
   title: Python implementation module (src/py/vertebra/utils/uuids.py)
 - id: src-utils-dispatch-py
-  resource: src/py/vertebra/utils/dispatch.py
+  resource: repo:src/py/vertebra/utils/dispatch.py
   title: Python implementation module (src/py/vertebra/utils/dispatch.py)
 - id: src-utils-schema-py
-  resource: src/py/vertebra/utils/schema.py
+  resource: repo:src/py/vertebra/utils/schema.py
   title: Python implementation module (src/py/vertebra/utils/schema.py)
 - id: src-utils-type-converters-py
-  resource: src/py/vertebra/utils/type_converters.py
+  resource: repo:src/py/vertebra/utils/type_converters.py
   title: Python implementation module (src/py/vertebra/utils/type_converters.py)
 - id: src-utils-type-guards-py
-  resource: src/py/vertebra/utils/type_guards.py
+  resource: repo:src/py/vertebra/utils/type_guards.py
   title: Python implementation module (src/py/vertebra/utils/type_guards.py)
 - id: src-utils-config-tools-py
-  resource: src/py/vertebra/utils/config_tools.py
+  resource: repo:src/py/vertebra/utils/config_tools.py
   title: Python implementation module (src/py/vertebra/utils/config_tools.py)
 - id: src-utils-module-loader-py
-  resource: src/py/vertebra/utils/module_loader.py
+  resource: repo:src/py/vertebra/utils/module_loader.py
   title: Python implementation module (src/py/vertebra/utils/module_loader.py)
 - id: src-utils-correlation-py
-  resource: src/py/vertebra/utils/correlation.py
+  resource: repo:src/py/vertebra/utils/correlation.py
   title: Python implementation module (src/py/vertebra/utils/correlation.py)
 - id: src-utils-serializers-init-py
-  resource: src/py/vertebra/utils/serializers/__init__.py
+  resource: repo:src/py/vertebra/utils/serializers/__init__.py
   title: Python implementation module (src/py/vertebra/utils/serializers/__init__.py)
 - id: src-utils-serializers-json-py
-  resource: src/py/vertebra/utils/serializers/_json.py
+  resource: repo:src/py/vertebra/utils/serializers/_json.py
   title: Python implementation module (src/py/vertebra/utils/serializers/_json.py)
 - id: src-utils-serializers-msgpack-py
-  resource: src/py/vertebra/utils/serializers/_msgpack.py
+  resource: repo:src/py/vertebra/utils/serializers/_msgpack.py
   title: Python implementation module (src/py/vertebra/utils/serializers/_msgpack.py)
 - id: src-utils-serializers-schema-py
-  resource: src/py/vertebra/utils/serializers/_schema.py
+  resource: repo:src/py/vertebra/utils/serializers/_schema.py
   title: Python implementation module (src/py/vertebra/utils/serializers/_schema.py)
 - id: src-utils-serializers-numpy-py
-  resource: src/py/vertebra/utils/serializers/_numpy.py
+  resource: repo:src/py/vertebra/utils/serializers/_numpy.py
   title: Python implementation module (src/py/vertebra/utils/serializers/_numpy.py)
 - id: src-utils-serializers-zero-copy-py
-  resource: src/py/vertebra/utils/serializers/_zero_copy.py
+  resource: repo:src/py/vertebra/utils/serializers/_zero_copy.py
   title: Python implementation module (src/py/vertebra/utils/serializers/_zero_copy.py)
 - id: src-utils-sync-tools-py
-  resource: src/py/vertebra/utils/sync_tools.py
+  resource: repo:src/py/vertebra/utils/sync_tools.py
   title: Python implementation module (src/py/vertebra/utils/sync_tools.py)
 - id: src-utils-portal-py
-  resource: src/py/vertebra/utils/portal.py
+  resource: repo:src/py/vertebra/utils/portal.py
   title: Python implementation module (src/py/vertebra/utils/portal.py)
 - id: src-tests-unit-utils-test-sync-tools-py
-  resource: src/py/tests/unit/utils/test_sync_tools.py
+  resource: repo:src/py/tests/unit/utils/test_sync_tools.py
   title: Python implementation module (src/py/tests/unit/utils/test_sync_tools.py)
 - id: src-storage-codec-ownership
-  resource: src/py/vertebra/storage/_arrow.py::_CodecBridge
+  resource: repo:src/py/vertebra/storage/_arrow.py::_CodecBridge
   title: Storage codec scheduling and cancellation ownership
 ---
 

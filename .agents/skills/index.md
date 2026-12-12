@@ -1,6 +1,6 @@
 # Vertebra Skills and Agents Index
 
-This index maps every engineering domain and review area across Vertebra to its domain implementation skill, review skill, paired reviewer/specialist subagents, checklist items, false-positive catalog range, and canonical OKF v0.2 knowledge chapters.
+This index maps every engineering domain and review area across Vertebra to its domain implementation skill, review skill, paired reviewer/specialist subagents, checklist items, false-positive catalog range, and canonical OKF v0.3 knowledge chapters.
 
 ## Foundation Skills
 

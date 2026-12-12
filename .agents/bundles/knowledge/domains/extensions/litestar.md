@@ -36,115 +36,115 @@ verified:
   commit: 067fa901
 sources:
 - id: src-extensions-litestar-init-py
-  resource: src/py/vertebra/extensions/litestar/__init__.py
+  resource: repo:src/py/vertebra/extensions/litestar/__init__.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/__init__.py)
 - id: src-extensions-litestar-config-py
-  resource: src/py/vertebra/extensions/litestar/config.py
+  resource: repo:src/py/vertebra/extensions/litestar/config.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/config.py)
 - id: src-extensions-litestar-plugin-py
-  resource: src/py/vertebra/extensions/litestar/plugin.py
+  resource: repo:src/py/vertebra/extensions/litestar/plugin.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/plugin.py)
 - id: src-extensions-litestar-cli-py
-  resource: src/py/vertebra/extensions/litestar/cli.py
+  resource: repo:src/py/vertebra/extensions/litestar/cli.py
   title: Litestar run CLI command builder (src/py/vertebra/extensions/litestar/cli.py)
 - id: src-extensions-litestar-router-py
-  resource: src/py/vertebra/extensions/litestar/router.py
+  resource: repo:src/py/vertebra/extensions/litestar/router.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/router.py)
 - id: src-extensions-litestar-offload-py
-  resource: src/py/vertebra/extensions/litestar/offload.py
+  resource: repo:src/py/vertebra/extensions/litestar/offload.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/offload.py)
 - id: src-extensions-litestar-fastpath-py
-  resource: src/py/vertebra/extensions/litestar/fastpath.py
+  resource: repo:src/py/vertebra/extensions/litestar/fastpath.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/fastpath.py)
 - id: src-extensions-litestar-direct-plan-py
-  resource: src/py/vertebra/extensions/litestar/_direct_plan.py
+  resource: repo:src/py/vertebra/extensions/litestar/_direct_plan.py
   title: Litestar direct signature plan compilation and execution (src/py/vertebra/extensions/litestar/_direct_plan.py)
 - id: src-extensions-litestar-handlers-py
-  resource: src/py/vertebra/extensions/litestar/_handlers.py
+  resource: repo:src/py/vertebra/extensions/litestar/_handlers.py
   title: Litestar v2/v3 handler, layer, plugin, and codec introspection helpers (src/py/vertebra/extensions/litestar/_handlers.py)
 - id: src-extensions-litestar-responses-py
-  resource: src/py/vertebra/extensions/litestar/_responses.py
+  resource: repo:src/py/vertebra/extensions/litestar/_responses.py
   title: Litestar response serialization, pathsend, SSE offload, and upload cleanup (src/py/vertebra/extensions/litestar/_responses.py)
 - id: src-extensions-litestar-channels-py
-  resource: src/py/vertebra/extensions/litestar/channels.py
+  resource: repo:src/py/vertebra/extensions/litestar/channels.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/channels.py)
 - id: src-extensions-litestar-store-py
-  resource: src/py/vertebra/extensions/litestar/store.py
+  resource: repo:src/py/vertebra/extensions/litestar/store.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/store.py)
 - id: src-extensions-litestar-openapi-py
-  resource: src/py/vertebra/extensions/litestar/openapi.py
+  resource: repo:src/py/vertebra/extensions/litestar/openapi.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/openapi.py)
 - id: src-extensions-starlette-init-py
-  resource: src/py/vertebra/extensions/starlette/__init__.py
+  resource: repo:src/py/vertebra/extensions/starlette/__init__.py
   title: Python implementation module (src/py/vertebra/extensions/starlette/__init__.py)
 - id: src-extensions-starlette-mcp-py
-  resource: src/py/vertebra/extensions/starlette/mcp.py
+  resource: repo:src/py/vertebra/extensions/starlette/mcp.py
   title: Python implementation module (src/py/vertebra/extensions/starlette/mcp.py)
 - id: src-extensions-fastapi-init-py
-  resource: src/py/vertebra/extensions/fastapi/__init__.py
+  resource: repo:src/py/vertebra/extensions/fastapi/__init__.py
   title: Python implementation module (src/py/vertebra/extensions/fastapi/__init__.py)
 - id: src-extensions-flask-init-py
-  resource: src/py/vertebra/extensions/flask/__init__.py
+  resource: repo:src/py/vertebra/extensions/flask/__init__.py
   title: Python implementation module (src/py/vertebra/extensions/flask/__init__.py)
 - id: src-extensions-flask-mcp-py
-  resource: src/py/vertebra/extensions/flask/mcp.py
+  resource: repo:src/py/vertebra/extensions/flask/mcp.py
   title: Python implementation module (src/py/vertebra/extensions/flask/mcp.py)
 - id: src-extensions-django-init-py
-  resource: src/py/vertebra/extensions/django/__init__.py
+  resource: repo:src/py/vertebra/extensions/django/__init__.py
   title: Python implementation module (src/py/vertebra/extensions/django/__init__.py)
 - id: src-extensions-django-mcp-py
-  resource: src/py/vertebra/extensions/django/mcp.py
+  resource: repo:src/py/vertebra/extensions/django/mcp.py
   title: Python implementation module (src/py/vertebra/extensions/django/mcp.py)
 - id: src-agent-mcp-routes-py
-  resource: src/py/vertebra/agent/mcp/routes.py
+  resource: repo:src/py/vertebra/agent/mcp/routes.py
   title: Shared ASGI and WSGI MCP route apps (src/py/vertebra/agent/mcp/routes.py)
 - id: src-agent-mcp-service-py
-  resource: src/py/vertebra/agent/mcp/service.py
+  resource: repo:src/py/vertebra/agent/mcp/service.py
   title: Shared MCP JSON-RPC protocol core (src/py/vertebra/agent/mcp/service.py)
 - id: src-agent-mcp-webmcp-py
-  resource: src/py/vertebra/agent/mcp/webmcp.py
+  resource: repo:src/py/vertebra/agent/mcp/webmcp.py
   title: Browser WebMCP manifest builder (src/py/vertebra/agent/mcp/webmcp.py)
 - id: src-server-channels-py
-  resource: src/py/vertebra/server/_channels.py
+  resource: repo:src/py/vertebra/server/_channels.py
   title: Engine-neutral channel fan-out and capability bridges
 - id: src-server-offload-py
-  resource: src/py/vertebra/server/_offload.py
+  resource: repo:src/py/vertebra/server/_offload.py
   title: Framework-neutral offload plans and evaluators (src/py/vertebra/server/_offload.py)
 - id: src-server-routing-py
-  resource: src/py/vertebra/server/_routing.py
+  resource: repo:src/py/vertebra/server/_routing.py
   title: Python implementation module (src/py/vertebra/server/_routing.py)
 - id: src-server-fastpath-core-py
-  resource: src/py/vertebra/server/_fastpath_core.py
+  resource: repo:src/py/vertebra/server/_fastpath_core.py
   title: Shared RouteDispatchProvider registry and CompiledHandlerPlan compilation primitives
 - id: src-server-fastpath-py
-  resource: src/py/vertebra/server/_fastpath.py
+  resource: repo:src/py/vertebra/server/_fastpath.py
   title: Python implementation module (src/py/vertebra/server/_fastpath.py)
 - id: src-extensions-django-storage-py
-  resource: src/py/vertebra/extensions/django/storage.py
+  resource: repo:src/py/vertebra/extensions/django/storage.py
   title: Deconstructible storage, storage-bound File, and migration serializers
 - id: src-extensions-web-fastpath-base-py
-  resource: src/py/vertebra/extensions/_web/fastpath_base.py
+  resource: repo:src/py/vertebra/extensions/_web/fastpath_base.py
   title: Shared ASGI DirectRouteDispatcher skeleton and Starlette/FastAPI request helpers (src/py/vertebra/extensions/_web/fastpath_base.py)
 - id: src-extensions-web-wsgi-fastpath-py
-  resource: src/py/vertebra/extensions/_web/wsgi_fastpath.py
+  resource: repo:src/py/vertebra/extensions/_web/wsgi_fastpath.py
   title: Shared WSGI/ASGI DirectRouteDispatcher skeleton for Flask and Django (src/py/vertebra/extensions/_web/wsgi_fastpath.py)
 - id: src-extensions-web-host-bind-py
-  resource: src/py/vertebra/extensions/_web/host_bind.py
+  resource: repo:src/py/vertebra/extensions/_web/host_bind.py
   title: Shared lazy host-base class binder (src/py/vertebra/extensions/_web/host_bind.py)
 - id: src-extensions-web-asgi-headers-py
-  resource: src/py/vertebra/extensions/_web/asgi_headers.py
+  resource: repo:src/py/vertebra/extensions/_web/asgi_headers.py
   title: Shared ASGI response header helpers (src/py/vertebra/extensions/_web/asgi_headers.py)
 - id: src-extensions-web-state-py
-  resource: src/py/vertebra/extensions/_web/state.py
+  resource: repo:src/py/vertebra/extensions/_web/state.py
   title: Shared Starlette and FastAPI app.state, channels, and storage helpers (src/py/vertebra/extensions/_web/state.py)
 - id: src-extensions-web-offload-py
-  resource: src/py/vertebra/extensions/_web/offload.py
+  resource: repo:src/py/vertebra/extensions/_web/offload.py
   title: Shared ASGI middleware, static mount, and OpenAPI offload extraction (src/py/vertebra/extensions/_web/offload.py)
 - id: src-extensions-web-vite-py
-  resource: src/py/vertebra/extensions/_web/vite.py
+  resource: repo:src/py/vertebra/extensions/_web/vite.py
   title: Shared Vite and Inertia extension base for Starlette and FastAPI (src/py/vertebra/extensions/_web/vite.py)
 - id: src-extensions-web-docs-py
-  resource: src/py/vertebra/extensions/_web/docs.py
+  resource: repo:src/py/vertebra/extensions/_web/docs.py
   title: Shared Starlette and FastAPI OpenAPI/AsyncAPI docs portal route mounting (src/py/vertebra/extensions/_web/docs.py)
 ---
 

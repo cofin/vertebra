@@ -32,28 +32,28 @@ verified:
     commit: 473e1f2e
 sources:
   - id: sqlite-worker
-    resource: src/rs/vertebra-sqlite/src/worker.rs::SqlitePool
+    resource: repo:src/rs/vertebra-sqlite/src/worker.rs::SqlitePool
     title: WAL multi-reader single-writer connection pool
   - id: sqlite-py-client
-    resource: src/rs/vertebra-sqlite/src/client.rs::SyncSQLiteClient
+    resource: repo:src/rs/vertebra-sqlite/src/client.rs::SyncSQLiteClient
     title: Native SyncSQLiteClient and AsyncSQLiteClient wrappers
   - id: sqlite-py-cursor
-    resource: src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor
+    resource: repo:src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor
     title: Native SyncSQLiteCursor and AsyncSQLiteCursor execution, classification, and result-set description
   - id: sqlite-arrow
-    resource: src/rs/vertebra-sqlite/src/arrow_bridge.rs::select_to_arrow
+    resource: repo:src/rs/vertebra-sqlite/src/arrow_bridge.rs::select_to_arrow
     title: SQLite ArrowCursor streaming and dynamic schema inference
   - id: sqlite-sync
-    resource: src/py/vertebra/db/adapters/sqlite/_sync.py::SyncSQLiteDriver
+    resource: repo:src/py/vertebra/db/adapters/sqlite/_sync.py::SyncSQLiteDriver
     title: Sync/async SQLite adapter layout, autocommit execute_tuples, and native-cursor query path
   - id: sqlite-driver
-    resource: src/py/vertebra/db/adapters/sqlite/driver.py
+    resource: repo:src/py/vertebra/db/adapters/sqlite/driver.py
     title: Python SQLite driver barrel exporting SyncSQLiteDriver and AsyncSQLiteDriver
   - id: sqlite-queue
-    resource: src/py/vertebra/db/adapters/sqlite/queue.py
+    resource: repo:src/py/vertebra/db/adapters/sqlite/queue.py
     title: SQLiteQueueStore schema-qualified index DDL and 5-attempt reserve_identity retry loop
   - id: queue-service
-    resource: src/py/vertebra/framework/queues/service.py
+    resource: repo:src/py/vertebra/framework/queues/service.py
     title: QueueService reservation rollback, cross-process dedup lookup, and DI arg binding
 ---
 

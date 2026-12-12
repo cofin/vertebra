@@ -14,22 +14,22 @@ generated:
   at: '2026-11-29T00:00:00Z'
 sources:
 - id: rust-hub
-  resource: src/rs/vertebra-http/src/sse.rs::SseHub
+  resource: repo:src/rs/vertebra-http/src/sse.rs::SseHub
   title: Rust SSE hub, topic buffers, and the applied-sequence window
 - id: hub-broker
-  resource: src/py/vertebra/agent/core/sse_hub.py::HubStreamBroker
+  resource: repo:src/py/vertebra/agent/core/sse_hub.py::HubStreamBroker
   title: Python broker that publishes to the hub and runs shared mode
 - id: log-entry
-  resource: src/py/vertebra/agent/core/sse_hub.py::_encode_entry
+  resource: repo:src/py/vertebra/agent/core/sse_hub.py::_encode_entry
   title: Shared-log entry layout
 - id: resolver
-  resource: src/py/vertebra/agent/core/sse_hub.py::resolve_stream_broker
+  resource: repo:src/py/vertebra/agent/core/sse_hub.py::resolve_stream_broker
   title: Broker selection order
 - id: capped-log
-  resource: src/py/vertebra/cache/_async.py::AsyncCacheStore.append_capped
+  resource: repo:src/py/vertebra/cache/_async.py::AsyncCacheStore.append_capped
   title: Atomic capped log with relay publish
 - id: live-tests
-  resource: src/py/tests/integration/agent/test_sse_hub_shared.py
+  resource: repo:src/py/tests/integration/agent/test_sse_hub_shared.py
   title: Live Redis and Valkey shared-mode tests
 verified:
 - by: agent:flow-archive

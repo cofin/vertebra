@@ -36,193 +36,193 @@ verified:
     commit: ff9f78cb
 sources:
   - id: src-docs-example-tests
-    resource: src/py/tests/unit/docs/test_examples.py
+    resource: repo:src/py/tests/unit/docs/test_examples.py
     title: "Native app and workflow documentation examples"
   - id: src-makefile
-    resource: Makefile
+    resource: repo:Makefile
     title: Canonical polyglot build, test, lint, docs, and benchmark targets
   - id: src-tools-scripts-setup-env-sh
-    resource: tools/scripts/setup-env.sh
+    resource: repo:tools/scripts/setup-env.sh
     title: "Repository tooling module (tools/scripts/setup-env.sh)"
   - id: src-pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: Python package metadata, dependencies, and tool configuration
   - id: src-cargo-toml
-    resource: src/rs/Cargo.toml
+    resource: repo:src/rs/Cargo.toml
     title: "Rust crate manifest (src/rs/Cargo.toml)"
   - id: src-tests-conftest-py
-    resource: src/py/tests/conftest.py
+    resource: repo:src/py/tests/conftest.py
     title: "Python implementation module (src/py/tests/conftest.py)"
   - id: src-package-json
-    resource: src/ts/vertebra-client/package.json
+    resource: repo:src/ts/vertebra-client/package.json
     title: "TypeScript package manifest (src/ts/vertebra-client/package.json)"
   - id: src-ci-yml
-    resource: .github/workflows/ci.yml
+    resource: repo:.github/workflows/ci.yml
     title: "GitHub Actions workflow (ci.yml)"
   - id: src-security-yml
-    resource: .github/workflows/security.yml
+    resource: repo:.github/workflows/security.yml
     title: "GitHub Actions security analysis workflow (security.yml)"
   - id: src-db-conformance
-    resource: src/py/tests/integration/db/test_driver_conformance.py
+    resource: repo:src/py/tests/integration/db/test_driver_conformance.py
     title: Parameterized database contract and environment readiness gates
   - id: src-storage-core-tests
-    resource: src/py/tests/unit/storage/test_storage_core_and_ranges.py
+    resource: repo:src/py/tests/unit/storage/test_storage_core_and_ranges.py
     title: Native storage core CRUD, ranges, conditions, and atomic rename tests
   - id: src-storage-arrow-tests
-    resource: src/py/tests/unit/storage/test_storage_arrow_and_streaming.py
+    resource: repo:src/py/tests/unit/storage/test_storage_arrow_and_streaming.py
     title: Native storage Arrow, Parquet, IPC streaming, and buffered reader/writer tests
   - id: src-storage-bulk-tests
-    resource: src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py
+    resource: repo:src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py
     title: Native storage bulk transfers, multipart uploads, checksums, and backend tests
   - id: src-storage-native-tests
-    resource: src/rs/vertebra-storage/tests/it/main.rs
+    resource: repo:src/rs/vertebra-storage/tests/it/main.rs
     title: Native streaming and normalized S3/B2 multipart tests
   - id: src-storage-shm-tests
-    resource: src/rs/vertebra-db/src/arrow_shm.rs
+    resource: repo:src/rs/vertebra-db/src/arrow_shm.rs
     title: Named Arrow allocation rejection tests
   - id: src-storage-cursor-view-tests
-    resource: src/py/tests/unit/db/test_arrow.py
+    resource: repo:src/py/tests/unit/db/test_arrow.py
     title: Retained native ArrowCursor views and Arrow SHM zero-copy tests
   - id: src-duckdb-driver-tests
-    resource: src/py/tests/unit/db/adapters/duckdb/test_driver.py
+    resource: repo:src/py/tests/unit/db/adapters/duckdb/test_driver.py
     title: DuckDB native driver, bootstrap, and Arrow SHM streaming tests
   - id: src-tests-unit-conftest-py
-    resource: "src/py/tests/unit/conftest.py::resp3_server"
+    resource: repo:src/py/tests/unit/conftest.py::resp3_server
     title: Loopback RESP3 server fixture for Redis and Valkey unit tests
   - id: src-tests-unit-server-hotpath-py
-    resource: src/py/tests/unit/server/test_hotpath_dispatch_and_freethreaded.py
+    resource: repo:src/py/tests/unit/server/test_hotpath_dispatch_and_freethreaded.py
     title: Server hot-path batch dispatch and free-threaded sharding tests
   - id: src-ts-tests-agent-mcp-ts
-    resource: src/ts/vertebra-client/tests/agent/mcp.test.ts
+    resource: repo:src/ts/vertebra-client/tests/agent/mcp.test.ts
     title: TypeScript Vitest suites for MCP, A2A, agent stream, and workflow client modules
   - id: src-ts-tests-react-ts
-    resource: src/ts/vertebra-client/tests/react.test.ts
+    resource: repo:src/ts/vertebra-client/tests/react.test.ts
     title: Behavioral Vitest suites for React, Vue, and Svelte @vertebra/client adapters
   - id: src-ts-tests-angular-ts
-    resource: src/ts/vertebra-client/tests/angular.test.ts
+    resource: repo:src/ts/vertebra-client/tests/angular.test.ts
     title: Behavioral Vitest suites for Angular, HTMX, and Vite @vertebra/client adapters
   - id: src-tests-unit-agent-mcp-core-py
-    resource: src/py/tests/unit/agent/mcp/core/test_lifecycle.py
+    resource: repo:src/py/tests/unit/agent/mcp/core/test_lifecycle.py
     title: MCPCore lifecycle, HTTP, tools, streams, resources, subscriptions, tasks, and skills unit suites under unit/agent/mcp/core/
   - id: src-tests-unit-agent-mcp-sessions-py
-    resource: src/py/tests/unit/agent/mcp/test_sessions.py
+    resource: repo:src/py/tests/unit/agent/mcp/test_sessions.py
     title: MCP session stores, protocol negotiation, routes, registry, and stdio unit suites under unit/agent/mcp/
   - id: src-tests-unit-agent-mcp-skills-py
-    resource: src/py/tests/unit/agent/mcp/test_skills.py
+    resource: repo:src/py/tests/unit/agent/mcp/test_skills.py
     title: MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite
   - id: src-agent-mcp-registry-py
-    resource: src/py/vertebra/agent/mcp/registry.py
+    resource: repo:src/py/vertebra/agent/mcp/registry.py
     title: Unified ToolRegistry implementation
   - id: src-sqlalchemy-dialect-tests
-    resource: src/py/tests/unit/extensions/sqlalchemy/test_dialects.py
+    resource: repo:src/py/tests/unit/extensions/sqlalchemy/test_dialects.py
     title: SQLAlchemy 2.1 +vtb dialects, native cursors, and PEP 249 DBAPI tests
   - id: src-sqlspec-stack-tests
-    resource: src/py/tests/unit/extensions/sqlspec/test_stacks.py
+    resource: repo:src/py/tests/unit/extensions/sqlspec/test_stacks.py
     title: SQLSpec StatementStack execution tests
   - id: src-broker-proxy-tests
-    resource: src/py/tests/unit/extensions/sqlalchemy/test_pool.py
+    resource: repo:src/py/tests/unit/extensions/sqlalchemy/test_pool.py
     title: SyncBrokerPool and AsyncBrokerPool isolation tests
   - id: src-ext-cache-adk-tests
-    resource: src/py/tests/unit/extensions/alchemy/test_cache.py
+    resource: repo:src/py/tests/unit/extensions/alchemy/test_cache.py
     title: Alchemy cache regions unit tests
   - id: src-bigquery-stack-regressions
-    resource: src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery.py
+    resource: repo:src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery.py
     title: Actual BigQuery driver stack execution over loopback REST
   - id: src-spanner-stack-regressions
-    resource: src/py/tests/unit/extensions/sqlspec/adapters/test_spanner.py
+    resource: repo:src/py/tests/unit/extensions/sqlspec/adapters/test_spanner.py
     title: Actual Spanner driver stack execution over external client ports
   - id: src-verify-wheels
-    resource: tools/scripts/verify_wheels.py
+    resource: repo:tools/scripts/verify_wheels.py
     title: Table-driven companion and standalone wheel isolation verifier
   - id: src-pg-dataplane-tests
-    resource: src/py/tests/unit/db/test_rls.py
+    resource: repo:src/py/tests/unit/db/test_rls.py
     title: PostgreSQL and Oracle RLS tenant predicate and session GUC unit tests
   - id: src-db-cdc-tests
-    resource: src/py/tests/unit/db/test_cdc.py
+    resource: repo:src/py/tests/unit/db/test_cdc.py
     title: ChangeFeed CDC spill bridge and logical emit unit tests
   - id: src-datafusion-tests
-    resource: src/py/tests/unit/db/adapters/datafusion/test_datafusion.py
+    resource: repo:src/py/tests/unit/db/adapters/datafusion/test_datafusion.py
     title: Embedded DataFusion engine, object store parquet, and memfd SHM unit tests
   - id: src-postgres-bench-tests
-    resource: src/py/tests/unit/tools/test_postgres_benchmarks.py
+    resource: repo:src/py/tests/unit/tools/test_postgres_benchmarks.py
     title: Offline PostgreSQL benchmark schema and comparator CLI unit tests
   - id: src-provider-regressions
-    resource: src/py/tests/unit/db/adapters/spanner/test_tools.py
+    resource: repo:src/py/tests/unit/db/adapters/spanner/test_tools.py
     title: Native provider ownership, lazy resolution, policy and driver error regressions
   - id: src-provider-schema-regressions
-    resource: src/py/tests/unit/agent/test_tools.py
+    resource: repo:src/py/tests/unit/agent/test_tools.py
     title: Neutral provider schema and validation boundaries
   - id: src-provider-snapshot-regressions
-    resource: src/py/tests/unit/agent/test_confirmation.py
+    resource: repo:src/py/tests/unit/agent/test_confirmation.py
     title: Approval binding and nested invocation ownership across controlled suspension
   - id: src-db-channels-dialers-tests
-    resource: src/py/tests/unit/db/dialer/test_cloudsql_alloydb.py
+    resource: repo:src/py/tests/unit/db/dialer/test_cloudsql_alloydb.py
     title: Cloud SQL and AlloyDB zero-sidecar mTLS dialer tests
   - id: src-framework-channels-tests
-    resource: src/py/tests/unit/framework/test_channels.py
+    resource: repo:src/py/tests/unit/framework/test_channels.py
     title: Engine-neutral ChannelBus fan-out, replay, notification, and change-source pump tests
   - id: src-db-unified-contracts-tests
-    resource: src/py/tests/unit/db/driver/test_contracts.py
+    resource: repo:src/py/tests/unit/db/driver/test_contracts.py
     title: Unified SQL database driver contracts and cloud DB-API semantics tests
   - id: src-db-capabilities-purity-tests
-    resource: src/py/tests/unit/db/driver/test_capabilities.py
+    resource: repo:src/py/tests/unit/db/driver/test_capabilities.py
     title: Driver capability protocols and record struct tests
   - id: src-db-registry-tests
-    resource: src/py/tests/unit/db/test_registry.py
+    resource: repo:src/py/tests/unit/db/test_registry.py
     title: DatabaseRegistry URL parsing, pool_key isolation, provide_driver, and shared SHM broker tests
   - id: src-db-import-boundary-tests
-    resource: src/py/tests/unit/db/test_import_boundaries.py
+    resource: repo:src/py/tests/unit/db/test_import_boundaries.py
     title: Database AST import boundary and engine purity gate tests
   - id: src-oracle-adapter-tests
-    resource: src/py/tests/unit/db/adapters/oracle/test_driver.py
+    resource: repo:src/py/tests/unit/db/adapters/oracle/test_driver.py
     title: Oracle driver, pool, lease, and session context unit tests
   - id: src-oracle-notify-tests
-    resource: src/py/tests/unit/db/adapters/oracle/test_notify.py
+    resource: repo:src/py/tests/unit/db/adapters/oracle/test_notify.py
     title: Oracle AQ notifications, listeners, and change feed unit tests
   - id: src-oracle-queue-tests
-    resource: src/py/tests/unit/db/adapters/oracle/test_queue.py
+    resource: repo:src/py/tests/unit/db/adapters/oracle/test_queue.py
     title: Oracle queue store, fencing, and extra-column unit tests
   - id: src-queue-worker-scheduler-tests
-    resource: src/py/tests/unit/framework/test_queue_worker_and_scheduler.py
+    resource: repo:src/py/tests/unit/framework/test_queue_worker_and_scheduler.py
     title: Distributed queue workers, retry/DLQ lifecycle, cron scheduler, and Django tasks tests
   - id: src-queue-backends-channels-tests
-    resource: src/py/tests/unit/framework/test_queue_backends_and_channels.py
+    resource: repo:src/py/tests/unit/framework/test_queue_backends_and_channels.py
     title: Queue backend configuration, stores, Lua promotion, and channel wiring tests
   - id: src-sqlite-returning-tests
-    resource: src/py/tests/unit/db/adapters/sqlite/test_driver.py
+    resource: repo:src/py/tests/unit/db/adapters/sqlite/test_driver.py
     title: SQLite statement completion and transaction regressions
   - id: src-postgres-transaction-tests
-    resource: src/py/tests/unit/db/adapters/postgres/test_driver.py
+    resource: repo:src/py/tests/unit/db/adapters/postgres/test_driver.py
     title: PostgreSQL transaction and affected-count regressions
   - id: src-postgres-copy-tests
-    resource: src/py/tests/unit/db/adapters/postgres/test_copy.py
+    resource: repo:src/py/tests/unit/db/adapters/postgres/test_copy.py
     title: PostgreSQL native COPY protocol, binary stream, cancellation, and buffer lifecycle unit tests
   - id: src-postgres-arrow-streams-tests
-    resource: src/py/tests/unit/db/adapters/postgres/test_arrow_streams.py
+    resource: repo:src/py/tests/unit/db/adapters/postgres/test_arrow_streams.py
     title: PostgreSQL native Arrow stream unit tests
   - id: src-db-doubles
-    resource: src/py/tests/unit/db/_doubles.py
+    resource: repo:src/py/tests/unit/db/_doubles.py
     title: Shared database broker, lease, awaitable, reader, and conformer doubles plus settle helper
   - id: src-db-pipeline-contract
-    resource: src/py/tests/unit/db/_pipeline_contract.py
+    resource: repo:src/py/tests/unit/db/_pipeline_contract.py
     title: Shared cross-engine pipeline exit contract scenarios
   - id: src-ext-import-boundary-tests
-    resource: src/py/tests/unit/extensions/test_import_boundaries.py
+    resource: repo:src/py/tests/unit/extensions/test_import_boundaries.py
     title: Extension AST import-boundary and SQLSpec public-seam gate tests
   - id: src-core-import-boundary-tests
-    resource: src/py/tests/unit/test_import_boundaries.py
+    resource: repo:src/py/tests/unit/test_import_boundaries.py
     title: Permanent core architectural import-boundary gates
   - id: src-postgres-notify-tests
-    resource: src/py/tests/unit/db/adapters/postgres/test_notify.py
+    resource: repo:src/py/tests/unit/db/adapters/postgres/test_notify.py
     title: PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests
   - id: src-testing-client-py
-    resource: src/py/vertebra/testing/_client.py
+    resource: repo:src/py/vertebra/testing/_client.py
     title: In-process SyncTestClient and AsyncTestClient HTTP, mount, and WebSocket test harness
   - id: src-testing-mounts-py
-    resource: src/py/vertebra/testing/_mounts.py
+    resource: repo:src/py/vertebra/testing/_mounts.py
     title: In-process mounted sub-app compilation, longest-prefix resolution, and LIFO lifespan manager
   - id: src-testing-websocket-py
-    resource: src/py/vertebra/testing/_websocket.py
+    resource: repo:src/py/vertebra/testing/_websocket.py
     title: In-process SyncWebSocketTestSession, AsyncWebSocketTestSession, and WebSocketDenialError
 ---
 
@@ -255,7 +255,7 @@ Vertebra runs verification gates across Rust (`cargo test`), Python (`pytest` + 
 
 ## 3. CI Matrix (`.github/workflows/ci.yml` & `security.yml`)
 
-[`.github/workflows/ci.yml`](../../../../.github/workflows/ci.yml)[^src-ci-yml] runs on `main` pushes, pull requests, a nightly schedule, and `workflow_dispatch`. `changes` (`dorny/paths-filter`) classifies diffs into `python` (`src/py/**`, `tools/**`, `pyproject.toml`, `README.md`, `uv.lock`), `db_code` (database packages, SQL extensions, DB integration tests, the database crates, `uv.lock`), `rust` and `rust_macos` (`src/rs/**`), `typescript` (`src/ts/**`, `biome.json`), `packaging` (`src/rs/vertebra-*/**`, wheel and server-binary scripts, `pyproject.toml`, `README.md`, `Makefile`), `docs`, and `ci` (`Makefile`, `.pre-commit-config.yaml`, `biome.json`, `.github/actions/**`, `.github/workflows/ci.yml`). `run_full` is set by `workflow_dispatch` and by the nightly run when `main` has a commit from the last 24 hours. [`.github/workflows/security.yml`](../../../../.github/workflows/security.yml)[^src-security-yml] scopes `zizmor` push/PR runs to `.github/**` (plus weekly schedule and `workflow_dispatch`).
+[`.github/workflows/ci.yml`](../../../../.github/workflows/ci.yml)[^src-ci-yml] runs on `main` pushes, pull requests, a nightly schedule, and `workflow_dispatch`. `changes` (`dorny/paths-filter`) classifies diffs into `python` (`src/py/**`, `tools/**`, `pyproject.toml`, `README.md`, `uv.lock`), `db_code` (database packages, SQL extensions, DB integration tests, the database crates, `uv.lock`), `rust` and `rust_macos` (`src/rs/**`), `typescript` (`src/ts/**`, `biome.json`), `packaging` (`src/rs/vertebra-*/**`, wheel and server-binary scripts, `pyproject.toml`, `README.md`, `Makefile`), `docs`, and `ci` (`Makefile`, `biome.json`, `.github/actions/**`, `.github/workflows/ci.yml`). `run_full` is set by `workflow_dispatch` and by the nightly run when `main` has a commit from the last 24 hours. [`.github/workflows/security.yml`](../../../../.github/workflows/security.yml)[^src-security-yml] scopes `zizmor` push/PR runs to `.github/**` (plus weekly schedule and `workflow_dispatch`).
 
 | Job | Runs When | Command | Matrix |
 |---|---|---|---|

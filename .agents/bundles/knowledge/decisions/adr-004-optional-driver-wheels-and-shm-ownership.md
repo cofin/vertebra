@@ -26,25 +26,25 @@ verified:
   commit: 067fa901
 sources:
 - id: src-python-packaging
-  resource: pyproject.toml
+  resource: repo:pyproject.toml
   title: Core distribution and optional engine dependencies
 - id: src-db-manifest
-  resource: src/rs/vertebra-db/Cargo.toml
+  resource: repo:src/rs/vertebra-db/Cargo.toml
   title: Shared Rust primitives and optional GCP and PyO3 features
 - id: src-db-py-async
-  resource: src/rs/vertebra-db/src/py_async.rs
+  resource: repo:src/rs/vertebra-db/src/py_async.rs
   title: Independent completion queues and producer-owned capsule callbacks
 - id: src-core-shm
-  resource: src/rs/vertebra-core/src/shm.rs
+  resource: repo:src/rs/vertebra-core/src/shm.rs
   title: C ABI capsule and shared-memory mapping lifetime
 - id: src-py-arrow-cursor
-  resource: src/rs/vertebra-py/src/db/cursor.rs
+  resource: repo:src/rs/vertebra-py/src/db/cursor.rs
   title: Core ArrowCursor adoption of a producer-owned mapping
 - id: src-named-arrow-allocation
-  resource: src/rs/vertebra-db/src/arrow_shm.rs::allocate_shm_region
+  resource: repo:src/rs/vertebra-db/src/arrow_shm.rs::allocate_shm_region
   title: Required named Arrow allocation
 - id: src-python-arrow-construction
-  resource: src/py/vertebra/db/arrow.py::ArrowCursor.from_rows
+  resource: repo:src/py/vertebra/db/arrow.py::ArrowCursor.from_rows
   title: Real IPC and native SHM construction
 ---
 

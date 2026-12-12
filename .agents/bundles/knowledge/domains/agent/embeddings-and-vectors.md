@@ -32,73 +32,73 @@ verified:
     commit: 067fa901
 sources:
   - id: src-adapters-oracle-driver-py
-    resource: src/py/vertebra/db/adapters/oracle/driver.py::SyncOracleDriver
+    resource: repo:src/py/vertebra/db/adapters/oracle/driver.py::SyncOracleDriver
     title: "Oracle drivers over the standalone vertebra._oracle module"
   - id: src-adapters-oracle-embeddings-py
-    resource: src/py/vertebra/db/adapters/oracle/embeddings.py
+    resource: repo:src/py/vertebra/db/adapters/oracle/embeddings.py
     title: "SQL embedding capability and facade"
   - id: src-adapters-postgres-embeddings-py
-    resource: src/py/vertebra/db/adapters/postgres/embeddings.py
+    resource: repo:src/py/vertebra/db/adapters/postgres/embeddings.py
     title: "SQL embedding capability and facade"
   - id: src-adapters-spanner-embeddings-py
-    resource: src/py/vertebra/db/adapters/spanner/embeddings.py
+    resource: repo:src/py/vertebra/db/adapters/spanner/embeddings.py
     title: "SQL embedding capability and facade"
   - id: src-adapters-bigquery-embeddings-py
-    resource: src/py/vertebra/db/adapters/bigquery/embeddings.py
+    resource: repo:src/py/vertebra/db/adapters/bigquery/embeddings.py
     title: "SQL embedding capability and facade"
   - id: src-embeddings-pushdown-py
-    resource: src/py/vertebra/embeddings/_pushdown.py
+    resource: repo:src/py/vertebra/embeddings/_pushdown.py
     title: "SQL embedding capability and facade"
   - id: src-vertebra-core-src-vector-rs
-    resource: src/rs/vertebra-core/src/vector.rs
+    resource: repo:src/rs/vertebra-core/src/vector.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/vector.rs)"
   - id: src-vertebra-py-src-vector-rs
-    resource: src/rs/vertebra-py/src/vector.rs
+    resource: repo:src/rs/vertebra-py/src/vector.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/vector.rs)"
   - id: src-vertebra-py-src-gcp-auth-rs
-    resource: src/rs/vertebra-py/src/gcp_auth.rs
+    resource: repo:src/rs/vertebra-py/src/gcp_auth.rs
     title: "Rust GCP OAuth token caches and HTTP/2 transport (src/rs/vertebra-py/src/gcp_auth.rs)"
   - id: src-vertebra-py-src-gcp-identity-rs
-    resource: src/rs/vertebra-py/src/gcp_identity.rs
+    resource: repo:src/rs/vertebra-py/src/gcp_identity.rs
     title: "Rust GCP OIDC ID token caches (src/rs/vertebra-py/src/gcp_identity.rs)"
   - id: src-vertebra-http-src-grpc-rs
-    resource: src/rs/vertebra-http/src/grpc.rs
+    resource: repo:src/rs/vertebra-http/src/grpc.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/grpc.rs)"
   - id: src-embeddings-init-py
-    resource: src/py/vertebra/embeddings/__init__.py
+    resource: repo:src/py/vertebra/embeddings/__init__.py
     title: "Python implementation module (src/py/vertebra/embeddings/__init__.py)"
   - id: src-embeddings-base-py
-    resource: src/py/vertebra/embeddings/_base.py
+    resource: repo:src/py/vertebra/embeddings/_base.py
     title: "Python implementation module (src/py/vertebra/embeddings/_base.py)"
   - id: src-embeddings-google-py
-    resource: src/py/vertebra/embeddings/_google.py
+    resource: repo:src/py/vertebra/embeddings/_google.py
     title: "Python implementation module (src/py/vertebra/embeddings/_google.py)"
   - id: src-embeddings-remote-py
-    resource: src/py/vertebra/embeddings/_remote.py
+    resource: repo:src/py/vertebra/embeddings/_remote.py
     title: "Python implementation module (src/py/vertebra/embeddings/_remote.py)"
   - id: src-embeddings-models-py
-    resource: src/py/vertebra/embeddings/_models.py
+    resource: repo:src/py/vertebra/embeddings/_models.py
     title: "Python implementation module (src/py/vertebra/embeddings/_models.py)"
   - id: src-embeddings-broker-py
-    resource: src/py/vertebra/embeddings/_broker.py
+    resource: repo:src/py/vertebra/embeddings/_broker.py
     title: "Python implementation module (src/py/vertebra/embeddings/_broker.py)"
   - id: src-embeddings-local-py
-    resource: src/py/vertebra/embeddings/_local.py
+    resource: repo:src/py/vertebra/embeddings/_local.py
     title: "Python implementation module (src/py/vertebra/embeddings/_local.py)"
   - id: src-framework-security-jwt-py
-    resource: src/py/vertebra/framework/security/jwt.py::JWKSVerifier
+    resource: repo:src/py/vertebra/framework/security/jwt.py::JWKSVerifier
     title: "Shared JWKSVerifier inbound JWT verification with key rotation"
   - id: src-cli-ai-py
-    resource: src/py/vertebra/cli/ai/models.py
+    resource: repo:src/py/vertebra/cli/ai/models.py
     title: "Python implementation module (src/py/vertebra/cli/ai/models.py)"
   - id: src-tests-unit-embeddings-test-vector-views-py
-    resource: src/py/tests/unit/embeddings/test_vector_views.py
+    resource: repo:src/py/tests/unit/embeddings/test_vector_views.py
     title: "Python implementation module (src/py/tests/unit/embeddings/test_vector_views.py)"
   - id: src-tests-unit-embeddings-test-google-embedders-py
-    resource: src/py/tests/unit/embeddings/test_google_embedders.py
+    resource: repo:src/py/tests/unit/embeddings/test_google_embedders.py
     title: "Python implementation module (src/py/tests/unit/embeddings/test_google_embedders.py)"
   - id: src-tests-unit-embeddings-test-embedding-broker-py
-    resource: src/py/tests/unit/embeddings/test_embedding_broker.py
+    resource: repo:src/py/tests/unit/embeddings/test_embedding_broker.py
     title: "Python implementation module (src/py/tests/unit/embeddings/test_embedding_broker.py)"
 ---
 

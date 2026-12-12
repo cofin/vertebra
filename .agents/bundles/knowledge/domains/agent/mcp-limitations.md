@@ -11,6 +11,9 @@ generated:
   by: flow/0.28.0
   at: "2026-11-12T01:15:00Z"
 verified:
+- by: agent:flow-learn
+  at: "2026-12-10T22:36:00Z"
+  commit: 045964f1
 - by: agent:coordinator
   at: "2026-12-08T02:15:00Z"
   commit: 8be11953
@@ -31,46 +34,49 @@ verified:
   commit: 18baadcd
 sources:
 - id: mcp-sessions
-  resource: src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore
+  resource: repo:src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore
   title: Per-process and CacheMCPSessionStore MCP session stores
 - id: mcp-tasks
-  resource: src/py/vertebra/agent/mcp/tasks.py::CacheMCPTaskStore
+  resource: repo:src/py/vertebra/agent/mcp/tasks.py::CacheMCPTaskStore
   title: SyncCacheStore-backed distributed MCP task store
 - id: mcp-sse
-  resource: src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker
+  resource: repo:src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker
   title: SSE replay broker with per-frame SyncCacheStore slots
 - id: a2a-task-cache
-  resource: src/py/vertebra/agent/a2a/task_cache.py::CacheA2ATaskStore
+  resource: repo:src/py/vertebra/agent/a2a/task_cache.py::CacheA2ATaskStore
   title: SyncCacheStore-backed A2A task store
 - id: a2a-push
-  resource: src/py/vertebra/agent/a2a/push.py::PushNotificationDispatcher
+  resource: repo:src/py/vertebra/agent/a2a/push.py::PushNotificationDispatcher
   title: Background A2A webhook dispatcher
 - id: mcp-ts-client
-  resource: src/ts/vertebra-client/src/agent/mcp.ts::MCPClient
+  resource: repo:src/ts/vertebra-client/src/agent/mcp.ts::MCPClient
   title: TypeScript MCP client and explicit session negotiation
 - id: mcp-identity
-  resource: src/py/vertebra/agent/core/identity.py::MtlsIdentitySource
+  resource: repo:src/py/vertebra/agent/core/identity.py::MtlsIdentitySource
   title: Immediate peer checks for trusted proxy mTLS identity
 - id: agent-plugin
-  resource: src/py/vertebra/agent/plugin.py::AgentPlugin.mount_native
+  resource: repo:src/py/vertebra/agent/plugin.py::AgentPlugin.mount_native
   title: Header-only native context construction without peer socket address
 - id: mcp-mrtr
-  resource: src/py/vertebra/agent/mcp/mrtr.py::CacheMRTRStore
+  resource: repo:src/py/vertebra/agent/mcp/mrtr.py::CacheMRTRStore
   title: Cache-backed MRTR store rejecting combined L1+L2 AsyncCacheStore instances
 - id: mcp-skills
-  resource: src/py/vertebra/agent/mcp/skills.py
+  resource: repo:src/py/vertebra/agent/mcp/skills.py
   title: MCP skill wire metadata assembly preserving first-defined keys
 - id: a2a-config
-  resource: src/py/vertebra/agent/a2a/config.py::A2AConfig
+  resource: repo:src/py/vertebra/agent/a2a/config.py::A2AConfig
   title: A2A configuration advertising HTTP+JSON unconditionally
 - id: acp-http-routes
-  resource: src/py/vertebra/agent/acp/routes.py::ACPMount
+  resource: repo:src/py/vertebra/agent/acp/routes.py::ACPMount
   title: Opt-in ACP Streamable HTTP profile and per-session capability tokens
 - id: mcp-oauth-proxy
-  resource: src/py/vertebra/agent/mcp/oauth_proxy.py::OAuthProxy
+  resource: repo:src/py/vertebra/agent/mcp/oauth_proxy.py::OAuthProxy
   title: OAuthProxy in-memory state and optional oauth extra for PyJWT signing
+- id: aistudio-exporter
+  resource: repo:src/py/vertebra/agent/aistudio/exporter.py::export_aistudio_app
+  title: AI Studio web export relaying ACP over HTTP only
 - id: gemini-live-bridge
-  resource: src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge
+  resource: repo:src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge
   title: GeminiLiveBridge optional acp websockets extra requirement
 ---
 
@@ -88,6 +94,7 @@ sources:
 - `ACPMount` keeps Streamable HTTP opt-in (`ACPConfig.enable_http_transport=False`, default `426 Upgrade Required`) until the ACP Streamable HTTP RFD is finalized; HTTP session state is process-local unless backed by a shared session store [^acp-http-routes].
 - `OAuthProxy` stores registered clients, authorization codes, and opaque proxy tokens in process-local memory by default, and JWT proxy token signing requires the optional `vertebra-core[oauth]` (`pyjwt[crypto]`) extra [^mcp-oauth-proxy].
 - `GeminiLiveBridge` and `ACPClient.from_websocket` require the optional `vertebra-core[acp]` (`websockets>=15.0`) extra for outbound WebSocket connections; offline unit tests inject fake upstream transports [^gemini-live-bridge].
+- The `--runtime web` AI Studio export's frontend opens an `ACPClient` WebSocket to `/api/acp`, but the generated `server.ts` relays `/api/acp` and `/api/mcp` to `VERTEBRA_URL` with plain HTTP `fetch` and handles no WebSocket upgrade, so the ACP status stays in preview mode; the Python runtime export serves ACP from the Vertebra app itself [^aistudio-exporter].
 <!-- truth: end -->
 
 ## Scope & Operational Notes
@@ -114,4 +121,5 @@ Shared MCP continuations require a shared signing key and atomically consumed re
 [^a2a-config]: `src/py/vertebra/agent/a2a/config.py::A2AConfig` — A2A configuration advertising `HTTP+JSON` unconditionally.
 [^acp-http-routes]: `src/py/vertebra/agent/acp/routes.py::ACPMount` — Opt-in ACP Streamable HTTP profile and per-session capability tokens.
 [^mcp-oauth-proxy]: `src/py/vertebra/agent/mcp/oauth_proxy.py::OAuthProxy` — `OAuthProxy` process-local defaults and optional `oauth` extra for PyJWT signing.
+[^aistudio-exporter]: `src/py/vertebra/agent/aistudio/exporter.py::export_aistudio_app` — Generated web `server.ts` proxies ACP and MCP over HTTP `fetch` only.
 [^gemini-live-bridge]: `src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge` — `GeminiLiveBridge` optional `acp` extra requirement for live upstream sockets.

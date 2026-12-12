@@ -24,55 +24,55 @@ verified:
     commit: ebe14eed
 sources:
   - id: src-framework-security-plugin-py
-    resource: src/py/vertebra/framework/security/plugin.py
+    resource: repo:src/py/vertebra/framework/security/plugin.py
     title: SecurityPlugin guards, RateLimitGuard, CsrfMiddleware, JWTAuthGuard, and JWKSVerifier
   - id: src-telemetry-plugin-py
-    resource: src/py/vertebra/telemetry/plugin.py
+    resource: repo:src/py/vertebra/telemetry/plugin.py
     title: TelemetryPlugin request span guard, before_send hook, and logging lifecycle
   - id: src-server-platform-py
-    resource: src/py/vertebra/server/platform.py
+    resource: repo:src/py/vertebra/server/platform.py
     title: ZPagesPlugin RPC tracker and adapter discovery
   - id: src-server-responses-py
-    resource: src/py/vertebra/server/_responses.py
+    resource: repo:src/py/vertebra/server/_responses.py
     title: Native dispatch before_send predicate (_runs_before_send)
   - id: src-server-handler-spec-py
-    resource: src/py/vertebra/server/_handler_spec.py
+    resource: repo:src/py/vertebra/server/_handler_spec.py
     title: Inertia handler wrapping in compile_handler_spec
   - id: src-framework-inertia-init-py
-    resource: src/py/vertebra/framework/inertia/__init__.py
+    resource: repo:src/py/vertebra/framework/inertia/__init__.py
     title: InertiaPlugin middleware pair and SSR client adoption
   - id: src-framework-queues-plugin-py
-    resource: src/py/vertebra/framework/queues/plugin.py
+    resource: repo:src/py/vertebra/framework/queues/plugin.py
     title: QueuePlugin application binding
   - id: src-framework-stores-py
-    resource: src/py/vertebra/framework/stores.py
+    resource: repo:src/py/vertebra/framework/stores.py
     title: StoresPlugin store registration
   - id: src-telemetry-logger-py
-    resource: src/py/vertebra/telemetry/logger.py
+    resource: repo:src/py/vertebra/telemetry/logger.py
     title: LoggingConfig.configure_stdlib root logger setup
   - id: src-security-rate-limit-py
-    resource: src/py/vertebra/framework/security/rate_limit.py
+    resource: repo:src/py/vertebra/framework/security/rate_limit.py
     title: Trusted-proxy hop extraction and non-empty trusted_proxies validation
   - id: src-security-principal-py
-    resource: src/py/vertebra/framework/security/_principal.py
+    resource: repo:src/py/vertebra/framework/security/_principal.py
     title: Evidence trait matching and CredentialRestrictions resolution
   - id: src-security-step-up-py
-    resource: src/py/vertebra/framework/security/step_up.py
+    resource: repo:src/py/vertebra/framework/security/step_up.py
     title: StepUpGrantState evidence_traits purpose prefix contract
   - id: src-security-sessions-py
-    resource: src/py/vertebra/framework/security/sessions.py
+    resource: repo:src/py/vertebra/framework/security/sessions.py
     title: KVSessionStore and SQLSpecSessionStore account index and rebind semantics
   - id: src-server-guards-py
-    resource: src/py/vertebra/server/_guards.py
+    resource: repo:src/py/vertebra/server/_guards.py
     title: Guard AuthorizationSnapshot DI override restriction intersection
   - id: src-asgi-ws-bridge-py
-    resource: src/py/vertebra/server/_asgi/_ws_bridge.py
+    resource: repo:src/py/vertebra/server/_asgi/_ws_bridge.py
     title: AsgiWebSocketRegistry session tracking without periodic background recheck
   - id: src-auth-oauth-accounts-py
-    resource: src/py/vertebra/framework/auth/oauth_accounts.py
+    resource: repo:src/py/vertebra/framework/auth/oauth_accounts.py
     title: OAuthAccountService account ID generation and ProviderTokenSet storage
   - id: src-pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: Optional cryptography dependency extra declaration
 ---
 

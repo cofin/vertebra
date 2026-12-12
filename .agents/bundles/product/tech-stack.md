@@ -30,88 +30,88 @@ verified:
     commit: ff9f78cb
 sources:
   - id: src-pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: "Python package metadata, dependencies, and tool configuration"
   - id: src-cargo-toml
-    resource: src/rs/Cargo.toml
+    resource: repo:src/rs/Cargo.toml
     title: "Rust crate manifest (src/rs/Cargo.toml)"
   - id: src-vertebra-core-cargo-toml
-    resource: src/rs/vertebra-core/Cargo.toml
+    resource: repo:src/rs/vertebra-core/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-core/Cargo.toml)"
   - id: src-vertebra-http-cargo-toml
-    resource: src/rs/vertebra-http/Cargo.toml
+    resource: repo:src/rs/vertebra-http/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-http/Cargo.toml)"
   - id: src-vertebra-py-cargo-toml
-    resource: src/rs/vertebra-py/Cargo.toml
+    resource: repo:src/rs/vertebra-py/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-py/Cargo.toml)"
   - id: src-vertebra-bundler-cargo-toml
-    resource: src/rs/vertebra-bundler/Cargo.toml
+    resource: repo:src/rs/vertebra-bundler/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-bundler/Cargo.toml)"
   - id: src-vertebra-storage-cargo-toml
-    resource: src/rs/vertebra-storage/Cargo.toml
+    resource: repo:src/rs/vertebra-storage/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-storage/Cargo.toml)"
   - id: src-vertebra-db-cargo-toml
-    resource: src/rs/vertebra-db/Cargo.toml
+    resource: repo:src/rs/vertebra-db/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-db/Cargo.toml)"
   - id: src-vertebra-mysql-cargo-toml
-    resource: src/rs/vertebra-mysql/Cargo.toml
+    resource: repo:src/rs/vertebra-mysql/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-mysql/Cargo.toml)"
   - id: src-vertebra-bigquery-cargo-toml
-    resource: src/rs/vertebra-bigquery/Cargo.toml
+    resource: repo:src/rs/vertebra-bigquery/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-bigquery/Cargo.toml)"
   - id: src-vertebra-mssql-cargo-toml
-    resource: src/rs/vertebra-mssql/Cargo.toml
+    resource: repo:src/rs/vertebra-mssql/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-mssql/Cargo.toml)"
   - id: src-vertebra-oracle-cargo-toml
-    resource: src/rs/vertebra-oracle/Cargo.toml
+    resource: repo:src/rs/vertebra-oracle/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-oracle/Cargo.toml)"
   - id: src-vertebra-spanner-cargo-toml
-    resource: src/rs/vertebra-spanner/Cargo.toml
+    resource: repo:src/rs/vertebra-spanner/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-spanner/Cargo.toml)"
   - id: src-vertebra-databricks-cargo-toml
-    resource: src/rs/vertebra-databricks/Cargo.toml
+    resource: repo:src/rs/vertebra-databricks/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-databricks/Cargo.toml)"
   - id: src-vertebra-db2-cargo-toml
-    resource: src/rs/vertebra-db2/Cargo.toml
+    resource: repo:src/rs/vertebra-db2/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-db2/Cargo.toml)"
   - id: src-vertebra-duckdb-cargo-toml
-    resource: src/rs/vertebra-duckdb/Cargo.toml
+    resource: repo:src/rs/vertebra-duckdb/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-duckdb/Cargo.toml)"
   - id: src-vertebra-mongodb-cargo-toml
-    resource: src/rs/vertebra-mongodb/Cargo.toml
+    resource: repo:src/rs/vertebra-mongodb/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-mongodb/Cargo.toml)"
   - id: src-vertebra-postgres-cargo-toml
-    resource: src/rs/vertebra-postgres/Cargo.toml
+    resource: repo:src/rs/vertebra-postgres/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-postgres/Cargo.toml)"
   - id: src-vertebra-sqlite-cargo-toml
-    resource: src/rs/vertebra-sqlite/Cargo.toml
+    resource: repo:src/rs/vertebra-sqlite/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-sqlite/Cargo.toml)"
   - id: src-vertebra-redis-cargo-toml
-    resource: src/rs/vertebra-redis/Cargo.toml
+    resource: repo:src/rs/vertebra-redis/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-redis/Cargo.toml)"
   - id: src-vertebra-valkey-cargo-toml
-    resource: src/rs/vertebra-valkey/Cargo.toml
+    resource: repo:src/rs/vertebra-valkey/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-valkey/Cargo.toml)"
   - id: src-vertebra-sybase-cargo-toml
-    resource: src/rs/vertebra-sybase/Cargo.toml
+    resource: repo:src/rs/vertebra-sybase/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-sybase/Cargo.toml)"
   - id: src-vertebra-resp-cargo-toml
-    resource: src/rs/vertebra-resp/Cargo.toml
+    resource: repo:src/rs/vertebra-resp/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-resp/Cargo.toml)"
   - id: src-package-json
-    resource: src/ts/vertebra-client/package.json
+    resource: repo:src/ts/vertebra-client/package.json
     title: "TypeScript package manifest (src/ts/vertebra-client/package.json)"
   - id: src-tsup-config-ts
-    resource: src/ts/vertebra-client/tsup.config.ts
+    resource: repo:src/ts/vertebra-client/tsup.config.ts
     title: "TypeScript client module (src/ts/vertebra-client/tsup.config.ts)"
   - id: src-cli-init-py
-    resource: src/py/vertebra/cli/__init__.py
+    resource: repo:src/py/vertebra/cli/__init__.py
     title: "Python implementation module (src/py/vertebra/cli/__init__.py)"
   - id: src-ci-yml
-    resource: .github/workflows/ci.yml
+    resource: repo:.github/workflows/ci.yml
     title: "GitHub Actions workflow (ci.yml)"
   - id: src-makefile
-    resource: Makefile
+    resource: repo:Makefile
     title: "Canonical polyglot build, test, lint, docs, and benchmark targets"
 ---
 

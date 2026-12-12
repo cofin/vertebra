@@ -28,37 +28,37 @@ verified:
   commit: 067fa901
 sources:
 - id: py-store
-  resource: src/py/vertebra/storage/_store.py::SyncObjectStore
+  resource: repo:src/py/vertebra/storage/_store.py::SyncObjectStore
   title: Python SyncObjectStore and AsyncObjectStore facades
 - id: py-signing
-  resource: src/py/vertebra/storage/_signing.py::SigningConfig
+  resource: repo:src/py/vertebra/storage/_signing.py::SigningConfig
   title: Python SigningConfig and multicloud URL presigning/verification bridge
 - id: storage-lib-rs
-  resource: src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes
+  resource: repo:src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes
   title: PyO3 buffer extraction for vertebra._storage
 - id: storage-store-rs
-  resource: src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
+  resource: repo:src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
   title: Rust ObjectStoreEngine file I/O, fsync, copy, rename, and compose
 - id: storage-oci-rs
-  resource: src/rs/vertebra-storage/src/oci.rs::OciObjectStore
+  resource: repo:src/rs/vertebra-storage/src/oci.rs::OciObjectStore
   title: Native OCI Object Storage REST backend and PAR verification
 - id: storage-signing-rs
-  resource: src/rs/vertebra-storage/src/signing.rs::verify_gcs_v4_url
+  resource: repo:src/rs/vertebra-storage/src/signing.rs::verify_gcs_v4_url
   title: Native S3/R2 SigV4, GCS V4, Azure SAS, and HMAC URL verification
 - id: storage-cargo
-  resource: src/rs/vertebra-storage/Cargo.toml
+  resource: repo:src/rs/vertebra-storage/Cargo.toml
   title: object_store dependency pin and enabled backends
 - id: ext-django-storage
-  resource: src/py/vertebra/extensions/django/storage.py::DjangoStorage
+  resource: repo:src/py/vertebra/extensions/django/storage.py::DjangoStorage
   title: Django storage backend integration
 - id: ext-sqlspec-storage
-  resource: src/py/vertebra/extensions/sqlspec/storage.py::ObjectStoreBackend
+  resource: repo:src/py/vertebra/extensions/sqlspec/storage.py::ObjectStoreBackend
   title: SQLSpec storage backend and direct Arrow write support
 - id: py-arrow-codec
-  resource: src/py/vertebra/storage/_arrow.py
+  resource: repo:src/py/vertebra/storage/_arrow.py
   title: Demand-driven Parquet, Arrow IPC, and CSV storage codecs
 - id: bench-micro
-  resource: tools/benchmarks/micro.py::benchmark_arrow_storage_pipeline
+  resource: repo:tools/benchmarks/micro.py::benchmark_arrow_storage_pipeline
   title: Direct streaming vs buffered Arrow storage microbenchmark
 ---
 

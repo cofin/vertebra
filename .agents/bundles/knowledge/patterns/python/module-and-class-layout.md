@@ -30,28 +30,28 @@ verified:
     commit: f741701
 sources:
   - id: src-init-py
-    resource: src/py/vertebra/__init__.py
+    resource: repo:src/py/vertebra/__init__.py
     title: "Python implementation module (src/py/vertebra/__init__.py)"
   - id: src-framework-init-py
-    resource: src/py/vertebra/framework/__init__.py
+    resource: repo:src/py/vertebra/framework/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/__init__.py)"
   - id: src-framework-app-py
-    resource: src/py/vertebra/framework/_app.py
+    resource: repo:src/py/vertebra/framework/_app.py
     title: "Python implementation module (src/py/vertebra/framework/_app.py)"
   - id: src-framework-router-py
-    resource: src/py/vertebra/framework/_router.py
+    resource: repo:src/py/vertebra/framework/_router.py
     title: "Python implementation module (src/py/vertebra/framework/_router.py)"
   - id: src-utils-module-loader-py
-    resource: src/py/vertebra/utils/module_loader.py
+    resource: repo:src/py/vertebra/utils/module_loader.py
     title: "Python implementation module (src/py/vertebra/utils/module_loader.py)"
   - id: src-typing-py
-    resource: src/py/vertebra/typing.py
+    resource: repo:src/py/vertebra/typing.py
     title: "Python implementation module (src/py/vertebra/typing.py)"
   - id: src-typing-py-2
-    resource: src/py/vertebra/_typing.py
+    resource: repo:src/py/vertebra/_typing.py
     title: "Python implementation module (src/py/vertebra/_typing.py)"
   - id: src-pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: "Python package metadata, dependencies, and tool configuration"
 ---
 

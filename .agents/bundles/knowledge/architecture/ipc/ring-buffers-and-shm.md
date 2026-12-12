@@ -24,34 +24,34 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-core-src-shm-rs
-    resource: src/rs/vertebra-core/src/shm.rs
+    resource: repo:src/rs/vertebra-core/src/shm.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/shm.rs)"
   - id: src-vertebra-core-src-buffer-rs
-    resource: src/rs/vertebra-core/src/buffer.rs
+    resource: repo:src/rs/vertebra-core/src/buffer.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/buffer.rs)"
   - id: src-vertebra-core-src-channel-rs
-    resource: src/rs/vertebra-core/src/channel.rs
+    resource: repo:src/rs/vertebra-core/src/channel.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/channel.rs)"
   - id: src-vertebra-core-src-notify-rs
-    resource: src/rs/vertebra-core/src/notify.rs
+    resource: repo:src/rs/vertebra-core/src/notify.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/notify.rs)"
   - id: src-vertebra-core-src-sync-rs
-    resource: src/rs/vertebra-core/src/sync.rs
+    resource: repo:src/rs/vertebra-core/src/sync.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/sync.rs)"
   - id: src-vertebra-core-src-platform-linux-rs
-    resource: src/rs/vertebra-core/src/platform/linux.rs
+    resource: repo:src/rs/vertebra-core/src/platform/linux.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/platform/linux.rs)"
   - id: src-vertebra-core-src-platform-macos-rs
-    resource: src/rs/vertebra-core/src/platform/macos.rs
+    resource: repo:src/rs/vertebra-core/src/platform/macos.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/platform/macos.rs)"
   - id: src-vertebra-core-src-platform-windows-rs
-    resource: src/rs/vertebra-core/src/platform/windows.rs
+    resource: repo:src/rs/vertebra-core/src/platform/windows.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/platform/windows.rs)"
   - id: src-vertebra-core-src-broker-rs
-    resource: src/rs/vertebra-core/src/broker/mod.rs
+    resource: repo:src/rs/vertebra-core/src/broker/mod.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs)"
   - id: src-vertebra-core-src-broker-statement-cache-rs
-    resource: src/rs/vertebra-core/src/broker/statement_cache.rs
+    resource: repo:src/rs/vertebra-core/src/broker/statement_cache.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/broker/statement_cache.rs)"
 ---
 

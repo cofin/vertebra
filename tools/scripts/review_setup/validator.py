@@ -26,6 +26,9 @@ from tools.scripts.review_setup.manifest import (
 )
 from tools.scripts.review_setup.markdown import MarkdownDocument
 
+_URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_REPO_LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")
+
 __all__: list[str] = [
     "ReviewSetupValidator",
 ]
@@ -99,7 +102,7 @@ class ReviewSetupValidator:
         return None
 
     def _check_bundles(self) -> list[ReviewIssue]:
-        """Validate OKF v0.2 frontmatter, truth budgets, commit SHAs, and absence of completed top-level specs."""
+        """Validate OKF v0.3 frontmatter, truth budgets, commit SHAs, and absence of completed top-level specs."""
         issues: list[ReviewIssue] = []
         bundles_root = self.repo_root / ".agents/bundles"
         if not bundles_root.exists():
@@ -112,13 +115,13 @@ class ReviewSetupValidator:
         index_file = bundles_root / "index.md"
         if index_file.exists():
             doc = MarkdownDocument.parse(index_file)
-            if doc.frontmatter.get("okf_version") != "0.2":
+            if doc.frontmatter.get("okf_version") != "0.3":
                 issues.append(
                     ReviewIssue(
                         "bundles",
                         str(index_file.relative_to(self.repo_root)),
                         1,
-                        "bundles root index.md missing 'okf_version: \"0.2\"'",
+                        "bundles root index.md missing 'okf_version: \"0.3\"'",
                     )
                 )
 
@@ -273,8 +276,8 @@ class ReviewSetupValidator:
                         elif isinstance(src_entry, str) and src_entry.startswith("resource:"):
                             res_val = src_entry.split(":", 1)[1].strip()
                         if res_val:
-                            file_part = res_val.split("::", 1)[0].strip()
-                            if file_part and not (self.repo_root / file_part).exists():
+                            resolved_source = self._resolve_source_path(bundles_root, md_path, res_val)
+                            if resolved_source is not None and not resolved_source.exists():
                                 issues.append(
                                     ReviewIssue(
                                         "bundles",
@@ -383,6 +386,31 @@ class ReviewSetupValidator:
                         )
 
         return issues
+
+    def _resolve_source_path(self, bundles_root: Path, md_path: Path, resource: str) -> Path | None:
+        """Resolve an OKF v0.3 ``sources[].resource`` to a local file.
+
+        ``repo:<path>[::Symbol | :start[-end]]`` resolves from the repository root, a leading ``/``
+        from the bundle root, and a bare path from the containing file's directory.
+
+        Args:
+            bundles_root: The OKF bundle root directory.
+            md_path: The concept file that declares the source.
+            resource: The raw ``resource`` value.
+
+        Returns:
+            The local path to check, or ``None`` for external URIs that have no local file.
+        """
+        if resource.startswith("repo:"):
+            target = resource.removeprefix("repo:").split("#", 1)[0].split("::", 1)[0]
+            target = _REPO_LINE_SUFFIX.sub("", target).strip().lstrip("/")
+            return self.repo_root / target
+        if _URI_SCHEME.match(resource) or resource.startswith("//"):
+            return None
+        target = resource.split("#", 1)[0].split("::", 1)[0].strip()
+        if target.startswith("/"):
+            return bundles_root / target.lstrip("/")
+        return md_path.parent / target
 
     @staticmethod
     def _extract_module_exports(tree: ast.Module) -> set[str] | None:

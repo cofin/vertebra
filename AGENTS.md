@@ -20,7 +20,7 @@ Commits remain local unless the user explicitly asks for delivery. Never create,
 
 ## Canonical Bundle Entry Points
 
-- [Bundle Index](.agents/bundles/index.md) — OKF v0.2 root index for product, nested knowledge, and lazy specs/research
+- [Bundle Index](.agents/bundles/index.md) — OKF v0.3 root index for product, nested knowledge, and lazy specs/research
 - [Product Definition](.agents/bundles/product/product.md) — Product vision, runtime topologies, and protocol capabilities
 - [Product Guidelines](.agents/bundles/product/product-guidelines.md) — Clean-break domain naming rules, hot-path invariants, and module layout
 - [Tech Stack](.agents/bundles/product/tech-stack.md) — Python 3.12–3.15 and 3.14t/3.15t, Rust crates, and TypeScript client stack
@@ -34,7 +34,7 @@ Commits remain local unless the user explicitly asks for delivery. Never create,
 make setup-env   # Configure public uv, bun/npm, and cargo registries on hosts whose mirrors replace them; no-op elsewhere
 make install     # Fresh setup: destroy .venv + clean, setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc, bun install/build, make dev
 make dev         # Build non-extension Rust crates and install debug PyO3 extensions (_vertebra, _bundler, _storage, _mysql, _bigquery, _databricks, _db2, _mongodb, _mssql, _spanner, _duckdb, _oracle, _postgres, _sqlite, _sybase, _redis, _valkey)
-make lint        # Auto-fix TS (Biome), Python (Ruff), Rust (rustfmt + Clippy --features tls,http3,compression,gcp,vertebra-mysql/test-server), and run TS typecheck (tsc --noEmit + tsconfig.test.json) + Mypy + bare Pyright (src/py/vertebra, tools) + check_extras + check_package_metadata + 17-extension fail-loud stubtest
+make lint        # Auto-fix TS (Biome), Python (Ruff), Rust (rustfmt + Clippy --features tls,http3,compression,gcp,vertebra-mysql/test-server), and run TS typecheck (tsc --noEmit + tsconfig.test.json) + Mypy + bare Pyright (src/py/vertebra, tools) + check_extras + check_package_metadata + 17-extension fail-loud stubtest + review-check
 make lint-all    # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs): Biome, tsc --noEmit + tsconfig.test.json, Ruff, Mypy, bare Pyright (src/py/vertebra, tools), check_extras, check_package_metadata, 17-extension fail-loud stubtest, rustfmt, and Clippy (--features tls,http3,compression,gcp,vertebra-mysql/test-server)
 make review-check # Optional local check for review capability manifests, skills, agents, and privacy constraints
 make review-route # Route changed files to owning review areas and shards (BASE=origin/main)
@@ -75,5 +75,5 @@ make bench-micro # Run Python microbenchmarks across hot-path primitives and war
 make bench-baseline # Run rs-bench and record baseline performance metrics (NAME=pre-cleanup by default)
 make bench-check # Run rs-bench, compare current benchmarks against baseline (BASELINE=pre-cleanup by default), and enforce regression thresholds
 make release     # On a non-main branch: check package metadata, bump versions (bump=patch|minor|major, or no bump to finalize a pre-release), relock uv/cargo, build docs, print next steps (make pre-release version=X.Y.Z-alpha.N for pre-releases; release.yaml blocks git pins and tag/version mismatches)
-make upgrade     # Upgrade uv, cargo, bun, and pre-commit dependencies
+make upgrade     # Upgrade uv, cargo, and bun dependencies
 ```

@@ -35,94 +35,94 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-http-src-dispatcher-streams-rs
-    resource: src/rs/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry
+    resource: repo:src/rs/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry
     title: "Response stream registry and close sink"
   - id: src-vertebra-core-src-transport-ring-pair-rs
-    resource: src/rs/vertebra-core/src/transport/ring_pair.rs::ClosedStreamRing
+    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::ClosedStreamRing
     title: "Per-worker closed-stream ring"
   - id: src-vertebra-http-src-lib-rs
-    resource: src/rs/vertebra-http/src/lib.rs
+    resource: repo:src/rs/vertebra-http/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/lib.rs)"
   - id: src-vertebra-http-src-body-rs
-    resource: src/rs/vertebra-http/src/body.rs
+    resource: repo:src/rs/vertebra-http/src/body.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/body.rs)"
   - id: src-vertebra-http-src-mcp-bridge-rs
-    resource: src/rs/vertebra-http/src/mcp_bridge.rs
+    resource: repo:src/rs/vertebra-http/src/mcp_bridge.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/mcp_bridge.rs)"
   - id: src-vertebra-http-src-response-rs
-    resource: src/rs/vertebra-http/src/response.rs
+    resource: repo:src/rs/vertebra-http/src/response.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/response.rs)"
   - id: src-vertebra-http-src-server-rs
-    resource: src/rs/vertebra-http/src/server.rs
+    resource: repo:src/rs/vertebra-http/src/server.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/server.rs)"
   - id: src-vertebra-http-src-cors-rs
-    resource: src/rs/vertebra-http/src/cors.rs
+    resource: repo:src/rs/vertebra-http/src/cors.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/cors.rs)"
   - id: src-vertebra-http-src-compression-rs
-    resource: src/rs/vertebra-http/src/compression.rs
+    resource: repo:src/rs/vertebra-http/src/compression.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/compression.rs)"
   - id: src-vertebra-http-src-assets-rs
-    resource: src/rs/vertebra-http/src/assets.rs
+    resource: repo:src/rs/vertebra-http/src/assets.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/assets.rs)"
   - id: src-vertebra-http-src-h2c-rs
-    resource: src/rs/vertebra-http/src/h2c.rs
+    resource: repo:src/rs/vertebra-http/src/h2c.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/h2c.rs)"
   - id: src-vertebra-http-src-http3-rs
-    resource: src/rs/vertebra-http/src/http3.rs
+    resource: repo:src/rs/vertebra-http/src/http3.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/http3.rs)"
   - id: src-vertebra-http-src-tls-rs
-    resource: src/rs/vertebra-http/src/tls.rs
+    resource: repo:src/rs/vertebra-http/src/tls.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/tls.rs)"
   - id: src-vertebra-http-src-health-rs
-    resource: src/rs/vertebra-http/src/health.rs
+    resource: repo:src/rs/vertebra-http/src/health.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/health.rs)"
   - id: src-vertebra-http-src-hmr-rs
-    resource: src/rs/vertebra-http/src/hmr.rs
+    resource: repo:src/rs/vertebra-http/src/hmr.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/hmr.rs)"
   - id: src-vertebra-http-src-payload-rs
-    resource: src/rs/vertebra-http/src/payload.rs
+    resource: repo:src/rs/vertebra-http/src/payload.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/payload.rs)"
   - id: src-vertebra-http-src-multipart-rs
-    resource: src/rs/vertebra-http/src/multipart.rs
+    resource: repo:src/rs/vertebra-http/src/multipart.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/multipart.rs)"
   - id: src-vertebra-http-src-access-log-rs
-    resource: src/rs/vertebra-http/src/access_log.rs
+    resource: repo:src/rs/vertebra-http/src/access_log.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/access_log.rs)"
   - id: src-vertebra-http-src-profile-rs
-    resource: src/rs/vertebra-http/src/profile.rs
+    resource: repo:src/rs/vertebra-http/src/profile.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/profile.rs)"
   - id: src-vertebra-http-src-discovery-rs
-    resource: src/rs/vertebra-http/src/discovery.rs
+    resource: repo:src/rs/vertebra-http/src/discovery.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/discovery.rs)"
   - id: src-vertebra-http-src-grpc-rs
-    resource: src/rs/vertebra-http/src/grpc.rs
+    resource: repo:src/rs/vertebra-http/src/grpc.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/grpc.rs)"
   - id: src-vertebra-http-src-sse-rs
-    resource: src/rs/vertebra-http/src/sse.rs
+    resource: repo:src/rs/vertebra-http/src/sse.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/sse.rs)"
   - id: src-vertebra-http-src-ws-mount-rs
-    resource: src/rs/vertebra-http/src/ws_mount.rs
+    resource: repo:src/rs/vertebra-http/src/ws_mount.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/ws_mount.rs)"
   - id: src-vertebra-http-src-realtime-rs
-    resource: src/rs/vertebra-http/src/realtime.rs
+    resource: repo:src/rs/vertebra-http/src/realtime.rs
     title: "Authorized realtime upgrade, grant store, and connection task"
   - id: src-vertebra-core-src-ipc-rs
-    resource: src/rs/vertebra-core/src/ipc.rs
+    resource: repo:src/rs/vertebra-core/src/ipc.rs
     title: "IPC frame flags and the reserved PUBSUB_STREAM_ID"
   - id: src-vertebra-http-src-pubsub-rs
-    resource: src/rs/vertebra-http/src/pubsub.rs
+    resource: repo:src/rs/vertebra-http/src/pubsub.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/pubsub.rs)"
   - id: src-vertebra-http-src-dispatcher-direct-rs
-    resource: src/rs/vertebra-http/src/dispatcher/direct.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/direct.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/direct.rs)"
   - id: src-vertebra-http-src-webtransport-rs
-    resource: src/rs/vertebra-http/src/webtransport.rs
+    resource: repo:src/rs/vertebra-http/src/webtransport.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/webtransport.rs)"
   - id: src-vertebra-core-src-logger-rs
-    resource: src/rs/vertebra-core/src/logger.rs
+    resource: repo:src/rs/vertebra-core/src/logger.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/logger.rs)"
   - id: src-vertebra-http-src-zpages-rs
-    resource: src/rs/vertebra-http/src/zpages.rs
+    resource: repo:src/rs/vertebra-http/src/zpages.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/zpages.rs)"
 ---
 

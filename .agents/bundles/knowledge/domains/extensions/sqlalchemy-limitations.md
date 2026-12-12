@@ -13,7 +13,7 @@ tags:
 generated:
   by: flow/0.30.1
   at: "2026-11-17T05:55:00Z"
-last_reviewed_commit: 06e99fbf
+x-last_reviewed_commit: 06e99fbf
 verified:
   - by: agent:bb-executor
     at: "2026-11-21T01:17:00Z"
@@ -23,43 +23,43 @@ verified:
     commit: 5a833832
 sources:
   - id: src-extensions-sqlalchemy-async-adapter
-    resource: src/py/vertebra/extensions/sqlalchemy/async_adapter.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/async_adapter.py
     title: SQLAlchemy asyncio DBAPI adapter with greenlet and termination support
   - id: src-extensions-sqlalchemy-dialects-base
-    resource: src/py/vertebra/extensions/sqlalchemy/dialects/_base.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/_base.py
     title: Shared SQLAlchemy 2.1 dialect mixins and disconnect detection
   - id: src-extensions-sqlalchemy-pool
-    resource: src/py/vertebra/extensions/sqlalchemy/pool.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/pool.py
     title: SyncBrokerPool and AsyncBrokerPool SQLAlchemy Pool implementations
   - id: src-extensions-sqlalchemy-duckdb
-    resource: src/py/vertebra/extensions/sqlalchemy/dialects/duckdb.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/duckdb.py
     title: DuckDB dialect requiring duckdb_engine via sqlalchemy-duckdb extra
   - id: src-extensions-sqlalchemy-bigquery
-    resource: src/py/vertebra/extensions/sqlalchemy/dialects/bigquery.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/bigquery.py
     title: BigQuery dialect requiring sqlalchemy_bigquery via sqlalchemy-gcp extra
   - id: src-extensions-sqlalchemy-spanner
-    resource: src/py/vertebra/extensions/sqlalchemy/dialects/spanner.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/spanner.py
     title: Spanner and Spangres dialects and disabled two-phase commit
   - id: src-extensions-sqlalchemy-oracle
-    resource: src/py/vertebra/extensions/sqlalchemy/dialects/oracle.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/oracle.py
     title: Oracle dialect version lookup and cursor.var() RETURNING execution context
   - id: src-extensions-sqlalchemy-mssql
-    resource: src/py/vertebra/extensions/sqlalchemy/dialects/mssql.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/mssql.py
     title: SQL Server dialect version lookup and OUTPUT nextset() execution context
   - id: src-extensions-sqlalchemy-sqlite
-    resource: src/py/vertebra/extensions/sqlalchemy/dialects/sqlite.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/sqlite.py
     title: SQLite StaticPool selection and transaction-free do_ping
   - id: src-extensions-sqlalchemy-postgresql
-    resource: src/py/vertebra/extensions/sqlalchemy/dialects/postgresql.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/postgresql.py
     title: PostgreSQL dialect cast colspecs and base insert_executemany_returning
   - id: src-extensions-sqlalchemy-alembic-impl
-    resource: src/py/vertebra/extensions/sqlalchemy/alembic/impl.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/alembic/impl.py
     title: Alembic DefaultImpl subclasses and Spanner online DDL batching
   - id: src-db-dbapi-sync
-    resource: src/py/vertebra/db/dbapi/_sync.py
+    resource: repo:src/py/vertebra/db/dbapi/_sync.py
     title: Synchronous PEP 249 module, native cursor handoff, transaction state, and native exception re-exports
   - id: src-db-dbapi-async
-    resource: src/py/vertebra/db/dbapi/_async.py
+    resource: repo:src/py/vertebra/db/dbapi/_async.py
     title: Asynchronous PEP 249 module, native cursor handoff, and transaction control
 ---
 

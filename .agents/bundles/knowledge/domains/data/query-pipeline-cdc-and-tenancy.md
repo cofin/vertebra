@@ -23,97 +23,97 @@ verified:
     commit: c526639f
 sources:
   - id: src-postgres-stream-rs
-    resource: src/rs/vertebra-postgres/src/replication/stream.rs::ReplicationSession
+    resource: repo:src/rs/vertebra-postgres/src/replication/stream.rs::ReplicationSession
     title: "Bounded replication session, publication leases and shutdown"
   - id: src-postgres-pgoutput-rs
-    resource: src/rs/vertebra-postgres/src/replication/pgoutput.rs::PgOutputDecoder
+    resource: repo:src/rs/vertebra-postgres/src/replication/pgoutput.rs::PgOutputDecoder
     title: "Incremental pgoutput v1 transaction records and bounded queue"
   - id: src-postgres-tenant-core
-    resource: src/py/vertebra/db/adapters/postgres/core.py
+    resource: repo:src/py/vertebra/db/adapters/postgres/core.py
     title: "PostgreSQL tenant and session SQL builders"
   - id: src-postgres-pipeline-py
-    resource: src/py/vertebra/db/adapters/postgres/pipeline.py
+    resource: repo:src/py/vertebra/db/adapters/postgres/pipeline.py
     title: "SyncPostgresPipeline and AsyncPostgresPipeline unified exit contract"
   - id: src-sqlite-pipeline-py
-    resource: src/py/vertebra/db/adapters/sqlite/pipeline.py
+    resource: repo:src/py/vertebra/db/adapters/sqlite/pipeline.py
     title: "SyncSQLitePipeline and AsyncSQLitePipeline unified exit contract"
   - id: src-mysql-pipeline-py
-    resource: src/py/vertebra/db/adapters/mysql/pipeline.py
+    resource: repo:src/py/vertebra/db/adapters/mysql/pipeline.py
     title: "SyncMySQLPipeline and AsyncMySQLPipeline unified exit contract"
   - id: src-mssql-pipeline-py
-    resource: src/py/vertebra/db/adapters/mssql/pipeline.py
+    resource: repo:src/py/vertebra/db/adapters/mssql/pipeline.py
     title: "SyncMSSQLPipeline and AsyncMSSQLPipeline unified exit contract"
   - id: src-oracle-tenant-core
-    resource: src/py/vertebra/db/adapters/oracle/core.py
+    resource: repo:src/py/vertebra/db/adapters/oracle/core.py
     title: "Oracle VPD trusted-package and SET_IDENTIFIER context SQL builders"
   - id: src-oracle-pipeline-py
-    resource: src/py/vertebra/db/adapters/oracle/pipeline.py
+    resource: repo:src/py/vertebra/db/adapters/oracle/pipeline.py
     title: "SyncOraclePipeline and AsyncOraclePipeline delayed-commit batching"
   - id: src-oracle-driver-py
-    resource: src/py/vertebra/db/adapters/oracle/driver.py
+    resource: repo:src/py/vertebra/db/adapters/oracle/driver.py
     title: "SyncOracleDriver and AsyncOracleDriver VPD reset-or-evict pool hooks"
   - id: src-db-oracle-notify-py
-    resource: src/py/vertebra/db/adapters/oracle/notify.py
+    resource: repo:src/py/vertebra/db/adapters/oracle/notify.py
     title: "OracleNotifyConfig and Sync/AsyncOracleNotificationSource TxEventQ / DBMS_AQ streaming"
   - id: src-vertebra-oracle-notify-rs
-    resource: src/rs/vertebra-oracle/src/notify.rs
+    resource: repo:src/rs/vertebra-oracle/src/notify.rs
     title: "Dedicated AsyncOracleListener DBMS_AQ.DEQUEUE worker pump"
   - id: src-extensions-apex-session-py
-    resource: src/py/vertebra/extensions/apex/session.py
+    resource: repo:src/py/vertebra/extensions/apex/session.py
     title: "OracleSessionManager APEX VPD propagation and ECID piggyback"
   - id: src-extensions-sqlspec-bigquery-py
-    resource: src/py/vertebra/extensions/sqlspec/adapters/bigquery/driver.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/driver.py
     title: "BigQuery SQLSpec native statement defaults and session execution"
   - id: src-extensions-sqlspec-spanner-py
-    resource: src/py/vertebra/extensions/sqlspec/adapters/spanner/driver.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/driver.py
     title: "Spanner SQLSpec parser and native parameter defaults"
   - id: src-extensions-sqlspec-adapters-py
-    resource: src/py/vertebra/extensions/sqlspec/_driver/base.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/_driver/base.py
     title: "SQLSpec native pipeline dispatch and sequential stack execution"
   - id: src-db-duckdb-pipeline-py
-    resource: src/py/vertebra/db/adapters/duckdb/pipeline.py
+    resource: repo:src/py/vertebra/db/adapters/duckdb/pipeline.py
     title: "Delayed-commit SyncDuckDBPipeline and AsyncDuckDBPipeline with savepoint nesting"
   - id: src-db-arrow-py
-    resource: src/py/vertebra/db/arrow.py
+    resource: repo:src/py/vertebra/db/arrow.py
     title: "Fail-loud ArrowCursor, write_arrow_shm, read_arrow_shm, and Arrow C Stream export"
   - id: src-vertebra-py-db-rs
-    resource: src/rs/vertebra-py/src/db/cursor.rs
+    resource: repo:src/rs/vertebra-py/src/db/cursor.rs
     title: "Native ArrowCursor.__arrow_c_stream__ PyCapsule export"
   - id: src-db-cdc-py
-    resource: src/py/vertebra/db/cdc.py
+    resource: repo:src/py/vertebra/db/cdc.py
     title: "Engine-neutral ChangeFeed with locked _next_id increments and spill hydration"
   - id: src-db-spanner-change-stream-py
-    resource: src/py/vertebra/db/adapters/spanner/change_stream.py
+    resource: repo:src/py/vertebra/db/adapters/spanner/change_stream.py
     title: "Spanner change-stream readers and partition record types"
   - id: src-db-postgres-notify-py
-    resource: src/py/vertebra/db/adapters/postgres/notify.py
+    resource: repo:src/py/vertebra/db/adapters/postgres/notify.py
     title: "PostgreSQL notification transport and logical message builders"
   - id: src-extensions-sqlspec-events-py
-    resource: src/py/vertebra/extensions/sqlspec/events.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/events.py
     title: "Engine-neutral SQLSpec change-feed event backends"
   - id: src-postgres-supervisor-rs
-    resource: src/rs/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor
+    resource: repo:src/rs/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor
     title: "Generation-fenced reconnect supervision and identity verification"
   - id: src-db-postgres-change-stream-py
-    resource: src/py/vertebra/db/adapters/postgres/change_stream.py::AsyncPostgresChangeStreamSource
+    resource: repo:src/py/vertebra/db/adapters/postgres/change_stream.py::AsyncPostgresChangeStreamSource
     title: "Durable PostgreSQL CDC source with MemoryPostgresCheckpointStore and SQLPostgresCheckpointStore"
   - id: src-db-rls-py
-    resource: src/py/vertebra/db/rls.py
+    resource: repo:src/py/vertebra/db/rls.py
     title: "TenantScopeConfig, TenantPredicate, and reset-or-evict tenant scopes"
   - id: src-db-datafusion-config-py
-    resource: src/py/vertebra/db/adapters/datafusion/config.py
+    resource: repo:src/py/vertebra/db/adapters/datafusion/config.py
     title: "DataFusionConfig and TableRegistration"
   - id: src-db-datafusion-core-py
-    resource: src/py/vertebra/db/adapters/datafusion/core.py
+    resource: repo:src/py/vertebra/db/adapters/datafusion/core.py
     title: "DataFusionCore session builder, source registration, and explain helpers"
   - id: src-db-datafusion-driver-py
-    resource: src/py/vertebra/db/adapters/datafusion/driver.py
+    resource: repo:src/py/vertebra/db/adapters/datafusion/driver.py
     title: "DataFusionEngine federated Arrow SessionContext"
   - id: src-db-registry-py
-    resource: src/py/vertebra/db/registry.py
+    resource: repo:src/py/vertebra/db/registry.py
     title: "Polymorphic DatabaseRegistry URL and config resolution"
   - id: src-db-driver-capabilities-py
-    resource: src/py/vertebra/db/driver/capabilities.py
+    resource: repo:src/py/vertebra/db/driver/capabilities.py
     title: "Sync/Async pipeline and change-source capability protocols"
 ---
 

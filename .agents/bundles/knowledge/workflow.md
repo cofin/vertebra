@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: Project Workflow
-description: Canonical polyglot build, Fast Chapter Gate, full release gate, and Flow OKF v0.2 chapter-batch execution rules for Vertebra.
+description: Canonical polyglot build, Fast Chapter Gate, full release gate, and Flow OKF v0.3 chapter-batch execution rules for Vertebra.
 status: stable
 tags:
   - workflow
@@ -30,19 +30,19 @@ verified:
     commit: ff9f78cb
 sources:
   - id: src-makefile
-    resource: Makefile
+    resource: repo:Makefile
     title: "Canonical polyglot build, test, lint, docs, and benchmark targets"
   - id: src-tools-scripts-setup-env-sh
-    resource: tools/scripts/setup-env.sh
+    resource: repo:tools/scripts/setup-env.sh
     title: "Repository tooling module (tools/scripts/setup-env.sh)"
   - id: src-pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: "Python package metadata, dependencies, and tool configuration"
   - id: src-cargo-toml
-    resource: src/rs/Cargo.toml
+    resource: repo:src/rs/Cargo.toml
     title: "Rust crate manifest (src/rs/Cargo.toml)"
   - id: src-package-json
-    resource: src/ts/vertebra-client/package.json
+    resource: repo:src/ts/vertebra-client/package.json
     title: "TypeScript package manifest (src/ts/vertebra-client/package.json)"
 ---
 
@@ -50,7 +50,7 @@ sources:
 
 <!-- truth: start -->
 - Specifications (`specs/<flow_id>/spec.md`), chapter specs (`chapters/<ch_id>/spec.md`), and task worksheets (`tasks/<id>-<slug>.md`) are the sole authority for Flow state and commits.
-- Batch edits across the active chapter (`1..4` tasks) in one pass, then validate once with the **Fast Chapter Gate** (`< 60s`: `make lint-all` plus targeted unit tests or `cargo test -p <crate>`); reserve **Full Release Gate** runs (`make check`, `> 60s`, or Docker-backed suites) for `/flow:finish` or CI.
+- Batch edits across the active chapter (`1..4` tasks) in one pass, then validate once with the **Fast Chapter Gate** (`< 60s`, scoped to touched languages: Ruff and Mypy on touched Python files, `cargo clippy -p <crate>` on touched crates, `make lint-ts` when `src/ts/` changed, plus targeted unit tests); reserve **Full Release Gate** runs (`make lint-all`, `make stubtest`, `make check`, `> 60s`, or Docker-backed suites) for `/flow:finish` or CI.
 - Rebuild touched PyO3 extensions via `make dev` (or `uv run --no-sync maturin develop --uv -m src/rs/<crate>/Cargo.toml`) after any Rust edit before running `pytest` or `stubtest`.
 - Test through public seams in canonical module test files; never mock the system under test, write tautological assertions, or create standalone `test_*remediation*.py` / `test_*audit*.py` files.
 - In linked `git worktree` checkouts, reuse the symlinked `.venv` via `uv run --no-sync` without running `make install`; edit worktree `.agents/` directly when `ignore_policy` is `shared`.
@@ -67,22 +67,21 @@ make setup-env                                                        # Configur
 make install                                                          # destroy + clean + setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc --group polars, ts-install/build, dev
 make dev                                                              # cargo build non-extension crates + maturin develop across all 17 PyO3 extensions
 make dev-ext EXT=postgres                                             # Rebuild one native extension in debug mode (core|bundler|storage|mysql|bigquery|databricks|db2|mssql|spanner|duckdb|mongodb|oracle|postgres|sqlite|redis|valkey|sybase)
-make upgrade                                                          # uv lock --upgrade + uv sync, cargo update, bun update, pre-commit autoupdate
+make upgrade                                                          # uv lock --upgrade + uv sync, cargo update, bun update
 make clean                                                            # Remove Python/Rust/TS build artifacts and caches (keeps .venv)
 make release bump=patch                                               # Non-main branch only: check metadata, bump version, relock uv/cargo, build docs
 make release                                                          # Finalize the current X.Y.Z-(alpha|beta|rc).N pre-release as X.Y.Z
 make pre-release version=0.12.0-alpha.1                               # Start or advance a pre-release
 
-# 2. Fast Chapter Gate (< 60s — run once per chapter batch) & Focused Suites
-make lint-all                                                         # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs)
-make lint                                                             # Auto-fix Biome, Ruff, rustfmt + Clippy, then run TS typecheck, Mypy, bare Pyright, check_extras, check_package_metadata, and 17-ext stubtest
-make lint-ts                                                          # Read-only TypeScript Biome + tsc (--noEmit & tsconfig.test.json); also make lint-py, make lint-rs
-make stubtest                                                         # Run 17-extension fail-loud mypy.stubtest against already-built extensions
-make review-check                                                     # Validate review capability manifests, skills, agents, OKF bundles, and privacy constraints
-make review-route                                                     # Route changed files to owning review areas and shards (BASE=origin/main)
-uv run --no-sync pytest src/py/tests/unit/server/test_dispatch.py -q  # Targeted Python unit test file
-cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core         # Targeted Rust crate test suite
-make ts-test                                                          # Vitest suite with isolated --localstorage-file
+# 2. Fast Chapter Gate (< 60s — run once per chapter batch, only for the languages the chapter touched)
+uv run --no-sync ruff check <files> && uv run --no-sync ruff format --check <files>        # Python lint and format on touched files
+uv run --no-sync mypy <files>                                                              # Python types on touched files
+uv run --no-sync pytest src/py/tests/unit/server/test_dispatch.py -q                       # Targeted Python unit test file
+(cd src/rs && cargo fmt --all -- --check && cargo clippy -p vertebra-core --all-targets -- -D warnings)  # Rust fmt + Clippy on the touched crate
+cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core                              # Targeted Rust crate test suite
+make lint-ts && make ts-test                                                               # TypeScript Biome + tsc and Vitest, only when src/ts/ changed
+make review-check                                                                          # Review manifests, skills, agents, and OKF bundle, only when .agents/ changed
+make review-route                                                                          # Route changed files to owning review areas and shards (BASE=origin/main)
 
 # 3. Scoped Engine, Wheel & Documentation Gates
 make sqlite-test     # vertebra-sqlite Rust tests, stubtest, and Python suites (make sqlite-wheel-check for wheel isolation)
@@ -104,6 +103,9 @@ make docs            # Scan public docstrings (.pyi-only --check-overloads), che
 make docs-check      # make docs + live zensical serve HTTP 200 check (make docs-serve, make docs-clean, make docs-rust)
 
 # 4. Full Release Gate (run once at /flow:finish or CI, never per-step) & Benchmarks
+make lint-all                                                         # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs), including workspace Clippy with --features tls,http3,compression,gcp,vertebra-mysql/test-server and Pyright
+make lint                                                             # Auto-fix Biome, Ruff, rustfmt + Clippy, then TS typecheck, Mypy, bare Pyright, check_extras, check_package_metadata, 17-ext stubtest, and review-check
+make stubtest                                                         # 17-extension fail-loud mypy.stubtest against already-built extensions (run make dev first after Rust or .pyi changes)
 make rs-test                                                          # Clean /dev/shm/{test-*,*vertebra*}, then cargo test --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
 make py-test                                                          # Run pytest src/py/tests against already-built native extensions (no rebuild or stubtest; run make dev after Rust changes)
 make test                                                             # rs-test + py-test + ts-test

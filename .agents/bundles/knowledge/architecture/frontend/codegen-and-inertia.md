@@ -30,52 +30,52 @@ verified:
     commit: 067fa901
 sources:
   - id: src-build-codegen-init-py
-    resource: src/py/vertebra/build/codegen/__init__.py
+    resource: repo:src/py/vertebra/build/codegen/__init__.py
     title: "Python implementation module (src/py/vertebra/build/codegen/__init__.py)"
   - id: src-build-codegen-ir-py
-    resource: src/py/vertebra/build/codegen/_ir.py
+    resource: repo:src/py/vertebra/build/codegen/_ir.py
     title: "Python implementation module (src/py/vertebra/build/codegen/_ir.py)"
   - id: src-build-codegen-extractor-py
-    resource: src/py/vertebra/build/codegen/_extractor.py
+    resource: repo:src/py/vertebra/build/codegen/_extractor.py
     title: "Python implementation module (src/py/vertebra/build/codegen/_extractor.py)"
   - id: src-build-codegen-typescript-py
-    resource: src/py/vertebra/build/codegen/_typescript.py
+    resource: repo:src/py/vertebra/build/codegen/_typescript.py
     title: "Python implementation module (src/py/vertebra/build/codegen/_typescript.py)"
   - id: src-build-codegen-manifest-py
-    resource: src/py/vertebra/build/codegen/_manifest.py
+    resource: repo:src/py/vertebra/build/codegen/_manifest.py
     title: "Python implementation module (src/py/vertebra/build/codegen/_manifest.py)"
   - id: src-build-codegen-zod-py
-    resource: src/py/vertebra/build/codegen/zod.py
+    resource: repo:src/py/vertebra/build/codegen/zod.py
     title: "Python implementation module (src/py/vertebra/build/codegen/zod.py)"
   - id: src-build-codegen-valibot-py
-    resource: src/py/vertebra/build/codegen/valibot.py
+    resource: repo:src/py/vertebra/build/codegen/valibot.py
     title: "Python implementation module (src/py/vertebra/build/codegen/valibot.py)"
   - id: src-build-codegen-openapi-py
-    resource: src/py/vertebra/build/codegen/openapi.py
+    resource: repo:src/py/vertebra/build/codegen/openapi.py
     title: "Python implementation module (src/py/vertebra/build/codegen/openapi.py)"
   - id: src-build-codegen-protobuf-py
-    resource: src/py/vertebra/build/codegen/protobuf.py
+    resource: repo:src/py/vertebra/build/codegen/protobuf.py
     title: "Python implementation module (src/py/vertebra/build/codegen/protobuf.py)"
   - id: src-build-codegen-procedures-py
-    resource: src/py/vertebra/build/codegen/procedures.py
+    resource: repo:src/py/vertebra/build/codegen/procedures.py
     title: "Python implementation module (src/py/vertebra/build/codegen/procedures.py)"
   - id: src-build-codegen-plugin-py
-    resource: src/py/vertebra/build/codegen/plugin.py
+    resource: repo:src/py/vertebra/build/codegen/plugin.py
     title: "Python implementation module (src/py/vertebra/build/codegen/plugin.py)"
   - id: src-build-orchestrator-py
-    resource: src/py/vertebra/build/_orchestrator.py
+    resource: repo:src/py/vertebra/build/_orchestrator.py
     title: "BuildOrchestrator runtime routes.ts codegen emitter"
   - id: src-framework-inertia-init-py
-    resource: src/py/vertebra/framework/inertia/__init__.py
+    resource: repo:src/py/vertebra/framework/inertia/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/inertia/__init__.py)"
   - id: src-framework-ssr-init-py
-    resource: src/py/vertebra/framework/ssr/__init__.py
+    resource: repo:src/py/vertebra/framework/ssr/__init__.py
     title: "SSR clients and render_page_shell HTML shell renderer"
   - id: src-framework-router-py
-    resource: src/py/vertebra/framework/_router.py
+    resource: repo:src/py/vertebra/framework/_router.py
     title: "Python implementation module (src/py/vertebra/framework/_router.py)"
   - id: src-tests-unit-build-codegen-test-codegen-extractor-py
-    resource: src/py/tests/unit/build/codegen/test_codegen_extractor.py
+    resource: repo:src/py/tests/unit/build/codegen/test_codegen_extractor.py
     title: "Python implementation module (src/py/tests/unit/build/codegen/test_codegen_extractor.py)"
 ---
 

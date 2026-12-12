@@ -52,6 +52,7 @@ docs/requirements/inputs/*
 .tmp/
 .idea/
 .claude/
+.codex/agents/
 .cache/
 .geminiignore
 src/rs/target

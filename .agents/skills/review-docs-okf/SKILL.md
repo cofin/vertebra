@@ -1,6 +1,6 @@
 ---
 name: review-docs-okf
-description: Use when reviewing OKF v0.2 knowledge chapters, bounded truth blocks, relative link integrity, privacy sanitization, or workflow sync.
+description: Use when reviewing OKF v0.3 knowledge chapters, bounded truth blocks, relative link integrity, privacy sanitization, or workflow sync.
 ---
 
 <!-- truth: start -->
@@ -28,7 +28,7 @@ description: Use when reviewing OKF v0.2 knowledge chapters, bounded truth block
 
 ## Review Process
 
-1. **Frontmatter schemas**: Check that all OKF v0.2 markdown files contain type, title, description, and status (`DOC-01`).
+1. **Frontmatter schemas**: Check that all OKF v0.3 markdown files contain type, title, description, and status (`DOC-01`).
 2. **Truth block accuracy**: Ensure truth blocks compile against live codebase interfaces (`DOC-02`).
 3. **Link integrity**: Audit all relative links and resource paths for existence on disk (`DOC-03`).
 4. **Knowledge currency**: Require architecture, protocol, and command modifications to update docs in lockstep (`DOC-04`).

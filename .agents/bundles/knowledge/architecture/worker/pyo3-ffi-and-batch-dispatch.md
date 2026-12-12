@@ -27,115 +27,115 @@ verified:
   commit: 067fa901
 sources:
 - id: src-vertebra-py-src-lib-rs
-  resource: src/rs/vertebra-py/src/lib.rs
+  resource: repo:src/rs/vertebra-py/src/lib.rs
   title: Rust implementation module (src/rs/vertebra-py/src/lib.rs)
 - id: src-vertebra-py-src-transport-rs
-  resource: src/rs/vertebra-py/src/transport.rs
+  resource: repo:src/rs/vertebra-py/src/transport.rs
   title: Rust implementation module (src/rs/vertebra-py/src/transport.rs)
 - id: src-vertebra-py-src-request-rs
-  resource: src/rs/vertebra-py/src/request.rs
+  resource: repo:src/rs/vertebra-py/src/request.rs
   title: Rust implementation module (src/rs/vertebra-py/src/request.rs)
 - id: src-vertebra-py-src-headers-rs
-  resource: src/rs/vertebra-py/src/headers.rs
+  resource: repo:src/rs/vertebra-py/src/headers.rs
   title: Rust implementation module (src/rs/vertebra-py/src/headers.rs)
 - id: src-vertebra-py-src-response-rs
-  resource: src/rs/vertebra-py/src/response.rs
+  resource: repo:src/rs/vertebra-py/src/response.rs
   title: Rust implementation module (src/rs/vertebra-py/src/response.rs)
 - id: src-vertebra-py-src-msgspec-bridge-rs
-  resource: src/rs/vertebra-py/src/msgspec_bridge.rs
+  resource: repo:src/rs/vertebra-py/src/msgspec_bridge.rs
   title: Rust implementation module (src/rs/vertebra-py/src/msgspec_bridge.rs)
 - id: src-vertebra-py-src-async-bridge-rs
-  resource: src/rs/vertebra-py/src/async_bridge.rs
+  resource: repo:src/rs/vertebra-py/src/async_bridge.rs
   title: Core ReadyAwaitable, TaskAwaitable, and TaskPanicError bridge
 - id: src-vertebra-py-src-broker-rs
-  resource: src/rs/vertebra-py/src/broker.rs
+  resource: repo:src/rs/vertebra-py/src/broker.rs
   title: Native LeaseBroker, StatementCache, SharedCache, and pubsub_publish bindings
 - id: src-vertebra-py-src-gcp-auth-rs
-  resource: src/rs/vertebra-py/src/gcp_auth.rs
+  resource: repo:src/rs/vertebra-py/src/gcp_auth.rs
   title: Native GCP token cache and HTTP/2 post exports in vertebra._vertebra
 - id: src-vertebra-py-src-gcp-identity-rs
-  resource: src/rs/vertebra-py/src/gcp_identity.rs
+  resource: repo:src/rs/vertebra-py/src/gcp_identity.rs
   title: Native GCP OIDC ID token cache exports in vertebra._vertebra
 - id: src-vertebra-py-src-errors-rs
-  resource: src/rs/vertebra-py/src/errors.rs
+  resource: repo:src/rs/vertebra-py/src/errors.rs
   title: Canonical DatabaseError and GoogleCloudError exception hierarchy
 - id: src-vertebra-py-src-vector-rs
-  resource: src/rs/vertebra-py/src/vector.rs
+  resource: repo:src/rs/vertebra-py/src/vector.rs
   title: Zero-copy VectorView, VectorBatchView, VectorCache, and StaticTextEmbedder
 - id: src-vertebra-py-src-text-rs
-  resource: src/rs/vertebra-py/src/text.rs
+  resource: repo:src/rs/vertebra-py/src/text.rs
   title: Native text, identifier, humanize, and UUID/NanoID primitives
 - id: src-vertebra-pyi
-  resource: src/py/vertebra/_vertebra.pyi
+  resource: repo:src/py/vertebra/_vertebra.pyi
   title: Python implementation module (src/py/vertebra/_vertebra.pyi)
 - id: src-bundler-pyi
-  resource: src/py/vertebra/_bundler.pyi
+  resource: repo:src/py/vertebra/_bundler.pyi
   title: Python implementation module (src/py/vertebra/_bundler.pyi)
 - id: src-storage-pyi
-  resource: src/py/vertebra/_storage.pyi
+  resource: repo:src/py/vertebra/_storage.pyi
   title: Python implementation module (src/py/vertebra/_storage.pyi)
 - id: src-bigquery-pyi
-  resource: src/py/vertebra/_bigquery.pyi
+  resource: repo:src/py/vertebra/_bigquery.pyi
   title: Python implementation module (src/py/vertebra/_bigquery.pyi)
 - id: src-spanner-pyi
-  resource: src/py/vertebra/_spanner.pyi
+  resource: repo:src/py/vertebra/_spanner.pyi
   title: Python implementation module (src/py/vertebra/_spanner.pyi)
 - id: src-postgres-pyi
-  resource: src/py/vertebra/_postgres.pyi
+  resource: repo:src/py/vertebra/_postgres.pyi
   title: Python stub module (src/py/vertebra/_postgres.pyi)
 - id: src-vertebra-postgres-src-lib-rs
-  resource: src/rs/vertebra-postgres/src/lib.rs
+  resource: repo:src/rs/vertebra-postgres/src/lib.rs
   title: Native PostgreSQL PyO3 extension exports and gil_used = false
 - id: src-vertebra-postgres-src-replication-mod-rs
-  resource: src/rs/vertebra-postgres/src/replication/mod.rs
+  resource: repo:src/rs/vertebra-postgres/src/replication/mod.rs
   title: AsyncPostgresReplication bridge, future cancellation, and delivery gating
 - id: src-server-worker-py
-  resource: src/py/vertebra/server/worker.py
+  resource: repo:src/py/vertebra/server/worker.py
   title: Python implementation module (src/py/vertebra/server/worker.py)
 - id: src-server-dispatch-py
-  resource: src/py/vertebra/server/_dispatch.py
+  resource: repo:src/py/vertebra/server/_dispatch.py
   title: BatchDispatchPlan, partition_batch, and dispatch_batch
 - id: src-server-handler-spec-py
-  resource: src/py/vertebra/server/_handler_spec.py
+  resource: repo:src/py/vertebra/server/_handler_spec.py
   title: HandlerSpec and compile_handler_table compilation
 - id: src-server-responses-py
-  resource: src/py/vertebra/server/_responses.py
+  resource: repo:src/py/vertebra/server/_responses.py
   title: Response coercion and progressive stream submission
 - id: src-server-mounts-py
-  resource: src/py/vertebra/server/_mounts.py
+  resource: repo:src/py/vertebra/server/_mounts.py
   title: Lazy import-string mount resolution (src/py/vertebra/server/_mounts.py)
 - id: src-server-loops-py
-  resource: src/py/vertebra/server/_loops.py
+  resource: repo:src/py/vertebra/server/_loops.py
   title: Python implementation module (src/py/vertebra/server/_loops.py)
 - id: src-server-fastpath-py
-  resource: src/py/vertebra/server/_fastpath.py
+  resource: repo:src/py/vertebra/server/_fastpath.py
   title: Python implementation module (src/py/vertebra/server/_fastpath.py)
 - id: src-server-fastpath-core-py
-  resource: src/py/vertebra/server/_fastpath_core.py
+  resource: repo:src/py/vertebra/server/_fastpath_core.py
   title: RouteDispatchProvider protocol and CompiledHandlerPlan route bypass contracts
 - id: src-utils-zero-copy-py
-  resource: src/py/vertebra/utils/serializers/_zero_copy.py
+  resource: repo:src/py/vertebra/utils/serializers/_zero_copy.py
   title: Direct vectorcall and gRPC LPM native bindings
 - id: src-db-py-async
-  resource: src/rs/vertebra-db/src/py_async.rs
+  resource: repo:src/rs/vertebra-db/src/py_async.rs
   title: Per-extension completion queues and SHM capsule construction
 - id: src-core-shm-capsule
-  resource: src/rs/vertebra-core/src/shm.rs
+  resource: repo:src/rs/vertebra-core/src/shm.rs
   title: C ABI capsule and shared-memory mapping ownership
 - id: src-py-arrow-cursor
-  resource: src/rs/vertebra-py/src/db/mod.rs
+  resource: repo:src/rs/vertebra-py/src/db/mod.rs
   title: ArrowCursor capsule adoption, dialers, and native DB exports
 - id: src-storage-native-completion
-  resource: src/rs/vertebra-storage/src/lib.rs::spawn_rust_task
+  resource: repo:src/rs/vertebra-storage/src/lib.rs::spawn_rust_task
   title: Native storage completion and cancellation
 - id: src-storage-core-gcp
-  resource: src/rs/vertebra-core/src/gcp_auth/cache.rs::GcpTokenCache
+  resource: repo:src/rs/vertebra-core/src/gcp_auth/cache.rs::GcpTokenCache
   title: Canonical GCP token authority
 - id: src-storage-python-facade
-  resource: src/py/vertebra/storage/_store.py
+  resource: repo:src/py/vertebra/storage/_store.py
   title: Storage facade and shared cache handles
 - id: src-storage-codec-bridge
-  resource: src/py/vertebra/storage/_arrow.py::_CodecBridge
+  resource: repo:src/py/vertebra/storage/_arrow.py::_CodecBridge
   title: Caller-loop I/O and worker codec ownership
 ---
 

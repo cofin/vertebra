@@ -12,8 +12,11 @@ tags:
 generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
-last_reviewed_commit: 07a8a2fc
+x-last_reviewed_commit: 07a8a2fc
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-10T22:36:00Z"
+    commit: 045964f1
   - by: agent:flow-executor
     at: "2026-12-06T11:40:00Z"
     commit: 07a8a2fc
@@ -28,133 +31,139 @@ verified:
     commit: 067fa901
 sources:
   - id: src-framework-init-py
-    resource: src/py/vertebra/framework/__init__.py
+    resource: repo:src/py/vertebra/framework/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/__init__.py)"
   - id: src-framework-plugins-py
-    resource: src/py/vertebra/framework/_plugins.py
+    resource: repo:src/py/vertebra/framework/_plugins.py
     title: "Python implementation module (src/py/vertebra/framework/_plugins.py)"
   - id: src-framework-di-init-py
-    resource: src/py/vertebra/framework/di/__init__.py
+    resource: repo:src/py/vertebra/framework/di/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/di/__init__.py)"
   - id: src-framework-params-init-py
-    resource: src/py/vertebra/framework/params/__init__.py
+    resource: repo:src/py/vertebra/framework/params/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/params/__init__.py)"
   - id: src-framework-security-init-py
-    resource: src/py/vertebra/framework/security/__init__.py
+    resource: repo:src/py/vertebra/framework/security/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/security/__init__.py)"
   - id: src-framework-security-plugin-py
-    resource: src/py/vertebra/framework/security/plugin.py
+    resource: repo:src/py/vertebra/framework/security/plugin.py
     title: "Python implementation module (src/py/vertebra/framework/security/plugin.py)"
   - id: src-framework-autowire-py
-    resource: src/py/vertebra/framework/autowire.py
+    resource: repo:src/py/vertebra/framework/autowire.py
     title: "Python implementation module (src/py/vertebra/framework/autowire.py)"
   - id: src-framework-htmx-py
-    resource: src/py/vertebra/framework/htmx.py
+    resource: repo:src/py/vertebra/framework/htmx.py
     title: "Python implementation module (src/py/vertebra/framework/htmx.py)"
   - id: src-framework-ssr-init-py
-    resource: src/py/vertebra/framework/ssr/__init__.py
+    resource: repo:src/py/vertebra/framework/ssr/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/ssr/__init__.py)"
   - id: src-framework-openapi-py
-    resource: src/py/vertebra/framework/openapi.py
+    resource: repo:src/py/vertebra/framework/openapi.py
     title: "Python implementation module (src/py/vertebra/framework/openapi.py)"
   - id: src-framework-vite-py
-    resource: src/py/vertebra/framework/vite.py
+    resource: repo:src/py/vertebra/framework/vite.py
     title: "Framework-neutral Vite asset manifest and HMR tag helpers (src/py/vertebra/framework/vite.py)"
   - id: src-framework-storage-py
-    resource: src/py/vertebra/framework/storage.py
+    resource: repo:src/py/vertebra/framework/storage.py
     title: "Framework-neutral SyncStorageRegistry and AsyncStorageRegistry (src/py/vertebra/framework/storage.py)"
   - id: src-framework-queues-asgi-py
-    resource: src/py/vertebra/framework/queues/_asgi.py
+    resource: repo:src/py/vertebra/framework/queues/_asgi.py
     title: "Framework-neutral ASGI queue lifespan and service helpers (src/py/vertebra/framework/queues/_asgi.py)"
   - id: src-framework-asyncapi-py
-    resource: src/py/vertebra/framework/asyncapi.py
+    resource: repo:src/py/vertebra/framework/asyncapi.py
     title: "Python implementation module (src/py/vertebra/framework/asyncapi.py)"
   - id: src-framework-queues-init-py
-    resource: src/py/vertebra/framework/queues/__init__.py
+    resource: repo:src/py/vertebra/framework/queues/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/queues/__init__.py)"
   - id: src-framework-queues-plugin-py
-    resource: src/py/vertebra/framework/queues/plugin.py
+    resource: repo:src/py/vertebra/framework/queues/plugin.py
     title: "Python implementation module (src/py/vertebra/framework/queues/plugin.py)"
   - id: src-framework-channels-py
-    resource: src/py/vertebra/framework/channels.py
+    resource: repo:src/py/vertebra/framework/channels.py
     title: "Python implementation module (src/py/vertebra/framework/channels.py)"
   - id: src-framework-stores-py
-    resource: src/py/vertebra/framework/stores.py
+    resource: repo:src/py/vertebra/framework/stores.py
     title: "Python implementation module (src/py/vertebra/framework/stores.py)"
   - id: src-cache-init-py
-    resource: src/py/vertebra/cache/__init__.py
+    resource: repo:src/py/vertebra/cache/__init__.py
     title: "Framework-neutral cache store package (src/py/vertebra/cache/__init__.py)"
   - id: src-framework-email-init-py
-    resource: src/py/vertebra/framework/email/__init__.py
+    resource: repo:src/py/vertebra/framework/email/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/email/__init__.py)"
   - id: src-framework-email-plugin-py
-    resource: src/py/vertebra/framework/email/plugin.py
+    resource: repo:src/py/vertebra/framework/email/plugin.py
     title: "Python implementation module (src/py/vertebra/framework/email/plugin.py)"
   - id: src-framework-database-py
-    resource: src/py/vertebra/framework/database.py
+    resource: repo:src/py/vertebra/framework/database.py
     title: "Python implementation module (src/py/vertebra/framework/database.py)"
   - id: src-framework-procedures-py
-    resource: src/py/vertebra/framework/procedures.py
+    resource: repo:src/py/vertebra/framework/procedures.py
     title: "Python implementation module (src/py/vertebra/framework/procedures.py)"
   - id: src-agent-init-py
-    resource: src/py/vertebra/agent/__init__.py
+    resource: repo:src/py/vertebra/agent/__init__.py
     title: "Python implementation module (src/py/vertebra/agent/__init__.py)"
   - id: src-agent-plugin-py
-    resource: src/py/vertebra/agent/plugin.py
+    resource: repo:src/py/vertebra/agent/plugin.py
     title: "Python implementation module (src/py/vertebra/agent/plugin.py)"
   - id: src-build-codegen-plugin-py
-    resource: src/py/vertebra/build/codegen/plugin.py
+    resource: repo:src/py/vertebra/build/codegen/plugin.py
     title: "Python implementation module (src/py/vertebra/build/codegen/plugin.py)"
   - id: src-extensions-broker-plugin-py
-    resource: src/py/vertebra/extensions/broker/plugin.py
+    resource: repo:src/py/vertebra/extensions/broker/plugin.py
     title: "Python implementation module (src/py/vertebra/extensions/broker/plugin.py)"
   - id: src-extensions-grpc-plugin-py
-    resource: src/py/vertebra/extensions/grpc/plugin.py
+    resource: repo:src/py/vertebra/extensions/grpc/plugin.py
     title: "gRPC InitPlugin integration (src/py/vertebra/extensions/grpc/plugin.py)"
   - id: src-extensions-web-state-py
-    resource: src/py/vertebra/extensions/_web/state.py
+    resource: repo:src/py/vertebra/extensions/_web/state.py
     title: "Shared Starlette and FastAPI app.state, channels, and storage helpers (src/py/vertebra/extensions/_web/state.py)"
   - id: src-extensions-web-offload-py
-    resource: src/py/vertebra/extensions/_web/offload.py
+    resource: repo:src/py/vertebra/extensions/_web/offload.py
     title: "Shared ASGI middleware, static mount, and OpenAPI offload helpers (src/py/vertebra/extensions/_web/offload.py)"
   - id: src-extensions-web-vite-py
-    resource: src/py/vertebra/extensions/_web/vite.py
+    resource: repo:src/py/vertebra/extensions/_web/vite.py
     title: "Shared Vite and Inertia extension base for Starlette and FastAPI (src/py/vertebra/extensions/_web/vite.py)"
   - id: src-extensions-web-docs-py
-    resource: src/py/vertebra/extensions/_web/docs.py
+    resource: repo:src/py/vertebra/extensions/_web/docs.py
     title: "Shared Starlette and FastAPI OpenAPI/AsyncAPI docs portal mounting (src/py/vertebra/extensions/_web/docs.py)"
   - id: src-extensions-litestar-mcp-init-py
-    resource: src/py/vertebra/extensions/litestar/mcp/__init__.py
+    resource: repo:src/py/vertebra/extensions/litestar/mcp/__init__.py
     title: "Python implementation module (src/py/vertebra/extensions/litestar/mcp/__init__.py)"
   - id: src-extensions-litestar-plugin-py
-    resource: src/py/vertebra/extensions/litestar/plugin.py
+    resource: repo:src/py/vertebra/extensions/litestar/plugin.py
     title: "Python implementation module (src/py/vertebra/extensions/litestar/plugin.py)"
   - id: src-vertebra-http-src-discovery-rs
-    resource: src/rs/vertebra-http/src/discovery.rs
+    resource: repo:src/rs/vertebra-http/src/discovery.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/discovery.rs)"
   - id: src-framework-expiry-py
-    resource: src/py/vertebra/framework/_expiry.py
+    resource: repo:src/py/vertebra/framework/_expiry.py
     title: "Heap-ordered bounded expiring store (src/py/vertebra/framework/_expiry.py)"
   - id: test-framework-expiry-store
-    resource: src/py/tests/unit/framework/test_expiry_store.py
+    resource: repo:src/py/tests/unit/framework/test_expiry_store.py
     title: "ExpiringStore expiry order, capacity, match, and thread tests"
   - id: src-framework-auth-oauth-py
-    resource: src/py/vertebra/framework/auth/oauth.py
+    resource: repo:src/py/vertebra/framework/auth/oauth.py
     title: "OAuthClient issuer discovery, PKCE, and transaction store (src/py/vertebra/framework/auth/oauth.py)"
   - id: test-framework-oauth-pkce
-    resource: src/py/tests/unit/framework/test_oauth_pkce.py
+    resource: repo:src/py/tests/unit/framework/test_oauth_pkce.py
     title: "OAuth discovery single-flight, backoff, stale-window, and event-loop tests"
   - id: passkeys
-    resource: src/py/vertebra/framework/auth/passkeys.py
+    resource: repo:src/py/vertebra/framework/auth/passkeys.py
     title: "PasskeyService WebAuthn registration and authentication (src/py/vertebra/framework/auth/passkeys.py)"
   - id: oauth
-    resource: src/py/vertebra/framework/auth/oauth.py
+    resource: repo:src/py/vertebra/framework/auth/oauth.py
     title: "OAuth 2.1 / OIDC client and native handoff (src/py/vertebra/framework/auth/oauth.py)"
   - id: associations
-    resource: src/py/vertebra/framework/auth/associations.py
+    resource: repo:src/py/vertebra/framework/auth/associations.py
     title: "Apple and Android app association manifests (src/py/vertebra/framework/auth/associations.py)"
+  - id: refresh-tokens
+    resource: repo:src/py/vertebra/framework/security/refresh_tokens.py
+    title: "RefreshTokenService rotation, TokenPairService delivery, and refresh-token stores"
+  - id: token-cookies
+    resource: repo:src/py/vertebra/framework/security/_config.py::TokenCookieConfig
+    title: "HttpOnly access and refresh token cookie configuration"
   - id: identity-verification
-    resource: src/py/tests/integration/framework/test_passkey_browser.py
+    resource: repo:src/py/tests/integration/framework/test_passkey_browser.py
     title: "Browser passkey and OAuth identity verification tests (src/py/tests/integration/framework/test_passkey_browser.py)"
 ---
 
@@ -218,10 +227,18 @@ sources:
 
 ## Passkeys and native OAuth
 
-- `PasskeyService` uses the optional `webauthn` verifier for discoverable, user-verified registration and assertions. The relying party and allowed origins are explicit. Android native origins use the unpadded base64url SHA-256 signing-certificate fingerprint. Registration requires a trusted principal. Application storage atomically consumes a challenge bound to ceremony, relying party, tenant, account or login transaction, and the permitted origin. Credential IDs are unique per relying party. Authentication matches the stored user handle and applies the verifier's counter policy through a conditional credential update. Zero-counter authenticators are supported. [^passkeys]
+- `PasskeyService` uses the optional `webauthn` verifier for discoverable, user-verified registration and assertions. The relying party and allowed origins are explicit. Android native origins use the unpadded base64url SHA-256 signing-certificate fingerprint. Registration requires a trusted principal; passwordless signup uses `begin_signup` / `finish_signup` instead. Application storage atomically consumes a challenge bound to ceremony, relying party, tenant, account or login transaction, and the permitted origin. Credential IDs are unique per relying party. Authentication matches the stored user handle and applies the verifier's counter policy through a conditional credential update. Zero-counter authenticators are supported. [^passkeys]
+- Passwordless signup issues a fresh random 32-byte user handle in `begin_signup` (which requires a non-empty `user_name`) and stores it on the `"signup"` challenge. `finish_signup` consumes the challenge once, verifies attestation, and rejects an already registered credential ID before calling the application's `create_account(user_handle, credential)`. It then binds the subject to that handle (`PasskeyStore.bind_user_handle`) and persists the credential, returning `PasskeySignupResult(principal, credential)`. If binding or persistence fails after the account exists, the optional `discard_account(principal)` callback runs as compensation and the original error propagates. When account and passkey rows share one database, run all three writes in one transaction instead. [^passkeys]
 - `OAuthClient` uses explicit provider registrations, pinned HTTPS issuer discovery, S256 PKCE, and atomic expiring callback state bound to the exact redirect and trusted initiation context. OIDC verifies signature, issuer, audience, expiration, nonce, and applicable authorized party before returning a stable issuer and subject. Google, Apple, and custom OIDC use verified claims. GitHub and Discord read the authenticated provider user endpoint. Apps own account mapping and session issuance. [^oauth]
 - Native login accepts registered claimed HTTPS links, explicit desktop loopback redirects, and reverse-domain app schemes. The app handoff carries an opaque one-use code bound to the native redirect, context, and separate S256 proof. Apple uses a confidential HTTPS `form_post` provider callback and the separate native handoff. [^oauth]
 - App association routes are opt-in and serve deterministic Apple and Android association documents. OpenTelemetry auth counters use bounded ceremony and outcome labels. [^associations] [^passkeys] [^oauth]
+
+## Refresh Tokens and Cookie Delivery
+
+- `RefreshTokenService` issues opaque `vtb_rt_`-prefixed tokens (`RefreshTokenConfig`: whole-second lifetime from 60 s to 365 days, default 30 days) and stores only their SHA-256 digest in a `RefreshTokenStore` (`MemoryRefreshTokenStore`, `KVRefreshTokenStore`, `SQLSpecRefreshTokenStore`). Each record carries a `family_id`, subject, tenant, and `security_epoch`. [^refresh-tokens]
+- `rotate` is single-use. It applies the `REFRESH_ROTATE` rate limit, then returns a `RefreshRotationResult` whose `outcome` is one of `ROTATED`, `INVALID`, `EXPIRED`, `REPLAY_DETECTED`, `REVOKED`, `EPOCH_MISMATCH`, `RATE_LIMITED`, or `UNAVAILABLE`. Presenting an already rotated token revokes the whole family and, with `bump_epoch_on_replay` (default `True`), bumps the subject's security epoch. A stale epoch also revokes the family. Backend errors fail closed as `UNAVAILABLE`. [^refresh-tokens]
+- `TokenPairService` pairs an access token from `LocalAccessTokenIssuer` with a refresh token for both cookie and Bearer clients (`issue_pair`, `refresh_pair`, `logout`); `refresh_pair` revokes the rotated family when access-token issuance fails. `TokenPair.__repr__` redacts token material. [^refresh-tokens]
+- `SecurityConfig(token_cookies=TokenCookieConfig(...))` delivers both tokens as HttpOnly cookies (`__Host-vtb-access`, `__Host-vtb-refresh`; a `__Host-` name requires `secure=True`, `path="/"`, and no domain; `secure=False` requires `allow_insecure=True`). With a JWT or JWKS verifier configured, `SecurityPlugin` registers a session-capable `jwt_cookie` mechanism (OpenAPI scheme `CookieJWTAuth`), so CSRF planning covers cookie-authenticated routes while header Bearer clients stay exempt, and it installs its `before_send` hook to flush `Set-Cookie`. [^token-cookies]
 
 ## Expiring Stores and OAuth Discovery
 
@@ -254,6 +271,8 @@ The browser passkey integration fixture uses a Chromium virtual authenticator fo
 [^passkeys]: `src/py/vertebra/framework/auth/passkeys.py` and `src/py/tests/unit/framework/test_passkeys.py`.
 [^oauth]: `src/py/vertebra/framework/auth/oauth.py` and `src/py/tests/unit/framework/test_oauth_pkce.py`.
 [^associations]: `src/py/vertebra/framework/auth/associations.py` and `docs/usage/native-webview-identity.md`.
+[^refresh-tokens]: `src/py/vertebra/framework/security/refresh_tokens.py` — `RefreshTokenService`, `TokenPairService`, and the refresh-token stores in `_refresh_stores.py`.
+[^token-cookies]: `src/py/vertebra/framework/security/_config.py::TokenCookieConfig` — HttpOnly access and refresh token cookies; `jwt_cookie` mechanism in `security/plugin.py`.
 [^identity-verification]: `src/py/tests/integration/framework/test_passkey_browser.py`, `src/py/tests/unit/framework/test_oauth_pkce.py`, and `docs/usage/native-webview-identity.md`.
 
 [^src-framework-init-py]: `src/py/vertebra/framework/__init__.py` — Python implementation module (src/py/vertebra/framework/__init__.py).

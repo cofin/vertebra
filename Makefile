@@ -132,7 +132,7 @@ destroy:                                            ## Destroy virtual environme
 	@rm -rf .venv && echo "${OK} Virtual environment destroyed"
 
 .PHONY: upgrade
-upgrade: setup-env                                  ## Upgrade all dependencies (Python, Rust, TS, CI)
+upgrade: setup-env                                  ## Upgrade all dependencies (Python, Rust, TS)
 	@echo "${INFO} Upgrading Python dependencies (uv)..."
 	@uv lock --upgrade && uv sync --all-extras --dev --group doc --group polars
 	@echo "${INFO} Upgrading Rust dependencies (cargo)..."
@@ -140,8 +140,6 @@ upgrade: setup-env                                  ## Upgrade all dependencies 
 	@(cd src/rs && cargo update)
 	@echo "${INFO} Upgrading TS dependencies (bun)..."
 	@(cd src/ts/vertebra-client && bun update)
-	@echo "${INFO} Upgrading CI hooks (pre-commit)..."
-	@uv run --no-sync pre-commit autoupdate
 	@echo "${OK} All dependencies upgraded"
 
 
@@ -410,7 +408,7 @@ _lint-fix: ts-lint
 	@uv run --no-sync python tools/scripts/check_package_metadata.py
 
 .PHONY: lint
-lint: _lint-fix stubtest                            ## Format and lint everything with auto-fixes (Python, Rust, TS)
+lint: _lint-fix stubtest review-check               ## Format and lint everything with auto-fixes (Python, Rust, TS, review setup)
 	@echo "${OK} Lint complete"
 
 .PHONY: lint-ts

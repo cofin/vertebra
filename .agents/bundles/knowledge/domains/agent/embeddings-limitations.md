@@ -25,19 +25,19 @@ verified:
   commit: c8722c76
 sources:
 - id: core-gcp-identity
-  resource: src/rs/vertebra-core/src/gcp_identity.rs
+  resource: repo:src/rs/vertebra-core/src/gcp_identity.rs
   title: Audience-scoped GCP OIDC ID token cache and credential paths
 - id: google-embedder
-  resource: src/py/vertebra/embeddings/_google.py
+  resource: repo:src/py/vertebra/embeddings/_google.py
   title: VertexEmbedder REST and GeminiEmbedder gRPC embedders
 - id: remote-embedder
-  resource: src/py/vertebra/embeddings/_remote.py
+  resource: repo:src/py/vertebra/embeddings/_remote.py
   title: RemoteEmbedder optional id_token_cache bearer attachment
 - id: jwks-verifier
-  resource: src/py/vertebra/framework/security/jwt.py::JWKSVerifier
+  resource: repo:src/py/vertebra/framework/security/jwt.py::JWKSVerifier
   title: Inbound HTTP and gRPC JWKS JWT verification with key rotation
 - id: oracle-embeddings
-  resource: src/py/vertebra/db/adapters/oracle/embeddings.py
+  resource: repo:src/py/vertebra/db/adapters/oracle/embeddings.py
   title: OracleEmbeddingPushdown optional token_cache and DBA credential boundary
 ---
 

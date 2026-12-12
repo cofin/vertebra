@@ -1,6 +1,6 @@
 ---
 name: docs-okf-specialist
-description: Implements and remediates OKF v0.2 knowledge chapters, bounded truth blocks, relative link integrity, privacy sanitization, and workflow sync.
+description: Implements and remediates OKF v0.3 knowledge chapters, bounded truth blocks, relative link integrity, privacy sanitization, and workflow sync.
 model: inherit
 mainAgent: false
 subagent: true

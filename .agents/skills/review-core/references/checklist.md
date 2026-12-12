@@ -103,9 +103,9 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 
 ## DOC: Docs and OKF
 
-- **DOC-01**: Every non-reserved `.agents/bundles/**/*.md` has OKF v0.2 frontmatter: non-empty `type`, `title`, `description`; `status in {draft, stable, deprecated}`; lowercase-hyphenated `tags`; root index declares `okf_version: "0.2"`. Verify: `make review-check`.
+- **DOC-01**: Every non-reserved `.agents/bundles/**/*.md` has OKF v0.3 frontmatter: non-empty `type`, `title`, `description`; `status in {draft, stable, deprecated}`; lowercase-hyphenated `tags`; root index declares `okf_version: "0.3"`. Verify: `make review-check`.
 - **DOC-02**: Truth blocks are bounded and match the cited source (code excerpts compile against current signatures). Verify: truth block verification.
-- **DOC-03**: Relative links and `sources: - resource:` paths resolve. Verify: link resolution check.
+- **DOC-03**: Relative links resolve, and every `sources[].resource` resolves under OKF v0.3 rules (`repo:<path>[::Symbol]` from the repository root, leading `/` from the bundle root, bare paths from the containing file). Verify: `make review-check`.
 - **DOC-04**: Architecture, contract, command, or module-map changes update the owning knowledge chapter in the same change. Verify: diff inspection.
 - **DOC-05**: Knowledge prose is current-state only; history goes in `log.md`. Verify: changelog/history check in knowledge files.
 - **DOC-06**: No internal names, private paths, or count-prefixed labels in public docs (enforced by the validator's privacy rule). Verify: `make review-check`.
