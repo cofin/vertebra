@@ -1330,6 +1330,109 @@ def test_worker_threads_sharing_one_app_start_and_stop_it_once(monkeypatch: pyte
     assert events == ["startup", "shutdown"]
 
 
+@pytest.mark.parametrize("_round", range(5))
+def test_worker_threads_concurrent_shutdown_with_shared_lifespan(
+    monkeypatch: pytest.MonkeyPatch,
+    _round: int,
+) -> None:
+    """Simultaneous multi-worker shutdown runs shared Vertebra and ASGI lifespans once without loop-close races."""
+    del _round
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "init_transport", lambda **_kwargs: None)
+
+    events: list[str] = []
+    stop_event = threading.Event()
+    all_serving = threading.Barrier(4)
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        if not stop_event.is_set():
+            all_serving.wait(timeout=5.0)
+            stop_event.set()
+        return []
+
+    monkeypatch.setattr(worker, "get_batch", fake_get_batch)
+
+    async def asgi_sub(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "lifespan":
+            return
+        while True:
+            message = await receive()
+            if message["type"] == "lifespan.startup":
+                events.append("asgi:start")
+                await send({"type": "lifespan.startup.complete"})
+            elif message["type"] == "lifespan.shutdown":
+                events.append("asgi:stop")
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+
+    app = Vertebra()
+    app.on_startup(lambda: events.append("root:start"))
+    app.on_shutdown(lambda: events.append("root:stop"))
+    app.mount("/sub", asgi_sub, protocol="asgi")
+
+    def run_one(index: int) -> None:
+        Worker(
+            app,
+            worker_count=4,
+            stop_event=stop_event,
+            batch_timeout_ms=10,
+            loop_pool_name=f"concurrent-lifecycle-{index}",
+        ).run()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for future in [pool.submit(run_one, index) for index in range(4)]:
+            future.result(timeout=10.0)
+
+    assert events == ["root:start", "asgi:start", "asgi:stop", "root:stop"]
+
+
+def test_worker_threads_concurrent_startup_failure_runs_lifespan_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failing shared ASGI lifespan runs once across concurrent embedded workers and unwinds cleanly."""
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "init_transport", lambda **_kwargs: None)
+    monkeypatch.setattr(worker, "get_batch", lambda _timeout: [])
+
+    attempts = 0
+    attempts_lock = threading.Lock()
+    root_events: list[str] = []
+
+    async def broken_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        nonlocal attempts
+        if scope["type"] != "lifespan":
+            return
+        message = await receive()
+        if message["type"] == "lifespan.startup":
+            with attempts_lock:
+                attempts += 1
+            await send({"type": "lifespan.startup.failed", "message": "startup broken"})
+
+    app = Vertebra()
+    app.on_startup(lambda: root_events.append("root:start"))
+    app.on_shutdown(lambda: root_events.append("root:stop"))
+    app.mount("/broken", broken_asgi, protocol="asgi")
+    start_barrier = threading.Barrier(4)
+    stop_event = threading.Event()
+
+    def run_one(index: int) -> WorkerStartupError:
+        start_barrier.wait(timeout=5.0)
+        with pytest.raises(WorkerStartupError) as exc_info:
+            Worker(
+                app,
+                worker_count=4,
+                stop_event=stop_event,
+                batch_timeout_ms=10,
+                loop_pool_name=f"failing-lifecycle-{index}",
+            ).run()
+        return exc_info.value
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        errors = [future.result(timeout=10.0) for future in [pool.submit(run_one, index) for index in range(4)]]
+
+    assert attempts == 1
+    assert root_events == ["root:start", "root:stop"]
+    assert all((err.prefix, err.phase) == ("/broken", "lifespan") for err in errors)
+
+
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
 def test_worker_main_drains_and_runs_shutdown_hooks_on_signal(monkeypatch: pytest.MonkeyPatch, signum: int) -> None:
     """A shared-memory worker process stops on ``SIGTERM`` or ``SIGINT``, runs shutdown hooks, and restores handlers."""

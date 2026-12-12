@@ -524,9 +524,12 @@ impl RingFactory {
     /// Gracefully shut down all workers.
     #[cfg(unix)]
     pub fn shutdown_workers(children: &mut [Child], timeout: std::time::Duration) {
-        use std::time::Instant;
+        use std::time::{Duration, Instant};
 
         for child in children.iter_mut() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                continue;
+            }
             let pid = child.id();
             // SAFETY: `child` is an unreaped `Child` owned by `children`, so its OS PID has not
             // been recycled and `pid as i32` is a valid target for `SIGTERM`.
@@ -537,18 +540,21 @@ impl RingFactory {
 
         let deadline = Instant::now() + timeout;
 
-        for child in children.iter_mut() {
+        loop {
+            let mut any_alive = false;
+            for child in children.iter_mut() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    any_alive = true;
+                }
+            }
+            if !any_alive {
+                return;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            match child.try_wait() {
-                Ok(Some(_)) => continue,
-                Ok(None) => {
-                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
-                }
-                Err(_) => continue,
-            }
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
         }
 
         for child in children.iter_mut() {
@@ -1078,5 +1084,79 @@ mod tests {
         // SAFETY: `sup.broker_shm_fd` is non-negative and remains open in `sup` across this call.
         let flags = unsafe { libc::fcntl(sup.broker_shm_fd, libc::F_GETFD) };
         assert!(flags >= 0 && (flags & libc::FD_CLOEXEC) == 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_workers_waits_past_100ms_for_graceful_sigterm_exit() {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        let marker = std::env::temp_dir().join(format!(
+            "vtb-shutdown-graceful-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&marker);
+
+        let script = format!(
+            "trap 'sleep 0.25; printf done > \"{}\" ; exit 0' TERM; echo ready; while :; do sleep 0.05; done",
+            marker.display()
+        );
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn graceful child");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut line = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("read ready line");
+        assert_eq!(line.trim(), "ready");
+
+        let mut children = vec![child];
+        RingFactory::shutdown_workers(&mut children, Duration::from_secs(3));
+
+        let written = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_file(&marker);
+        assert_eq!(
+            written, "done",
+            "child should finish graceful SIGTERM handler beyond 100ms without SIGKILL"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_workers_sigkills_unresponsive_child_after_timeout() {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("trap '' TERM; echo ready; while :; do sleep 0.05; done")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn unresponsive child");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut line = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("read ready line");
+        assert_eq!(line.trim(), "ready");
+
+        let mut children = vec![child];
+        RingFactory::shutdown_workers(&mut children, Duration::from_millis(120));
+        let status = children[0]
+            .try_wait()
+            .expect("try_wait after shutdown")
+            .expect("child should be reaped");
+        assert!(!status.success());
     }
 }
