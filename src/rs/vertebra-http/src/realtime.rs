@@ -638,6 +638,77 @@ fn accept_open(response: &PendingResponse) -> Result<OpenAccept, StatusCode> {
     }
 }
 
+/// The outcome of [`admit_upgrade`] for an admitted upgrade.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AdmittedUpgrade<'a> {
+    /// The single allowed `Origin`, when the request carried one.
+    pub origin: Option<&'a str>,
+    /// The application subprotocol selected in server order.
+    pub selected: Option<&'a str>,
+    /// The session bytes of the spent grant on the ticket path.
+    pub session: Option<Vec<u8>>,
+}
+
+/// Run the transport, origin, ticket offer, grant, and socket-credential checks, in that order.
+///
+/// The ticket path consumes the grant before comparing its bindings, so a mismatch spends the
+/// ticket. Each rejection returns the HTTP status the ingress answers with.
+pub(crate) fn admit_upgrade<'a>(
+    config: &'a RealtimeMountConfig,
+    headers: &'a HeaderMap,
+    topic: &str,
+    secure: bool,
+    bind_is_loopback: bool,
+    grants: &GrantStore,
+    now_ms: u64,
+) -> Result<AdmittedUpgrade<'a>, StatusCode> {
+    if !(secure || (config.allow_insecure_loopback && bind_is_loopback)) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin = match (origins.next(), origins.next()) {
+        (None, _) => None,
+        (Some(value), None) => match value.to_str() {
+            Ok(origin) if origin_allowed(&config.origins, origin) => Some(origin),
+            _ => return Err(StatusCode::FORBIDDEN),
+        },
+        (Some(_), Some(_)) => return Err(StatusCode::FORBIDDEN),
+    };
+    let (offer, selected) = parse_offer(headers, &config.protocols);
+    let session = match offer {
+        TicketOffer::Invalid => return Err(StatusCode::FORBIDDEN),
+        TicketOffer::One(ticket) => {
+            let (Some(origin), Some(_)) = (origin, selected) else {
+                return Err(StatusCode::FORBIDDEN);
+            };
+            let grant = grants
+                .consume(
+                    &ticket_digest(ticket),
+                    &config.path_prefix,
+                    &config.audience,
+                    origin,
+                    topic,
+                    now_ms,
+                )
+                .ok_or(StatusCode::UNAUTHORIZED)?;
+            Some(grant.session)
+        }
+        TicketOffer::None => {
+            if !config.socket_credentials
+                || (origin.is_none() && !has_bearer_authorization(headers))
+            {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            None
+        }
+    };
+    Ok(AdmittedUpgrade {
+        origin,
+        selected,
+        session,
+    })
+}
+
 /// Authorize and accept an upgrade to `{path_prefix}/{topic}` on an authorized realtime mount.
 ///
 /// Rust checks the transport, origin, ticket, and session expiry, then asks Python to open the
@@ -670,47 +741,22 @@ pub async fn handle_realtime_upgrade(
     let Some(on_upgrade) = on_upgrade else {
         return rejection(StatusCode::UPGRADE_REQUIRED);
     };
-    let transport_allowed =
-        secure || (config.allow_insecure_loopback && state.config.bind.ip().is_loopback());
-    if !transport_allowed {
-        return rejection(StatusCode::FORBIDDEN);
-    }
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    let origin = match (origins.next(), origins.next()) {
-        (None, _) => None,
-        (Some(value), None) => match value.to_str() {
-            Ok(origin) if origin_allowed(&config.origins, origin) => Some(origin),
-            _ => return rejection(StatusCode::FORBIDDEN),
-        },
-        (Some(_), Some(_)) => return rejection(StatusCode::FORBIDDEN),
-    };
-    let (offer, selected) = parse_offer(headers, &config.protocols);
-    let session = match offer {
-        TicketOffer::Invalid => return rejection(StatusCode::FORBIDDEN),
-        TicketOffer::One(ticket) => {
-            let (Some(origin), Some(_)) = (origin, selected) else {
-                return rejection(StatusCode::FORBIDDEN);
-            };
-            let Some(grant) = realtime.grants.consume(
-                &ticket_digest(ticket),
-                &config.path_prefix,
-                &config.audience,
-                origin,
-                topic,
-                unix_now_ms(),
-            ) else {
-                return rejection(StatusCode::UNAUTHORIZED);
-            };
-            Some(grant.session)
-        }
-        TicketOffer::None => {
-            if !config.socket_credentials
-                || (origin.is_none() && !has_bearer_authorization(headers))
-            {
-                return rejection(StatusCode::UNAUTHORIZED);
-            }
-            None
-        }
+    let bind_is_loopback = state.config.bind.ip().is_loopback();
+    let AdmittedUpgrade {
+        origin,
+        selected,
+        session,
+    } = match admit_upgrade(
+        config,
+        headers,
+        topic,
+        secure,
+        bind_is_loopback,
+        &realtime.grants,
+        unix_now_ms(),
+    ) {
+        Ok(admitted) => admitted,
+        Err(status) => return rejection(status),
     };
 
     let _handshake_permit = if let Some(controller) = state.dispatcher.backpressure() {
@@ -1360,6 +1406,135 @@ mod tests {
         assert_eq!(ingress.next_conn_id(), 1);
         assert_eq!(ingress.next_conn_id(), 2);
         assert_eq!(ingress.mounts[0].recheck, Duration::from_secs(1));
+    }
+
+    fn ticket_grant(ticket: &str, topic: &str) -> GrantRecord {
+        GrantRecord {
+            digest: ticket_digest(ticket),
+            topic: topic.to_owned(),
+            ..grant(0, 2_000)
+        }
+    }
+
+    fn upgrade_headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for &(name, value) in pairs {
+            headers.append(
+                HeaderName::from_static(name),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn ticket_offer() -> String {
+        format!("{LIVE_STATE}, {TICKET_PREFIX}{TICKET}")
+    }
+
+    #[test]
+    fn admit_upgrade_spends_grant_on_mismatch() {
+        let config = mount_config("/live", 4);
+        let store = GrantStore::Local(LocalGrantTable::new(4));
+        assert_eq!(
+            store.put(ticket_grant(TICKET, "room-1"), 1_000),
+            GrantPut::Stored
+        );
+        let offer = ticket_offer();
+        let headers = upgrade_headers(&[
+            ("origin", "https://app.test"),
+            ("sec-websocket-protocol", &offer),
+        ]);
+        assert_eq!(
+            admit_upgrade(&config, &headers, "room-2", true, false, &store, 1_000),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            admit_upgrade(&config, &headers, "room-1", true, false, &store, 1_000),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn admission_vectors() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/realtime_admission.json"))
+                .unwrap();
+        assert!(cases.len() >= 16);
+        for case in &cases {
+            let name = case["name"].as_str().unwrap();
+            let config: RealtimeMountConfig =
+                serde_json::from_value(case["mount"].clone()).unwrap();
+            let now_ms = case["now_ms"].as_u64().unwrap();
+            let ingress = RealtimeIngress::new(
+                std::slice::from_ref(&config),
+                Arc::new(GrantStore::Local(LocalGrantTable::new(config.max_pending))),
+            );
+            for grant in case["grants"].as_array().unwrap() {
+                let text = |key: &str| grant[key].as_str().unwrap().to_owned();
+                let record = GrantRecord {
+                    digest: ticket_digest(&text("ticket")),
+                    mount: text("mount"),
+                    audience: text("audience"),
+                    origin: text("origin"),
+                    topic: text("topic"),
+                    session: hex_bytes(&text("session_hex")),
+                    expires_at_ms: grant["expires_at_ms"].as_u64().unwrap(),
+                    session_expires_at_ms: grant["session_expires_at_ms"].as_u64().unwrap(),
+                };
+                ingress.grants.put(record, now_ms);
+            }
+            let expect = &case["expect"];
+            let matched = ingress.match_mount(case["path"].as_str().unwrap());
+            if expect.get("match").and_then(serde_json::Value::as_bool) == Some(false) {
+                assert!(matched.is_none(), "{name}: a mount matched");
+                continue;
+            }
+            let (mount, topic) = matched.unwrap_or_else(|| panic!("{name}: no mount matched"));
+            let mut headers = HeaderMap::new();
+            for pair in case["headers"].as_array().unwrap() {
+                headers.append(
+                    HeaderName::from_bytes(pair[0].as_str().unwrap().as_bytes()).unwrap(),
+                    HeaderValue::from_str(pair[1].as_str().unwrap()).unwrap(),
+                );
+            }
+            let outcome = admit_upgrade(
+                &mount.config,
+                &headers,
+                topic,
+                case["secure"].as_bool().unwrap(),
+                case["bind_is_loopback"].as_bool().unwrap(),
+                &ingress.grants,
+                now_ms,
+            );
+            if let Some(status) = expect.get("status").and_then(serde_json::Value::as_u64) {
+                let status = StatusCode::from_u16(u16::try_from(status).unwrap()).unwrap();
+                assert_eq!(outcome.map(|_| ()), Err(status), "{name}");
+                continue;
+            }
+            let admitted =
+                outcome.unwrap_or_else(|status| panic!("{name}: rejected with {status}"));
+            let session_hex = admitted.session.map(|session| {
+                session
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            });
+            assert_eq!(topic, expect["topic"].as_str().unwrap(), "{name}");
+            assert_eq!(admitted.origin, expect["origin"].as_str(), "{name}");
+            assert_eq!(admitted.selected, expect["selected"].as_str(), "{name}");
+            assert_eq!(
+                session_hex.as_deref(),
+                expect["session_hex"].as_str(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

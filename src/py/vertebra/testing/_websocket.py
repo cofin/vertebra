@@ -189,6 +189,7 @@ class AsyncWebSocketTestSession:
         "_default_timeout",
         "_handshake_future",
         "_incoming",
+        "_max_unread_frames",
         "_outgoing",
         "_raise_server_exceptions",
         "_reject_chunks",
@@ -199,6 +200,7 @@ class AsyncWebSocketTestSession:
         "_server_closed",
         "_server_exception",
         "_server_exception_raised",
+        "_space",
         "_task",
     )
 
@@ -210,8 +212,19 @@ class AsyncWebSocketTestSession:
         cookie_jar: dict[str, str],
         raise_server_exceptions: bool = False,
         handshake_timeout: float | None = 5.0,
+        max_unread_frames: int | None = None,
     ) -> None:
-        """Initialize an unconnected asynchronous WebSocket session bound to ``app`` and ``scope``."""
+        """Initialize an unconnected asynchronous WebSocket session bound to ``app`` and ``scope``.
+
+        Args:
+            app: ASGI WebSocket application to drive.
+            scope: ASGI WebSocket scope for the connection.
+            cookie_jar: Client cookie jar updated from handshake ``set-cookie`` headers.
+            raise_server_exceptions: Propagate application exceptions instead of closing ``1011``.
+            handshake_timeout: Seconds to wait for the handshake and the default receive timeout.
+            max_unread_frames: Most server frames held unread before a server ``websocket.send`` waits for the
+                test to receive one; ``None`` never waits. Close events never wait.
+        """
         self._app = app
         self._scope = scope
         self._cookie_jar = cookie_jar
@@ -219,6 +232,8 @@ class AsyncWebSocketTestSession:
         self._default_timeout: float | None = handshake_timeout
         self._incoming: asyncio.Queue[dict[str, Any]] | None = None
         self._outgoing: asyncio.Queue[dict[str, Any]] | None = None
+        self._max_unread_frames = max_unread_frames
+        self._space = asyncio.Event()
         self._handshake_future: asyncio.Future[_HandshakeOutcome] | None = None
         self._task: asyncio.Task[None] | None = None
         self._connect_delivered = False
@@ -386,6 +401,7 @@ class AsyncWebSocketTestSession:
         resolved_reason = str(reason)
         if not self._client_disconnected:
             self._client_disconnected = True
+            self._space.set()
             self._closed = True
             if self._close_code is None:
                 self._close_code = resolved_code
@@ -431,6 +447,7 @@ class AsyncWebSocketTestSession:
         if self._closed and outgoing.empty():
             self._ensure_open_for_send()
         event = await outgoing.get() if timeout is None else await asyncio.wait_for(outgoing.get(), timeout=timeout)
+        self._space.set()
         event_type = event["type"]
         if event_type == "websocket.close":
             code = int(event.get("code", 1000))
@@ -543,6 +560,7 @@ class AsyncWebSocketTestSession:
             data = message.get("bytes")
             if outgoing is None:
                 return
+            await self._wait_for_space(outgoing)
             if text is not None:
                 await outgoing.put({"type": "websocket.send", "text": str(text)})
             elif data is not None:
@@ -569,6 +587,13 @@ class AsyncWebSocketTestSession:
 
         msg = f"Unsupported ASGI WebSocket message type: {msg_type!r}"
         raise RuntimeError(msg)
+
+    async def _wait_for_space(self, outgoing: asyncio.Queue[dict[str, Any]]) -> None:
+        """Hold a server frame while the test has ``max_unread_frames`` frames unread and is still connected."""
+        limit = self._max_unread_frames
+        while limit is not None and outgoing.qsize() >= limit and not self._client_disconnected:
+            self._space.clear()
+            await self._space.wait()
 
     async def _run_app(self) -> None:
         """Run the mounted ASGI application and settle handshake or outgoing queues on exit."""

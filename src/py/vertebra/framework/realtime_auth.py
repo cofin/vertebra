@@ -194,6 +194,56 @@ class MemoryRealtimeTicketStore:
         return self._tickets.take(digest, now=now, match=matches)
 
 
+class IngressSink(Protocol):
+    """Destination of an ingress-attached mount's ticket grants and room publications."""
+
+    def put_grant(
+        self,
+        digest: bytes,
+        mount: str,
+        audience: str,
+        origin: str,
+        topic: str,
+        session: bytes,
+        expires_at_ms: int,
+        session_expires_at_ms: int,
+    ) -> bool:
+        """Store a ticket grant and return whether it was stored.
+
+        Raises:
+            ValueError: When the digest or a field is out of bounds.
+            RuntimeError: When no grant store is available.
+        """
+        ...
+
+    def publish(self, topic: str, payload: bytes) -> None:
+        """Deliver ``payload`` to every socket subscribed to the private room ``topic``."""
+        ...
+
+
+class _ServerIngressSink:
+    """Sink that writes grants to the ingress store and publishes through the pub/sub broker."""
+
+    def put_grant(
+        self,
+        digest: bytes,
+        mount: str,
+        audience: str,
+        origin: str,
+        topic: str,
+        session: bytes,
+        expires_at_ms: int,
+        session_expires_at_ms: int,
+    ) -> bool:
+        return realtime_grant_put(digest, mount, audience, origin, topic, session, expires_at_ms, session_expires_at_ms)
+
+    def publish(self, topic: str, payload: bytes) -> None:
+        pubsub_publish(topic, payload)
+
+
+_SERVER_INGRESS_SINK = _ServerIngressSink()
+
+
 class RoomSocket(msgspec.Struct, frozen=True, gc=False):
     """An authorized room connection served by the Vertebra ingress."""
 
@@ -280,6 +330,7 @@ class LiveStateTicketMount:
         )
         self._max_pending = max_pending
         self._ingress_prefix: str | None = None
+        self._ingress_sink: IngressSink = _SERVER_INGRESS_SINK
         self._grant_error_logged = False
         self._authenticate = authenticate
         self._socket_authenticate = socket_authenticate
@@ -351,13 +402,17 @@ class LiveStateTicketMount:
             raise ValueError("A LiveState mount is attached to the ingress at one prefix only")
         self._ingress_prefix = normalized
 
+    def _detach_ingress(self) -> None:
+        """Stop serving through the ingress, so tickets go back to ``store`` and the mount can attach again."""
+        self._ingress_prefix = None
+
     async def publish(self, channel: str, payload: bytes) -> None:
         """Publish a room frame to every ingress socket of `channel`; use as a room `publish_fn`.
 
         Raises:
             RuntimeError: When the mount is not attached to a Vertebra ingress.
         """
-        pubsub_publish(self._room_topic(channel), payload)
+        self._ingress_sink.publish(self._room_topic(channel), payload)
 
     async def open_socket(
         self,
@@ -569,7 +624,7 @@ class LiveStateTicketMount:
         self, digest: bytes, origin: str, topic: str, session: RealtimeSession, expires_at: float
     ) -> bool:
         try:
-            return realtime_grant_put(
+            return self._ingress_sink.put_grant(
                 digest,
                 self._ingress_prefix or "",
                 self._audience,
@@ -586,6 +641,9 @@ class LiveStateTicketMount:
                 self._grant_error_logged = True
                 logger.warning("LiveState ticket grant rejected by the ingress store: %s", exc)
             return False
+
+    def _bind_ingress_sink(self, sink: IngressSink | None) -> None:
+        self._ingress_sink = sink if sink is not None else _SERVER_INGRESS_SINK
 
     def _room_topic(self, channel: str) -> str:
         if self._ingress_prefix is None:

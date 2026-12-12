@@ -9,7 +9,7 @@ import inspect
 import urllib.parse
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self, cast
 
 import msgspec
 
@@ -55,6 +55,7 @@ from vertebra.server._responses import (
 from vertebra.server._rsgi._websocket import RsgiWebSocketApp
 from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
 from vertebra.server.worker import _build_exception_context
+from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeApp, IngressRealtimeHarness
 from vertebra.testing._mounts import (
     CompiledTestMount,
     MountLifespanManager,
@@ -110,6 +111,7 @@ class _BaseTestClient:
         "_cookies",
         "_exception_context",
         "_headers",
+        "_ingress_harness",
         "_lifespan_entered",
         "_mount_cache",
         "_mount_lifespans",
@@ -119,6 +121,7 @@ class _BaseTestClient:
         "_pending_background",
         "_precompiled_mounts",
         "_raise_server_exceptions",
+        "_realtime_transport",
         "_request_authority",
         "_router",
         "_run_lifespan",
@@ -136,11 +139,31 @@ class _BaseTestClient:
         client: tuple[str, int] | None = ("127.0.0.1", 0),
         raise_server_exceptions: bool = False,
         run_lifespan: bool = True,
+        realtime_transport: Literal["asgi", "ingress"] = "asgi",
         _parent_root_path: str = "",
         _precompiled_mounts: tuple[CompiledTestMount, ...] | None = None,
         _shared_cookies: dict[str, str] | None = None,
     ) -> None:
-        """Initialize shared client state and compile the application's handler and route tables."""
+        """Initialize shared client state and compile the application's handler and route tables.
+
+        Args:
+            app: Application under test.
+            base_url: Base URL that relative request paths resolve against.
+            headers: Default headers sent with every request.
+            cookies: Initial cookie jar.
+            client: Peer address placed in request scopes.
+            raise_server_exceptions: Propagate unexpected handler exceptions instead of answering 500.
+            run_lifespan: Run application and mount startup and shutdown with the client context.
+            realtime_transport: ``"asgi"`` serves LiveState sockets through the mount's ASGI path;
+                ``"ingress"`` serves them through an in-process copy of the Vertebra ingress, with its
+                ticket grants, admission checks, close codes, and room fan-out, inside the client context.
+
+        Raises:
+            ValueError: When ``realtime_transport`` is neither ``"asgi"`` nor ``"ingress"``.
+        """
+        if realtime_transport not in {"asgi", "ingress"}:
+            msg = f"realtime_transport must be 'asgi' or 'ingress', not {realtime_transport!r}"
+            raise ValueError(msg)
         parsed = urllib.parse.urlsplit(base_url)
         self._app: Vertebra = app
         self._base_url: str = base_url
@@ -156,6 +179,8 @@ class _BaseTestClient:
         self._client: tuple[str, int] | None = client
         self._raise_server_exceptions: bool = bool(raise_server_exceptions)
         self._run_lifespan: bool = bool(run_lifespan)
+        self._realtime_transport: Literal["asgi", "ingress"] = realtime_transport
+        self._ingress_harness: IngressRealtimeHarness | None = None
         self._lifespan_entered: bool = False
         self._parent_root_path: str = _parent_root_path
         self._precompiled_mounts: tuple[CompiledTestMount, ...] | None = _precompiled_mounts
@@ -284,6 +309,32 @@ class _BaseTestClient:
                 await self._app.shutdown()
             raise
 
+    def _open_ingress(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Start the in-process ingress for LiveState sockets in ``"ingress"`` mode, serving them on ``loop``."""
+        if self._realtime_transport == "ingress" and self._ingress_harness is None:
+            harness = IngressRealtimeHarness(self._app)
+            harness.open(loop)
+            self._ingress_harness = harness
+
+    async def _close_ingress(self) -> None:
+        """Close every ingress socket with ``1001`` and detach the LiveState mounts."""
+        harness = self._ingress_harness
+        self._ingress_harness = None
+        if harness is not None:
+            await harness.aclose()
+
+    def _require_ingress(self, operation: str) -> IngressRealtimeHarness:
+        """Return the running ingress harness for ``operation``.
+
+        Raises:
+            RuntimeError: Outside ``"ingress"`` mode or outside the client context.
+        """
+        harness = self._ingress_harness
+        if harness is None:
+            msg = f'{operation} needs realtime_transport="ingress" inside the client context'
+            raise RuntimeError(msg)
+        return harness
+
     async def _shutdown_lifespans(self) -> None:
         """Shut down mounted sub-application lifespans in reverse order before the target application."""
         try:
@@ -382,13 +433,21 @@ class _BaseTestClient:
         client: tuple[str, int] | None,
         extensions: Mapping[str, Mapping[str, Any]] | None,
     ) -> tuple[Any, dict[str, Any]]:
-        """Resolve a native WebSocket route or a mounted ASGI or RSGI target and build its ASGI 3.0 scope."""
+        """Resolve an ingress LiveState socket, a native WebSocket route, or a mounted ASGI or RSGI target.
+
+        Ingress LiveState paths match first, as the Vertebra ingress claims them before the worker.
+        """
         self._refresh_tables_if_changed()
         scheme, netloc, path, path_with_query = self._resolve_url(url, params=params)
-        route_match = self._refresh_websocket_router().match(path)
+        harness = self._require_ingress("websocket_connect()") if self._realtime_transport == "ingress" else None
+        ingress = harness.match(path) if harness is not None else None
+        route_match = self._refresh_websocket_router().match(path) if ingress is None else None
         target: Any
         lifespan_state: Mapping[str, Any]
-        if route_match is not None:
+        if ingress is not None:
+            target = ingress
+            full_root_path, stripped_path, lifespan_state = "", path, {}
+        elif route_match is not None:
             target = WebSocketRouteApp(route_match)
             full_root_path, stripped_path, lifespan_state = route_match.entry.root_path, route_match.path, {}
         else:
@@ -1614,8 +1673,25 @@ class SyncTestClient(_BaseTestClient):
         client: tuple[str, int] | None = ("127.0.0.1", 0),
         raise_server_exceptions: bool = False,
         run_lifespan: bool = True,
+        realtime_transport: Literal["asgi", "ingress"] = "asgi",
     ) -> None:
-        """Initialize a synchronous ``SyncTestClient`` for ``app``."""
+        """Initialize a synchronous ``SyncTestClient`` for ``app``.
+
+        Args:
+            app: Application under test.
+            base_url: Base URL that relative request paths resolve against.
+            headers: Default headers sent with every request.
+            cookies: Initial cookie jar.
+            client: Peer address placed in request scopes.
+            raise_server_exceptions: Propagate unexpected handler exceptions instead of answering 500.
+            run_lifespan: Run application and mount startup and shutdown with the client context.
+            realtime_transport: ``"asgi"`` serves LiveState sockets through the mount's ASGI path;
+                ``"ingress"`` serves them through an in-process copy of the Vertebra ingress, with its
+                ticket grants, admission checks, close codes, and room fan-out, inside the client context.
+
+        Raises:
+            ValueError: When ``realtime_transport`` is neither ``"asgi"`` nor ``"ingress"``.
+        """
         super().__init__(
             app,
             base_url=base_url,
@@ -1624,6 +1700,7 @@ class SyncTestClient(_BaseTestClient):
             client=client,
             raise_server_exceptions=raise_server_exceptions,
             run_lifespan=run_lifespan,
+            realtime_transport=realtime_transport,
         )
         self._runner: asyncio.Runner | None = None
 
@@ -1648,6 +1725,12 @@ class SyncTestClient(_BaseTestClient):
                 self._runner = None
                 raise
             self._lifespan_entered = True
+        if self._realtime_transport == "ingress":
+            try:
+                self._open_ingress(self._runner.get_loop())
+            except BaseException:
+                self.close()
+                raise
         return self
 
     def __exit__(
@@ -1667,14 +1750,30 @@ class SyncTestClient(_BaseTestClient):
         self._lifespan_entered = False
         self._runner = None
         try:
-            if lifespan_entered:
-                if runner is not None:
-                    runner.run(self._shutdown_lifespans())
-                else:
-                    asyncio.run(self._shutdown_lifespans())
+            try:
+                if runner is not None and self._ingress_harness is not None:
+                    runner.run(self._close_ingress())
+            finally:
+                if lifespan_entered:
+                    if runner is not None:
+                        runner.run(self._shutdown_lifespans())
+                    else:
+                        asyncio.run(self._shutdown_lifespans())
         finally:
             if runner is not None:
                 runner.close()
+
+    def recheck_realtime_sockets(self) -> int:
+        """Run one authorization recheck over every open ingress LiveState socket.
+
+        Returns:
+            The number of sockets the recheck closed: ``1012`` when the worker no longer knows the
+            socket, ``1008`` when authorization is revoked or the session expired.
+
+        Raises:
+            RuntimeError: Outside ``realtime_transport="ingress"`` or outside the ``with`` block.
+        """
+        return self._run_coro(self._require_ingress("recheck_realtime_sockets()").recheck())
 
     def request(
         self,
@@ -1870,6 +1969,7 @@ class SyncTestClient(_BaseTestClient):
             client: Peer address placed in the scope; defaults to the client setting.
             extensions: ASGI scope extensions. ``None`` advertises ``websocket.http.response``; a mapping
                 without that key makes applications deny with close codes instead of HTTP responses.
+                Ingress LiveState sockets deny with HTTP statuses only and need the extension.
             handshake_timeout: Seconds to wait for accept, close, or denial; ``None`` waits forever.
 
         Yields:
@@ -1884,8 +1984,11 @@ class SyncTestClient(_BaseTestClient):
                 (code ``1011``).
             Exception: The application raised before accepting with ``raise_server_exceptions=True``;
                 the original exception propagates unchanged.
-            RuntimeError: Called inside a running event loop.
+            RuntimeError: Called inside a running event loop, or with ``realtime_transport="ingress"`` outside
+                the client context.
             TimeoutError: The handshake did not finish within ``handshake_timeout``.
+            ValueError: An ingress LiveState socket was opened with ``extensions`` lacking
+                ``websocket.http.response`` (raised when ``raise_server_exceptions=True``).
         """
         try:
             asyncio.get_running_loop()
@@ -1916,6 +2019,7 @@ class SyncTestClient(_BaseTestClient):
                 cookie_jar=self._cookies,
                 raise_server_exceptions=self._raise_server_exceptions,
                 handshake_timeout=handshake_timeout,
+                max_unread_frames=_max_unread_frames(target),
             )
             runner.run(async_session.connect())
             sync_session = SyncWebSocketTestSession(async_session, runner)
@@ -1954,6 +2058,12 @@ class AsyncTestClient(_BaseTestClient):
         if self._run_lifespan and not self._lifespan_entered:
             await self._startup_lifespans()
             self._lifespan_entered = True
+        if self._realtime_transport == "ingress":
+            try:
+                self._open_ingress(asyncio.get_running_loop())
+            except BaseException:
+                await self.aclose()
+                raise
         return self
 
     async def __aexit__(
@@ -1967,10 +2077,25 @@ class AsyncTestClient(_BaseTestClient):
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Shut down mount and application lifespans if entered by this client."""
-        if self._lifespan_entered:
-            self._lifespan_entered = False
-            await self._shutdown_lifespans()
+        """Close ingress LiveState sockets, then shut down mount and application lifespans if entered."""
+        try:
+            await self._close_ingress()
+        finally:
+            if self._lifespan_entered:
+                self._lifespan_entered = False
+                await self._shutdown_lifespans()
+
+    async def recheck_realtime_sockets(self) -> int:
+        """Run one authorization recheck over every open ingress LiveState socket.
+
+        Returns:
+            The number of sockets the recheck closed: ``1012`` when the worker no longer knows the
+            socket, ``1008`` when authorization is revoked or the session expired.
+
+        Raises:
+            RuntimeError: Outside ``realtime_transport="ingress"`` or outside the ``async with`` block.
+        """
+        return await self._require_ingress("recheck_realtime_sockets()").recheck()
 
     async def request(
         self,
@@ -2165,6 +2290,7 @@ class AsyncTestClient(_BaseTestClient):
             client: Peer address placed in the scope; defaults to the client setting.
             extensions: ASGI scope extensions. ``None`` advertises ``websocket.http.response``; a mapping
                 without that key makes applications deny with close codes instead of HTTP responses.
+                Ingress LiveState sockets deny with HTTP statuses only and need the extension.
             handshake_timeout: Seconds to wait for accept, close, or denial; ``None`` waits forever.
 
         Yields:
@@ -2179,7 +2305,10 @@ class AsyncTestClient(_BaseTestClient):
                 (code ``1011``).
             Exception: The application raised before accepting with ``raise_server_exceptions=True``;
                 the original exception propagates unchanged.
+            RuntimeError: Called with ``realtime_transport="ingress"`` outside the client context.
             TimeoutError: The handshake did not finish within ``handshake_timeout``.
+            ValueError: An ingress LiveState socket was opened with ``extensions`` lacking
+                ``websocket.http.response`` (raised when ``raise_server_exceptions=True``).
         """
         target, scope = self._prepare_websocket_target(
             url,
@@ -2196,6 +2325,7 @@ class AsyncTestClient(_BaseTestClient):
             cookie_jar=self._cookies,
             raise_server_exceptions=self._raise_server_exceptions,
             handshake_timeout=handshake_timeout,
+            max_unread_frames=_max_unread_frames(target),
         )
         await session.connect()
         caller_failed = False
@@ -2217,6 +2347,7 @@ def create_test_client(
     client: tuple[str, int] | None = ("127.0.0.1", 0),
     raise_server_exceptions: bool = False,
     run_lifespan: bool = True,
+    realtime_transport: Literal["asgi", "ingress"] = "asgi",
 ) -> SyncTestClient:
     """Create a synchronous in-process ``SyncTestClient`` bound to ``app``."""
     return SyncTestClient(
@@ -2227,6 +2358,7 @@ def create_test_client(
         client=client,
         raise_server_exceptions=raise_server_exceptions,
         run_lifespan=run_lifespan,
+        realtime_transport=realtime_transport,
     )
 
 
@@ -2239,6 +2371,7 @@ def create_async_test_client(
     client: tuple[str, int] | None = ("127.0.0.1", 0),
     raise_server_exceptions: bool = False,
     run_lifespan: bool = True,
+    realtime_transport: Literal["asgi", "ingress"] = "asgi",
 ) -> AsyncTestClient:
     """Create an asynchronous in-process ``AsyncTestClient`` bound to ``app``."""
     return AsyncTestClient(
@@ -2249,6 +2382,7 @@ def create_async_test_client(
         client=client,
         raise_server_exceptions=raise_server_exceptions,
         run_lifespan=run_lifespan,
+        realtime_transport=realtime_transport,
     )
 
 
@@ -2257,6 +2391,11 @@ type _HeadersInput = Mapping[str, str] | Sequence[tuple[str, str]] | None
 type _CookiesInput = Mapping[str, str] | None
 type _BodyContentInput = bytes | bytearray | memoryview | str | None
 type _FormDataInput = Mapping[str, Any] | bytes | bytearray | memoryview | str | None
+
+
+def _max_unread_frames(target: object) -> int | None:
+    """Bound unread frames for ingress LiveState sockets the way the ingress send queue does."""
+    return SOCKET_QUEUE_DEPTH if isinstance(target, IngressRealtimeApp) else None
 
 
 def _catchall_static_prefix_len(route: Route) -> int | None:
