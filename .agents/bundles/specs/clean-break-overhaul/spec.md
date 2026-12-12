@@ -313,7 +313,7 @@ Work is partitioned into eight cohesive chapters coordinated through [the chapte
 ### Chapter Execution Checklist
 
 - [x] [8a0d530] ch02-serializers-bridge-caches — `msgspec>=0.23.0`, Unified Serializer Pool, L1/L2 `msgspec_bridge.rs`, Vectorcall Hydration & Struct GC Safety (chapters/ch02-serializers-bridge-caches/spec.md)
-- [x] ch01-wire-routing-discovery — Wire Protocol v2, PyO3 `matchit` Router, Discovery, Ingress TLS/WS Wiring & WS Bridge (chapters/ch01-wire-routing-discovery/spec.md)
+- [x] [ea60b4a] ch01-wire-routing-discovery — Wire Protocol v2, PyO3 `matchit` Router, Discovery, Ingress TLS/WS Wiring & WS Bridge (chapters/ch01-wire-routing-discovery/spec.md)
 - [~] ch03-sqlspec-data-plane — Route-Scoped Lock-Free `SQLSpecPlugin`, Direct DB-to-HTTP `RawJsonResponse`/`RawMsgPackResponse` & Driver/Pipeline Cleanups (chapters/ch03-sqlspec-data-plane/spec.md)
 - [ ] ch04-runtime-drivers-ingress-perf — DuckDB `prepare_cached`, SQLite Caches, 2-Hop Async Drivers, Storage & Ingress Fast Paths, Benchmark Parity (chapters/ch04-runtime-drivers-ingress-perf/spec.md)
 - [ ] ch05-dead-code-and-dedup — 17 MiB `BatchWriter` & Dead Code Removal, 6,674 LOC SQL Queue Consolidation, KV Store & Helper Dedup (chapters/ch05-dead-code-and-dedup/spec.md)

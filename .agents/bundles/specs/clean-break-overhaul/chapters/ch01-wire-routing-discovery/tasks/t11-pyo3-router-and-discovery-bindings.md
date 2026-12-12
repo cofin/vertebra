@@ -29,7 +29,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ea60b4a6
 sources:
   - id: core-router
     resource: "repo:src/rs/vertebra-core/src/router.rs::normalize_typed_path"

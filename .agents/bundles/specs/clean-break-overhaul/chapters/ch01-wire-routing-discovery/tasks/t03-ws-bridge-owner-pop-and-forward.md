@@ -26,7 +26,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ea60b4a6
 sources:
   - id: py-ws-bridge
     resource: "repo:src/py/vertebra/server/_asgi/_ws_bridge.py::AsgiWebSocketRegistry"

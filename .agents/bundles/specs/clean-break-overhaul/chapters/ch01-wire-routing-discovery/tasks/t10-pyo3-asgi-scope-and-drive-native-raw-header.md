@@ -31,7 +31,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ea60b4a6
 sources:
   - id: py-asgi-scope
     resource: "repo:src/rs/vertebra-py/src/asgi/scope.rs::AsgiScope"

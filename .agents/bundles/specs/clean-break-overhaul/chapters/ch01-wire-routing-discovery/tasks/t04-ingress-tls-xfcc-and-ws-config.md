@@ -34,7 +34,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ea60b4a6
 sources:
   - id: http-tls
     resource: "repo:src/rs/vertebra-http/src/tls.rs::extract_client_identity_from_der"

@@ -33,7 +33,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ea60b4a6
 sources:
   - id: serializers-msgpack
     resource: "repo:src/py/vertebra/utils/serializers/_msgpack.py::MsgPackSerializer"
