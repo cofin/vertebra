@@ -38,7 +38,6 @@ from vertebra.server._handler_spec import (
 from vertebra.server._responses import (
     _DEFAULT_EXCEPTION_CONTEXT,
     _DIRECT_SUBMIT_TYPES,
-    _RAW_BUFFER_TYPES,
     _apply_background_overrides,
     _apply_content_type,
     _AsyncErrorStub,
@@ -269,12 +268,9 @@ def dispatch_batch(
                             active_submit,
                             scheduler,
                         )
-                    elif isinstance(raw, _RAW_BUFFER_TYPES):
+                    elif isinstance(raw, (bytes, bytearray, memoryview, str)):
+                        body = raw.encode("utf-8") if isinstance(raw, str) else raw
                         raw_header = content_type.raw_header
-                        append_raw((req_id, status, raw) if raw_header is None else (req_id, status, raw, raw_header))
-                    elif isinstance(raw, str):
-                        raw_header = content_type.raw_header
-                        body = raw.encode("utf-8")
                         append_raw((req_id, status, body) if raw_header is None else (req_id, status, body, raw_header))
                     elif isinstance(raw, Response):
                         if raw.request_id == 0:
@@ -304,8 +300,11 @@ def dispatch_batch(
                             on_complete=direct_complete,
                         )
                     else:
-                        encode = content_type.encode
-                        body = encode_json_bytes(raw) if encode is None else encode(raw, effective_ctx.type_encoders)
+                        body = (
+                            encode_json_bytes(raw)
+                            if content_type.encode is None
+                            else content_type.encode(raw, effective_ctx.type_encoders)
+                        )
                         append_raw((req_id, status, body, content_type.encoded_header))
                 except Exception as exc:
                     _submit_exception(exc, request, effective_ctx, active_submit, scheduler)
