@@ -87,7 +87,7 @@ def test_state_subclass_contract_and_app_seed() -> None:
 
 @pytest.mark.parametrize("is_async_gen", [False, True])
 def test_root_app_singleton_shared_across_routes_and_closed_in_shutdown(is_async_gen: bool) -> None:
-    """Two routes sharing an app-scoped generator instantiate it once and close it once on shutdown."""
+    """Two routes share one app-scoped generator instance, closed once per shutdown and rebuilt after restart."""
     enters = 0
     exits = 0
 
@@ -166,6 +166,13 @@ def test_root_app_singleton_shared_across_routes_and_closed_in_shutdown(is_async
 
         await app.shutdown()
         assert exits == 1
+
+        await app.startup()
+        restarted = await app.dependency_context.solve(_AppResource)
+        assert restarted.label.endswith("-2")
+        assert enters == 2
+        await app.shutdown()
+        assert exits == 2
 
     asyncio.run(_run())
 

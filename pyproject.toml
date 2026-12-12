@@ -242,6 +242,7 @@ test = [
     "webauthn>=3.0.1",
     "cryptography>=42.0",
     "websockets>=15.0",
+    "uvicorn>=0.30",
     "litestar-vite>=0.35.0",
     "litestar-asyncapi>=0.2.0",
     "litestar-htmx>=0.5.0",

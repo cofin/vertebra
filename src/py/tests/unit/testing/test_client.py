@@ -1,7 +1,5 @@
 """Unit tests for in-process ``vertebra.testing`` clients, router, and response wrapper."""
 
-from __future__ import annotations
-
 import asyncio
 import sys
 import time
@@ -51,6 +49,7 @@ from vertebra.build._assets import AssetManifest, ManifestEntry
 from vertebra.framework._exceptions import WebSocketDisconnect
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode
 from vertebra.framework.realtime_auth import (
+    LiveStatePlugin,
     LiveStateTicketMount,
     MemoryRealtimeTicketStore,
     RealtimeSession,
@@ -467,6 +466,74 @@ async def test_di_scopes_generator_teardown_and_overrides() -> None:
         "exit:hdl-2",
         "exit:req-2",
     ]
+
+
+def _build_reused_di_app(events: list[str]) -> Vertebra:
+    """Build an app whose ``/di`` route needs an app-scoped generator and a request-scoped provider.
+
+    Args:
+        events: Receives ``enter:app-N`` / ``exit:app-N`` for each app-scoped lifecycle.
+
+    Returns:
+        The configured application.
+    """
+    app_count = 0
+
+    def provide_app_resource() -> Iterator[str]:
+        nonlocal app_count
+        app_count += 1
+        token = f"app-{app_count}"
+        events.append(f"enter:{token}")
+        try:
+            yield token
+        finally:
+            events.append(f"exit:{token}")
+
+    @get("/di")
+    def di_route(app_res: NamedDependency[str], req_id: NamedDependency[str]) -> dict[str, str]:
+        return {"app_res": app_res, "req_id": req_id}
+
+    return Vertebra(
+        route_handlers=[di_route],
+        dependencies={
+            "app_res": Provider(provide_app_resource, scope="app"),
+            "req_id": Provider(lambda: "req", scope="request"),
+        },
+    )
+
+
+_REUSED_DI_EVENTS = ["enter:app-1", "exit:app-1", "enter:app-2", "exit:app-2", "enter:app-3", "exit:app-3"]
+
+
+@pytest.mark.parametrize("reuse", ["new_client", "reentered_client"])
+def test_sync_client_reused_app_resolves_dependencies_in_every_lifespan(reuse: str) -> None:
+    """Verify an app reused across sequential or re-entered ``SyncTestClient`` lifespans keeps resolving DI."""
+    events: list[str] = []
+    app = _build_reused_di_app(events)
+    client = SyncTestClient(app)
+    for round_index in range(1, 4):
+        active = client if reuse == "reentered_client" else SyncTestClient(app)
+        with active:
+            res = active.get("/di")
+            assert res.status_code == 200
+            assert res.json() == {"app_res": f"app-{round_index}", "req_id": "req"}
+    assert events == _REUSED_DI_EVENTS
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reuse", ["new_client", "reentered_client"])
+async def test_async_client_reused_app_resolves_dependencies_in_every_lifespan(reuse: str) -> None:
+    """Verify an app reused across sequential or re-entered ``AsyncTestClient`` lifespans keeps resolving DI."""
+    events: list[str] = []
+    app = _build_reused_di_app(events)
+    client = AsyncTestClient(app)
+    for round_index in range(1, 4):
+        active = client if reuse == "reentered_client" else AsyncTestClient(app)
+        async with active:
+            res = await active.get("/di")
+            assert res.status_code == 200
+            assert res.json() == {"app_res": f"app-{round_index}", "req_id": "req"}
+    assert events == _REUSED_DI_EVENTS
 
 
 def _build_guarded_app() -> Vertebra:
@@ -2169,8 +2236,15 @@ async def test_async_client_websocket_close_code_preservation(close_code: int, s
                 assert ws.closed
 
 
-def _build_live_state_ws_app(*, epoch_state: dict[str, bool] | None = None) -> Vertebra:
-    """Build a ``Vertebra`` app mounting ``LiveStateTicketMount`` with explicit ``WebSocketCloseCodes``."""
+def _build_live_state_mount(*, epoch_state: dict[str, bool] | None = None) -> LiveStateTicketMount:
+    """Build a ``LiveStateTicketMount`` for topic ``doc`` with explicit ``WebSocketCloseCodes``.
+
+    Args:
+        epoch_state: Mutable flag map; ``{"unavailable": True}`` makes the epoch lookup raise.
+
+    Returns:
+        The configured mount.
+    """
     room = LiveStateRoom("team:doc", _TicketLiveState())
 
     async def authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
@@ -2194,7 +2268,7 @@ def _build_live_state_ws_app(*, epoch_state: dict[str, bool] | None = None) -> V
             raise RuntimeError(msg)
         return 1
 
-    mount = LiveStateTicketMount(
+    return LiveStateTicketMount(
         audience="demo",
         origins=WebViewOriginPolicy(browser_origins=("https://app.example.test",)),
         authenticate=authenticate,
@@ -2203,15 +2277,31 @@ def _build_live_state_ws_app(*, epoch_state: dict[str, bool] | None = None) -> V
         current_security_epoch=current_epoch,
         close_codes=WebSocketCloseCodes(),
     )
+
+
+def _build_live_state_ws_app(*, epoch_state: dict[str, bool] | None = None, via_plugin: bool = False) -> Vertebra:
+    """Build a ``Vertebra`` app serving ``_build_live_state_mount()`` at ``/_live``.
+
+    Args:
+        epoch_state: Mutable flag map; ``{"unavailable": True}`` makes the epoch lookup raise.
+        via_plugin: Register the mount through ``LiveStatePlugin`` instead of ``app.mount``.
+
+    Returns:
+        The configured application.
+    """
+    mount = _build_live_state_mount(epoch_state=epoch_state)
+    if via_plugin:
+        return Vertebra(plugins=[LiveStatePlugin(mount)])
     app = Vertebra()
     app.mount("/_live", mount)
     return app
 
 
-def test_sync_client_live_state_ticket_mount_websocket_end_to_end() -> None:
+@pytest.mark.parametrize("via_plugin", [False, True])
+def test_sync_client_live_state_ticket_mount_websocket_end_to_end(via_plugin: bool) -> None:
     """Verify end-to-end ``LiveStateTicketMount`` ticket exchange, ``SYNC_REQUEST``/``SYNC_RESPONSE``, and denials."""
     epoch_state = {"unavailable": False}
-    app = _build_live_state_ws_app(epoch_state=epoch_state)
+    app = _build_live_state_ws_app(epoch_state=epoch_state, via_plugin=via_plugin)
     auth_headers = {
         "origin": "https://app.example.test",
         "authorization": "Bearer test-token-placeholder",
@@ -2294,9 +2384,10 @@ def test_sync_client_live_state_ticket_mount_websocket_end_to_end() -> None:
 
 
 @pytest.mark.anyio
-async def test_async_client_live_state_ticket_mount_websocket_end_to_end() -> None:
+@pytest.mark.parametrize("via_plugin", [False, True])
+async def test_async_client_live_state_ticket_mount_websocket_end_to_end(via_plugin: bool) -> None:
     """Verify ``AsyncTestClient`` end-to-end ``LiveStateTicketMount`` handshake, sync frames, and denials."""
-    app = _build_live_state_ws_app()
+    app = _build_live_state_ws_app(via_plugin=via_plugin)
     auth_headers = {
         "origin": "https://app.example.test",
         "authorization": "Bearer test-token-placeholder",
@@ -2330,6 +2421,144 @@ async def test_async_client_live_state_ticket_mount_websocket_end_to_end() -> No
         assert unauth_close.value.code == 4401
 
         assert set(asyncio.all_tasks()) == before_tasks
+
+
+def test_sync_client_nested_live_state_plugin_mount() -> None:
+    """Verify a nested ``LiveStatePlugin`` mount binds tickets to the full ``/api/_live`` root, not ``/_live``."""
+    mount = _build_live_state_mount()
+    outer = Vertebra()
+    outer.mount("/_live", mount)
+    outer.mount("/api", Vertebra(plugins=[LiveStatePlugin(mount)]))
+    auth_headers = {
+        "origin": "https://app.example.test",
+        "authorization": "Bearer test-token-placeholder",
+    }
+    origin_headers = {"origin": "https://app.example.test"}
+
+    with SyncTestClient(outer, base_url="https://api.example.test") as client:
+        ticket_res = client.post("/api/_live/ticket", headers=auth_headers, json={"topic": "doc"})
+        assert ticket_res.status_code == 200
+        ticket_subprotocols = ("vertebra.livestate.v1", f"vertebra.ticket.{ticket_res.json()['ticket']}")
+
+        with client.websocket_connect("/api/_live/doc", headers=origin_headers, subprotocols=ticket_subprotocols) as ws:
+            assert ws.accepted_subprotocol == "vertebra.livestate.v1"
+            ws.send_bytes(StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=0).encode())
+            reply = StateDeltaFrame.decode(ws.receive_bytes())
+            assert reply.opcode == StateOpcode.SYNC_RESPONSE
+
+        with (
+            pytest.raises(WebSocketDenialError) as reused,
+            client.websocket_connect("/api/_live/doc", headers=origin_headers, subprotocols=ticket_subprotocols),
+        ):
+            pass
+        assert reused.value.status_code == 401
+
+        root_tickets = [
+            client.post("/_live/ticket", headers=auth_headers, json={"topic": "doc"}).json()["ticket"] for _ in range(2)
+        ]
+        with (
+            pytest.raises(WebSocketDenialError) as cross_mount,
+            client.websocket_connect(
+                "/api/_live/doc",
+                headers=origin_headers,
+                subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{root_tickets[0]}"),
+            ),
+        ):
+            pass
+        assert cross_mount.value.status_code == 401
+
+        with client.websocket_connect(
+            "/_live/doc",
+            headers=origin_headers,
+            subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{root_tickets[1]}"),
+        ) as root_ws:
+            assert root_ws.accepted_subprotocol == "vertebra.livestate.v1"
+
+
+async def _asgi_sse_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    """ASGI app streaming two SSE events across two ``http.response.body`` messages."""
+    if scope["type"] != "http":
+        return
+    await receive()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"text/event-stream")],
+        }
+    )
+    await send({"type": "http.response.body", "body": b"event: tick\ndata: 1\n\n", "more_body": True})
+    await send({"type": "http.response.body", "body": b"data: 2\n\n", "more_body": False})
+
+
+def _build_mounted_sse_app() -> Vertebra:
+    """Build a root app mounting an ASGI SSE app at ``/events`` and a nested ``Vertebra`` SSE app at ``/sub``."""
+
+    @get("/tick")
+    async def tick() -> tuple[int, list[tuple[str, str]], AsyncIterator[bytes]]:
+        async def gen() -> AsyncIterator[bytes]:
+            yield b"event: tick\ndata: 1\n\n"
+            yield b"data: 2\n\n"
+
+        return 200, [("content-type", "text/event-stream")], gen()
+
+    app = Vertebra()
+    app.mount("/events", _asgi_sse_app, protocol="asgi")
+    app.mount("/sub", Vertebra(route_handlers=[tick]))
+    return app
+
+
+_MOUNTED_SSE_EVENTS = [{"event": "tick", "data": "1"}, {"event": "message", "data": "2"}]
+
+
+def test_sync_client_mounted_sse_responses() -> None:
+    """Verify ``iter_sse()`` reads every event from mounted ASGI and nested ``Vertebra`` SSE responses."""
+    with SyncTestClient(_build_mounted_sse_app()) as client:
+        for path in ("/events/stream", "/sub/tick"):
+            res = client.get(path)
+            assert res.status_code == 200
+            assert res.headers["content-type"] == "text/event-stream"
+            assert list(res.iter_sse()) == _MOUNTED_SSE_EVENTS
+
+
+@pytest.mark.anyio
+async def test_async_client_mounted_sse_responses() -> None:
+    """Verify ``AsyncTestClient`` ``iter_sse()`` reads every event from mounted ASGI and nested ``Vertebra`` SSE."""
+    async with AsyncTestClient(_build_mounted_sse_app()) as client:
+        for path in ("/events/stream", "/sub/tick"):
+            res = await client.get(path)
+            assert res.status_code == 200
+            assert res.headers["content-type"] == "text/event-stream"
+            assert list(res.iter_sse()) == _MOUNTED_SSE_EVENTS
+
+
+@pytest.mark.parametrize("prefix", ["/", "/api"])
+def test_native_route_serves_http_while_covering_asgi_mount_serves_websocket(prefix: str) -> None:
+    """Verify a native ``GET`` route wins over an ASGI mount for HTTP while the mount receives the WebSocket."""
+
+    async def ws_path_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "websocket":
+            return
+        await receive()
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.send", "text": encode_json_bytes({"path": scope["path"]}).decode()})
+        await receive()
+
+    native_path = prefix.rstrip("/") + "/status"
+    app = Vertebra()
+
+    @app.get(native_path)
+    def native_status() -> dict[str, str]:
+        return {"served_by": "native"}
+
+    app.mount(prefix, ws_path_app, protocol="asgi")
+
+    with SyncTestClient(app) as client:
+        res = client.get(native_path)
+        assert res.status_code == 200
+        assert res.json() == {"served_by": "native"}
+        with client.websocket_connect(native_path) as ws:
+            assert ws.receive_json() == {"path": "/status"}
 
 
 def test_websocket_cookie_forwarding_and_unmatched_404() -> None:
@@ -2438,27 +2667,173 @@ async def test_websocket_post_accept_server_close_sets_state_before_receive() ->
     assert ws.close_reason == "session-revoked"
 
 
-@pytest.mark.parametrize("shadow_protocol", ["wsgi", "rsgi"])
-def test_websocket_mount_resolution_blocks_fallback_past_longer_non_asgi_mount(shadow_protocol: str) -> None:
-    """Verify a longer non-ASGI mount denies WebSocket upgrades with 404 instead of falling through to shorter ASGI."""
+def test_websocket_mount_resolution_blocks_fallback_past_longer_wsgi_mount() -> None:
+    """Verify a longer WSGI mount denies WebSocket upgrades with 404 instead of falling through to shorter ASGI."""
 
     def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
         del environ
         start_response("200 OK", [("Content-Type", "text/plain")])
         return [b"wsgi"]
 
-    async def rsgi_app(scope: Any, proto: Any) -> None:
-        del scope
-        proto.response_str(200, [("content-type", "text/plain")], "rsgi")
-
     app = Vertebra()
     app.mount("/api", _make_asgi_echo_app("ws-api"), protocol="asgi")
-    app.mount("/api/legacy", wsgi_app if shadow_protocol == "wsgi" else rsgi_app, protocol=shadow_protocol)
+    app.mount("/api/legacy", wsgi_app, protocol="wsgi")
 
     with SyncTestClient(app) as client:
         with pytest.raises(WebSocketDenialError) as exc_info, client.websocket_connect("/api/legacy/ws"):
             pass
         assert exc_info.value.status_code == 404
+
+
+class _RsgiWebSocketEchoApp:
+    """RSGI app answering HTTP with a label and echoing WebSocket frames.
+
+    WebSocket paths: ``/deny`` closes before accepting with HTTP 401, ``/ignore`` returns
+    without accepting, and every other path sends its scope as JSON, upper-cases text,
+    echoes bytes, and closes with ``4001`` after ``"bye"``.
+    """
+
+    def __init__(self, label: str) -> None:
+        self._label = label
+
+    async def __rsgi__(self, scope: Any, protocol: Any) -> None:
+        if scope.proto != "ws":
+            protocol.response_str(200, [("content-type", "text/plain")], self._label)
+            return
+        if scope.path == "/deny":
+            protocol.close(401)
+            return
+        if scope.path == "/ignore":
+            return
+        transport = await protocol.accept()
+        scope_fields = {
+            "label": self._label,
+            "proto": scope.proto,
+            "rsgi_version": scope.rsgi_version,
+            "path": scope.path,
+            "root_path": scope.root_path,
+            "query_string": scope.query_string,
+            "scheme": scope.scheme,
+            "client": scope.client,
+            "authority": scope.authority,
+        }
+        await transport.send_str(encode_json_bytes(scope_fields).decode())
+        while True:
+            message = await transport.receive()
+            if message.kind == 0:
+                return
+            if message.kind == 1:
+                await transport.send_bytes(message.data)
+                continue
+            if message.data == "bye":
+                protocol.close(4001)
+                return
+            await transport.send_str(message.data.upper())
+
+
+def _build_rsgi_websocket_app(layout: str) -> Vertebra:
+    """Build an app serving ``_RsgiWebSocketEchoApp`` under ``layout``.
+
+    Args:
+        layout: ``"prefix"`` mounts at ``/rsgi``, ``"nested"`` at ``/outer`` + ``/rsgi``,
+            ``"shadow"`` at ``/api/rsgi`` over an ASGI mount at ``/api``, and ``"root"`` at ``/``.
+
+    Returns:
+        The configured application.
+    """
+    app = Vertebra()
+    if layout == "prefix":
+        app.mount("/rsgi", _RsgiWebSocketEchoApp("rsgi"), protocol="rsgi")
+    elif layout == "nested":
+        inner = Vertebra()
+        inner.mount("/rsgi", _RsgiWebSocketEchoApp("rsgi"), protocol="rsgi")
+        app.mount("/outer", inner)
+    elif layout == "shadow":
+        app.mount("/api", _make_asgi_echo_app("ws-api"), protocol="asgi")
+        app.mount("/api/rsgi", _RsgiWebSocketEchoApp("rsgi"), protocol="rsgi")
+    else:
+        app.mount("/", _RsgiWebSocketEchoApp("rsgi"), protocol="rsgi")
+    return app
+
+
+_RSGI_WS_LAYOUTS = [("prefix", "/rsgi"), ("nested", "/outer/rsgi"), ("shadow", "/api/rsgi"), ("root", "")]
+
+
+@pytest.mark.parametrize(("layout", "root_path"), _RSGI_WS_LAYOUTS)
+def test_sync_client_rsgi_mount_websocket(layout: str, root_path: str) -> None:
+    """Verify ``websocket_connect`` reaches RSGI mounts with an RSGI ``ws`` scope, frame echo, and close codes."""
+    app = _build_rsgi_websocket_app(layout)
+    with SyncTestClient(app, base_url="https://api.example.test", client=("10.1.2.3", 4567)) as client:
+        assert client.get(f"{root_path}/plain").text == "rsgi"
+        with client.websocket_connect(f"{root_path}/room?x=1") as ws:
+            assert ws.receive_json() == {
+                "label": "rsgi",
+                "proto": "ws",
+                "rsgi_version": "1.6",
+                "path": "/room",
+                "root_path": root_path,
+                "query_string": "x=1",
+                "scheme": "wss",
+                "client": "10.1.2.3:4567",
+                "authority": "api.example.test",
+            }
+            ws.send_text("hello")
+            assert ws.receive_text() == "HELLO"
+            ws.send_bytes(b"\x00\x01")
+            assert ws.receive_bytes() == b"\x00\x01"
+            ws.send_text("bye")
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_text()
+            assert closed.value.code == 4001
+
+        with client.websocket_connect(f"{root_path}/room") as ws:
+            ws.receive_json()
+            ws.close()
+
+        for denied_path, status in (("/deny", 401), ("/ignore", 403)):
+            with pytest.raises(WebSocketDenialError) as denial, client.websocket_connect(f"{root_path}{denied_path}"):
+                pass
+            assert denial.value.status_code == status
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("layout", "root_path"), _RSGI_WS_LAYOUTS)
+async def test_async_client_rsgi_mount_websocket(layout: str, root_path: str) -> None:
+    """Verify ``AsyncTestClient.websocket_connect`` reaches RSGI mounts and preserves pre-accept rejection."""
+    app = _build_rsgi_websocket_app(layout)
+    async with AsyncTestClient(app) as client:
+        async with client.websocket_connect(f"{root_path}/room") as ws:
+            scope_fields = await ws.receive_json()
+            assert (scope_fields["path"], scope_fields["root_path"], scope_fields["scheme"]) == (
+                "/room",
+                root_path,
+                "ws",
+            )
+            await ws.send_text("hi")
+            assert await ws.receive_text() == "HI"
+        with pytest.raises(WebSocketDenialError) as denial:
+            async with client.websocket_connect(f"{root_path}/deny"):
+                pass
+        assert denial.value.status_code == 401
+
+
+@pytest.mark.parametrize("prefix", ["/", "/api"])
+def test_native_route_serves_http_while_covering_rsgi_mount_serves_websocket(prefix: str) -> None:
+    """Verify a native ``GET`` route wins over an RSGI mount for HTTP while the mount receives the WebSocket."""
+    native_path = prefix.rstrip("/") + "/status"
+    app = Vertebra()
+
+    @app.get(native_path)
+    def native_status() -> dict[str, str]:
+        return {"served_by": "native"}
+
+    app.mount(prefix, _RsgiWebSocketEchoApp("rsgi"), protocol="rsgi")
+
+    with SyncTestClient(app) as client:
+        res = client.get(native_path)
+        assert res.json() == {"served_by": "native"}
+        with client.websocket_connect(native_path) as ws:
+            assert ws.receive_json()["path"] == "/status"
 
 
 @pytest.mark.anyio

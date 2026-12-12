@@ -34,6 +34,55 @@ broker runs in shared mode and relays each event between hubs, so a stream on
 any child or node receives it; see
 [Agent streams on the ingress SSE hub](agent-protocols.md#agent-streams-on-the-ingress-sse-hub).
 
+## Startup and shutdown
+
+`vtb run` starts your app in every worker process before that process serves
+requests, in both topologies:
+
+1. It opens app-scoped dependencies and database pools, then runs your
+   `on_startup` hooks.
+2. It starts mounted apps: nested `Vertebra` apps run their own hooks, and
+   ASGI apps get their lifespan `startup` event.
+3. The worker reports ready and starts serving.
+
+Worker threads that share one process start the app once. If a startup hook
+raises, the server stops with exit code 78 after shutting down whatever had
+already started.
+
+On `SIGTERM` or Ctrl-C, the server stops accepting connections, finishes
+in-flight requests, closes WebSocket connections, and then shuts everything
+down in reverse order: mounted apps first, then your `on_shutdown` hooks,
+database pools, and app-scoped dependencies. A second Ctrl-C exits at once
+without waiting. A process manager that sends `SIGTERM` to the whole process
+group gets the same drain, since repeated `SIGTERM`s are ignored while the
+server drains.
+
+```python
+from vertebra import Vertebra, get
+
+app = Vertebra()
+
+
+async def open_client() -> None:
+    app.state["greeting"] = "hello"
+
+
+async def close_client() -> None:
+    app.state.pop("greeting", None)
+
+
+app.on_startup(open_client)
+app.on_shutdown(close_client)
+
+
+@get("/greeting")
+def greeting() -> str:
+    return app.state["greeting"]
+
+
+app.register(greeting)
+```
+
 ## Worker Lanes & Task Runners
 
 To keep CPU-heavy or blocking I/O work from stalling fast routes, Vertebra isolates execution into four lanes:
@@ -52,15 +101,15 @@ vtb workers run app:app --queues io,cpu,agent --concurrency 8
 vtb run app:app --worker-only --host 0.0.0.0 --port 8080
 ```
 
-With `--worker-only`, Vertebra skips the HTTP ingress server and serves health probes (`/healthz`, `/readyz`, `/startupz`) alongside the queue worker. If an ASGI lifespan or RSGI init hook fails at startup, the worker exits with code 78 instead of serving broken mounts.
+With `--worker-only`, Vertebra skips the HTTP ingress server and serves health probes (`/healthz`, `/readyz`, `/startupz`) alongside the queue worker. If an app startup hook, ASGI lifespan, or RSGI init hook fails at startup, the worker exits with code 78 instead of serving broken mounts.
 
 ## Multi-Protocol Adapters
 
 Alongside native `Vertebra` routes and streaming iterables, the server runs standard Python web applications directly:
 
 - **ASGI 3.0**: Runs Litestar, FastAPI, and Starlette apps with startup/shutdown lifespans, SSE, WebSockets, file responses, and progressive HTTP/1.1 and HTTP/2 streaming. Live mounts flush response headers on the first non-final chunk and terminate cleanly if a stream raises mid-response.
-- **RSGI 1.6**: Runs RSGI HTTP (including streaming responses) and WebSocket apps directly.
-- **WSGI**: Runs synchronous Flask and Django applications inside the blocking thread pool.
+- **RSGI 1.6**: Runs RSGI HTTP (including streaming responses) and WebSocket apps directly. A WebSocket upgrade on a path covered by an RSGI mount reaches that mount's RSGI WebSocket protocol (`accept`, `receive`, `send_bytes`, `send_str`, `close`); `close(status)` before `accept()` rejects the upgrade with that HTTP status (`403` by default). RSGI's `accept()` has no subprotocol argument, so RSGI WebSocket apps cannot negotiate a subprotocol; mount the app as ASGI when it needs one.
+- **WSGI**: Runs synchronous Flask and Django applications inside the blocking thread pool. WSGI mounts never serve WebSockets: an upgrade on a path whose longest covering mount is WSGI gets `404` rather than reaching a shorter ASGI or RSGI mount.
 
 <!-- logos:frameworks -->
 <div class="vtb-logo-grid">

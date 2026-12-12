@@ -1,6 +1,7 @@
 """Unit tests for the Python ASGI WebSocket session and pre-upgrade http.response rejection."""
 
 import asyncio
+import json
 import struct
 from typing import Any
 
@@ -26,6 +27,7 @@ from vertebra.server._asgi._ws_bridge import (
     AsgiWebSocketRequest,
     AsgiWebSocketTarget,
 )
+from vertebra.server._rsgi import RsgiWebSocketApp
 
 
 def test_websocket_disconnect_exception_attributes() -> None:
@@ -405,3 +407,134 @@ async def test_ws_bridge_preupgrade_rejection_and_starlette_app() -> None:
     await registry.close_all()
     decoded = _decode_out_stream([frame[3] for frame in stream_frames[1:]])
     assert decoded == [(OUT_TEXT, b"echo:ping"), (OUT_CLOSE, (1000, "ok"))]
+
+
+class _RsgiEchoSocket:
+    """RSGI app rejecting ``/deny`` with 401 and otherwise echoing upper-cased text until ``"bye"``."""
+
+    async def __rsgi__(self, scope: Any, protocol: Any) -> None:
+        if scope.path == "/deny":
+            protocol.close(401)
+            return
+        transport = await protocol.accept()
+        await transport.send_str(
+            json.dumps(
+                {
+                    "proto": scope.proto,
+                    "http_version": scope.http_version,
+                    "path": scope.path,
+                    "root_path": scope.root_path,
+                    "query_string": scope.query_string,
+                    "scheme": scope.scheme,
+                    "client": scope.client,
+                    "server": scope.server,
+                }
+            )
+        )
+        while True:
+            message = await transport.receive()
+            if message.kind == 0:
+                return
+            if message.data == "bye":
+                protocol.close(4001)
+                return
+            await transport.send_str(message.data.upper())
+
+
+def _ws_request(request_id: int, path: bytes, body: bytes, *, query: bytes = b"") -> AsgiWebSocketRequest:
+    return AsgiWebSocketRequest(
+        request_id=request_id,
+        path=path.decode("latin-1"),
+        raw_path=path,
+        raw_query=query,
+        headers=[(b"host", b"api.example.test")],
+        http_version="2",
+        tls=True,
+        client=("203.0.113.9", 51234),
+        body=body,
+    )
+
+
+@pytest.mark.anyio
+async def test_ws_bridge_serves_rsgi_mount_websocket_protocol() -> None:
+    """Verify an RSGI mount registered as ``RsgiWebSocketApp`` handles rejection, scope, echo, and close codes."""
+    raw_replies: list[tuple[int, int, bytes]] = []
+    rejections: list[tuple[int, int, list[tuple[bytes, bytes]], bytes]] = []
+    stream_frames: list[tuple[int, int, int, bytes]] = []
+
+    registry = AsgiWebSocketRegistry(
+        mounted_targets=[("/rsgi", AsgiWebSocketTarget(app=RsgiWebSocketApp(_RsgiEchoSocket()), root_path="/rsgi"))],
+        submit_raw=lambda req_id, status, body: raw_replies.append((req_id, status, body)),
+        submit_rejection=lambda req_id, status, hdrs, body: rejections.append((req_id, status, hdrs, body)),
+        submit_stream=lambda req_id, status, flags, hdrs, body: stream_frames.append(
+            (req_id, status, flags, bytes(body))
+        ),
+    )
+
+    await registry.handle(_ws_request(1, b"/rsgi/deny", _pack_open(10, b"/rsgi/deny")))
+    assert rejections == [(1, 401, [], b"")]
+    assert registry.active_count == 0
+
+    await registry.handle(
+        _ws_request(2, b"/rsgi/room%20a", _pack_open(20, b"/rsgi/room%20a", host="10.0.0.5", port=8443), query=b"q=1")
+    )
+    assert stream_frames[0][:2] == (2, 101)
+    assert stream_frames[0][2] & FLAG_HEADERS_SENT
+    await registry.handle(_ws_request(3, b"/rsgi/room%20a", struct.pack("<BQB", OP_TEXT, 20, CHUNK_FLAG_FINAL) + b"hi"))
+    await registry.handle(
+        _ws_request(4, b"/rsgi/room%20a", struct.pack("<BQB", OP_TEXT, 20, CHUNK_FLAG_FINAL) + b"bye")
+    )
+    await registry.close_all()
+
+    assert [status for _, status, _ in raw_replies] == [204, 204]
+    decoded = _decode_out_stream([frame[3] for frame in stream_frames[1:]])
+    scope_kind, scope_json = decoded[0]
+    assert scope_kind == OUT_TEXT
+    assert isinstance(scope_json, bytes)
+    assert json.loads(scope_json) == {
+        "proto": "ws",
+        "http_version": "2",
+        "path": "/room a",
+        "root_path": "/rsgi",
+        "query_string": "q=1",
+        "scheme": "wss",
+        "client": "203.0.113.9:51234",
+        "server": "10.0.0.5:8443",
+    }
+    assert decoded[1:] == [(OUT_TEXT, b"HI"), (OUT_CLOSE, (4001, ""))]
+    assert stream_frames[-1][2] & FLAG_FINAL
+    assert registry.active_count == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "expected_status"),
+    [("/api/legacy/ws", 404), ("/api/legacy", 404), ("/api/legacyx/ws", 101), ("/api/ws", 101)],
+)
+async def test_ws_bridge_blocked_prefix_denies_instead_of_falling_through(path: str, expected_status: int) -> None:
+    """Verify a blocked WSGI mount prefix answers 404 rather than reaching the shorter ASGI mount it shadows."""
+    rejections: list[tuple[int, int]] = []
+    stream_statuses: list[int] = []
+
+    async def api_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        await receive()
+        await send({"type": "websocket.accept"})
+        await receive()
+
+    registry = AsgiWebSocketRegistry(
+        mounted_targets=[("/api", AsgiWebSocketTarget(app=api_app, root_path="/api"))],
+        blocked_prefixes=["/api/legacy"],
+        submit_raw=lambda _req_id, _status, _body: None,
+        submit_rejection=lambda req_id, status, _hdrs, _body: rejections.append((req_id, status)),
+        submit_stream=lambda _req_id, status, _flags, _hdrs, _body: stream_statuses.append(status),
+    )
+    raw_path = path.encode("latin-1")
+    await registry.handle(_ws_request(1, raw_path, _pack_open(1, raw_path)))
+    await registry.close_all()
+
+    if expected_status == 404:
+        assert rejections == [(1, 404)]
+        assert stream_statuses == []
+    else:
+        assert rejections == []
+        assert stream_statuses[0] == 101

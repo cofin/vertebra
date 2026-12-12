@@ -57,7 +57,9 @@ Dependencies support `app`, `request`, and `handler` scopes. `DIRegistry` freeze
 and validates the dependency graph at startup, rejecting missing providers,
 cycles, and captive dependencies (such as an `app`-scoped provider depending on
 a `request`-scoped provider). Request-scoped generators can yield a resource and
-release it when the request ends. A provider declared on an inner layer overrides
+release it when the request ends. App-scoped generators release their resource
+on `app.shutdown()`; a later `app.startup()` on the same app, such as a second
+test client, builds fresh app-scoped instances. A provider declared on an inner layer overrides
 a provider with the same key declared on an outer layer.
 
 ## HTTP Middleware, Ingress Offload & Request Logging

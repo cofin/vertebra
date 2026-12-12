@@ -62,6 +62,9 @@ sources:
   - id: live-client
     resource: repo:src/ts/vertebra-client/src/websocket.ts
     title: "TypeScript ticket transport"
+  - id: live-test-client
+    resource: repo:src/py/vertebra/testing/_client.py
+    title: "In-process test clients driving the ticket route and ASGI socket path"
 ---
 
 # Live State Synchronization
@@ -116,6 +119,7 @@ Provenance sources: [^src-tests-live-test-ts].
 - **Fan-out**: unprojected rooms keep the single-topic fast path and publish through `live.publish` to the private topic `"\x00rt:{prefix}:{channel}"`. Projected rooms route per-viewer frames and `room_topic(socket)` subscriptions onto `#`-delimited private per-viewer topics `"\x00rt:{prefix}:{channel}#{key}"`. The broker skips pattern and SSE fan-out for `\x00rt:` topics, and `/__vertebra/ws/` and `/__vertebra/sse/` refuse them. Each socket write shares the broker's `Bytes`. An SHM worker sends publications above one channel slot as ordered stream frames on `PUBSUB_STREAM_ID`.
 - **Close codes**: `1008` signals session expiry or recheck denial, `1003` a text frame, `1007` a malformed frame, and `1012` an unknown connection in Python. `1011` signals a frame timeout, `1013` a lagging subscriber, and `1001` shutdown.
 - **Other ASGI servers**: the same mount serves the socket in Python with `store` (default `MemoryRealtimeTicketStore`) and an optional `subscribe` stream. Unprojected rooms use 1-arg `subscribe(room)`, while projected rooms require 2-arg `subscribe(room, viewer_channel)` so each visibility group reads its own channel. [^live-auth]
+- **In-process tests**: `SyncTestClient` and `AsyncTestClient` drive the ticket route and the ASGI socket path with `store`, for both a hand-mounted `LiveStateTicketMount` and `LiveStatePlugin`, including under a nested `Vertebra` mount. They do not exercise the ingress grant table or `REALTIME_HANDLER_ID`; `src/py/tests/unit/server/test_realtime_dispatch.py` covers the ingress operations. [^live-test-client] [^live-worker]
 - `LiveStateClient.connectTransport` accepts an application-provided MessagePack codec. Browser ticket connections mint a new ticket per attempt and offer it in the reserved `vertebra.ticket.` subprotocol namespace alongside an application protocol, and drop a socket whose selected protocol is a ticket item. The native connector uses an actual Authorization header. [^live-client]
 
 Apple arm64 WKWebView uses the `tauri://localhost` origin. The native smoke verifies exact CORS preflights, coalesced bearer refresh, distinct one-use tickets and binary room snapshots before and after reconnect. [Authenticated room integration](../../../../../docs/usage/queues-and-realtime.md#authenticated-livestate-for-a-native-webview)
@@ -125,6 +129,7 @@ Apple arm64 WKWebView uses the `tauri://localhost` origin. The native smoke veri
 [^live-ingress]: `src/rs/vertebra-http/src/realtime.rs`, `src/rs/vertebra-http/tests/it/realtime.rs`, and `src/py/tests/integration/server/test_realtime_ingress.py`.
 [^live-grants]: `src/rs/vertebra-core/src/realtime.rs` and `src/rs/vertebra-py/src/realtime.rs`.
 [^live-client]: `src/ts/vertebra-client/src/live/index.ts`, `src/ts/vertebra-client/src/websocket.ts`, and `src/ts/vertebra-client/tests/live.test.ts`.
+[^live-test-client]: `src/py/vertebra/testing/_client.py` and `src/py/tests/unit/testing/test_client.py`.
 [^src-framework-live-py]: `src/py/vertebra/framework/live.py` — Python implementation module (src/py/vertebra/framework/live.py).
 [^src-src-live-index-ts]: `src/ts/vertebra-client/src/live/index.ts` — TypeScript client module (src/ts/vertebra-client/src/live/index.ts).
 [^src-live-counter-example]: `docs/examples/live_state_and_ssr.py` serves the native HTTP live-state example.
