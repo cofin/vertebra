@@ -45,6 +45,8 @@ vtb js build --target tauri
 vtb doctor
 ```
 
+Set `[tool.vertebra.tauri].public_dir` to copy a desktop-specific public directory instead of `<frontend_root>/public`. The value resolves under `frontend_root` first and falls back to a project-prefixed path, following the [path resolution table](frontend-and-ssr.md#frontend-root-html-shell-customization). It must name a dedicated directory: a value that contains `frontend_root`, overlaps `<frontend_root>/src` or `<frontend_root>/node_modules`, overlaps the Tauri configuration directory such as `src-tauri/`, or overlaps a protected project directory (`src`, `.git`, `node_modules`, `dist`, or `.vertebra`) raises an error. A directory inside `frontend_root` stays allowed when `frontend_root` itself sits below one of those directories, as `src/js/public-desktop` does with `frontend_root = "src/js"`. `vtb doctor` resolves `public_dir` the same way and reports a rejected value instead of scanning it.
+
 When `entry` is an array of paths, pass `--entry src/main.ts` to select the module for the exported HTML. The API endpoint is resolved from `--api-base-url`, then `API_BASE_URL`, then `api_base_url` in `pyproject.toml`. Build output exposes the endpoint in `globalThis.__VERTEBRA_CONFIG__.apiBaseURL`. Choose the endpoint in trusted startup code before constructing the SDK client. A desktop initialization script can predefine `globalThis.__VERTEBRA_CONFIG__` to supply a launcher-selected loopback address. API endpoint changes leave the HTML and compiled assets byte-identical.
 
 ```ts

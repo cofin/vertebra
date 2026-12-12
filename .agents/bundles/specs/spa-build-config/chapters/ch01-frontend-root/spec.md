@@ -4,7 +4,7 @@ flow_id: spa-build-config
 title: Frontend Root Resolution
 description: Bun subprocesses resolve packages from frontend_root/node_modules for every source, and the Tauri public_dir resolves frontend-first in exports and vtb doctor.
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 parent_flow: spa-build-config
@@ -12,7 +12,7 @@ chapter_id: ch01-frontend-root
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: "spa-build-config:ch01:t01"
+current_task: null
 plan_revision: 2
 plan_commit: 06acb8fb6
 last_verified_checkpoint: null
@@ -61,9 +61,9 @@ tags: [build, frontend, tauri, bundler, doctor]
 - `_bun_env` returns `None` (inherit unchanged) when `<frontend_root>/node_modules` is not a directory.
 - Otherwise it prepends that directory to any caller `NODE_PATH`, joined with `os.pathsep`.
 - `[tool.vertebra.tauri].public_dir` resolves through `BuildConfig.resolve_frontend_path(root, value, field_name="public_dir")`.
-- A Tauri `public_dir` that contains `frontend_root`, or overlaps `<frontend_root>/src` or `<frontend_root>/node_modules`, raises `ValueError`.
+- A Tauri `public_dir` that contains `frontend_root`, or overlaps `<frontend_root>/src`, `<frontend_root>/node_modules`, the Tauri configuration directory, or a protected top-level project directory (`src`, `.git`, `node_modules`, `dist`, `.vertebra`) unless the directory sits inside a `frontend_root` that one of them contains, raises `ValueError`.
 - `TauriConfig.resolve_public_dir` holds the lookup plus every rejection. `resolve_tauri_target` and `vtb doctor` both call it.
-- Doctor warns about a rejected value instead of scanning it. The warning keeps the phrase `outside the project root` and names the rejected value.
+- Doctor warns about a rejected value instead of scanning it. The warning reads `Tauri public_dir was not scanned: <reason>`, and the reason names the rejected value.
 - Tests drive a `src/py` plus `src/js` layout end to end through `vtb js build --target static` and `export_tauri_spa`.
 - Check: Ruff and Mypy on `spa.py`, `tauri.py`, and `doctor.py`, plus three pytest modules. It runs in under 5 seconds.
 <!-- truth: end -->
@@ -103,7 +103,7 @@ The Tauri `public_dir` override is also the only frontend-owned path that ignore
 ### 2.1 Requirements
 
 - **R1**: All three Bun subprocesses resolve bare imports from `<frontend_root>/node_modules` for any source file. No caller sets `NODE_PATH`.
-- **R2**: The Tauri `public_dir` resolves frontend-first with a project fallback. It rejects symlinks, escapes, `..` segments, backslashes, and any directory that contains `frontend_root` or overlaps its `src/` or `node_modules/`.
+- **R2**: The Tauri `public_dir` resolves frontend-first with a project fallback. It rejects symlinks, escapes, `..` segments, backslashes, and any directory that contains `frontend_root` or overlaps its `src/` or `node_modules/`, the Tauri configuration directory, or a protected top-level project directory (`src`, `.git`, `node_modules`, `dist`, `.vertebra`) unless the directory sits inside a `frontend_root` that one of them contains.
 - **R3**: `vtb doctor` resolves `public_dir` through the same `TauriConfig.resolve_public_dir` call. It warns about a rejected value and does not scan it.
 - **R4**: `src/py` plus `src/js` end-to-end tests cover static and Tauri targets.
 
@@ -137,13 +137,16 @@ def resolve_public_dir(self, project_dir: Path, build_config: BuildConfig) -> Pa
 
     Raises:
         ValueError: If the path is invalid, escapes, traverses a symlink, contains ``frontend_root``,
-            or overlaps ``<frontend_root>/src`` or ``<frontend_root>/node_modules``.
+            overlaps ``<frontend_root>/src`` or ``<frontend_root>/node_modules``, overlaps the Tauri
+            configuration directory, or overlaps a protected top-level project directory such as
+            ``src``, ``.git``, ``node_modules``, ``dist``, or ``.vertebra``. A directory inside
+            ``frontend_root`` may sit below a protected directory that contains ``frontend_root``.
     """
 ```
 
 - `TauriConfig.resolve_public_dir` calls `build_config.resolve_frontend_path(project_dir, self.public_dir, field_name="public_dir")`.
 - `resolve_tauri_target` replaces `_resolve_project_subpath(root, cfg.public_dir, label="public_dir")` with `cfg.resolve_public_dir(root, bcfg)`. The method then raises `ValueError` when `frontend_root.is_relative_to(public_dir)`, or when `_paths_overlap(public_dir, p)` holds for `p` in `(frontend_root / "src", frontend_root / "node_modules")`. The first condition also covers the project root.
-- `FrontendDoctor._check_protected_metadata_exposure` gains the loaded `BuildConfig` and calls `tauri_config.resolve_public_dir(self.project_dir, build_config)`. A `ValueError` becomes the existing warning naming the rejected value, its message keeps the phrase `outside the project root`, and the directory is not scanned.
+- `FrontendDoctor._check_protected_metadata_exposure` gains the loaded `BuildConfig` and calls `tauri_config.resolve_public_dir(self.project_dir, build_config)`. A `ValueError` becomes the warning `f"Tauri public_dir was not scanned: {exc}"`, and the directory is not scanned.
 
 ### 2.3 Caller -> Interface -> Collaborator Map
 
@@ -164,9 +167,11 @@ def resolve_public_dir(self, project_dir: Path, build_config: BuildConfig) -> Pa
 | Tauri `public_dir = "src/js/public-desktop"` | Frontend candidate is missing, so it falls back to the project path. |
 | Tauri `public_dir = "src/js"` with `frontend_root = "src/js"` | `ValueError` naming `public_dir` |
 | Tauri `public_dir = "src"` with `frontend_root = "src/js"` | Resolves to `src/js/src` (TypeScript sources) or the project `src/` (an ancestor of `frontend_root`). Both raise `ValueError`. `vtb doctor` warns about `'src'` and scans neither directory. |
-| Tauri `public_dir = "assets/../desktop"` or a value with a backslash | `ValueError` from `resolve_frontend_path`. The project-root resolver accepted these values. |
+| Tauri `public_dir = "assets/../desktop"` or a value with a backslash | `ValueError` from `resolve_frontend_path`, which rejects these values with any `frontend_root`. |
+| Tauri `public_dir` = `"src/py"` (with `frontend_root = "src/js"`), `".git"`, `"src-tauri"`, `".vertebra"`, or a hoisted project `"node_modules"` | `ValueError` naming the protected directory |
+| Tauri `public_dir = "src/js/public-desktop"` with `frontend_root = "src/js"` | Allowed. It sits inside `frontend_root`, which the protected `src/` contains. |
 | Tauri `public_dir` missing under both bases | Resolves to the frontend candidate instead of the project path. Nothing is copied either way, so the output does not change. |
-| Tauri `public_dir = "../outside"` | `ValueError` from `resolve_tauri_target`. Doctor reports the `outside the project root` warning. |
+| Tauri `public_dir = "../outside"` | `ValueError` from `resolve_tauri_target` saying the value must not escape the project. Doctor reports it as `Tauri public_dir was not scanned: ...`. |
 | Tauri `public_dir` through a symlinked segment | `ValueError` mentioning symbolic links |
 
 ### 2.5 Acceptance Scenarios
@@ -193,14 +198,14 @@ def resolve_public_dir(self, project_dir: Path, build_config: BuildConfig) -> Pa
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[0/6 files documented]`, owned by `spa-build-config:ch01:t03`:
+`[6/6 files documented]`, owned by `spa-build-config:ch01:t03`:
 
-- [ ] `docs/usage/frontend-and-ssr.md`: path resolution table and Tauri `public_dir` rule.
-- [ ] `docs/usage/native-webview.md`: frontend-first Tauri `public_dir` rule in the Tauri target configuration section.
-- [ ] `docs/changelog/index.md`: fixes for package resolution and Tauri `public_dir`, including the newly rejected `..` and backslash values.
-- [ ] `CHANGELOG.md`: the same bullets with identical text.
-- [ ] `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Static SPA export paragraph.
-- [ ] `.agents/bundles/knowledge/domains/frontend/client-and-packaging-limitations.md`: `NODE_PATH` boundary and native-bundler non-goal.
+- [x] `docs/usage/frontend-and-ssr.md`: path resolution table and Tauri `public_dir` rule.
+- [x] `docs/usage/native-webview.md`: frontend-first Tauri `public_dir` rule in the Tauri target configuration section.
+- [x] `docs/changelog/index.md`: fixes for package resolution and Tauri `public_dir`, including the newly rejected `..` and backslash values.
+- [x] `CHANGELOG.md`: the same bullets with identical text.
+- [x] `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Static SPA export paragraph.
+- [x] `.agents/bundles/knowledge/domains/frontend/client-and-packaging-limitations.md`: `NODE_PATH` boundary and native-bundler non-goal.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -215,9 +220,9 @@ def resolve_public_dir(self, project_dir: Path, build_config: BuildConfig) -> Pa
 
 `t01` and `t02` edit separate files. `t02` still runs after `t01` because its end-to-end Tauri test imports a project-root module. `t03` follows both.
 
-- [ ] spa-build-config:ch01:t01 — Bun subprocess `NODE_PATH` from `frontend_root` (tasks/t01-bun-module-resolution.md)
-- [ ] spa-build-config:ch01:t02 — Frontend-first Tauri `public_dir` and doctor scan (tasks/t02-tauri-public-dir.md)
-- [ ] spa-build-config:ch01:t03 — Path resolution docs and knowledge (tasks/t03-docs-frontend-root.md)
+- [x] [0aa8a6279] spa-build-config:ch01:t01 — Bun subprocess `NODE_PATH` from `frontend_root` (tasks/t01-bun-module-resolution.md)
+- [x] [209838d8d] spa-build-config:ch01:t02 — Frontend-first Tauri `public_dir` and doctor scan (tasks/t02-tauri-public-dir.md)
+- [x] [90b5a5388] spa-build-config:ch01:t03 — Path resolution docs and knowledge (tasks/t03-docs-frontend-root.md)
 
 **Chapter Recovery Checkpoint** (`< 60s`):
 
@@ -230,8 +235,8 @@ uv run --no-sync pytest src/py/tests/unit/build/test_spa_export.py src/py/tests/
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- State: planned. Next task: `spa-build-config:ch01:t01`.
-- Remaining: 3 tasks. ch02 starts after this chapter closes.
+- State: completed. All 3 tasks are implemented and verified; the chapter awaits independent review.
+- Next: ch02-html-shell.
 
 [^issue-314]: https://github.com/cofin/vertebra/issues/314
 [^static-export]: repo:src/py/vertebra/build/spa.py::export_static_spa

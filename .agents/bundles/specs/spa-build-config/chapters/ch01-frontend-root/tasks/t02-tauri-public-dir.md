@@ -5,7 +5,7 @@ chapter_id: ch01-frontend-root
 title: Frontend-first Tauri public_dir and doctor scan
 description: Resolve [tool.vertebra.tauri].public_dir through one TauriConfig.resolve_public_dir method shared by Tauri exports and vtb doctor, reject directories that contain frontend_root or overlap its src and node_modules, and cover a src/py plus src/js Tauri export end to end.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -28,7 +28,10 @@ plan_revision: 2
 plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 209838d8dfd7a13feb6316d310789cc02a282551
+last_verified_at: "2026-12-11T01:48:48Z"
+last_verified_commit: 6e92eb109715013c1ffceeba76d055fbedac2258
+verification_evidence: "ruff check/format + mypy + pyright tauri.py doctor.py clean; pytest test_tauri_target_and_executor.py test_doctor_cli.py 48 passed"
 sources:
   - id: tauri-target
     resource: repo:src/py/vertebra/build/tauri.py::resolve_tauri_target
@@ -70,11 +73,12 @@ This task depends on t01 only because its end-to-end Tauri test imports a projec
 - Add `TauriConfig.resolve_public_dir(self, project_dir: Path, build_config: BuildConfig) -> Path | None` with the docstring in chapter spec section 2.2. It returns `None` when `public_dir` is unset and otherwise calls `build_config.resolve_frontend_path(project_dir, self.public_dir, field_name="public_dir")`, then applies the checks below.
 - In `resolve_tauri_target`, set `public_dir = cfg.resolve_public_dir(root, bcfg)`.
 - Raise `ValueError(f"Tauri public_dir {cfg.public_dir!r} must name a dedicated directory outside frontend sources")` when `frontend_root.is_relative_to(public_dir)`, or when `_paths_overlap(public_dir, p)` holds for `p` in `(frontend_root / "src", frontend_root / "node_modules")`. The first check also rejects the project root.
+- Then raise `ValueError(f"Tauri public_dir {self.public_dir!r} overlaps protected directory {protected}")` when the directory overlaps `(project_dir / self.conf_path).resolve().parent` or `project_dir / name` for each name in `_PROTECTED_TOP_LEVEL_DIRS` except `public`. A protected directory that contains `frontend_root` is skipped when the resolved directory sits inside `frontend_root`, so `src/js/public-desktop` stays valid with `frontend_root = "src/js"`.
 - `"."`, `..` segments (including in-project values such as `"assets/../desktop"`), backslashes, absolute paths, and symlinked segments raise the `ValueError` that `resolve_frontend_path` already produces.
 - When the directory exists under neither base, the result is the frontend candidate. `_copy_public` skips a missing directory, so the output does not change.
 - The existing overlap check against `frontend_dist` still runs on the resolved `public_dir`.
 - `_check_protected_metadata_exposure(self, build_config: BuildConfig, frontend_root: Path, tauri_config: TauriConfig | None, issues: list[DoctorIssue]) -> None` calls `tauri_config.resolve_public_dir(self.project_dir, build_config)`. Doctor runs no separate path logic.
-- On `ValueError`, doctor appends the existing warning naming the rejected value and does not scan that directory. Its message keeps `outside the project root` and appends the error text.
+- On `ValueError`, doctor appends the warning `f"Tauri public_dir was not scanned: {exc}"` and does not scan that directory. The error text names the rejected value and the reason.
 - Update the `TauriConfig.public_dir` docstring to say it resolves relative to `frontend_root` with a project-prefixed fallback.
 
 ## Test Matrix
@@ -85,7 +89,7 @@ This task depends on t01 only because its end-to-end Tauri test imports a projec
 | `test_resolve_tauri_target_rejects_public_dir_naming_roots_or_escaping` (`test_tauri_target_and_executor.py`) | Parametrize: `"."`, `"src/js"` (equal to `frontend_root`), `"src"` (create both `src/js/src/` and the project `src/`), `"assets/../desktop"`, `"../outside"`, and a symlinked segment | `pytest.raises(ValueError)` |
 | `test_export_tauri_spa_polyglot_src_js_layout_resolves_packages_and_public_dir` (`test_tauri_target_and_executor.py`, skip without Bun) | Use `src/py/app/__init__.py`, `src/js/node_modules/pkg`, and `src/js/src/main.ts` importing `../../../.vertebra/generated/schemas.ts`, which imports `pkg`. Add `src/js/public-desktop/marker.txt`, `src-tauri/tauri.conf.json` with `frontendDist = "../native-dist"`, and `[tool.vertebra.tauri] public_dir = "public-desktop"`. | `export_tauri_spa` succeeds. `native-dist/marker.txt` is copied. The main bundle contains the `pkg` label. |
 | `test_doctor_scans_tauri_public_dir_relative_to_frontend_root` (`test_doctor_cli.py`) | `frontend_root = "src/js"`, Tauri `public_dir = "public-desktop"`, and `src/js/public-desktop/.litestar.json` | A `protected_metadata_exposure` warning names `src/js/public-desktop/.litestar.json`. |
-| `test_doctor_warns_and_skips_rejected_tauri_public_dir` (`test_doctor_cli.py`) | `frontend_root = "src/js"`, Tauri `public_dir = "src"`, with `src/js/src/.litestar.json` present | A `protected_metadata_exposure` warning names `'src'` and contains `outside the project root`. No issue names `src/js/src/.litestar.json`. |
+| `test_doctor_warns_and_skips_rejected_tauri_public_dir` (`test_doctor_cli.py`) | `frontend_root = "src/js"`, Tauri `public_dir = "src"`, with `src/js/src/.litestar.json` present | A `protected_metadata_exposure` warning names `'src'` and contains `dedicated directory`. No issue names `src/js/src/.litestar.json`. |
 
 The existing doctor out-of-tree test and the Tauri `public-dir = "desktop-public"` load test stay green.
 

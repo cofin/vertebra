@@ -5,7 +5,7 @@ chapter_id: ch01-frontend-root
 title: Path resolution docs and knowledge
 description: Document the frontend-first and project-root path rules, the internal NODE_PATH handling, and the Tauri public_dir rule in the user guide, changelog, and frontend knowledge chapters.
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: documentation_validation
 worksheet_format: compact
@@ -32,7 +32,10 @@ plan_revision: 2
 plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 90b5a538868a20fee870909aa981b3640e2a0090
+last_verified_at: "2026-12-11T01:48:48Z"
+last_verified_commit: 9de67be758b515c68e96c9c792b9b5ed6fe42b43
+verification_evidence: "flow okf validate .agents/bundles 0 errors; changelog 0.12.0 section diff empty"
 sources:
   - id: frontend-docs
     resource: repo:docs/usage/frontend-and-ssr.md

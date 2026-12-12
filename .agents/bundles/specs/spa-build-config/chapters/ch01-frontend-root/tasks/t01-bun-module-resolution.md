@@ -5,7 +5,7 @@ chapter_id: ch01-frontend-root
 title: Bun subprocess NODE_PATH from frontend_root
 description: Give the browser, worker, and service-worker Bun subprocesses an environment whose NODE_PATH starts with frontend_root/node_modules, so sources outside frontend_root resolve frontend packages.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -24,7 +24,10 @@ plan_revision: 2
 plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 0aa8a62799b58bf818deedff08aab019b05240fe
+last_verified_at: "2026-12-11T01:48:48Z"
+last_verified_commit: 78e64bdde5392b133ff8dfd3fee93d8d10d66f5c
+verification_evidence: "ruff check/format + mypy + pyright clean; pytest test_spa_export.py polyglot cases 2/2 pass, including frontend package shadowing a same-named caller NODE_PATH package; 4 SDK-client tests need the gitignored server/_js/bundle, absent in this worktree"
 sources:
   - id: static-export
     resource: repo:src/py/vertebra/build/spa.py::export_static_spa
@@ -62,7 +65,7 @@ Out of scope: Tauri path handling (t02), templates (ch02), and worker manifest c
 - `_bun_env(frontend_root: Path) -> dict[str, str] | None` returns `None` when `frontend_root / "node_modules"` is not a directory.
 - Otherwise it returns `dict(os.environ)` with `NODE_PATH = os.pathsep.join([str(frontend_root / "node_modules"), *existing])`. `existing` is the non-empty entries of the current `NODE_PATH`.
 - It never mutates `os.environ`.
-- The three subprocess helpers take keyword-only `env: Mapping[str, str] | None = None` and pass `env=env` to `subprocess.run`. Converting a `Mapping` with `dict(env)` is acceptable.
+- The three subprocess helpers take a required keyword-only `env: Mapping[str, str] | None` and pass `env=env` to `subprocess.run`. Converting a `Mapping` with `dict(env)` is acceptable.
 - Call `_bun_env` after `_output_directory` validation and before the first Bun subprocess.
 - Write Google-style docstrings with no inline comments.
 
@@ -72,7 +75,7 @@ Add one test to `test_spa_export.py`, skipped when Bun is absent:
 
 | Test | Setup | Assertions |
 | --- | --- | --- |
-| `test_static_cli_polyglot_src_js_layout_resolves_frontend_packages_for_project_root_sources` (parametrize `caller_node_path` over `None` and `"extra"`) | Project root has `pyproject.toml` with `frontend_root = "src/js"`, `entry = "src/main.ts"`, `outdir = "src/py/app/static/dist"`, and `precompress = false`. Add a worker entry `shared/calc.worker.ts` (`output = "calc.worker.js"`) and a service-worker entry `shared/sw.ts` (`output = "sw.js"`). Create `src/js/node_modules/pkg`, `src/js/public/logo.txt`, and `.vertebra/generated/schemas.ts` importing `pkg`. `src/js/src/main.ts` imports the schema module. Both `shared/*.ts` files import `pkg`. For `"extra"`, `monkeypatch.setenv("NODE_PATH", <tmp>/extra_modules)` holds `extra-pkg`, and `main.ts` also imports it. For `None`, `monkeypatch.delenv("NODE_PATH", raising=False)`. Run `CliRunner().invoke(js, ["build", "--target", "static"])` after `monkeypatch.chdir(tmp_path)`. | Exit code 0. Output lives under `src/py/app/static/dist`. The hashed main bundle contains the `pkg` label, plus the `extra-pkg` label in the `"extra"` case. `calc.worker.js` and `sw.js` contain the `pkg` label. `logo.txt` is copied. `os.environ.get("NODE_PATH")` is unchanged after the build. |
+| `test_static_cli_polyglot_src_js_layout_resolves_frontend_packages_for_project_root_sources` | Project root has `pyproject.toml` with `frontend_root = "src/js"`, `entry = "src/main.ts"`, `outdir = "src/py/app/static/dist"`, and `precompress = false`. Add a worker entry `shared/calc.worker.ts` (`output = "calc.worker.js"`) and a service-worker entry `shared/sw.ts` (`output = "sw.js"`). Create `src/js/node_modules/pkg`, `src/js/public/logo.txt`, and `.vertebra/generated/schemas.ts` importing `pkg`. `src/js/src/main.ts` imports the schema module. Both `shared/*.ts` files import `pkg`. `monkeypatch.setenv("NODE_PATH", <tmp>/extra_modules)`, which holds `extra-pkg` and a same-named `pkg` with a different label; `main.ts` also imports `extra-pkg`. Run `CliRunner().invoke(js, ["build", "--target", "static"])` after `monkeypatch.chdir(tmp_path)`. | Exit code 0. Output lives under `src/py/app/static/dist`. The hashed main bundle contains the frontend `pkg` label and the `extra-pkg` label, and not the caller `pkg` label. `calc.worker.js` and `sw.js` contain the `pkg` label. `logo.txt` is copied. `os.environ.get("NODE_PATH")` is unchanged after the build. |
 
 The existing frontend_root, worker, and service-worker tests stay green unchanged.
 

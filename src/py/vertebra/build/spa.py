@@ -215,6 +215,7 @@ def export_static_spa(
     if bun is None:
         raise RuntimeError("Static SPA builds require Bun on PATH")
     bundle_cwd = frontend_root if frontend_root.is_dir() else project
+    bun_env = _bun_env(frontend_root)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as scratch_dir:
         scratch = Path(scratch_dir)
@@ -237,6 +238,7 @@ def export_static_spa(
                 aliases,
                 minify=not development,
                 index=idx,
+                env=bun_env,
             )
             if compiled.rel_path in seen_worker_outputs:
                 raise ValueError(f"Worker output collides with another worker output: {compiled.rel_path}")
@@ -256,6 +258,7 @@ def export_static_spa(
             aliases,
             minify=not development,
             workers=worker_urls,
+            env=bun_env,
         )
         for worker_key, (worker_cfg, rel_path) in hashed_worker_sources.items():
             if worker_key not in rewritten_workers:
@@ -281,6 +284,7 @@ def export_static_spa(
                     aliases,
                     minify=not development,
                     index=idx,
+                    env=bun_env,
                 )
                 merged_entries[sw_key] = sw_entry
             manifest = AssetManifest(entries=merged_entries)
@@ -422,6 +426,25 @@ def _output_directory(
     return output
 
 
+def _bun_env(frontend_root: Path) -> dict[str, str] | None:
+    """Return the Bun subprocess environment with the frontend ``node_modules`` first on ``NODE_PATH``.
+
+    Args:
+        frontend_root: Resolved frontend root directory.
+
+    Returns:
+        A copy of ``os.environ`` whose ``NODE_PATH`` starts with ``<frontend_root>/node_modules``
+        followed by any existing entries, or ``None`` when that directory does not exist.
+    """
+    node_modules = frontend_root / "node_modules"
+    if not node_modules.is_dir():
+        return None
+    existing = [item for item in os.environ.get("NODE_PATH", "").split(os.pathsep) if item]
+    env = dict(os.environ)
+    env["NODE_PATH"] = os.pathsep.join([str(node_modules), *existing])
+    return env
+
+
 def _sdk_aliases(client: Path | None) -> dict[str, str]:
     if client is None:
         return {}
@@ -442,6 +465,7 @@ def _bundle(
     *,
     minify: bool,
     workers: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None,
 ) -> tuple[AssetManifest, frozenset[str]]:
     request = {
         "entry": str(source),
@@ -458,6 +482,7 @@ def _bundle(
         capture_output=True,
         check=False,
         text=True,
+        env=env,
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "Bun did not finish the static frontend build")
@@ -477,6 +502,7 @@ def _compile_worker(
     *,
     minify: bool,
     index: int,
+    env: Mapping[str, str] | None,
 ) -> _CompiledWorker:
     use_hash = worker_cfg.hash if worker_cfg.hash is not None else (worker_cfg.output is None)
     base_rel = PurePosixPath(_relative_artifact(worker_cfg.resolved_output))
@@ -499,6 +525,7 @@ def _compile_worker(
         capture_output=True,
         check=False,
         text=True,
+        env=env,
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or f"Bun did not finish building worker {worker_cfg.src}")
@@ -574,6 +601,7 @@ def _bundle_service_worker(
     *,
     minify: bool,
     index: int,
+    env: Mapping[str, str] | None,
 ) -> tuple[str, ManifestEntry]:
     rel_path = _relative_artifact(sw_cfg.resolved_output)
     if rel_path in _RESERVED or rel_path == _HMR_FILE:
@@ -597,6 +625,7 @@ def _bundle_service_worker(
         capture_output=True,
         check=False,
         text=True,
+        env=env,
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or f"Bun did not finish building service worker {sw_cfg.src}")
