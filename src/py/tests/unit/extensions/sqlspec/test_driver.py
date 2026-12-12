@@ -1236,11 +1236,11 @@ native_plugin = plugin_mod.create_sqlspec_plugin(
 assert isinstance(native_plugin, sqlspec_ext.SQLSpecPlugin)
 
 try:
-    plugin_mod.create_sqlspec_plugin(framework="vertebra")
+    plugin_mod.create_sqlspec_plugin()
 except ImproperConfigurationError:
     pass
 else:
-    raise AssertionError("Expected ImproperConfigurationError for empty framework='vertebra'")
+    raise AssertionError("Expected ImproperConfigurationError for an empty default-framework call")
 
 try:
     plugin_mod.create_sqlspec_plugin(framework="flask")
@@ -1256,7 +1256,6 @@ probes = (
     (lambda: SQLiteSyncConfig.litestar_store_class, "litestar", "litestar"),
     (lambda: OracleSyncConfig.litestar_store_class, "litestar", "litestar"),
     (lambda: PostgresSyncConfig.litestar_store_class, "litestar", "litestar"),
-    (lambda: plugin_mod.create_sqlspec_plugin(), "litestar", "litestar"),
     (lambda: plugin_mod.create_sqlspec_plugin(framework="litestar"), "litestar", "litestar"),
 )
 for probe, expected_install, expected_pkg in probes:
