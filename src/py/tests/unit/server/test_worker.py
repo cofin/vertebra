@@ -25,6 +25,7 @@ from vertebra.server import _responses, worker
 from vertebra.server import worker as server_worker_module
 from vertebra.server._asgi._ws_bridge import OP_OPEN, OUT_TEXT, AsgiWebSocketRequest
 from vertebra.server._dispatch import (
+    _WEBSOCKET_HANDLER_ID,
     _ZPAGES_HANDLER_ID,
     get_worker_executor,
     shutdown_worker_executor,
@@ -604,6 +605,54 @@ def test_worker_process_batch_intercepts_zpages_before_single_root_fastpaths(
     assert status == 200
     assert content_type == _JSON_CONTENT_TYPE_COMPACT
     assert decode_json(body)["service"] == f"single-root-{fastpath}"
+
+
+@pytest.mark.parametrize("fastpath", ["asgi", "rsgi", "wsgi"])
+def test_worker_single_websocket_op_bypasses_single_root_fastpaths(
+    monkeypatch: pytest.MonkeyPatch,
+    fastpath: str,
+) -> None:
+    """A WebSocket operation arrives alone in its batch and reaches the bridge, never a single-root driver."""
+
+    class _FakeRequestBatch(list[Any]):
+        pass
+
+    async def asgi_mount(scope: dict[str, Any], _receive: Any, _send: Any) -> None:
+        if scope["type"] == "lifespan":
+            msg = "lifespan not supported"
+            raise NotImplementedError(msg)
+
+    class _RsgiMount:
+        async def __rsgi__(self, _scope: Any, _proto: Any) -> None:
+            return None
+
+    def wsgi_mount(_environ: dict[str, Any], start_response: Any) -> list[bytes]:
+        start_response("200 OK", [])
+        return [b"ok"]
+
+    mount_targets: dict[str, Any] = {"asgi": asgi_mount, "rsgi": _RsgiMount(), "wsgi": wsgi_mount}
+    driver_calls: list[str] = []
+    websocket_ops: list[int] = []
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "resolve_loop_shards", lambda **_kwargs: 2 if fastpath == "wsgi" else 1)
+    monkeypatch.setattr(worker, "RequestBatch", _FakeRequestBatch)
+    monkeypatch.setattr(
+        worker,
+        "get_batch",
+        lambda _timeout: _FakeRequestBatch([_make_request(handler_id=_WEBSOCKET_HANDLER_ID, request_id=9, path="/ws")]),
+    )
+    for name in ("asgi", "rsgi", "wsgi"):
+        monkeypatch.setattr(
+            worker, f"drive_{name}_batch", lambda *_args, _name=name, **_kwargs: driver_calls.append(_name)
+        )
+    monkeypatch.setattr(
+        Worker, "_handle_websocket_request", lambda _self, req, _loop_pool: websocket_ops.append(req.request_id)
+    )
+
+    Worker({}, mounts=[("", mount_targets[fastpath], fastpath)], max_batches=1, batch_timeout_ms=10).run()
+
+    assert driver_calls == []
+    assert websocket_ops == [9]
 
 
 def test_worker_handle_zpage_taskz_background_shard_pool_uses_async(

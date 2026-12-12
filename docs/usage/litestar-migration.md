@@ -56,6 +56,7 @@ Diagnostics fall into three severity tiers:
 | `name=` / `route_reverse` / `request.url_for` | `name=` / `app.route_reverse` / `request.url_for` | Duplicates raise `RouteNameCollisionError` |
 | `Request` / `Response` | `vertebra._vertebra.Request` / `Response` | Final native classes; no subclassing |
 | `State` (`state.db`) | `State` (`state["db"]`) | Mapping subscripting only (`State` is not an attribute bag) |
+| `@websocket` handler with `socket: WebSocket` | `@app.websocket` or module-level `websocket` with `socket: WebSocket` | Async handlers only; `vtb convert` flags these for a manual rewrite. Origin checks, guards, and connect tokens are covered in [WebSocket routes](routing-and-handlers.md#websocket-routes) |
 
 Before (Litestar):
 
@@ -303,7 +304,7 @@ async def test_app_and_fixtures(fixtures_dir: Path) -> None:
         assert response.status_code == 200
 ```
 
-See [Testing](testing.md) for lifespan hooks, cookie jars, SSE streaming, and
+See [Testing](testing/index.md) for lifespan hooks, cookie jars, SSE streaming, and
 synchronous `SyncTestClient` usage.
 
 ## Behavioral Differences and Remaining Gaps

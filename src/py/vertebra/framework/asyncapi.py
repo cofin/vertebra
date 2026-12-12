@@ -25,8 +25,9 @@ import msgspec
 
 from vertebra._vertebra import Request, Response
 from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
-from vertebra.framework._router import Controller, Route, Router, normalize_path
+from vertebra.framework._router import Controller, Route, Router, is_servable_websocket_handler, normalize_path
 from vertebra.framework.di import Provider
+from vertebra.framework.di._core import unwrap_optional_type
 from vertebra.utils.serializers import format_json, schema_components
 
 if TYPE_CHECKING:
@@ -328,8 +329,16 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         return app_config
 
     def receive_route(self, route: Route) -> None:
-        """Inspect a registered route and record realtime WebSocket, SSE, or channel endpoints."""
+        """Inspect a registered route and record realtime WebSocket, SSE, or channel endpoints.
+
+        A WebSocket route's ``receives`` and ``sends`` options document its messages;
+        without them, the message schemas are inferred from the handler signature. A native
+        WebSocket route with ``include_in_schema=False`` gets no channel; other realtime
+        routes are documented regardless of that flag.
+        """
         if normalize_path(route.path) == self._schema_path:
+            return
+        if not route.include_in_schema and is_servable_websocket_handler(route.handler):
             return
         method_upper = route.method.upper()
         lowered_tags = {tag.lower() for tag in route.tags}
@@ -344,6 +353,10 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         protocol: Literal["ws", "sse"] = "sse" if "sse" in lowered_tags else "ws"
         description = inspect.getdoc(route.handler) or ""
         receive_schema, send_schema, enriched_params = _inspect_handler_schemas(route.handler, path_params)
+        options = route.websocket
+        if options is not None and (options.receives is not None or options.sends is not None):
+            receive_schema = _annotation_to_json_schema(options.receives) if options.receives is not None else {}
+            send_schema = _annotation_to_json_schema(options.sends) if options.sends is not None else {}
         self._builder.add_channel(
             channel_name,
             AsyncChannelDef(
@@ -418,6 +431,7 @@ _STREAM_ORIGINS: tuple[Any, ...] = (
     Awaitable,
 )
 _IGNORED_PARAM_NAMES: frozenset[str] = frozenset({"self", "cls", "request", "ws", "websocket", "socket"})
+_DI_MARKER_NAMES: frozenset[str] = frozenset({"Dependency", "Provide"})
 
 
 def _protocol_bindings(protocol: str) -> dict[str, dict[str, Any]]:
@@ -494,7 +508,11 @@ def _inspect_handler_schemas(
                 if param_schema:
                     enriched_params[param_name]["schema"] = param_schema
             continue
-        if param_name in _IGNORED_PARAM_NAMES or _is_skipped_receive_annotation(ann):
+        if (
+            param_name in _IGNORED_PARAM_NAMES
+            or _is_skipped_receive_annotation(ann)
+            or type(param.default).__name__ in _DI_MARKER_NAMES
+        ):
             continue
         if not receive_schema:
             candidate = _annotation_to_json_schema(ann)
@@ -513,13 +531,16 @@ def _is_skipped_receive_annotation(annotation: Any) -> bool:
     origin = get_origin(annotation)
     if origin is Annotated:
         args = get_args(annotation)
-        if any(type(meta).__name__ in {"Dependency", "Provide"} for meta in args[1:]):
+        if any(type(meta).__name__ in _DI_MARKER_NAMES for meta in args[1:]):
             return True
         return _is_skipped_receive_annotation(args[0]) if args else True
     if annotation in {Request, Response, type(None)}:
         return True
+    unwrapped = unwrap_optional_type(annotation)
+    if unwrapped is not annotation:
+        return _is_skipped_receive_annotation(unwrapped)
     name = getattr(annotation, "__name__", "")
-    return name in {"Request", "Response", "WebSocket", "State", "Session"}
+    return name in {"Request", "Response", "WebSocket", "WebSocketConnectAuthorization", "State", "Session"}
 
 
 def _unwrap_send_annotation(annotation: Any) -> Any:

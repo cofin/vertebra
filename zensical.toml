@@ -42,7 +42,14 @@ nav = [
     { "Server & Runtime" = [
       { "Server & Workers" = "usage/server-and-workers.md" },
       { "Packaging & Deployment" = "usage/packaging-and-deployment.md" },
-      { "Testing" = "usage/testing.md" },
+      { "Testing" = [
+        { "Overview" = "usage/testing/index.md" },
+        { "Lifespan, Requests & Streaming" = "usage/testing/requests.md" },
+        { "Mounted Sub-Applications" = "usage/testing/mounts.md" },
+        { "WebSocket Endpoints" = "usage/testing/websockets.md" },
+        { "LiveState Sockets" = "usage/testing/livestate.md" },
+        { "Fixtures & In-Memory Backends" = "usage/testing/fixtures.md" },
+      ] },
     ] },
     { "Databases" = [
       { "Overview & Drivers" = "usage/databases.md" },
@@ -76,7 +83,12 @@ nav = [
   { "Reference" = [
     { "Overview" = "reference/index.md" },
     { "Framework & Routing" = [
-      { "vertebra" = "reference/vertebra.md" },
+      { "vertebra" = [
+        { "Overview" = "reference/vertebra/index.md" },
+        { "Application & Routing" = "reference/vertebra/application.md" },
+        { "WebSocket Routes" = "reference/vertebra/websockets.md" },
+        { "Configuration & Plugins" = "reference/vertebra/configuration.md" },
+      ] },
       { "Framework" = [
         { "Overview" = "reference/framework/index.md" },
         { "DI, OpenAPI & AsyncAPI" = "reference/framework/di-and-openapi.md" },

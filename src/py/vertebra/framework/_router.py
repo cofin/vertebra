@@ -6,8 +6,8 @@ import functools
 import inspect
 import math
 import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, cast
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, cast
 from uuid import UUID
 
 import msgspec
@@ -18,6 +18,7 @@ from vertebra.framework._exceptions import (
     NotFoundException,
     RouteNameCollisionError,
 )
+from vertebra.framework._websocket import WebSocket
 from vertebra.framework.di import (
     Dependency,
     DependencyKey,
@@ -25,6 +26,7 @@ from vertebra.framework.di import (
     coerce_dependencies,
     inspect_callable_bindings,
 )
+from vertebra.framework.di._core import unwrap_optional_type
 from vertebra.framework.params import LayerParameters, ParameterKwarg, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure
 from vertebra.server._routing import PARAM_CONVERTERS, normalize_path
@@ -35,9 +37,11 @@ if TYPE_CHECKING:
     from vertebra._vertebra import Request
     from vertebra.framework.middleware._types import MiddlewareCallable, MiddlewareInput
     from vertebra.framework.security._policy import AuthenticationPolicy
+    from vertebra.framework.security.websocket import WebSocketSecurityConfig
 
 __all__ = (
     "PARAM_CONVERTERS",
+    "WEBSOCKET_METHOD",
     "Controller",
     "DependencyInput",
     "ParamSpec",
@@ -45,6 +49,7 @@ __all__ = (
     "Route",
     "Router",
     "TypeEncodersInput",
+    "WebSocketRouteOptions",
     "_compile_path_extractor",
     "_make_handler_id",
     "_merge_layer_auth_opt",
@@ -53,6 +58,7 @@ __all__ = (
     "get",
     "handler_id",
     "head",
+    "is_servable_websocket_handler",
     "normalize_path",
     "normalize_prefix",
     "options",
@@ -60,11 +66,32 @@ __all__ = (
     "post",
     "put",
     "route",
+    "validate_websocket_options",
+    "websocket",
 )
 
 type DependencyInput = Mapping[DependencyKey, Provider | Callable[..., Any]] | Sequence[Provider] | None
 type ParametersInput = LayerParameters | Sequence[ParameterKwarg] | None
 type TypeEncodersInput = Mapping[Any, Callable[[Any], Any]] | None
+
+WEBSOCKET_METHOD: Final = "WEBSOCKET"
+_WS_METHOD_ALIAS: Final = "WS"
+_RESERVED_WEBSOCKET_PREFIX: Final = "/__vertebra/ws/"
+
+
+class WebSocketRouteOptions(msgspec.Struct, frozen=True, kw_only=True):
+    """WebSocket-specific settings carried by a ``WEBSOCKET`` route."""
+
+    subprotocols: tuple[str, ...] = ()
+    """Server-ordered subprotocols that ``WebSocket.accept()`` selects from by default."""
+    allowed_origins: tuple[str, ...] | None = None
+    """Exact ``Origin`` values allowed; ``None`` requires a same-host origin when one is sent."""
+    ws_security: WebSocketSecurityConfig | None = None
+    """Connect-token and origin security enforced before the handler runs."""
+    receives: Any = None
+    """Type of client messages, used by codegen and AsyncAPI."""
+    sends: Any = None
+    """Type of server messages, used by codegen and AsyncAPI."""
 
 
 class ParamSpec(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
@@ -115,6 +142,8 @@ class Route(msgspec.Struct, frozen=True, gc=False):
     """Whether to include this route in generated OpenAPI documentation."""
     auth: AuthenticationPolicy | None = None
     """Optional route-level authentication policy stored in ``opt['auth']``."""
+    websocket: WebSocketRouteOptions | None = None
+    """WebSocket settings; set for every ``WEBSOCKET`` route and only for those."""
 
     def __post_init__(self) -> None:
         """Normalize method, path, dependencies, metadata, and compile path segments if not pre-supplied."""
@@ -122,11 +151,22 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             msg = "Route name must be a non-empty string when provided"
             raise ValueError(msg)
         norm_method = self.method.upper()
+        if norm_method == _WS_METHOD_ALIAS:
+            norm_method = WEBSOCKET_METHOD
         if norm_method != self.method:
             msgspec.structs.force_setattr(self, "method", norm_method)
+        if norm_method == WEBSOCKET_METHOD:
+            if self.websocket is None:
+                msgspec.structs.force_setattr(self, "websocket", WebSocketRouteOptions())
+        elif self.websocket is not None:
+            msg = f"WebSocket options require method {WEBSOCKET_METHOD!r}, not {norm_method!r}"
+            raise ValueError(msg)
         norm_path = _normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
         if norm_path != self.path:
             msgspec.structs.force_setattr(self, "path", norm_path)
+        if norm_method == WEBSOCKET_METHOD and norm_path.startswith(_RESERVED_WEBSOCKET_PREFIX):
+            msg = f"WebSocket route path {norm_path!r} is under the reserved {_RESERVED_WEBSOCKET_PREFIX!r} prefix"
+            raise ValueError(msg)
         if not self.segments and norm_path != "/":
             msgspec.structs.force_setattr(self, "segments", _compile_path_template(norm_path))
         raw_deps: Any = self.dependencies
@@ -230,6 +270,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             type_encoders=merged_encoders,
             name=self.name,
             include_in_schema=resolved_include_in_schema,
+            websocket=self.websocket,
         )
 
     def reverse(self, **path_params: Any) -> str:
@@ -986,6 +1027,125 @@ def options(
     )
 
 
+def websocket(
+    path: str,
+    *,
+    name: str | None = None,
+    include_in_schema: bool = True,
+    dependencies: DependencyInput = None,
+    guards: Sequence[Callable[..., Any]] | None = None,
+    tags: Sequence[str] = (),
+    opt: Mapping[str, Any] | None = None,
+    parameters: ParametersInput = None,
+    type_encoders: TypeEncodersInput = None,
+    auth: AuthenticationPolicy | None = None,
+    subprotocols: Sequence[str] = (),
+    allowed_origins: Sequence[str] | None = None,
+    ws_security: WebSocketSecurityConfig | None = None,
+    receives: Any = None,
+    sends: Any = None,
+) -> Callable[[Callable[..., Awaitable[None]]], Callable[..., Awaitable[None]]]:
+    """Decorate an async function or Controller method as a WebSocket route.
+
+    The handler must be a coroutine function with a parameter annotated as
+    `WebSocket`. Path parameters, dependencies, and guards work as on HTTP routes.
+
+    Args:
+        path: URL path template.
+        name: Unique route name for reverse URL resolution.
+        include_in_schema: Whether codegen and AsyncAPI list the route.
+        dependencies: Route-scoped dependency providers.
+        guards: Guards run before the handler.
+        tags: Documentation tags.
+        opt: Arbitrary route metadata.
+        parameters: Layer parameter declarations.
+        type_encoders: Custom JSON encoders used by `WebSocket.send_json`.
+        auth: Route authentication policy.
+        subprotocols: Server-ordered subprotocols that `WebSocket.accept()` selects from.
+        allowed_origins: Exact `Origin` values allowed instead of the same-host check.
+        ws_security: Connect-token and origin security checked before the handler runs.
+        receives: Type of client messages, for codegen and AsyncAPI.
+        sends: Type of server messages, for codegen and AsyncAPI.
+
+    Returns:
+        Decorator that attaches the route to the handler.
+
+    Raises:
+        ValueError: `path` is under the reserved `/__vertebra/ws/` prefix.
+        ImproperConfigurationError: `ws_security` sets an unsupported field or lacks a token store.
+    """
+    build = _websocket_route_builder(
+        path,
+        name=name,
+        include_in_schema=include_in_schema,
+        dependencies=dependencies,
+        guards=guards,
+        tags=tags,
+        opt=opt,
+        parameters=parameters,
+        type_encoders=type_encoders,
+        auth=auth,
+        subprotocols=subprotocols,
+        allowed_origins=allowed_origins,
+        ws_security=ws_security,
+        receives=receives,
+        sends=sends,
+    )
+
+    def decorator(handler: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
+        route = build(handler)
+        target = cast("Any", handler)
+        target.__vertebra_routes__ = [*getattr(handler, "__vertebra_routes__", ()), route]
+        return handler
+
+    return decorator
+
+
+def is_servable_websocket_handler(handler: Callable[..., Any]) -> bool:
+    """Return whether a native WebSocket route can serve ``handler``.
+
+    A servable handler is a coroutine function, possibly wrapped in ``functools.partial``
+    or bound to an instance, with a parameter annotated as Vertebra's ``WebSocket``
+    (``WebSocket | None`` included). Other ``WEBSOCKET`` routes stay declarations for
+    codegen and AsyncAPI.
+
+    Args:
+        handler: Route handler callable.
+
+    Returns:
+        True when the handler declares a ``WebSocket`` parameter and is async.
+    """
+    if not inspect.iscoroutinefunction(handler):
+        return False
+    try:
+        signature = inspect.signature(handler, eval_str=True)
+    except (NameError, SyntaxError, TypeError, ValueError):
+        return False
+    return any(unwrap_optional_type(param.annotation) is WebSocket for param in signature.parameters.values())
+
+
+def validate_websocket_options(options: WebSocketRouteOptions) -> None:
+    """Reject WebSocket route settings that native routes cannot honour.
+
+    Args:
+        options: Route WebSocket options.
+
+    Raises:
+        ImproperConfigurationError: ``ws_security`` sets ``refresh_interval`` or
+            ``snapshot_refresher``, or has no ``connect_token_store``.
+    """
+    security = options.ws_security
+    if security is None:
+        return
+    for field in ("refresh_interval", "snapshot_refresher"):
+        if getattr(security, field) is not None:
+            msg = f"WebSocket routes do not support ws_security.{field}"
+            raise ImproperConfigurationError(msg)
+    if security.connect_token_store is None:
+        msg = "WebSocket route ws_security requires a connect_token_store"
+        raise ImproperConfigurationError(msg)
+
+
 def handler_id(method: str, path: str) -> int:
     """Compute the stable uint64 handler ID for a method+path pair.
 
@@ -1078,6 +1238,62 @@ def _route(
         type_encoders=type_encoders,
         auth=auth,
     )
+
+
+def _websocket_route_builder(
+    path: str,
+    *,
+    name: str | None,
+    include_in_schema: bool,
+    dependencies: DependencyInput,
+    guards: Sequence[Callable[..., Any]] | None,
+    tags: Sequence[str],
+    opt: Mapping[str, Any] | None,
+    parameters: ParametersInput,
+    type_encoders: TypeEncodersInput,
+    auth: AuthenticationPolicy | None,
+    subprotocols: Sequence[str],
+    allowed_origins: Sequence[str] | None,
+    ws_security: WebSocketSecurityConfig | None,
+    receives: Any,
+    sends: Any,
+) -> Callable[[Callable[..., Awaitable[None]]], Route]:
+    """Validate WebSocket route settings and return a factory building the route for a handler."""
+    options = WebSocketRouteOptions(
+        subprotocols=tuple(subprotocols),
+        allowed_origins=tuple(allowed_origins) if allowed_origins is not None else None,
+        ws_security=ws_security,
+        receives=receives,
+        sends=sends,
+    )
+    normalized_path = _normalize_path(path)
+    validate_websocket_options(options)
+    coerced_deps = coerce_dependencies(dependencies)
+    coerced_opt = _merge_layer_auth_opt(opt, auth, layer="websocket")
+    coerced_params = coerce_layer_parameters(parameters)
+    coerced_encoders = dict(type_encoders) if type_encoders else {}
+
+    def build(handler: Callable[..., Awaitable[None]]) -> Route:
+        if not is_servable_websocket_handler(handler):
+            label = getattr(handler, "__qualname__", repr(handler))
+            msg = f"WebSocket handler {label} must be an async function with a parameter annotated as WebSocket"
+            raise TypeError(msg)
+        return Route(
+            method=WEBSOCKET_METHOD,
+            path=normalized_path,
+            handler=handler,
+            dependencies=dict(coerced_deps),
+            guards=tuple(guards) if guards else (),
+            tags=tuple(tags),
+            opt=dict(coerced_opt),
+            parameters=coerced_params,
+            type_encoders=dict(coerced_encoders),
+            name=name,
+            include_in_schema=include_in_schema,
+            websocket=options,
+        )
+
+    return build
 
 
 def _split_path(path: str) -> list[str]:

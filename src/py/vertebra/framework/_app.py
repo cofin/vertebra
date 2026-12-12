@@ -10,7 +10,7 @@ import contextlib
 import functools
 import inspect
 import os
-from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
@@ -33,6 +33,7 @@ from vertebra.framework._plugins import (
     SerializationPlugin,
 )
 from vertebra.framework._router import (
+    WEBSOCKET_METHOD,
     Controller,
     DependencyInput,
     ParametersInput,
@@ -43,8 +44,12 @@ from vertebra.framework._router import (
     _make_handler_id,
     _merge_layer_auth_opt,
     _normalize_path,
+    _websocket_route_builder,
+    is_servable_websocket_handler,
     normalize_prefix,
+    validate_websocket_options,
 )
+from vertebra.framework._websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
 from vertebra.framework.di import (
     DEFAULT_SCOPES,
     DependencyKey,
@@ -57,8 +62,11 @@ from vertebra.framework.di import (
 from vertebra.framework.params import LayerParameters, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security import Principal, SecurityContext
+from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY
 from vertebra.framework.security._principal import AuthorizationSnapshot
-from vertebra.typing import LifecycleHook
+from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY
+from vertebra.framework.security.websocket import WebSocketConnectAuthorization, WebSocketSecurityConfig
+from vertebra.typing import ImproperConfigurationError, LifecycleHook
 from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import encode_grpc_frame_into
 
@@ -140,6 +148,8 @@ class Vertebra:
         "_stores",
         "_tags",
         "_type_encoders",
+        "_websocket_handlers",
+        "_websocket_routes",
         "_welcome_route_active",
     )
 
@@ -243,6 +253,8 @@ class Vertebra:
         self._routers: list[Router] = []
         self._controllers: list[type[Controller] | Controller] = []
         self._routes: list[Route] = []
+        self._websocket_routes: list[Route] = []
+        self._websocket_handlers: dict[int, Callable[..., Any]] = {}
         self._routes_by_name: dict[str, Route] = {}
         self._databases: list[Any] = []
         self._plugins: PluginRegistry = PluginRegistry(app_config.plugins)
@@ -334,8 +346,13 @@ class Vertebra:
 
     @property
     def routes(self) -> tuple[Route, ...]:
-        """Registered route definitions in registration order."""
+        """Registered HTTP route definitions in registration order."""
         return tuple(self._routes)
+
+    @property
+    def websocket_routes(self) -> tuple[Route, ...]:
+        """Registered ``WEBSOCKET`` route definitions in registration order."""
+        return tuple(self._websocket_routes)
 
     @property
     def state(self) -> State:
@@ -590,6 +607,18 @@ class Vertebra:
         if route.name is not None and route.name in self._routes_by_name:
             msg = f"Duplicate route name {route.name!r}"
             raise RouteNameCollisionError(msg)
+        is_websocket = route.method == WEBSOCKET_METHOD
+        if is_websocket and "request" not in self._dependency_scopes:
+            msg = (
+                f"WebSocket route {route.path!r} requires the 'request' dependency scope; "
+                f"the app uses {self._dependency_scopes!r}"
+            )
+            raise ImproperConfigurationError(msg)
+        if is_websocket and _make_handler_id(WEBSOCKET_METHOD, route.path) in self._websocket_handlers:
+            msg = f"Duplicate WebSocket route path {route.path!r}"
+            raise ImproperConfigurationError(msg)
+        if is_websocket and route.websocket is not None and is_servable_websocket_handler(route.handler):
+            validate_websocket_options(route.websocket)
         route_layers = _RouteLayers(
             exception_handlers=dict(route.exception_handlers),
             guards=route.guards,
@@ -617,8 +646,13 @@ class Vertebra:
             if has_app_layer
             else route
         )
+        route_dependencies: Mapping[DependencyKey, Provider] = (
+            {**self._websocket_security_fallbacks(), **effective_route.dependencies}
+            if is_websocket
+            else effective_route.dependencies
+        )
         route_registry = self._dependency_registry.merge(
-            effective_route.dependencies,
+            route_dependencies,
             name=f"{effective_route.method} {effective_route.path}",
         ).freeze()
         if "app" in self._dependency_scopes:
@@ -652,25 +686,33 @@ class Vertebra:
             )
 
         method_upper = effective_route.method.upper()
-        if effective_route.path == "/" and method_upper in {"GET", "ANY"} and self._welcome_route_active:
+        if (
+            not is_websocket
+            and effective_route.path == "/"
+            and method_upper in {"GET", "ANY"}
+            and self._welcome_route_active
+        ):
             welcome_id = _make_handler_id("GET", "/")
             self._handler_index.pop(welcome_id, None)
             self._handlers.pop(welcome_id, None)
             self._route_layers.pop(welcome_id, None)
             self._welcome_route_active = False
         self._route_di_registries.append(route_registry)
-        self._routes.append(effective_route)
+        if is_websocket:
+            self._websocket_routes.append(effective_route)
+        else:
+            self._routes.append(effective_route)
         if effective_route.name is not None:
             self._routes_by_name[effective_route.name] = effective_route
         handler_id = _make_handler_id(effective_route.method, effective_route.path)
-        info = HandlerInfo(
-            handler_id=handler_id,
-            method=method_upper,
-            path=effective_route.path,
-            handler_name=getattr(effective_route.handler, "__qualname__", repr(effective_route.handler)),
-            sync_to_thread=effective_route.sync_to_thread,
-        )
-        self._handler_index[handler_id] = info
+        if not is_websocket:
+            self._handler_index[handler_id] = HandlerInfo(
+                handler_id=handler_id,
+                method=method_upper,
+                path=effective_route.path,
+                handler_name=getattr(effective_route.handler, "__qualname__", repr(effective_route.handler)),
+                sync_to_thread=effective_route.sync_to_thread,
+            )
         handler_fn = self._wrap_registered_handler(effective_route.handler)
         wrapped = cast("Any", handler_fn)
         wrapped.__vertebra_bound_route__ = effective_route
@@ -684,7 +726,10 @@ class Vertebra:
         wrapped.__vertebra_app_di_context__ = self._dependency_context
         wrapped.__vertebra_request_scope_index__ = req_scope_index
         wrapped.__vertebra_handler_scope_index__ = handler_scope_index
-        self._handlers[handler_id] = handler_fn
+        if is_websocket:
+            self._websocket_handlers[handler_id] = handler_fn
+        else:
+            self._handlers[handler_id] = handler_fn
         self._route_layers[handler_id] = route_layers
         for plugin in self._plugins.receive_route:
             plugin.receive_route(effective_route)
@@ -1117,6 +1162,75 @@ class Vertebra:
             auth=auth,
         )
 
+    def websocket(
+        self,
+        path: str,
+        *,
+        name: str | None = None,
+        include_in_schema: bool = True,
+        dependencies: DependencyInput = None,
+        guards: Sequence[Callable[..., Any]] | None = None,
+        tags: Sequence[str] = (),
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
+        auth: AuthenticationPolicy | None = None,
+        subprotocols: Sequence[str] = (),
+        allowed_origins: Sequence[str] | None = None,
+        ws_security: WebSocketSecurityConfig | None = None,
+        receives: Any = None,
+        sends: Any = None,
+    ) -> Callable[[Callable[..., Awaitable[None]]], Callable[..., Awaitable[None]]]:
+        """Register an async WebSocket handler at ``path``.
+
+        The handler must be a coroutine function with a parameter annotated as
+        ``WebSocket``. Path parameters, dependencies, and guards work as on HTTP routes;
+        HTTP middleware, exception handlers, and response hooks do not apply.
+
+        Args:
+            path: URL path template.
+            name: Unique route name for reverse URL resolution.
+            include_in_schema: Whether codegen and AsyncAPI list the route.
+            dependencies: Route-scoped dependency providers.
+            guards: Guards run before the handler.
+            tags: Documentation tags.
+            opt: Arbitrary route metadata.
+            parameters: Layer parameter declarations.
+            type_encoders: Custom JSON encoders used by ``WebSocket.send_json``.
+            auth: Route authentication policy.
+            subprotocols: Server-ordered subprotocols that ``WebSocket.accept()`` selects from.
+            allowed_origins: Exact ``Origin`` values allowed instead of the same-host check.
+            ws_security: Connect-token and origin security checked before the handler runs.
+            receives: Type of client messages, for codegen and AsyncAPI.
+            sends: Type of server messages, for codegen and AsyncAPI.
+
+        Returns:
+            Decorator that registers the handler and returns it unchanged.
+        """
+        build = _websocket_route_builder(
+            path,
+            name=name,
+            include_in_schema=include_in_schema,
+            dependencies=dependencies,
+            guards=guards,
+            tags=tags,
+            opt=opt,
+            parameters=parameters,
+            type_encoders=type_encoders,
+            auth=auth,
+            subprotocols=subprotocols,
+            allowed_origins=allowed_origins,
+            ws_security=ws_security,
+            receives=receives,
+            sends=sends,
+        )
+
+        def decorator(handler: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
+            self.add_route(build(handler))
+            return handler
+
+        return decorator
+
     def mount(
         self,
         prefix: str,
@@ -1430,7 +1544,7 @@ class Vertebra:
             plugin for plugin in self._plugins.receive_route if id(plugin) not in existing_plugin_ids
         ]
         if newly_added_receive_route:
-            for existing_route in list(self._routes):
+            for existing_route in (*self._routes, *self._websocket_routes):
                 for plugin in newly_added_receive_route:
                     plugin.receive_route(existing_route)
 
@@ -1447,7 +1561,7 @@ class Vertebra:
         """Rebind app guards, exception handlers, opt, parameters, and type_encoders around route-own values."""
         updated_routes_by_old_id: dict[int, Route] = {}
         for handler_id, layers in self._route_layers.items():
-            handler_fn = self._handlers.get(handler_id)
+            handler_fn = self._handlers.get(handler_id) or self._websocket_handlers.get(handler_id)
             if handler_fn is None:
                 continue
             wrapped = cast("Any", handler_fn)
@@ -1458,6 +1572,8 @@ class Vertebra:
             }
             merged_guards = (*self._guards, *layers.guards)
             merged_opt: dict[str, Any] = {**self._opt, **layers.opt}
+            if RUNTIME_PLAN_OPT_KEY in bound_route.opt:
+                merged_opt[RUNTIME_PLAN_OPT_KEY] = bound_route.opt[RUNTIME_PLAN_OPT_KEY]
             merged_params = layers.parameters.over(self._parameters)
             merged_encoders: dict[Any, Callable[[Any], Any]] = {**self._type_encoders, **layers.type_encoders}
             updated_route = msgspec.structs.replace(
@@ -1479,12 +1595,13 @@ class Vertebra:
             updated_routes_by_old_id[id(bound_route)] = updated_route
 
         if updated_routes_by_old_id:
-            for idx, existing_route in enumerate(self._routes):
-                replacement = updated_routes_by_old_id.get(id(existing_route))
-                if replacement is not None:
-                    self._routes[idx] = replacement
-                    if replacement.name is not None:
-                        self._routes_by_name[replacement.name] = replacement
+            for route_list in (self._routes, self._websocket_routes):
+                for idx, existing_route in enumerate(route_list):
+                    replacement = updated_routes_by_old_id.get(id(existing_route))
+                    if replacement is not None:
+                        route_list[idx] = replacement
+                        if replacement.name is not None:
+                            self._routes_by_name[replacement.name] = replacement
 
     def _register_procedure_and_mount(self, proc: Procedure, *, prefix: str) -> None:
         """Register a Procedure in the app's ProcedureRouter and mount its HTTP and gRPC endpoints."""
@@ -1558,6 +1675,15 @@ class Vertebra:
             auth=auth,
         )
 
+    def _websocket_security_fallbacks(self) -> dict[DependencyKey, Provider]:
+        """Return connect-token-aware security providers for keys the app registry only seeds."""
+        app_providers = self._dependency_registry.providers
+        return {
+            key: provider
+            for key, provider in _WEBSOCKET_SECURITY_FALLBACKS.items()
+            if key in app_providers and app_providers[key].is_seed
+        }
+
     @staticmethod
     async def _run_hooks(hooks: list[LifecycleHook]) -> None:
         """Execute sync or async lifecycle hooks in order."""
@@ -1584,6 +1710,10 @@ class Vertebra:
             registry.register_seed(SecurityContext, scope="request")
             registry.register_seed(Principal, scope="request")
             registry.register_seed(AuthorizationSnapshot, scope="request")
+            registry.register(Provider(_websocket_from_state, key=WebSocket, scope="request"))
+            registry.register(
+                Provider(_connect_authorization_from_state, key=WebSocketConnectAuthorization, scope="request")
+            )
         if dependencies:
             registry.register_many(dependencies)
         return registry.freeze()
@@ -1648,3 +1778,41 @@ class _RouteLayers(msgspec.Struct, frozen=True, gc=False):
     opt: dict[str, Any]
     parameters: LayerParameters
     type_encoders: dict[Any, Callable[[Any], Any]]
+
+
+def _websocket_from_state(request: Request) -> WebSocket:
+    """Return the connection a native WebSocket route stored on its handshake request."""
+    socket = request.state.get(WEBSOCKET_STATE_KEY)
+    if socket is None:
+        msg = "WebSocket is available only on WebSocket routes"
+        raise ImproperConfigurationError(msg)
+    return cast("WebSocket", socket)
+
+
+def _connect_authorization_from_state(request: Request) -> WebSocketConnectAuthorization | None:
+    """Return the consumed connect-token authorization of a WebSocket handshake, if any."""
+    return cast("WebSocketConnectAuthorization | None", request.state.get(WEBSOCKET_AUTHORIZATION_STATE_KEY))
+
+
+def _websocket_security_context(request: Request) -> SecurityContext:
+    """Return the handshake's cached SecurityContext, or an anonymous one."""
+    cached: SecurityContext | None = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+    return cached if cached is not None else SecurityContext()
+
+
+def _websocket_principal(request: Request) -> Principal[Any]:
+    """Return the handshake's cached Principal, or an anonymous one."""
+    principal = _websocket_security_context(request).principal
+    return principal if principal is not None else Principal.anonymous()
+
+
+def _websocket_authorization(request: Request) -> AuthorizationSnapshot:
+    """Return the effective authorization of the handshake's cached SecurityContext."""
+    return _websocket_security_context(request).effective_authorization
+
+
+_WEBSOCKET_SECURITY_FALLBACKS: dict[DependencyKey, Provider] = {
+    SecurityContext: Provider(_websocket_security_context, key=SecurityContext, scope="request"),
+    Principal: Provider(_websocket_principal, key=Principal, scope="request"),
+    AuthorizationSnapshot: Provider(_websocket_authorization, key=AuthorizationSnapshot, scope="request"),
+}

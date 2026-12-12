@@ -99,6 +99,7 @@ from vertebra.server._responses import (
 )
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server._rsgi._websocket import RsgiWebSocketApp
+from vertebra.server._websocket_routes import WebSocketRouter
 from vertebra.server._wsgi._adapter import WsgiAdapter
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
 from vertebra.server.platform import (
@@ -108,6 +109,7 @@ from vertebra.server.platform import (
     ZPagesRegistry,
 )
 from vertebra.telemetry.otel import EventLoopRecorder
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module, import_app, import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -370,7 +372,14 @@ class Worker:
             "true",
             "yes",
         }
-        needs_event_loop = has_async_handlers or has_async_mounts or has_colocated_workers or bool(app_middlewares)
+        has_websocket_routes = isinstance(self._app_obj, Vertebra) and bool(self._app_obj.websocket_routes)
+        needs_event_loop = (
+            has_async_handlers
+            or has_async_mounts
+            or has_websocket_routes
+            or has_colocated_workers
+            or bool(app_middlewares)
+        )
         notify_fd = get_request_notify_fd()
 
         use_inline_event_loop = notify_fd >= 0 and shard_count == 1 and needs_event_loop
@@ -454,6 +463,7 @@ class Worker:
             loop_pool,
             lifespan_states=lifespan_states,
         )
+        self._ws_bridge = self._build_asgi_websocket_registry(mount_runners)
         if runtime.has_colocated_workers:
             queues_env = os.environ.get("VERTEBRA_WORKER_QUEUES", "default")
             lane_env = os.environ.get("VERTEBRA_WORKER_LANE_CONCURRENCY", "")
@@ -488,7 +498,6 @@ class Worker:
 
         runtime.mount_runners = mount_runners
         runtime.mount_lookup = {prefix: (adapter, proto) for prefix, adapter, proto in mount_runners}
-        self._ws_bridge = self._build_asgi_websocket_registry(mount_runners)
         has_mounts = bool(mount_runners)
         has_app_middleware = runtime.app_middleware_pipeline is not None
         runtime.all_sync_native = (
@@ -1120,7 +1129,20 @@ class Worker:
             self._handle_zpage_request(req, loop_pool)
 
     def _build_asgi_websocket_registry(self, mount_runners: Sequence[tuple[str, Any, str]]) -> AsgiWebSocketRegistry:
-        """Construct the worker's WebSocket bridge registry, blocking WSGI mount prefixes."""
+        """Construct the worker's WebSocket bridge registry, blocking WSGI mount prefixes.
+
+        A ``Vertebra`` application's native WebSocket routes are matched ahead of every mount.
+
+        Raises:
+            WorkerStartupError: Native WebSocket routes conflict or fail to compile; the
+                phase is ``"websocket"``.
+        """
+        websocket_router: WebSocketRouter | None = None
+        if isinstance(self._app_obj, Vertebra):
+            try:
+                websocket_router = WebSocketRouter.from_app(self._app_obj) or None
+            except ImproperConfigurationError as exc:
+                raise WorkerStartupError("/", "websocket") from exc
         root_target: AsgiWebSocketTarget | None = None
         mounted_targets: list[tuple[str, AsgiWebSocketTarget]] = []
         blocked_prefixes: list[str] = []
@@ -1165,6 +1187,7 @@ class Worker:
             submit_raw=submit_response_raw,
             submit_rejection=_submit_rejection,
             submit_stream=submit_stream_frame,
+            websocket_router=websocket_router,
         )
 
     def _handle_websocket_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:

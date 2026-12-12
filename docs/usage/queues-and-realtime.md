@@ -451,7 +451,7 @@ its isolated viewer topic (passing a one-argument `subscribe` raises
 namespace per deployment.
 
 `SyncTestClient` and `AsyncTestClient` run this ASGI socket path in-process;
-see [Testing WebSocket Endpoints](testing.md#testing-websocket-endpoints).
+see [Testing LiveState Sockets](testing/livestate.md).
 
 The Apple arm64 Tauri fixture sends `tauri://localhost` from WKWebView.
 It shares one refresh across concurrent HTTP 401s, negotiates

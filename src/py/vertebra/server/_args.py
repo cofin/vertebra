@@ -11,7 +11,8 @@ import msgspec
 
 from vertebra._vertebra import Request
 from vertebra.framework._app import State, Vertebra
-from vertebra.framework._router import Route
+from vertebra.framework._router import WEBSOCKET_METHOD, Route
+from vertebra.framework._websocket import WebSocket
 from vertebra.framework.di import (
     DependencyKey,
     DIContext,
@@ -30,6 +31,7 @@ from vertebra.framework.params import (
 )
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security._principal import AuthorizationSnapshot
+from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 
 if TYPE_CHECKING:
     from vertebra.server._handler_spec import _CompiledHandlerPlan
@@ -45,8 +47,9 @@ __all__ = (
     "_compile_handler_param_plans",
 )
 
+_WEBSOCKET_SEED_TYPES: frozenset[type[Any]] = frozenset({WebSocket, WebSocketConnectAuthorization})
 _FRAMEWORK_SEED_TYPES: frozenset[type[Any]] = frozenset(
-    {Request, Route, Vertebra, State, SecurityContext, Principal, AuthorizationSnapshot}
+    {Request, Route, Vertebra, State, SecurityContext, Principal, AuthorizationSnapshot, *_WEBSOCKET_SEED_TYPES}
 )
 _EMPTY_PARAM_MAP: MappingProxyType[str, Any] = MappingProxyType({})
 _EMPTY_VALIDATED_PARAMS: MappingProxyType[ParamKey, Any] = MappingProxyType({})
@@ -510,8 +513,14 @@ def _compile_handler_param_plans(
     handler_name: str,
     route_registry: DIRegistry | None,
     path_param_names: frozenset[str],
+    bound_route: Route | None,
 ) -> tuple[list[_ParamPlan], list[ParamDeclaration], list[DependencyKey], bool, bool, bool, bool]:
-    """Classify handler bindings into _ParamPlan entries, parameter declarations, and DI metadata."""
+    """Classify handler bindings into _ParamPlan entries, parameter declarations, and DI metadata.
+
+    Raises:
+        DIRegistrationError: A parameter cannot be planned, or names ``WebSocket`` or
+            ``WebSocketConnectAuthorization`` outside a ``WEBSOCKET`` route.
+    """
     param_plans: list[_ParamPlan] = []
     handler_param_decls: list[ParamDeclaration] = []
     handler_di_keys: list[DependencyKey] = []
@@ -598,6 +607,12 @@ def _compile_handler_param_plans(
 
         seed_type, allows_none = _match_seed_annotation(binding.annotation, route_registry)
         if seed_type is not None:
+            if seed_type in _WEBSOCKET_SEED_TYPES and (bound_route is None or bound_route.method != WEBSOCKET_METHOD):
+                msg = (
+                    f"Handler {handler_name!r} parameter {binding.name!r} uses {seed_type.__name__}, "
+                    "which is available only on WebSocket routes"
+                )
+                raise DIRegistrationError(msg)
             if seed_type is Request and (
                 route_registry is None
                 or Request not in route_registry.providers

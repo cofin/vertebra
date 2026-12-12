@@ -1,6 +1,6 @@
 # PyO3 Native Extension Stubs
 
-Low-level Rust classes and functions declared in PEP 561 `.pyi` stub files across Vertebra's compiled extension modules. Each extension is built with `gil_used = false` for free-threaded Python. Most applications use these through the higher-level [`vertebra`](../vertebra.md), [`vertebra.server`](../server/index.md), [`vertebra.db`](../db/index.md), and [`vertebra.storage`](../storage/index.md) APIs.
+Low-level Rust classes and functions declared in PEP 561 `.pyi` stub files across Vertebra's compiled extension modules. Each extension is built with `gil_used = false` for free-threaded Python. Most applications use these through the higher-level [`vertebra`](../vertebra/index.md), [`vertebra.server`](../server/index.md), [`vertebra.db`](../db/index.md), and [`vertebra.storage`](../storage/index.md) APIs.
 
 | Page | Contents |
 | --- | --- |

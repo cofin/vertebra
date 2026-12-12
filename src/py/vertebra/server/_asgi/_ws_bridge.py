@@ -12,6 +12,7 @@ import msgspec
 
 from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
 from vertebra.server._asgi._websocket import WebSocketHandshakeResult, run_asgi_websocket
+from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
 
 __all__ = (
     "CHUNK_FLAG_FINAL",
@@ -58,6 +59,7 @@ _OUT_DATA_HEADER_STRUCT = struct.Struct("<BBI")
 _OUT_CLOSE_HEADER_STRUCT = struct.Struct("<BHH")
 _U16_LE_STRUCT = struct.Struct("<H")
 _SENTINEL: dict[str, Any] = {"type": "__vertebra.ws.eof__"}
+_SESSION_OWNERS: dict[int, tuple["AsgiWebSocketRegistry", asyncio.AbstractEventLoop]] = {}
 
 
 class AsgiWebSocketTarget(msgspec.Struct, frozen=True):
@@ -95,11 +97,17 @@ class AsgiWebSocketRegistry:
     RSGI mounts register as `RsgiWebSocketApp` targets, which serve the RSGI WebSocket
     protocol through the same ASGI session. Paths whose longest covering mount cannot
     serve WebSockets (WSGI) are rejected with 404 instead of reaching a shorter mount.
+
+    A session belongs to the registry and event loop that handled its `OP_OPEN`. A free-threaded
+    embedded server runs one registry per Python worker thread, and those threads share one
+    request queue, so a later operation can reach a registry that does not own its connection.
+    That registry forwards the operation to the owner's event loop.
     """
 
     __slots__ = (
         "_max_message_bytes",
         "_mounted_targets",
+        "_websocket_router",
         "_root_target",
         "_sessions",
         "_submit_raw",
@@ -122,6 +130,7 @@ class AsgiWebSocketRegistry:
         max_message_bytes: int = _MAX_PENDING_CLIENT_BYTES,
         ws_security_config: WebSocketSecurityConfig | None = None,
         ws_route_name: str | None = None,
+        websocket_router: WebSocketRouter | None = None,
     ) -> None:
         """Initialize the registry with WebSocket targets and transport response callbacks.
 
@@ -136,7 +145,10 @@ class AsgiWebSocketRegistry:
             max_message_bytes: Largest reassembled client message.
             ws_security_config: Handshake security applied when a target sets none.
             ws_route_name: Route name passed to handshake security when a target sets none.
+            websocket_router: Native WebSocket routes, matched before any mount or the root
+                target; their handlers apply their own handshake security.
         """
+        self._websocket_router = websocket_router
         self._root_target = root_target
         normalized: list[tuple[str, AsgiWebSocketTarget | None]] = []
         for prefix, target in mounted_targets:
@@ -173,6 +185,8 @@ class AsgiWebSocketRegistry:
         payload = body[_OP_HEADER_STRUCT.size :]
         if op == OP_OPEN:
             await self._handle_open(req, conn_id, payload)
+        elif conn_id not in self._sessions and (owner := _SESSION_OWNERS.get(conn_id)) is not None:
+            await self._forward(owner, req)
         elif op in (OP_TEXT, OP_BINARY):
             await self._handle_frame(req.request_id, conn_id, op, payload)
         elif op == OP_CLOSE:
@@ -185,6 +199,7 @@ class AsgiWebSocketRegistry:
         sessions = list(self._sessions.values())
         self._sessions.clear()
         for session in sessions:
+            _SESSION_OWNERS.pop(session.conn_id, None)
             session.closed = True
             self._enqueue_disconnect_nowait(session, code, reason)
         tasks = [task for task in self._tasks if not task.done()]
@@ -196,9 +211,37 @@ class AsgiWebSocketRegistry:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
+    async def _forward(
+        self, owner: tuple["AsgiWebSocketRegistry", asyncio.AbstractEventLoop], req: AsgiWebSocketRequest
+    ) -> None:
+        """Run one operation on the registry and event loop that own its connection."""
+        registry, loop = owner
+        operation = registry.handle(req)
+        try:
+            future = asyncio.run_coroutine_threadsafe(operation, loop)
+        except RuntimeError:
+            operation.close()
+            self._submit_raw(req.request_id, 410, b"")
+            return
+        await asyncio.wrap_future(future)
+
+    def _drop_session(self, conn_id: int) -> "_ActiveSession | None":
+        """Remove a session from this registry and from the process-wide owner map."""
+        session = self._sessions.pop(conn_id, None)
+        if session is not None:
+            _SESSION_OWNERS.pop(conn_id, None)
+        return session
+
     def _resolve_target(self, raw_path: bytes) -> tuple[AsgiWebSocketTarget, str, bytes, str] | None:
-        """Match the longest mount prefix on a segment boundary or fall back to root."""
+        """Match a native route first, then the longest mount prefix on a segment boundary, then root."""
         raw_str = raw_path.decode("latin-1")
+        if self._websocket_router is not None:
+            matched = self._websocket_router.match(unquote(raw_str or "/"))
+            if matched is not None:
+                prefix = matched.entry.root_path
+                stripped_raw = (raw_str[len(prefix) :] if prefix and raw_str.startswith(prefix) else raw_str) or "/"
+                route_target = AsgiWebSocketTarget(app=WebSocketRouteApp(matched), root_path=prefix)
+                return route_target, matched.path, stripped_raw.encode("latin-1"), prefix
         for prefix, target in self._mounted_targets:
             if raw_str == prefix or raw_str.startswith(prefix + "/"):
                 if target is None:
@@ -227,9 +270,12 @@ class AsgiWebSocketRegistry:
             self._submit_rejection(req.request_id, 404, [], b"Not Found")
             return
         target, decoded_path, scoped_raw_path, root_path = resolved
-        security_config = (
-            target.ws_security_config if target.ws_security_config is not None else self._ws_security_config
-        )
+        if isinstance(target.app, WebSocketRouteApp):
+            security_config = None
+        else:
+            security_config = (
+                target.ws_security_config if target.ws_security_config is not None else self._ws_security_config
+            )
         authorization = None
         if security_config is not None:
             route_name = target.ws_route_name or self._ws_route_name or decoded_path
@@ -275,6 +321,7 @@ class AsgiWebSocketRegistry:
         handshake_future: asyncio.Future[WebSocketHandshakeResult] = loop.create_future()
         session = _ActiveSession(conn_id, req.request_id, incoming, outgoing)
         self._sessions[conn_id] = session
+        _SESSION_OWNERS[conn_id] = (self, loop)
 
         app_task = loop.create_task(
             self._drive_app(target.app, scope, incoming, outgoing, handshake_future),
@@ -286,7 +333,7 @@ class AsgiWebSocketRegistry:
         try:
             decision = await handshake_future
         except asyncio.CancelledError:
-            self._sessions.pop(conn_id, None)
+            self._drop_session(conn_id)
             app_task.cancel()
             with suppress(Exception, asyncio.CancelledError):
                 await app_task
@@ -294,7 +341,7 @@ class AsgiWebSocketRegistry:
             return
 
         if not decision.accepted:
-            self._sessions.pop(conn_id, None)
+            self._drop_session(conn_id)
             self._submit_rejection(req.request_id, decision.status, decision.headers, decision.body)
             return
 
@@ -310,13 +357,13 @@ class AsgiWebSocketRegistry:
                 b"",
             )
         except ConnectionResetError:
-            self._sessions.pop(conn_id, None)
+            self._drop_session(conn_id)
             session.closed = True
             self._enqueue_disconnect_nowait(session, 1006, "")
             return
         except Exception:
             logger.exception("Failed to submit WebSocket accept stream header for conn_id=%d", conn_id)
-            self._sessions.pop(conn_id, None)
+            self._drop_session(conn_id)
             session.closed = True
             self._enqueue_disconnect_nowait(session, 1011, "Internal error")
             return
@@ -405,10 +452,13 @@ class AsgiWebSocketRegistry:
             sent_final = True
             raise
         finally:
-            self._sessions.pop(session.conn_id, None)
+            self._drop_session(session.conn_id)
             if not sent_final:
-                with suppress(ConnectionResetError, RuntimeError):
-                    self._submit_stream(session.open_request_id, 0, FLAG_FINAL, None, b"")
+                try:
+                    with suppress(ConnectionResetError, RuntimeError):
+                        self._submit_stream(session.open_request_id, 0, FLAG_STREAMING | FLAG_FINAL, None, b"")
+                except Exception:
+                    logger.exception("Failed to submit WebSocket end-of-stream frame for conn_id=%d", session.conn_id)
 
     def _emit_security_close(self, request_id: int, code: int, reason: str) -> None:
         """Close a rejected WebSocket handshake stream immediately with the configured close code."""
@@ -511,7 +561,7 @@ class AsgiWebSocketRegistry:
             (code,) = _U16_LE_STRUCT.unpack_from(payload, 0)
             if len(payload) > _U16_LE_STRUCT.size:
                 reason = payload[_U16_LE_STRUCT.size :].decode("utf-8", errors="replace")
-        session = self._sessions.pop(conn_id, None)
+        session = self._drop_session(conn_id)
         if session is not None and not session.closed:
             session.closed = True
             self._enqueue_disconnect_nowait(session, code, reason)

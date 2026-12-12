@@ -407,6 +407,196 @@ app = Vertebra(route_handlers=[procedures])
 
 In tests or internal services, call registered procedures directly with `await app.call_procedure("archive_order", {"order_id": 42})`.
 
+## WebSocket routes
+
+Register an async handler with `@app.websocket(path)`, or with the module-level
+`websocket(path)` decorator on a `Router` or `Controller`. A handler that
+declares a `WebSocket` parameter receives the connection. Accept it, exchange
+messages, and return; returning after `accept()` closes with code `1000`.
+
+```python
+import msgspec
+
+from vertebra import Provider, TypeDependency, Vertebra, WebSocket
+from vertebra.testing import SyncTestClient
+
+
+class ChatMessage(msgspec.Struct):
+    text: str
+
+
+class Rooms:
+    def label(self, room_id: int) -> str:
+        return f"room-{room_id}"
+
+
+app = Vertebra(dependencies={Rooms: Provider(Rooms, scope="app")})
+
+
+@app.websocket(
+    "/rooms/{room_id:int}", subprotocols=("chat.v1",), receives=ChatMessage
+)
+async def room(
+    socket: WebSocket, room_id: int, rooms: TypeDependency[Rooms]
+) -> None:
+    await socket.accept()
+    async for message in socket.iter_json():
+        await socket.send_json(
+            {"room": rooms.label(room_id), "echo": message["text"]}
+        )
+
+
+with SyncTestClient(app) as client:
+    with client.websocket_connect("/rooms/7", subprotocols=("chat.v1",)) as ws:
+        assert ws.accepted_subprotocol == "chat.v1"
+        ws.send_json({"text": "hi"})
+        assert ws.receive_json() == {"room": "room-7", "echo": "hi"}
+```
+
+The decorator takes the HTTP route keywords (`name`, `include_in_schema`,
+`dependencies`, `guards`, `tags`, `opt`, `parameters`, `type_encoders`, `auth`)
+plus:
+
+| Keyword | Effect |
+| --- | --- |
+| `subprotocols` | Subprotocols the route supports, in preference order; `accept()` picks the first one the client offers |
+| `allowed_origins` | Exact `Origin` values the route accepts instead of the same-origin check |
+| `ws_security` | A `WebSocketSecurityConfig` that requires a single-use connect token |
+| `receives` / `sends` | Message types for TypeScript route maps and AsyncAPI channels |
+
+`WebSocket` exposes the handshake (`path`, `path_params`, `query_params`,
+`headers`, `cookies`, `client`, `subprotocols`, `scope`, `request`) and the
+connection (`accept`, `receive_text`, `receive_bytes`, `receive_json`,
+`iter_text`, `iter_bytes`, `iter_json`, `send_text`, `send_bytes`, `send_json`,
+`close`, `connection_state`, `accepted_subprotocol`). `receive_*` raises
+`WebSocketDisconnect` with the client's close code when the client leaves, and
+the `iter_*` helpers stop. A text frame where `receive_bytes` expects bytes, or
+the reverse, closes with `1003`; invalid JSON in `receive_json` closes with
+`1007`.
+
+**Dependencies, guards, and security policies.** Handlers take `socket: WebSocket` and `auth: WebSocketConnectAuthorization |
+None` by plain annotation. A provider reaches them with
+`TypeDependency[WebSocket]`; a provider that declares a bare `WebSocket`
+parameter fails with `MissingProviderError`. Either type on an HTTP route fails
+when the worker starts or the test client opens. Generator dependencies stay
+open for the whole connection and close after the handler returns.
+
+Guards, including application and router guards, run before the handler.
+`SecurityPlugin` authentication policies apply to the handshake as they do to
+HTTP requests. Route-level `exception_handlers` and HTTP middleware do not
+apply to WebSocket routes.
+
+| Situation | Client supports HTTP denial | Client does not |
+| --- | --- | --- |
+| Guard or handler raises `HTTPException` before `accept()` | That HTTP status and headers | `4401` for 401, `4403` for 403, `1008` for other 4xx, `1011` for 5xx |
+| Handler returns without accepting | HTTP 403 | close `1000` |
+| Handler raises `WebSocketException(code)` before `accept()` | HTTP 403 | close `code` |
+| Handler raises another exception before `accept()` | HTTP 500 | close `1011` |
+| `WebSocketException(code, reason)` after `accept()` | close `code` with `reason` | same |
+| `HTTPException` after `accept()` | close `1008` (4xx) or `1011` (5xx) | same |
+| Another exception after `accept()` | close `1011` | same |
+| Server shutdown | `receive_*` raises `WebSocketDisconnect(1001)` | same |
+
+HTTP denials carry `cache-control: no-store`.
+
+**Origin checks.** The route options select the origin rule:
+
+| Route options | Rule |
+| --- | --- |
+| `ws_security` set | The connect-token check enforces its own `allowed_origins` and requires `Origin` |
+| `allowed_origins` set | A present `Origin` must equal one entry exactly; a missing `Origin` passes |
+| Neither | A present `Origin` must match the request host and port; a missing `Origin` passes |
+| Any | Two or more `Origin` headers fail |
+
+The same-origin check compares host and port, never the raw scheme. Default
+ports (`80` for `http`/`ws`, `443` for `https`/`wss`) drop out on both sides,
+and hosts compare case-insensitively. The check uses the `Host` header and
+scheme after `proxy_headers_config` has been applied: for a peer in
+`trusted_hosts`, the server takes `x-forwarded-host` and `x-forwarded-proto`
+from the hop that `x-forwarded-for` resolves to, the same way it does for
+HTTP requests, and the test clients do the same. When the public origin
+differs from what your proxy forwards, set `allowed_origins`. A rejected origin
+gets HTTP 403, or close `4403` without HTTP denial support.
+
+**Connect tokens.** With `ws_security`, the handshake must present a single-use connect token,
+either as the `connect_token` query parameter or as a `wsct.<id>.<secret>`
+subprotocol. A token sent as a subprotocol needs a route subprotocol that the
+client also offers. Every `ws_security` failure, a rejected origin included,
+accepts the upgrade and then closes with the configured `close_codes`
+(`4401` unauthenticated, `4403` unauthorized, `1013` verification
+unavailable), because browsers cannot read HTTP denials.
+
+A token binds to the route's full path, mount prefix included, so issue it with
+that path as `route_name`. Two `ws_security` routes cannot share a full path.
+The consumed token's claims become a `Principal` built like `Principal.from_jwt`,
+so `requires_role` and other guards read its roles, scopes, and capabilities,
+and its restrictions narrow `effective_authorization`. With a `SecurityPlugin`,
+the token principal passes through `identity_resolver` and
+`authorization_resolver`, or `security_context_provider`, before the handler
+runs; a rejection closes with `close_codes.unauthorized`. Without a plugin, the
+token claims are the identity.
+
+```python
+import asyncio
+
+from vertebra import Vertebra, WebSocket
+from vertebra.framework.security import (
+    MemoryWebSocketConnectTokenStore,
+    Principal,
+    WebSocketConnectTokenIssuer,
+    WebSocketSecurityConfig,
+    requires_role,
+)
+from vertebra.testing import SyncTestClient
+
+ORIGIN = "https://app.example.com"
+ws_security = WebSocketSecurityConfig(
+    allowed_origins=(ORIGIN,),
+    connect_token_store=MemoryWebSocketConnectTokenStore(),
+)
+issuer = WebSocketConnectTokenIssuer(ws_security)
+app = Vertebra()
+
+
+@app.websocket("/feed", ws_security=ws_security, guards=[requires_role("member")])
+async def feed(socket: WebSocket, principal: Principal) -> None:
+    await socket.accept()
+    await socket.send_text(f"hello {principal.subject}")
+
+
+issued = asyncio.run(
+    issuer.issue(
+        "/feed", subject_id="user-1", origin=ORIGIN, claims={"roles": ["member"]}
+    )
+)
+
+with SyncTestClient(app) as client:
+    with client.websocket_connect(
+        "/feed", params={"connect_token": issued.token}, headers={"origin": ORIGIN}
+    ) as ws:
+        assert ws.receive_text() == "hello user-1"
+```
+
+**Precedence and served paths.** Native WebSocket routes, including routes on `Vertebra` apps mounted under a
+prefix, match before ASGI, RSGI, and WSGI mounts, so a native route at
+`/live/ws` serves upgrades even when an ASGI app is mounted at `/live`. A direct
+`Route(method="WEBSOCKET")` is served the same way when its async handler
+declares Vertebra's `WebSocket`. Other `WEBSOCKET` routes, such as sync
+message-shaped handlers, stay declarations for TypeScript route maps and
+AsyncAPI.
+
+WebSocket routes are listed in `app.websocket_routes`, not `app.routes`, so the
+welcome page and HTTP routing ignore them and an HTTP request to their path gets
+404. Upgrades under LiveState prefixes the ingress serves and under the reserved
+`/__vertebra/ws/` prefix never reach Python, and a WebSocket route there fails
+at registration or startup. Native WebSocket routes need the native server;
+`VERTEBRA_NATIVE=0` does not serve them.
+
+The server waits 10 seconds for the handshake, queues at most 64 messages in
+each direction per connection, waits up to 30 seconds for the handler to take
+each inbound message, and enforces its WebSocket message size limit (64 MiB by
+default).
+
 ## Application setup
 
 Pass plugins to `Vertebra(plugins=[...])` to attach OpenAPI documentation,

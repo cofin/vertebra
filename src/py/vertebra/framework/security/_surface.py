@@ -16,6 +16,7 @@ __all__ = (
     "_forwarded_hop",
     "_matches_excluded_path",
     "_normalize_exclude_patterns",
+    "_parse_cookies",
 )
 
 
@@ -179,18 +180,39 @@ def _forwarded_hop(field_lines: list[str], trusted_hops: int) -> str | None:
     return hops[-trusted_hops] if len(hops) >= trusted_hops else None
 
 
-def _find_cookie(cookie_lines: list[str], name: str) -> str | None:
-    """Return the first value stored under name in ``Cookie`` field lines, or None when no pair matches.
+def _parse_cookies(cookie_lines: list[str]) -> dict[str, str]:
+    """Parse every ``Cookie`` field line into a name-to-value map.
 
-    Pairs without ``=`` are skipped, so a malformed header yields no value
-    instead of an error.
+    HTTP/2 and HTTP/3 clients may split cookies across several field lines, so all lines
+    are read as one ``;``-separated list. The first pair for a name wins, one pair of
+    surrounding double quotes is removed, and pairs without ``=`` are skipped.
     """
-    for line in cookie_lines:
-        for pair in line.split(";"):
-            key, separator, value = pair.partition("=")
-            if separator and key.strip() == name:
+    cookies: dict[str, str] = {}
+    if not cookie_lines:
+        return cookies
+    for pair in ";".join(cookie_lines).split(";"):
+        key, separator, value = pair.partition("=")
+        if separator:
+            key = key.strip()
+            if key not in cookies:
                 value = value.strip()
-                if len(value) >= 2 and value[0] == value[-1] == '"':
-                    return value[1:-1]
-                return value
+                if '"' in value and len(value) >= 2 and value[0] == value[-1] == '"':
+                    value = value[1:-1]
+                cookies[key] = value
+    return cookies
+
+
+def _find_cookie(cookie_lines: list[str], name: str) -> str | None:
+    """Return ``_parse_cookies(cookie_lines).get(name)`` without building the map.
+
+    Security hooks look up one cookie per request, so this stops at the first matching pair
+    and applies the same splitting, first-wins, and unquoting rules as ``_parse_cookies``.
+    """
+    for pair in ";".join(cookie_lines).split(";"):
+        key, separator, value = pair.partition("=")
+        if separator and key.strip() == name:
+            value = value.strip()
+            if '"' in value and len(value) >= 2 and value[0] == value[-1] == '"':
+                return value[1:-1]
+            return value
     return None

@@ -3,10 +3,21 @@
 import asyncio
 import json
 import struct
+import threading
 from typing import Any
 
 import pytest
 
+from vertebra._vertebra import (
+    STREAM_FLAG_FINAL,
+    STREAM_FLAG_STREAMING,
+    _set_stream_sink,
+    init_transport,
+    submit_stream_frame,
+)
+from vertebra.framework._app import Vertebra
+from vertebra.framework._exceptions import WebSocketDisconnect as RouteWebSocketDisconnect
+from vertebra.framework._websocket import WebSocket
 from vertebra.server._asgi._websocket import (
     WebSocketDisconnect,
     WebSocketHandshakeResult,
@@ -28,6 +39,7 @@ from vertebra.server._asgi._ws_bridge import (
     AsgiWebSocketTarget,
 )
 from vertebra.server._rsgi import RsgiWebSocketApp
+from vertebra.server._websocket_routes import WebSocketRouter
 
 
 def test_websocket_disconnect_exception_attributes() -> None:
@@ -538,3 +550,243 @@ async def test_ws_bridge_blocked_prefix_denies_instead_of_falling_through(path: 
     else:
         assert rejections == []
         assert stream_statuses[0] == 101
+
+
+class _BridgeRecorder:
+    def __init__(self) -> None:
+        self.rejections: list[tuple[int, int]] = []
+        self.replies: list[tuple[int, int]] = []
+        self.statuses: list[int] = []
+        self.frames: list[bytes] = []
+
+    def registry(self, app: Vertebra, **kwargs: Any) -> AsgiWebSocketRegistry:
+        return AsgiWebSocketRegistry(
+            websocket_router=WebSocketRouter.from_app(app),
+            submit_raw=lambda req_id, status, _body: self.replies.append((req_id, status)),
+            submit_rejection=lambda req_id, status, _hdrs, _body: self.rejections.append((req_id, status)),
+            submit_stream=self._stream,
+            **kwargs,
+        )
+
+    def _stream(self, _req_id: int, status: int, _flags: int, _hdrs: Any, body: bytes) -> None:
+        self.statuses.append(status)
+        if status != 101 or body:
+            self.frames.append(bytes(body))
+
+    def records(self) -> list[tuple[int, bytes | tuple[int, str]]]:
+        return _decode_out_stream(self.frames)
+
+
+async def _open(registry: AsgiWebSocketRegistry, request_id: int, path: bytes) -> None:
+    await registry.handle(_ws_request(request_id, path, _pack_open(request_id, path)))
+
+
+async def _settle(condition: Any) -> None:
+    for _ in range(200):
+        if condition():
+            return
+        await asyncio.sleep(0.005)
+
+
+def _native_app(seen: list[Any]) -> Vertebra:
+    app = Vertebra()
+
+    @app.websocket("/ws")
+    async def native(socket: WebSocket) -> None:
+        await socket.accept()
+        seen.append(("native", socket.path))
+        await socket.send_text("native")
+
+    return app
+
+
+async def _mount_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    await receive()
+    await send({"type": "websocket.accept"})
+    await send({"type": "websocket.send", "text": f"mount:{scope['root_path']}{scope['path']}"})
+    await send({"type": "websocket.close", "code": 1000})
+
+
+@pytest.mark.anyio
+async def test_native_route_beats_covering_asgi_mount() -> None:
+    """Verify a native route is served ahead of an ASGI target covering the same path."""
+    seen: list[Any] = []
+    recorder = _BridgeRecorder()
+    registry = recorder.registry(_native_app(seen), root_target=AsgiWebSocketTarget(app=_mount_app))
+
+    await _open(registry, 1, b"/ws")
+    await _settle(lambda: (OUT_CLOSE, (1000, "")) in recorder.records())
+
+    assert seen == [("native", "/ws")]
+    assert recorder.records() == [(OUT_TEXT, b"native"), (OUT_CLOSE, (1000, ""))]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("path", "expected"), [(b"/legacy/ws", 101), (b"/legacy/other", 404)])
+async def test_native_route_under_wsgi_prefix_is_served(path: bytes, expected: int) -> None:
+    """Verify a native route under a blocked WSGI prefix is served while its siblings are denied."""
+    app = Vertebra()
+
+    @app.websocket("/legacy/ws")
+    async def legacy(socket: WebSocket) -> None:
+        await socket.accept()
+
+    recorder = _BridgeRecorder()
+    registry = recorder.registry(app, blocked_prefixes=["/legacy"])
+
+    await _open(registry, 1, path)
+    await registry.close_all()
+
+    if expected == 404:
+        assert recorder.rejections == [(1, 404)]
+    else:
+        assert recorder.statuses[0] == 101
+
+
+@pytest.mark.anyio
+async def test_unmatched_path_falls_back_to_mounts() -> None:
+    """Verify a path no native route matches reaches the mount target."""
+    recorder = _BridgeRecorder()
+    registry = recorder.registry(
+        _native_app([]),
+        mounted_targets=[("/chat", AsgiWebSocketTarget(app=_mount_app, root_path="/chat"))],
+    )
+
+    await _open(registry, 1, b"/chat/room")
+    await _settle(lambda: (OUT_CLOSE, (1000, "")) in recorder.records())
+
+    assert recorder.records() == [(OUT_TEXT, b"mount:/chat/room"), (OUT_CLOSE, (1000, ""))]
+
+
+@pytest.mark.anyio
+async def test_native_handler_exception_after_accept_closes_1011() -> None:
+    """Verify an error raised after accept closes the connection with 1011."""
+    app = Vertebra()
+
+    @app.websocket("/boom")
+    async def boom(socket: WebSocket) -> None:
+        await socket.accept()
+        msg = "handler failed"
+        raise RuntimeError(msg)
+
+    recorder = _BridgeRecorder()
+    registry = recorder.registry(app)
+
+    await _open(registry, 1, b"/boom")
+    await _settle(lambda: bool(recorder.records()))
+
+    assert recorder.statuses[0] == 101
+    assert [record for record in recorder.records() if record[0] == OUT_CLOSE] == [(OUT_CLOSE, (1011, ""))]
+
+
+@pytest.mark.anyio
+async def test_close_all_drains_native_session() -> None:
+    """Verify shutdown delivers a 1001 disconnect to a waiting native handler."""
+    codes: list[int] = []
+    app = Vertebra()
+
+    @app.websocket("/wait")
+    async def wait(socket: WebSocket) -> None:
+        await socket.accept()
+        try:
+            await socket.receive_text()
+        except RouteWebSocketDisconnect as exc:
+            codes.append(exc.code)
+
+    recorder = _BridgeRecorder()
+    registry = recorder.registry(app)
+
+    await _open(registry, 1, b"/wait")
+    assert registry.active_count == 1
+    await registry.close_all()
+
+    assert codes == [1001]
+    assert registry.active_count == 0
+
+
+async def _echo_until_disconnect(_scope: dict[str, Any], receive: Any, send: Any) -> None:
+    await receive()
+    await send({"type": "websocket.accept"})
+    while (await receive())["type"] != "websocket.disconnect":
+        pass
+
+
+async def _accept_and_close(_scope: dict[str, Any], receive: Any, send: Any) -> None:
+    await receive()
+    await send({"type": "websocket.accept"})
+    await send({"type": "websocket.close", "code": 4000, "reason": "done"})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("app", "client_closes", "expected_records"),
+    [
+        (_echo_until_disconnect, True, []),
+        (_accept_and_close, False, [(OUT_CLOSE, (4000, "done"))]),
+    ],
+)
+async def test_session_end_submits_final_streaming_frame_through_native_transport(
+    app: Any, client_closes: bool, expected_records: list[Any]
+) -> None:
+    """Verify every session end reaches the native stream transport as a final streaming frame."""
+    init_transport()
+    delivered: list[tuple[int, int, bytes]] = []
+
+    def sink(req_id: int, _status: int, flags: int, _headers: Any, body: bytes) -> bool:
+        delivered.append((req_id, flags, bytes(body)))
+        return True
+
+    _set_stream_sink(sink)
+    try:
+        registry = AsgiWebSocketRegistry(
+            root_target=AsgiWebSocketTarget(app=app),
+            submit_raw=lambda _req_id, _status, _body: None,
+            submit_rejection=lambda _req_id, _status, _hdrs, _body: None,
+            submit_stream=submit_stream_frame,
+        )
+        await _open(registry, 7, b"/ws")
+        if client_closes:
+            await registry.handle(_ws_request(8, b"/ws", struct.pack("<BQH", OP_CLOSE, 7, 1000)))
+        await _settle(lambda: any(flags & STREAM_FLAG_FINAL for _, flags, _ in delivered))
+        await registry.close_all()
+    finally:
+        _set_stream_sink(None)
+
+    assert {req_id for req_id, _, _ in delivered} == {7}
+    assert all(flags & STREAM_FLAG_STREAMING for _, flags, _ in delivered)
+    assert [bool(flags & STREAM_FLAG_FINAL) for _, flags, _ in delivered][-1:] == [True]
+    assert _decode_out_stream([body for _, _, body in delivered[1:]]) == expected_records
+    assert registry.active_count == 0
+
+
+@pytest.mark.anyio
+async def test_frame_polled_by_another_registry_reaches_the_session_owner() -> None:
+    """Verify a frame received by a registry that did not open the session is served on the owner's loop."""
+    app = Vertebra()
+
+    @app.websocket("/ws")
+    async def echo(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.send_text(f"echo:{await socket.receive_text()}")
+        await socket.close()
+
+    owner_recorder = _BridgeRecorder()
+    owner = owner_recorder.registry(app)
+    receiver_recorder = _BridgeRecorder()
+    receiver = receiver_recorder.registry(app)
+    owner_loop = asyncio.new_event_loop()
+    owner_thread = threading.Thread(target=owner_loop.run_forever, daemon=True)
+    owner_thread.start()
+    try:
+        asyncio.run_coroutine_threadsafe(_open(owner, 1, b"/ws"), owner_loop).result(timeout=5.0)
+        await receiver.handle(_ws_request(2, b"/ws", struct.pack("<BQB", OP_TEXT, 1, CHUNK_FLAG_FINAL) + b"hi"))
+        await _settle(lambda: (OUT_CLOSE, (1000, "")) in owner_recorder.records())
+    finally:
+        asyncio.run_coroutine_threadsafe(owner.close_all(), owner_loop).result(timeout=5.0)
+        owner_loop.call_soon_threadsafe(owner_loop.stop)
+        owner_thread.join(timeout=5.0)
+        owner_loop.close()
+
+    assert owner_recorder.records() == [(OUT_TEXT, b"echo:hi"), (OUT_CLOSE, (1000, ""))]
+    assert owner_recorder.replies == [(2, 204)]
+    assert receiver_recorder.replies == []
