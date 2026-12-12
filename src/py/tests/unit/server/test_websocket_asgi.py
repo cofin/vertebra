@@ -3,6 +3,7 @@
 import asyncio
 import json
 import struct
+import threading
 from typing import Any
 
 import pytest
@@ -554,13 +555,14 @@ async def test_ws_bridge_blocked_prefix_denies_instead_of_falling_through(path: 
 class _BridgeRecorder:
     def __init__(self) -> None:
         self.rejections: list[tuple[int, int]] = []
+        self.replies: list[tuple[int, int]] = []
         self.statuses: list[int] = []
         self.frames: list[bytes] = []
 
     def registry(self, app: Vertebra, **kwargs: Any) -> AsgiWebSocketRegistry:
         return AsgiWebSocketRegistry(
             websocket_router=WebSocketRouter.from_app(app),
-            submit_raw=lambda _req_id, _status, _body: None,
+            submit_raw=lambda req_id, status, _body: self.replies.append((req_id, status)),
             submit_rejection=lambda req_id, status, _hdrs, _body: self.rejections.append((req_id, status)),
             submit_stream=self._stream,
             **kwargs,
@@ -755,3 +757,36 @@ async def test_session_end_submits_final_streaming_frame_through_native_transpor
     assert [bool(flags & STREAM_FLAG_FINAL) for _, flags, _ in delivered][-1:] == [True]
     assert _decode_out_stream([body for _, _, body in delivered[1:]]) == expected_records
     assert registry.active_count == 0
+
+
+@pytest.mark.anyio
+async def test_frame_polled_by_another_registry_reaches_the_session_owner() -> None:
+    """Verify a frame received by a registry that did not open the session is served on the owner's loop."""
+    app = Vertebra()
+
+    @app.websocket("/ws")
+    async def echo(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.send_text(f"echo:{await socket.receive_text()}")
+        await socket.close()
+
+    owner_recorder = _BridgeRecorder()
+    owner = owner_recorder.registry(app)
+    receiver_recorder = _BridgeRecorder()
+    receiver = receiver_recorder.registry(app)
+    owner_loop = asyncio.new_event_loop()
+    owner_thread = threading.Thread(target=owner_loop.run_forever, daemon=True)
+    owner_thread.start()
+    try:
+        asyncio.run_coroutine_threadsafe(_open(owner, 1, b"/ws"), owner_loop).result(timeout=5.0)
+        await receiver.handle(_ws_request(2, b"/ws", struct.pack("<BQB", OP_TEXT, 1, CHUNK_FLAG_FINAL) + b"hi"))
+        await _settle(lambda: (OUT_CLOSE, (1000, "")) in owner_recorder.records())
+    finally:
+        asyncio.run_coroutine_threadsafe(owner.close_all(), owner_loop).result(timeout=5.0)
+        owner_loop.call_soon_threadsafe(owner_loop.stop)
+        owner_thread.join(timeout=5.0)
+        owner_loop.close()
+
+    assert owner_recorder.records() == [(OUT_TEXT, b"echo:hi"), (OUT_CLOSE, (1000, ""))]
+    assert owner_recorder.replies == [(2, 204)]
+    assert receiver_recorder.replies == []
