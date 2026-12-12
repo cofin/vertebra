@@ -62,9 +62,26 @@ Static SPA exports (`vtb js build --target static`) generate `index.html` using:
 - `title`: document `<title>` in the generated shell (default `"Vertebra"`).
 - `root_id` (or `root-id`): mount container element ID (`<div id="...">`, default `"app"`).
 - `html_template` (or `html-template`): optional relative path to a custom HTML
-  shell containing a closing `</head>` tag. Vertebra injects `vertebra-config.js`,
-  bundled entry stylesheet and script tags, and the development HMR script
-  immediately before `</head>`.
+  shell containing a closing `</head>` tag outside HTML comments. Vertebra injects
+  `vertebra-config.js`, bundled entry stylesheet and script tags, and the
+  development HMR script immediately before `</head>`.
+
+A template keeps its own `<title>` and mount element; `title` and `root_id` apply
+only to the generated default shell.
+
+A Vite-style `index.html` works as `html_template` unchanged. The template script
+that loads the configured entry source, such as
+`<script type="module" src="/src/main.tsx"></script>`, is dropped and replaced by
+the hashed bundle tags. A `src` that starts with `/` resolves from
+`frontend_root`, and any other relative `src` resolves from the template's
+directory. Only a quoted `src` attribute (`src="..."` or `src='...'`) is
+recognized. Scripts that load other files or URLs stay as written.
+
+A template stored under `public/` is used as the shell and is not copied as a
+static file. A Create React App `public/index.html` works once `%PUBLIC_URL%` is
+replaced and `public/manifest.json` is renamed, for example to
+`manifest.webmanifest` with an updated `<link rel="manifest">`, because the build
+writes its own `manifest.json`.
 
 ### Multi-entry builds, JS toolchain & package managers
 

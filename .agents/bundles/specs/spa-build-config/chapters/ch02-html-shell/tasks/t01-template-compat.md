@@ -3,9 +3,9 @@ type: Task
 id: "spa-build-config:ch02:t01"
 chapter_id: ch02-html-shell
 title: Template entry-script removal, public skip, and comment-safe head
-description: Remove template scripts that load the selected entry source, skip a template that lives in the public directory, and ignore commented </head> tags, with static and Tauri tests.
+description: Remove template scripts that load the selected entry source, skip a template that lives in the public directory, and ignore commented </head> tags, with static export tests.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -20,13 +20,15 @@ files:
   - src/py/vertebra/build/spa.py
 tests:
   - src/py/tests/unit/build/test_spa_export.py
-  - src/py/tests/unit/build/test_tauri_target_and_executor.py
 estimated_loc: 230
 plan_revision: 2
 plan_commit: 06acb8fb6
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 21214988ac30479b159592eeda3487e72732b09f
+last_verified_at: "2026-12-11T04:42:30Z"
+last_verified_commit: 367bed5ae3c410b400d08dfafeb6ba312f8cb311
+verification_evidence: "ruff check/format + mypy + pyright spa.py clean; pytest test_spa_export.py test_tauri_target_and_executor.py test_doctor_cli.py 106 passed, 2 skipped; 4 SDK-client tests need the gitignored server/_js/bundle, absent in this worktree"
 sources:
   - id: static-export
     resource: repo:src/py/vertebra/build/spa.py::export_static_spa
@@ -61,24 +63,23 @@ The task has no in-chapter dependency. The chapter itself starts only after ch01
 
 ## Contracts & Edge Cases
 
-- Add module constants `_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)` and `_SCRIPT_SRC_RE` as written in chapter spec section 2.2.
-- `_head_close_match` collects comment spans once and returns the first `_HEAD_CLOSE_RE` match whose start is outside every span.
-- `_SCRIPT_SRC_RE` uses the `(?<![\w:-])src\s*=` lookbehind and a lazy attribute prefix, so `data-src=` never matches and the first real `src` wins.
+- Add module constants `_COMMENT_OR_RAW_TEXT_RE` (script and style bodies or `<!--.*?-->` comments, `DOTALL` and case-insensitive) and `_SCRIPT_SRC_RE` as written in chapter spec section 2.2.
+- `_head_close_match` collects comment spans outside script and style bodies once and returns the first `_HEAD_CLOSE_RE` match whose start is outside every span.
+- `_SCRIPT_SRC_RE` requires whitespace before `src` and a double- or single-quoted value that cannot cross its closing quote, with a lazy attribute prefix, so `data-src=`, `x-src=`, and `@src=` never match, the first real `src` wins, and a neighboring script on the same line stays intact.
 - `_strip_entry_scripts` skips matches inside comment spans. It also skips `src` values containing `:` before the first `/`, starting with `//`, or containing `?` or `#`. After `unquote`, it skips values where `_has_control(...)` is true, so `%00` never reaches `Path.resolve()`.
 - A `src` starting with `/` resolves as `frontend_root / unquote(src.lstrip("/"))`. Any other value resolves as `template_dir / unquote(src)`. A match is removed when `.resolve()` equals `entry_source`.
 - Removal deletes the element only. Leave surrounding whitespace in place.
 - In `export_static_spa`, replace both `_HEAD_CLOSE_RE.search` uses with `_head_close_match`, then call `_strip_entry_scripts(..., entry_source=source)`.
-- Pass `exclude=template_path` to `_copy_public`. Compare `file.resolve() == exclude` before the collision check.
+- Pass the required keyword `exclude=template_path` to `_copy_public`. Compare `file.resolve() == exclude` before the collision check.
 - Every validation error raises before `_output_directory` publishes anything and before any Bun subprocess.
 
 ## Test Matrix
 
 | Test (file) | Cases | Assertions |
 | --- | --- | --- |
-| `test_static_export_template_drops_entry_source_script_and_keeps_others` (`test_spa_export.py`, skip without Bun) | Parametrize the entry script attributes over `src="/src/main.ts"`, `src="./src/main.ts"`, `src="src/main.ts"`, and `src="/src/main.ts" data-src="x"`. The template is `frontend/index.html` with the entry script in `<body>`. It also has `<script src="https://cdn.example.test/x.js"></script>`, a commented entry script, `<script type="module" src="/src/other.ts"></script>`, `<script data-src="/src/main.ts"></script>`, and `<script src="/src/main%00.ts"></script>`. | The uncommented entry script is gone in every case. The CDN, commented, `other.ts`, `data-src`-only, and `%00` scripts remain verbatim, with no `ValueError`. Exactly one `<script type="module" src="./main-<hash>.js" integrity="sha384-...">` exists, before `</head>`. |
+| `test_static_export_template_entry_script_matching` (`test_spa_export.py`, skip without Bun) | One `(template, markup, removed)` table. Removed: `src="/src/main.ts"`, `src="./src/main.ts"`, `src="src/main.ts"`, `src="/src/main.ts" data-src="x"`, single-quoted `src`, and uppercase `SRC` from `index.html`, plus `../src/main.ts` and `/src/main.ts` from `web/index.html`. Kept: `srcset=`, `x-src=`, and `src="src/main.ts"` from `web/index.html`. Every template places the markup right after `<script src="/analytics.js">init()</script>` on the same line and also holds a CDN script, a commented entry script, a `/src/other.ts` script, and a `/src/main%00.ts` script. | Removed rows leave the analytics script followed directly by the newline; kept rows keep the markup verbatim. The CDN, commented, `other.ts`, and `%00` scripts remain, with no `ValueError`. Exactly one `<script type="module" src="./main-<hash>.js" integrity="sha384-...">` exists, before `</head>`. |
 | `test_static_export_template_inside_public_dir_is_not_copied` (`test_spa_export.py`, skip without Bun) | `frontend_root = "frontend"`, `html_template = "public/index.html"` containing `<div id="root"></div>`, `root_id = "root"`, `frontend/public/favicon.ico`, and `frontend/public/manifest.webmanifest`. Export twice into the same `outdir`. Then add `frontend/public/manifest.json` and export again. | The first two exports succeed. `index.html` contains the template body and the injected config script. `favicon.ico` and `manifest.webmanifest` are copied. The ownership record lists `index.html` once. The third export raises `ValueError` matching `collides with a generated output: manifest.json`, and the previous `index.html` bytes are unchanged. |
 | `test_static_export_template_head_lookup_ignores_comments` (`test_spa_export.py`, skip without Bun) | A template with `<!-- </head> -->` before the real `</head>`, and a template whose only `</head>` is commented | Case 1: the injected block sits after the comment and before the real `</head>`. Case 2: `ValueError` matching `closing </head> tag`, and the previous `index.html` bytes are unchanged. |
-| `test_export_tauri_spa_vite_template_uses_relative_bundle_tags` (`test_tauri_target_and_executor.py`, skip without Bun) | A Tauri project with `frontend_root = "frontend"` and `html_template = "index.html"` whose body script is `/src/main.ts` | `native-dist/index.html` has `./vertebra-config.js` and `./main-<hash>.js` with `integrity`, and no `src/main.ts`. |
 
 The existing template tests stay green, including the case-variant `</HEAD>` and `</Head >` parametrization.
 

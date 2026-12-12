@@ -992,6 +992,144 @@ def test_static_export_rejects_invalid_html_template_without_clobbering_previous
     assert (output / "index.html").read_bytes() == previous_index
 
 
+_ENTRY_TAG_RE = re.compile(
+    r'<script type="module" src="\./main-[a-z0-9]{8}\.js" integrity="sha384-[^"]+" crossorigin="anonymous"></script>'
+)
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+@pytest.mark.parametrize(
+    ("template", "markup", "removed"),
+    [
+        ("index.html", '<script type="module" src="/src/main.ts"></script>', True),
+        ("index.html", '<script type="module" src="./src/main.ts"></script>', True),
+        ("index.html", '<script type="module" src="src/main.ts"></script>', True),
+        ("index.html", '<script type="module" src="/src/main.ts" data-src="x"></script>', True),
+        ("index.html", "<script type='module' src='/src/main.ts'></script>", True),
+        ("index.html", '<script type="module" SRC="/src/main.ts"></script>', True),
+        ("index.html", '<script type="module" srcset="/src/main.ts"></script>', False),
+        ("index.html", '<script type="module" x-src="/src/main.ts"></script>', False),
+        ("web/index.html", '<script type="module" src="src/main.ts"></script>', False),
+        ("web/index.html", '<script type="module" src="../src/main.ts"></script>', True),
+        ("web/index.html", '<script type="module" src="/src/main.ts"></script>', True),
+    ],
+)
+def test_static_export_template_entry_script_matching(
+    tmp_path: Path, template: str, markup: str, removed: bool
+) -> None:
+    """Only a whitespace-separated, quoted src naming the entry source removes its script; other scripts stay verbatim."""
+    frontend = tmp_path / "frontend"
+    (frontend / "src").mkdir(parents=True)
+    (frontend / "src" / "main.ts").write_text('document.body.dataset.entry = "ok";\n', encoding="utf-8")
+    analytics = '<script src="/analytics.js">init()</script>'
+    kept = (
+        '<script src="https://cdn.example.test/x.js"></script>',
+        '<!-- <script type="module" src="/src/main.ts"></script> -->',
+        '<script type="module" src="/src/other.ts"></script>',
+        '<script src="/src/main%00.ts"></script>',
+    )
+    template_path = frontend / template
+    template_path.parent.mkdir(parents=True, exist_ok=True)
+    template_path.write_text(
+        '<!doctype html>\n<html>\n<head>\n<title>T</title>\n</head>\n<body>\n<div id="app"></div>\n'
+        f"{analytics}{markup}\n" + "".join(f"{tag}\n" for tag in kept) + "</body>\n</html>\n",
+        encoding="utf-8",
+    )
+    config = BuildConfig(frontend_root="frontend", entry="src/main.ts", html_template=template, precompress=False)
+
+    output = export_static_spa(tmp_path, config)
+    index = (output / "index.html").read_text(encoding="utf-8")
+
+    assert (f"{analytics}\n" if removed else f"{analytics}{markup}\n") in index
+    for tag in kept:
+        assert tag in index
+    entry_tags = _ENTRY_TAG_RE.findall(index)
+    assert len(entry_tags) == 1
+    assert index.index(entry_tags[0]) < index.index("</head>")
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_template_inside_public_dir_is_not_copied(tmp_path: Path) -> None:
+    """A template stored in public/ is used as the shell and skipped by the public copy."""
+    frontend = tmp_path / "frontend"
+    (frontend / "src").mkdir(parents=True)
+    (frontend / "public").mkdir()
+    (frontend / "src" / "main.ts").write_text('document.body.dataset.cra = "ok";\n', encoding="utf-8")
+    (frontend / "public" / "index.html").write_text(
+        '<!doctype html>\n<html>\n<head>\n<title>CRA</title>\n</head>\n<body>\n<div id="root"></div>\n</body>\n</html>\n',
+        encoding="utf-8",
+    )
+    (frontend / "public" / "favicon.ico").write_bytes(b"\x00\x00\x01\x00")
+    (frontend / "public" / "manifest.webmanifest").write_text('{"name":"CRA"}\n', encoding="utf-8")
+    config = BuildConfig(
+        frontend_root="frontend",
+        entry="src/main.ts",
+        html_template="public/index.html",
+        root_id="root",
+        precompress=False,
+    )
+
+    export_static_spa(tmp_path, config)
+    output = export_static_spa(tmp_path, config)
+
+    index_bytes = (output / "index.html").read_bytes()
+    index = index_bytes.decode("utf-8")
+    assert '<div id="root"></div>' in index
+    assert '<script src="./vertebra-config.js"></script>' in index
+    assert (output / "favicon.ico").read_bytes() == b"\x00\x00\x01\x00"
+    assert (output / "manifest.webmanifest").read_text(encoding="utf-8") == '{"name":"CRA"}\n'
+    owned = decode_json((output / _OWNERSHIP_FILE).read_bytes())["paths"]
+    assert owned.count("index.html") == 1
+
+    (frontend / "public" / "manifest.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="collides with a generated output: manifest.json"):
+        export_static_spa(tmp_path, config)
+    assert (output / "index.html").read_bytes() == index_bytes
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_template_head_lookup_ignores_comments(tmp_path: Path) -> None:
+    """The </head> injection point skips commented markup, and a template with only a commented </head> is rejected."""
+    _project(tmp_path)
+    (tmp_path / "commented.html").write_text(
+        "<html>\n<head>\n<!-- </head> -->\n<title>Commented</title>\n</head>\n<body></body>\n</html>\n",
+        encoding="utf-8",
+    )
+    output = export_static_spa(
+        tmp_path, BuildConfig(entry="src/main.ts", html_template="commented.html", precompress=False)
+    )
+    index_bytes = (output / "index.html").read_bytes()
+    index = index_bytes.decode("utf-8")
+    config_pos = index.index('<script src="./vertebra-config.js"></script>')
+    assert index.index("<!-- </head> -->") < config_pos < index.index("</head>\n<body>")
+
+    (tmp_path / "only-commented.html").write_text(
+        "<html>\n<head>\n<!-- </head> -->\n<body></body>\n</html>\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="closing </head> tag"):
+        export_static_spa(
+            tmp_path, BuildConfig(entry="src/main.ts", html_template="only-commented.html", precompress=False)
+        )
+    assert (output / "index.html").read_bytes() == index_bytes
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_template_head_lookup_ignores_comment_markers_in_script_bodies(tmp_path: Path) -> None:
+    """A comment opener inside an inline script body does not hide the real </head>."""
+    _project(tmp_path)
+    (tmp_path / "inline.html").write_text(
+        '<html><head><script>const m="<!--";</script></head><body><!-- note --><div id="app"></div></body></html>\n',
+        encoding="utf-8",
+    )
+
+    output = export_static_spa(
+        tmp_path, BuildConfig(entry="src/main.ts", html_template="inline.html", precompress=False)
+    )
+
+    index = (output / "index.html").read_text(encoding="utf-8")
+    assert index.index('const m="<!--";</script>') < index.index("./vertebra-config.js") < index.index("</head>")
+
+
 @pytest.mark.parametrize(
     ("outdir", "html_template"),
     [
