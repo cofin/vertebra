@@ -11,8 +11,11 @@ tags:
   - python
 generated:
   by: flow/0.26.0
-  at: "2026-11-04T04:33:00Z"
+  at: "2026-12-12T01:58:02Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-12T01:56:52Z"
+    commit: 565e5a797
   - by: agent:flow-executor
     at: "2026-12-11T12:00:00Z"
     commit: 5f60d582
@@ -29,6 +32,12 @@ verified:
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
 sources:
+  - id: src-routing-rs-fold
+    resource: repo:src/rs/vertebra-http/src/routing.rs
+    title: "Ingress router with trailing-slash folding"
+  - id: src-request-app
+    resource: repo:src/rs/vertebra-py/src/request.rs
+    title: "Native Request with the app getter"
   - id: src-init-py
     resource: repo:src/py/vertebra/__init__.py
     title: "Python implementation module (src/py/vertebra/__init__.py)"
@@ -108,6 +117,9 @@ sources:
 <!-- truth: start -->
 - `Vertebra`, `Router`, `Controller`, and `Route` compose hierarchical DI, guards, and OpenAPI metadata while hashing normalized route paths with FNV-1a identically to Rust `vertebra-http/src/routing.rs`.
 - Standalone route decorators declare handlers for explicit assembly through `Vertebra(route_handlers=[...])`, nested `Router` instances, and `Controller` classes. Guard order runs from app through outer and inner routers to controller and handler.
+- One app rejects a second handler for the same HTTP method and normalized path with `ImproperConfigurationError` (`Handler already registered for path '/items' and http method GET`), as Litestar does, and a second WebSocket route at one path with `Duplicate WebSocket route path`. `_check_route_collisions` checks each batch (multi-method handler, controller, router, late `app.register`) before adding any route, so registering one target twice on an app raises; the same target on separate apps is legal. Re-applying a standalone decorator to the same function replaces its earlier route for that method and path (`_attach_routes`).
+- A trailing slash matches the same route, as in Litestar: `@get("/users")` serves `/users/` and `/users//`, and `@get("/items/")` serves `/items`, with no redirect. The ingress `Router` retries a miss on the trimmed path without allocating, `RouteMatcher` folds the same way for the test clients, and discovery documents fold too; handlers still see the raw path [^src-routing-rs-fold].
+- `request.app` returns the `Vertebra` app serving the request: handlers, middleware, and exception handlers in a mounted app get the mounted app, root middleware gets the root, and requests built for foreign ASGI, RSGI, or WSGI mounts return `None` [^src-request-app].
 - `Vertebra` initializes a mutable `AppConfig` through `InitPluginProtocol.on_app_init` hooks (including dynamically appended plugins), freezes an immutable bucketed `PluginRegistry` across six runtime-checkable plugin protocols (`InitPlugin`, `CLIPlugin`, `ReceiveRoutePlugin`, `SerializationPlugin`, `DIPlugin`, `OpenAPISchemaPlugin`), auto-attaches `MsgspecDIPlugin`, and runs `on_app_ready` callbacks.
 - `Vertebra` builds a frozen `di_registry` (`DIRegistry`), enters one root `"app"` `app_di_context` (`DIContext`, seeded with `Vertebra` and `State(dict)`, closed in `shutdown()`, and reopened through `DIContext.reopen()` at the start of the next `startup()`, so the same context object, which compiled handlers and the procedure router hold, serves sequential test clients and restarts with fresh app-scoped instances), and supports post-init `extend_dependencies(...)` which freezes a merged registry and rebinds `app_di_context`. Native registration stores per-app route metadata, a route-local frozen `DIRegistry`, and `app_di_context` on a wrapper; dispatch compiles the effective original handler, so reusing a declaration in a second app leaves the first binding intact.
 - `HTTPException(detail, status_code, headers, extra)` and its `ClientException` / `ServerException` subclasses (400–504) fix one status each; `WebSocketException(code, reason)` and `WebSocketDisconnect` carry a close code. `vertebra.framework.security.PermissionDeniedError` subclasses `PermissionDeniedException` and `PermissionError`, so guard rejections resolve as 403 through the same handlers.

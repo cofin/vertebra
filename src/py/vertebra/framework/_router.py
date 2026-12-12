@@ -1,7 +1,5 @@
 """Routing primitives, Controller class, and Router composition for the native app framework."""
 
-from __future__ import annotations
-
 import functools
 import inspect
 import math
@@ -86,7 +84,7 @@ class WebSocketRouteOptions(msgspec.Struct, frozen=True, kw_only=True):
     """Server-ordered subprotocols that ``WebSocket.accept()`` selects from by default."""
     allowed_origins: tuple[str, ...] | None = None
     """Exact ``Origin`` values allowed; ``None`` requires a same-host origin when one is sent."""
-    ws_security: WebSocketSecurityConfig | None = None
+    ws_security: "WebSocketSecurityConfig | None" = None
     """Connect-token and origin security enforced before the handler runs."""
     receives: Any = None
     """Type of client messages, used by codegen and AsyncAPI."""
@@ -120,7 +118,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
     """Merged dependency providers scoped to this route."""
     guards: tuple[Callable[..., Any], ...] = ()
     """Ordered outer-to-inner guard callables and ``Guard`` instances."""
-    middleware: tuple[MiddlewareCallable, ...] = ()
+    middleware: "tuple[MiddlewareCallable, ...]" = ()
     """Ordered outer-to-inner middleware callables wrapping this route."""
     tags: tuple[str, ...] = ()
     """Deduplicated OpenAPI tag labels."""
@@ -140,7 +138,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
     """Optional unique route name used for reverse URL resolution and OpenAPI operationId."""
     include_in_schema: bool = True
     """Whether to include this route in generated OpenAPI documentation."""
-    auth: AuthenticationPolicy | None = None
+    auth: "AuthenticationPolicy | None" = None
     """Optional route-level authentication policy stored in ``opt['auth']``."""
     websocket: WebSocketRouteOptions | None = None
     """WebSocket settings; set for every ``WEBSOCKET`` route and only for those."""
@@ -203,7 +201,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         elif not raw_middleware and not isinstance(raw_middleware, tuple):
             msgspec.structs.force_setattr(self, "middleware", ())
 
-    def with_prefix(self, prefix: str) -> Route:
+    def with_prefix(self, prefix: str) -> "Route":
         """Return a copy of this Route with a prepended URL prefix."""
         return self.with_context(prefix=prefix)
 
@@ -214,7 +212,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         handler: Callable[..., Any] | None = None,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: MiddlewareInput = None,
+        middleware: "MiddlewareInput" = None,
         tags: Sequence[str] = (),
         sync_to_thread: bool | None = None,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -222,8 +220,8 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         include_in_schema: bool | None = None,
-        auth: AuthenticationPolicy | None = None,
-    ) -> Route:
+        auth: "AuthenticationPolicy | None" = None,
+    ) -> "Route":
         """Return a copy of this Route merging parent prefix, dependencies, guards, middleware, and metadata."""
         normalized_prefix = normalize_prefix(prefix)
         normalized_path = _normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
@@ -446,7 +444,7 @@ class Controller:
     path: ClassVar[str] = ""
     dependencies: ClassVar[DependencyInput] = {}
     guards: ClassVar[Sequence[Callable[..., Any]]] = ()
-    middleware: ClassVar[Sequence[MiddlewareCallable]] = ()
+    middleware: "ClassVar[Sequence[MiddlewareCallable]]" = ()
     tags: ClassVar[Sequence[str]] = ()
     sync_to_thread: ClassVar[bool] = False
     exception_handlers: ClassVar[Mapping[int | type[Exception], ExceptionHandler]] = {}
@@ -454,10 +452,10 @@ class Controller:
     parameters: ClassVar[ParametersInput] = ()
     type_encoders: ClassVar[TypeEncodersInput] = {}
     include_in_schema: ClassVar[bool | None] = None
-    auth: ClassVar[AuthenticationPolicy | None] = None
+    auth: "ClassVar[AuthenticationPolicy | None]" = None
 
     @classmethod
-    def get_routes(cls, instance: Controller | None = None) -> tuple[Route, ...]:
+    def get_routes(cls, instance: "Controller | None" = None) -> "tuple[Route, ...]":
         """Collect and bind all HTTP Route definitions declared on this Controller."""
         resolved_instance, ctrl_deps = cls._resolve_binding_mode(instance)
         ctrl_params = coerce_layer_parameters(cls.parameters)
@@ -497,7 +495,7 @@ class Controller:
         return tuple(collected)
 
     @classmethod
-    def get_procedures(cls, instance: Controller | None = None) -> tuple[Procedure, ...]:
+    def get_procedures(cls, instance: "Controller | None" = None) -> tuple[Procedure, ...]:
         """Collect and bind all RPC Procedure definitions declared on this Controller."""
         resolved_instance, ctrl_deps = cls._resolve_binding_mode(instance)
         ctrl_opt = _merge_layer_auth_opt(cls.opt, cls.auth, layer=f"Controller {cls.__qualname__}")
@@ -526,8 +524,8 @@ class Controller:
     @classmethod
     def _resolve_binding_mode(
         cls,
-        instance: Controller | None,
-    ) -> tuple[Controller | None, dict[DependencyKey, Provider]]:
+        instance: "Controller | None",
+    ) -> "tuple[Controller | None, dict[DependencyKey, Provider]]":
         """Determine whether to bind to a singleton Controller instance or inject the Controller per request."""
         merged_deps = coerce_dependencies(cls.dependencies)
         if instance is not None:
@@ -542,7 +540,7 @@ class Controller:
     @staticmethod
     def _bind_controller_method(
         raw_fn: Callable[..., Any],
-        ctrl_cls: type[Controller],
+        ctrl_cls: "type[Controller]",
         ctrl_dep_key: str,
     ) -> Callable[..., Any]:
         """Wrap an unbound Controller method so self is resolved via DI per request."""
@@ -608,14 +606,14 @@ class Router:
         route_handlers: Sequence[Any] = (),
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: MiddlewareInput = None,
+        middleware: "MiddlewareInput" = None,
         tags: Sequence[str] = (),
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         include_in_schema: bool | None = None,
-        auth: AuthenticationPolicy | None = None,
+        auth: "AuthenticationPolicy | None" = None,
     ) -> None:
         """Initialize a Router with optional path, route_handlers, dependencies, guards, middleware, and metadata."""
         self.path = normalize_prefix(path)
@@ -674,7 +672,7 @@ class Router:
             self.routes.append(self._bind_route(route_def))
         return target
 
-    def _bind_route(self, target_route: Route) -> Route:
+    def _bind_route(self, target_route: "Route") -> "Route":
         """Layer this Router's path, dependencies, guards, tags, and metadata around ``target_route``."""
         return target_route.with_context(
             prefix=self.path,
@@ -707,14 +705,14 @@ def route(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
-    middleware: MiddlewareInput = None,
+    middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
-    auth: AuthenticationPolicy | None = None,
+    auth: "AuthenticationPolicy | None" = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method for one or more HTTP methods."""
     methods = (http_method,) if isinstance(http_method, str) else tuple(http_method)
@@ -737,32 +735,32 @@ def route(
     coerced_encoders = dict(type_encoders) if type_encoders else {}
 
     def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
-        routes_list: list[Route] = list(getattr(handler, "__vertebra_routes__", ()))
-        routes_list.extend(
-            Route(
-                method=method,
-                path=normalized_path,
-                handler=handler,
-                segments=segments,
-                sync_to_thread=sync_to_thread,
-                dependencies=dict(coerced_deps),
-                guards=tuple(guards) if guards else (),
-                middleware=tuple(middleware) if middleware else (),
-                tags=tuple(tags),
-                status_code=status_code,
-                exception_handlers=dict(coerced_exc),
-                opt=dict(coerced_opt),
-                parameters=coerced_params,
-                type_encoders=dict(coerced_encoders),
-                name=name,
-                include_in_schema=include_in_schema,
-            )
-            for method in methods
+        _attach_routes(
+            handler,
+            [
+                Route(
+                    method=method,
+                    path=normalized_path,
+                    handler=handler,
+                    segments=segments,
+                    sync_to_thread=sync_to_thread,
+                    dependencies=dict(coerced_deps),
+                    guards=tuple(guards) if guards else (),
+                    middleware=tuple(middleware) if middleware else (),
+                    tags=tuple(tags),
+                    status_code=status_code,
+                    exception_handlers=dict(coerced_exc),
+                    opt=dict(coerced_opt),
+                    parameters=coerced_params,
+                    type_encoders=dict(coerced_encoders),
+                    name=name,
+                    include_in_schema=include_in_schema,
+                )
+                for method in methods
+            ],
         )
-        target = cast("Any", handler)
-        target.__vertebra_routes__ = routes_list
         if sync_to_thread:
-            target.__vertebra_sync_to_thread__ = True
+            cast("Any", handler).__vertebra_sync_to_thread__ = True
         return handler
 
     return decorator
@@ -776,14 +774,14 @@ def get(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
-    middleware: MiddlewareInput = None,
+    middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
-    auth: AuthenticationPolicy | None = None,
+    auth: "AuthenticationPolicy | None" = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP GET route."""
     return _route(
@@ -813,14 +811,14 @@ def post(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
-    middleware: MiddlewareInput = None,
+    middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
-    auth: AuthenticationPolicy | None = None,
+    auth: "AuthenticationPolicy | None" = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP POST route."""
     return _route(
@@ -850,14 +848,14 @@ def put(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
-    middleware: MiddlewareInput = None,
+    middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
-    auth: AuthenticationPolicy | None = None,
+    auth: "AuthenticationPolicy | None" = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP PUT route."""
     return _route(
@@ -887,14 +885,14 @@ def delete(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
-    middleware: MiddlewareInput = None,
+    middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
-    auth: AuthenticationPolicy | None = None,
+    auth: "AuthenticationPolicy | None" = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP DELETE route."""
     return _route(
@@ -924,14 +922,14 @@ def patch(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
-    middleware: MiddlewareInput = None,
+    middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
-    auth: AuthenticationPolicy | None = None,
+    auth: "AuthenticationPolicy | None" = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP PATCH route."""
     return _route(
@@ -961,14 +959,14 @@ def head(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
-    middleware: MiddlewareInput = None,
+    middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
-    auth: AuthenticationPolicy | None = None,
+    auth: "AuthenticationPolicy | None" = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP HEAD route."""
     return _route(
@@ -998,14 +996,14 @@ def options(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
-    middleware: MiddlewareInput = None,
+    middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
-    auth: AuthenticationPolicy | None = None,
+    auth: "AuthenticationPolicy | None" = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP OPTIONS route."""
     return _route(
@@ -1038,10 +1036,10 @@ def websocket(
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
-    auth: AuthenticationPolicy | None = None,
+    auth: "AuthenticationPolicy | None" = None,
     subprotocols: Sequence[str] = (),
     allowed_origins: Sequence[str] | None = None,
-    ws_security: WebSocketSecurityConfig | None = None,
+    ws_security: "WebSocketSecurityConfig | None" = None,
     receives: Any = None,
     sends: Any = None,
 ) -> Callable[[Callable[..., Awaitable[None]]], Callable[..., Awaitable[None]]]:
@@ -1093,9 +1091,7 @@ def websocket(
     )
 
     def decorator(handler: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
-        route = build(handler)
-        target = cast("Any", handler)
-        target.__vertebra_routes__ = [*getattr(handler, "__vertebra_routes__", ()), route]
+        _attach_routes(handler, [build(handler)])
         return handler
 
     return decorator
@@ -1211,14 +1207,14 @@ def _route(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
-    middleware: MiddlewareInput = None,
+    middleware: "MiddlewareInput" = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
-    auth: AuthenticationPolicy | None = None,
+    auth: "AuthenticationPolicy | None" = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Construct a route decorator attaching Route metadata to the target callable."""
     return route(
@@ -1251,13 +1247,13 @@ def _websocket_route_builder(
     opt: Mapping[str, Any] | None,
     parameters: ParametersInput,
     type_encoders: TypeEncodersInput,
-    auth: AuthenticationPolicy | None,
+    auth: "AuthenticationPolicy | None",
     subprotocols: Sequence[str],
     allowed_origins: Sequence[str] | None,
-    ws_security: WebSocketSecurityConfig | None,
+    ws_security: "WebSocketSecurityConfig | None",
     receives: Any,
     sends: Any,
-) -> Callable[[Callable[..., Awaitable[None]]], Route]:
+) -> "Callable[[Callable[..., Awaitable[None]]], Route]":
     """Validate WebSocket route settings and return a factory building the route for a handler."""
     options = WebSocketRouteOptions(
         subprotocols=tuple(subprotocols),
@@ -1273,7 +1269,7 @@ def _websocket_route_builder(
     coerced_params = coerce_layer_parameters(parameters)
     coerced_encoders = dict(type_encoders) if type_encoders else {}
 
-    def build(handler: Callable[..., Awaitable[None]]) -> Route:
+    def build(handler: Callable[..., Awaitable[None]]) -> "Route":
         if not is_servable_websocket_handler(handler):
             label = getattr(handler, "__qualname__", repr(handler))
             msg = f"WebSocket handler {label} must be an async function with a parameter annotated as WebSocket"
@@ -1411,7 +1407,7 @@ def _param_converter(param_type: str) -> Callable[[str], Any] | None:
     return functools.partial(_coerce_param, param_type)
 
 
-def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[Request], dict[str, Any]]:
+def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> "Callable[[Request], dict[str, Any]]":
     """Return a per-request path parameter extractor for one compiled route template.
 
     A request from the native router carries its matched values on `Request.path_params`; the
@@ -1427,7 +1423,7 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[
     if all_plain_str and len(specs) == 1:
         name0 = specs[0][0]
 
-        def extract_single_str(request: Request) -> dict[str, Any]:
+        def extract_single_str(request: "Request") -> dict[str, Any]:
             matched = request.path_params
             if matched and name0 in matched:
                 return matched
@@ -1442,7 +1438,7 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[
         names = tuple(name for name, _ in specs)
         spec_count = len(names)
 
-        def extract_multi_str(request: Request) -> dict[str, Any]:
+        def extract_multi_str(request: "Request") -> dict[str, Any]:
             matched = request.path_params
             if matched and len(matched) >= spec_count:
                 for name in names:
@@ -1457,7 +1453,7 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[
 
         return extract_multi_str
 
-    def extract(request: Request) -> dict[str, Any]:
+    def extract(request: "Request") -> dict[str, Any]:
         matched = request.path_params
         if matched:
             params: dict[str, Any] = {}
@@ -1507,3 +1503,16 @@ def _parse_bool(value: str) -> bool:
         return False
     msg = "invalid boolean value"
     raise ValueError(msg)
+
+
+def _attach_routes(handler: Callable[..., Any], routes: Sequence[Route]) -> None:
+    """Attach ``routes`` to ``handler``, replacing any it already declares for the same method and path.
+
+    Each decoration declares the handler's route afresh, so applying the same decorator again, as an
+    app factory does on every call, keeps one route instead of a duplicate.
+    """
+    declared = {(route.method, route.path) for route in routes}
+    kept = [
+        route for route in getattr(handler, "__vertebra_routes__", ()) if (route.method, route.path) not in declared
+    ]
+    cast("Any", handler).__vertebra_routes__ = [*kept, *routes]

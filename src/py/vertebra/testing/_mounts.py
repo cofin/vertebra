@@ -18,6 +18,7 @@ from vertebra.server._asgi._runner import AsgiLifespan
 from vertebra.server._mounts import resolve_mount_target
 from vertebra.server._protocol import detect_interface
 from vertebra.server._responses import _to_str_header_pairs
+from vertebra.server._route_matcher import match_mount_prefix
 from vertebra.server._wsgi._adapter import WsgiAdapter
 
 __all__ = (
@@ -25,7 +26,6 @@ __all__ = (
     "MountLifespanManager",
     "compile_test_mounts",
     "dispatch_http_mount",
-    "match_mount_prefix",
     "parse_server_tuple",
     "resolve_test_mount",
 )
@@ -59,26 +59,6 @@ def _mount_cache_key(prefix: str, raw_target: Any) -> tuple[str, Any]:
     if isinstance(raw_target, str):
         return (prefix, raw_target)
     return (prefix, id(raw_target))
-
-
-def match_mount_prefix(path: str, prefix: str) -> str | None:
-    """Match ``path`` against ``prefix`` at segment boundaries and return the stripped path.
-
-    Args:
-        path: Normalized request path beginning with ``"/"``.
-        prefix: Normalized mount prefix (``""`` for root or ``"/sub"`` without trailing slash).
-
-    Returns:
-        The stripped sub-application path beginning with ``"/"``, or ``None`` if ``path``
-        does not match ``prefix`` on a segment boundary.
-    """
-    if prefix == "":
-        return path if path.startswith("/") else f"/{path}"
-    if path == prefix:
-        return "/"
-    if path.startswith(f"{prefix}/"):
-        return path[len(prefix) :]
-    return None
 
 
 def compile_test_mounts(

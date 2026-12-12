@@ -402,12 +402,19 @@ def test_app_route_at_builtin_endpoint_path_fails_app_construction() -> None:
 
 
 @pytest.mark.parametrize("path", ["/auth/refresh", "/auth/logout", "/auth/logout/"])
-def test_route_registered_after_construction_cannot_replace_builtin_endpoint(path: str) -> None:
-    """Registering an application POST route at a built-in endpoint path after construction raises."""
+@pytest.mark.parametrize(
+    ("method", "message"),
+    [("POST", "Handler already registered"), ("ANY", "token_routes")],
+    ids=["post", "any"],
+)
+def test_route_registered_after_construction_cannot_replace_builtin_endpoint(
+    path: str, method: str, message: str
+) -> None:
+    """Registering an application POST or ANY route at a built-in endpoint path after construction raises."""
     app = _harness().app
 
-    with pytest.raises(ImproperConfigurationError, match="token_routes"):
+    with pytest.raises(ImproperConfigurationError, match=message):
 
-        @app.post(path)
+        @app.route(path, http_method=method)
         def replacement() -> dict[str, bool]:
             return {"ok": True}

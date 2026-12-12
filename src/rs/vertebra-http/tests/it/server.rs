@@ -82,7 +82,7 @@ async fn spawn_test_server_with(bp: Option<BackpressureConfig>) -> TestServer {
     table.insert("GET", "/hello");
     table.insert("POST", "/echo");
 
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let dispatcher = match bp {
         Some(cfg) => Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH).with_backpressure(cfg)),
         None => Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH)),
@@ -438,7 +438,7 @@ async fn test_server_executes_rust_cors_compression_and_static_mounts() {
 
     let mut table = RouteTable::new();
     table.insert("GET", "/hello");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let (collector, collector_tx) =
         RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 128);
@@ -664,7 +664,7 @@ async fn test_server_enforces_payload_limits_profile_discovery_and_access_log() 
 
     let mut table = RouteTable::new();
     table.insert("POST", "/echo");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let (collector, collector_tx) =
         RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 128);
@@ -894,7 +894,7 @@ async fn test_run_with_listener_fails_loud_without_http3_feature() {
     });
     let mut table = RouteTable::new();
     table.insert("POST", "/echo");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let (tx, _rx) = tokio::sync::mpsc::channel(4);
     let res = tokio::time::timeout(
         Duration::from_secs(5),
@@ -931,7 +931,7 @@ async fn test_handle_buffered_worker_dispatch_and_payload_limits() {
 
     let mut table = RouteTable::new();
     table.insert("POST", "/echo");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let (collector_tx, mut collector_rx) = tokio::sync::mpsc::channel::<PendingRequest>(16);
     tokio::spawn(async move {
         while let Some(pending) = collector_rx.recv().await {
@@ -1064,7 +1064,7 @@ async fn test_graceful_drain_finishes_in_flight_and_terminates_stalled_socket() 
     let mut table = RouteTable::new();
     table.insert("GET", "/slow");
     table.insert("GET", "/hello");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let (dispatcher, _direct_rx) = Dispatcher::new_direct(16);
     let dispatcher = Arc::new(dispatcher);
     let (collector_tx, mut collector_rx) =
@@ -1172,7 +1172,7 @@ async fn test_max_connections_caps_concurrent_connections_until_client_closes() 
 
     let mut table = RouteTable::new();
     table.insert("GET", "/hello");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let (dispatcher, _direct_rx) = Dispatcher::new_direct(16);
     let dispatcher = Arc::new(dispatcher);
     let (collector_tx, mut collector_rx) =
@@ -1277,7 +1277,7 @@ async fn test_header_read_timeout_closes_slowloris_connection() {
 
     let mut table = RouteTable::new();
     table.insert("GET", "/hello");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let (dispatcher, _direct_rx) = Dispatcher::new_direct(16);
     let dispatcher = Arc::new(dispatcher);
     let (collector_tx, _collector_rx) = tokio::sync::mpsc::channel(4);
@@ -1337,7 +1337,7 @@ async fn test_h2c_prior_knowledge_serves_cleartext_http2() {
     let mut table = RouteTable::new();
     table.insert("GET", "/hello");
     table.insert("POST", "/echo");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let (dispatcher, _direct_rx) = Dispatcher::new_direct(16);
     let dispatcher = Arc::new(dispatcher);
     let (collector_tx, mut collector_rx) =
@@ -1442,7 +1442,7 @@ async fn test_handle_with_peer_forwards_client_ip_to_access_logger() {
 
     let mut table = RouteTable::new();
     table.insert("GET", "/hello");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let (collector_tx, mut collector_rx) =
         tokio::sync::mpsc::channel::<vertebra_http::batcher::PendingRequest>(4);
 
@@ -1567,7 +1567,7 @@ async fn test_server_enforces_multipart_limits_and_boundary_before_worker_dispat
 
     let mut table = RouteTable::new();
     table.insert("POST", "/upload");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let (collector, collector_tx) =
         RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 64);

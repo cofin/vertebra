@@ -2247,6 +2247,7 @@ batch = (
                 None,
                 None,
                 None,
+                "1.1",
             )
             .expect("construct synthetic Request");
 

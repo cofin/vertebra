@@ -897,7 +897,7 @@ async fn run_server(
         t
     };
 
-    let router = Arc::new(Router::from_entries(table.into_entries())?);
+    let router = Arc::new(Router::from_table(table)?);
     info!("route table built");
 
     #[cfg(all(feature = "python", unix))]

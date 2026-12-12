@@ -1,5 +1,9 @@
 """Tests for opening native WebSocket routes through the test clients."""
 
+import sys
+import uuid
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -241,3 +245,105 @@ def test_client_applies_trusted_proxy_headers_like_the_ingress(
             with pytest.raises(WebSocketDenialError) as denied, client.websocket_connect("/chat", headers=headers):
                 pass
             assert denied.value.status_code == 403
+
+
+_LAZY_MODULE_SOURCE = """
+from vertebra.framework._app import Vertebra
+from vertebra.framework._websocket import WebSocket
+
+
+def make_app() -> Vertebra:
+    app = Vertebra()
+
+    @app.websocket("/ws")
+    async def echo(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.send_json({"root_path": socket.scope["root_path"], "path": socket.scope["path"]})
+
+    return app
+"""
+
+
+def _echo_app() -> Vertebra:
+    app = Vertebra()
+
+    @app.websocket("/ws")
+    async def echo(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.send_json({"root_path": socket.scope["root_path"], "path": socket.scope["path"]})
+
+    return app
+
+
+@pytest.fixture
+def lazy_spec(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    name = f"lazy_ws_{uuid.uuid4().hex}"
+    (tmp_path / f"{name}.py").write_text(_LAZY_MODULE_SOURCE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    yield f"{name}:make_app()"
+    sys.modules.pop(name, None)
+
+
+def _lazy_mount(spec: str) -> Vertebra:
+    root = Vertebra()
+    root.mount("/lazy", spec)
+    return root
+
+
+def _lazy_under_live(spec: str) -> Vertebra:
+    sub = Vertebra()
+    sub.mount("/lazy", spec)
+    root = Vertebra()
+    root.mount("/sub", sub)
+    return root
+
+
+def _lazy_at_root(spec: str) -> Vertebra:
+    root = Vertebra()
+    root.mount("/", spec)
+    return root
+
+
+def _lazy_root_under_a(spec: str) -> Vertebra:
+    child = Vertebra()
+    child.mount("/", spec)
+    root = Vertebra()
+    root.mount("/a", child)
+    return root
+
+
+def _live_only(spec: str) -> Vertebra:
+    root = Vertebra()
+    root.mount("/live", _echo_app())
+    return root
+
+
+@pytest.mark.parametrize(
+    ("build", "path", "root_path"),
+    [
+        pytest.param(_lazy_mount, "/lazy/ws", "/lazy", id="lazy-mount"),
+        pytest.param(_lazy_under_live, "/sub/lazy/ws", "/sub/lazy", id="lazy-under-live"),
+        pytest.param(_lazy_at_root, "/ws", "", id="lazy-at-root"),
+        pytest.param(_lazy_root_under_a, "/a/ws", "/a", id="root-mount-under-a"),
+        pytest.param(_live_only, "/live/ws", "/live", id="live-only"),
+    ],
+)
+def test_native_routes_on_lazy_mounts_are_served(
+    lazy_spec: str, build: Callable[[str], Vertebra], path: str, root_path: str
+) -> None:
+    with SyncTestClient(build(lazy_spec)) as client, client.websocket_connect(path) as ws:
+        assert ws.receive_json() == {"root_path": root_path, "path": "/ws"}
+
+
+def test_lazy_route_conflicting_with_live_route_raises(lazy_spec: str) -> None:
+    root = _lazy_mount(lazy_spec)
+
+    @root.websocket("/lazy/ws")
+    async def live(socket: WebSocket) -> None:
+        await socket.accept()
+
+    with (
+        pytest.raises(ImproperConfigurationError, match="'/lazy/ws' is registered by more than one application"),
+        SyncTestClient(root),
+    ):
+        pass

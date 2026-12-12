@@ -287,7 +287,7 @@ fn mount_route_registration_includes_options_and_head() {
     let mut table = RouteTable::new();
     table.insert_mount_prefix("/api");
     table.insert_mount_prefix("/");
-    let router = Router::from_entries(table.into_entries()).expect("compile router");
+    let router = Router::from_table(table).expect("compile router");
 
     for method in &["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"] {
         assert!(

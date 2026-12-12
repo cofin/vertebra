@@ -10,10 +10,13 @@ import math
 import os
 import signal
 import threading
-from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Generator, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from typing import TYPE_CHECKING, Any
+
+import msgspec
 
 from vertebra._vertebra import (
     Request as _NativeRequest,
@@ -39,7 +42,7 @@ from vertebra._vertebra import (
     try_get_batch,
 )
 from vertebra.extensions.litestar.plugin import enter_litestar_server_lifespan
-from vertebra.framework._app import Vertebra
+from vertebra.framework._app import Vertebra, activate_unbound_discovery
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework.middleware._builtin import build_builtin_middlewares
 from vertebra.server._asgi._runner import AsgiLifespan, AsgiRunner
@@ -56,6 +59,7 @@ from vertebra.server._dispatch import (
     _run_worker_middleware_request,
     dispatch_batch,
     partition_batch,
+    requests_discovery_document,
     shutdown_worker_executor,
 )
 from vertebra.server._exception_policy import ExceptionDispatchContext
@@ -67,14 +71,17 @@ from vertebra.server._loops import (
     configure_worker_affinity,
     resolve_loop_shards,
 )
+from vertebra.server._mount_pipeline import wrap_mount_runners
 from vertebra.server._mounts import (
     WorkerStartupError,
     _AsgiMountRunner,
     _instantiate_mount_runners,
+    _normalize_mount_prefix,
     _resolve_configured_interface,
     resolve_mount_target,
 )
-from vertebra.server._protocol import detect_interface
+from vertebra.server._offload import is_rust_offload_active
+from vertebra.server._protocol import InterfaceMode, detect_interface
 from vertebra.server._realtime import (
     RealtimeConnections,
     RealtimeRequest,
@@ -99,6 +106,7 @@ from vertebra.server._responses import (
 )
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server._rsgi._websocket import RsgiWebSocketApp
+from vertebra.server._vertebra_mount import MountedAppRunner
 from vertebra.server._websocket_routes import WebSocketRouter
 from vertebra.server._wsgi._adapter import WsgiAdapter
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
@@ -116,6 +124,7 @@ from vertebra.utils.serializers import encode_json_bytes
 if TYPE_CHECKING:
     from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
     from vertebra.framework.queues.service import QueueService
+    from vertebra.server._discovery import DiscoveryDocument
 
 __all__ = (
     "Worker",
@@ -141,6 +150,7 @@ class Worker:
         "_batch_timeout_ms",
         "_before_extensions",
         "_cgroup_quota",
+        "_discovery_documents",
         "_exception_context",
         "_gil_report",
         "_handlers",
@@ -155,6 +165,7 @@ class Worker:
         "_shm_policy",
         "_stop_event",
         "_worker_count",
+        "_worker_discovery_paths",
         "_ws_bridge",
         "_zpage_tasks",
         "_zpages",
@@ -200,6 +211,12 @@ class Worker:
         self._batch_timeout_ms = batch_timeout_ms
         self._exception_context: ExceptionDispatchContext = _build_exception_context(app_obj, error_handler)
         self._has_custom_not_found: bool = _has_custom_not_found(self._exception_context)
+        self._discovery_documents: Mapping[str, DiscoveryDocument] = (
+            app_obj._discovery_documents if isinstance(app_obj, Vertebra) else {}
+        )
+        self._worker_discovery_paths: AbstractSet[str] = (
+            app_obj._worker_discovery_paths if isinstance(app_obj, Vertebra) else frozenset()
+        )
         self._worker_count = worker_count
         self._before_extensions = before_extensions
         app_state = getattr(app_obj, "state", None) if app_obj is not None else None
@@ -345,27 +362,24 @@ class Worker:
         configured_iface = _resolve_configured_interface()
         raw_native = os.environ.get("VERTEBRA_NATIVE", "1").strip().lower()
         native_mode = raw_native not in {"0", "false", "no", "off"}
-        resolved_mounts: list[tuple[str, Any, str]] = []
-        for prefix, app_obj, protocol in self._mounts:
-            was_lazy = isinstance(app_obj, str)
-            try:
-                resolved_obj = resolve_mount_target(app_obj, prefix=prefix)
-            except Exception as exc:
-                raise WorkerStartupError(prefix, "import") from exc
-            if was_lazy:
-                integrations = ensure_module("vertebra.cli.plugin_registry")
-                integrations.ensure_vertebra_integration(resolved_obj, native=native_mode)
-            resolved_mounts.append((prefix, resolved_obj, protocol))
-        resolved_mount_protocols = [
-            detect_interface(app_obj, configured=configured_iface) if protocol == "auto" else protocol
-            for _prefix, app_obj, protocol in resolved_mounts
-        ]
+        mount_tree: dict[int, list[tuple[str, Any, str]]] = {}
+        lazy_targets: dict[tuple[int, str, str], Any] = {}
+        resolved_mounts = _collect_mount_tree(
+            id(self._app_obj),
+            "",
+            self._mounts,
+            native=native_mode,
+            configured=configured_iface,
+            mount_tree=mount_tree,
+            lazy_targets=lazy_targets,
+        )
+        resolved_mount_protocols = [protocol for _prefix, _target, protocol in mount_tree[id(self._app_obj)]]
         served_realtime = ingress_realtime_prefixes()
         realtime_mounts = served_realtime_mounts(resolved_mounts, served_realtime) if served_realtime else []
         self._realtime = shared_connections(realtime_mounts) if realtime_mounts else None
         has_async_handlers = any(spec.is_async for spec in compiled_handlers.values())
         has_sync_thread = any(spec.sync_to_thread for spec in compiled_handlers.values())
-        has_async_mounts = any(proto in {"asgi", "rsgi"} for proto in resolved_mount_protocols)
+        has_async_mounts = any(proto in {"asgi", "rsgi", "vertebra"} for proto in resolved_mount_protocols)
         app_middlewares = _resolve_app_middlewares(self._app_obj)
         has_colocated_workers = os.environ.get("VERTEBRA_WITH_WORKERS", "0").strip().lower() in {
             "1",
@@ -421,6 +435,8 @@ class Worker:
             compiled_handlers=compiled_handlers,
             resolved_mounts=resolved_mounts,
             resolved_mount_protocols=resolved_mount_protocols,
+            mount_tree=mount_tree,
+            lazy_targets=lazy_targets,
             has_async_handlers=has_async_handlers,
             has_sync_thread=has_sync_thread,
             has_colocated_workers=has_colocated_workers,
@@ -439,31 +455,48 @@ class Worker:
         return runtime.loop_pool.primary_loop
 
     def _start_runtime_mounts(self, runtime: _WorkerRuntime) -> None:
-        """Start the root app, enter mount lifespans, build mount runners, start co-located workers, and mark ready."""
+        """Start the root app, enter mount lifespans, build mount runners, start co-located workers, and mark ready.
+
+        Each ``Vertebra`` app's discovery documents are activated at its joined prefixes before its
+        lifespan starts. Apps the mount tree never reaches are then activated at their own paths.
+        """
         loop_pool = runtime.loop_pool
         lifespan_loop = self._lifespan_loop(runtime)
         lifespan_states: dict[str, dict[str, Any]] = {}
+        root_ancestors: tuple[Vertebra, ...] = ()
         if isinstance(self._app_obj, Vertebra):
+            self._app_obj._activate_discovery("", preloaded=os.environ.get("VERTEBRA_TRANSPORT_MODE") == "shm")
+            root_ancestors = (self._app_obj,)
             try:
                 runtime.lifespan_stack.enter_context(_enter_shared_lifespan(self._app_obj, loop=lifespan_loop))
             except Exception as exc:
                 raise WorkerStartupError("/", "lifespan") from exc
-        for (_prefix, app_obj, _protocol), resolved in zip(
-            runtime.resolved_mounts, runtime.resolved_mount_protocols, strict=True
-        ):
-            if resolved == "asgi":
-                try:
-                    state = runtime.lifespan_stack.enter_context(_enter_shared_lifespan(app_obj, loop=lifespan_loop))
-                    lifespan_states[_prefix] = state
-                except Exception as exc:
-                    raise WorkerStartupError(_prefix, "lifespan") from exc
+        self._enter_mount_lifespans(
+            runtime, id(self._app_obj), lifespan_states, parent_joined="", ancestors=root_ancestors
+        )
+        activate_unbound_discovery()
 
-        mount_runners = _instantiate_mount_runners(
-            runtime.resolved_mounts,
-            loop_pool,
+        top_level_runners = self._build_mount_runners(
+            runtime,
+            self._app_obj,
+            parent_joined="",
+            parent_middlewares=runtime.app_middlewares,
+            parent_context=self._exception_context,
             lifespan_states=lifespan_states,
         )
-        self._ws_bridge = self._build_asgi_websocket_registry(mount_runners)
+        mount_runners = [
+            (prefix, runner, protocol)
+            for (prefix, _target, _declared), (_relative, _joined, runner, protocol) in zip(
+                runtime.resolved_mounts, top_level_runners, strict=True
+            )
+        ]
+        self._ws_bridge = self._build_asgi_websocket_registry(mount_runners, runtime.lazy_targets)
+        mount_runners = wrap_mount_runners(
+            mount_runners,
+            middlewares=runtime.app_middlewares,
+            context=self._exception_context,
+            scheduler=loop_pool,
+        )
         if runtime.has_colocated_workers:
             queues_env = os.environ.get("VERTEBRA_WORKER_QUEUES", "default")
             lane_env = os.environ.get("VERTEBRA_WORKER_LANE_CONCURRENCY", "")
@@ -527,6 +560,128 @@ class Worker:
             worker_id=runtime.worker_idx,
             state="ready",
         )
+
+    def _enter_mount_lifespans(
+        self,
+        runtime: _WorkerRuntime,
+        parent_key: int,
+        lifespan_states: dict[str, dict[str, Any]] | None,
+        *,
+        parent_joined: str,
+        ancestors: tuple[Vertebra, ...],
+    ) -> None:
+        """Enter the lifespans of one app's ``Vertebra`` and ASGI children, each before its own children.
+
+        A ``Vertebra`` child's discovery documents are activated at its joined prefix before its
+        lifespan starts. Joined prefixes come from the walk path, so an app mounted at several
+        paths is activated at each.
+
+        Args:
+            runtime: Worker runtime holding the mount tree, loop pool, and lifespan exit stack.
+            parent_key: ``id()`` of the app whose children are entered.
+            lifespan_states: Receives top-level states keyed by declared prefix, or ``None`` below
+                the top level, where ASGI states go to ``runtime.nested_lifespan_states`` keyed by
+                ``id(target)``.
+            parent_joined: Joined prefix where the parent is served, ``""`` for the root.
+            ancestors: ``Vertebra`` apps enclosing the children, outermost first.
+
+        Raises:
+            WorkerStartupError: A child lifespan failed; ``prefix`` is its joined prefix.
+        """
+        lifespan_loop = self._lifespan_loop(runtime)
+        for prefix, target, protocol in runtime.mount_tree[parent_key]:
+            if protocol not in {"vertebra", "asgi"}:
+                continue
+            joined_prefix = f"{parent_joined}{_normalize_mount_prefix(prefix)}"
+            if protocol == "vertebra":
+                target._activate_discovery(joined_prefix, ancestors=ancestors)
+            try:
+                state = runtime.lifespan_stack.enter_context(_enter_shared_lifespan(target, loop=lifespan_loop))
+            except Exception as exc:
+                raise WorkerStartupError(joined_prefix, "lifespan") from exc
+            if lifespan_states is not None:
+                lifespan_states[prefix] = state
+            elif protocol == "asgi":
+                runtime.nested_lifespan_states[id(target)] = state
+            if protocol == "vertebra":
+                self._enter_mount_lifespans(
+                    runtime, id(target), None, parent_joined=joined_prefix, ancestors=(*ancestors, target)
+                )
+
+    def _build_mount_runners(
+        self,
+        runtime: _WorkerRuntime,
+        parent: Any,
+        *,
+        parent_joined: str,
+        parent_middlewares: tuple[MiddlewareCallable, ...],
+        parent_context: ExceptionDispatchContext,
+        lifespan_states: Mapping[str, dict[str, Any]] | None,
+    ) -> list[tuple[str, str, Any, str]]:
+        """Build a runner for each of one app's mounts, with a ``MountedAppRunner`` per ``Vertebra`` mount.
+
+        Joined prefixes come from the walk path, so an app mounted at several paths gets a
+        separate runner tree for each.
+
+        Args:
+            runtime: Worker runtime holding the mount tree, nested lifespan states, loop pool, and executor.
+            parent: App whose mounts are built.
+            parent_joined: Joined prefix where ``parent`` is served, ``""`` for the root.
+            parent_middlewares: Python middleware of ``parent``, outer to inner. Below the top level
+                this is empty, because a mounted app's own runner already runs its middleware.
+            parent_context: Exception dispatch context of ``parent``.
+            lifespan_states: Top-level states keyed by declared prefix, or ``None`` below the top level,
+                where ASGI states come from ``runtime.nested_lifespan_states``.
+
+        Returns:
+            ``(relative_prefix, joined_prefix, runner, protocol)`` for each mount in declared order.
+            Nested ASGI runners are plain ``AsgiRunner`` instances.
+
+        Raises:
+            WorkerStartupError: An RSGI child's ``__rsgi_init__`` failed.
+        """
+        runners: list[tuple[str, str, Any, str]] = []
+        for prefix, target, protocol in runtime.mount_tree[id(parent)]:
+            relative = _normalize_mount_prefix(prefix)
+            joined = f"{parent_joined}{relative}"
+            if protocol == "vertebra":
+                context = _build_exception_context(target, parent_context.error_handler)
+                children = self._build_mount_runners(
+                    runtime,
+                    target,
+                    parent_joined=joined,
+                    parent_middlewares=(),
+                    parent_context=context,
+                    lifespan_states=None,
+                )
+                runner: Any = MountedAppRunner(
+                    target,
+                    prefix=relative,
+                    joined_prefix=joined,
+                    context=context,
+                    middlewares=_resolve_app_middlewares(target, rust_offload_active=False),
+                    children=children,
+                    parent_middlewares=parent_middlewares,
+                    parent_context=parent_context,
+                    executor=runtime.executor,
+                )
+                runners.append((relative, joined, runner, protocol))
+                continue
+            if lifespan_states is not None:
+                runner_prefix = prefix
+                state = lifespan_states.get(prefix)
+            else:
+                runner_prefix = joined
+                state = runtime.nested_lifespan_states.get(id(target))
+            [(_, runner, resolved)] = _instantiate_mount_runners(
+                [(runner_prefix, target, protocol)],
+                runtime.loop_pool,
+                lifespan_states={runner_prefix: state} if state is not None else None,
+            )
+            if lifespan_states is None and isinstance(runner, _AsgiMountRunner):
+                runner = runner.runner
+            runners.append((relative, joined, runner, resolved))
+        return runners
 
     def _run_batch_loop(self, runtime: _WorkerRuntime) -> None:
         """Poll native request batches until shutdown and dispatch each non-empty batch."""
@@ -896,37 +1051,39 @@ class Worker:
                 self._handle_reserved_request(batch[0], loop_pool)
                 return
 
-            if single_root_asgi is not None and isinstance(batch, RequestBatch):
-                drive_asgi_batch(
-                    single_root_asgi.dispatch_app,
-                    batch,
-                    loop_obj=loop_pool.primary_loop,
-                    root_path="",
-                    lifespan_state=single_root_asgi.lifespan_state or None,
+            if (
+                (single_root_asgi is not None or single_root_rsgi is not None or single_root_wsgi is not None)
+                and isinstance(batch, RequestBatch)
+                and not (
+                    self._worker_discovery_paths
+                    and requests_discovery_document(batch, self._discovery_documents, self._worker_discovery_paths)
                 )
+            ):
+                if single_root_asgi is not None:
+                    drive_asgi_batch(
+                        single_root_asgi.dispatch_app,
+                        batch,
+                        loop_obj=loop_pool.primary_loop,
+                        root_path="",
+                        lifespan_state=single_root_asgi.lifespan_state or None,
+                    )
+                elif single_root_rsgi is not None:
+                    drive_rsgi_batch(
+                        single_root_rsgi._target,
+                        batch,
+                        loop_obj=loop_pool.primary_loop,
+                        root_path="",
+                        scheme=single_root_rsgi._scheme,
+                        server=single_root_rsgi._server,
+                        client=single_root_rsgi._client,
+                    )
+                elif single_root_wsgi is not None:
+                    drive_wsgi_batch(single_root_wsgi.app, batch, root_path="")
                 return
 
-            if single_root_rsgi is not None and isinstance(batch, RequestBatch):
-                drive_rsgi_batch(
-                    single_root_rsgi._target,
-                    batch,
-                    loop_obj=loop_pool.primary_loop,
-                    root_path="",
-                    scheme=single_root_rsgi._scheme,
-                    server=single_root_rsgi._server,
-                    client=single_root_rsgi._client,
-                )
-                return
-
-            if single_root_wsgi is not None and isinstance(batch, RequestBatch):
-                drive_wsgi_batch(
-                    single_root_wsgi.app,
-                    batch,
-                    root_path="",
-                )
-                return
-
-            partitioned = partition_batch(batch, compiled_handlers, mount_runners)
+            partitioned = partition_batch(
+                batch, compiled_handlers, mount_runners, discovery_documents=self._discovery_documents
+            )
             dispatch_batch(
                 partitioned,
                 mount_runners,
@@ -1128,45 +1285,48 @@ class Worker:
         else:
             self._handle_zpage_request(req, loop_pool)
 
-    def _build_asgi_websocket_registry(self, mount_runners: Sequence[tuple[str, Any, str]]) -> AsgiWebSocketRegistry:
-        """Construct the worker's WebSocket bridge registry, blocking WSGI mount prefixes.
+    def _build_asgi_websocket_registry(
+        self,
+        mount_runners: Sequence[tuple[str, Any, str]],
+        lazy_targets: Mapping[tuple[int, str, str], Any],
+    ) -> AsgiWebSocketRegistry:
+        """Construct the worker's WebSocket bridge registry over the whole mount tree.
 
-        A ``Vertebra`` application's native WebSocket routes are matched ahead of every mount.
+        A ``Vertebra`` application's native WebSocket routes, including those of mounted and
+        lazily mounted apps, are matched ahead of every mount. ASGI and RSGI mounts at any
+        depth serve under their joined prefixes, and an empty joined prefix makes the root
+        target. WSGI prefixes and the rest of each mounted ``Vertebra`` prefix are rejected.
+
+        Args:
+            mount_runners: Top-level ``(prefix, runner, protocol)`` entries.
+            lazy_targets: ``(id(parent), declared_prefix, target_spec)`` to each resolved lazy target.
 
         Raises:
-            WorkerStartupError: Native WebSocket routes conflict or fail to compile; the
-                phase is ``"websocket"``.
+            WorkerStartupError: Native WebSocket routes conflict or fail to compile, or a child
+                of a mounted ``Vertebra`` app serves WebSockets at the root beside another root
+                target; the phase is ``"websocket"``. Two top-level root targets do not raise:
+                the last one serves, as it does for HTTP.
         """
         websocket_router: WebSocketRouter | None = None
         if isinstance(self._app_obj, Vertebra):
+
+            def _resolve_lazy(parent: Vertebra, prefix: str, spec: str) -> Any:
+                return lazy_targets.get((id(parent), prefix, spec))
+
             try:
-                websocket_router = WebSocketRouter.from_app(self._app_obj) or None
+                websocket_router = WebSocketRouter.from_app(self._app_obj, resolve_lazy=_resolve_lazy) or None
             except ImproperConfigurationError as exc:
                 raise WorkerStartupError("/", "websocket") from exc
-        root_target: AsgiWebSocketTarget | None = None
-        mounted_targets: list[tuple[str, AsgiWebSocketTarget]] = []
+        targets: list[_WebSocketMountTarget] = []
         blocked_prefixes: list[str] = []
-        for prefix, adapter, proto in mount_runners:
-            if proto == "wsgi":
-                blocked_prefixes.append(prefix)
-                continue
-            if proto == "rsgi" and isinstance(adapter, RsgiAdapter):
-                target = AsgiWebSocketTarget(app=RsgiWebSocketApp(adapter._target), root_path=prefix)
-            elif proto == "asgi":
-                runner = adapter._runner if isinstance(adapter, _AsgiMountRunner) else adapter
-                if not isinstance(runner, AsgiRunner):
-                    continue
-                target = AsgiWebSocketTarget(
-                    app=runner.dispatch_app,
-                    root_path=prefix,
-                    lifespan_state=runner.lifespan_state,
-                )
-            else:
-                continue
-            if prefix == "":
-                root_target = target
-            else:
-                mounted_targets.append((prefix, target))
+        _collect_websocket_targets(mount_runners, targets, blocked_prefixes)
+        root_entries = [entry for entry in targets if entry.prefix == ""]
+        if len(root_entries) > 1 and any(entry.parent_prefix is not None for entry in root_entries):
+            labels = [entry.label for entry in root_entries]
+            msg = f"{len(labels)} mounts serve WebSockets at /: {', '.join(labels[:-1])} and {labels[-1]}"
+            raise WorkerStartupError("/", "websocket") from ImproperConfigurationError(msg)
+        root_target = root_entries[-1].target if root_entries else None
+        mounted_targets = [(entry.prefix, entry.target) for entry in targets if entry.prefix != ""]
 
         def _submit_rejection(
             request_id: int,
@@ -1510,11 +1670,14 @@ class _WorkerRuntime:
         "has_async_handlers",
         "has_colocated_workers",
         "has_sync_thread",
+        "lazy_targets",
         "lifespan_stack",
         "loop_pool",
         "mount_lookup",
         "mount_runners",
+        "mount_tree",
         "native_only",
+        "nested_lifespan_states",
         "notify_fd",
         "resolved_mount_protocols",
         "resolved_mounts",
@@ -1532,6 +1695,8 @@ class _WorkerRuntime:
         compiled_handlers: dict[int, HandlerSpec],
         resolved_mounts: list[tuple[str, Any, str]],
         resolved_mount_protocols: list[str],
+        mount_tree: dict[int, list[tuple[str, Any, str]]],
+        lazy_targets: dict[tuple[int, str, str], Any],
         has_async_handlers: bool,
         has_sync_thread: bool,
         has_colocated_workers: bool,
@@ -1546,6 +1711,9 @@ class _WorkerRuntime:
         self.compiled_handlers = compiled_handlers
         self.resolved_mounts = resolved_mounts
         self.resolved_mount_protocols = resolved_mount_protocols
+        self.mount_tree = mount_tree
+        self.lazy_targets = lazy_targets
+        self.nested_lifespan_states: dict[int, dict[str, Any]] = {}
         self.has_async_handlers = has_async_handlers
         self.has_sync_thread = has_sync_thread
         self.has_colocated_workers = has_colocated_workers
@@ -1568,6 +1736,170 @@ class _WorkerRuntime:
         self.colocated_drain_s: float = _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS
         self.colocated_future: concurrent.futures.Future[Any] | None = None
         self.colocated_task: asyncio.Task[Any] | None = None
+
+
+def _resolve_mounts(
+    mounts: Sequence[tuple[str, Any, str]],
+    *,
+    native: bool,
+    parent_prefix: str = "",
+) -> list[tuple[str, Any, str]]:
+    """Import lazy ``module:attr`` mount targets and run the integration hook on each import.
+
+    Args:
+        mounts: ``(prefix, target, protocol)`` entries as declared on their parent app.
+        native: Whether native dispatch is enabled, forwarded to ``ensure_vertebra_integration``.
+        parent_prefix: Joined prefix of the parent app, prepended to prefixes in errors.
+
+    Returns:
+        The entries in order with every target resolved and declared protocols kept.
+
+    Raises:
+        WorkerStartupError: A lazy target failed to import; ``prefix`` is its joined prefix.
+    """
+    resolved: list[tuple[str, Any, str]] = []
+    for prefix, target, protocol in mounts:
+        try:
+            resolved_target = resolve_mount_target(target, prefix=prefix)
+        except Exception as exc:
+            raise WorkerStartupError(f"{parent_prefix}{prefix}", "import") from exc
+        if isinstance(target, str):
+            integrations = ensure_module("vertebra.cli.plugin_registry")
+            integrations.ensure_vertebra_integration(resolved_target, native=native)
+        resolved.append((prefix, resolved_target, protocol))
+    return resolved
+
+
+def _collect_mount_tree(
+    parent_key: int,
+    parent_prefix: str,
+    mounts: Sequence[tuple[str, Any, str]],
+    *,
+    native: bool,
+    configured: InterfaceMode,
+    mount_tree: dict[int, list[tuple[str, Any, str]]],
+    lazy_targets: dict[tuple[int, str, str], Any],
+) -> list[tuple[str, Any, str]]:
+    """Resolve one app's mounts and record them and every ``Vertebra`` descendant in ``mount_tree``.
+
+    Each app is walked once, the first place it appears, so lazy targets resolve once.
+
+    Args:
+        parent_key: ``id()`` of the app that declares ``mounts``.
+        parent_prefix: Joined prefix where that app is served, ``""`` for the root.
+        mounts: The app's declared ``(prefix, target, protocol)`` entries.
+        native: Whether native dispatch is enabled.
+        configured: Configured gateway interface used to detect ``"auto"`` protocols.
+        mount_tree: Receives ``id(app)`` to ``(relative_prefix, target, protocol)`` children, with
+            ``Vertebra`` targets marked ``"vertebra"``.
+        lazy_targets: Receives ``(id(app), declared_prefix, target_spec)`` to each resolved lazy target.
+
+    Returns:
+        The app's mounts with targets resolved and declared protocols kept.
+    """
+    resolved = _resolve_mounts(mounts, native=native, parent_prefix=parent_prefix)
+    children: list[tuple[str, Any, str]] = []
+    mount_tree[parent_key] = children
+    for (prefix, raw_target, _declared), (_prefix, target, protocol) in zip(mounts, resolved, strict=True):
+        if isinstance(raw_target, str):
+            lazy_targets[(parent_key, prefix, raw_target)] = target
+        if isinstance(target, Vertebra):
+            children.append((prefix, target, "vertebra"))
+            if id(target) not in mount_tree:
+                _collect_mount_tree(
+                    id(target),
+                    f"{parent_prefix}{_normalize_mount_prefix(prefix)}",
+                    target.mounts,
+                    native=native,
+                    configured=configured,
+                    mount_tree=mount_tree,
+                    lazy_targets=lazy_targets,
+                )
+            continue
+        resolved_protocol = detect_interface(target, configured=configured) if protocol == "auto" else protocol
+        children.append((prefix, target, resolved_protocol))
+    return resolved
+
+
+class _WebSocketMountTarget(msgspec.Struct, frozen=True):
+    """One ASGI or RSGI mount that serves WebSockets under its joined prefix.
+
+    Attributes:
+        prefix: Joined mount prefix; empty for the root.
+        target: Bridge target serving the mount.
+        label: Description of the mounted application for startup errors.
+        parent_prefix: Joined prefix of the mounted ``Vertebra`` app the mount belongs to, or
+            ``None`` for a top-level mount.
+    """
+
+    prefix: str
+    target: AsgiWebSocketTarget
+    label: str
+    parent_prefix: str | None = None
+
+
+def _describe_mounted_app(app: Any, parent_prefix: str | None) -> str:
+    """Return ``module:qualname`` for ``app``, noting the mounted ``Vertebra`` app that owns it."""
+    name = getattr(app, "__qualname__", None) or type(app).__qualname__
+    module = getattr(app, "__module__", None) or type(app).__module__
+    label = f"{module}:{name}"
+    if parent_prefix is None:
+        return label
+    return f"{label} (in the Vertebra app mounted at {parent_prefix or '/'})"
+
+
+def _collect_websocket_targets(
+    entries: Iterable[tuple[str, Any, str]],
+    targets: list[_WebSocketMountTarget],
+    blocked_prefixes: list[str],
+    parent_prefix: str | None = None,
+) -> None:
+    """Record WebSocket targets and blocked prefixes for mounts and their mounted descendants.
+
+    Args:
+        entries: ``(joined_prefix, runner, protocol)`` for each mount of one app.
+        targets: Receives one entry for each ASGI and RSGI mount.
+        blocked_prefixes: Receives the joined prefix of each WSGI mount and each non-empty
+            ``Vertebra`` mount prefix.
+        parent_prefix: Joined prefix of the mounted ``Vertebra`` app owning ``entries``, or
+            ``None`` for the top-level mounts.
+    """
+    for prefix, runner, protocol in entries:
+        if protocol == "wsgi":
+            blocked_prefixes.append(prefix)
+        elif protocol == "vertebra":
+            if prefix:
+                blocked_prefixes.append(prefix)
+            _collect_websocket_targets(
+                ((joined, child, child_protocol) for _relative, joined, child, child_protocol in runner.children),
+                targets,
+                blocked_prefixes,
+                prefix,
+            )
+        elif protocol == "rsgi" and isinstance(runner, RsgiAdapter):
+            targets.append(
+                _WebSocketMountTarget(
+                    prefix=prefix,
+                    target=AsgiWebSocketTarget(app=RsgiWebSocketApp(runner._target), root_path=prefix),
+                    label=_describe_mounted_app(runner._app, parent_prefix),
+                    parent_prefix=parent_prefix,
+                )
+            )
+        elif protocol == "asgi":
+            asgi_runner = runner._runner if isinstance(runner, _AsgiMountRunner) else runner
+            if isinstance(asgi_runner, AsgiRunner):
+                targets.append(
+                    _WebSocketMountTarget(
+                        prefix=prefix,
+                        target=AsgiWebSocketTarget(
+                            app=asgi_runner.dispatch_app,
+                            root_path=prefix,
+                            lifespan_state=asgi_runner.lifespan_state,
+                        ),
+                        label=_describe_mounted_app(asgi_runner._app, parent_prefix),
+                        parent_prefix=parent_prefix,
+                    )
+                )
 
 
 def _build_exception_context(app_obj: Any, error_handler: Callable[..., Any] | None) -> ExceptionDispatchContext:
@@ -1612,18 +1944,38 @@ def _log_ws_future_error(future: concurrent.futures.Future[Any]) -> None:
         logger.error("ASGI WebSocket operation failed", exc_info=exc)
 
 
-def _resolve_app_middlewares(app_obj: Any) -> tuple[MiddlewareCallable, ...]:
-    """Assemble active built-in fallback middlewares and user app middleware for a Vertebra app."""
+def _resolve_app_middlewares(
+    app_obj: Any,
+    *,
+    rust_offload_active: bool | None = None,
+) -> tuple[MiddlewareCallable, ...]:
+    """Assemble the built-in fallbacks and user middleware a Vertebra app runs in Python.
+
+    Rust offloads built-ins only for the root app, so a mounted app resolves with
+    ``rust_offload_active=False`` and runs every fallback itself.
+
+    Args:
+        app_obj: Application whose middleware is resolved; anything but a ``Vertebra`` app has none.
+        rust_offload_active: Whether Rust serves this app's built-ins. ``None`` reads the process flag.
+
+    Returns:
+        Built-in fallbacks followed by the app's middleware, outer to inner. Under offload, entries
+        whose class sets ``rust_offloaded = True`` are left out.
+    """
     if not isinstance(app_obj, Vertebra):
         return ()
+    offload_active = is_rust_offload_active() if rust_offload_active is None else rust_offload_active
     builtin = build_builtin_middlewares(
         proxy_headers_config=app_obj.proxy_headers_config,
         allowed_hosts_config=app_obj.allowed_hosts_config,
         cors_config=app_obj.cors_config,
         compression_config=app_obj.compression_config,
         request_logging_config=app_obj.request_logging_config,
-        app=app_obj,
+        rust_offload_active=offload_active,
     )
-    if not builtin and not app_obj.middleware:
+    app_middleware = app_obj.middleware
+    if offload_active:
+        app_middleware = tuple(mw for mw in app_middleware if not getattr(type(mw), "rust_offloaded", False))
+    if not builtin and not app_middleware:
         return ()
-    return (*builtin, *app_obj.middleware)
+    return (*builtin, *app_middleware)

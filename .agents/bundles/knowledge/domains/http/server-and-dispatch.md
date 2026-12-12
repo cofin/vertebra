@@ -10,8 +10,11 @@ tags:
   - rust
 generated:
   by: flow/0.26.0
-  at: "2026-11-04T04:33:00Z"
+  at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-12T01:56:52Z"
+    commit: 565e5a797
   - by: agent:flow-learn
     at: "2026-12-10T22:36:00Z"
     commit: 045964f1
@@ -127,8 +130,8 @@ sources:
 
 | Symbol | Module | Responsibility |
 |---|---|---|
-| [`HandlerId`](../../../../../src/rs/vertebra-http/src/routing.rs)[^src-vertebra-http-src-routing-rs] (`u64`) / `MOUNT_HANDLER_BASE` / `ZPAGES_HANDLER_ID` / `handler_id` / `RouteEntry` / `RouteTable` | `vertebra_http::routing` | FNV-1a handler IDs shared with Python, `MOUNT_HANDLER_BASE \| mount_idx` across `GET`..`HEAD`/`OPTIONS`, reserved `ZPAGES_HANDLER_ID`, and startup builder (`insert`, `insert_with_id`, `insert_mount_prefix_indexed`, `into_entries`). |
-| [`Router`](../../../../../src/rs/vertebra-http/src/routing.rs) / `RouteMatch` / `RouterError` (`NotFound`, `MethodNotAllowed`) | `vertebra_http::routing` | One `matchit 0.9` tree per method via `vertebra_core::router::normalize_typed_path`; zero-alloc `lookup_method` and `allowed_methods`. |
+| [`HandlerId`](../../../../../src/rs/vertebra-http/src/routing.rs)[^src-vertebra-http-src-routing-rs] (`u64`) / `MOUNT_HANDLER_BASE` / `ZPAGES_HANDLER_ID` / `handler_id` / `RouteTable` | `vertebra_http::routing` | FNV-1a handler IDs shared with Python, `MOUNT_HANDLER_BASE \| mount_idx` for every HTTP method, reserved `ZPAGES_HANDLER_ID`, and startup builder (`insert`, `insert_with_id`, `insert_mount_prefix`, `insert_mount_prefix_indexed`) over crate-private `RouteEntry` rows. |
+| [`Router`](../../../../../src/rs/vertebra-http/src/routing.rs) / `RouteMatch` / `RouterError` (`NotFound`, `MethodNotAllowed`) | `vertebra_http::routing` | `Router::from_table` (the only constructor) builds one `matchit 0.9` tree per method via `vertebra_core::router::normalize_typed_path` and a longest-first mount prefix list beside them; zero-alloc `lookup_method` and `allowed_methods`. |
 
 ## Batching, dispatch, and correlation
 

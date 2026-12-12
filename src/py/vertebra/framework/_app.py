@@ -7,9 +7,13 @@ sub-application mounting, handler ID indexing, and startup/shutdown lifecycle ho
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 import inspect
+import logging
 import os
+import threading
+import weakref
 from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -83,7 +87,23 @@ if TYPE_CHECKING:
     from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
 
-__all__ = ("CrossOriginIsolationPolicy", "HandlerInfo", "LifecycleHook", "State", "Vertebra", "_make_handler_id")
+__all__ = (
+    "CrossOriginIsolationPolicy",
+    "HandlerInfo",
+    "LifecycleHook",
+    "State",
+    "Vertebra",
+    "_make_handler_id",
+    "activate_unbound_discovery",
+    "building_mount_target",
+    "mark_mount_target",
+)
+
+logger = logging.getLogger(__name__)
+_INSTANCES: weakref.WeakSet[Vertebra] = weakref.WeakSet()
+_BUILDING_MOUNT_TARGET: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_vertebra_building_mount_target", default=False
+)
 
 
 class State(dict[str, Any]):
@@ -106,6 +126,7 @@ class Vertebra:
     """High-performance application container for routing, DI, procedures, plugins, and lifecycle hooks."""
 
     __slots__ = (
+        "__weakref__",
         "_after_exception",
         "_allowed_hosts_config",
         "_before_send",
@@ -122,11 +143,15 @@ class Vertebra:
         "_di_check_graph_divergence",
         "_di_check_graph_divergence_ignore",
         "_discovery_documents",
+        "_discovery_lock",
+        "_discovery_revision",
         "_exception_handlers",
         "_guards",
         "_handler_index",
         "_handlers",
         "_middleware",
+        "_mount_paths",
+        "_mount_target",
         "_mounts",
         "_openapi_builder",
         "_openapi_config",
@@ -151,6 +176,7 @@ class Vertebra:
         "_websocket_handlers",
         "_websocket_routes",
         "_welcome_route_active",
+        "_worker_discovery_paths",
     )
 
     def __init__(
@@ -267,6 +293,12 @@ class Vertebra:
         self._route_layers: dict[int, _RouteLayers] = {}
         self._mounts: list[tuple[str, Any, str]] = []
         self._discovery_documents: dict[str, DiscoveryDocument] = {}
+        self._discovery_lock = threading.Lock()
+        self._discovery_revision = 0
+        self._worker_discovery_paths: set[str] = set()
+        self._mount_paths: tuple[tuple[str, tuple[Vertebra, ...]], ...] = ()
+        self._mount_target = _BUILDING_MOUNT_TARGET.get()
+        _INSTANCES.add(self)
         self._openapi_config: Any = app_config.openapi_config
         self._openapi_builder: Any = None
         self._dependencies: dict[DependencyKey, Provider] = coerce_dependencies(app_config.dependencies)
@@ -565,26 +597,35 @@ class Vertebra:
         )
 
     def publish_discovery_document(self, document: DiscoveryDocument) -> bool:
-        """Store a discovery document and hand it to the ingress when one is running.
+        """Store a discovery document and hand it to the ingress under every path the app is served at.
 
-        A later document at the same path replaces the earlier one. Mounts register their own
-        Python route for the path, which answers whenever the ingress does not hold the document.
+        A later document at the same path replaces the earlier one. Until the worker activates the
+        app at its mount paths the document stays local. Mounts register their own Python route for
+        the path, which answers whenever the ingress does not hold the document. A path where an
+        enclosing app already holds a document keeps that document.
 
         Args:
             document: The document to publish.
 
         Returns:
-            Whether the ingress holds the document after the call.
+            Whether the ingress holds the document at every path it was sent to. ``False`` when it
+            was sent nowhere.
+
+        Raises:
+            ValueError: The document path joined with a mount path exceeds the ingress limit.
         """
-        self._discovery_documents[document.path] = document
-        return discovery_publish(
-            document.path,
-            document.body,
-            document.content_type,
-            document.etag,
-            document.headers,
-            document.preflight_headers,
-        )
+        with self._discovery_lock:
+            self._discovery_documents[document.path] = document
+            self._discovery_revision += 1
+            mount_paths = self._mount_paths
+        held = {
+            mount_path: self._send_discovery_document(document, mount_path)
+            for mount_path, ancestors in mount_paths
+            if not self._is_shadowed(f"{mount_path}{document.path}", ancestors)
+        }
+        if "" in held:
+            self._track_root_document(document.path, held=held[""])
+        return bool(held) and all(held.values())
 
     def extend_dependencies(self, dependencies: DependencyInput) -> DIRegistry:
         """Merge additional dependencies into the application's frozen DIRegistry after init."""
@@ -603,19 +644,19 @@ class Vertebra:
         return new_registry
 
     def add_route(self, route: Route) -> None:
-        """Append a single Route definition, bind its DI registry, index its handler, and notify plugins."""
-        if route.name is not None and route.name in self._routes_by_name:
-            msg = f"Duplicate route name {route.name!r}"
-            raise RouteNameCollisionError(msg)
+        """Append a single Route definition, bind its DI registry, index its handler, and notify plugins.
+
+        Raises:
+            RouteNameCollisionError: If the route name is already registered.
+            ImproperConfigurationError: If the HTTP method and path, or the WebSocket path, is already registered.
+        """
+        self._check_route_collisions((route,))
         is_websocket = route.method == WEBSOCKET_METHOD
         if is_websocket and "request" not in self._dependency_scopes:
             msg = (
                 f"WebSocket route {route.path!r} requires the 'request' dependency scope; "
                 f"the app uses {self._dependency_scopes!r}"
             )
-            raise ImproperConfigurationError(msg)
-        if is_websocket and _make_handler_id(WEBSOCKET_METHOD, route.path) in self._websocket_handlers:
-            msg = f"Duplicate WebSocket route path {route.path!r}"
             raise ImproperConfigurationError(msg)
         if is_websocket and route.websocket is not None and is_servable_websocket_handler(route.handler):
             validate_websocket_options(route.websocket)
@@ -741,7 +782,7 @@ class Vertebra:
             return target
 
         if isinstance(target, Router):
-            self._check_route_name_collisions(target.routes)
+            self._check_route_collisions(target.routes)
             self._routers.append(target)
             for route in target.routes:
                 self.add_route(route)
@@ -761,7 +802,7 @@ class Vertebra:
         if isinstance(target, Controller):
             ctrl_cls = type(target)
             ctrl_routes = ctrl_cls.get_routes(target)
-            self._check_route_name_collisions(ctrl_routes)
+            self._check_route_collisions(ctrl_routes)
             self._controllers.append(target)
             for route in ctrl_routes:
                 self.add_route(route)
@@ -772,7 +813,7 @@ class Vertebra:
         if isinstance(target, type) and issubclass(target, Controller):
             ctrl_type: type[Controller] = target
             ctrl_routes = ctrl_type.get_routes(None)
-            self._check_route_name_collisions(ctrl_routes)
+            self._check_route_collisions(ctrl_routes)
             self._controllers.append(target)
             for route in ctrl_routes:
                 self.add_route(route)
@@ -783,7 +824,7 @@ class Vertebra:
         if callable(target):
             routes = getattr(target, "__vertebra_routes__", None)
             if routes:
-                self._check_route_name_collisions(routes)
+                self._check_route_collisions(routes)
                 for route in routes:
                     self.add_route(route)
                 return target
@@ -878,27 +919,30 @@ class Vertebra:
 
         def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
             segments = _compile_path_template(normalized)
-            for method in methods:
-                self.add_route(
-                    Route(
-                        method=method.upper(),
-                        path=normalized,
-                        handler=handler,
-                        segments=segments,
-                        sync_to_thread=sync_to_thread,
-                        dependencies=coerce_dependencies(dependencies),
-                        guards=tuple(guards) if guards else (),
-                        middleware=tuple(middleware) if middleware else (),
-                        tags=tuple(tags),
-                        status_code=status_code,
-                        exception_handlers=dict(exception_handlers) if exception_handlers else {},
-                        opt=dict(merged_opt),
-                        parameters=coerced_params,
-                        type_encoders=dict(type_encoders) if type_encoders else {},
-                        name=name,
-                        include_in_schema=include_in_schema,
-                    )
+            routes = [
+                Route(
+                    method=method.upper(),
+                    path=normalized,
+                    handler=handler,
+                    segments=segments,
+                    sync_to_thread=sync_to_thread,
+                    dependencies=coerce_dependencies(dependencies),
+                    guards=tuple(guards) if guards else (),
+                    middleware=tuple(middleware) if middleware else (),
+                    tags=tuple(tags),
+                    status_code=status_code,
+                    exception_handlers=dict(exception_handlers) if exception_handlers else {},
+                    opt=dict(merged_opt),
+                    parameters=coerced_params,
+                    type_encoders=dict(type_encoders) if type_encoders else {},
+                    name=name,
+                    include_in_schema=include_in_schema,
                 )
+                for method in methods
+            ]
+            self._check_route_collisions(routes)
+            for route in routes:
+                self.add_route(route)
             return handler
 
         return decorator
@@ -1403,16 +1447,34 @@ class Vertebra:
             if self._dependency_context is not None:
                 await self._dependency_context.aclose()
 
-    def _check_route_name_collisions(self, routes: Sequence[Route]) -> None:
-        """Raise RouteNameCollisionError if any route collides with existing or sibling route names."""
-        seen: set[str] = set()
+    def _check_route_collisions(self, routes: Sequence[Route]) -> None:
+        """Reject routes that repeat a registered or sibling route name, HTTP method and path, or WebSocket path.
+
+        Paths compare after normalization, so ``/items``, ``items``, and ``/items/`` are the same path
+        unless a route keeps its trailing slash.
+
+        Raises:
+            RouteNameCollisionError: If a route name is already taken.
+            ImproperConfigurationError: If an HTTP method and path, or a WebSocket path, is already taken.
+        """
+        seen_names: set[str] = set()
+        seen_ids: set[int] = set()
+        welcome_id = _make_handler_id("GET", "/") if self._welcome_route_active else None
         for route in routes:
-            if route.name is None:
-                continue
-            if route.name in self._routes_by_name or route.name in seen:
-                msg = f"Duplicate route name {route.name!r}"
-                raise RouteNameCollisionError(msg)
-            seen.add(route.name)
+            if route.name is not None:
+                if route.name in self._routes_by_name or route.name in seen_names:
+                    msg = f"Duplicate route name {route.name!r}"
+                    raise RouteNameCollisionError(msg)
+                seen_names.add(route.name)
+            route_id = _make_handler_id(route.method, route.path)
+            if route.method == WEBSOCKET_METHOD:
+                if route_id in self._websocket_handlers or route_id in seen_ids:
+                    msg = f"Duplicate WebSocket route path {route.path!r}"
+                    raise ImproperConfigurationError(msg)
+            elif (route_id in self._handlers and route_id != welcome_id) or route_id in seen_ids:
+                msg = f"Handler already registered for path {route.path!r} and http method {route.method}"
+                raise ImproperConfigurationError(msg)
+            seen_ids.add(route_id)
 
     def _check_app_divergence(self, left: DIRegistry, right: DIRegistry) -> None:
         """Check two frozen registries for app-scope divergence according to the configured policy."""
@@ -1556,6 +1618,67 @@ class Vertebra:
 
         for callback in live_config.on_app_ready:
             callback(self)
+
+    def _activate_discovery(
+        self, mount_path: str, *, ancestors: tuple[Vertebra, ...] = (), preloaded: bool = False
+    ) -> None:
+        """Serve this app's discovery documents under ``mount_path`` and send the stored ones there.
+
+        A document the ingress rejects at the joined path is logged and skipped.
+
+        Args:
+            mount_path: Joined prefix the app is served at, ``""`` for the root.
+            ancestors: Enclosing ``Vertebra`` apps, outermost first, whose documents take precedence.
+            preloaded: The ingress already holds the stored documents at the root, as a shared-memory
+                server reads the root app's documents when it starts.
+        """
+        with self._discovery_lock:
+            if any(path == mount_path for path, _ancestors in self._mount_paths):
+                return
+            self._mount_paths = (*self._mount_paths, (mount_path, ancestors))
+            documents = tuple(self._discovery_documents.values())
+        for document in documents:
+            if self._is_shadowed(f"{mount_path}{document.path}", ancestors):
+                continue
+            try:
+                held = self._send_discovery_document(document, mount_path)
+            except ValueError as exc:
+                held = False
+                logger.warning("Skipped discovery document %s%s of %r: %s", mount_path, document.path, self, exc)
+            if not mount_path:
+                self._track_root_document(document.path, held=held or preloaded)
+
+    def _track_root_document(self, path: str, *, held: bool) -> None:
+        """Record whether the ingress holds this app's document at root ``path`` or the worker must answer it."""
+        with self._discovery_lock:
+            if held:
+                self._worker_discovery_paths.discard(path)
+            else:
+                self._worker_discovery_paths.add(path)
+
+    @staticmethod
+    def _send_discovery_document(document: DiscoveryDocument, mount_path: str) -> bool:
+        """Hand ``document`` to the ingress at ``mount_path`` joined with its path."""
+        return discovery_publish(
+            f"{mount_path}{document.path}",
+            document.body,
+            document.content_type,
+            document.etag,
+            document.headers,
+            document.preflight_headers,
+        )
+
+    @staticmethod
+    def _is_shadowed(full_path: str, ancestors: tuple[Vertebra, ...]) -> bool:
+        """Return whether an enclosing app holds a document served at ``full_path``."""
+        for ancestor in ancestors:
+            with ancestor._discovery_lock:
+                if any(
+                    full_path.startswith(path) and full_path[len(path) :] in ancestor._discovery_documents
+                    for path, _ancestors in ancestor._mount_paths
+                ):
+                    return True
+        return False
 
     def _refresh_bound_route_metadata(self) -> None:
         """Rebind app guards, exception handlers, opt, parameters, and type_encoders around route-own values."""
@@ -1768,6 +1891,47 @@ class Vertebra:
             return handler_fn(*args, **kwargs)
 
         return _sync_wrapper
+
+
+@contextlib.contextmanager
+def building_mount_target() -> Generator[None]:
+    """Mark every ``Vertebra`` app constructed in this context on this thread as a mount target.
+
+    Wrap the import or factory call that produces a mount target. ``activate_unbound_discovery``
+    never activates a mount target at its own paths, so an app one worker thread is still
+    resolving cannot be published at its bare paths by another worker thread's unbound pass.
+    The mark follows the current context, so an app built on another thread, such as one a
+    factory builds on a thread pool, is covered only once ``mark_mount_target`` marks it as the
+    resolved target.
+    """
+    token = _BUILDING_MOUNT_TARGET.set(True)
+    try:
+        yield
+    finally:
+        _BUILDING_MOUNT_TARGET.reset(token)
+
+
+def mark_mount_target(target: object) -> None:
+    """Mark ``target`` as a mount target when it is a ``Vertebra`` app.
+
+    Args:
+        target: A resolved mount target of any interface.
+    """
+    if isinstance(target, Vertebra):
+        target._mount_target = True
+
+
+def activate_unbound_discovery() -> None:
+    """Activate every live ``Vertebra`` app that no mount activated and no mount target resolution built.
+
+    Apps the worker never mounts, such as one built in the app module for other code to serve,
+    keep publishing their discovery documents at the paths they declare. Apps built inside
+    ``building_mount_target``, including any built while a lazily mounted module imports, publish
+    only under the mount paths their worker activates.
+    """
+    for app in tuple(_INSTANCES):
+        if not app._mount_paths and not app._mount_target:
+            app._activate_discovery("")
 
 
 class _RouteLayers(msgspec.Struct, frozen=True, gc=False):

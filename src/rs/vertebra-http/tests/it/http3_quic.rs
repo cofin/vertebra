@@ -343,7 +343,7 @@ async fn test_run_with_listener_serves_live_http3_and_advertises_alt_svc() {
     let mut table = RouteTable::new();
     table.insert("POST", "/echo");
     table.insert("GET", "/stream");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let collector_tx = spawn_echo_and_stream_worker();
 
@@ -524,7 +524,7 @@ async fn test_strict_tls_profile_restricts_http3_key_exchange_groups() {
 
     let mut table = RouteTable::new();
     table.insert("POST", "/echo");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let collector_tx = spawn_echo_and_stream_worker();
 
@@ -649,7 +649,7 @@ async fn test_http3_shutdown_drains_inflight_request() {
 
     let mut table = RouteTable::new();
     table.insert("GET", "/drain");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
 
     let (collector_tx, mut collector_rx) = mpsc::channel::<PendingRequest>(8);
@@ -745,7 +745,7 @@ async fn test_run_with_listener_omits_alt_svc_when_http3_disabled_and_fails_loud
 
     let mut table = RouteTable::new();
     table.insert("POST", "/echo");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let collector_tx = spawn_echo_and_stream_worker();
 
@@ -819,7 +819,7 @@ async fn test_run_with_listener_omits_alt_svc_when_http3_disabled_and_fails_loud
     });
     let mut table = RouteTable::new();
     table.insert("POST", "/echo");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let (tx, _rx) = mpsc::channel(4);
     let res = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1177,7 +1177,7 @@ async fn test_server_webtransport_connect_guards_shm_and_bridges_embedded_sink()
 
     for topology in [Topology::Shm, Topology::Embedded] {
         let (cert_file, key_file, cert_der) = generate_test_tls_files();
-        let router = Arc::new(Router::from_entries(RouteTable::new().into_entries()).unwrap());
+        let router = Arc::new(Router::from_table(RouteTable::new()).unwrap());
         let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
         let collector_tx = spawn_echo_and_stream_worker();
 
@@ -1267,7 +1267,7 @@ async fn test_server_webtransport_connect_guards_shm_and_bridges_embedded_sink()
     }));
 
     let (cert_file, key_file, cert_der) = generate_test_tls_files();
-    let router = Arc::new(Router::from_entries(RouteTable::new().into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(RouteTable::new()).unwrap());
     let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let collector_tx = spawn_echo_and_stream_worker();
 

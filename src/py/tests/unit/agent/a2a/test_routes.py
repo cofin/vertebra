@@ -15,6 +15,7 @@ from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework import Vertebra
 from vertebra.telemetry.otel import TraceContext
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 headers = {"host": "agent.test", "a2a-version": "1.0.1"}
@@ -1102,7 +1103,7 @@ async def test_native_app_shutdown_closes_the_a2a_service() -> None:
 
 @pytest.mark.anyio
 async def test_native_mount_registers_one_shutdown_hook(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Register the A2A shutdown hook once however often the plugin mounts on one app."""
+    """Reject a second mount on one app and still close the A2A service once on shutdown."""
 
     plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig()))
     service = plugin.a2a_service
@@ -1117,7 +1118,8 @@ async def test_native_mount_registers_one_shutdown_hook(monkeypatch: pytest.Monk
     monkeypatch.setattr(service, "aclose", counting_close)
     app = Vertebra()
     plugin.mount_native(app)
-    plugin.mount_native(app)
+    with pytest.raises(ImproperConfigurationError, match="Handler already registered"):
+        plugin.mount_native(app)
     await app.shutdown()
     assert closes == [None]
 
@@ -1407,7 +1409,8 @@ async def test_a2a_native_mount_via_vertebra_plugins_publishes_card_and_register
         grpc_routes = [route for route in app.routes if route.path.startswith(_GRPC_PREFIX)]
         assert len(grpc_routes) == (11 if grpc_ingress else 0)
 
-        plugin.mount_native(app)
+        with pytest.raises(ImproperConfigurationError, match="Handler already registered"):
+            plugin.mount_native(app)
     finally:
         await app.shutdown()
 

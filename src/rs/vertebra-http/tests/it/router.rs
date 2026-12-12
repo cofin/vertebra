@@ -7,7 +7,7 @@ fn build_router(routes: &[(&str, &str)]) -> Router {
     for (method, path) in routes {
         table.insert(method, path);
     }
-    Router::from_entries(table.into_entries()).unwrap()
+    Router::from_table(table).unwrap()
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn test_encoded_params_skip_mount_catch_alls() {
     let mut table = RouteTable::new();
     table.insert("GET", "/rest/{tenant}/tasks/{task_id}");
     table.insert_mount_prefix("/app");
-    let router = Router::from_entries(table.into_entries()).unwrap();
+    let router = Router::from_table(table).unwrap();
 
     let matched = router.lookup("GET", "/rest/red/tasks/t%2F1").unwrap();
     let encoded = matched.encoded_params();
@@ -100,6 +100,404 @@ fn test_encoded_params_skip_mount_catch_alls() {
     );
 }
 
+#[test]
+fn test_mount_shadows_a_catch_all_at_its_prefix() {
+    use vertebra_http::routing::mount_handler_id;
+
+    let cases: &[(&str, &str, &str, bool)] = &[
+        ("/admin", "/admin/{rest:path}", "/admin/users", false),
+        ("/admin", "/admin/{rest:path}", "/admin", false),
+        ("/admin", "/admin/{rest:path}", "/admin/", false),
+        ("/admin/", "/admin/{tail:path}", "/admin/a/b", false),
+        ("/admin", "/admin/*rest", "/admin/users", false),
+        ("/", "/{rest:path}", "/users", false),
+        ("/admin", "/{rest:path}", "/admin/users", false),
+        ("/admin", "/{rest:path}", "/other/z", true),
+        ("/admin", "/admin/static", "/admin/static", true),
+        ("/admin", "/admin/static", "/admin/users", false),
+        ("/admin", "/admin/x/{rest:path}", "/admin/x/y", true),
+        ("/admin", "/admin/x/{rest:path}", "/admin/users", false),
+        ("/admin", "/admin", "/admin", true),
+    ];
+    for &(prefix, parent, path, parent_wins) in cases {
+        let mut table = RouteTable::new();
+        table.insert("GET", parent);
+        table.insert("POST", parent);
+        table.insert_mount_prefix(prefix);
+        let router = Router::from_table(table)
+            .unwrap_or_else(|e| panic!("{parent} with mount {prefix}: {e}"));
+        for method in ["GET", "POST"] {
+            let expected = if parent_wins {
+                handler_id(method, parent)
+            } else {
+                mount_handler_id(0)
+            };
+            assert_eq!(
+                router.lookup(method, path).unwrap().handler_id,
+                expected,
+                "{method} {path} with {parent} and mount {prefix}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_first_mount_keeps_a_repeated_prefix() {
+    use vertebra_http::routing::mount_handler_id;
+
+    let mut table = RouteTable::new();
+    table.insert_mount_prefix("/admin");
+    table.insert_mount_prefix("/admin/");
+    let router = Router::from_table(table).unwrap();
+    for path in ["/admin", "/admin/", "/admin/users"] {
+        assert_eq!(
+            router.lookup("GET", path).unwrap().handler_id,
+            mount_handler_id(0),
+            "{path}"
+        );
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Handler(u64),
+    NotFound,
+    NotAllowed(Vec<String>),
+}
+
+fn parent(method: &str, path: &str) -> Outcome {
+    Outcome::Handler(handler_id(method, path))
+}
+
+fn mount(index: usize) -> Outcome {
+    Outcome::Handler(vertebra_http::routing::mount_handler_id(index))
+}
+
+fn not_allowed(methods: &[&str]) -> Outcome {
+    Outcome::NotAllowed(methods.iter().map(|m| (*m).to_owned()).collect())
+}
+
+fn compile(routes: &[(&str, &str)], mounts: &[&str]) -> Router {
+    let mut table = RouteTable::new();
+    for (method, path) in routes {
+        table.insert(method, path);
+    }
+    for prefix in mounts {
+        table.insert_mount_prefix(prefix);
+    }
+    Router::from_table(table)
+        .unwrap_or_else(|e| panic!("routes {routes:?} with mounts {mounts:?}: {e}"))
+}
+
+fn outcome(router: &Router, method: &str, path: &str) -> Outcome {
+    use vertebra_http::routing::{RouteResolution, RouterError};
+
+    let by_str = match router.lookup(method, path) {
+        Ok(matched) => Outcome::Handler(matched.handler_id),
+        Err(RouterError::NotFound { .. }) => Outcome::NotFound,
+        Err(RouterError::MethodNotAllowed { allowed, .. }) => Outcome::NotAllowed(allowed),
+    };
+    let parsed = http::Method::from_bytes(method.as_bytes()).unwrap();
+    let by_method = match router.resolve_method(&parsed, path) {
+        RouteResolution::Matched(matched) => Outcome::Handler(matched.handler_id),
+        RouteResolution::NotFound => Outcome::NotFound,
+        RouteResolution::MethodNotAllowed(allowed) => Outcome::NotAllowed(allowed),
+    };
+    assert_eq!(
+        by_str, by_method,
+        "{method} {path}: lookup and resolve_method disagree"
+    );
+    by_str
+}
+
+fn assert_routes(router: &Router, cases: &[(&str, &str, Outcome)]) {
+    for (method, path, expected) in cases {
+        assert_eq!(&outcome(router, method, path), expected, "{method} {path}");
+    }
+}
+
+#[test]
+fn test_parent_keeps_its_methods_at_the_mount_prefix() {
+    let router = compile(&[("GET", "/admin")], &["/admin"]);
+    assert_routes(
+        &router,
+        &[
+            ("GET", "/admin", parent("GET", "/admin")),
+            ("GET", "/admin/", parent("GET", "/admin")),
+            ("POST", "/admin", mount(0)),
+            ("POST", "/admin/", mount(0)),
+            ("HEAD", "/admin", mount(0)),
+            ("HEAD", "/admin/", mount(0)),
+            ("OPTIONS", "/admin/", mount(0)),
+            ("GET", "/admin/users", mount(0)),
+            ("GET", "/administrator", Outcome::NotFound),
+            ("TRACE", "/admin/", mount(0)),
+            ("PURGE", "/admin", mount(0)),
+        ],
+    );
+}
+
+#[test]
+fn test_mount_alone_serves_its_prefix_with_a_trailing_slash() {
+    let router = compile(&[], &["/admin"]);
+    assert_routes(
+        &router,
+        &[
+            ("GET", "/admin", mount(0)),
+            ("GET", "/admin/", mount(0)),
+            ("GET", "/admin/a/b", mount(0)),
+            ("GET", "/adminx", Outcome::NotFound),
+        ],
+    );
+}
+
+#[test]
+fn test_parent_parameter_routes_sit_beside_a_mount() {
+    let router = compile(
+        &[("GET", "/admin/{id}"), ("GET", "/admin/{id}/edit")],
+        &["/admin"],
+    );
+    assert_routes(
+        &router,
+        &[
+            ("GET", "/admin/5", parent("GET", "/admin/{id}")),
+            ("GET", "/admin/5/", parent("GET", "/admin/{id}")),
+            ("GET", "/admin/5/edit", parent("GET", "/admin/{id}/edit")),
+            ("GET", "/admin/5/edit/", parent("GET", "/admin/{id}/edit")),
+            ("GET", "/admin/5/x", mount(0)),
+            ("GET", "/admin", mount(0)),
+            ("GET", "/admin/", mount(0)),
+            ("POST", "/admin/5", mount(0)),
+            ("HEAD", "/admin/5", mount(0)),
+            ("TRACE", "/admin/5", mount(0)),
+        ],
+    );
+    let matched = router.lookup("GET", "/admin/5/").unwrap();
+    assert_eq!(matched.params.get("id"), Some("5"));
+    assert!(
+        router
+            .lookup("POST", "/admin/5")
+            .unwrap()
+            .encoded_params()
+            .is_empty()
+    );
+}
+
+#[test]
+fn test_parent_parameter_route_sits_beside_a_root_mount() {
+    let router = compile(&[("GET", "/{slug}")], &["/"]);
+    assert_routes(
+        &router,
+        &[
+            ("GET", "/foo", parent("GET", "/{slug}")),
+            ("GET", "/foo/", parent("GET", "/{slug}")),
+            ("GET", "/", mount(0)),
+            ("GET", "/a/b", mount(0)),
+            ("POST", "/foo", mount(0)),
+            ("HEAD", "/foo", mount(0)),
+            ("TRACE", "/foo", mount(0)),
+            ("CONNECT", "/foo", mount(0)),
+        ],
+    );
+}
+
+#[test]
+fn test_longest_mount_prefix_wins() {
+    let router = compile(&[("GET", "/a/{rest:path}")], &["/a", "/a/b"]);
+    assert_routes(
+        &router,
+        &[
+            ("GET", "/a", mount(0)),
+            ("GET", "/a/", mount(0)),
+            ("GET", "/a/bc", mount(0)),
+            ("GET", "/a/b", mount(1)),
+            ("GET", "/a/b/", mount(1)),
+            ("GET", "/a/b/c", mount(1)),
+            ("GET", "/ab", Outcome::NotFound),
+        ],
+    );
+}
+
+#[test]
+fn test_root_catch_all_yields_to_a_mount() {
+    let router = compile(
+        &[
+            ("GET", "/{rest:path}"),
+            ("POST", "/{rest:path}"),
+            ("GET", "/admin"),
+        ],
+        &["/admin"],
+    );
+    assert_routes(
+        &router,
+        &[
+            ("GET", "/admin/x", mount(0)),
+            ("POST", "/admin/x", mount(0)),
+            ("GET", "/admin", parent("GET", "/admin")),
+            ("GET", "/admin/", parent("GET", "/admin")),
+            ("POST", "/admin/", mount(0)),
+            ("GET", "/other", parent("GET", "/{rest:path}")),
+            ("POST", "/other/", parent("POST", "/{rest:path}")),
+            ("TRACE", "/other", not_allowed(&["GET", "POST"])),
+        ],
+    );
+}
+
+#[test]
+fn test_deeper_parent_catch_all_beats_a_shallower_mount() {
+    let router = compile(
+        &[("GET", "/admin/{id}"), ("GET", "/admin/{id}/{rest:path}")],
+        &["/admin"],
+    );
+    assert_routes(
+        &router,
+        &[
+            (
+                "GET",
+                "/admin/5/q",
+                parent("GET", "/admin/{id}/{rest:path}"),
+            ),
+            ("GET", "/admin/5", parent("GET", "/admin/{id}")),
+            ("POST", "/admin/5/q", mount(0)),
+        ],
+    );
+}
+
+#[test]
+fn test_mount_takes_every_method_its_parent_routes_do_not_serve() {
+    let router = compile(&[("TRACE", "/admin/{id}")], &["/admin"]);
+    assert_routes(
+        &router,
+        &[
+            ("TRACE", "/admin/a", parent("TRACE", "/admin/{id}")),
+            ("TRACE", "/admin/a/b", mount(0)),
+            ("GET", "/admin/a", mount(0)),
+            ("CONNECT", "/admin/a", mount(0)),
+            ("PURGE", "/admin/a", mount(0)),
+            ("PURGE", "/admin", mount(0)),
+            ("TRACE", "/other", Outcome::NotFound),
+            ("PURGE", "/other", Outcome::NotFound),
+        ],
+    );
+}
+
+#[test]
+fn test_root_mount_skips_a_target_without_a_leading_slash() {
+    let router = compile(&[], &["/"]);
+    assert_routes(
+        &router,
+        &[
+            ("CONNECT", "", Outcome::NotFound),
+            ("CONNECT", "example.com:443", Outcome::NotFound),
+            ("OPTIONS", "*", Outcome::NotFound),
+            ("CONNECT", "/", mount(0)),
+        ],
+    );
+}
+
+#[test]
+fn test_trailing_slashes_fold_onto_the_route_without_them() {
+    let router = compile(
+        &[
+            ("GET", "/users"),
+            ("GET", "/p/{x:int}"),
+            ("GET", "/files/{rest:path}"),
+            ("GET", "/files/readme"),
+            ("POST", "/postonly"),
+            ("GET", "/strict/"),
+            ("GET", "/strict"),
+            ("GET", "/onlyslash/"),
+        ],
+        &[],
+    );
+    assert_routes(
+        &router,
+        &[
+            ("GET", "/users", parent("GET", "/users")),
+            ("GET", "/users/", parent("GET", "/users")),
+            ("GET", "/users//", parent("GET", "/users")),
+            ("GET", "/users///", parent("GET", "/users")),
+            ("GET", "/p/1/", parent("GET", "/p/{x:int}")),
+            ("GET", "/p/1//", parent("GET", "/p/{x:int}")),
+            ("GET", "/files/a/b/", parent("GET", "/files/{rest:path}")),
+            ("GET", "/files/readme/", parent("GET", "/files/readme")),
+            ("GET", "/files/", Outcome::NotFound),
+            ("GET", "/files//", Outcome::NotFound),
+            ("GET", "/", Outcome::NotFound),
+            ("GET", "//", Outcome::NotFound),
+            ("GET", "/nope/", Outcome::NotFound),
+            ("POST", "/users/", not_allowed(&["GET"])),
+            ("HEAD", "/users/", not_allowed(&["GET"])),
+            ("GET", "/postonly/", not_allowed(&["POST"])),
+            ("POST", "/postonly/", parent("POST", "/postonly")),
+            ("POST", "/files/", Outcome::NotFound),
+            ("GET", "/strict", parent("GET", "/strict")),
+            ("GET", "/strict/", parent("GET", "/strict/")),
+            ("GET", "/strict//", parent("GET", "/strict/")),
+            ("GET", "/onlyslash", Outcome::NotFound),
+            ("GET", "/onlyslash//", parent("GET", "/onlyslash/")),
+            ("OPTIONS", "*", Outcome::NotFound),
+        ],
+    );
+    let param = router.lookup("GET", "/p/7//").unwrap();
+    assert_eq!(param.params.get("x"), Some("7"));
+    let rest = router.lookup("GET", "/files/a/b//").unwrap();
+    assert_eq!(rest.params.get("rest"), Some("a/b"));
+    let exact_rest = router.lookup("GET", "/files/a/b").unwrap();
+    assert_eq!(exact_rest.params.get("rest"), Some("a/b"));
+}
+
+#[test]
+fn test_slashes_alone_fold_onto_the_root_route() {
+    let router = compile(&[("GET", "/")], &[]);
+    assert_routes(
+        &router,
+        &[
+            ("GET", "/", parent("GET", "/")),
+            ("GET", "//", parent("GET", "/")),
+            ("GET", "///", parent("GET", "/")),
+            ("POST", "//", not_allowed(&["GET"])),
+        ],
+    );
+}
+
+#[test]
+fn test_trailing_slash_fold_keeps_mount_precedence() {
+    let router = compile(
+        &[
+            ("GET", "/admin"),
+            ("GET", "/{rest:path}"),
+            ("GET", "/deep/{id}/{rest:path}"),
+        ],
+        &["/admin", "/deep"],
+    );
+    assert_routes(
+        &router,
+        &[
+            ("GET", "/admin//", parent("GET", "/admin")),
+            ("GET", "/admin/x/", mount(0)),
+            ("POST", "/admin//", mount(0)),
+            ("GET", "/other//", parent("GET", "/{rest:path}")),
+            ("GET", "/deep/1/q/", parent("GET", "/deep/{id}/{rest:path}")),
+            ("GET", "/deep/1/", mount(1)),
+        ],
+    );
+    let rest = router.lookup("GET", "/other/a//").unwrap();
+    assert_eq!(rest.params.get("rest"), Some("other/a"));
+}
+
+#[test]
+fn test_parameterized_mount_prefix_is_rejected_by_name() {
+    let mut table = RouteTable::new();
+    table.insert("GET", "/t/{id:int}/page");
+    table.insert_mount_prefix("/t/{id:int}");
+    let error = Router::from_table(table)
+        .err()
+        .expect("a parameterized mount prefix must not compile")
+        .to_string();
+    assert!(error.contains("/t/{id:int}"), "{error}");
+}
+
 #[tokio::test]
 async fn test_ingress_hands_matched_params_to_the_worker() {
     use std::sync::Arc;
@@ -113,7 +511,7 @@ async fn test_ingress_hands_matched_params_to_the_worker() {
 
     let mut table = RouteTable::new();
     table.insert("GET", "/rest/{tenant}/tasks/{task_id}");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let (dispatcher, mut direct_rx) = Dispatcher::new_direct(8);
     let dispatcher = Arc::new(dispatcher);
     let (collector, collector_tx) =

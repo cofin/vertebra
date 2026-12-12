@@ -11,8 +11,11 @@ tags:
   - rust
 generated:
   by: flow/0.26.0
-  at: "2026-11-04T04:33:00Z"
+  at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-12T01:56:52Z"
+    commit: 565e5a797
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -76,7 +79,7 @@ Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode p
 
 - **`TransportNode` & `InProcessRequest`**: `TransportNode` (`repr(C)`, 56 B, 8-byte aligned) stores `method_tag`, `http_version_tag`, `request_flags`, `path_params_len`, `handler_id`, `correlation_id`, and offset/length pairs for path, query, headers, and body. `path_params_len` (`u32`) fills the four bytes after `_pad`, so the size is unchanged. `InProcessRequest` carries Hyper's refcounted `http::uri::PathAndQuery`, compact `headers_mp: Bytes`, `body: Bytes`, and `path_params_raw: Bytes` directly with zero path string copies, no `DataSlab` copy, and no 1 MiB cap. [^src-vertebra-core-src-transport-mod-rs]
 - **Slab Layout**: Per node the slab holds the path, the query when `query_len > 0`, the compact headers, the body, and then the router-matched path parameters when `path_params_len > 0`. The parameters have no offset field; they start at `body_offset + body_len` (`TransportNode::path_params_offset`). They use the compact header format (`[name_len: u8][name][value_len: u16 LE][value]`, written by `encode_path_params` and read by `iter_raw_headers`), with values percent-encoded as matched. `validate_nodes` rejects parameters that run past the slab, and `BatchSnapshot::path_params_raw` reads them from every backing. [^src-vertebra-core-src-transport-mod-rs]
-- **Path Parameter Source**: The ingress encodes matchit's captures with `RouteMatch::encoded_params`, skipping mounted catch-alls, into `PendingRequest.path_params`. The SHM dispatcher appends them after each body; the bridge dispatcher hands them to `InProcessRequest`. Python reads them as `Request.path_params`. [^src-vertebra-http-src-routing-rs]
+- **Path Parameter Source**: The ingress encodes matchit's captures with `RouteMatch::encoded_params` into `PendingRequest.path_params`. The SHM dispatcher appends them after each body; the bridge dispatcher hands them to `InProcessRequest`. Python reads them as `Request.path_params`. A mount match carries no parameters; the mounted app reads the path itself. [^src-vertebra-http-src-routing-rs]
 - **`BatchSnapshot` Backings**: Holds either `Vec<InProcessRequest>`, a borrowed SHM slot (released on `Drop`), a one-shot `VQOV` overflow segment (unlinked immediately on open), or pooled `(slab, nodes)`. Compressed slots (`flags::COMPRESSED`) decompress eagerly and validate every node against slab bounds, returning `TransportError::CorruptSegment` on invalid data.
 - **SHM Framing & Overflow**: Batches serialize a 16-byte header, `TransportNode` array, and byte slab via `try_send_with`. Requests exceeding the 64 KiB slot spill to a named `ShmRegion` (`/vtb-rq-...`) with a compact `VQOV` envelope in the ring. `from_shm_slot_holder_with_depth` rejects nested overflow (`depth >= 1`), invalid path prefixes (must be `/vtb-` or `/tmp/vtb-`, 5–128 B), and truncated segments.
 

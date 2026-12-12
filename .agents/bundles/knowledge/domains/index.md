@@ -23,8 +23,9 @@ Vertebra names classes, structs, and functions directly after their domain role 
 ## Server & Worker Runtime (`server/`)
 
 - [Python Server, Worker Loop & Protocol Adapters Domain](server/worker-and-protocols.md) — Worker lifecycle, event-loop pools, dispatch planning, ASGI/RSGI/WSGI adapters, cgroup sizing, and ZPages diagnostics.
+- [Mounted Vertebra Apps in the Worker](server/mounted-vertebra-apps.md) — Mount tree walk, `MountedAppRunner`, root middleware around mounts, discovery activation per joined prefix, WebSocket targets, and launch-time overrides.
 - [Multi-Lane Worker Runner](server/worker-lanes.md) — Priority queue lane configuration, job resolution, oneshot execution, and `vtb workers run`.
-- [Server Runtime Limitations](server/server-runtime-limitations.md) — Mid-stream error termination, slow-client SHM backpressure, disconnect visibility, and shared `libpython` checks.
+- [Server Runtime Limitations](server/server-runtime-limitations.md) — Mid-stream error termination, slow-client SHM backpressure, disconnect visibility, shared `libpython` checks, nested mount limits, and shared-memory root discovery traps.
 - [Native Dispatch Guard and Exception Handling Limitations](server/dispatch-and-runtime-logging-limitations.md) — Guard binding, `before_send` coverage, exception policy routing, Rust access log, and startup exit-code caveats.
 
 ## IPC & HTTP (`ipc/`, `http/`)

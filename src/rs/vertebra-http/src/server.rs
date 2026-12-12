@@ -1129,7 +1129,7 @@ mod tests {
         let (tx1, _rx1) = mpsc::channel(4);
         let (tx2, _rx2) = mpsc::channel(4);
         let state = ServerState::new(
-            Arc::new(Router::from_entries(Vec::new()).unwrap()),
+            Arc::new(Router::from_table(crate::routing::RouteTable::new()).unwrap()),
             Arc::new(Dispatcher::new_direct(4).0),
             Arc::new(ServerConfig::default()),
             vec![tx0, tx1, tx2],

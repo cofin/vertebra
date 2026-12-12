@@ -2066,7 +2066,7 @@ mod tests {
     use crate::config::{ServerConfig, StaticMountConfig};
     use crate::discovery::DiscoveryDocumentConfig;
     use crate::dispatcher::{Dispatcher, ShmDispatcher};
-    use crate::routing::{RouteEntry, Router, ZPAGES_HANDLER_ID, handler_id};
+    use crate::routing::{RouteTable, Router, ZPAGES_HANDLER_ID, handler_id};
     use crate::zpages::{ZPagesConfig, ZPagesRequest};
 
     async fn read_http_body(resp: HttpResponse) -> Bytes {
@@ -2077,10 +2077,14 @@ mod tests {
             .to_bytes()
     }
 
-    fn isolation_state(config: ServerConfig, entries: Vec<RouteEntry>) -> Arc<ServerState> {
+    fn isolation_state(config: ServerConfig, routes: &[(&str, &str)]) -> Arc<ServerState> {
+        let mut table = RouteTable::new();
+        for (method, path) in routes {
+            table.insert(method, path);
+        }
         let (dispatcher, _) = Dispatcher::new_direct(16);
         Arc::new(ServerState::new(
-            Arc::new(Router::from_entries(entries).unwrap()),
+            Arc::new(Router::from_table(table).unwrap()),
             Arc::new(dispatcher),
             Arc::new(config),
             Vec::new(),
@@ -2124,7 +2128,7 @@ mod tests {
                     .collect(),
                 ..ServerConfig::default()
             },
-            Vec::new(),
+            &[],
         );
         let send = |method: Method, path: &'static str, if_none_match: Option<String>| {
             let state = Arc::clone(&state);
@@ -2213,14 +2217,7 @@ mod tests {
                 },
                 ..ServerConfig::default()
             };
-            let state = isolation_state(
-                config,
-                vec![RouteEntry {
-                    method: "POST".into(),
-                    path: "/site/api".into(),
-                    handler_id: handler_id("POST", "/site/api"),
-                }],
-            );
+            let state = isolation_state(config, &[("POST", "/site/api")]);
 
             for (method, path) in [("GET", "/site/index.html"), ("HEAD", "/site/nested")] {
                 let request = Request::builder()
@@ -2369,7 +2366,7 @@ mod tests {
                 dev_mode,
                 ..ServerConfig::default()
             },
-            Vec::new(),
+            &[],
         )
     }
 
@@ -2487,7 +2484,7 @@ mod tests {
                     static_mounts: vec![mount.clone()],
                     ..ServerConfig::default()
                 },
-                Vec::new(),
+                &[],
             );
             let request = Request::builder().uri("/site").body(Bytes::new()).unwrap();
             let response = handle_buffered(request, state).await.unwrap();
@@ -2517,15 +2514,11 @@ mod tests {
         mpsc::Receiver<Batch>,
         mpsc::Receiver<PendingRequest>,
     ) {
-        let mut entries = Vec::new();
+        let mut table = RouteTable::new();
         if with_user_taskz {
-            entries.push(RouteEntry {
-                method: "GET".to_string(),
-                path: "/taskz".to_string(),
-                handler_id: handler_id("GET", "/taskz"),
-            });
+            table.insert("GET", "/taskz");
         }
-        let router = Router::from_entries(entries).unwrap();
+        let router = Router::from_table(table).unwrap();
         let (mut dispatcher, batch_rx) = Dispatcher::new_direct(16);
         if with_saturated_bp {
             dispatcher = dispatcher.with_backpressure(BackpressureConfig {
@@ -2566,7 +2559,7 @@ mod tests {
         };
         let (collector_tx, _collector_rx) = mpsc::channel(16);
         let state = Arc::new(ServerState::new(
-            Arc::new(Router::from_entries(Vec::new()).unwrap()),
+            Arc::new(Router::from_table(RouteTable::new()).unwrap()),
             Arc::new(dispatcher),
             Arc::new(cfg),
             vec![collector_tx],
@@ -2936,12 +2929,9 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_request_pins_explicit_collector_shard_and_validates_buffered_encoding() {
-        let router = Router::from_entries(vec![RouteEntry {
-            method: "POST".to_string(),
-            path: "/echo".to_string(),
-            handler_id: handler_id("POST", "/echo"),
-        }])
-        .unwrap();
+        let mut table = RouteTable::new();
+        table.insert("POST", "/echo");
+        let router = Router::from_table(table).unwrap();
         let (dispatcher, _batch_rx) = Dispatcher::new_direct(8);
         let (tx0, mut rx0) = mpsc::channel(8);
         let (tx1, mut rx1) = mpsc::channel(8);
@@ -3000,9 +2990,9 @@ mod tests {
 
     #[tokio::test]
     async fn handle_buffered_with_peer_propagates_real_peer_and_skips_unspecified() {
-        let mut table = crate::routing::RouteTable::new();
+        let mut table = RouteTable::new();
         table.insert("GET", "/ping");
-        let router = Router::from_entries(table.into_entries()).unwrap();
+        let router = Router::from_table(table).unwrap();
         let (dispatcher, _batch_rx) = Dispatcher::new_direct(8);
         let (tx, mut rx) = mpsc::channel(8);
         let state = Arc::new(ServerState::new(
@@ -3056,6 +3046,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn root_mount_takes_any_method_but_not_an_authority_form_connect() {
+        let mut table = RouteTable::new();
+        table.insert("GET", "/page");
+        let mount_id = table.insert_mount_prefix("/");
+        let (dispatcher, _batch_rx) = Dispatcher::new_direct(8);
+        let (tx, mut rx) = mpsc::channel(8);
+        let state = Arc::new(ServerState::new(
+            Arc::new(Router::from_table(table).unwrap()),
+            Arc::new(dispatcher),
+            Arc::new(ServerConfig::default()),
+            vec![tx],
+        ));
+
+        for method in ["TRACE", "PURGE"] {
+            let req = Request::builder()
+                .method(Method::from_bytes(method.as_bytes()).unwrap())
+                .uri("/page")
+                .body(Bytes::new())
+                .unwrap();
+            let task = tokio::spawn(handle_buffered(req, Arc::clone(&state)));
+            let pending = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{method} /page never reached the mount"))
+                .expect("routed request");
+            assert_eq!(pending.handler_id, mount_id, "{method}");
+            pending
+                .reply
+                .send(PendingResponse::unary(200, Bytes::new(), Bytes::new()))
+                .unwrap();
+            assert_eq!(task.await.unwrap().unwrap().status(), StatusCode::OK);
+        }
+
+        let connect = Request::builder()
+            .method(Method::CONNECT)
+            .uri("example.com:443")
+            .body(Bytes::new())
+            .unwrap();
+        let resp = handle_buffered(connect, Arc::clone(&state)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn dispatch_applies_proxy_headers_allowed_hosts_and_outer_structured_logging() {
         use std::io::{self, Write};
         use std::sync::Mutex;
@@ -3076,10 +3109,10 @@ mod tests {
             }
         }
 
-        let mut table = crate::routing::RouteTable::new();
+        let mut table = RouteTable::new();
         table.insert("GET", "/items");
         table.insert("GET", "/health");
-        let router = Router::from_entries(table.into_entries()).unwrap();
+        let router = Router::from_table(table).unwrap();
         let (dispatcher, _batch_rx) = Dispatcher::new_direct(16);
         let (tx, mut rx) = mpsc::channel(16);
 
@@ -3387,7 +3420,7 @@ mod tests {
             }),
             ..ServerConfig::default()
         };
-        let router = Router::from_entries(Vec::new()).unwrap();
+        let router = Router::from_table(RouteTable::new()).unwrap();
         let (dispatcher, _batch_rx) = Dispatcher::new_direct(4);
         let (tx, _rx) = mpsc::channel(4);
         let state = ServerState::new(
@@ -3445,12 +3478,9 @@ mod tests {
         std::fs::write(app_dir.path().join("index.html"), "<html>App SPA</html>").unwrap();
 
         let ping_handler = handler_id("GET", "/app/api/ping");
-        let router = Router::from_entries(vec![RouteEntry {
-            method: "GET".to_string(),
-            path: "/app/api/ping".to_string(),
-            handler_id: ping_handler,
-        }])
-        .unwrap();
+        let mut table = RouteTable::new();
+        table.insert("GET", "/app/api/ping");
+        let router = Router::from_table(table).unwrap();
         let (dispatcher, _batch_rx) = Dispatcher::new_direct(16);
         let (collector_tx, mut collector_rx) = mpsc::channel(16);
         let state = Arc::new(ServerState::new(
@@ -3583,19 +3613,10 @@ mod tests {
 
         let root_handler = handler_id("GET", "/");
         let spa_handler = handler_id("GET", "/*spa_path");
-        let router = Router::from_entries(vec![
-            RouteEntry {
-                method: "GET".to_string(),
-                path: "/".to_string(),
-                handler_id: root_handler,
-            },
-            RouteEntry {
-                method: "GET".to_string(),
-                path: "/*spa_path".to_string(),
-                handler_id: spa_handler,
-            },
-        ])
-        .unwrap();
+        let mut table = RouteTable::new();
+        table.insert("GET", "/");
+        table.insert("GET", "/*spa_path");
+        let router = Router::from_table(table).unwrap();
         let (dispatcher, _batch_rx) = Dispatcher::new_direct(16);
         let (collector_tx, mut collector_rx) = mpsc::channel(16);
         let state = Arc::new(ServerState::new(
@@ -3674,25 +3695,11 @@ mod tests {
 
         let post_root_handler = handler_id("POST", "/");
         let post_app_handler = handler_id("POST", "/app");
-        let post_sub_handler = handler_id("POST", "/app/api");
-        let router = Router::from_entries(vec![
-            RouteEntry {
-                method: "POST".to_string(),
-                path: "/".to_string(),
-                handler_id: post_root_handler,
-            },
-            RouteEntry {
-                method: "POST".to_string(),
-                path: "/app".to_string(),
-                handler_id: post_app_handler,
-            },
-            RouteEntry {
-                method: "POST".to_string(),
-                path: "/app/api".to_string(),
-                handler_id: post_sub_handler,
-            },
-        ])
-        .unwrap();
+        let mut table = RouteTable::new();
+        table.insert("POST", "/");
+        table.insert("POST", "/app");
+        table.insert("POST", "/app/api");
+        let router = Router::from_table(table).unwrap();
         let (dispatcher, _batch_rx) = Dispatcher::new_direct(16);
         let (collector_tx, mut collector_rx) = mpsc::channel(16);
         let state = Arc::new(ServerState::new(

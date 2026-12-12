@@ -174,9 +174,11 @@ The ingress reads `Vertebra.discovery_documents` once at startup. A tool or skil
 registered after mount republishes both manifests. In embedded workers the new
 document replaces the ingress copy. In shared-memory workers a changed document
 withdraws the ingress copy, and each worker's Python route serves its own
-version. Every document keeps a sync Python route, so Litestar, Starlette,
-FastAPI, Flask, Django, and non-Vertebra ASGI servers serve the same bytes and
-ETag.
+version. Every document listed above keeps a sync Python route, so Litestar,
+Starlette, FastAPI, Flask, Django, and non-Vertebra ASGI servers serve the same
+bytes and ETag. A document you publish with `publish_discovery_document` alone
+has no Python route, so a shared-memory worker can return `404` for it; see
+[Mounted Vertebra apps](server-and-workers.md#mounted-vertebra-apps).
 
 Serve an app's agent protocol (ACP or MCP) over stdio, bridge a local host to an HTTPS, IAP,
 or Cloud Run server with credential refresh via `run_stdio_http_bridge`

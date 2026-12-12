@@ -13,8 +13,11 @@ tags:
   - telemetry
 generated:
   by: flow/0.26.0
-  at: "2026-11-04T04:33:00Z"
+  at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-12T01:56:52Z"
+    commit: 565e5a797
   - by: agent:flow-learn
     at: "2026-12-10T22:36:00Z"
     commit: 045964f1
@@ -264,7 +267,7 @@ With a Redis or Valkey `cache_store`, `HubStreamBroker` runs in shared mode: `pu
 - **Transport selection.** `MCPClient` resolves one `MCPTransport` at construction and exposes it as `.transport`; any explicit `MCPTransport` instance is used as is. `InMemoryMCPTransport` drives the server object without sockets, which makes it the test client for `MCPServer` apps. `StdioMCPTransport` spawns `StdioServerConfig(command, args, env, cwd)` without a shell, escalates SIGTERM to SIGKILL after `shutdown_timeout_s`, and can keep a 64 KiB stderr tail. `MultiServerMCPTransport` aggregates an `mcpServers` config and namespaces tools as `<server>_<tool>` (resources and prompts likewise), routing each call back to its owner. A command or `StdioServerConfig` entry inside an `mcpServers` config is refused unless `allow_stdio=True`; a direct stdio target is the caller's explicit choice and needs no flag. [^mcp-client] [^mcp-transports]
 - **Typed results.** `MCPClient.call_tool` returns `CallToolResult` (`content`, `structured_content`, `is_error`, `meta`) with `.text()`, `.decode(T)` (from `structuredContent` or JSON text), and `.to_dict()`; list and read calls return wire dictionaries. [^mcp-client]
 - **Host mount parity.** FastAPI and Starlette `mount_mcp_routes` register the MCP endpoint for `POST`, `GET`, `DELETE`, and `OPTIONS`, so session teardown (`DELETE`) works on every host. `AsgiMCPApp` and `WsgiMCPApp` take `bindings: MCPBindingsConfig` and apply authorization (RFC 9728 metadata, `WWW-Authenticate`, tool scopes) and the Server Card exactly as the native mount does. [^mcp-host-mounts] [^src-agent-mcp-routes-py]
-- **Lifecycle.** `AgentPlugin` registers `MCPServer.shutdown` (or `MCPCore.aclose`), `A2AService.aclose`, and `ACPService.aclose` as shutdown hooks on native and host applications, once each. `notifications/cancelled` is a registered `MCPCore` handler, so a Streamable HTTP `POST` cancels the caller's in-flight request just as stdio does. [^agent-plugin] [^src-agent-mcp-service-py]
+- **Lifecycle.** `AgentPlugin` registers `MCPServer.shutdown` (or `MCPCore.aclose`), `A2AService.aclose`, and `ACPService.aclose` as shutdown hooks on native and host applications, once each. A second `mount_native` on one app raises `ImproperConfigurationError` from the app's duplicate route check. `notifications/cancelled` is a registered `MCPCore` handler, so a Streamable HTTP `POST` cancels the caller's in-flight request just as stdio does. [^agent-plugin] [^src-agent-mcp-service-py]
 - **A2UI, AI Studio, and Gemini Live** are covered in [A2UI Surfaces, AI Studio Export & Gemini Live Bridge](a2ui-aistudio-and-gemini-live.md).
 
 ## 3. Caller Identity, Provider Tools & Task Ownership

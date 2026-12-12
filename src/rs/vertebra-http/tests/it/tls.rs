@@ -152,7 +152,7 @@ async fn request_flags_for(tls: bool) -> u32 {
     let (cert_file, key_file, certified_key) = generate_self_signed();
     let mut table = RouteTable::new();
     table.insert("GET", "/scheme");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let (dispatcher, mut direct_rx) = Dispatcher::new_direct(8);
     let dispatcher = Arc::new(dispatcher);
     let (collector, collector_tx) =

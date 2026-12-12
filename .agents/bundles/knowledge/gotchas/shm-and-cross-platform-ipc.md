@@ -11,8 +11,11 @@ tags:
   - routing
 generated:
   by: flow/0.26.0
-  at: "2026-11-04T04:33:00Z"
+  at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-12T01:56:52Z"
+    commit: 565e5a797
   - by: agent:flow-archive
     at: "2026-11-29T00:00:00Z"
     commit: ba0cc261
@@ -115,7 +118,7 @@ sources:
 
 ## 5. `matchit 0.9` Catch-All Syntax (`routing.rs`)
 
-- `matchit 0.9` uses `{name}` for single segments and `{*name}` for catch-all parameters. Always register routes through [`vertebra_core::router::normalize_typed_path()`](../../../../src/rs/vertebra-core/src/router.rs)[^src-vertebra-core-src-router-rs] (called by `Router::insert` and [`vertebra-http/src/routing.rs`](../../../../src/rs/vertebra-http/src/routing.rs)[^src-vertebra-http-src-routing-rs] `from_entries`), which rewrites `:name`, `*name`, `{name:type}`, and `{name:path}` into `{name}` / `{*name}`. Never call `matchit::Router::insert` directly with unnormalized paths.
+- `matchit 0.9` uses `{name}` for single segments and `{*name}` for catch-all parameters. Always register routes through [`vertebra_core::router::normalize_typed_path()`](../../../../src/rs/vertebra-core/src/router.rs)[^src-vertebra-core-src-router-rs] (called by `Router::from_table` in [`vertebra-http/src/routing.rs`](../../../../src/rs/vertebra-http/src/routing.rs)[^src-vertebra-http-src-routing-rs]), which rewrites `:name`, `*name`, `{name:type}`, and `{name:path}` into `{name}` / `{*name}`. Never call `matchit::Router::insert` directly with unnormalized paths. Mount prefixes never enter matchit: `Router::from_table` keeps them in a longest-first list and rejects a prefix with a path parameter.
 
 Provenance sources: [^src-vertebra-http-src-dispatcher-shm-rs].
 

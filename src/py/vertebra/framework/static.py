@@ -7,7 +7,7 @@ import re
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import msgspec
 
@@ -21,7 +21,7 @@ from vertebra.build._assets import (
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework._router import Route
-from vertebra.server._offload import StaticMountOffloadSpec, is_rust_offload_active
+from vertebra.server._offload import StaticMountOffloadSpec
 
 if TYPE_CHECKING:
     from vertebra.framework._app import Vertebra
@@ -479,9 +479,13 @@ def _build_file_response(
 
 
 class _StaticFilesMiddleware:
-    """Python fallback static file middleware bypassed automatically when Rust offload is active."""
+    """Python fallback static file middleware.
+
+    The middleware resolver drops it from any app whose static files Rust serves.
+    """
 
     __slots__ = ("_config", "_directories")
+    rust_offloaded: ClassVar[bool] = True
 
     def __init__(self, config: StaticFilesConfig) -> None:
         """Bind a validated ``StaticFilesConfig`` and cache coerced directory paths."""
@@ -494,8 +498,6 @@ class _StaticFilesMiddleware:
         Raises:
             NotFoundException: The path is blocked, targets protected metadata, or vanishes before it is read.
         """
-        if is_rust_offload_active():
-            return await call_next(request)
         if request.method.upper() not in ("GET", "HEAD"):
             return await call_next(request)
         req_path = request.path.split("?", 1)[0]
@@ -673,9 +675,13 @@ def _accepts_spa_fallback(cleaned_rel: str, headers: Mapping[str, str] | Headers
 
 
 class _SPAMiddleware:
-    """Python fallback SPA middleware bypassed automatically when Rust offload is active."""
+    """Python fallback SPA middleware.
+
+    The middleware resolver drops it from any app whose SPA files Rust serves.
+    """
 
     __slots__ = ("_config", "_directories", "_manifest", "_mounts", "_offloads_html")
+    rust_offloaded: ClassVar[bool] = True
 
     def __init__(self, plugin: SPAPlugin) -> None:
         """Bind an initialized ``SPAPlugin`` for Python fallback serving."""
@@ -704,14 +710,12 @@ class _SPAMiddleware:
         return False
 
     async def __call__(self, request: Request, call_next: NextHandler) -> Response:
-        """Serve matching SPA static assets and disk SPA HTML fallback when Rust offload is inactive.
+        """Serve matching SPA static assets and the disk SPA HTML fallback.
 
         Raises:
             NotFoundException: The path or disk index is blocked, targets protected metadata, or vanishes before
                 it is read.
         """
-        if is_rust_offload_active():
-            return await call_next(request)
         if request.method.upper() not in ("GET", "HEAD"):
             return await call_next(request)
         req_path = request.path.split("?", 1)[0]

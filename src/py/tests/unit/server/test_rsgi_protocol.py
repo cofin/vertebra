@@ -710,3 +710,48 @@ async def test_rsgi_adapter_run_single_preserves_native_headers_and_mount_prefix
     assert captured["authority"] == "svc.internal"
     assert ("x-custom", "alpha") in captured["headers"]
     assert ("accept", "application/json") in captured["headers"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("file_range", "expected_body"),
+    [
+        (None, b"0123456789"),
+        ((2, 5), b"234"),
+        ((0, 10), b"0123456789"),
+    ],
+)
+async def test_rsgi_adapter_run_single_returns_file_responses(
+    tmp_path: Path,
+    file_range: tuple[int, int] | None,
+    expected_body: bytes,
+) -> None:
+    """``run_single`` returns an RSGI file response with its status, headers, and file bytes."""
+    data_file = tmp_path / "data.bin"
+    data_file.write_bytes(b"0123456789")
+
+    async def file_app(scope: RsgiScope, protocol: RsgiHttpProtocol) -> None:
+        headers = [("content-type", "application/octet-stream"), ("x-kind", "file")]
+        if file_range is None:
+            protocol.response_file(200, headers, str(data_file))
+        else:
+            protocol.response_file_range(206, headers, str(data_file), file_range[0], file_range[1])
+
+    resp = await RsgiAdapter(file_app).run_single(Request.from_parts("GET", "/data", request_id=88))
+    assert resp.status == (200 if file_range is None else 206)
+    assert resp.request_id == 88
+    assert bytes(resp.body) == expected_body
+    assert (b"x-kind", b"file") in resp.headers
+    assert (b"content-type", b"application/octet-stream") in resp.headers
+
+
+@pytest.mark.anyio
+async def test_rsgi_adapter_run_single_keeps_bytes_responses() -> None:
+    """``run_single`` returns a bytes response unchanged."""
+
+    async def bytes_app(scope: RsgiScope, protocol: RsgiHttpProtocol) -> None:
+        protocol.response_bytes(201, [("x-kind", "bytes")], b"payload")
+
+    resp = await RsgiAdapter(bytes_app).run_single(Request.from_parts("GET", "/", request_id=89))
+    assert (resp.status, bytes(resp.body), resp.request_id) == (201, b"payload", 89)
+    assert (b"x-kind", b"bytes") in resp.headers

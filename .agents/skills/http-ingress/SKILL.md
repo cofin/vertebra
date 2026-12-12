@@ -39,7 +39,7 @@ Implementation guide for the Rust Hyper/Tokio/Quinn ingress engine, `response::h
 
 3. **Radix Router & Offload Paths (`HTTP-08`, `HTTP-10`)**:
    - Keep `RouteTable` (`routing.rs`) path normalization (`normalize_typed_path` in `vertebra-core/src/router.rs`) and FNV-1a handler hashes identical between Rust and Python (`vertebra.framework._router`).
-   - Register mounted sub-apps (`MOUNT_HANDLER_BASE | mount_idx`) across `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS`, and `HEAD`.
+   - Keep mounted sub-apps (`MOUNT_HANDLER_BASE | mount_idx`) out of matchit: `Router` resolves them by longest prefix for every HTTP method, after a parent miss or a parent catch-all no deeper than the prefix, and builds only through `Router::from_table`.
    - Canonicalize static asset offload paths (`assets.rs`) and verify the resolved path remains inside the configured root directory.
 
 4. **Graceful Connection Draining & Feature Gates (`HTTP-03`, `HTTP-09`, `HTTP-12`)**:

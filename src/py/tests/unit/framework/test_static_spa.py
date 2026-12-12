@@ -16,6 +16,7 @@ from vertebra.build._assets import AssetManifest, EarlyHintsSpec, ManifestEntry
 from vertebra.framework.middleware import NextHandler
 from vertebra.framework.problem_details import PROBLEM_DETAILS_MEDIA_TYPE, ProblemDetailsConfig, ProblemDetailsPlugin
 from vertebra.framework.static import SPAConfig, SPAPlugin, StaticFilesConfig, StaticFilesPlugin
+from vertebra.server.worker import _resolve_app_middlewares
 from vertebra.testing import AsyncTestClient, SyncTestClient
 
 
@@ -1199,3 +1200,66 @@ async def test_spa_middleware_preserves_mount_404_without_test_client_state_flag
     fallback_resp = await raw_fallback_resp if inspect.isawaitable(raw_fallback_resp) else raw_fallback_resp
     assert fallback_resp.status == 200
     assert bytes(fallback_resp.body) == b"<html>disk-spa</html>"
+
+
+def _mounted_root(sub: Vertebra) -> Vertebra:
+    """Mount ``sub`` at ``/sub`` under a root app with one route."""
+
+    @get("/root")
+    def root_route() -> str:
+        return "root"
+
+    root = Vertebra(route_handlers=[root_route])
+    root.mount("/sub", sub)
+    return root
+
+
+def test_mounted_static_files_serve_under_rust_offload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A mounted app's static files serve in Python while the process runs under Rust offload."""
+    (tmp_path / "hello.txt").write_bytes(b"mounted-static")
+    sub = Vertebra(plugins=[StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(tmp_path,)))])
+    monkeypatch.setenv("VERTEBRA_RUST_OFFLOAD", "1")
+    with SyncTestClient(_mounted_root(sub)) as client:
+        served = client.get("/sub/static/hello.txt")
+        assert served.status_code == 200
+        assert served.content == b"mounted-static"
+        assert client.get("/root").text == "root"
+
+
+def test_mounted_spa_serves_shell_under_rust_offload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A mounted app's SPA fallback serves its shell while the process runs under Rust offload."""
+    (tmp_path / "index.html").write_bytes(b"<!doctype html><div id='mounted-spa'></div>")
+    sub = Vertebra(plugins=[SPAPlugin(SPAConfig(directory=tmp_path, path="/app"))])
+    monkeypatch.setenv("VERTEBRA_RUST_OFFLOAD", "1")
+    with SyncTestClient(_mounted_root(sub)) as client:
+        shell = client.get("/sub/app/view", headers={"Accept": "text/html"})
+        assert shell.status_code == 200
+        assert b"mounted-spa" in shell.content
+
+
+@pytest.mark.parametrize(
+    ("plugin_kind", "env_flag", "expected_len"),
+    [
+        ("static", "1", 0),
+        ("spa", "1", 0),
+        ("static", "0", 1),
+        ("spa", "0", 1),
+    ],
+)
+def test_root_static_and_spa_fallbacks_leave_offloaded_pipeline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plugin_kind: str,
+    env_flag: str,
+    expected_len: int,
+) -> None:
+    """Under Rust offload a root app with only a static or SPA fallback resolves no Python middleware."""
+    (tmp_path / "index.html").write_bytes(b"<!doctype html>")
+    plugin = (
+        StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(tmp_path,)))
+        if plugin_kind == "static"
+        else SPAPlugin(SPAConfig(directory=tmp_path, path="/"))
+    )
+    app = Vertebra(plugins=[plugin])
+    monkeypatch.setenv("VERTEBRA_RUST_OFFLOAD", env_flag)
+    assert len(_resolve_app_middlewares(app)) == expected_len

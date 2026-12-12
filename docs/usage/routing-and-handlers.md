@@ -52,10 +52,23 @@ app = create_app()
 ```
 
 With both files in the same directory, run `vtb run app:app` and request
-`GET /api/v1/items/42`. The response is `{"id":42,"sku":"VTB-100"}`.
+`GET /api/v1/items/42`. The response is `{"id":42,"sku":"VTB-100"}`. A
+trailing slash matches the same route, so `GET /api/v1/items/42/` returns the
+same response without a redirect.
 
 Use `app.register(target)` to add handlers, controllers, and routers during
 assembly. `@app.get` and the other app-bound decorators register immediately.
+Each HTTP method and path belongs to one handler per app: registering a second
+handler for `GET /items`, from any mix of handlers, controllers, routers, and
+app-bound decorators, raises `ImproperConfigurationError` with
+`Handler already registered for path '/items' and http method GET`, as in
+Litestar. Paths compare after normalization, so `/items/` collides with
+`/items`. One handler, controller, or router can still be registered on
+several apps.
+
+`app.mount(prefix, other_app)` also takes another `Vertebra` app, which serves
+its own routes, middleware, and exception handlers under the prefix; see
+[Mounted Vertebra apps](server-and-workers.md#mounted-vertebra-apps).
 
 ## Apply guards
 
@@ -602,10 +615,11 @@ default).
 Pass plugins to `Vertebra(plugins=[...])` to attach OpenAPI documentation,
 package autowiring, security, and background services before the application
 configuration freezes. Use `on_startup` and `on_shutdown` to manage
-process-local resources, and `Vertebra.mount` to mount an ASGI, RSGI, or WSGI
-app under a URL prefix. Under `vtb run`, each worker process runs the startup
-hooks once before it serves requests and the shutdown hooks once after it
-drains; see [Startup and shutdown](server-and-workers.md#startup-and-shutdown).
+process-local resources, and `Vertebra.mount` to mount another `Vertebra` app
+or an ASGI, RSGI, or WSGI app under a URL prefix. Under `vtb run`, each worker
+process runs the startup hooks once before it serves requests and the shutdown
+hooks once after it drains; see
+[Startup and shutdown](server-and-workers.md#startup-and-shutdown).
 
 ```python
 from vertebra import Vertebra, get

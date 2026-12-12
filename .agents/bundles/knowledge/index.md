@@ -47,6 +47,7 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [Embeddings Limitations](domains/agent/embeddings-limitations.md)
 - **Server & Worker Runtime (`domains/server/`)**:
   - [Python Server, Worker Loop & Protocol Adapters Domain](domains/server/worker-and-protocols.md)
+  - [Mounted Vertebra Apps in the Worker](domains/server/mounted-vertebra-apps.md)
   - [Multi-Lane Worker Runner](domains/server/worker-lanes.md)
   - [Server Runtime Limitations](domains/server/server-runtime-limitations.md)
   - [Native Dispatch Guard and Exception Handling Limitations](domains/server/dispatch-and-runtime-logging-limitations.md)

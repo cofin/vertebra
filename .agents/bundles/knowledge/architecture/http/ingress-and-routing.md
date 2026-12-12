@@ -11,8 +11,11 @@ tags:
   - rust
 generated:
   by: flow/0.26.0
-  at: "2026-11-04T04:33:00Z"
+  at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-12T01:56:52Z"
+    commit: 565e5a797
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -116,7 +119,7 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 1. **Tokio Runtime**: `build_tokio_runtime(worker_threads)` builds a current-thread runtime when `<= 1`, else a multi-thread runtime.
 2. **Multi-Process Embedded Supervision**: On Unix when `Topology::Embedded`, `workers.count > 1`, and `VERTEBRA_EMBEDDED_WORKER` is unset, starts `EmbeddedSupervisor` to pre-allocate SHM broker/pubsub FDs and supervise `W` `SO_REUSEPORT` child `vertebra-server` processes.
 3. **Python Bootstrap**: Prepends `.venv/bin` to `PATH`, registers `_vertebra` via `append_to_inittab!(pymodule_init)` before the first `Python::attach`, and initializes `BatchBridge` only in `Topology::Embedded`.
-4. **App & Route Loading**: Imports `VERTEBRA_APP`, extracts offload JSON (`VERTEBRA_OFFLOAD_CONFIG` or `app.state["vertebra_offload_config_json"]` after `VertebraPlugin.ensure_finalized`), and builds [`RouteTable`](../../../../../src/rs/vertebra-http/src/routing.rs)[^src-vertebra-http-src-routing-rs] from `app.handler_index` and `app.mounts` (mounts use `MOUNT_HANDLER_BASE | mount_idx` across standard HTTP verbs; raw callables are wrapped in `Vertebra` at `/`).
+4. **App & Route Loading**: Imports `VERTEBRA_APP`, extracts offload JSON (`VERTEBRA_OFFLOAD_CONFIG` or `app.state["vertebra_offload_config_json"]` after `VertebraPlugin.ensure_finalized`), and builds [`RouteTable`](../../../../../src/rs/vertebra-http/src/routing.rs)[^src-vertebra-http-src-routing-rs] from `app.handler_index` and `app.mounts` (mounts use `MOUNT_HANDLER_BASE | mount_idx` for every HTTP method; raw callables are wrapped in `Vertebra` at `/`).
 5. **Dispatcher Selection**:
    - `Topology::Shm`: allocates `RingFactory`, builds `ShmDispatcher` + `BackpressureConfig`, spawns sweeper, `ResponseReaderRegistry`, Python worker subprocesses, `Supervisor`, and `PubSubBroker::spawn_shm_channel_forwarder`.
    - `Topology::Embedded`: builds bridge `Dispatcher` (wiring `ResponseSink`, `StreamSink`, and `PubSubSink` on `BatchBridge`) and spawns 1 Python worker thread on GIL builds or `thread_count.min(cpus)` threads on free-threaded Python. Any unexpected worker exit cancels `server_shutdown_token`.
@@ -151,7 +154,8 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 
 - [`RouteTable`](../../../../../src/rs/vertebra-http/src/routing.rs) builds static startup route entries (dev reload restarts the server rather than hot-swapping `Router`).
 - `routing::handler_id` hashes uppercased method + `' '` + path with FNV-1a, matching [`_router.py`](../../../../../src/py/vertebra/framework/_router.py)[^src-framework-router-py] byte-for-byte.
-- `Router::from_entries` normalizes typed and wildcard segments via [`vertebra_core::router::normalize_typed_path`](../../../../../src/rs/vertebra-core/src/router.rs)[^src-vertebra-core-src-router-rs] into per-method `matchit::Router<HandlerId>` trees.
+- `Router::from_table` is the only constructor (`RouteEntry` is crate-private). It normalizes typed and wildcard segments via [`vertebra_core::router::normalize_typed_path`](../../../../../src/rs/vertebra-core/src/router.rs)[^src-vertebra-core-src-router-rs] into per-method matchit trees, rejects a mount prefix with a path parameter, and keeps mount prefixes in a separate list sorted longest first.
+- Mount prefixes are not matchit catch-alls. A mount covers its prefix and every path below it at a segment boundary, for every HTTP method. A parent route without a catch-all wins; a parent catch-all wins only when its fixed part has more segments than the mount prefix. A request target without a leading slash, such as an authority-form `CONNECT` or `OPTIONS *`, reaches no mount. An app without mounts never scans the mount list.
 
 ## Environment Configuration (`config.rs`)
 

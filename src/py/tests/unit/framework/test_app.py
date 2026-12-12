@@ -3,6 +3,7 @@
 import asyncio
 import importlib
 import importlib.resources
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -34,7 +35,8 @@ from vertebra._vertebra import HttpResponse, Request, Response
 from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.framework import MsgspecDIPlugin, NoRouteMatchFoundException, RouteNameCollisionError
 from vertebra.framework._app import HandlerInfo, State, _make_handler_id
-from vertebra.framework._router import Controller, Route, Router, get, handler_id, post
+from vertebra.framework._router import Controller, Route, Router, get, handler_id, post, route, websocket
+from vertebra.framework._websocket import WebSocket
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader
 from vertebra.framework.di import (
     NamedDependency,
@@ -57,6 +59,7 @@ from vertebra.framework.security import (
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._dispatch import dispatch_batch, partition_batch
 from vertebra.server._handler_spec import compile_handler_table
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_grpc_frame, encode_grpc_frame_into, encode_json_bytes
 
 
@@ -152,21 +155,173 @@ def test_vertebra_app_route_registration_handler_index_populated() -> None:
     assert "hello" in info.handler_name
 
 
-def test_vertebra_app_route_registration_handler_index_last_registration_wins() -> None:
-    """Duplicate method+path: last registration wins in handler_index."""
-    app = Vertebra()
+class _UserController(Controller):
+    path = "/users"
 
-    @app.get("/x")
-    def first() -> str:
-        return "first"
+    @get("/{user_id:int}")
+    def show(self, user_id: int) -> int:
+        return user_id
 
-    @app.get("/x")
-    def second() -> str:
-        return "second"
 
-    assert len(app.routes) == 2
-    hid = _make_handler_id("GET", "/x")
-    assert "second" in app.handler_index[hid].handler_name
+def _items_handler(path: str = "/items", *, methods: tuple[str, ...] = ("GET",)) -> Callable[..., Any]:
+    """Return a fresh standalone handler registered for ``methods`` on ``path``."""
+
+    @route(path, http_method=list(methods))
+    def items() -> str:
+        return "items"
+
+    return items
+
+
+@pytest.mark.parametrize(
+    ("first_path", "second_path", "reported_path"),
+    [
+        ("/items", "/items", "/items"),
+        ("/items", "/items/", "/items"),
+        ("/items", "items", "/items"),
+        ("/", "", "/"),
+    ],
+    ids=["same-path", "trailing-slash", "missing-leading-slash", "root"],
+)
+def test_duplicate_route_rejected_at_construction(first_path: str, second_path: str, reported_path: str) -> None:
+    with pytest.raises(
+        ImproperConfigurationError,
+        match=rf"^Handler already registered for path '{re.escape(reported_path)}' and http method GET$",
+    ):
+        Vertebra([_items_handler(first_path), _items_handler(second_path)])
+
+
+def test_duplicate_route_rejected_for_controller_and_standalone_handler() -> None:
+    @get("/users/{user_id:int}")
+    def standalone(user_id: int) -> int:
+        return user_id
+
+    with pytest.raises(
+        ImproperConfigurationError,
+        match=r"^Handler already registered for path '/users/\{user_id:int\}' and http method GET$",
+    ):
+        Vertebra([_UserController, standalone])
+
+
+@pytest.mark.parametrize("target", ["controller", "router", "handler"])
+def test_duplicate_route_rejected_when_same_target_registered_twice(target: str) -> None:
+    items = _items_handler()
+    registered: dict[str, Any] = {
+        "controller": _UserController,
+        "router": Router("/r", route_handlers=[_UserController]),
+        "handler": items,
+    }
+    with pytest.raises(ImproperConfigurationError, match="Handler already registered"):
+        Vertebra([registered[target], registered[target]])
+
+
+def test_duplicate_route_rejected_on_overlapping_method_of_multi_method_handler() -> None:
+    app = Vertebra([_items_handler(methods=("POST",))])
+
+    with pytest.raises(
+        ImproperConfigurationError,
+        match=r"^Handler already registered for path '/items' and http method POST$",
+    ):
+
+        @app.route("/items", http_method=["GET", "POST"])
+        def both() -> str:
+            return "both"
+
+    assert [(r.method, r.path) for r in app.routes] == [("POST", "/items")]
+    assert _make_handler_id("GET", "/items") not in app._handlers
+
+
+def test_duplicate_route_rejected_immediately_after_construction() -> None:
+    app = Vertebra([_items_handler()])
+
+    with pytest.raises(ImproperConfigurationError, match="and http method GET"):
+
+        @app.get("/items")
+        def again() -> str:
+            return "again"
+
+    with pytest.raises(ImproperConfigurationError, match="and http method GET"):
+        app.register(_items_handler())
+
+    with pytest.raises(ImproperConfigurationError, match="and http method GET"):
+        app.register(Router("/", route_handlers=[_items_handler()]))
+
+    assert app.routers == ()
+    assert len(app.routes) == 1
+
+
+def test_duplicate_route_check_allows_distinct_routes() -> None:
+    @get("/u/{a:int}")
+    def by_int(a: int) -> int:
+        return a
+
+    @get("/u/{b:int}")
+    def by_other_name(b: int) -> int:
+        return b
+
+    @get("/u/{a:str}")
+    def by_str(a: str) -> str:
+        return a
+
+    @websocket("/items")
+    async def items_socket(socket: WebSocket) -> None:
+        return None
+
+    app = Vertebra(
+        [
+            _items_handler(methods=("GET",)),
+            _items_handler(methods=("POST", "PUT")),
+            _items_handler(methods=("HEAD",)),
+            items_socket,
+            by_int,
+            by_other_name,
+            by_str,
+        ]
+    )
+    app.add_route(Route(method="GET", path="/items/", handler=lambda: "slash", preserve_trailing_slash=True))
+    app.mount("/items", object())
+
+    assert sorted((r.method, r.path) for r in app.routes) == [
+        ("GET", "/items"),
+        ("GET", "/items/"),
+        ("GET", "/u/{a:int}"),
+        ("GET", "/u/{a:str}"),
+        ("GET", "/u/{b:int}"),
+        ("HEAD", "/items"),
+        ("POST", "/items"),
+        ("PUT", "/items"),
+    ]
+    assert [(r.method, r.path) for r in app.websocket_routes] == [("WEBSOCKET", "/items")]
+
+
+def _factory_handler() -> str:
+    return "factory"
+
+
+def test_redecorating_a_handler_replaces_its_route_for_each_app_factory_call() -> None:
+    def create_app(status_code: int) -> Vertebra:
+        return Vertebra([get("/factory", status_code=status_code)(_factory_handler)])
+
+    first = create_app(200)
+    second = create_app(202)
+
+    assert [(r.method, r.path, r.status_code) for r in first.routes] == [("GET", "/factory", 200)]
+    assert [(r.method, r.path, r.status_code) for r in second.routes] == [("GET", "/factory", 202)]
+
+
+def test_duplicate_route_check_is_per_app() -> None:
+    @get("/ping")
+    def ping() -> str:
+        return "pong"
+
+    child = Vertebra([_UserController, ping], dependencies={"tag": lambda: "child"})
+    parent = Vertebra([_UserController, ping], dependencies={"tag": lambda: "parent"})
+    parent.mount("/child", child)
+
+    for app in (child, parent):
+        assert sorted((r.method, r.path) for r in app.routes) == [("GET", "/ping"), ("GET", "/users/{user_id:int}")]
+    assert child.dependencies.keys() == parent.dependencies.keys() == {"tag"}
+    assert child.dependencies["tag"] is not parent.dependencies["tag"]
 
 
 def test_vertebra_app_route_registration_handlers_dict_populated() -> None:
@@ -197,8 +352,7 @@ def test_vertebra_app_route_registration_mount_with_protocol() -> None:
     app = Vertebra()
     sentinel = object()
     app.mount("/api", sentinel, protocol="wsgi")
-    prefix, mounted, protocol = app.mounts[0]
-    assert protocol == "wsgi"
+    assert app.mounts == (("/api", sentinel, "wsgi"),)
 
 
 def test_vertebra_app_route_registration_handler_info_is_msgspec_struct() -> None:
@@ -1482,7 +1636,7 @@ def test_app_route_reverse_typed_converters_encoding_and_trailing_slash() -> Non
     )
     app.add_route(
         Route(
-            method="GET",
+            method="POST",
             path="/",
             handler=lambda: "root",
             preserve_trailing_slash=True,

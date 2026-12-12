@@ -1,6 +1,7 @@
 """Tests for vertebra.server.worker, vertebra.server._loops, and vertebra.server._mounts."""
 
 import asyncio
+import contextlib
 import gc
 import os
 import runpy
@@ -9,8 +10,9 @@ import struct
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -21,9 +23,11 @@ from vertebra._vertebra import Request, Response
 from vertebra.framework._app import Vertebra
 from vertebra.framework._router import get, handler_id
 from vertebra.framework.di import Provider
+from vertebra.framework.middleware import CORSConfig, NextHandler
+from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.server import _responses, worker
 from vertebra.server import worker as server_worker_module
-from vertebra.server._asgi._ws_bridge import OP_OPEN, OUT_TEXT, AsgiWebSocketRequest
+from vertebra.server._asgi._ws_bridge import OP_OPEN, OUT_TEXT, AsgiWebSocketRegistry, AsgiWebSocketRequest
 from vertebra.server._dispatch import (
     _WEBSOCKET_HANDLER_ID,
     _ZPAGES_HANDLER_ID,
@@ -31,6 +35,7 @@ from vertebra.server._dispatch import (
     shutdown_worker_executor,
 )
 from vertebra.server._loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool
+from vertebra.server._mount_pipeline import MiddlewareMountRunner
 from vertebra.server._mounts import _AsgiMountRunner, _instantiate_mount_runners
 from vertebra.server._responses import _JSON_CONTENT_TYPE_COMPACT
 from vertebra.server.platform import ZPagesRegistry
@@ -1088,6 +1093,37 @@ def _ws_mount_wsgi(environ: dict[str, Any], start_response: Any) -> list[bytes]:
     return [b"wsgi"]
 
 
+async def _wait_until(predicate: Callable[[], bool]) -> None:
+    """Poll ``predicate`` on the loop until it holds, failing after five seconds."""
+    async with asyncio.timeout(5):
+        while not predicate():
+            await asyncio.sleep(0.005)
+
+
+async def _open_websocket(registry: AsgiWebSocketRegistry, path: str, answered: Callable[[], bool]) -> None:
+    """Open a WebSocket at ``path`` through ``registry``, wait until ``answered`` holds, and close every connection."""
+    raw_path = path.encode("latin-1")
+    host = b"127.0.0.1"
+    open_body = (
+        struct.pack("<BQBHH", OP_OPEN, 1, 0, 8000, len(host)) + host + struct.pack("<I", len(raw_path)) + raw_path
+    )
+    await registry.handle(
+        AsgiWebSocketRequest(
+            request_id=7,
+            path=path,
+            raw_path=raw_path,
+            raw_query=b"",
+            headers=[],
+            http_version="1.1",
+            tls=False,
+            client=None,
+            body=open_body,
+        )
+    )
+    await _wait_until(answered)
+    await registry.close_all()
+
+
 @pytest.mark.parametrize(
     ("path", "expected"),
     [
@@ -1120,32 +1156,8 @@ def test_worker_websocket_registry_routes_rsgi_asgi_and_blocks_wsgi_mounts(
             ],
             pool,
         )
-        registry = Worker({}, max_batches=1)._build_asgi_websocket_registry(mounts)
-        raw_path = path.encode("latin-1")
-        host = b"127.0.0.1"
-        open_body = (
-            struct.pack("<BQBHH", OP_OPEN, 1, 0, 8000, len(host)) + host + struct.pack("<I", len(raw_path)) + raw_path
-        )
-
-        async def connect() -> None:
-            await registry.handle(
-                AsgiWebSocketRequest(
-                    request_id=7,
-                    path=path,
-                    raw_path=raw_path,
-                    raw_query=b"",
-                    headers=[],
-                    http_version="1.1",
-                    tls=False,
-                    client=None,
-                    body=open_body,
-                )
-            )
-            for _ in range(10):
-                await asyncio.sleep(0)
-            await registry.close_all()
-
-        asyncio.run(connect())
+        registry = Worker({}, max_batches=1)._build_asgi_websocket_registry(mounts, {})
+        asyncio.run(_open_websocket(registry, path, lambda: bool(raw_replies) or len(stream_frames) >= 2))
     finally:
         pool.stop()
 
@@ -1460,3 +1472,110 @@ def test_worker_main_drains_and_runs_shutdown_hooks_on_signal(monkeypatch: pytes
 
     assert events == ["startup", "serving", "shutdown"]
     assert signal.getsignal(signum) is previous_handler
+
+
+async def _tag_root(request: Request, call_next: NextHandler) -> Response:
+    """Root middleware that tags every response with ``x-root``."""
+    response = await call_next(request)
+    response.append_header("x-root", "1")
+    return response
+
+
+@contextlib.contextmanager
+def _started_runtime(worker_obj: Worker) -> Iterator[Any]:
+    """Set up ``worker_obj``, build its mount runners, and tear everything down on exit."""
+    runtime = worker_obj._setup_runtime()
+    try:
+        worker_obj._start_runtime_mounts(runtime)
+        yield runtime
+    finally:
+        worker_obj._shutdown_runtime(runtime)
+
+
+def _protocol_mount_root(middleware: tuple[Callable[..., Any], ...]) -> Vertebra:
+    """Build a root app with ASGI, RSGI, WSGI, and ``Vertebra`` mounts and the given middleware."""
+    root = Vertebra(middleware=middleware)
+    root.mount("/api", _ws_mount_asgi, protocol="asgi")
+    root.mount("/rsgi", _WsMountRsgi(), protocol="rsgi")
+    root.mount("/legacy", _ws_mount_wsgi, protocol="wsgi")
+    root.mount("/sub", Vertebra())
+    return root
+
+
+@pytest.fixture
+def single_shard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the worker on one background loop shard without the inline notify loop."""
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "resolve_loop_shards", lambda **_kwargs: 1)
+
+
+@pytest.mark.usefixtures("single_shard")
+@pytest.mark.parametrize(("server_active", "wrapped"), [("1", False), ("0", True)], ids=["offloaded", "fallback"])
+def test_worker_root_mount_keeps_single_root_path_when_root_middleware_is_offloaded(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    server_active: str,
+    wrapped: bool,
+) -> None:
+    """Offloaded CORS and static files leave a root ASGI mount unwrapped on the single-root path."""
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", server_active)
+    root = Vertebra(
+        cors_config=CORSConfig(),
+        plugins=[StaticFilesPlugin(StaticFilesConfig(directories=(tmp_path,)))],
+    )
+    root.mount("", _ws_mount_asgi, protocol="asgi")
+
+    with _started_runtime(Worker(root)) as runtime:
+        [(_prefix, runner, _protocol)] = runtime.mount_runners
+        single_root = runtime.single_root_asgi
+
+    assert isinstance(runner, MiddlewareMountRunner) is wrapped
+    assert single_root is (None if wrapped else runner)
+
+
+@pytest.mark.usefixtures("single_shard")
+@pytest.mark.parametrize(("server_active", "expected"), [("1", True), ("0", False)], ids=["offloaded", "fallback"])
+def test_worker_offloaded_root_middleware_keeps_all_sync_native(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    server_active: str,
+    expected: bool,
+) -> None:
+    """A root whose only middleware is offloaded CORS and static files keeps the all-sync native path."""
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", server_active)
+
+    @get("/ping")
+    def ping() -> str:
+        return "pong"
+
+    root = Vertebra(
+        route_handlers=[ping],
+        cors_config=CORSConfig(),
+        plugins=[StaticFilesPlugin(StaticFilesConfig(directories=(tmp_path,)))],
+    )
+
+    with _started_runtime(Worker(root)) as runtime:
+        all_sync_native = runtime.all_sync_native
+
+    assert all_sync_native is expected
+
+
+@pytest.mark.usefixtures("single_shard")
+def test_worker_websocket_registry_resolves_asgi_mount_under_root_middleware(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The WebSocket registry serves a wrapped ASGI mount's WebSocket target."""
+    stream_frames: list[tuple[int, bytes]] = []
+    monkeypatch.setattr(worker, "submit_response_raw", lambda *_args: None)
+    monkeypatch.setattr(
+        worker,
+        "submit_stream_frame",
+        lambda _req_id, status, _flags, _headers, body: stream_frames.append((status, bytes(body))),
+    )
+    worker_obj = Worker(_protocol_mount_root((_tag_root,)))
+
+    with _started_runtime(worker_obj) as runtime:
+        assert isinstance(runtime.mount_lookup["/api"][0], MiddlewareMountRunner)
+        assert worker_obj._ws_bridge is not None
+        asyncio.run(_open_websocket(worker_obj._ws_bridge, "/api/ws", lambda: len(stream_frames) >= 2))
+
+    assert stream_frames[0][0] == 101
+    assert stream_frames[1][1][6:].decode() == "asgi:/api/ws"

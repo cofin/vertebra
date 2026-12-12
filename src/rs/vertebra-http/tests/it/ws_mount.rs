@@ -156,7 +156,7 @@ async fn ws_mount_upgrades_forwards_pubsub_and_closes_on_server_shutdown() {
     use vertebra_http::server::{self, ServerState, WsMount};
 
     for enable_h2c_prior_knowledge in [false, true] {
-        let router = Arc::new(Router::from_entries(RouteTable::new().into_entries()).unwrap());
+        let router = Arc::new(Router::from_table(RouteTable::new()).unwrap());
         let (dispatcher, _direct_rx) = Dispatcher::new_direct(8);
         let dispatcher = Arc::new(dispatcher);
         let (_collector, collector_tx) =
@@ -329,7 +329,7 @@ async fn asgi_websocket_http1_echo_chunked_peer_addr_rejection_and_h2_connect() 
     use vertebra_http::routing::{RouteTable, Router, WEBSOCKET_HANDLER_ID};
     use vertebra_http::server::{self, ServerState};
 
-    let router = Arc::new(Router::from_entries(RouteTable::new().into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(RouteTable::new()).unwrap());
     let (dispatcher, mut direct_rx) = Dispatcher::new_direct(32);
     let dispatcher = Arc::new(dispatcher);
     let (_collector, collector_tx) =

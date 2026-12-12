@@ -2,7 +2,9 @@
 
 import asyncio
 import struct
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,6 +18,7 @@ from vertebra.server._loops import EventLoopPool
 from vertebra.server._mounts import _instantiate_mount_runners
 from vertebra.server._protocol import detect_interface
 from vertebra.server.worker import Worker, WorkerStartupError
+from vertebra.typing import ImproperConfigurationError
 
 
 async def _root_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -40,7 +43,9 @@ def _open_text(
     )
     pool = EventLoopPool(size=1)
     try:
-        registry = Worker(app, max_batches=1)._build_asgi_websocket_registry(_instantiate_mount_runners(mounts, pool))
+        registry = Worker(app, max_batches=1)._build_asgi_websocket_registry(
+            _instantiate_mount_runners(mounts, pool), {}
+        )
         raw_path = path.encode("latin-1")
         host = b"127.0.0.1"
         body = (
@@ -144,3 +149,232 @@ def test_nested_vertebra_mount_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     mounts = [(prefix, target, detect_interface(target)) for prefix, target, _protocol in root.mounts]
 
     assert _open_text(monkeypatch, root, "/api/chat", mounts) == ["/api|/api/chat"]
+
+
+async def _echo_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    if scope["type"] != "websocket":
+        return
+    await receive()
+    await send({"type": "websocket.accept"})
+    await send({"type": "websocket.send", "text": f"asgi:{scope['root_path']}|{scope['path']}"})
+    await send({"type": "websocket.close", "code": 1000})
+
+
+def _echo_routes(app: Vertebra, *paths: str) -> Vertebra:
+    for path in paths:
+
+        @app.websocket(path)
+        async def echo(socket: WebSocket) -> None:
+            await socket.accept()
+            await socket.send_text(f"native:{socket.scope['root_path']}|{socket.path}")
+
+    return app
+
+
+def _connect(monkeypatch: pytest.MonkeyPatch, root: Vertebra, path: str) -> tuple[list[int], list[str]]:
+    """Start a worker for ``root`` and open one WebSocket at ``path`` through its registry.
+
+    Returns:
+        Raw reply statuses and text messages.
+    """
+    statuses: list[int] = []
+    frames: list[bytes] = []
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "submit_response_raw", lambda _req_id, status, _body: statuses.append(status))
+    monkeypatch.setattr(
+        worker, "submit_stream_frame", lambda _req_id, _status, _flags, _hdrs, body: frames.append(bytes(body))
+    )
+    app_worker = Worker(root, max_batches=1)
+    runtime = app_worker._setup_runtime()
+    try:
+        app_worker._start_runtime_mounts(runtime)
+        registry = app_worker._ws_bridge
+        assert registry is not None
+        raw_path = path.encode("latin-1")
+        host = b"127.0.0.1"
+        body = (
+            struct.pack("<BQBHH", OP_OPEN, 1, 0, 8000, len(host)) + host + struct.pack("<I", len(raw_path)) + raw_path
+        )
+
+        async def connect() -> None:
+            await registry.handle(
+                AsgiWebSocketRequest(
+                    request_id=7,
+                    path=path,
+                    raw_path=raw_path,
+                    raw_query=b"",
+                    headers=[(b"host", b"127.0.0.1:8000")],
+                    http_version="1.1",
+                    tls=False,
+                    client=("127.0.0.1", 50000),
+                    body=body,
+                )
+            )
+            for _ in range(20):
+                await asyncio.sleep(0)
+            await registry.close_all()
+
+        asyncio.run(connect())
+    finally:
+        app_worker._shutdown_runtime(runtime)
+    texts: list[str] = []
+    for frame in frames:
+        if frame and frame[0] == OUT_TEXT:
+            (length,) = struct.unpack_from("<I", frame, 2)
+            texts.append(frame[6 : 6 + length].decode())
+    return statuses, texts
+
+
+_LAZY_WS_MODULE = """
+from vertebra.framework._app import Vertebra
+from vertebra.framework._websocket import WebSocket
+
+lazy_app = Vertebra()
+
+
+@lazy_app.websocket("/ws")
+async def echo(socket: WebSocket) -> None:
+    await socket.accept()
+    await socket.send_text(f"native:{socket.scope['root_path']}|{socket.path}")
+"""
+
+
+@pytest.fixture
+def lazy_ws_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """Provide the name of an importable module whose ``lazy_app`` has a native WebSocket route."""
+    name = "lazy_ws_targets_mod"
+    (tmp_path / f"{name}.py").write_text(_LAZY_WS_MODULE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    sys.modules.pop(name, None)
+    yield name
+    sys.modules.pop(name, None)
+
+
+def _nested_asgi_tree() -> Vertebra:
+    sub = Vertebra()
+    sub.mount("/asgi", _echo_asgi)
+    root = Vertebra()
+    root.mount("/", _echo_asgi, protocol="asgi")
+    root.mount("/sub", sub)
+    return root
+
+
+def _nested_native_tree() -> Vertebra:
+    root = Vertebra()
+    root.mount("/sub", _echo_routes(Vertebra(), "/ws"))
+    return root
+
+
+def _slash_child_of_prefix_tree() -> Vertebra:
+    a_app = Vertebra()
+    a_app.mount("/", _echo_asgi, protocol="asgi")
+    root = Vertebra()
+    root.mount("/a", a_app)
+    return root
+
+
+def _slash_child_of_root_mount_tree() -> Vertebra:
+    sub = _echo_routes(Vertebra(), "/live")
+    sub.mount("/", _echo_asgi, protocol="asgi")
+    root = Vertebra()
+    root.mount("/", sub)
+    return root
+
+
+def _reused_app_tree() -> Vertebra:
+    sub = Vertebra()
+    sub.mount("/ws-asgi", _echo_asgi)
+    root = Vertebra()
+    root.mount("/a", sub)
+    root.mount("/b", sub)
+    return root
+
+
+@pytest.mark.parametrize(
+    ("build", "path", "expected"),
+    [
+        (_nested_asgi_tree, "/sub/asgi/ws", ([], ["asgi:/sub/asgi|/ws"])),
+        (_nested_asgi_tree, "/sub/other", ([404], [])),
+        (_nested_native_tree, "/sub/ws", ([], ["native:/sub|/sub/ws"])),
+        (_slash_child_of_prefix_tree, "/a/ws", ([], ["asgi:/a|/ws"])),
+        (_slash_child_of_root_mount_tree, "/ws", ([], ["asgi:|/ws"])),
+        (_slash_child_of_root_mount_tree, "/live", ([], ["native:|/live"])),
+        (_reused_app_tree, "/a/ws-asgi", ([], ["asgi:/a/ws-asgi|/"])),
+        (_reused_app_tree, "/b/ws-asgi", ([], ["asgi:/b/ws-asgi|/"])),
+    ],
+    ids=[
+        "nested-asgi-child",
+        "blocked-remainder",
+        "nested-native-route",
+        "slash-child-of-prefix",
+        "slash-child-of-root-mount",
+        "native-route-beside-root-child",
+        "reused-app-first-path",
+        "reused-app-second-path",
+    ],
+)
+def test_worker_serves_websockets_of_nested_mounts(
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[[], Vertebra],
+    path: str,
+    expected: tuple[list[int], list[str]],
+) -> None:
+    """Children of mounted apps serve WebSockets under their joined prefixes; the rest of a mounted prefix 404s."""
+    assert _connect(monkeypatch, build(), path) == expected
+
+
+def test_worker_serves_native_websocket_route_of_lazy_mount(
+    monkeypatch: pytest.MonkeyPatch, lazy_ws_module: str
+) -> None:
+    root = Vertebra()
+    root.mount("/lazy", f"{lazy_ws_module}:lazy_app")
+
+    assert _connect(monkeypatch, root, "/lazy/ws") == ([], ["native:/lazy|/lazy/ws"])
+
+
+def test_worker_serves_the_last_of_two_top_level_root_websocket_mounts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two top-level ``/`` mounts declared in code resolve like HTTP: the last one serves WebSockets."""
+    root = Vertebra()
+    root.mount("/", _root_asgi, protocol="asgi")
+    root.mount("/", _echo_asgi, protocol="asgi")
+
+    assert _connect(monkeypatch, root, "/ws") == ([], ["asgi:|/ws"])
+
+
+def _root_child_beside_root_mount() -> Vertebra:
+    sub = Vertebra()
+    sub.mount("/", _root_asgi, protocol="asgi")
+    root = Vertebra()
+    root.mount("/", _echo_asgi, protocol="asgi")
+    root.mount("/", sub)
+    return root
+
+
+def _two_root_children() -> Vertebra:
+    first, second = Vertebra(), Vertebra()
+    first.mount("/", _echo_asgi, protocol="asgi")
+    second.mount("/", _root_asgi, protocol="asgi")
+    root = Vertebra()
+    root.mount("/", first)
+    root.mount("/", second)
+    return root
+
+
+@pytest.mark.parametrize(
+    "build",
+    [_root_child_beside_root_mount, _two_root_children],
+    ids=["child-beside-top-level", "two-children"],
+)
+def test_worker_rejects_a_nested_root_websocket_target_beside_another(
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[[], Vertebra],
+) -> None:
+    """A ``/`` child of a mounted app clashing with another ``/`` target fails startup and names both."""
+    with pytest.raises(WorkerStartupError) as exc_info:
+        _connect(monkeypatch, build(), "/")
+
+    assert (exc_info.value.prefix, exc_info.value.phase) == ("/", "websocket")
+    cause = exc_info.value.__cause__
+    assert isinstance(cause, ImproperConfigurationError)
+    assert "_echo_asgi" in str(cause)
+    assert "_root_asgi" in str(cause)

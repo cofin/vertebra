@@ -11,8 +11,11 @@ tags:
   - conventions
 generated:
   by: flow/0.26.0
-  at: "2026-11-04T04:33:00Z"
+  at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-12T01:56:52Z"
+    commit: 565e5a797
   - by: agent:flow-executor
     at: "2026-12-06T06:15:00Z"
     commit: c111e2ea
@@ -94,6 +97,7 @@ def __getattr__(name: str) -> Any:
 Classes order members strictly as: class attributes / `__slots__` $\to$ `__init__` $\to$ `@property` getters $\to$ public methods $\to$ private `_...` helper methods. Private helpers used by a single class belong on that class as private methods rather than standalone module functions.
 
 - **Zero Inline `#` Comments**: Never write inline `#` comments in Python implementation or test files. Document intent, invariants, and edge cases inside Google-style docstrings.
+- **No `from __future__ import annotations`**: Quote individual forward-reference annotations instead (`"Route"`, `"AuthenticationPolicy | None"`, as in [`_router.py`](../../../../../src/py/vertebra/framework/_router.py)[^src-framework-router-py]), and drop the import from any module you touch.
 - **Top-Level Imports, Public `vertebra.typing` Shim & `module_loader`**: Place imports at module top level, or inside `if TYPE_CHECKING:` / [`module_loader.py`](../../../../../src/py/vertebra/utils/module_loader.py)[^src-utils-module-loader-py] (`import_optional`, `ensure_module`, `module_available`, `import_string`, `import_app`). `import_optional` resolves already-loaded modules directly from `sys.modules` (skipping initializing specs), while `module_available` caches `find_spec` booleans in `_dependency_cache` (cleared by `reset_dependency_cache()`) so repeated availability checks resolve in $O(1)$. Catch `Exception` (never `BaseException`) in operational sync/async handlers so `asyncio.CancelledError`, `KeyboardInterrupt`, and `SystemExit` propagate cleanly (reserving `BaseException` strictly for deterministic rollback/context cleanup), and keep blocking sync I/O out of `*_async` DSN parsers. Always import typing aliases, struct bases (`BaseStruct`, `CamelizedBaseStruct`, `FrozenBaseStruct`, `FrozenCamelizedStruct`, `Struct`), sentinels (`Empty`, `EmptyType`, `UNSET`), protocols, and exceptions (`VertebraError`, `MissingDependencyError`, `ImproperConfigurationError`, `IntegrityError`, `PreconditionError`, `UnsupportedBackendError`) from the public [`vertebra.typing`](../../../../../src/py/vertebra/typing.py)[^src-typing-py] shim — never from `vertebra._typing` outside `src/py/vertebra/typing.py`.
 - **Fail-Fast `UnsupportedBackendError`**: Unwired or unconfigured external backends raise [`UnsupportedBackendError`](../../../../../src/py/vertebra/typing.py) (`VertebraError` subclass) instead of returning silent placeholder data.
 - **PEP 695 / 604 / 585 Typing**: Use built-in generic collections (`dict`, `list`, `tuple`, `set`), `X | Y` unions, and PEP 695 `type` aliases and generic functions/methods (`def schedule[T]` in [`_loops.py`](../../../../../src/py/vertebra/server/_loops.py)) with zero `typing_extensions` imports.
