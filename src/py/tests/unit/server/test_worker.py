@@ -9,6 +9,7 @@ import signal
 import struct
 import sys
 import threading
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1394,16 +1395,25 @@ def test_worker_threads_concurrent_startup_failure_runs_lifespan_once(monkeypatc
 
     attempts = 0
     attempts_lock = threading.Lock()
+    all_workers_joined = False
     root_events: list[str] = []
 
     async def broken_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
-        nonlocal attempts
+        nonlocal all_workers_joined, attempts
         if scope["type"] != "lifespan":
             return
         message = await receive()
         if message["type"] == "lifespan.startup":
             with attempts_lock:
                 attempts += 1
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with worker._SHARED_LIFESPANS_LOCK:
+                    entry = worker._SHARED_LIFESPANS.get(id(broken_asgi))
+                    if entry is not None and entry.refcount == 4:
+                        all_workers_joined = True
+                        break
+                await asyncio.sleep(0.005)
             await send({"type": "lifespan.startup.failed", "message": "startup broken"})
 
     app = Vertebra()
@@ -1428,6 +1438,7 @@ def test_worker_threads_concurrent_startup_failure_runs_lifespan_once(monkeypatc
     with ThreadPoolExecutor(max_workers=4) as pool:
         errors = [future.result(timeout=10.0) for future in [pool.submit(run_one, index) for index in range(4)]]
 
+    assert all_workers_joined
     assert attempts == 1
     assert root_events == ["root:start", "root:stop"]
     assert all((err.prefix, err.phase) == ("/broken", "lifespan") for err in errors)
