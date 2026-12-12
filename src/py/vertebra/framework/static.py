@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import html
-import mimetypes
 import re
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
@@ -44,18 +43,34 @@ _SIDECARS: tuple[tuple[str, str], ...] = (
     (".gz", "gzip"),
 )
 
-_MIME_OVERRIDES: dict[str, str] = {
-    ".wasm": "application/wasm",
+_MIME_TYPES: Final[dict[str, str]] = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
     ".js": "application/javascript",
     ".mjs": "application/javascript",
     ".css": "text/css",
-    ".html": "text/html; charset=utf-8",
-    ".htm": "text/html; charset=utf-8",
     ".json": "application/json",
     ".map": "application/json",
+    ".webmanifest": "application/manifest+json",
+    ".wasm": "application/wasm",
+    ".txt": "text/plain; charset=utf-8",
+    ".xml": "application/xml",
     ".svg": "image/svg+xml",
-    ".woff2": "font/woff2",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
     ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mp3": "audio/mpeg",
+    ".pdf": "application/pdf",
 }
 
 
@@ -338,12 +353,8 @@ def _negotiate_sidecar(
 
 
 def _mime_type_for(path: Path) -> str:
-    """Return the HTTP Content-Type header value for a static asset file."""
-    override = _MIME_OVERRIDES.get(path.suffix.lower())
-    if override is not None:
-        return override
-    guessed, _ = mimetypes.guess_type(path.name)
-    return guessed or "application/octet-stream"
+    """Return the Content-Type for a static asset from the explicit extension table."""
+    return _MIME_TYPES.get(path.suffix.lower(), "application/octet-stream")
 
 
 def _normalize_etag(tag: str) -> str:
@@ -381,11 +392,6 @@ def _append_vary_token(existing: str | None, token: str) -> str:
     return ", ".join([*parts, token])
 
 
-def _not_found_response(request_id: int) -> Response:
-    """Return a fail-closed 404 Not Found response."""
-    return Response(404, b"Not Found", [("content-type", "text/plain; charset=utf-8")], request_id)
-
-
 def _build_file_response(
     request: Request,
     logical_path: Path,
@@ -396,7 +402,11 @@ def _build_file_response(
     canonical_root: Path,
     allow_immutable: bool = True,
 ) -> Response:
-    """Build a 200 or 304 HTTP response for a resolved static asset."""
+    """Build a 200 or 304 HTTP response for a resolved static asset.
+
+    Raises:
+        NotFoundException: The asset disappears before it can be stat-ed or read.
+    """
     content_type = _mime_type_for(logical_path)
     served_path = real_path
     content_encoding: str | None = None
@@ -414,8 +424,8 @@ def _build_file_response(
 
     try:
         stat_result = served_path.stat()
-    except OSError:
-        return _not_found_response(request.request_id)
+    except OSError as exc:
+        raise NotFoundException() from exc
 
     mtime_secs = max(0, int(stat_result.st_mtime))
     if content_encoding is not None:
@@ -462,8 +472,8 @@ def _build_file_response(
 
     try:
         body = served_path.read_bytes()
-    except OSError:
-        return _not_found_response(request.request_id)
+    except OSError as exc:
+        raise NotFoundException() from exc
     header_map["content-length"] = str(len(body))
     return Response(200, body, list(header_map.items()), request.request_id)
 
@@ -479,7 +489,11 @@ class _StaticFilesMiddleware:
         self._directories: tuple[Path, ...] = tuple(Path(d) for d in config.directories)
 
     async def __call__(self, request: Request, call_next: NextHandler) -> Response:
-        """Serve matching static files or delegate non-matching requests to ``call_next``."""
+        """Serve matching static files or delegate non-matching requests to ``call_next``.
+
+        Raises:
+            NotFoundException: The path is blocked, targets protected metadata, or vanishes before it is read.
+        """
         if is_rust_offload_active():
             return await call_next(request)
         if request.method.upper() not in ("GET", "HEAD"):
@@ -491,8 +505,8 @@ class _StaticFilesMiddleware:
 
         try:
             normalized_rel = _validate_and_decode_rel_path(raw_rel)
-        except _BlockedStaticPath:
-            return _not_found_response(request.request_id)
+        except _BlockedStaticPath as exc:
+            raise NotFoundException() from exc
 
         canonical_path = _canonical_static_path(self._config.path, normalized_rel)
         if _is_excluded(canonical_path, self._config.exclude_prefixes):
@@ -511,8 +525,8 @@ class _StaticFilesMiddleware:
                     index_rel,
                     follow_symlinks=self._config.follow_symlinks,
                 )
-        except _BlockedStaticPath:
-            return _not_found_response(request.request_id)
+        except _BlockedStaticPath as exc:
+            raise NotFoundException() from exc
 
         if resolved is None:
             return await call_next(request)
@@ -690,7 +704,12 @@ class _SPAMiddleware:
         return False
 
     async def __call__(self, request: Request, call_next: NextHandler) -> Response:
-        """Serve matching SPA static assets and disk SPA HTML fallback when Rust offload is inactive."""
+        """Serve matching SPA static assets and disk SPA HTML fallback when Rust offload is inactive.
+
+        Raises:
+            NotFoundException: The path or disk index is blocked, targets protected metadata, or vanishes before
+                it is read.
+        """
         if is_rust_offload_active():
             return await call_next(request)
         if request.method.upper() not in ("GET", "HEAD"):
@@ -702,8 +721,8 @@ class _SPAMiddleware:
 
         try:
             cleaned = _validate_and_decode_rel_path(raw_rel)
-        except _BlockedStaticPath:
-            return _not_found_response(request.request_id)
+        except _BlockedStaticPath as exc:
+            raise NotFoundException() from exc
 
         canonical_path = _canonical_static_path(self._config.path, cleaned)
         if _is_excluded(canonical_path, self._config.exclude_prefixes):
@@ -718,8 +737,8 @@ class _SPAMiddleware:
                 )
             else:
                 resolved = None
-        except _BlockedStaticPath:
-            return _not_found_response(request.request_id)
+        except _BlockedStaticPath as exc:
+            raise NotFoundException() from exc
 
         if resolved is not None:
             logical_path, real_path, resolved_rel, canonical_root = resolved
@@ -750,8 +769,8 @@ class _SPAMiddleware:
                 self._config.index_file,
                 follow_symlinks=self._config.follow_symlinks,
             )
-        except _BlockedStaticPath:
-            return _not_found_response(request.request_id)
+        except _BlockedStaticPath as exc:
+            raise NotFoundException() from exc
 
         if index_resolved is None:
             return response
