@@ -32,6 +32,8 @@ class WebMCPConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """HTTP path serving the WebMCP manifest."""
     mcp_endpoint: str = "/mcp"
     """MCP Streamable HTTP endpoint advertised to browser tools."""
+    confirmation_endpoint: str | None = None
+    """Confirmation decision route template advertised to browser tools; `{token}` marks the challenge token."""
 
 
 class WebMCPToolDescriptor(
@@ -70,7 +72,11 @@ class WebMCPManifest(
     frozen=True,
     gc=False,
     kw_only=True,
-    rename={"protocol_version": "protocolVersion", "mcp_endpoint": "mcpEndpoint"},
+    rename={
+        "protocol_version": "protocolVersion",
+        "mcp_endpoint": "mcpEndpoint",
+        "confirmation_endpoint": "confirmationEndpoint",
+    },
 ):
     """Discovery payload served at /.well-known/webmcp.json."""
 
@@ -78,6 +84,8 @@ class WebMCPManifest(
     """MCP protocol version identifier (`2026-07-28`)."""
     mcp_endpoint: str = "/mcp"
     """MCP Streamable HTTP endpoint path."""
+    confirmation_endpoint: str | None = None
+    """Confirmation decision route template, or `None` when the server advertises none."""
     tools: tuple[WebMCPToolDescriptor, ...] = ()
     """Browser-exposed WebMCP tool descriptors."""
 
@@ -111,6 +119,7 @@ def build_webmcp_manifest(
     return WebMCPManifest(
         protocol_version=MCP_PROTOCOL_VERSION,
         mcp_endpoint=cfg.mcp_endpoint,
+        confirmation_endpoint=cfg.confirmation_endpoint,
         tools=tuple(descriptors),
     )
 
