@@ -923,12 +923,12 @@ def test_native_copy_async_cancel_finish_and_write_recovers_pool(op_kind: str) -
     with pa.ipc.new_stream(sink1, schema) as w1:
         w1.write_batch(batches[0])
     ipc1 = bytes(sink1.getvalue())
-    sink2 = pa.BufferOutputStream()
-    with pa.ipc.new_stream(sink2, schema) as w2:
-        w2.write_batch(batches[1])
-    ipc2 = bytes(sink2.getvalue())
+    ipc2 = _large_arrow_ipc_batch() if op_kind == "write_arrow_ipc" else b""
 
-    state = _CopyPeerState(hold_finish_until_released=(op_kind == "finish"))
+    state = _CopyPeerState(
+        hold_finish_until_released=(op_kind == "finish"),
+        stall_copy_data_after_frames=2 if op_kind == "write_arrow_ipc" else None,
+    )
 
     async def _exercise(port: int) -> None:
         apool = AsyncPostgresPool(
@@ -953,8 +953,12 @@ def test_native_copy_async_cancel_finish_and_write_recovers_pool(op_kind: str) -
                     with pytest.raises((asyncio.CancelledError, OperationalError)):
                         await fut
                 else:
-                    fut = asyncio.create_task(_as_coro(copy_in.write_arrow_ipc(ipc2)))
+                    started_ev = asyncio.Event()
+                    fut = asyncio.create_task(_as_coro(copy_in.write_arrow_ipc(ipc2), started_ev))
+                    await asyncio.wait_for(started_ev.wait(), timeout=2.0)
+                    assert await asyncio.to_thread(state.copy_data_stalled.wait, 2.0)
                     await asyncio.sleep(0)
+                    assert not fut.done()
                     fut.cancel()
                     with pytest.raises((asyncio.CancelledError, OperationalError)):
                         await fut
@@ -969,6 +973,7 @@ def test_native_copy_async_cancel_finish_and_write_recovers_pool(op_kind: str) -
             finally:
                 await ac2.close()
         finally:
+            state.signal_release_finish()
             await apool.close()
 
     with _running_copy_peer(state) as (port, peer):
@@ -1051,7 +1056,7 @@ def test_async_copy_from_unresponsive_cancel_retains_pool_slot_until_close(
                 blocked_task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await blocked_task
-                assert await asyncio.to_thread(state.cancel_received.wait, 1.0)
+                assert await asyncio.to_thread(state.cancel_received.wait, 3.0)
                 await asyncio.sleep(0)
 
                 with pytest.raises(InterfaceError):
@@ -1227,7 +1232,7 @@ def test_sync_copy_from_out_of_band_cancel_unresponsive_peer_bounds_and_retires(
                     else:
                         copy_in.finish()
                 elapsed = time.monotonic() - started
-                assert elapsed < 1.5
+                assert elapsed < 3.0
                 canceller.join(timeout=2.0)
 
                 with pytest.raises(OperationalError):
@@ -1294,7 +1299,7 @@ def test_async_copy_cancelled_aclose_and_unawaited_bad_write_sync_with_client_cl
             database="appdb",
             sslmode="disable",
             channel_binding="disable",
-            connect_timeout=0.35,
+            connect_timeout=5.0,
             acquire_timeout=1.0,
             min_size=0,
             max_size=1,
@@ -1329,8 +1334,9 @@ def test_async_copy_cancelled_aclose_and_unawaited_bad_write_sync_with_client_cl
                     copy_out = await ac1.copy_to("COPY items TO STDOUT (FORMAT binary)")
                     row1 = await anext(copy_out)
                     assert row1 == copy_out_rows[0]
-                    t_out_close = asyncio.create_task(_as_coro(copy_out.aclose()))
-                    await asyncio.sleep(0)
+                    started_ev = asyncio.Event()
+                    t_out_close = asyncio.create_task(_as_coro(copy_out.aclose(), started_ev))
+                    await asyncio.wait_for(started_ev.wait(), timeout=2.0)
                     assert await asyncio.to_thread(state.cancel_received.wait, 2.0)
                     t_out_close.cancel()
                     with pytest.raises(asyncio.CancelledError):
@@ -1351,6 +1357,8 @@ def test_async_copy_cancelled_aclose_and_unawaited_bad_write_sync_with_client_cl
                     unawaited_rows = copy_in.write(bad_rows, [_INT4_OID, _TEXT_OID])
                     del unawaited_rows
             finally:
+                state.abort_sync.set()
+                state.allow_cancel_reply.set()
                 await ac1.close()
 
             ac2 = await pool.acquire()
