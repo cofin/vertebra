@@ -185,8 +185,8 @@ Vertebra has Rust Criterion microbenchmarks (`src/rs/vertebra-core/benches/`, `s
     - `vertebra-bigquery-sync`: emulator round trip dominates and drifts with job history.
     - `vertebra-spanner-sync`: emulator round trip dominates the measurement.
     - `vertebra-mssql-sync`: nearly all time is inside the engine round trip, and results sit within run-to-run variation.
-    - `vertebra-duckdb-sync`: user decision; the bundled `libduckdb-sys` `cc` build omits DuckDB jemalloc until upstream ships it on crates.io.
-    - `vertebra-sqlspec-duckdb-sync`: user decision; the bundled `libduckdb-sys` `cc` build omits DuckDB jemalloc until upstream ships it on crates.io.
+    - `vertebra-duckdb-sync`: user decision; each call re-parses and re-prepares its SQL because the driver does not reuse prepared statements.
+    - `vertebra-sqlspec-duckdb-sync`: user decision; each call re-parses and re-prepares its SQL because the driver does not reuse prepared statements.
     - `vertebra-oracle-sync`: user decision; upstream `oracle/rust-oracledb#101` clears the statement cache when `AUTH_MAX_OPEN_CURSORS` is absent.
     - `vertebra-oracle-async`: user decision; upstream `oracle/rust-oracledb#101` clears the statement cache when `AUTH_MAX_OPEN_CURSORS` is absent.
   - `COMPARATORLESS_CASES` maps `(driver, case)` to a reason; a listed case with no comparator prints `[SKIP]` and does not fail `check`, whereas an unlisted one prints `[MISSING]` and fails. It currently lists `("vertebra-async", "pipeline_select_16")`.

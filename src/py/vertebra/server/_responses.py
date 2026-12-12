@@ -6,6 +6,7 @@ import dataclasses
 import functools
 import inspect
 import logging
+import re
 import sys
 import threading
 from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mapping, Sequence
@@ -43,8 +44,8 @@ from vertebra.server._exception_policy import (
 from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server._loops import spawn_loop_task
 from vertebra.storage._streaming import StreamingStorageResponse
-from vertebra.typing import UnsupportedBackendError
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.typing import ImproperConfigurationError, UnsupportedBackendError
+from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders, encode_msgpack_bytes
 
 if TYPE_CHECKING:
     from vertebra.framework._router import Route
@@ -52,11 +53,15 @@ if TYPE_CHECKING:
     from vertebra.server._loops import EventLoopPool
 
 __all__ = (
+    "ResponseContentType",
+    "_apply_content_type",
     "_await_async_item",
+    "_build_response_content_type",
     "_build_route_exception_context",
     "_format_default_native_error",
     "_guard_native_coro",
     "_has_custom_not_found",
+    "_media_type_content_type",
     "_submit_coerced",
     "_submit_exception",
     "_submit_with_before_send",
@@ -73,6 +78,158 @@ _PLAIN_RETURN_TYPES: Final = (dict, list, bool, int, float, bytes, bytearray, me
 _DIRECT_SUBMIT_TYPES: Final = (ArrowCursor, RustArrowCursor, StreamingStorageResponse)
 _DEFAULT_EXCEPTION_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()
 _SYNTHETIC_NOT_FOUND: Final[NotFoundException] = NotFoundException()
+_JSON_MEDIA_TYPE: Final = "application/json"
+_JSON_MEDIA_TYPE_PATTERN: Final = re.compile(r"^application/(?:.+\+)?json")
+_MSGPACK_MEDIA_TYPE: Final = "application/x-msgpack"
+_TEXT_MEDIA_TYPE: Final = "text/plain"
+
+type TypeEncoders = Mapping[Any, Callable[[Any], Any]] | None
+type BodyEncoder = Callable[[Any, TypeEncoders], bytes]
+
+
+class ResponseContentType(msgspec.Struct, frozen=True, gc=False):
+    """Route-level ``content-type`` headers and body encoder for plain handler results."""
+
+    raw: str | None = None
+    """Header value for ``str`` and byte results; ``None`` sends no ``content-type``."""
+    raw_header: bytes | None = None
+    """Compact-encoded ``raw`` header for the batched raw submit path."""
+    encode: BodyEncoder | None = None
+    """Body encoder for results other than ``str`` and bytes; ``None`` encodes them as JSON."""
+    encoded_header: bytes = _JSON_CONTENT_TYPE_COMPACT
+    """Compact-encoded header for results other than ``str`` and bytes."""
+
+
+_DEFAULT_CONTENT_TYPE: Final = ResponseContentType()
+
+
+def _encode_content_type_header(value: str) -> bytes:
+    """Encode one ``content-type`` header in the compact raw-submit layout."""
+    encoded = value.encode("latin-1")
+    return b"\x0ccontent-type" + len(encoded).to_bytes(2, "little") + encoded
+
+
+def _build_response_content_type(raw: str, encode: BodyEncoder | None = None) -> ResponseContentType:
+    """Build route content types sending ``raw`` for every result.
+
+    Args:
+        raw: ``content-type`` value for every result.
+        encode: Body encoder for results other than ``str`` and bytes, or ``None`` for the default JSON encoder.
+
+    Returns:
+        The route content types with their compact headers.
+    """
+    header = _encode_content_type_header(raw)
+    return ResponseContentType(
+        raw=raw,
+        raw_header=header,
+        encode=encode,
+        encoded_header=_JSON_CONTENT_TYPE_COMPACT if encode is None else header,
+    )
+
+
+def _media_type_content_type(media_type: str) -> ResponseContentType:
+    """Build route content types for a ``media_type``, choosing the body encoder Litestar 2.x uses.
+
+    ``str`` results are sent UTF-8 encoded and byte results unchanged under every media type. Other
+    results are encoded as MessagePack for ``application/x-msgpack`` and as JSON for ``application/json``
+    and ``+json`` types. A ``text/*`` type sends falsy results as an empty body, and any other
+    combination raises ``ImproperConfigurationError``. ``text/*`` headers carry a UTF-8 charset.
+
+    Args:
+        media_type: Route media type without parameters, such as ``text/html``.
+
+    Returns:
+        The route content types with their compact headers and body encoder.
+    """
+    encode: BodyEncoder
+    if media_type == _MSGPACK_MEDIA_TYPE:
+        encode = _encode_msgpack_body
+    elif _JSON_MEDIA_TYPE_PATTERN.match(media_type):
+        encode = encode_json_bytes_with_encoders
+    elif media_type.startswith("text/"):
+        encode = functools.partial(_encode_text_body, media_type)
+        return _build_response_content_type(f"{media_type}; charset=utf-8", encode)
+    else:
+        encode = functools.partial(_reject_body, media_type)
+    return _build_response_content_type(media_type, encode)
+
+
+def _encode_msgpack_body(raw: Any, type_encoders: TypeEncoders) -> bytes:
+    """Encode a handler result as MessagePack."""
+    del type_encoders
+    return encode_msgpack_bytes(raw)
+
+
+def _encode_text_body(media_type: str, raw: Any, type_encoders: TypeEncoders) -> bytes:
+    """Send a falsy result under a ``text/*`` media type as an empty body.
+
+    Raises:
+        ImproperConfigurationError: If the result is truthy.
+    """
+    if not raw:
+        return b""
+    return _reject_body(media_type, raw, type_encoders)
+
+
+def _reject_body(media_type: str, raw: Any, type_encoders: TypeEncoders) -> bytes:
+    """Reject a result the route media type cannot encode.
+
+    Raises:
+        ImproperConfigurationError: Always.
+    """
+    del type_encoders
+    msg = f"unsupported media_type {media_type} for content {raw!r}"
+    raise ImproperConfigurationError(msg)
+
+
+def _apply_content_type(
+    raw: Any,
+    request_id: int,
+    status_code: int,
+    content_type: ResponseContentType,
+    type_encoders: TypeEncoders = None,
+) -> Any:
+    """Return a plain handler result as a ``Response`` carrying the route content type.
+
+    Args:
+        raw: Handler return value.
+        request_id: Request identifier stamped on a built ``Response``.
+        status_code: Route status code.
+        content_type: Route content types.
+        type_encoders: Custom JSON type encoders for JSON-encoded results.
+
+    Returns:
+        A ``Response`` for ``str``, byte, and route-encoded results, otherwise ``raw`` unchanged.
+    """
+    raw_value = content_type.raw
+    if raw_value is None:
+        return raw
+    if isinstance(raw, str):
+        return Response(
+            status=status_code,
+            body=raw.encode("utf-8"),
+            headers=[("content-type", raw_value)],
+            request_id=request_id,
+        )
+    if isinstance(raw, bytes):
+        return Response(status=status_code, body=raw, headers=[("content-type", raw_value)], request_id=request_id)
+    if isinstance(raw, bytearray | memoryview):
+        return Response.from_buffer(status_code, raw, [("content-type", raw_value)], request_id)
+    encode = content_type.encode
+    if (
+        encode is not None
+        and not isinstance(raw, Response)
+        and not inspect.isgenerator(raw)
+        and not _is_potential_special_return(raw)
+    ):
+        return Response(
+            status=status_code,
+            body=encode(raw, type_encoders),
+            headers=[("content-type", raw_value)],
+            request_id=request_id,
+        )
+    return raw
 
 
 def get_worker_executor(min_workers: int = 32) -> ThreadPoolExecutor:

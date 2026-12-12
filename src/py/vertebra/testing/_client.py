@@ -37,6 +37,7 @@ from vertebra.server._offload import is_rust_offload_active
 from vertebra.server._responses import (
     _RAW_BUFFER_TYPES,
     _apply_background_overrides,
+    _apply_content_type,
     _direct_submit_status,
     _dispatch_special_return,
     _extract_unary_tuple_response,
@@ -727,7 +728,7 @@ class _BaseTestClient:
             if inspect.isawaitable(raw):
                 raw = await raw
             return await self._materialize_native_response_async(
-                raw,
+                _apply_route_content_type(raw, request, spec, effective_ctx),
                 request=request,
                 status_code=spec.status_code,
                 effective_ctx=effective_ctx,
@@ -979,7 +980,7 @@ class _BaseTestClient:
             if inspect.isawaitable(raw):
                 raw = await raw
             return await self._handle_raw_result_async(
-                raw,
+                _apply_route_content_type(raw, request, spec, effective_ctx),
                 request=request,
                 spec=spec,
                 effective_ctx=effective_ctx,
@@ -1281,7 +1282,7 @@ class _BaseTestClient:
             raw = spec.invoker(request)
             if not inspect.isawaitable(raw):
                 return self._handle_raw_result_sync(
-                    raw,
+                    _apply_route_content_type(raw, request, spec, effective_ctx),
                     request=request,
                     spec=spec,
                     effective_ctx=effective_ctx,
@@ -1298,7 +1299,7 @@ class _BaseTestClient:
             try:
                 resolved = await awaitable
                 return await self._handle_raw_result_async(
-                    resolved,
+                    _apply_route_content_type(resolved, request, spec, effective_ctx),
                     request=request,
                     spec=spec,
                     effective_ctx=effective_ctx,
@@ -2387,6 +2388,16 @@ type _HeadersInput = Mapping[str, str] | Sequence[tuple[str, str]] | None
 type _CookiesInput = Mapping[str, str] | None
 type _BodyContentInput = bytes | bytearray | memoryview | str | None
 type _FormDataInput = Mapping[str, Any] | bytes | bytearray | memoryview | str | None
+
+
+def _apply_route_content_type(
+    raw: Any,
+    request: Request,
+    spec: HandlerSpec,
+    ctx: ExceptionDispatchContext,
+) -> Any:
+    """Return a plain handler result as a ``Response`` carrying the route ``content-type``."""
+    return _apply_content_type(raw, request.request_id, spec.status_code, spec.content_type, ctx.type_encoders)
 
 
 def _max_unread_frames(target: object) -> int | None:

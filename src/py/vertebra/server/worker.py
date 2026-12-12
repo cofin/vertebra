@@ -92,6 +92,7 @@ from vertebra.server._realtime import (
 from vertebra.server._responses import (
     _JSON_CONTENT_TYPE_COMPACT,
     _RAW_BUFFER_TYPES,
+    _apply_content_type,
     _AsyncErrorStub,
     _await_async_item,
     _direct_submit_status,
@@ -1227,12 +1228,24 @@ class Worker:
             try:
                 raw = spec.invoker(req)
                 status = spec.status_code
+                content_type = spec.content_type
                 if effective_ctx.before_send and _runs_before_send(raw):
-                    _submit_with_before_send(raw, req, req_id, status, effective_ctx, submit_response, loop_pool)
+                    _submit_with_before_send(
+                        _apply_content_type(raw, req_id, status, content_type, effective_ctx.type_encoders),
+                        req,
+                        req_id,
+                        status,
+                        effective_ctx,
+                        submit_response,
+                        loop_pool,
+                    )
                 elif isinstance(raw, _RAW_BUFFER_TYPES):
-                    append_raw((req_id, status, raw))
+                    raw_header = content_type.raw_header
+                    append_raw((req_id, status, raw) if raw_header is None else (req_id, status, raw, raw_header))
                 elif isinstance(raw, str):
-                    append_raw((req_id, status, raw.encode("utf-8")))
+                    raw_header = content_type.raw_header
+                    body = raw.encode("utf-8")
+                    append_raw((req_id, status, body) if raw_header is None else (req_id, status, body, raw_header))
                 elif isinstance(raw, Response):
                     if raw.request_id == 0:
                         raw.request_id = req_id
@@ -1261,7 +1274,9 @@ class Worker:
                         on_complete=direct_complete,
                     )
                 else:
-                    append_raw((req_id, status, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT))
+                    encode = content_type.encode
+                    body = encode_json_bytes(raw) if encode is None else encode(raw, effective_ctx.type_encoders)
+                    append_raw((req_id, status, body, content_type.encoded_header))
             except Exception as exc:
                 logger.debug("Worker sync handler raised exception", exc_info=True)
                 if raw_items:

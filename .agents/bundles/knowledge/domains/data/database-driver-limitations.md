@@ -175,8 +175,8 @@ Measured on 2026-11-21 on 64-bit glibc Linux (release builds, Python 3.12, loopb
 | SQLite async `point_select_1` | 38.79 us | `aiosqlite` 84.75 us | at or ahead | — |
 | SQLSpec SQLite sync `point_select_1` | 2.19 us | `sqlspec-sqlite-sync` 2.97 us | at or ahead | — |
 | SQLAlchemy `sqlite+vtb` `sa_point_select_1` | 26.87 us | `sqlalchemy-vanilla-sync` 26.93 us | at or ahead | — |
-| DuckDB sync `point_select_1` | 361.96 us | `duckdb` 256.33 us | allowed | Bundled `libduckdb-sys` lacks jemalloc (no CMake tree shipped). |
-| SQLSpec DuckDB sync `point_select_1` | 351.87 us | `sqlspec-duckdb-sync` 254.25 us | allowed | Same bundled `libduckdb-sys` build without jemalloc. |
+| DuckDB sync `point_select_1` | 361.96 us | `duckdb` 256.33 us | allowed | Each call re-parses and re-prepares its SQL (116–249 us of prepare per call); the driver does not reuse prepared statements. The allocator is not the cause. |
+| SQLSpec DuckDB sync `point_select_1` | 351.87 us | `sqlspec-duckdb-sync` 254.25 us | allowed | Same per-call parse and prepare in the DuckDB driver. |
 | PostgreSQL sync `point_select_1` | 67.51 us | `psycopg-sync` 71.34 us | at or ahead | — |
 | PostgreSQL async pooled `point_select_1` | 71.55 us | `asyncpg` 71.96 us | at or ahead | — |
 | SQLSpec PostgreSQL async `point_select_1` | 71.81 us | `sqlspec-asyncpg` 84.64 us | at or ahead | — |
@@ -187,7 +187,7 @@ Measured on 2026-11-21 on 64-bit glibc Linux (release builds, Python 3.12, loopb
 | Oracle async `point_select_1` (relay on / off) | 164.73 / 152.53 us | `oracledb-async` 100.27 / 104.67 us | allowed | TNS reset relay + `vtb-ora-worker` hand-off + `oracle/rust-oracledb#101`. |
 | Spanner emulator sync `point_select_1` | 2.54 ms | `google-cloud-spanner-sync` 3.21 ms | at or ahead | — |
 | BigQuery emulator sync `point_select_1` | 54.57 ms | `google-cloud-bigquery-sync` 56.45 ms | at or ahead | — |
-| Storage `file://` sync get | 98 us | `obstore` 35 us | behind | `LocalFileSystem` uses Tokio blocking pool; `file://` lacks sync fast path. |
+| Storage `file://` sync get | 98 us | `obstore` 35 us | behind | The Python path-containment check re-resolves the storage root on every call (about 73 us); the native read is about 18 us. |
 | Storage `memory://` sync put | 2.1 us | `obstore` 1.4 us | behind | Native call is 0.8 us; `PutResult` construction and key normalization add overhead. |
 
 Comparatorless async timings: Spanner `2.52 ms`, BigQuery `54.34 ms`, PostgreSQL `pipeline_select_16` `1.07 ms`. Pooled async PostgreSQL runs clean cached one-shot queries directly on the Python event loop via `PersistentLoopReader` to avoid Tokio wakeups.
