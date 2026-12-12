@@ -255,6 +255,26 @@ You can adapt the callback to `bus.publish(payload, [channel])` on a
 `create_channels_backend()` bus. The [TypeScript SDK guide](typescript-sdk.md#live-state)
 shows how to deliver decoded frames to the UI.
 
+A room keeps its newest canonical frames, up to `max_history_size` (default
+1024), and numbers every frame it records. `history_sequence` is the number of
+the latest one. A transport that reconnects with the last number it delivered,
+such as an SSE `Last-Event-ID`, calls `replay_since(last_sequence, principal)`.
+It returns `(sequence, frame)` pairs for the frames the viewer missed, projected
+for that viewer. A viewer further behind than the retained window, or ahead of
+the room, gets one `(history_sequence, snapshot)` pair instead, so a resumed
+viewer never skips a frame. Sockets served by `LiveStateTicketMount` resync with
+a full snapshot on every reconnect.
+
+```python
+frames = await room.broadcast_pending()
+first = room.history_sequence - len(frames) + 1
+for sequence, frame in enumerate(frames, start=first):
+    await send_event(event_id=sequence, data=frame)
+
+for sequence, frame in room.replay_since(int(last_event_id), principal):
+    await send_event(event_id=sequence, data=frame)
+```
+
 Inertia supplies page props on navigation. Live updates arrive through the
 application's event stream or another transport.
 
@@ -448,18 +468,42 @@ to `LiveStateRoom`:
 - **`project_delta(frame, principal)`**: Transforms or redacts outbound delta
   frames (`FIELD_SET`, `FIELD_DELETE`, `OBJECT_REPLACE`, `BATCH_PATCH`). Return
   `None` to suppress delivery of a delta to that viewer group while keeping the
-  canonical state update intact.
+  canonical state update intact. Treat the input frame as read-only: to redact,
+  return a new `StateDeltaFrame` with a new value, and return the input frame
+  only to send it unchanged. A frame returned from `project_delta`, and its
+  value, must not be mutated afterwards; returning one object for several
+  groups sends them identical bytes.
 - **`viewer_key(principal)`**: Maps principals that share identical visibility
   to one visibility group (for example, `"admin"` versus `"member"`). When
-  omitted, `LiveStateRoom` defaults to `"{tenant_id}:{subject}"` (or `subject`,
-  or `"anonymous"`).
+  omitted, the key is the principal's `subject` (`"anonymous"` without a
+  principal), prefixed by `"{tenant_id}:"` with `%`, `:`, and `~` escaped in the
+  tenant when one is set. When the principal has roles or scopes, the key also
+  ends in a short digest of them, so sessions with different grants never share
+  a group.
 
 Viewers with the same resolved key share one reference-counted viewer channel
-(`f"{room.channel}#{key}"`). `LiveStateRoom` projects and encodes each delta
-once per active visibility group instead of once per socket, attaching and
-detaching groups automatically through `LiveStateTicketMount`. Unprojected
-rooms (where neither `project_snapshot` nor `project_delta` is set) keep the
-single-encode shared-topic path unchanged with no per-viewer overhead.
+(`f"{room.channel}#{key}"`). `LiveStateRoom` projects each delta once per
+active visibility group instead of once per socket, attaching and detaching
+groups automatically through `LiveStateTicketMount`. Encodings are shared: when
+`project_delta` returns the frame unchanged, every group receives the canonical
+bytes, and a projected frame object returned for several groups is encoded
+once. Unprojected rooms (where neither `project_snapshot` nor `project_delta` is
+set) keep the single-encode shared-topic path unchanged with no per-viewer
+overhead.
+
+Projection fails closed. If `project_delta` raises for one visibility group,
+that group receives nothing for the delta, the room logs the viewer channel and
+the error, and every other group still receives its frame. A viewer never gets
+the unprojected frame as a fallback. `broadcast_pending` raises the first
+projector error after the other groups receive the frame. A client frame only
+logs another group's projector error, so the sender's socket stays open; an
+error in the sender's own projection still fails that frame. When a group's
+projection returns the input frame, the room re-encodes that frame once. If the
+bytes differ or encoding fails, the projector edited the frame in place, which
+counts as a projector error for every group: the frame is withheld everywhere,
+`broadcast_pending` raises, and a client frame whose sender would receive the
+edited frame fails. The edit has still changed the shared state. A raising
+`project_snapshot` fails the `SYNC_REQUEST` and sends no snapshot.
 
 Mounted through `LiveStateTicketMount`, each socket subscribes only to its own
 private viewer topic in the ingress hub, isolating projected broadcasts across
@@ -471,7 +515,12 @@ its new visibility group.
 from collections.abc import AsyncIterator
 from typing import Any
 
-from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame
+from vertebra.framework.live import (
+    LiveState,
+    LiveStateRoom,
+    StateDeltaFrame,
+    StateOpcode,
+)
 from vertebra.framework.realtime_auth import LiveStateTicketMount
 from vertebra.framework.security import Principal
 
@@ -503,7 +552,10 @@ def project_board_delta(
     frame: StateDeltaFrame,
     principal: Principal | None,
 ) -> StateDeltaFrame | None:
-    if frame.field_id == INTERNAL_MARGIN_ID and viewer_group(principal) != "admin":
+    hides_margin = frame.field_id == INTERNAL_MARGIN_ID or (
+        frame.opcode == StateOpcode.BATCH_PATCH and "internal_margin" in frame.value
+    )
+    if hides_margin and viewer_group(principal) != "admin":
         return None
     return frame
 
@@ -534,6 +586,62 @@ asgi_mount = LiveStateTicketMount(
     subscribe=subscribe_viewer_channel,
 )
 ```
+
+A whisper is a field only its sender and recipient may see. A hidden field
+needs both projectors: `project_delta` keeps it out of live updates and
+`project_snapshot` keeps it out of `SYNC_RESPONSE`. With the default viewer key
+every subject gets its own group, so both callbacks show the whisper only to
+the two subjects named in it:
+
+```python
+class Table(LiveState):
+    whisper: dict[str, str] | None = None
+
+
+WHISPER_ID = Table.compute_field_id("whisper")
+
+
+def can_see_whisper(whisper: Any, principal: Principal | None) -> bool:
+    if not isinstance(whisper, dict) or principal is None:
+        return False
+    return principal.subject in (whisper.get("from"), whisper.get("to"))
+
+
+def project_table_snapshot(
+    snapshot: dict[str, Any],
+    principal: Principal | None,
+) -> dict[str, Any]:
+    if can_see_whisper(snapshot.get("whisper"), principal):
+        return snapshot
+    return {k: v for k, v in snapshot.items() if k != "whisper"}
+
+
+def project_table_delta(
+    frame: StateDeltaFrame,
+    principal: Principal | None,
+) -> StateDeltaFrame | None:
+    if frame.opcode == StateOpcode.BATCH_PATCH and "whisper" in frame.value:
+        whisper = frame.value["whisper"]
+    elif frame.field_id == WHISPER_ID:
+        whisper = frame.value
+    else:
+        return frame
+    return frame if can_see_whisper(whisper, principal) else None
+
+
+table_room = LiveStateRoom(
+    "table",
+    Table(),
+    publish_fn=live.publish,
+    project_snapshot=project_table_snapshot,
+    project_delta=project_table_delta,
+)
+```
+
+The projector withholds a whole batch patch that carries a whisper from
+everyone else. A `FIELD_DELETE` of `whisper` carries no value, so it reaches no
+one unless the projector remembers the last whisper and returns the delete to
+its participants.
 
 ## Key-Value Stores & Email
 
