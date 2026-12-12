@@ -238,11 +238,12 @@ class _AsyncFaultInjectingDuckDBClient:
 
 
 def _shm_arrow_segments() -> set[str]:
-    """Return active ``/dev/shm`` segment names matching Vertebra Arrow shared-memory prefixes."""
+    """Return active ``/dev/shm`` DuckDB Arrow segment names owned by this process."""
     shm_dir = Path("/dev/shm")
     if not shm_dir.is_dir():
         return set()
-    return {entry.name for entry in shm_dir.iterdir() if "vtb" in entry.name.lower() or "arrow" in entry.name.lower()}
+    prefix = f"vtb-dd-{os.getpid():x}-"
+    return {entry.name for entry in shm_dir.iterdir() if entry.name.startswith(prefix)}
 
 
 @pytest.fixture
