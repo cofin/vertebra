@@ -383,6 +383,15 @@ def test_routing_precedence_trailing_slash_404_405_and_discovery() -> None:
         assert doc_opt.headers["access-control-allow-origin"] == "*"
 
 
+def test_discovery_document_republished_at_same_path_serves_new_body() -> None:
+    """A document republished at its path after the first request serves its new body."""
+    app = _build_core_app()
+    with create_test_client(app) as client:
+        assert client.get("/.well-known/service.json").json() == {"service": "vertebra"}
+        app.publish_discovery_document(DiscoveryDocument(path="/.well-known/service.json", body=b'{"service":"v2"}'))
+        assert client.get("/.well-known/service.json").json() == {"service": "v2"}
+
+
 @pytest.mark.anyio
 async def test_di_scopes_generator_teardown_and_overrides() -> None:
     """Verify app, request, and handler DI scopes, generator teardown, and dependency overrides."""
@@ -1273,6 +1282,35 @@ async def test_async_client_mount_prefix_boundaries_and_native_precedence(
 
 
 @pytest.mark.parametrize(
+    ("mount_prefix", "path", "expected_body"),
+    [
+        ("/files/static", "/files/static/a", {"label": "child", "root_path": "/files/static", "path": "/a"}),
+        ("/files/static", "/files/other", {"rest": "other"}),
+        ("/files", "/files/a", {"label": "child", "root_path": "/files", "path": "/a"}),
+        ("/", "/files/a", {"rest": "a"}),
+    ],
+)
+def test_sync_client_catchall_route_versus_child_mount_precedence(
+    mount_prefix: str,
+    path: str,
+    expected_body: dict[str, str],
+) -> None:
+    """A child mount beats a catch-all route whose static prefix has no more segments than the mount's."""
+
+    @get("/files/{rest:path}")
+    def read_file(rest: str) -> dict[str, str]:
+        return {"rest": rest}
+
+    app = Vertebra(route_handlers=[read_file])
+    app.mount(mount_prefix, _make_asgi_echo_app("child"))
+    with SyncTestClient(app) as client:
+        res = client.get(path)
+        assert res.status_code == 200
+        body = res.json()
+        assert {key: body[key] for key in expected_body} == expected_body
+
+
+@pytest.mark.parametrize(
     ("url", "expected_path", "expected_query", "expected_scheme", "expected_server"),
     [
         ("/sub", "/", "", "http", ["testserver", 80]),
@@ -1748,8 +1786,16 @@ async def test_async_client_wsgi_rsgi_dispatch_and_bidirectional_cookies() -> No
         assert "fast_sid=rsgi-cookie" in root_res.json()["cookie"]
 
 
-def _build_failing_mount_app(protocol: str, *, with_middleware: bool = False) -> Vertebra:
-    """Build an app with a mounted ASGI, WSGI, or RSGI callable that raises ``ValueError``."""
+def _build_failing_mount_app(
+    protocol: str,
+    *,
+    with_middleware: bool = False,
+    exception_handlers: dict[Any, Any] | None = None,
+) -> Vertebra:
+    """Build an app with a mounted ASGI, WSGI, or RSGI callable that raises ``ValueError``.
+
+    ``wsgi_yield`` and ``wsgi_write`` mount WSGI apps that send ``b"partial"`` before raising.
+    """
 
     async def failing_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
         del receive, send
@@ -1763,6 +1809,20 @@ def _build_failing_mount_app(protocol: str, *, with_middleware: bool = False) ->
         msg = "wsgi mount exploded"
         raise ValueError(msg)
 
+    def failing_wsgi_yield(environ: dict[str, Any], start_response: Any) -> Iterator[bytes]:
+        del environ
+        start_response("200 OK", [("content-type", "application/octet-stream")])
+        yield b"partial"
+        msg = "wsgi_yield mount exploded"
+        raise ValueError(msg)
+
+    def failing_wsgi_write(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+        del environ
+        write = start_response("200 OK", [("content-type", "application/octet-stream")])
+        write(b"partial")
+        msg = "wsgi_write mount exploded"
+        raise ValueError(msg)
+
     class FailingRsgi:
         async def __rsgi__(self, scope: Any, protocol_obj: Any) -> None:
             del scope, protocol_obj
@@ -1774,11 +1834,15 @@ def _build_failing_mount_app(protocol: str, *, with_middleware: bool = False) ->
         response.append_header("x-mw", "seen")
         return response
 
-    app = Vertebra(middleware=[passthrough_mw] if with_middleware else None)
+    app = Vertebra(middleware=[passthrough_mw] if with_middleware else None, exception_handlers=exception_handlers)
     if protocol == "asgi":
         app.mount("/boom", failing_asgi, protocol="asgi")
     elif protocol == "wsgi":
         app.mount("/boom", failing_wsgi, protocol="wsgi")
+    elif protocol == "wsgi_yield":
+        app.mount("/boom", failing_wsgi_yield, protocol="wsgi")
+    elif protocol == "wsgi_write":
+        app.mount("/boom", failing_wsgi_write, protocol="wsgi")
     else:
         app.mount("/boom", FailingRsgi(), protocol="rsgi")
     return app
@@ -1821,6 +1885,71 @@ async def test_async_client_mount_exception_handling(protocol: str, with_middlew
     async with AsyncTestClient(app, raise_server_exceptions=True) as strict:
         with pytest.raises(ValueError, match=f"{protocol} mount exploded"):
             await strict.get("/boom/fail")
+
+
+def _on_mounted_value_error(request: Request, exc: Exception) -> Response:
+    """Answer a ``ValueError`` from a mounted app's child with ``418`` and the error message."""
+    return Response(418, f"mounted handler: {exc}".encode(), [("content-type", "text/plain")], request.request_id)
+
+
+def _build_nested_failing_mount_root(protocol: str, *, with_handler: bool, with_middleware: bool) -> Vertebra:
+    """Mount at ``/sub`` a ``Vertebra`` app whose ``/boom`` child raises ``ValueError``."""
+    sub = _build_failing_mount_app(
+        protocol,
+        with_middleware=with_middleware,
+        exception_handlers={ValueError: _on_mounted_value_error} if with_handler else None,
+    )
+    root = Vertebra()
+    root.mount("/sub", sub)
+    return root
+
+
+_NESTED_MOUNT_ERROR_CASES = pytest.mark.parametrize(
+    ("protocol", "with_handler", "with_middleware"),
+    [
+        (protocol, with_handler, with_middleware)
+        for protocol in ("wsgi", "wsgi_yield", "wsgi_write", "asgi", "rsgi")
+        for with_handler in (True, False)
+        for with_middleware in (False, True)
+    ],
+)
+
+
+@_NESTED_MOUNT_ERROR_CASES
+def test_sync_client_answers_nested_mount_errors_like_top_level_mounts(
+    protocol: str,
+    with_handler: bool,
+    with_middleware: bool,
+) -> None:
+    """A raising child of a mounted app answers a plain ``500`` and bypasses the mounted app's handlers."""
+    root = _build_nested_failing_mount_root(protocol, with_handler=with_handler, with_middleware=with_middleware)
+
+    with SyncTestClient(root) as client:
+        res = client.get("/sub/boom/fail")
+
+    assert (res.status_code, res.content, res.headers["content-type"]) == (500, b"Internal Server Error", "text/plain")
+
+    with (
+        SyncTestClient(root, raise_server_exceptions=True) as strict,
+        pytest.raises(ValueError, match=f"{protocol} mount exploded"),
+    ):
+        strict.get("/sub/boom/fail")
+
+
+@pytest.mark.anyio
+@_NESTED_MOUNT_ERROR_CASES
+async def test_async_client_answers_nested_mount_errors_like_top_level_mounts(
+    protocol: str,
+    with_handler: bool,
+    with_middleware: bool,
+) -> None:
+    """``AsyncTestClient`` answers a raising child of a mounted app with a plain ``500``."""
+    root = _build_nested_failing_mount_root(protocol, with_handler=with_handler, with_middleware=with_middleware)
+
+    async with AsyncTestClient(root) as client:
+        res = await client.get("/sub/boom/fail")
+
+    assert (res.status_code, res.content, res.headers["content-type"]) == (500, b"Internal Server Error", "text/plain")
 
 
 def _build_echo_websocket_app(

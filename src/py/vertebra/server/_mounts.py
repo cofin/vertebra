@@ -22,6 +22,7 @@ from vertebra._vertebra import (
     submit_response,
     submit_stream_frame,
 )
+from vertebra.framework._app import building_mount_target, mark_mount_target
 from vertebra.server._asgi._queues import AsgiResponse
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._fastpath import attach_framework_fastpath
@@ -106,7 +107,11 @@ def resolve_mount_target(target: Any, *, prefix: str = "") -> Any:
     """Resolve a mount target, importing ``module:attr`` strings lazily and passing live objects through.
 
     Supports both direct attributes (``pkg.mod:app``) and zero-argument factory
-    callables denoted with trailing parentheses (``pkg.mod:create_app()``).
+    callables denoted with trailing parentheses (``pkg.mod:create_app()``). ``Vertebra`` apps
+    built on this thread while the import or factory runs, and a ``Vertebra`` app the string
+    resolves to, count as mount targets before this returns, so ``activate_unbound_discovery``
+    never publishes them at their bare paths. Apps a factory builds on other threads are covered
+    only when they are the resolved target.
 
     Args:
         target: Live application object or ``module:attr`` import specification string.
@@ -123,14 +128,18 @@ def resolve_mount_target(target: Any, *, prefix: str = "") -> Any:
     if not isinstance(target, str):
         return target
     cleaned = validate_mount_target_spec(target, prefix=prefix)
-    if cleaned.endswith("()"):
-        raw = import_app(cleaned[:-2], call_factory=False)
-        if not callable(raw):
-            location = f" for prefix {prefix!r}" if prefix else ""
-            msg = f"Mount factory target{location} is not callable: {target!r}"
-            raise ValueError(msg)
-        return raw()
-    return import_app(cleaned)
+    with building_mount_target():
+        if cleaned.endswith("()"):
+            raw = import_app(cleaned[:-2], call_factory=False)
+            if not callable(raw):
+                location = f" for prefix {prefix!r}" if prefix else ""
+                msg = f"Mount factory target{location} is not callable: {target!r}"
+                raise ValueError(msg)
+            resolved = raw()
+        else:
+            resolved = import_app(cleaned)
+    mark_mount_target(resolved)
+    return resolved
 
 
 def parse_mount_spec(raw: str) -> MountSpec:
@@ -255,6 +264,9 @@ def load_mounts_pyproject_config(project_dir: Path | None = None) -> tuple[Mount
 def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vertebra:
     """Construct a composite ``Vertebra`` app from ``VERTEBRA_MOUNTS`` and optional ``VERTEBRA_BASE_APP``.
 
+    When the base app is a ``Vertebra`` app, a mount spec replaces the app's own mount at the
+    same prefix in place; the other mounts keep their order.
+
     Args:
         environ: Optional environment mapping. Defaults to ``os.environ``.
 
@@ -272,10 +284,8 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vert
     if base_app_path:
         loaded_base = import_app(base_app_path)
         if isinstance(loaded_base, vertebra_cls):
-            root_app = loaded_base
-            for spec in mount_specs:
-                root_app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
-            return root_app
+            _apply_mount_overrides(loaded_base, mount_specs)
+            return loaded_base
         root_app = vertebra_cls()
         for spec in mount_specs:
             root_app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
@@ -289,6 +299,29 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vert
     for spec in mount_specs:
         root_app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
     return root_app
+
+
+def _apply_mount_overrides(app: Vertebra, mount_specs: Sequence[MountSpec]) -> None:
+    """Mount ``mount_specs`` on ``app``, each replacing the app's own mounts at the same prefix.
+
+    A replaced mount keeps its position and any later mount at that prefix is dropped. Specs
+    whose prefix the app does not mount are appended in order.
+
+    Args:
+        app: Base application whose declared mounts the specs override.
+        mount_specs: CLI and ``pyproject.toml`` mount specs.
+    """
+    entries = app._mounts
+    for spec in mount_specs:
+        app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
+        override = entries.pop()
+        matches = [index for index, entry in enumerate(entries) if _normalize_mount_prefix(entry[0]) == spec.prefix]
+        if not matches:
+            entries.append(override)
+            continue
+        entries[matches[0]] = override
+        for index in reversed(matches[1:]):
+            del entries[index]
 
 
 def _normalize_mount_prefix(prefix: str) -> str:

@@ -129,6 +129,194 @@ asgi_runner = AsgiRunner(app=my_asgi_app)
 wsgi_adapter = WsgiAdapter(app=my_wsgi_app)
 ```
 
+### Mounted Vertebra apps
+
+`app.mount(prefix, other_app)` also takes another `Vertebra` app. Under
+`vtb run`, a request under the prefix reaches the mounted app with the prefix
+stripped from its path. The mounted app runs its own middleware, exception
+handlers, `before_send` hooks, guards, and dependencies, and its own CORS,
+compression, proxy headers, allowed hosts, and static files. A path under the
+prefix that matches none of its routes gets the mounted app's `404`, and a
+wrong method gets its `405` with an `Allow` header. Routes on the parent app
+take precedence over the mount, except a catch-all route whose fixed part has
+no more segments than the prefix.
+
+```python
+from vertebra import Vertebra, get
+from vertebra._vertebra import Request
+
+
+@get("/users")
+def list_users(request: Request) -> dict[str, str]:
+    return {"path": request.path}
+
+
+admin_app = Vertebra(route_handlers=[list_users])
+app = Vertebra()
+app.mount("/admin", admin_app)
+```
+
+Run `vtb run app:app` and request `GET /admin/users`. The `list_users` handler
+of `admin_app` answers `{"path":"/users"}`.
+
+- **Startup order**: Each mounted app starts after its parent and stops before
+  it, as described in [Startup and shutdown](#startup-and-shutdown).
+- **Request state**: The mounted app gets a fresh `request.state`. Values that
+  root middleware stores in `request.state` are not visible to its handlers.
+- **Request app**: `request.app` is the mounted app in its handlers, middleware,
+  and exception handlers, and the root app in root middleware.
+- **Nesting**: A mounted `Vertebra` app can mount more apps at any depth. ASGI,
+  RSGI, and WSGI apps mounted inside a mounted `Vertebra` app receive the joined
+  prefix as their root path and return buffered responses. RSGI file responses
+  keep their bytes, range, and headers.
+- **WebSockets**: Native WebSocket routes on a mounted app, including one
+  mounted from an import string, answer upgrades under its prefix. ASGI and RSGI
+  apps inside it serve WebSockets under their joined prefix. Any other upgrade
+  under the prefix gets `404`.
+- **Discovery documents**: Documents the mounted app publishes, at startup or
+  later, are served under each of its mount paths and never at their bare path.
+  A document the root app publishes at the same path wins.
+
+In the shared-memory topology, two cases return `404` for a root discovery
+document:
+
+- The root app publishes the document after startup and no mount covers its
+  path.
+- The document's body differs between worker processes, for example because it
+  embeds a value computed at import, and no mount covers its path. The server
+  withdraws its copy and never forwards the request to a worker.
+
+When a mount covers the path, such as an app mounted at `/`, the worker serves
+the root document from Python. The second case has one exception: when the root
+app has no routes or Python middleware of its own and a single ASGI, RSGI, or
+WSGI app at `/`, that app receives the request instead.
+
+Publish root documents at import with the same body in every worker, or use the
+embedded topology. See
+[Discovery documents on the ingress](agent-protocols.md#discovery-documents-on-the-ingress).
+
+### Root middleware around mounts
+
+When the root app has Python middleware, it runs around every request to a
+mounted app, as it does in the test client. For a mounted `Vertebra` app, the
+root middleware sees the full path and the mounted app's middleware sees the
+stripped path. The root app's `before_send` hooks do not run on mounted
+responses.
+
+For ASGI, RSGI, and WSGI mounts, the middleware receives a `Response` and can
+read and change its status and headers:
+
+```python
+from vertebra import NextHandler, Vertebra
+from vertebra._vertebra import Request, Response
+
+
+async def mark_mounts(request: Request, call_next: NextHandler) -> Response:
+    response = await call_next(request)
+    response.append_header("x-served-path", request.path)
+    return response
+
+
+app = Vertebra(middleware=[mark_mounts])
+app.mount("/legacy", "legacy.wsgi:application", protocol="wsgi")
+app.mount("/api", "service.asgi:app", protocol="asgi")
+```
+
+- **Streaming**: Streamed mount responses keep streaming. The server buffers a
+  bounded number of chunks, and the mounted app waits while the buffer is full.
+  ASGI trailers and server-sent events pass through.
+- **Abandoned responses**: When middleware returns its own response instead of
+  the mounted app's, or the client disconnects mid-stream, the server cancels
+  the mounted app.
+- **Built-ins**: The server applies the root app's CORS, compression, proxy
+  headers, allowed hosts, and static files natively, so they do not count as
+  Python middleware. A root app with only those settings serves its mounts on
+  the native path. RSGI apps then receive the server's native protocol object;
+  under root Python middleware they receive a Python object with the same
+  methods.
+
+What each kind of mount adds to a request:
+
+- **Mounted `Vertebra` app**: The worker runs any Python middleware on the root
+  app, strips the prefix, matches the rest against the mounted app's routes,
+  and rebuilds the request before the mounted app's own middleware runs.
+- **ASGI, RSGI, or WSGI mount under root Python middleware**: The root app's
+  middleware runs once per request around the mounted app.
+- **ASGI, RSGI, or WSGI mount without root Python middleware**: Only the prefix
+  lookup. The mounted app receives the request directly.
+
+Requests that match a route on the root app never reach mount code.
+
+### Override mounts at launch
+
+`vtb run --mount PREFIX=MODULE:ATTR[@PROTOCOL]` and `[tool.vertebra.mounts]`
+in `pyproject.toml` add mounts without code changes. An entry replaces the
+app's own mount at the same prefix and keeps its position; an entry for a new
+prefix is added after the app's mounts. A `--mount` flag replaces a
+`pyproject.toml` entry at the same prefix.
+
+```toml
+[tool.vertebra.mounts]
+"/legacy" = "legacy.wsgi:application@wsgi"
+"/api" = { target = "service.asgi:app", protocol = "asgi" }
+```
+
+```bash
+vtb run app:app --mount /api=service.asgi:app_v2@asgi
+```
+
+When two top-level mounts at `/` serve WebSockets, upgrades go to the last
+one, as HTTP requests do. When an ASGI or RSGI app inside a mounted `Vertebra`
+app also serves WebSockets at `/` beside another `/` mount, the server fails to
+start with an error that names both apps.
+
+### Streamed responses
+
+A handler streams its response by returning `(status, headers, body)` with an
+iterable or async iterable body. When an async iterable body has a non-empty
+`trailers` attribute once iteration ends, the server sends those pairs as
+trailer fields after the last chunk. Whether the client receives them depends
+on the protocol:
+
+- **HTTP/2 and HTTP/3**: Clients always receive them. Cleartext HTTP/2 (h2c)
+  needs `VERTEBRA_H2C=1`; without it, cleartext connections speak HTTP/1.1.
+- **HTTP/1.1**: Clients receive them only when the request carries
+  `TE: trailers` and the response names each field in a `Trailer` header. The
+  response must also stay chunked, so do not set `Content-Length`. Otherwise
+  the response ends without trailers.
+
+The same rules apply to trailers an ASGI app sends.
+
+```python
+import hashlib
+from collections.abc import AsyncIterator
+
+from vertebra import get
+
+
+class Checksummed:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = chunks
+        self.trailers: list[tuple[bytes, bytes]] = []
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        digest = hashlib.sha256()
+        for chunk in self.chunks:
+            digest.update(chunk)
+            yield chunk
+        self.trailers = [(b"x-checksum", digest.hexdigest().encode())]
+
+
+@get("/export")
+async def export() -> tuple[int, list[tuple[str, str]], Checksummed]:
+    headers = [("content-type", "text/csv"), ("trailer", "x-checksum")]
+    return 200, headers, Checksummed([b"a,", b"b"])
+```
+
+CORS and compression that run as Python middleware, such as a mounted app's
+own settings, keep streamed responses streaming. Compression leaves streamed
+bodies uncompressed.
+
 ## Diagnostic Z-Pages & Graceful Drain
 
 Register `ZPagesPlugin` on `Vertebra(plugins=[...])` to configure `ZPagesRegistry` (`/healthz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, `/taskz`) and `LameDuckController` for graceful connection draining during rollouts. HTTP workers and `vtb workers run` automatically adopt the plugin's registry and lame-duck controller from `app.state`, track per-route RPC counts on `/rpcz`, and attach `BrokerPlugin` metrics on `/brokerz` regardless of plugin registration order:

@@ -582,7 +582,7 @@ def test_client_errors_return_json_without_log_records(
     expected_status: int,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    spec = _spec_for(Vertebra(route_handlers=[get("/client", guards=guards)(handler)]), "/client")
+    spec = _spec_for(Vertebra([Route(method="GET", path="/client", handler=handler, guards=guards)]), "/client")
     buckets: dict[str, Any] = {bucket: [(0, _req(request_id=3, path="/client"), spec)]}
     plan = BatchDispatchPlan(**buckets)
     with caplog.at_level(logging.DEBUG):
@@ -781,7 +781,9 @@ def test_callable_guard_resolves_security_context_provider_on_every_handler_shap
     guard: Callable[..., bool],
 ) -> None:
     app = Vertebra(
-        route_handlers=[get("/secure", guards=(guard,), dependencies=dependencies)(handler)],
+        route_handlers=[
+            Route(method="GET", path="/secure", handler=handler, guards=(guard,), dependencies=dependencies or {})
+        ],
         plugins=[SecurityPlugin(security_context_provider=_provide_alice_context)],
     )
     spec = _spec_for(app, "/secure")

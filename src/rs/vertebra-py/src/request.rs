@@ -235,9 +235,11 @@ impl Request {
     /// values (including `0`) are preserved verbatim. `tls=True` marks the request as
     /// received over TLS, so its protocol scopes report `https`. `path_params` stands in for
     /// the parameters the ingress router matches. `client` attaches a `(ip, port)` peer
-    /// address exposed through `Request.client` and protocol scopes.
+    /// address exposed through `Request.client` and protocol scopes. `http_version` sets
+    /// the version the request reports: `"1.0"`, `"1.1"`, `"2"`, or `"3"`; any other value
+    /// raises `ValueError`.
     #[staticmethod]
-    #[pyo3(signature = (method, path, body=None, request_id=None, handler_id=1, headers=None, *, tls=false, path_params=None, app=None, client=None))]
+    #[pyo3(signature = (method, path, body=None, request_id=None, handler_id=1, headers=None, *, tls=false, path_params=None, app=None, client=None, http_version="1.1"))]
     #[allow(
         clippy::too_many_arguments,
         reason = "Python Request.from_parts constructor exposes keyword options matching the public stub signature"
@@ -254,7 +256,13 @@ impl Request {
         path_params: Option<&Bound<'py, PyDict>>,
         app: Option<Py<PyAny>>,
         client: Option<(String, u16)>,
+        http_version: &str,
     ) -> PyResult<Bound<'py, Self>> {
+        if !matches!(http_version, "1.0" | "1.1" | "2" | "3") {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported http_version {http_version:?}; expected \"1.0\", \"1.1\", \"2\", or \"3\""
+            )));
+        }
         let request_id = request_id.unwrap_or_else(next_synthetic_request_id);
         let body_bytes = match body {
             Some(b) => crate::response::extract_buffer_bytes(py, b)?,
@@ -303,7 +311,7 @@ impl Request {
             &body_bytes,
             request_id,
             handler_id,
-            "1.1",
+            http_version,
             if tls {
                 vertebra_core::transport::NODE_FLAG_TLS
             } else {
@@ -488,6 +496,15 @@ impl Request {
             .get_or_init_py_attached(py, || PyDict::new(py).unbind())
             .bind(py)
             .clone()
+    }
+
+    /// Return the application serving this request, or `None` when the request has none bound.
+    ///
+    /// A handler in a mounted `Vertebra` app sees the mounted app; middleware sees the app it
+    /// belongs to.
+    #[getter]
+    fn app<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
+        self.app.get().map(|app| app.bind(py).clone())
     }
 
     /// Bind the owning Vertebra application once for `url_for()` resolution.
@@ -814,6 +831,7 @@ class DummyApp:
         return f"{self.prefix}/{name}/{parts}" if parts else f"{self.prefix}/{name}"
 
 for req in (unbound_batch[0], next(iter(unbound_batch)), Request.from_parts("GET", "/"), Request.from_parts("GET", "/", app=None)):
+    assert req.app is None
     try:
         req.url_for("home")
         raise AssertionError("expected RuntimeError for unbound request")
@@ -830,6 +848,9 @@ batch_iter = iter(bound_batch)
 iterated = next(batch_iter)
 from_parts_req = Request.from_parts("GET", "/users/9", app=app)
 
+assert indexed.app is app
+assert iterated.app is app
+assert from_parts_req.app is app
 assert indexed.url_for("health") == "/v1/health"
 assert indexed.url_for("user", id=42) == "/v1/user/id=42"
 assert iterated.url_for("user", id=7) == "/v1/user/id=7"

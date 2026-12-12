@@ -1,10 +1,9 @@
 """Unit tests for native Vertebra middleware chains, offload configs, RequestLoggingConfig, and SyncTestClient parity."""
 
-from __future__ import annotations
-
 import gzip
 import logging
 import threading
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -26,13 +25,15 @@ from vertebra import (
     get,
     post,
 )
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
 from vertebra.cli.plugin_registry import _extract_offload_config_json
 from vertebra.framework.middleware import (
+    CORSMiddleware,
     MiddlewareProtocol,
     build_builtin_middlewares,
 )
 from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
+from vertebra.server import _responses
 from vertebra.server._dispatch import (
     _compile_worker_middleware_pipeline,
     dispatch_batch,
@@ -913,3 +914,186 @@ def test_static_files_plugin_populates_offload_plan_and_suppresses_welcome_route
             "default_max_age_secs": 60,
         }
     ]
+
+
+class _OffloadedMarker:
+    """Pass-through middleware whose class marks it as served by Rust under offload."""
+
+    rust_offloaded = True
+
+    async def __call__(self, request: Request, call_next: NextHandler) -> Response:
+        return await call_next(request)
+
+
+class _PythonOnlyMarker:
+    """Pass-through middleware without the Rust offload marker."""
+
+    async def __call__(self, request: Request, call_next: NextHandler) -> Response:
+        return await call_next(request)
+
+
+@pytest.mark.parametrize(
+    ("rust_offload_active", "expected_types"),
+    [
+        (True, (_PythonOnlyMarker,)),
+        (False, (_OffloadedMarker, _PythonOnlyMarker, _OffloadedMarker)),
+    ],
+)
+def test_resolve_app_middlewares_drops_only_marked_entries_under_offload(
+    rust_offload_active: bool,
+    expected_types: tuple[type, ...],
+) -> None:
+    """Offload drops entries whose class sets ``rust_offloaded`` and keeps every other entry in order."""
+    app = Vertebra(middleware=[_OffloadedMarker(), _PythonOnlyMarker(), _OffloadedMarker()])
+    resolved = _resolve_app_middlewares(app, rust_offload_active=rust_offload_active)
+    assert tuple(type(mw) for mw in resolved) == expected_types
+
+
+@pytest.mark.parametrize(("env_flag", "expected_len"), [("1", 0), ("0", 1)])
+def test_resolve_app_middlewares_reads_process_flag_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+    env_flag: str,
+    expected_len: int,
+) -> None:
+    """Without an explicit flag, the process offload flag decides whether marked entries run."""
+    monkeypatch.setenv("VERTEBRA_RUST_OFFLOAD", env_flag)
+    app = Vertebra(middleware=[_OffloadedMarker()])
+    assert len(_resolve_app_middlewares(app)) == expected_len
+
+
+@pytest.mark.parametrize(("rust_offload_active", "has_cors"), [(False, True), (True, False), (None, False)])
+def test_resolve_app_middlewares_builtins_follow_explicit_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_offload_active: bool | None,
+    has_cors: bool,
+) -> None:
+    """An explicit ``rust_offload_active=False`` keeps an app's CORS fallback under the server flag."""
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "1")
+    app = Vertebra(cors_config=CORSConfig(allow_origins=("https://app.example.com",)))
+    resolved = _resolve_app_middlewares(app, rust_offload_active=rust_offload_active)
+    assert any(isinstance(mw, CORSMiddleware) for mw in resolved) is has_cors
+
+
+def test_test_client_runs_mounted_app_builtins_under_server_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A mounted app answers with its own CORS headers while the root's CORS is offloaded."""
+
+    @get("/ping")
+    def ping() -> str:
+        return "pong"
+
+    sub = Vertebra(
+        route_handlers=[ping],
+        cors_config=CORSConfig(allow_origins=("https://app.example.com",)),
+    )
+    root = Vertebra(
+        route_handlers=[ping],
+        cors_config=CORSConfig(allow_origins=("https://app.example.com",)),
+    )
+    root.mount("/sub", sub)
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "1")
+    with SyncTestClient(root) as client:
+        mounted = client.get("/sub/ping", headers={"Origin": "https://app.example.com"})
+        assert mounted.status_code == 200
+        assert mounted.headers["access-control-allow-origin"] == "https://app.example.com"
+        offloaded = client.get("/ping", headers={"Origin": "https://app.example.com"})
+        assert offloaded.status_code == 200
+        assert "access-control-allow-origin" not in offloaded.headers
+
+
+async def _stream_chunks() -> AsyncIterator[bytes]:
+    for chunk in (b"one", b"two", b"three"):
+        yield chunk
+
+
+@pytest.mark.parametrize(
+    ("app_kwargs", "request_headers", "expected_headers", "absent_headers"),
+    [
+        pytest.param(
+            {"cors_config": CORSConfig(allow_origins=("https://app.example.com",))},
+            {"Origin": "https://app.example.com"},
+            {"access-control-allow-origin": "https://app.example.com", "vary": "Origin"},
+            (),
+            id="cors",
+        ),
+        pytest.param(
+            {"compression_config": CompressionConfig(backend="gzip", minimum_size=0)},
+            {"Accept-Encoding": "gzip"},
+            {"content-type": "text/plain"},
+            ("content-encoding",),
+            id="compression",
+        ),
+    ],
+)
+def test_worker_builtin_middleware_keeps_streamed_route_streaming(
+    monkeypatch: pytest.MonkeyPatch,
+    app_kwargs: dict[str, Any],
+    request_headers: dict[str, str],
+    expected_headers: dict[str, str],
+    absent_headers: tuple[str, ...],
+) -> None:
+    """A streamed route behind a Python built-in streams its full body with the built-in's headers."""
+    frames: list[tuple[int, int, list[tuple[str, str]] | None, bytes]] = []
+    finished = threading.Event()
+
+    def _capture_frame(request_id: int, status: int, flags: int, headers: Any, chunk: bytes) -> None:
+        decoded = (
+            None
+            if headers is None
+            else [
+                (
+                    k.decode("latin-1") if isinstance(k, bytes) else k,
+                    v.decode("latin-1") if isinstance(v, bytes) else v,
+                )
+                for k, v in headers
+            ]
+        )
+        frames.append((request_id, status, decoded, bytes(chunk)))
+        if flags & STREAM_FLAG_FINAL:
+            finished.set()
+
+    monkeypatch.setattr(_responses, "submit_stream_frame", _capture_frame)
+
+    @get("/stream")
+    async def stream() -> tuple[int, list[tuple[str, str]], AsyncIterator[bytes]]:
+        return 200, [("content-type", "text/plain")], _stream_chunks()
+
+    app = Vertebra(route_handlers=[stream], **app_kwargs)
+    worker = Worker(app)
+    compiled = compile_handler_table(app._handlers, exception_context=worker._exception_context)
+    request = Request.from_parts(
+        "GET",
+        "/stream",
+        request_id=41,
+        handler_id=next(iter(compiled)),
+        headers=list(request_headers.items()),
+        app=app,
+    )
+    submitted: list[tuple[int, bytes]] = []
+
+    def _capture_submit(response: Response) -> None:
+        submitted.append((response.status, bytes(response.body)))
+        finished.set()
+
+    loop_pool = EventLoopPool(size=1, inline_single_loop=False)
+    try:
+        dispatch_batch(
+            partition_batch([request], compiled, ()),
+            (),
+            loop_pool,
+            submit=_capture_submit,
+            exception_context=worker._exception_context,
+            contexts_premerged=True,
+            app_middleware=_resolve_app_middlewares(app, rust_offload_active=False),
+        )
+        assert finished.wait(timeout=2.0)
+    finally:
+        loop_pool.stop()
+
+    assert submitted == []
+    assert {request_id for request_id, _, _, _ in frames} == {41}
+    assert b"".join(chunk for _, _, _, chunk in frames) == b"onetwothree"
+    first_headers = frames[0][2] or []
+    header_map = {name.lower(): value for name, value in first_headers}
+    assert frames[0][1] == 200
+    assert {name: header_map.get(name) for name in expected_headers} == expected_headers
+    assert [name for name in absent_headers if name in header_map] == []

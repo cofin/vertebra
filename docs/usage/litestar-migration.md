@@ -55,6 +55,7 @@ Diagnostics fall into three severity tiers:
 | `@get` / `@post` / `@put` / `@patch` / `@delete` / `@head` / `@options` / `@route` | Same decorators in `vertebra` | Pass `status_code=201` or `204` explicitly when needed |
 | `name=` / `route_reverse` / `request.url_for` | `name=` / `app.route_reverse` / `request.url_for` | Duplicates raise `RouteNameCollisionError` |
 | `Request` / `Response` | `vertebra._vertebra.Request` / `Response` | Final native classes; no subclassing |
+| `request.app` | `request.app` | The app serving the request; a handler in a mounted `Vertebra` app sees the mounted app |
 | `State` (`state.db`) | `State` (`state["db"]`) | Mapping subscripting only (`State` is not an attribute bag) |
 | `@websocket` handler with `socket: WebSocket` | `@app.websocket` or module-level `websocket` with `socket: WebSocket` | Async handlers only; `vtb convert` flags these for a manual rewrite. Origin checks, guards, and connect tokens are covered in [WebSocket routes](routing-and-handlers.md#websocket-routes) |
 

@@ -9,14 +9,19 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
 
-use vertebra_http::{config::ServerConfig, dispatcher::Dispatcher, routing::Router, server};
+use vertebra_http::{
+    config::ServerConfig,
+    dispatcher::Dispatcher,
+    routing::{RouteTable, Router},
+    server,
+};
 
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder().no_proxy().build().unwrap()
 }
 
 async fn spawn_hmr_server(dev_mode: bool) -> (std::net::SocketAddr, oneshot::Sender<()>) {
-    let router = Arc::new(Router::from_entries(Vec::new()).unwrap());
+    let router = Arc::new(Router::from_table(RouteTable::new()).unwrap());
     let (dispatcher, _direct_rx) = Dispatcher::new_direct(4);
     let dispatcher = Arc::new(dispatcher);
     let (collector_tx, _collector_rx) = tokio::sync::mpsc::channel(4);

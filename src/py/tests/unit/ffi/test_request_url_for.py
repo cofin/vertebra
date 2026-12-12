@@ -1,13 +1,12 @@
-"""Tests for `Request.url_for`, `_bind_app`, `RequestBatch` app propagation, and GC cycle collection."""
-
-from __future__ import annotations
+"""Tests for `Request.app`, `Request.url_for`, `_bind_app`, `RequestBatch` app propagation, and GC cycle collection."""
 
 import gc
 import weakref
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
+from vertebra import Vertebra
 from vertebra._vertebra import Request, RequestBatch
 from vertebra.server import worker as worker_mod
 from vertebra.server._handler_spec import compile_handler_table
@@ -33,6 +32,31 @@ class _DummyApp:
             return f"{self.prefix}/{name}"
         encoded = "/".join(f"{key}={value}" for key, value in sorted(path_params.items()))
         return f"{self.prefix}/{name}/{encoded}"
+
+
+def test_request_app_is_none_when_unbound() -> None:
+    """`Request.app` is `None` on a request built without an application."""
+    assert Request.from_parts("GET", "/items").app is None
+    assert Request.from_parts("GET", "/items", app=None).app is None
+
+
+def test_request_app_returns_the_bound_app() -> None:
+    """`Request.app` returns the app given to `from_parts` or the first `_bind_app` call."""
+    app = Vertebra()
+    other = Vertebra()
+    late = Request.from_parts("GET", "/items")
+    late._bind_app(app)
+    late._bind_app(other)
+
+    assert Request.from_parts("GET", "/items", app=app).app is app
+    assert late.app is app
+
+
+def test_request_app_is_read_only() -> None:
+    """Assigning `Request.app` raises `AttributeError`."""
+    req = Request.from_parts("GET", "/items")
+    with pytest.raises(AttributeError):
+        cast("Any", req).app = Vertebra()
 
 
 def test_request_url_for_raises_when_unbound() -> None:

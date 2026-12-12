@@ -477,7 +477,7 @@ async fn valid_multipart_upload_dispatches_intact_to_worker() {
 
     let mut table = RouteTable::new();
     table.insert("POST", "/upload");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
     let (dispatcher, mut direct_rx) = Dispatcher::new_direct(8);
     let dispatcher = Arc::new(dispatcher);
     let (collector, collector_tx) =

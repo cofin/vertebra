@@ -1,13 +1,11 @@
 """Python fallback middlewares matching Rust vertebra-http offload semantics."""
 
-from __future__ import annotations
-
 import contextlib
 import gzip
 import ipaddress
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -151,18 +149,16 @@ class ProxyHeadersMiddleware:
     """Normalize client IP, scheme, and Host from trusted reverse proxies or strip untrusted headers."""
 
     __slots__ = (
-        "_app",
         "_strip_untrusted",
         "_trusted_networks",
         "_trusted_proxy_hops",
     )
 
-    def __init__(self, config: ProxyHeadersConfig, *, app: Any = None) -> None:
+    def __init__(self, config: ProxyHeadersConfig) -> None:
         """Compile trusted proxy CIDR blocks once."""
         self._trusted_networks: tuple[_IpNetwork, ...] = _parse_trusted_networks(config.trusted_hosts)
         self._trusted_proxy_hops: int | None = config.trusted_proxy_hops
         self._strip_untrusted: bool = config.strip_untrusted
-        self._app: Any = app
 
     async def __call__(self, request: Request, call_next: NextHandler) -> Response:
         """Validate peer trust, walk forwarded chains right-to-left, or strip untrusted headers."""
@@ -176,7 +172,7 @@ class ProxyHeadersMiddleware:
             or host != request.headers.get("host")
             or len(headers) != len(request.headers)
         ):
-            request = _rebuild_request(request, headers=headers, client=client, tls=tls, app=self._app)
+            request = _rebuild_request(request, headers=headers, client=client, tls=tls)
         request.state["proxy_client"] = client
         request.state["proxy_scheme"] = "https" if tls else "http"
         request.state["proxy_host"] = host
@@ -272,7 +268,7 @@ class CompressionMiddleware:
         if response.status < 200 or response.status in (204, 304):
             return response
         body = bytes(response.body)
-        if len(body) < self._config.minimum_size:
+        if not body or len(body) < self._config.minimum_size:
             return response
 
         decoded_headers = _decode_response_headers(response.headers)
@@ -286,14 +282,16 @@ class CompressionMiddleware:
         if content_type is None or not self._is_compressible(content_type):
             return response
 
-        updated_headers = _append_vary_token(decoded_headers, "Accept-Encoding")
         accept_encoding = request.headers.get("accept-encoding")
-        if not accept_encoding or not _accepts_backend(accept_encoding, self._config.backend):
-            return Response(response.status, body, updated_headers, response.request_id)
-
-        compressed = _compress_body(body, self._config)
+        compressed = (
+            _compress_body(body, self._config)
+            if accept_encoding and _accepts_backend(accept_encoding, self._config.backend)
+            else None
+        )
         if compressed is None:
-            return Response(response.status, body, updated_headers, response.request_id)
+            response.set_header("vary", _vary_value(decoded_headers, ("Accept-Encoding",)))
+            return response
+        updated_headers = _append_vary_token(decoded_headers, "Accept-Encoding")
         encoding_name, compressed_bytes = compressed
         final_headers = _finalize_compressed_headers(updated_headers, encoding_name)
         return Response(response.status, compressed_bytes, final_headers, response.request_id)
@@ -326,7 +324,7 @@ class RequestLoggingMiddleware:
         "_response_fields",
     )
 
-    def __init__(self, config: RequestLoggingConfig) -> None:
+    def __init__(self, config: "RequestLoggingConfig") -> None:
         """Compile field selectors, redaction sets, and path exclusions once."""
         self._config = config
         self._exclude_paths = _PathMatcher(config.exclude_paths)
@@ -516,15 +514,14 @@ def build_builtin_middlewares(
     allowed_hosts_config: AllowedHostsConfig | None = None,
     cors_config: CORSConfig | None = None,
     compression_config: CompressionConfig | None = None,
-    request_logging_config: RequestLoggingConfig | None = None,
-    app: Any = None,
+    request_logging_config: "RequestLoggingConfig | None" = None,
     rust_offload_active: bool | None = None,
 ) -> tuple[MiddlewareCallable, ...]:
     """Assemble active Python fallback middlewares in outer-to-inner parity with Rust vertebra-http."""
     offload_active = is_rust_offload_active() if rust_offload_active is None else rust_offload_active
     middlewares: list[MiddlewareCallable] = []
     if proxy_headers_config is not None and not offload_active:
-        middlewares.append(ProxyHeadersMiddleware(proxy_headers_config, app=app))
+        middlewares.append(ProxyHeadersMiddleware(proxy_headers_config))
     if (
         request_logging_config is not None
         and request_logging_config.enabled
@@ -948,7 +945,6 @@ def _rebuild_request(
     headers: list[tuple[str, str]],
     client: tuple[str, int] | None,
     tls: bool,
-    app: Any,
 ) -> Request:
     path_with_query = f"{request.path}?{request.query}" if request.query else request.path
     path_params = dict(request.path_params) if request.path_params else None
@@ -961,7 +957,7 @@ def _rebuild_request(
         headers=headers,
         tls=tls,
         path_params=path_params,
-        app=app,
+        app=request.app,
         client=client,
     )
     if request.state:
@@ -973,42 +969,44 @@ def _decode_response_headers(raw_headers: list[tuple[bytes, bytes]]) -> list[tup
     return [(k.decode("latin-1"), v.decode("latin-1")) for k, v in raw_headers]
 
 
-def _append_vary_token(headers: list[tuple[str, str]], token: str) -> list[tuple[str, str]]:
-    existing_parts: list[str] = []
-    other_headers: list[tuple[str, str]] = []
-    token_lower = token.lower()
-    already_covered = False
+def _vary_value(headers: Sequence[tuple[str, str]], tokens: Iterable[str]) -> str:
+    parts: list[str] = []
     for name, value in headers:
         if name.lower() == "vary":
             for raw_part in value.split(","):
                 part = raw_part.strip()
-                if not part:
-                    continue
-                if part == "*" or part.lower() == token_lower:
-                    already_covered = True
-                if part not in existing_parts:
-                    existing_parts.append(part)
-        else:
-            other_headers.append((name, value))
-    if not already_covered:
-        existing_parts.append(token)
-    other_headers.append(("vary", ", ".join(existing_parts)))
-    return other_headers
+                if part and part not in parts:
+                    parts.append(part)
+    covered = {part.lower() for part in parts}
+    for raw_token in tokens:
+        token = raw_token.strip()
+        if token and "*" not in covered and token.lower() not in covered:
+            parts.append(token)
+            covered.add(token.lower())
+    return ", ".join(parts)
+
+
+def _append_vary_token(headers: list[tuple[str, str]], token: str) -> list[tuple[str, str]]:
+    merged = [(name, value) for name, value in headers if name.lower() != "vary"]
+    merged.append(("vary", _vary_value(headers, (token,))))
+    return merged
 
 
 def _merge_response_headers(response: Response, extra_headers: Sequence[tuple[str, str]]) -> Response:
-    current = _decode_response_headers(response.headers)
+    """Set ``extra_headers`` on ``response`` in place and return the same object.
+
+    Mutating in place keeps a streamed handler result streaming: the dispatcher recognizes its
+    placeholder response by identity.
+    """
+    vary_tokens: list[str] = []
     for name, value in extra_headers:
-        lower = name.lower()
-        if lower == "vary":
-            for token in value.split(","):
-                cleaned = token.strip()
-                if cleaned:
-                    current = _append_vary_token(current, cleaned)
+        if name.lower() == "vary":
+            vary_tokens.extend(value.split(","))
         else:
-            current = [(k, v) for k, v in current if k.lower() != lower]
-            current.append((name, value))
-    return Response(response.status, bytes(response.body), current, response.request_id)
+            response.set_header(name, value)
+    if vary_tokens:
+        response.set_header("vary", _vary_value(_decode_response_headers(response.headers), vary_tokens))
+    return response
 
 
 def _accepts_backend(accept_encoding: str, backend: str) -> bool:

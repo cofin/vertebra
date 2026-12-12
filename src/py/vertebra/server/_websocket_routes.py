@@ -45,6 +45,7 @@ __all__ = (
 
 type AsgiReceive = Callable[[], Awaitable[dict[str, Any]]]
 type AsgiSend = Callable[[dict[str, Any]], Awaitable[None]]
+type LazyMountResolver = Callable[[Vertebra, str, str], Any | None]
 
 _HTTP_RESPONSE_EXTENSION: Final = "websocket.http.response"
 _NO_STORE: Final = (b"cache-control", b"no-store")
@@ -76,8 +77,9 @@ class WebSocketRouter:
     """Matches request paths to the native WebSocket routes of an application tree.
 
     Construction collects every servable ``WEBSOCKET`` route of the application and of
-    ``Vertebra`` applications mounted under it, checks them for conflicts, and compiles
-    each handler, so configuration errors surface before any connection arrives.
+    ``Vertebra`` applications mounted under it, live or lazily resolved, checks them for
+    conflicts, and compiles each handler, so configuration errors surface before any
+    connection arrives.
     """
 
     __slots__ = ("_entries",)
@@ -91,11 +93,15 @@ class WebSocketRouter:
         self._entries = entries
 
     @classmethod
-    def from_app(cls, app: Vertebra) -> "WebSocketRouter":
+    def from_app(cls, app: Vertebra, *, resolve_lazy: LazyMountResolver | None = None) -> "WebSocketRouter":
         """Collect, check, and compile the servable WebSocket routes under ``app``.
 
         Args:
             app: Root application.
+            resolve_lazy: Returns the resolved target of a lazy mount, given the parent
+                application, the prefix as declared in ``parent.mounts``, and the target
+                spec string, or ``None`` when the target is not resolved. Without it, lazy
+                mounts are skipped.
 
         Returns:
             Router over every servable route.
@@ -110,7 +116,7 @@ class WebSocketRouter:
         )
         entries: list[_RouteEntry] = []
         seen: set[str] = set()
-        for root_path, owner in _walk_apps(app, ""):
+        for root_path, owner in _walk_apps(app, "", resolve_lazy):
             for route in owner.websocket_routes:
                 if not is_servable_websocket_handler(route.handler):
                     continue
@@ -134,6 +140,7 @@ class WebSocketRouter:
                 plugin = next((p for p in owner.plugins if isinstance(p, SecurityPlugin)), None)
                 entries.append(
                     _RouteEntry(
+                        app=owner,
                         segments=(*_split_path(root_path), *bound_route.segments),
                         route=bound_route,
                         options=cast("WebSocketRouteOptions", bound_route.websocket),
@@ -257,6 +264,7 @@ class WebSocketRouteApp:
             handler_id=handler_id(WEBSOCKET_METHOD, match.entry.route.path),
             tls=scope.get("scheme") == "wss",
             path_params=match.raw_path_params,
+            app=match.entry.app,
             client=(str(client[0]), int(client[1])) if client else None,
         )
 
@@ -324,6 +332,7 @@ class _RouteEntry:
     """One compiled route with its full-path segments."""
 
     __slots__ = (
+        "app",
         "full_path",
         "options",
         "root_path",
@@ -338,6 +347,7 @@ class _RouteEntry:
     def __init__(
         self,
         *,
+        app: Vertebra,
         segments: tuple[str | ParamSpec, ...],
         route: Route,
         options: WebSocketRouteOptions,
@@ -347,6 +357,7 @@ class _RouteEntry:
         security_plugin: SecurityPlugin | None,
         security_plan: SecurityRuntimePlan | None,
     ) -> None:
+        self.app = app
         self.segments = segments
         self.route = route
         self.options = options
@@ -387,12 +398,15 @@ class _RouteEntry:
         return (raw, typed) if index == count else None
 
 
-def _walk_apps(app: Vertebra, root_path: str) -> Iterator[tuple[str, Vertebra]]:
+def _walk_apps(app: Vertebra, root_path: str, resolve_lazy: LazyMountResolver | None) -> Iterator[tuple[str, Vertebra]]:
     yield root_path, app
-    for prefix, target, _protocol in app.mounts:
+    for prefix, declared, _protocol in app.mounts:
+        target = declared
+        if isinstance(declared, str):
+            target = resolve_lazy(app, prefix, declared) if resolve_lazy is not None else None
         if isinstance(target, Vertebra):
             joined = _join_prefix(root_path, prefix)
-            yield from _walk_apps(target, "" if joined == "/" else joined)
+            yield from _walk_apps(target, "" if joined == "/" else joined, resolve_lazy)
 
 
 async def _accept_and_close(send: AsgiSend, code: int, reason: str) -> None:

@@ -417,6 +417,7 @@ max-returns = 28
 "src/py/vertebra/framework/di/_core.py" = ["S307"]
 "src/py/vertebra/server/_dispatch.py" = ["BLE001"]
 "src/py/vertebra/server/_responses.py" = ["BLE001"]
+"src/py/vertebra/server/_vertebra_mount.py" = ["BLE001"]
 "src/py/tests/**" = ["TID251", "S307", "PLC0415", "C901", "PLR0911", "PLR0912", "PLR0915"]
 "tools/**" = ["TID251"]
 

@@ -8,7 +8,8 @@ from typing import Any, ClassVar, Literal
 import msgspec
 
 from vertebra.framework._exceptions import WebSocketDisconnect
-from vertebra.testing._mounts import CompiledTestMount, match_mount_prefix, parse_server_tuple
+from vertebra.server._route_matcher import match_mount_prefix
+from vertebra.testing._mounts import CompiledTestMount, parse_server_tuple
 from vertebra.testing._response import ResponseHeaders, TestResponse, apply_set_cookies
 from vertebra.utils.serializers import decode_json, encode_json
 

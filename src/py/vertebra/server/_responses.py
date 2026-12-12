@@ -1,7 +1,5 @@
 """Response coercion, header and streaming helpers, special-return submission, and worker executor lifecycle."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import dataclasses
@@ -21,6 +19,7 @@ from vertebra._vertebra import (
     STREAM_FLAG_FINAL,
     STREAM_FLAG_HEADERS_SENT,
     STREAM_FLAG_STREAMING,
+    STREAM_FLAG_TRAILERS,
     GrpcResponseStream,
     Request,
     Response,
@@ -106,7 +105,7 @@ class _AsyncErrorStub(msgspec.Struct, frozen=True, gc=False):
     path: str = "-"
 
 
-def _schedule_coros(scheduler: EventLoopPool, coros: list[Coroutine[Any, Any, Any]]) -> None:
+def _schedule_coros(scheduler: "EventLoopPool", coros: list[Coroutine[Any, Any, Any]]) -> None:
     """Schedule coroutines onto an EventLoopPool with a single cross-thread wake."""
     if not coros:
         return
@@ -114,7 +113,7 @@ def _schedule_coros(scheduler: EventLoopPool, coros: list[Coroutine[Any, Any, An
 
 
 def _build_route_exception_context(
-    bound_route: Route | None,
+    bound_route: "Route | None",
     app_hooks: tuple[Any, Any, Any, Any] | None,
 ) -> ExceptionDispatchContext | None:
     """Build the route-scoped exception context from route handlers and app hooks, or None when both are empty."""
@@ -214,7 +213,7 @@ def _submit_with_before_send(
     status_code: int,
     ctx: ExceptionDispatchContext,
     submit: Callable[[Any], None],
-    scheduler: EventLoopPool | None,
+    scheduler: "EventLoopPool | None",
 ) -> None:
     """Materialize a successful response, run before_send inline or on the scheduler, and submit it."""
     if _is_background_response(raw):
@@ -246,7 +245,7 @@ def _submit_exception(
     request: Request | _AsyncErrorStub,
     ctx: ExceptionDispatchContext,
     submit: Callable[[Any], None],
-    scheduler: EventLoopPool | None,
+    scheduler: "EventLoopPool | None",
 ) -> None:
     """Submit the policy response for an exception, scheduling async handlers and hooks when configured."""
     if ctx.has_async_exception_hooks and scheduler is not None:
@@ -345,7 +344,7 @@ def _direct_submit_status(raw: Any, default_status: int) -> int:
     return default_status
 
 
-def _is_background_response(raw: Any) -> TypeGuard[BackgroundResponse]:
+def _is_background_response(raw: Any) -> TypeGuard["BackgroundResponse"]:
     """Return True when ``raw`` is a ``BackgroundResponse`` without eagerly importing queues."""
     if not isinstance(raw, msgspec.Struct):
         return False
@@ -356,7 +355,7 @@ def _is_background_response(raw: Any) -> TypeGuard[BackgroundResponse]:
     return isinstance(bg_cls, type) and isinstance(raw, bg_cls)
 
 
-def _is_queued_background_task(task: Any) -> TypeGuard[QueuedBackgroundTask]:
+def _is_queued_background_task(task: Any) -> TypeGuard["QueuedBackgroundTask"]:
     """Return True when ``task`` is a ``QueuedBackgroundTask`` without eagerly importing queues."""
     bg_mod = sys.modules.get("vertebra.framework.queues.background")
     if bg_mod is None:
@@ -396,7 +395,7 @@ def _apply_background_overrides(
 
 
 def _materialize_background_response(
-    raw: BackgroundResponse,
+    raw: "BackgroundResponse",
     request_id: int,
     status_code: int,
 ) -> Response:
@@ -454,7 +453,7 @@ async def _run_background_tail_async(
 def _run_background_tasks_sync(
     tasks: Sequence[Any],
     *,
-    scheduler: EventLoopPool | None = None,
+    scheduler: "EventLoopPool | None" = None,
     coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
 ) -> None:
     """Execute deferred background callables after response submission in synchronous dispatch."""
@@ -529,7 +528,7 @@ def _notify_direct_submit(
     request: Request | _AsyncErrorStub,
     status_code: int,
     *,
-    scheduler: EventLoopPool | None = None,
+    scheduler: "EventLoopPool | None" = None,
     coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
 ) -> None:
     """Notify ``before_send`` hooks that opt into direct-submit completion cleanup."""
@@ -561,7 +560,7 @@ def _notify_direct_submit(
 def _invoke_on_complete(
     on_complete: Callable[[], Any] | None,
     *,
-    scheduler: EventLoopPool | None = None,
+    scheduler: "EventLoopPool | None" = None,
 ) -> None:
     """Invoke an optional completion callback, forwarding ``scheduler`` to ``_notify_direct_submit`` partials."""
     if on_complete is None:
@@ -622,12 +621,12 @@ async def _await_stream_then_background(
 
 
 def _submit_background_response_sync(
-    raw: BackgroundResponse,
+    raw: "BackgroundResponse",
     *,
     request_id: int,
     submit: Callable[[Any], None],
     status_code: int = 200,
-    scheduler: EventLoopPool | None = None,
+    scheduler: "EventLoopPool | None" = None,
     stream_submitter: Callable[..., None] | None = None,
     on_complete: Callable[[], Any] | None = None,
 ) -> None:
@@ -660,7 +659,7 @@ def _submit_background_response_sync(
 
 
 async def _submit_background_response_async(
-    raw: BackgroundResponse,
+    raw: "BackgroundResponse",
     *,
     request_id: int,
     err_target: Request | _AsyncErrorStub | None,
@@ -736,7 +735,7 @@ def _submit_coerced(
     submit_raw: Callable[..., None] | None = None,
     *,
     status_code: int = 200,
-    scheduler: EventLoopPool | None = None,
+    scheduler: "EventLoopPool | None" = None,
     stream_submitter: Callable[..., None] | None = None,
     on_complete: Callable[[], None] | None = None,
 ) -> None:
@@ -1141,7 +1140,11 @@ async def _stream_async_iterable(
     *,
     stream_submitter: Callable[..., None] | None = None,
 ) -> None:
-    """Flush an asynchronous byte iterable progressively via submit_stream_frame."""
+    """Flush an asynchronous byte iterable progressively via submit_stream_frame.
+
+    When the iterable exposes a non-empty ``trailers`` sequence of header pairs once
+    iteration ends, the final frame carries those pairs with the trailers flag set.
+    """
     active_submit = submit_stream_frame if stream_submitter is None else stream_submitter
     aiterator = aiter(body_iter)
     aclose_fn = getattr(aiterator, "aclose", None)
@@ -1166,13 +1169,11 @@ async def _stream_async_iterable(
                     None,
                     chunk,
                 )
-        active_submit(
-            request_id,
-            status,
-            STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL,
-            None,
-            b"",
-        )
+        trailers = getattr(body_iter, "trailers", None)
+        final_flags = STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL
+        if trailers:
+            final_flags |= STREAM_FLAG_TRAILERS
+        active_submit(request_id, status, final_flags, list(trailers) if trailers else None, b"")
         terminal_sent = True
     except ConnectionResetError:
         return

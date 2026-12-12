@@ -23,7 +23,7 @@ use vertebra_http::config::ServerConfig;
 use vertebra_http::discovery::DiscoveryDocumentConfig;
 use vertebra_http::dispatcher::Dispatcher;
 use vertebra_http::response::handle_buffered;
-use vertebra_http::routing::Router;
+use vertebra_http::routing::{RouteTable, Router};
 use vertebra_http::server::ServerState;
 
 const DISCOVERY_PATH: &str = "/.well-known/mcp.json";
@@ -128,7 +128,7 @@ fn write_fixture(root: &Path) {
 fn server_state(config: ServerConfig) -> Arc<ServerState> {
     let (dispatcher, _) = Dispatcher::new_direct(16);
     Arc::new(ServerState::new(
-        Arc::new(Router::from_entries(Vec::new()).unwrap()),
+        Arc::new(Router::from_table(RouteTable::new()).unwrap()),
         Arc::new(dispatcher),
         Arc::new(config),
         Vec::new(),

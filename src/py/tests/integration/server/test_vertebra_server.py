@@ -2,11 +2,9 @@
 
 import contextlib
 import json
-import os
 import signal
 import socket
 import subprocess
-import sys
 import time
 from collections.abc import Generator, Iterator
 from pathlib import Path
@@ -14,9 +12,16 @@ from pathlib import Path
 import pytest
 from websockets.sync.client import connect
 
-import vertebra
-from tests.integration.server.conftest import LiveServerHandle, _reserve_ephemeral_port, launch_vertebra_server
-from vertebra.supervisor import EmbeddedPythonRuntime, find_server_binary
+from tests.integration.server.conftest import (
+    LiveServerHandle,
+    _reserve_ephemeral_port,
+    http_get,
+    kill_process_group,
+    launch_vertebra_server,
+    recv_until_eof,
+    serve_vtb_run,
+    spawn_vtb_run,
+)
 
 
 @pytest.mark.parametrize(
@@ -54,7 +59,7 @@ def test_vertebra_server_progressive_streaming_before_gate_release(
 
         _release_gate(live_vertebra_server, stream_id)
 
-        remaining = _recv_until_eof(stream_sock)
+        remaining = recv_until_eof(stream_sock)
         combined = received_before_gate + remaining
         assert expected_second in combined
 
@@ -71,17 +76,6 @@ def _recv_until_contains(sock: socket.socket, marker: bytes) -> bytes:
     return bytes(buf)
 
 
-def _recv_until_eof(sock: socket.socket) -> bytes:
-    """Read remaining bytes from sock until EOF."""
-    buf = bytearray()
-    while True:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        buf.extend(chunk)
-    return bytes(buf)
-
-
 def _release_gate(handle: LiveServerHandle, stream_id: str) -> None:
     """Open the server-side asyncio.Event gate for stream_id over a separate HTTP connection."""
     req = (
@@ -93,7 +87,7 @@ def _release_gate(handle: LiveServerHandle, stream_id: str) -> None:
     with socket.create_connection((handle.host, handle.port), timeout=5.0) as gate_sock:
         gate_sock.settimeout(5.0)
         gate_sock.sendall(req)
-        resp = _recv_until_eof(gate_sock)
+        resp = recv_until_eof(gate_sock)
         assert resp.startswith(b"HTTP/1.1 200"), f"Gate release failed: {resp!r}"
         assert b"opened" in resp
 
@@ -120,103 +114,12 @@ _HEALTH_ONLY_MODULE = (
 )
 
 
-def _spawn_vtb_run(
-    tmp_path: Path,
-    topology: str,
-    module_name: str,
-    module_source: str,
-    port: int,
-    extra_env: dict[str, str],
-) -> subprocess.Popen[str]:
-    """Start ``vtb run <module_name>:app`` with ``RUST_LOG`` unset and output captured to files in ``tmp_path``.
-
-    Returns:
-        The running ``vtb run`` process; ``stdout.log`` and ``stderr.log`` in ``tmp_path`` receive its output.
-    """
-    repo_root = Path(__file__).resolve().parents[5]
-    try:
-        binary_path = find_server_binary()
-    except SystemExit:
-        pytest.skip("vertebra-server binary not built yet")
-
-    (tmp_path / f"{module_name}.py").write_text(module_source, encoding="utf-8")
-    env = dict(os.environ)
-    for name in ("RUST_LOG", "VERTEBRA_LOG_LEVEL", "VERTEBRA_LOG_FORMAT"):
-        env.pop(name, None)
-    env["VERTEBRA_SERVER_BINARY"] = str(binary_path)
-    EmbeddedPythonRuntime.detect().apply(env)
-    env["VERTEBRA_SHM_PROFILE"] = "compact"
-    vtb_pkg_root = str(Path(vertebra.__file__).resolve().parents[1])
-    py_paths = [str(tmp_path), vtb_pkg_root, *(p for p in sys.path if p), str(repo_root / "src" / "py")]
-    env["PYTHONPATH"] = os.pathsep.join(py_paths)
-    env.update(extra_env)
-
-    with (
-        (tmp_path / "stdout.log").open("w", encoding="utf-8") as out,
-        (tmp_path / "stderr.log").open("w", encoding="utf-8") as err,
-    ):
-        return subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                "from vertebra.cli import cli; cli()",
-                "run",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                "--workers",
-                "1",
-                "--topology",
-                topology,
-                "--no-banner",
-                f"{module_name}:app",
-            ],
-            cwd=str(repo_root),
-            env=env,
-            stdout=out,
-            stderr=err,
-            text=True,
-            start_new_session=True,
-        )
-
-
-def _kill_process_group(proc: subprocess.Popen[str], sig: int) -> None:
-    """Signal the server process group, ignoring a group that already exited."""
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, sig)
-
-
-def _health_responds(port: int) -> bool:
-    """Report whether ``GET /health`` on localhost ``port`` answers ``200``."""
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.5) as sock:
-            sock.sendall(f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
-            return b" 200 " in sock.recv(64)
-    except OSError:
-        return False
-
-
 def _healthy_server_stderr(tmp_path: Path, topology: str, extra_env: dict[str, str]) -> str:
     """Run a health-only app until ``/health`` answers, stop it, and return everything written to ``stderr``."""
-    port = _reserve_ephemeral_port()
-    proc = _spawn_vtb_run(tmp_path, topology, "logging_probe_app", _HEALTH_ONLY_MODULE, port, extra_env)
-    try:
-        deadline = time.monotonic() + 15.0
-        healthy = False
-        while not healthy and time.monotonic() < deadline and proc.poll() is None:
-            healthy = _health_responds(port)
-            if not healthy:
-                time.sleep(0.05)
-    finally:
-        _kill_process_group(proc, signal.SIGTERM)
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            _kill_process_group(proc, signal.SIGKILL)
-            proc.wait(timeout=2.0)
+    with serve_vtb_run(tmp_path, topology, "logging_probe_app", _HEALTH_ONLY_MODULE, extra_env) as run:
+        pass
     stderr = (tmp_path / "stderr.log").read_text(encoding="utf-8")
-    assert healthy, f"vertebra-server ({topology}) never became healthy; stderr={stderr}"
+    assert run.healthy, f"vertebra-server ({topology}) never became healthy; stderr={stderr}"
     return stderr
 
 
@@ -281,15 +184,6 @@ app.mount("/sub", sub)
 """
 
 
-def _http_get(port: int, target: str) -> tuple[bytes, bytes]:
-    """Send ``GET target`` to localhost ``port`` and return the response head and body."""
-    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
-        sock.sendall(f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
-        raw = _recv_until_eof(sock)
-    head, _, body = raw.partition(b"\r\n\r\n")
-    return head.lower(), body
-
-
 @pytest.mark.parametrize("topology", ["embedded", "shm"])
 def test_vertebra_server_runs_app_lifecycle_and_middleware(tmp_path: Path, topology: str) -> None:
     """``vtb run`` starts the app and its nested mounts before serving, applies middleware and exception handlers,
@@ -297,23 +191,11 @@ def test_vertebra_server_runs_app_lifecycle_and_middleware(tmp_path: Path, topol
     """
     markers = tmp_path / "markers"
     markers.mkdir()
-    port = _reserve_ephemeral_port()
-    proc = _spawn_vtb_run(
-        tmp_path, topology, "lifecycle_app", _LIFECYCLE_MODULE, port, {"LIFECYCLE_MARKER_DIR": str(markers)}
-    )
-    try:
-        deadline = time.monotonic() + 15.0
-        while not _health_responds(port) and time.monotonic() < deadline and proc.poll() is None:
-            time.sleep(0.05)
-        boot_head, boot_body = _http_get(port, "/boot")
-        refuse_head, refuse_body = _http_get(port, "/refuse")
-    finally:
-        _kill_process_group(proc, signal.SIGTERM)
-        try:
-            proc.wait(timeout=10.0)
-        except subprocess.TimeoutExpired:
-            _kill_process_group(proc, signal.SIGKILL)
-            proc.wait(timeout=2.0)
+    with serve_vtb_run(
+        tmp_path, topology, "lifecycle_app", _LIFECYCLE_MODULE, {"LIFECYCLE_MARKER_DIR": str(markers)}
+    ) as run:
+        boot_head, boot_body = http_get(run.port, "/boot")
+        refuse_head, refuse_body = http_get(run.port, "/refuse")
     stderr = (tmp_path / "stderr.log").read_text(encoding="utf-8")
 
     assert (boot_head.split(b"\r\n")[0], boot_body) == (b"http/1.1 200 ok", b"booted"), stderr
@@ -322,7 +204,7 @@ def test_vertebra_server_runs_app_lifecycle_and_middleware(tmp_path: Path, topol
     assert json.loads(refuse_body) == {"handled": "refused"}, stderr
     assert (markers / "sub-startup").exists(), stderr
     assert (markers / "shutdown").read_text() == (markers / "startup").read_text(), stderr
-    assert proc.returncode == 0, stderr
+    assert run.proc.returncode == 0, stderr
 
 
 @pytest.mark.parametrize("topology", ["embedded", "shm"])
@@ -332,11 +214,11 @@ def test_vertebra_server_aborts_startup_when_lifespan_fails(
 ) -> None:
     """Embedded and SHM topologies exit ``78`` with one root-cause traceback when lifespan startup fails."""
     port = _reserve_ephemeral_port()
-    proc = _spawn_vtb_run(tmp_path, topology, "failing_lifespan_app", _FAILING_LIFESPAN_MODULE, port, {})
+    proc = spawn_vtb_run(tmp_path, topology, "failing_lifespan_app", _FAILING_LIFESPAN_MODULE, port, {})
     try:
         proc.wait(timeout=10.0)
     except subprocess.TimeoutExpired:
-        _kill_process_group(proc, signal.SIGKILL)
+        kill_process_group(proc, signal.SIGKILL)
         proc.wait()
         msg = f"vertebra-server ({topology}) hung or respawned infinitely on failing lifespan"
         raise AssertionError(msg) from None
@@ -362,11 +244,11 @@ def test_vertebra_server_aborts_startup_before_lifespan_when_app_import_fails(
     """A module that raises on import exits ``78`` with one traceback and no Rust ``Error:`` wrapper line."""
     port = _reserve_ephemeral_port()
     source = "raise RuntimeError('import exploded')\n"
-    proc = _spawn_vtb_run(tmp_path, topology, "failing_import_lifespan_app", source, port, {})
+    proc = spawn_vtb_run(tmp_path, topology, "failing_import_lifespan_app", source, port, {})
     try:
         proc.wait(timeout=10.0)
     except subprocess.TimeoutExpired:
-        _kill_process_group(proc, signal.SIGKILL)
+        kill_process_group(proc, signal.SIGKILL)
         proc.wait()
         msg = f"vertebra-server ({topology}) hung on failing app import"
         raise AssertionError(msg) from None
@@ -496,7 +378,7 @@ def _http(handle: LiveServerHandle, method: str, target: str) -> bytes:
         sock.sendall(
             f"{method} {target} HTTP/1.1\r\nHost: {handle.host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
         )
-        return _recv_until_eof(sock)
+        return recv_until_eof(sock)
 
 
 def _publish(handle: LiveServerHandle, name: str, event_id: str, data: str, *, terminal: bool = False) -> None:
@@ -575,7 +457,7 @@ def test_hub_stream_replays_after_cursor_and_terminal_closes(hub_server: LiveSer
         raw = _recv_events_until(sock, b"data: v4\n\n")
         assert _sse_body(raw) == b": hello\n\nid: 3\ndata: v3\n\nid: 4\ndata: v4\n\n"
         _publish(hub_server, name, "5", "done", terminal=True)
-        rest = _recv_until_eof(sock)
+        rest = recv_until_eof(sock)
         assert _sse_body(raw + rest).endswith(b"id: 5\ndata: done\n\n")
 
 
@@ -588,7 +470,7 @@ def test_hub_stream_signals_replay_window_exceeded(hub_server: LiveServerHandle)
         assert response.startswith(b"HTTP/1.1 200")
         _recv_events_until(sock, b"id: b-19\n")
     with _hub_stream(hub_server, f"/hub/stream/{name}?cursor=b-0") as sock:
-        body = _sse_body(_recv_until_eof(sock))
+        body = _sse_body(recv_until_eof(sock))
     assert body == b": hello\n\nevent: resync\ndata:\n\n"
 
 
@@ -717,7 +599,7 @@ def test_a2a_jsonrpc_send_message_replies_on_live_server(a2a_server: LiveServerH
             ).encode()
             + body
         )
-        response = _recv_until_eof(sock)
+        response = recv_until_eof(sock)
     assert response.startswith(b"HTTP/1.1 200"), response
     assert b'"id":"req"' in response
     assert b"TASK_STATE_COMPLETED" in response
@@ -745,7 +627,7 @@ def test_a2a_v1_streaming_message_over_hub(a2a_server: LiveServerHandle) -> None
         b'{"role":"ROLE_USER","messageId":"slow-1","parts":[{"text":"hello"}]}}}'
     )
     with _post_json(a2a_server, "/a2a", body, {"A2A-Version": "1.0", "Accept": "text/event-stream"}) as sock:
-        raw = _recv_until_eof(sock)
+        raw = recv_until_eof(sock)
     assert raw.startswith(b"HTTP/1.1 200"), raw
     events = [line for line in _sse_body(raw).split(b"\n") if line.startswith(b"data: ")]
     assert b"TASK_STATE_WORKING" in events[0]
@@ -783,13 +665,13 @@ def _get_stream(handle: LiveServerHandle, target: str, last_event_id: str = "") 
             f"GET {target} HTTP/1.1\r\nHost: {handle.host}\r\nAccept: text/event-stream\r\n{cursor}"
             "Connection: close\r\n\r\n".encode()
         )
-        return _sse_body(_recv_until_eof(sock))
+        return _sse_body(recv_until_eof(sock))
 
 
 def test_controller_turn_stream_over_hub(a2a_server: LiveServerHandle) -> None:
     """A queued turn streams to its terminal frame; a reconnect with Last-Event-ID reads only later frames."""
     with _post_json(a2a_server, "/agent/turns/async", b'{"message":"hello"}') as sock:
-        ticket = _recv_until_eof(sock)
+        ticket = recv_until_eof(sock)
     assert ticket.startswith(b"HTTP/1.1 202"), ticket
     stream_url = ticket.split(b'"stream_url":"', 1)[1].split(b'"', 1)[0].decode()
     everything = _get_stream(a2a_server, stream_url)
@@ -825,7 +707,7 @@ def test_python_broker_stream_keeps_alive_and_delivers_on_native_route(hub_serve
     with _hub_stream(hub_server, f"/py/stream/{name}") as sock:
         raw = _recv_events_until(sock, b": keepalive\n\n")
         assert _http(hub_server, "POST", f"/py/publish/{name}?id=p1").startswith(b"HTTP/1.1 200")
-        body = _sse_body(raw + _recv_until_eof(sock))
+        body = _sse_body(raw + recv_until_eof(sock))
     assert body.startswith(b"data: ready\n\n: keepalive\n\n")
     assert body.endswith(b"id: p1\ndata: v\n\n")
 
@@ -856,16 +738,8 @@ def test_vertebra_server_serves_native_websocket_route_beside_sync_http_routes(
     topology: str,
 ) -> None:
     """A native WebSocket route completes its handshake when every HTTP route of the app is sync."""
-    port = _reserve_ephemeral_port()
-    proc = _spawn_vtb_run(tmp_path, topology, "sync_routes_websocket_app", _SYNC_ROUTES_WITH_WEBSOCKET_MODULE, port, {})
-    try:
-        deadline = time.monotonic() + 15.0
-        while not _health_responds(port):
-            assert time.monotonic() < deadline, (tmp_path / "stderr.log").read_text(encoding="utf-8")
-            time.sleep(0.05)
-        with connect(f"ws://127.0.0.1:{port}/ws", open_timeout=5.0) as client:
+    with serve_vtb_run(tmp_path, topology, "sync_routes_websocket_app", _SYNC_ROUTES_WITH_WEBSOCKET_MODULE) as run:
+        assert run.healthy, (tmp_path / "stderr.log").read_text(encoding="utf-8")
+        with connect(f"ws://127.0.0.1:{run.port}/ws", open_timeout=5.0) as client:
             client.send("hi")
             assert client.recv(timeout=5.0) == "echo:hi"
-    finally:
-        _kill_process_group(proc, signal.SIGTERM)
-        proc.wait(timeout=10.0)

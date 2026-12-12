@@ -11,8 +11,11 @@ tags:
   - free-threaded
 generated:
   by: flow/0.26.0
-  at: "2026-11-04T04:33:00Z"
+  at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-12T01:56:52Z"
+    commit: 565e5a797
   - by: agent:flow-executor
     at: "2026-12-06T06:15:00Z"
     commit: c111e2ea
@@ -87,8 +90,8 @@ flowchart TD
 2. With the `python` feature, `prepare_embedded_python_env` prepends `.venv/bin` / `VIRTUAL_ENV/bin` to `PATH` before CPython initialization (so relocatable `uv` `python-build-standalone` `libpython` resolves `pyvenv.cfg`), and `append_to_inittab!(pymodule_init)` registers the statically linked `_vertebra` module before the first `Python::attach`.
 3. Explicit `tokio::runtime::Builder` construction (`new_current_thread` for `<= 1` Tokio thread, `new_multi_thread` otherwise).
 4. `BatchBridge::init` runs **only** when the resolved topology is `Topology::Embedded` (never allocated in `Topology::Shm` on Unix).
-5. `Python::attach` populates `sys.path` via `ensure_embedded_python_path` (including `.venv`/`VIRTUAL_ENV` `site-packages`), imports `VERTEBRA_APP` (default `app:app`), invokes `extract_offload_json_from_app` (calling `VertebraPlugin.ensure_finalized(app)` and reading `app.state["vertebra_offload_config_json"]` when `VERTEBRA_OFFLOAD_CONFIG` is unset), and `build_route_table_from_app` reads `handler_index` and registers each mount prefix across `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS`, and `HEAD` encoded with `MOUNT_HANDLER_BASE | mount_idx` (`0xFFFF_0000_0000_0000 | idx`).
-6. `Router::from_entries` builds the router.
+5. `Python::attach` populates `sys.path` via `ensure_embedded_python_path` (including `.venv`/`VIRTUAL_ENV` `site-packages`), imports `VERTEBRA_APP` (default `app:app`), invokes `extract_offload_json_from_app` (calling `VertebraPlugin.ensure_finalized(app)` and reading `app.state["vertebra_offload_config_json"]` when `VERTEBRA_OFFLOAD_CONFIG` is unset), and `build_route_table_from_app` reads `handler_index` and registers each `app.mounts` prefix with `insert_mount_prefix_indexed`, encoded as `MOUNT_HANDLER_BASE | mount_idx` (`0xFFFF_0000_0000_0000 | idx`) and served for every HTTP method.
+6. `Router::from_table` compiles the parent routes into per-method matchit trees and keeps the mount prefixes in a longest-first list.
 7. Dispatcher selection (next sections).
 8. `RequestBatcher::spawn_pool(dispatcher, BatchLimit::default(), shard_count, 16384)` starts the double-buffered collector tasks sized via `compute_batcher_shard_count` (`config.workers.count.clamp(1, 8)` in `Topology::Shm` for 1:1 batcher-to-worker affinity, and `embedded_consumers.clamp(1, 8)` in `Topology::Embedded`, yielding `1` shard on 1-worker GIL Embedded).
 9. `server::run_with_collector_state` serves until `SIGINT`/`SIGTERM` or `CancellationToken` drain resolves.

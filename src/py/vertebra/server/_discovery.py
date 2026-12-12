@@ -1,13 +1,15 @@
 """Discovery documents served by the ingress cache and by Python routes."""
 
 import hashlib
+from collections.abc import Mapping
 
 import msgspec
 
-__all__ = ("DiscoveryDocument",)
+__all__ = ("DiscoveryDocument", "find_document")
 
 _MAX_PATH_BYTES = 180
 _METHOD_NOT_ALLOWED_HEADERS = {"Allow": "GET, HEAD"}
+_DEFAULT_CACHE_CONTROL = "public, max-age=60, must-revalidate"
 
 
 class DiscoveryDocument(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -44,9 +46,14 @@ class DiscoveryDocument(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     @property
     def response_headers(self) -> dict[str, str]:
-        """Return `Content-Type`, `ETag`, then each extra header in order."""
+        """Return `Content-Type`, `ETag`, then each extra header in order.
+
+        A document that sets no `Cache-Control` header gets `public, max-age=60, must-revalidate`.
+        """
         headers = {"Content-Type": self.content_type, "ETag": self.etag}
         headers.update(self.headers)
+        if not any(name.lower() == "cache-control" for name, _value in self.headers):
+            headers["Cache-Control"] = _DEFAULT_CACHE_CONTROL
         return headers
 
     def response(self, method: str, if_none_match: str = "") -> tuple[int, dict[str, str], bytes]:
@@ -87,3 +94,27 @@ def _etag_matches(if_none_match: str, etag: str) -> bool:
         candidate in {"*", opaque}
         for candidate in (item.strip().removeprefix("W/") for item in if_none_match.split(","))
     )
+
+
+def find_document(documents: Mapping[str, DiscoveryDocument], path: str) -> DiscoveryDocument | None:
+    """Return the document published at ``path``, folding trailing slashes the way routes do.
+
+    A path ending in slashes that names no document tries the path with one trailing slash when it
+    ends with several, then the path without them (``/`` when only slashes remain).
+
+    Args:
+        documents: Published documents keyed by path.
+        path: Request path beginning with ``/``.
+
+    Returns:
+        The matching document, or ``None``.
+    """
+    document = documents.get(path)
+    if document is not None or len(path) < 2 or not path.endswith("/"):
+        return document
+    bare = path.rstrip("/")
+    if bare and len(bare) + 1 < len(path):
+        document = documents.get(f"{bare}/")
+        if document is not None:
+            return document
+    return documents.get(bare or "/")

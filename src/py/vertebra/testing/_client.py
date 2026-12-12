@@ -1,7 +1,5 @@
 """In-process synchronous and asynchronous HTTP test clients driving Vertebra's real dispatch pipeline."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import functools
@@ -24,7 +22,7 @@ from vertebra.framework._exceptions import (
     MethodNotAllowedException,
     NotFoundException,
 )
-from vertebra.framework.middleware._builtin import ProxyHeadersMiddleware, build_builtin_middlewares
+from vertebra.framework.middleware._builtin import ProxyHeadersMiddleware
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
@@ -52,26 +50,29 @@ from vertebra.server._responses import (
     _stream_sync_iterable,
     _to_str_header_pairs,
 )
+from vertebra.server._route_matcher import (
+    DiscoveryMatch,
+    MethodNotAllowedMatch,
+    RouteMatch,
+    RouteMatcher,
+    RouteResolution,
+    mount_takes_precedence,
+)
 from vertebra.server._rsgi._websocket import RsgiWebSocketApp
 from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
-from vertebra.server.worker import _build_exception_context
+from vertebra.server.worker import _build_exception_context, _resolve_app_middlewares
 from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeApp, IngressRealtimeHarness
 from vertebra.testing._mounts import (
     CompiledTestMount,
     MountLifespanManager,
     _dispatch_wsgi_mount,
+    _mount_cache_key,
+    _normalize_mount_prefix,
     compile_test_mounts,
     dispatch_http_mount,
     resolve_test_mount,
 )
 from vertebra.testing._response import TestResponse, apply_set_cookies
-from vertebra.testing._routing import (
-    DiscoveryMatch,
-    MethodNotAllowedMatch,
-    RouteMatch,
-    RouteResolution,
-    TestRouter,
-)
 from vertebra.testing._websocket import (
     AsyncWebSocketTestSession,
     SyncWebSocketTestSession,
@@ -83,7 +84,6 @@ from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with
 
 if TYPE_CHECKING:
     from vertebra.framework._app import Vertebra
-    from vertebra.framework._router import Route
     from vertebra.framework.middleware._types import NextHandler
     from vertebra.framework.queues.background import BackgroundResponse
 
@@ -115,6 +115,7 @@ class _BaseTestClient:
         "_lifespan_entered",
         "_mount_cache",
         "_mount_lifespans",
+        "_mounted_app",
         "_nested_clients",
         "_nested_mount_caches",
         "_parent_root_path",
@@ -131,7 +132,7 @@ class _BaseTestClient:
 
     def __init__(
         self,
-        app: Vertebra,
+        app: "Vertebra",
         *,
         base_url: str = "http://testserver",
         headers: Mapping[str, str] | None = None,
@@ -143,6 +144,7 @@ class _BaseTestClient:
         _parent_root_path: str = "",
         _precompiled_mounts: tuple[CompiledTestMount, ...] | None = None,
         _shared_cookies: dict[str, str] | None = None,
+        _mounted_app: bool = False,
     ) -> None:
         """Initialize shared client state and compile the application's handler and route tables.
 
@@ -184,6 +186,7 @@ class _BaseTestClient:
         self._lifespan_entered: bool = False
         self._parent_root_path: str = _parent_root_path
         self._precompiled_mounts: tuple[CompiledTestMount, ...] | None = _precompiled_mounts
+        self._mounted_app: bool = _mounted_app
         self._mount_cache: dict[tuple[str, Any], CompiledTestMount] = {}
         self._nested_mount_caches: dict[int, dict[tuple[str, Any], CompiledTestMount]] = {}
         self._mount_lifespans: MountLifespanManager = MountLifespanManager()
@@ -194,13 +197,13 @@ class _BaseTestClient:
         self._compiled_mounts: tuple[CompiledTestMount, ...]
         self._nested_clients: dict[int, _BaseTestClient]
         self._app_middleware_pipeline: NextHandler | None
-        self._router: TestRouter
+        self._router: RouteMatcher
         self._table_signature: tuple[int, int, int, int, bool]
         self._websocket_router: WebSocketRouter | None = None
         self._compile_tables()
 
     @property
-    def app(self) -> Vertebra:
+    def app(self) -> "Vertebra":
         """Target ``Vertebra`` application bound to this client."""
         return self._app
 
@@ -228,7 +231,7 @@ class _BaseTestClient:
             exception_context=self._exception_context,
             raise_server_exceptions=self._raise_server_exceptions,
         )
-        self._router = TestRouter.from_app(self._app)
+        self._router = RouteMatcher.from_app(self._app)
         self._websocket_router = None
         if self._precompiled_mounts is not None:
             self._compiled_mounts = self._precompiled_mounts
@@ -253,18 +256,13 @@ class _BaseTestClient:
                     _parent_root_path=f"{self._parent_root_path}{mount.prefix}",
                     _precompiled_mounts=mount.children,
                     _shared_cookies=self._cookies,
+                    _mounted_app=True,
                 )
         self._nested_clients = nested_clients
-        builtin_mw = build_builtin_middlewares(
-            proxy_headers_config=self._app.proxy_headers_config,
-            allowed_hosts_config=self._app.allowed_hosts_config,
-            cors_config=self._app.cors_config,
-            compression_config=self._app.compression_config,
-            request_logging_config=self._app.request_logging_config,
-            app=self._app,
-            rust_offload_active=offload_active,
+        all_app_mw = _resolve_app_middlewares(
+            self._app,
+            rust_offload_active=offload_active and not self._mounted_app,
         )
-        all_app_mw = (*builtin_mw, *self._app.middleware)
         self._app_middleware_pipeline = (
             compile_middleware_chain(all_app_mw, self._dispatch_middleware_endpoint) if all_app_mw else None
         )
@@ -274,7 +272,7 @@ class _BaseTestClient:
         return (
             len(self._app._handlers),
             len(self._app.websocket_routes),
-            len(self._app.discovery_documents),
+            self._app._discovery_revision,
             len(self._app.mounts),
             offload_active,
         )
@@ -287,13 +285,23 @@ class _BaseTestClient:
     def _refresh_websocket_router(self) -> WebSocketRouter:
         """Return the native WebSocket router, building it after each table compile.
 
+        Lazy mounts contribute the routes of the targets the mount caches resolved.
+
         Raises:
             ImproperConfigurationError: Native WebSocket routes conflict or fail to compile.
         """
         router = self._websocket_router
         if router is None:
-            router = self._websocket_router = WebSocketRouter.from_app(self._app)
+            router = self._websocket_router = WebSocketRouter.from_app(self._app, resolve_lazy=self._resolve_lazy_mount)
         return router
+
+    def _resolve_lazy_mount(self, parent: "Vertebra", prefix: str, spec: str) -> Any | None:
+        """Return the cached target of the lazy mount ``spec`` at ``prefix`` on ``parent``, or ``None``."""
+        cache = self._mount_cache if parent is self._app else self._nested_mount_caches.get(id(parent))
+        if cache is None:
+            return None
+        entry = cache.get(_mount_cache_key(_normalize_mount_prefix(prefix), spec))
+        return entry.target if entry is not None else None
 
     async def _startup_lifespans(self) -> None:
         """Start the target application and all compiled mounted sub-application lifespans."""
@@ -356,24 +364,12 @@ class _BaseTestClient:
         resolution: RouteResolution,
         path: str,
     ) -> tuple[CompiledTestMount, str] | None:
-        """Return a matching mount when it takes precedence over ``resolution``.
-
-        Mounts take precedence over ``NotFoundMatch``, ``MethodNotAllowedMatch``, and
-        catch-all ``:path`` routes whose static prefix is no more specific than the mount prefix.
-        """
-        if not self._compiled_mounts or isinstance(resolution, DiscoveryMatch):
+        """Return the mount matching ``path`` when it takes precedence over ``resolution``."""
+        if not self._compiled_mounts:
             return None
         matched_mount = resolve_test_mount(self._compiled_mounts, path)
-        if matched_mount is None:
+        if matched_mount is None or not mount_takes_precedence(resolution, matched_mount[0].prefix):
             return None
-        if isinstance(resolution, RouteMatch):
-            catchall_prefix_len = _catchall_static_prefix_len(resolution.route)
-            if catchall_prefix_len is None:
-                return None
-            mount, _ = matched_mount
-            mount_prefix_len = len(mount.prefix.strip("/").split("/")) if mount.prefix else 0
-            if mount_prefix_len < catchall_prefix_len:
-                return None
         return matched_mount
 
     def _prepare_request(
@@ -381,11 +377,11 @@ class _BaseTestClient:
         method: str,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
-        content: _BodyContentInput = None,
-        data: _FormDataInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
         json: Any = None,
         client: tuple[str, int] | None = None,
     ) -> tuple[str, RouteResolution, Request, str, str]:
@@ -427,9 +423,9 @@ class _BaseTestClient:
         url: str,
         *,
         subprotocols: Sequence[str],
-        params: _QueryParamsInput,
-        headers: _HeadersInput,
-        cookies: _CookiesInput,
+        params: "_QueryParamsInput",
+        headers: "_HeadersInput",
+        cookies: "_CookiesInput",
         client: tuple[str, int] | None,
         extensions: Mapping[str, Mapping[str, Any]] | None,
     ) -> tuple[Any, dict[str, Any]]:
@@ -538,7 +534,7 @@ class _BaseTestClient:
         )
         return resolution, nested_request
 
-    def _resolve_url(self, url: str, *, params: _QueryParamsInput) -> tuple[str, str, str, str]:
+    def _resolve_url(self, url: str, *, params: "_QueryParamsInput") -> tuple[str, str, str, str]:
         """Resolve a relative or absolute URL against ``base_url`` and merge query parameters."""
         parsed = urllib.parse.urlsplit(url)
         if parsed.scheme:
@@ -568,8 +564,8 @@ class _BaseTestClient:
         self,
         *,
         netloc: str,
-        request_headers: _HeadersInput,
-        request_cookies: _CookiesInput,
+        request_headers: "_HeadersInput",
+        request_cookies: "_CookiesInput",
         default_content_type: str | None,
     ) -> list[tuple[str, str]]:
         """Combine host, default client headers, body content-type, cookies, and per-request headers."""
@@ -615,7 +611,7 @@ class _BaseTestClient:
         body = b"" if method == "HEAD" else bytes(response.body)
         return self._build_test_response(response.status, str_headers, body, None)
 
-    def _finalize_capture(self, capture: _ResponseCapture, *, method: str) -> TestResponse:
+    def _finalize_capture(self, capture: "_ResponseCapture", *, method: str) -> TestResponse:
         """Convert an in-memory ``_ResponseCapture`` into a ``TestResponse`` and surface stream errors if configured."""
         if capture.errored and self._raise_server_exceptions:
             msg = "Streaming response terminated with an error"
@@ -824,7 +820,7 @@ class _BaseTestClient:
 
     async def _materialize_background_native_async(
         self,
-        raw: BackgroundResponse,
+        raw: "BackgroundResponse",
         *,
         request: Request,
         status_code: int,
@@ -862,7 +858,7 @@ class _BaseTestClient:
             await _notify_direct_submit_async(effective_ctx, request, materialized.status)
         return materialized
 
-    def _capture_to_native_response(self, capture: _ResponseCapture, request_id: int) -> Response:
+    def _capture_to_native_response(self, capture: "_ResponseCapture", request_id: int) -> Response:
         """Convert an in-memory ``_ResponseCapture`` into a native ``Response``."""
         if capture.errored and self._raise_server_exceptions:
             msg = "Streaming response terminated with an error"
@@ -1069,7 +1065,7 @@ class _BaseTestClient:
 
     async def _resolve_background_content_async(
         self,
-        raw: BackgroundResponse,
+        raw: "BackgroundResponse",
         *,
         request: Request,
         status_code: int,
@@ -1155,7 +1151,7 @@ class _BaseTestClient:
         stripped_path: str,
         method_upper: str,
         request: Request,
-        run_coro: _CoroRunner,
+        run_coro: "_CoroRunner",
         *,
         scheme: str,
         netloc: str,
@@ -1206,7 +1202,7 @@ class _BaseTestClient:
         method_upper: str,
         resolution: RouteResolution,
         request: Request,
-        run_coro: _CoroRunner,
+        run_coro: "_CoroRunner",
         *,
         scheme: str,
         netloc: str,
@@ -1324,7 +1320,7 @@ class _BaseTestClient:
         spec: HandlerSpec,
         effective_ctx: ExceptionDispatchContext,
         method: str,
-        run_coro: _CoroRunner,
+        run_coro: "_CoroRunner",
     ) -> TestResponse:
         """Materialize or stream a synchronous handler return value, running async streams via ``run_coro``."""
         return self._resolve_raw_result_sync(
@@ -1344,7 +1340,7 @@ class _BaseTestClient:
         status_code: int,
         effective_ctx: ExceptionDispatchContext,
         method: str,
-        run_coro: _CoroRunner,
+        run_coro: "_CoroRunner",
     ) -> TestResponse:
         """Materialize, stream, or unwrap a synchronous handler return value into a ``TestResponse``."""
         if _is_background_response(raw):
@@ -1399,13 +1395,13 @@ class _BaseTestClient:
 
     def _resolve_background_content_sync(
         self,
-        raw: BackgroundResponse,
+        raw: "BackgroundResponse",
         *,
         request: Request,
         status_code: int,
         effective_ctx: ExceptionDispatchContext,
         method: str,
-        run_coro: _CoroRunner,
+        run_coro: "_CoroRunner",
     ) -> TestResponse:
         """Build the inner ``TestResponse`` of a ``BackgroundResponse`` synchronously before background tasks run."""
         effective_status = raw.status_code if raw.status_code is not None else status_code
@@ -1451,7 +1447,7 @@ class _BaseTestClient:
         status_code: int,
         effective_ctx: ExceptionDispatchContext,
         method: str,
-    ) -> TestResponse | _CapturedDirectResult | tuple[Coroutine[Any, Any, None], _ResponseCapture]:
+    ) -> "TestResponse | _CapturedDirectResult | tuple[Coroutine[Any, Any, None], _ResponseCapture]":
         """Materialize synchronous returns immediately or return capture/coroutine tuples for direct submits."""
         req_id = request.request_id
         if inspect.isgenerator(raw):
@@ -1543,7 +1539,7 @@ class _BaseTestClient:
     @classmethod
     def _coerce_background_response(
         cls,
-        raw: BackgroundResponse,
+        raw: "BackgroundResponse",
         request_id: int,
         *,
         status_code: int = 200,
@@ -1610,8 +1606,8 @@ class _BaseTestClient:
     @staticmethod
     def _encode_request_body(
         *,
-        content: _BodyContentInput,
-        data: _FormDataInput,
+        content: "_BodyContentInput",
+        data: "_FormDataInput",
         json: Any,
     ) -> tuple[bytes, str | None]:
         """Encode request body bytes and return an optional default ``content-type`` header."""
@@ -1648,7 +1644,7 @@ class _BaseTestClient:
         return pairs
 
     @staticmethod
-    def _normalize_request_headers(headers: _HeadersInput) -> list[tuple[str, str]]:
+    def _normalize_request_headers(headers: "_HeadersInput") -> list[tuple[str, str]]:
         """Normalize a mapping or pair sequence of request headers into ``(name, value)`` string tuples."""
         if headers is None:
             return []
@@ -1665,7 +1661,7 @@ class SyncTestClient(_BaseTestClient):
 
     def __init__(
         self,
-        app: Vertebra,
+        app: "Vertebra",
         *,
         base_url: str = "http://testserver",
         headers: Mapping[str, str] | None = None,
@@ -1780,11 +1776,11 @@ class SyncTestClient(_BaseTestClient):
         method: str,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
-        content: _BodyContentInput = None,
-        data: _FormDataInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
         json: Any = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
@@ -1813,9 +1809,9 @@ class SyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an HTTP ``GET`` request."""
@@ -1825,11 +1821,11 @@ class SyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
-        content: _BodyContentInput = None,
-        data: _FormDataInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
         json: Any = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
@@ -1850,11 +1846,11 @@ class SyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
-        content: _BodyContentInput = None,
-        data: _FormDataInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
         json: Any = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
@@ -1875,11 +1871,11 @@ class SyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
-        content: _BodyContentInput = None,
-        data: _FormDataInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
         json: Any = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
@@ -1900,11 +1896,11 @@ class SyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
-        content: _BodyContentInput = None,
-        data: _FormDataInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
         json: Any = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
@@ -1925,9 +1921,9 @@ class SyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an HTTP ``HEAD`` request."""
@@ -1937,9 +1933,9 @@ class SyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an HTTP ``OPTIONS`` request."""
@@ -1951,9 +1947,9 @@ class SyncTestClient(_BaseTestClient):
         url: str,
         *,
         subprotocols: Sequence[str] = (),
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
         client: tuple[str, int] | None = None,
         extensions: Mapping[str, Mapping[str, Any]] | None = None,
         handshake_timeout: float | None = 5.0,
@@ -2102,11 +2098,11 @@ class AsyncTestClient(_BaseTestClient):
         method: str,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
-        content: _BodyContentInput = None,
-        data: _FormDataInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
         json: Any = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
@@ -2134,9 +2130,9 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``GET`` request."""
@@ -2146,11 +2142,11 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
-        content: _BodyContentInput = None,
-        data: _FormDataInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
         json: Any = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
@@ -2171,11 +2167,11 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
-        content: _BodyContentInput = None,
-        data: _FormDataInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
         json: Any = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
@@ -2196,11 +2192,11 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
-        content: _BodyContentInput = None,
-        data: _FormDataInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
         json: Any = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
@@ -2221,11 +2217,11 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
-        content: _BodyContentInput = None,
-        data: _FormDataInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
         json: Any = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
@@ -2246,9 +2242,9 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``HEAD`` request."""
@@ -2258,9 +2254,9 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``OPTIONS`` request."""
@@ -2272,9 +2268,9 @@ class AsyncTestClient(_BaseTestClient):
         url: str,
         *,
         subprotocols: Sequence[str] = (),
-        params: _QueryParamsInput = None,
-        headers: _HeadersInput = None,
-        cookies: _CookiesInput = None,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
         client: tuple[str, int] | None = None,
         extensions: Mapping[str, Mapping[str, Any]] | None = None,
         handshake_timeout: float | None = 5.0,
@@ -2339,7 +2335,7 @@ class AsyncTestClient(_BaseTestClient):
 
 
 def create_test_client(
-    app: Vertebra,
+    app: "Vertebra",
     *,
     base_url: str = "http://testserver",
     headers: Mapping[str, str] | None = None,
@@ -2363,7 +2359,7 @@ def create_test_client(
 
 
 def create_async_test_client(
-    app: Vertebra,
+    app: "Vertebra",
     *,
     base_url: str = "http://testserver",
     headers: Mapping[str, str] | None = None,
@@ -2398,14 +2394,6 @@ def _max_unread_frames(target: object) -> int | None:
     return SOCKET_QUEUE_DEPTH if isinstance(target, IngressRealtimeApp) else None
 
 
-def _catchall_static_prefix_len(route: Route) -> int | None:
-    """Return segment count before a ``{name:path}`` catch-all segment, or ``None`` for non-catch-all routes."""
-    for idx, segment in enumerate(route.segments):
-        if not isinstance(segment, str) and segment.param_type == "path":
-            return idx
-    return None
-
-
 class _CoroRunner(Protocol):
     """Callable executing a coroutine and returning its typed result."""
 
@@ -2415,7 +2403,7 @@ class _CoroRunner(Protocol):
 class _CapturedDirectResult(msgspec.Struct, frozen=True, gc=False):
     """Synchronous direct-submit capture paired with an optional ``on_direct_submit`` status code."""
 
-    capture: _ResponseCapture
+    capture: "_ResponseCapture"
     direct_status: int | None
 
 

@@ -1,12 +1,11 @@
 """In-process segment trie route matcher mirroring ``vertebra-http`` ``matchit`` semantics."""
 
-from __future__ import annotations
-
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Self
 
 import msgspec
 
 from vertebra.framework._router import Route, _make_handler_id
+from vertebra.server._discovery import find_document
 
 if TYPE_CHECKING:
     from vertebra.framework._app import Vertebra
@@ -17,9 +16,14 @@ __all__ = (
     "MethodNotAllowedMatch",
     "NotFoundMatch",
     "RouteMatch",
+    "RouteMatcher",
     "RouteResolution",
-    "TestRouter",
+    "catchall_static_prefix_len",
+    "match_mount_prefix",
+    "mount_takes_precedence",
 )
+
+_DISCOVERY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 class RouteMatch(msgspec.Struct, frozen=True):
@@ -36,7 +40,7 @@ class RouteMatch(msgspec.Struct, frozen=True):
 class DiscoveryMatch(msgspec.Struct, frozen=True, gc=False):
     """Resolution matching a published ``DiscoveryDocument`` for ``GET``, ``HEAD``, or ``OPTIONS``."""
 
-    document: DiscoveryDocument
+    document: "DiscoveryDocument"
     """Matched static discovery document."""
 
 
@@ -54,17 +58,19 @@ class NotFoundMatch(msgspec.Struct, frozen=True, gc=False):
 type RouteResolution = RouteMatch | DiscoveryMatch | MethodNotAllowedMatch | NotFoundMatch
 
 
-class TestRouter:
-    """In-process segment-based router with static > single-param > ``:path`` precedence."""
+class RouteMatcher:
+    """In-process segment-based router with static > single-param > ``:path`` precedence.
 
-    __test__: ClassVar[bool] = False
+    A path ending in slashes serves the route without them, as in Litestar, unless a route
+    registered with ``preserve_trailing_slash`` keeps that slash.
+    """
+
     __slots__ = ("_discovery_docs", "_trees")
-    _DISCOVERY_METHODS: ClassVar[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
 
     def __init__(
         self,
         routes: tuple[Route, ...],
-        discovery_documents: tuple[DiscoveryDocument, ...] = (),
+        discovery_documents: tuple["DiscoveryDocument", ...] = (),
     ) -> None:
         """Compile per-method segment tries and discovery lookup from application routes."""
         self._trees: dict[str, _TrieNode] = {}
@@ -73,8 +79,8 @@ class TestRouter:
             self._insert_route(route)
 
     @classmethod
-    def from_app(cls, app: Vertebra) -> TestRouter:
-        """Build a ``TestRouter`` snapshot from a ``Vertebra`` application instance."""
+    def from_app(cls, app: "Vertebra") -> Self:
+        """Build a matcher snapshot from a ``Vertebra`` application instance."""
         return cls(app.routes, app.discovery_documents)
 
     def resolve(self, method: str, path: str) -> RouteResolution:
@@ -96,8 +102,8 @@ class TestRouter:
             if matched is not None:
                 return matched
 
-        if method_upper in self._DISCOVERY_METHODS:
-            doc = self._discovery_docs.get(normalized_path)
+        if method_upper in _DISCOVERY_METHODS:
+            doc = find_document(self._discovery_docs, normalized_path)
             if doc is not None:
                 return DiscoveryMatch(document=doc)
 
@@ -122,11 +128,8 @@ class TestRouter:
             else:
                 node = node.get_or_add_param(segment.name)
 
-        if route.preserve_trailing_slash and route.path != "/":
-            if route.path.endswith("/"):
-                node.terminal_trailing_slash = entry
-            else:
-                node.terminal_no_trailing_slash = entry
+        if route.preserve_trailing_slash and route.path != "/" and route.path.endswith("/"):
+            node.terminal_trailing_slash = entry
         else:
             node.terminal = entry
 
@@ -140,6 +143,66 @@ class TestRouter:
                 allowed.append(method_name)
         allowed.sort()
         return allowed
+
+
+def match_mount_prefix(path: str, prefix: str) -> str | None:
+    """Match ``path`` against ``prefix`` at segment boundaries and return the stripped path.
+
+    Args:
+        path: Normalized request path beginning with ``"/"``.
+        prefix: Normalized mount prefix (``""`` for root or ``"/sub"`` without trailing slash).
+
+    Returns:
+        The stripped sub-application path beginning with ``"/"``, or ``None`` if ``path``
+        does not match ``prefix`` on a segment boundary.
+    """
+    if prefix == "":
+        return path if path.startswith("/") else f"/{path}"
+    if path == prefix:
+        return "/"
+    if path.startswith(f"{prefix}/"):
+        return path[len(prefix) :]
+    return None
+
+
+def catchall_static_prefix_len(route: Route) -> int | None:
+    """Return the number of segments before a route's ``{name:path}`` catch-all.
+
+    Args:
+        route: Compiled route whose segments are inspected.
+
+    Returns:
+        The count of segments preceding the catch-all parameter, or ``None`` when the route
+        has no catch-all.
+    """
+    for idx, segment in enumerate(route.segments):
+        if not isinstance(segment, str) and segment.param_type == "path":
+            return idx
+    return None
+
+
+def mount_takes_precedence(resolution: RouteResolution, prefix: str) -> bool:
+    """Return whether a mount at ``prefix`` serves a path under it instead of ``resolution``.
+
+    A mount loses to a discovery document, to a route without a catch-all, and to a catch-all
+    route whose static prefix has more segments than ``prefix``. It wins over a 404 or 405.
+
+    Args:
+        resolution: The app's own resolution of the path.
+        prefix: Normalized prefix of the mount whose prefix matches the path.
+
+    Returns:
+        ``True`` when the mount serves the path, else ``False``.
+    """
+    if isinstance(resolution, DiscoveryMatch):
+        return False
+    if not isinstance(resolution, RouteMatch):
+        return True
+    catchall_len = catchall_static_prefix_len(resolution.route)
+    if catchall_len is None:
+        return False
+    prefix_len = len(prefix.strip("/").split("/")) if prefix else 0
+    return prefix_len >= catchall_len
 
 
 class _RouteEntry(msgspec.Struct, frozen=True, gc=False):
@@ -174,7 +237,6 @@ class _TrieNode:
         "params",
         "static",
         "terminal",
-        "terminal_no_trailing_slash",
         "terminal_trailing_slash",
     )
 
@@ -184,9 +246,8 @@ class _TrieNode:
         self.catchall: _CatchAllEdge | None = None
         self.terminal: _RouteEntry | None = None
         self.terminal_trailing_slash: _RouteEntry | None = None
-        self.terminal_no_trailing_slash: _RouteEntry | None = None
 
-    def get_or_add_param(self, param_name: str) -> _TrieNode:
+    def get_or_add_param(self, param_name: str) -> "_TrieNode":
         """Return the child node for ``param_name``, creating a new edge if absent."""
         for edge in self.params:
             if edge.param_name == param_name:
@@ -196,13 +257,9 @@ class _TrieNode:
         return edge.child
 
     def select_terminal(self, *, has_trailing_slash: bool) -> _RouteEntry | None:
-        """Select the terminal route matching the request's trailing-slash form."""
-        if has_trailing_slash:
-            if self.terminal_trailing_slash is not None:
-                return self.terminal_trailing_slash
-            return self.terminal
-        if self.terminal_no_trailing_slash is not None:
-            return self.terminal_no_trailing_slash
+        """Select the route that keeps a trailing slash for a slash request, else the plain route."""
+        if has_trailing_slash and self.terminal_trailing_slash is not None:
+            return self.terminal_trailing_slash
         return self.terminal
 
 
@@ -247,14 +304,12 @@ def _match_node(
             captured[param_edge.param_name] = prev
 
     if node.catchall is not None:
-        catchall_route = node.catchall.entry.route
-        if not catchall_route.preserve_trailing_slash or catchall_route.path.endswith("/") == has_trailing_slash:
-            params = dict(captured)
-            params[node.catchall.param_name] = "/".join(segments[index:])
-            return RouteMatch(
-                route=catchall_route,
-                handler_id=node.catchall.entry.handler_id,
-                raw_path_params=params,
-            )
+        params = dict(captured)
+        params[node.catchall.param_name] = "/".join(segments[index:])
+        return RouteMatch(
+            route=node.catchall.entry.route,
+            handler_id=node.catchall.entry.handler_id,
+            raw_path_params=params,
+        )
 
     return None

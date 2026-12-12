@@ -21,7 +21,7 @@ fn bench_router_lookup(c: &mut Criterion) {
     for i in 0..100 {
         table.insert("GET", &format!("/api/v1/resource/{}", i));
     }
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
 
     let mut group = c.benchmark_group("router");
     group.throughput(Throughput::Elements(1));
@@ -54,7 +54,7 @@ fn bench_direct_dispatch(c: &mut Criterion) {
     let addr = rt.block_on(async {
         let mut table = RouteTable::new();
         table.insert("GET", "/hello");
-        let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+        let router = Arc::new(Router::from_table(table).unwrap());
 
         // Direct dispatch: no bridge, no arena
         let (dispatcher, mut direct_rx) = Dispatcher::new_direct(4096);
@@ -176,7 +176,7 @@ async fn setup_bridge_server(limit: vertebra_http::batcher::BatchLimit) -> Socke
 
     let mut table = RouteTable::new();
     table.insert("GET", "/hello");
-    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(table).unwrap());
 
     let _ = BatchBridge::init(512, 1_048_576, 4, 1);
     let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));

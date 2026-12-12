@@ -69,6 +69,7 @@ from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.di import DIContext, Provider, TypeDependency
 from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.testing import AsyncTestClient
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -747,7 +748,8 @@ async def test_agent_plugin_registers_deduplicated_mcp_shutdown_hook_across_host
     _track_aclose(native_plugin.mcp_service, "mount_native")
     native_app = Vertebra()
     native_plugin.mount_native(native_app)
-    native_plugin.mount_native(native_app)
+    with pytest.raises(ImproperConfigurationError, match="Handler already registered"):
+        native_plugin.mount_native(native_app)
     assert native_app._shutdown_hooks.count(native_plugin.mcp_service.aclose) == 1
     await native_app.shutdown()
     assert closed_hosts == ["mount_native"]

@@ -1,13 +1,12 @@
 """Vertebra request batch partitioning and dispatch execution."""
 
-from __future__ import annotations
-
 import asyncio
 import contextvars
 import dataclasses
 import functools
 import inspect
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, cast
 
@@ -24,6 +23,7 @@ from vertebra._vertebra import (
 )
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
+from vertebra.server._discovery import DiscoveryDocument, find_document
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
     apply_before_send_async,
@@ -61,6 +61,7 @@ from vertebra.server._responses import (
     get_worker_executor,
     shutdown_worker_executor,
 )
+from vertebra.server._route_matcher import _DISCOVERY_METHODS
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
@@ -70,11 +71,13 @@ if TYPE_CHECKING:
 __all__ = (
     "BatchDispatchPlan",
     "_compile_worker_middleware_pipeline",
+    "_discovery_response",
     "_run_worker_middleware_request",
     "_try_submit_native_special_return",
     "dispatch_batch",
     "get_worker_executor",
     "partition_batch",
+    "requests_discovery_document",
     "shutdown_worker_executor",
 )
 
@@ -100,21 +103,77 @@ class BatchDispatchPlan(msgspec.Struct, frozen=True, gc=False):
     """Asynchronous native coroutine handlers `(batch_index, request, spec)`."""
     mounts: dict[str, list[tuple[int, Request]]] = msgspec.field(default_factory=dict)
     """Mounted ASGI/RSGI/WSGI sub-application requests keyed by mount path prefix."""
+    discovery: list[tuple[int, Request, DiscoveryDocument]] = msgspec.field(default_factory=list)
+    """Requests for a root discovery document `(batch_index, request, document)`."""
     unmatched: list[tuple[int, Request]] = msgspec.field(default_factory=list)
     """Requests with no matching route or mount `(batch_index, request)`."""
+
+
+def requests_discovery_document(
+    batch: Iterable[Request], discovery_documents: Mapping[str, DiscoveryDocument], paths: AbstractSet[str]
+) -> bool:
+    """Return whether any request in ``batch`` asks for a root discovery document whose path is in ``paths``.
+
+    ``GET`` and ``HEAD`` ask for any document at their path. ``OPTIONS`` asks only for a document
+    with preflight headers, as in the ingress, so other preflights reach CORS and routing.
+
+    Args:
+        batch: Requests the ingress delivered.
+        discovery_documents: The root app's live discovery documents keyed by path.
+        paths: Root document paths the worker answers because the ingress may not hold them.
+
+    Returns:
+        ``True`` when at least one request in ``batch`` is answered by a document, else ``False``.
+    """
+    return any(
+        (document := _requested_document(request, discovery_documents)) is not None and document.path in paths
+        for request in batch
+    )
+
+
+def _requested_document(
+    request: Request, discovery_documents: Mapping[str, DiscoveryDocument]
+) -> DiscoveryDocument | None:
+    """Return the document that answers ``request``, or ``None`` when the request continues to routing."""
+    method = request.method
+    if method not in _DISCOVERY_METHODS:
+        return None
+    document = find_document(discovery_documents, request.path)
+    if document is None or (method == "OPTIONS" and not document.preflight_headers):
+        return None
+    return document
 
 
 def partition_batch(
     batch: RequestBatch | Sequence[Request],
     handlers: Mapping[int, HandlerSpec],
     mount_runners: Sequence[tuple[str, Any, str]],
+    *,
+    discovery_documents: Mapping[str, DiscoveryDocument] | None = None,
 ) -> BatchDispatchPlan:
-    """Classify each request in a batch into sync, threaded sync, async, mount, or unmatched groups."""
+    """Classify each request in a batch into sync, threaded sync, async, discovery, mount, or unmatched groups.
+
+    A ``GET`` or ``HEAD`` request that matches no root handler goes to the discovery group when the
+    root app holds a document at its path, ahead of any mount, so the root keeps precedence over a
+    mounted app publishing the same path. ``OPTIONS`` goes there only when that document has
+    preflight headers, as in the ingress. Requests matching a root handler never consult the
+    documents.
+
+    Args:
+        batch: Requests the ingress delivered.
+        handlers: Compiled root handlers keyed by handler ID.
+        mount_runners: Top-level ``(prefix, runner, protocol)`` entries in ingress mount order.
+        discovery_documents: The root app's live discovery documents keyed by path, or ``None``.
+
+    Returns:
+        The dispatch groups for the batch.
+    """
     plan = BatchDispatchPlan()
     sync_native = plan.sync_native
     sync_thread = plan.sync_thread
     async_native = plan.async_native
     mounts_map = plan.mounts
+    discovery = plan.discovery
     unmatched = plan.unmatched
     get_handler = handlers.get
     mount_count = len(mount_runners)
@@ -131,6 +190,12 @@ def partition_batch(
                 sync_native.append((idx, request, spec))
             continue
 
+        if discovery_documents:
+            document = _requested_document(request, discovery_documents)
+            if document is not None:
+                discovery.append((idx, request, document))
+                continue
+
         if mount_count and (hid & _MOUNT_HANDLER_MASK) == _MOUNT_HANDLER_MASK:
             mount_idx = hid & _MOUNT_INDEX_MASK
             if mount_idx < mount_count:
@@ -146,7 +211,7 @@ def partition_batch(
 def dispatch_batch(
     partitioned: BatchDispatchPlan,
     mount_runners: Sequence[tuple[str, Any, str]],
-    scheduler: EventLoopPool | None = None,
+    scheduler: "EventLoopPool | None" = None,
     *,
     mount_lookup: dict[str, tuple[Any, str]] | None = None,
     submit: Callable[[Any], None] | None = None,
@@ -154,8 +219,8 @@ def dispatch_batch(
     executor: ThreadPoolExecutor | None = None,
     exception_context: ExceptionDispatchContext | None = None,
     contexts_premerged: bool = False,
-    app_middleware: Sequence[MiddlewareCallable] | None = None,
-    app_middleware_pipeline: NextHandler | None = None,
+    app_middleware: "Sequence[MiddlewareCallable] | None" = None,
+    app_middleware_pipeline: "NextHandler | None" = None,
 ) -> None:
     """Dispatch a partitioned batch to native handlers and mounts."""
     dispatch_ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
@@ -411,6 +476,9 @@ def dispatch_batch(
                 raise RuntimeError(msg)
             _schedule_coros(scheduler, async_coros)
 
+    if partitioned.discovery:
+        _dispatch_discovery_items(partitioned.discovery, dispatch_ctx, active_submit, scheduler)
+
     if partitioned.mounts:
         resolved_lookup = mount_lookup or {prefix: (adapter, protocol) for prefix, adapter, protocol in mount_runners}
         for prefix, entries in partitioned.mounts.items():
@@ -447,6 +515,11 @@ def dispatch_batch(
                         rsgi_coros.append(_dispatch_rsgi_item())
 
                     _schedule_coros(scheduler, rsgi_coros)
+            elif protocol == "vertebra":
+                if scheduler is None:
+                    msg = "dispatch_batch requires an EventLoopPool scheduler for mounted Vertebra apps"
+                    raise RuntimeError(msg)
+                _schedule_coros(scheduler, [adapter.run(req, active_submit) for _idx, req in entries])
             elif protocol == "wsgi":
                 if use_native_batch_submit:
                     adapter.spawn_batch([req for _idx, req in entries])
@@ -488,6 +561,37 @@ def dispatch_batch(
         submit_batch_raw(raw_batch)
 
 
+def _dispatch_discovery_items(
+    items: Sequence[tuple[int, Request, DiscoveryDocument]],
+    dispatch_ctx: ExceptionDispatchContext,
+    submit: Callable[[Any], None],
+    scheduler: "EventLoopPool | None",
+) -> None:
+    """Answer each request with its root discovery document, running the root's ``before_send`` hooks."""
+    for _idx, request, document in items:
+        response = _discovery_response(document, request)
+        if dispatch_ctx.before_send:
+            _submit_with_before_send(
+                response, request, request.request_id, response.status, dispatch_ctx, submit, scheduler
+            )
+        else:
+            submit(response)
+
+
+def _discovery_response(document: DiscoveryDocument, request: Request) -> Response:
+    """Build the response ``document`` gives ``request``, honouring ``If-None-Match``.
+
+    Args:
+        document: Discovery document that answers ``request``.
+        request: Request asking for the document.
+
+    Returns:
+        The document's status, headers, and body, carrying the request ID.
+    """
+    status, headers, body = document.response(request.method, request.headers.get("if-none-match") or "")
+    return Response(status=status, body=body, headers=list(headers.items()), request_id=request.request_id)
+
+
 def _dispatch_unmatched_items(
     unmatched: Sequence[tuple[int, Request]],
     *,
@@ -496,7 +600,7 @@ def _dispatch_unmatched_items(
     raw_batch: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]],
     active_submit: Callable[[Any], None],
     active_submit_raw: Callable[..., None] | None,
-    scheduler: EventLoopPool | None,
+    scheduler: "EventLoopPool | None",
 ) -> None:
     if _has_custom_not_found(dispatch_ctx):
         for _idx, request in unmatched:
@@ -540,9 +644,9 @@ def _try_submit_native_special_return(
 def _dispatch_app_middleware_partition(
     partitioned: BatchDispatchPlan,
     *,
-    app_middleware: Sequence[MiddlewareCallable] | None = None,
-    app_middleware_pipeline: NextHandler | None = None,
-    scheduler: EventLoopPool | None,
+    app_middleware: "Sequence[MiddlewareCallable] | None" = None,
+    app_middleware_pipeline: "NextHandler | None" = None,
+    scheduler: "EventLoopPool | None",
     dispatch_ctx: ExceptionDispatchContext,
     contexts_premerged: bool,
     active_submit: Callable[[Any], None],
@@ -562,17 +666,17 @@ def _dispatch_app_middleware_partition(
     )
     if mw_coros:
         _schedule_coros(scheduler, mw_coros)
-    return BatchDispatchPlan(mounts=partitioned.mounts)
+    return BatchDispatchPlan(mounts=partitioned.mounts, discovery=partitioned.discovery)
 
 
 def _compile_worker_middleware_pipeline(
-    middlewares: Sequence[MiddlewareCallable],
+    middlewares: "Sequence[MiddlewareCallable]",
     compiled_handlers: Mapping[int, HandlerSpec],
     base_ctx: ExceptionDispatchContext,
     executor: ThreadPoolExecutor | None,
     *,
     contexts_premerged: bool = True,
-) -> NextHandler:
+) -> "NextHandler":
     """Compile a worker-wide outer-to-inner middleware pipeline around route dispatch."""
     get_spec = compiled_handlers.get
 
@@ -674,7 +778,7 @@ def _compile_worker_middleware_pipeline(
 
 
 async def _run_worker_middleware_request(
-    pipeline: NextHandler,
+    pipeline: "NextHandler",
     request: Request,
     base_ctx: ExceptionDispatchContext,
     submit: Callable[[Any], None],
@@ -745,8 +849,8 @@ async def _run_worker_middleware_request(
 def _build_middleware_batch_coros(
     partitioned: BatchDispatchPlan,
     *,
-    app_middleware: Sequence[MiddlewareCallable] | None = None,
-    app_middleware_pipeline: NextHandler | None = None,
+    app_middleware: "Sequence[MiddlewareCallable] | None" = None,
+    app_middleware_pipeline: "NextHandler | None" = None,
     dispatch_ctx: ExceptionDispatchContext,
     contexts_premerged: bool,
     active_submit: Callable[[Any], None],

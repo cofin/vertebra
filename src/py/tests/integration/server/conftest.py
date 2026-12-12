@@ -20,9 +20,17 @@ import vertebra.cli as _vtb_cli
 from vertebra.supervisor._supervisor import EmbeddedPythonRuntime, find_server_binary
 
 __all__ = (
+    "HttpExchange",
     "LiveServerHandle",
+    "VtbRun",
+    "http_get",
+    "http_request",
+    "kill_process_group",
     "launch_vertebra_server",
     "live_vertebra_server",
+    "recv_until_eof",
+    "serve_vtb_run",
+    "spawn_vtb_run",
 )
 
 _ = _vtb_cli
@@ -141,6 +149,10 @@ _STREAMING_FIXTURE_MODULE = textwrap.dedent(
 )
 
 
+type HttpExchange = tuple[int, dict[str, str], bytes, list[bytes]]
+"""Status code, lower-cased response headers, de-chunked body, and chunk payloads in wire order."""
+
+
 class LiveServerHandle(msgspec.Struct, frozen=True):
     """Connection metadata for a running vertebra-server subprocess."""
 
@@ -238,6 +250,209 @@ def live_vertebra_server(
     """Start vertebra-server in embedded or SHM mode against the streaming fixture app."""
     with launch_vertebra_server(_STREAMING_FIXTURE_MODULE, str(request.param), tmp_path_factory) as handle:
         yield handle
+
+
+class VtbRun(msgspec.Struct, frozen=True):
+    """A ``vtb run`` process started by :func:`serve_vtb_run`."""
+
+    port: int
+    proc: subprocess.Popen[str]
+    healthy: bool
+
+
+def spawn_vtb_run(
+    tmp_path: Path,
+    topology: str,
+    module_name: str,
+    module_source: str,
+    port: int,
+    extra_env: Mapping[str, str],
+) -> subprocess.Popen[str]:
+    """Start ``vtb run <module_name>:app`` with ``RUST_LOG`` unset and output captured to files in ``tmp_path``.
+
+    Skips the calling test when the ``vertebra-server`` binary is missing.
+
+    Returns:
+        The running ``vtb run`` process; ``stdout.log`` and ``stderr.log`` in ``tmp_path`` receive its output.
+    """
+    repo_root = Path(__file__).resolve().parents[5]
+    try:
+        binary_path = find_server_binary()
+    except SystemExit:
+        pytest.skip("vertebra-server binary not built yet")
+
+    (tmp_path / f"{module_name}.py").write_text(module_source, encoding="utf-8")
+    env = dict(os.environ)
+    for name in ("RUST_LOG", "VERTEBRA_LOG_LEVEL", "VERTEBRA_LOG_FORMAT"):
+        env.pop(name, None)
+    env["VERTEBRA_SERVER_BINARY"] = str(binary_path)
+    EmbeddedPythonRuntime.detect().apply(env)
+    env["VERTEBRA_SHM_PROFILE"] = "compact"
+    vtb_pkg_root = str(Path(_vtb_cli.__file__).resolve().parents[2])
+    py_paths = [str(tmp_path), vtb_pkg_root, *(p for p in sys.path if p), str(repo_root / "src" / "py")]
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    env.update(extra_env)
+
+    with (
+        (tmp_path / "stdout.log").open("w", encoding="utf-8") as out,
+        (tmp_path / "stderr.log").open("w", encoding="utf-8") as err,
+    ):
+        return subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "from vertebra.cli import cli; cli()",
+                "run",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--workers",
+                "1",
+                "--topology",
+                topology,
+                "--no-banner",
+                f"{module_name}:app",
+            ],
+            cwd=str(repo_root),
+            env=env,
+            stdout=out,
+            stderr=err,
+            text=True,
+            start_new_session=True,
+        )
+
+
+def kill_process_group(proc: subprocess.Popen[str], sig: int) -> None:
+    """Signal the server process group, ignoring a group that already exited."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, sig)
+
+
+@contextlib.contextmanager
+def serve_vtb_run(
+    tmp_path: Path,
+    topology: str,
+    module_name: str,
+    module_source: str,
+    extra_env: Mapping[str, str] | None = None,
+) -> Generator[VtbRun]:
+    """Run ``module_source`` under ``vtb run`` on a free port, then SIGTERM its process group on exit.
+
+    The context waits up to 15 seconds for ``GET /health`` to answer and records whether it did, so a
+    caller decides when to assert health against the full ``stderr.log``.
+
+    Args:
+        tmp_path: Directory that receives the module, ``stdout.log``, and ``stderr.log``.
+        topology: ``embedded`` or ``shm``.
+        module_name: Module name the server imports ``app`` from.
+        module_source: Python source of the module.
+        extra_env: Variables added to the server environment.
+
+    Yields:
+        The port, the process, and whether ``/health`` answered; ``proc.returncode`` is set once the context exits.
+    """
+    port = _reserve_ephemeral_port()
+    proc = spawn_vtb_run(tmp_path, topology, module_name, module_source, port, extra_env or {})
+    try:
+        yield VtbRun(port=port, proc=proc, healthy=_wait_for_health(port, proc))
+    finally:
+        kill_process_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            kill_process_group(proc, signal.SIGKILL)
+            proc.wait(timeout=2.0)
+
+
+def http_request(port: int, method: str, target: str, headers: Mapping[str, str] | None = None) -> HttpExchange:
+    """Send one HTTP/1.1 request to localhost ``port`` and read the response until the server closes.
+
+    Args:
+        port: Localhost port of the server.
+        method: Request method.
+        target: Request target.
+        headers: Request headers; ``Host`` here replaces the default ``127.0.0.1:<port>``.
+
+    Returns:
+        The status code, lower-cased response headers, the body with chunked framing removed, and the
+        chunk payloads in wire order (empty unless the response is chunked).
+    """
+    head, body = _exchange(port, method, target, headers)
+    status_line, *header_lines = head.decode("latin-1").split("\r\n")
+    parsed: dict[str, str] = {}
+    for line in header_lines:
+        name, _, value = line.partition(":")
+        parsed[name.strip().lower()] = value.strip()
+    chunked = parsed.get("transfer-encoding") == "chunked"
+    chunks = _chunks(body) if chunked else []
+    if chunked:
+        body = b"".join(chunks)
+    return int(status_line.split()[1]), parsed, body, chunks
+
+
+def http_get(port: int, target: str) -> tuple[bytes, bytes]:
+    """Send ``GET target`` to localhost ``port`` and return the lower-cased response head and the raw body."""
+    head, body = _exchange(port, "GET", target, None)
+    return head.lower(), body
+
+
+def recv_until_eof(sock: socket.socket) -> bytes:
+    """Read remaining bytes from ``sock`` until EOF."""
+    buf = bytearray()
+    while True:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _exchange(port: int, method: str, target: str, headers: Mapping[str, str] | None) -> tuple[bytes, bytes]:
+    """Send one ``Connection: close`` request to localhost ``port`` and split the response at the blank line.
+
+    Returns:
+        The response head and the raw body.
+    """
+    merged = {"Host": f"127.0.0.1:{port}", "Connection": "close", **(headers or {})}
+    lines = [f"{method} {target} HTTP/1.1", *(f"{name}: {value}" for name, value in merged.items())]
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+        raw = recv_until_eof(sock)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    return head, body
+
+
+def _chunks(body: bytes) -> list[bytes]:
+    """Split an HTTP/1.1 chunked body into its non-empty chunk payloads."""
+    payloads: list[bytes] = []
+    rest = body
+    while rest:
+        size_line, _, rest = rest.partition(b"\r\n")
+        size = int(size_line.split(b";")[0], 16)
+        if size == 0:
+            break
+        payloads.append(rest[:size])
+        rest = rest[size + 2 :]
+    return payloads
+
+
+def _wait_for_health(port: int, proc: subprocess.Popen[str]) -> bool:
+    """Poll ``GET /health`` on localhost ``port`` for up to 15 seconds while ``proc`` runs.
+
+    Returns:
+        Whether ``/health`` answered ``200 ok`` before ``proc`` exited or the deadline passed.
+    """
+    deadline = time.monotonic() + 15.0
+    request_bytes = f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+    with selectors.DefaultSelector() as selector:
+        while time.monotonic() < deadline and proc.poll() is None:
+            if _probe_health_nonblocking(
+                selector, "127.0.0.1", port, request_bytes, min(deadline, time.monotonic() + 0.5)
+            ):
+                return True
+            time.sleep(0.05)
+    return False
 
 
 def _reserve_ephemeral_port() -> int:

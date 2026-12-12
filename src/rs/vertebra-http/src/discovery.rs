@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 use vertebra_core::bridge::{DiscoveryUpdate, SHM_DISCOVERY_CHANNEL, decode_shm_discovery_frame};
 use vertebra_core::broker::ShmLeaseTable;
 
+use crate::routing::trailing_slash_forms;
+
 pub const DEFAULT_SPA_EXCLUDED_PREFIXES: [&str; 3] = ["/.well-known", "/mcp", "/a2a"];
 
 const WELL_KNOWN_PREFIX: &str = "/.well-known/";
@@ -237,6 +239,9 @@ impl WellKnownDiscoveryCache {
 
     /// Answer `GET`, `HEAD`, and `OPTIONS` for a registered path.
     ///
+    /// A path ending in slashes that names no document folds as a route path does: first to the
+    /// path with one trailing slash, then to the path without them.
+    ///
     /// `GET` and `HEAD` return 200, or 304 when `if_none_match` matches. `HEAD` and 304 carry an
     /// empty body. `OPTIONS` returns 204 with the preflight headers when the document has them.
     /// Every other case returns `None` so the request continues to CORS and routing.
@@ -246,7 +251,15 @@ impl WellKnownDiscoveryCache {
         path: &str,
         if_none_match: Option<&str>,
     ) -> Option<DiscoveryResponse> {
-        let doc = self.entries.get(path)?;
+        let doc = match self.entries.get(path) {
+            Some(doc) => doc,
+            None => {
+                let (single, bare) = trailing_slash_forms(path)?;
+                single
+                    .and_then(|single| self.entries.get(single))
+                    .or_else(|| self.entries.get(bare))?
+            }
+        };
         match *method {
             Method::GET | Method::HEAD => {
                 let not_modified =
@@ -422,6 +435,38 @@ mod tests {
         assert!(head.body.is_empty());
         assert_eq!(head.headers, ok.headers);
         assert!(cache.serve(&Method::POST, SERVER_CARD_PATH, None).is_none());
+    }
+
+    #[test]
+    fn trailing_slashes_fold_onto_a_registered_document() {
+        let cache = WellKnownDiscoveryCache::new();
+        cache.register_document(server_card()).unwrap();
+        cache
+            .register_document(DiscoveryDocument {
+                path: "/.well-known/dir/".to_owned(),
+                body: Bytes::from_static(b"dir"),
+                ..DiscoveryDocument::default()
+            })
+            .unwrap();
+
+        for path in ["/mcp/server-card/", "/mcp/server-card//"] {
+            let folded = cache.serve(&Method::GET, path, None).unwrap();
+            assert_eq!(folded.body.as_ref(), br#"{"name":"vertebra"}"#, "{path}");
+        }
+        let dir = cache
+            .serve(&Method::GET, "/.well-known/dir//", None)
+            .unwrap();
+        assert_eq!(dir.body.as_ref(), b"dir");
+        assert!(
+            cache
+                .serve(&Method::GET, "/.well-known/dir", None)
+                .is_none()
+        );
+        assert!(
+            cache
+                .serve(&Method::GET, "/mcp/server-car/", None)
+                .is_none()
+        );
     }
 
     #[test]

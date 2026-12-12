@@ -245,7 +245,7 @@ async fn run_worker(mut rx: mpsc::Receiver<Batch>, worker: Arc<WorkerState>) {
 }
 
 async fn start() -> Harness {
-    let router = Arc::new(Router::from_entries(RouteTable::new().into_entries()).unwrap());
+    let router = Arc::new(Router::from_table(RouteTable::new()).unwrap());
     let (dispatcher, direct_rx) = Dispatcher::new_direct(64);
     let dispatcher = Arc::new(dispatcher);
     let (_collector, collector_tx) =
