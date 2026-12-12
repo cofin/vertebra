@@ -4,6 +4,8 @@
 
 - 2026-12-11 `plan`: Planned 10 specs at revision 2, all `planned` and awaiting approval. The 0.12.0 release already shipped GitHub issues #305–#315, so nine specs close only the verified gaps; `aistudio-acp-relay` fixes the AI Studio web export's missing ACP WebSocket relay. Specs: `aistudio-acp-relay`, `passkey-signup`, `refresh-token-rotation`, `sqlspec-native-plugin`, `static-files-plugin`, `live-state-viewer-projection`, `webmcp-server-confirmation`, `wasm-exports-policy-parity`, `spa-build-config` (3 chapters), and `testclient-mounts-websockets`. Each passed independent review, with a second round on every spec that had a Critical or Important finding.
 - 2026-12-11 `plan`: Approved all 10 specs at revision 2; stamped `status: stable` and `plan_commit: 06acb8fb6` across every spec, chapter, and task worksheet.
+- 2026-12-11 `research`: Recorded the allocator-override verdict (no change) and the non-breaking performance and cleanup audit; both notes are promoted into `specs/perf-headroom/research/`. Corrected the DuckDB and local-storage comparator causes in `knowledge/domains/data/database-driver-limitations.md` and the DuckDB allow-list reasons.
+- 2026-12-11 `prd`: Planned and approved `perf-headroom` at revision 2 with twelve chapters and 123 tasks; implementation has not started.
 
 ## 2026-12-10
 

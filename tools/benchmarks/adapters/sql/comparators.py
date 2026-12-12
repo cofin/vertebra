@@ -50,9 +50,9 @@ COMPARATOR_ALLOW_LIST: Final[dict[str, str]] = {
     "vertebra-bigquery-sync": "Emulator round trip dominates and drifts with job history.",
     "vertebra-spanner-sync": "Emulator round trip dominates the measurement.",
     "vertebra-mssql-sync": "Nearly all time is inside the engine round trip; results sit within run-to-run variation.",
-    "vertebra-duckdb-sync": "Bundled libduckdb-sys cc build omits DuckDB jemalloc until upstream ships it on crates.io.",
+    "vertebra-duckdb-sync": "Each call re-parses and re-prepares its SQL; the driver does not reuse prepared statements.",
     "vertebra-sqlspec-duckdb-sync": (
-        "Bundled libduckdb-sys cc build omits DuckDB jemalloc until upstream ships it on crates.io."
+        "Each call re-parses and re-prepares its SQL; the driver does not reuse prepared statements."
     ),
     "vertebra-oracle-sync": (
         "Upstream oracle/rust-oracledb#101 clears the statement cache when AUTH_MAX_OPEN_CURSORS is absent."
