@@ -145,16 +145,36 @@ Run untrusted plugins or custom data transforms inside WASI WebAssembly sandboxe
 ```python
 from vertebra.wasm import WASMModuleConfig, WASMPluginHost, WASMSandboxPolicy
 
-policy = WASMSandboxPolicy(
-    max_memory_bytes=32 * 1024 * 1024,
-    max_fuel=5_000_000,
-    epoch_timeout_ms=250,
-    allow_network=False,
+host = WASMPluginHost(
+    policy=WASMSandboxPolicy(
+        max_memory_bytes=32 * 1024 * 1024,
+        max_fuel=5_000_000,
+        epoch_timeout_ms=250,
+        allow_network=False,
+    )
 )
-module = WASMModuleConfig(
-    name="transform",
-    wasm_source="plugins/transform.wasm",
-    policy=policy,
+host.register_module(
+    WASMModuleConfig(name="transform", wasm_source="plugins/transform.wasm")
 )
-host = WASMPluginHost()
+host.register_module(
+    WASMModuleConfig(
+        name="formatter",
+        wasm_source="plugins/formatter.wasm",
+        policy=WASMSandboxPolicy(
+            max_memory_bytes=8 * 1024 * 1024,
+            max_fuel=1_000_000,
+            epoch_timeout_ms=100,
+        ),
+    )
+)
 ```
+
+The host policy is the default and the ceiling for every module. `transform` has no policy of its own, so it runs under the host policy. `formatter` narrows it. A module policy that widens the host policy raises `ImproperConfigurationError` at registration and names each widened field: a larger `max_memory_bytes`, `max_fuel`, or `epoch_timeout_ms`, `allow_network=True` when the host forbids it, an `allowed_preopen_dirs` entry outside the host's directories, or an `env_vars` key the host does not set. `WASMPluginHost()` without a policy sets no ceiling and runs modules without a policy under `WASMSandboxPolicy()`.
+
+`allowed_preopen_dirs` entries must be absolute paths, and `WASMSandboxPolicy` raises `ValueError` for a relative one. Registration resolves each directory, following symlinks, raises `ImproperConfigurationError` if it does not exist, and stores the resolved path, which `get_module(name).policy` reports. Before each call, the host refuses with `WASMExecutionError` if a stored directory no longer resolves to itself or has left the host directories, for example because it was replaced with a symlink.
+
+A guest compiled for WASI (for example, with `wasm32-wasip1`) runs under the default policy: it gets a WASI context with no environment variables, arguments, preopened directories, or network, and its writes to stdout and stderr are discarded. Each widening option adds only what it names.
+
+`env_vars={"APP_MODE": "edge"}` gives a WASI guest exactly those environment variables and none of the host's. Keys must be non-empty and contain neither `=` nor NUL, and values must not contain NUL.
+
+The same policy works in unit tests that register plain Python functions with `host.register_module(module, exports={...})`. A Python export is never interrupted: the timeout is checked when it returns, and an overrun raises `WASMExecutionError`. Python exports run in-process with no WASI sandbox, so registering one with an option that widens access (`allow_network=True`, `allowed_preopen_dirs`, or `env_vars`) raises `ImproperConfigurationError` naming the option. Guest modules raise the same error when the installed wasmtime cannot enforce an option; wasmtime 51 enforces `env_vars` and `allowed_preopen_dirs` but not `allow_network=True`.
