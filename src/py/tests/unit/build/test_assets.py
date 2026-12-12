@@ -1,7 +1,5 @@
 """Dev launch and browser artifact graph coverage for WebAssembly assets."""
 
-from __future__ import annotations
-
 import importlib
 import pkgutil
 import shutil
@@ -14,6 +12,7 @@ from click.testing import CliRunner
 from vertebra.build._assets import (
     PROTECTED_METADATA_FILENAMES,
     AssetManifest,
+    ManifestEntry,
     is_protected_build_metadata_path,
 )
 from vertebra.build._config import BuildConfig
@@ -236,3 +235,21 @@ def test_app_config_static_mounts_initializes_independently() -> None:
     first.static_mounts.append(mount)
     assert first.static_mounts == [mount]
     assert second.static_mounts == []
+
+
+@pytest.mark.parametrize("prefix", ["/lab/", "/lab"])
+def test_asset_manifest_worker_paths_filters_workers_and_normalizes_prefix(prefix: str) -> None:
+    """worker_paths returns sorted served paths of dedicated workers for the isolation policy."""
+    manifest = AssetManifest(
+        entries={
+            "main-abcdefgh.js": ManifestEntry(file="main-abcdefgh.js", is_entry=True),
+            "zeta.worker-11111111.js": ManifestEntry(file="zeta.worker-11111111.js", target="worker"),
+            "workers/alpha.js": ManifestEntry(file="workers/alpha.js", target="worker"),
+            "sw.js": ManifestEntry(file="sw.js", target="service-worker"),
+        }
+    )
+
+    paths = manifest.worker_paths(prefix)
+
+    assert paths == ("/lab/workers/alpha.js", "/lab/zeta.worker-11111111.js")
+    assert AssetManifest.from_bytes(b'{"main.js": {"file": "main.js"}}').worker_paths("/") == ()

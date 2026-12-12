@@ -356,14 +356,39 @@ Declare dedicated ESM Web Workers with `target = "worker"` under
 `new Worker(new URL("./worker.ts", import.meta.url), { type: "module" })`. The
 static build bundles the worker (including TypeScript imports and WASM assets),
 rewrites the `new URL(...)` specifier to the emitted artifact URL, and records
-the worker's SRI hash in the asset manifest. Omitting `output` emits a
-content-hashed worker filename; setting a fixed `output` such as `worker.js`
-keeps a stable URL (`/lab/worker.js`) that matches
-`CrossOriginIsolationPolicy.worker_paths`. In the network inspector, the WASM URL
-should return `application/wasm` for identity and precompressed
-representations. `WASMClient.instantiateStreaming()` uses the browser's
-streaming API with this MIME type. It reads the existing response as bytes
-when the MIME type or browser makes streaming unavailable.
+the worker's SRI hash in the asset manifest. A `.js`, `.mjs`, or `.jsx`
+specifier also matches a configured worker whose source uses the matching
+TypeScript extension, so `new URL("./worker.js", import.meta.url)` loads the
+`src/worker.ts` entry. Setting a fixed `output` such as `worker.js` keeps a
+stable URL (`/lab/worker.js`) that matches `CrossOriginIsolationPolicy.worker_paths`.
+
+Omitting `output` emits a content-hashed worker filename. `manifest.json` marks
+each worker bundle with `"target": "worker"` and each service worker with
+`"target": "service-worker"`, so the application can list the hashed worker URLs
+at startup:
+
+```python
+from vertebra import CrossOriginIsolationPolicy, Vertebra
+from vertebra.build import AssetManifest
+
+manifest = AssetManifest.from_file("dist/manifest.json")
+app = Vertebra(
+    cross_origin_isolation=CrossOriginIsolationPolicy(
+        mode="require-corp",
+        frontend_prefix="/lab",
+        worker_paths=manifest.worker_paths("/lab/"),
+    ),
+)
+```
+
+Browsers that send `Sec-Fetch-Dest: worker` already receive the embedder header
+for any worker script under the frontend prefix. `worker_paths` lists the
+workers explicitly for clients that do not send that header.
+
+In the network inspector, the WASM URL should return `application/wasm` for
+identity and precompressed representations. `WASMClient.instantiateStreaming()`
+uses the browser's streaming API with this MIME type. It reads the existing
+response as bytes when the MIME type or browser makes streaming unavailable.
 [Vite asset URLs](https://vite.dev/guide/assets.html) · [WebAssembly streaming](https://www.w3.org/TR/wasm-web-api-2/#dom-webassembly-instantiatestreaming)
 
 Save the following module as `src/counter.wat`. It imports a shared memory and

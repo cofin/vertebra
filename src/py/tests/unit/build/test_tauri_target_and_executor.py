@@ -1,5 +1,6 @@
 """Tests for Tauri SPA target validation/export, lockfile-aware executor, and Vite lifecycle improvements."""
 
+import re
 import shutil
 import sys
 import time
@@ -304,6 +305,28 @@ def test_export_tauri_spa_with_frontend_root_exports_sources_and_public(tmp_path
     assert "<title>Desktop App</title>" in index_html
     assert 'id="desktop-root"' in index_html
     assert (plan.frontend_dist / "desktop-marker.txt").read_text(encoding="utf-8") == "from-frontend-public\n"
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static SPA export uses Bun's browser bundler")
+def test_export_tauri_spa_rewrites_worker_url_relative_to_bundle(tmp_path: Path) -> None:
+    """A Tauri export rewrites the worker constructor URL to the relative ``./`` bundle path."""
+    _write_tauri_project(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.vertebra]\nentry = "src/main.ts"\nprecompress = false\n\n'
+        '[[tool.vertebra.entries]]\nsrc = "src/geo.worker.ts"\ntarget = "worker"\noutput = "workers/geo.js"\n\n'
+        "[tool.vertebra.tauri]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "geo.worker.ts").write_text("self.onmessage = () => self.postMessage('geo');\n")
+    (tmp_path / "src" / "main.ts").write_text(
+        'globalThis.__W__ = new Worker(new URL("./geo.worker.ts", import.meta.url), { type: "module" });\n',
+        encoding="utf-8",
+    )
+
+    plan = export_tauri_spa(tmp_path)
+
+    main_code = next(plan.frontend_dist.glob("main-*.js")).read_text(encoding="utf-8")
+    assert re.search(r'new URL\("\./workers/geo\.js",\s*import\.meta\.url\)', main_code)
 
 
 def _write_polyglot_tauri_project(project: Path, public_dir: str) -> None:
