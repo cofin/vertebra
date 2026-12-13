@@ -729,9 +729,11 @@ async fn rustls_tls_and_mtls_loopback_handshake() {
         .unwrap();
     let mut roots = RootCertStore::empty();
     let _ = roots.add_parsable_certificates(ca_certs);
-    let client_verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-        .build()
-        .unwrap();
+    let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+            .build()
+            .unwrap();
 
     let srv_certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut Cursor::new(TEST_SRV_CERT_PEM.as_bytes()))
@@ -742,7 +744,9 @@ async fn rustls_tls_and_mtls_loopback_handshake() {
             .unwrap()
             .unwrap();
 
-    let server_cfg = rustls::ServerConfig::builder()
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(srv_certs, srv_key)
         .unwrap();
