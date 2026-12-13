@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -138,6 +139,20 @@ def test_ft_env_prefers_315t_before_314t(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[5]
+
+
+def test_bench_check_uses_checked_in_baseline_and_static_serving(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NAME", raising=False)
+    monkeypatch.delenv("BASELINE", raising=False)
+    command = subprocess.run(
+        ["make", "-n", "bench-check", "bench-baseline"], cwd=_REPO_ROOT, capture_output=True, text=True, check=True
+    )
+    args = shlex.split(command.stdout)
+    name = args[args.index("--baseline") + 1]
+    assert args[args.index("--name") + 1] == name == "pre-refactor"
+    assert (_REPO_ROOT / "tools" / "benchmarks" / "baselines" / f"{name}.json").is_file()
+    benches = {args[i + 1] for i, token in enumerate(args) if token == "--bench"}
+    assert {"server_throughput", "static_serving", "sse_hub"} <= benches
 
 
 @pytest.mark.parametrize(

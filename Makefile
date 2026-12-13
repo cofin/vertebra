@@ -52,8 +52,8 @@ STUBTEST_MODULES := vertebra._vertebra $(addprefix vertebra._,$(EXTENSIONS))
 WORKSPACE_EXCLUDES := $(addprefix --exclude vertebra-,py $(EXTENSIONS))
 DEV_EXT_FLAGS_mysql := --features test-server
 PY_LINT_PATHS := src/py/vertebra src/py/tests tools docs/examples
-NAME ?= pre-cleanup
-BASELINE ?= pre-cleanup
+NAME ?= pre-refactor
+BASELINE ?= pre-refactor
 
 define _NL
 
@@ -593,25 +593,21 @@ bench-all: build bench-all-run                      ## Run ALL benchmarks (all t
 
 .PHONY: bench-ft
 bench-ft:                                           ## Benchmark with free-threaded Python (FT_PYTHON=3.15t fallback 3.14t)
-	@FT_PY="$${FT_PYTHON:-}"; \
-	if [ -z "$$FT_PY" ]; then \
-		if uv python find 3.15t >/dev/null 2>&1 || uv python install 3.15t 2>/dev/null; then \
-			FT_PY="3.15t"; \
-		else \
-			uv python install 3.14t 2>/dev/null || true; \
-			FT_PY="3.14t"; \
-		fi; \
-	else \
-		uv python install "$$FT_PY" 2>/dev/null || true; \
-	fi; \
-	echo "${INFO} Preparing .venv-ft with $$FT_PY dependencies..."; \
-	UV_PROJECT_ENVIRONMENT=.venv-ft uv sync --python "$$FT_PY" --no-dev 2>&1 | tail -3; \
-	echo "${INFO} Building server binary linked against $$FT_PY..."; \
-	if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi; \
-	PYO3_PYTHON=$$(uv python find "$$FT_PY") cargo build \
-		--manifest-path src/rs/Cargo.toml \
-		--release --target-dir src/rs/target-ft 2>&1 | tail -3; \
-	echo "${INFO} Running free-threaded benchmarks ($$FT_PY)..."; \
+	FT_PY="$${FT_PYTHON:-3.15t}"
+	if ! uv python find "$$FT_PY" >/dev/null 2>&1 && ! uv python install "$$FT_PY"; then
+		[ -z "$${FT_PYTHON:-}" ] || exit 1
+		FT_PY=3.14t
+		uv python install "$$FT_PY"
+	fi
+	ft_interpreter=$$(uv python find "$$FT_PY")
+	"$$ft_interpreter" -c 'import sys, sysconfig; sysconfig.get_config_var("Py_GIL_DISABLED") or sys.exit("FT_PYTHON requires a free-threaded interpreter")'
+	echo "${INFO} Preparing .venv-ft with $$FT_PY dependencies..."
+	UV_PROJECT_ENVIRONMENT=.venv-ft uv sync --locked --python "$$ft_interpreter" --no-dev --no-install-project
+	echo "${INFO} Building server binary linked against $$FT_PY..."
+	if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
+	PYO3_PYTHON="$$ft_interpreter" cargo build --locked --manifest-path src/rs/Cargo.toml \
+		-p vertebra-http --bin vertebra-server --release --target-dir src/rs/target-ft
+	echo "${INFO} Running free-threaded benchmarks ($$FT_PY)..."
 	FT_PYTHON="$$FT_PY" uv run --no-sync --group bench python -m tools.benchmarks run -t freethreaded -s $${SCENARIOS:-multiworker} $${BENCH_ARGS:-}
 	@echo "${OK} Free-threaded benchmarks complete"
 
@@ -626,18 +622,21 @@ bench-diff:                                         ## Compare latest benchmark 
 .PHONY: rs-bench
 rs-bench:                                           ## Run Rust Criterion benchmarks
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cd src/rs && cargo bench -p vertebra-core --features compression && cargo bench -p vertebra-http --bench server_throughput && cargo bench -p vertebra-http --bench sse_hub && cargo bench -p vertebra-postgres --bench postgres_native --locked
+	@cd src/rs && \
+		cargo bench -p vertebra-core --features compression --locked && \
+		cargo bench -p vertebra-http --features python,tls,http3,compression --bench server_throughput --bench static_serving --bench sse_hub --locked && \
+		cargo bench -p vertebra-postgres --bench postgres_native --locked
 
 .PHONY: bench-micro
 bench-micro:                                        ## Run Python micro-benchmarks
 	@uv run --no-sync --group bench python -m tools.benchmarks.micro
 
 .PHONY: bench-baseline
-bench-baseline: rs-bench                            ## Record benchmark baseline (NAME=pre-cleanup by default)
+bench-baseline: rs-bench                            ## Record benchmark baseline (NAME=pre-refactor by default)
 	@uv run --no-sync --group bench python -m tools.benchmarks.baseline record --name "$(NAME)"
 
 .PHONY: bench-check
-bench-check: rs-bench                               ## Compare current benchmarks against baseline (BASELINE=pre-cleanup)
+bench-check: rs-bench                               ## Compare current benchmarks against baseline (BASELINE=pre-refactor)
 	@uv run --no-sync --group bench python -m tools.benchmarks.baseline check --baseline "$(BASELINE)"
 
 .PHONY: postgres-bench

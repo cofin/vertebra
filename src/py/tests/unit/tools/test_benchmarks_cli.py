@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+from click.testing import CliRunner
 from tools.benchmarks.baseline import BaselineRecord, compare_baselines
+from tools.benchmarks.cli import _build_load_config, _build_target_hooks, _select_driver, cli
 from tools.benchmarks.micro import (
     ArrowIpcBenchResult,
     benchmark_arrow_ipc_stream,
@@ -19,11 +22,41 @@ from tools.benchmarks.micro import (
     benchmark_live_room_broadcast_unprojected,
     run_all_micro_benchmarks,
 )
-from tools.benchmarks.targets import _ft_run
+from tools.benchmarks.runner import EphemeralTlsCertHook
+from tools.benchmarks.scenarios import SCENARIOS
+from tools.benchmarks.targets import ALL_TARGETS, VERTEBRA_TARGETS, _ft_run
 
 from vertebra._vertebra import submit_batch_raw
 from vertebra.extensions.starlette.fastpath import DirectRouteDispatcher as StarletteDirectRouteDispatcher
-from vertebra.server import _dispatch, _responses
+from vertebra.server import _dispatch
+
+
+@pytest.mark.parametrize(("name", "port", "scheme"), [("vtb-h2c", 8023, "http"), ("vtb-h2-tls", 8024, "https")])
+def test_http2_targets_use_h2load(name: str, port: int, scheme: str) -> None:
+    assert name in VERTEBRA_TARGETS
+    target = ALL_TARGETS[name]
+    assert target.protocol == "http2"
+    assert target.transport == "native"
+    scenario = SCENARIOS["plaintext"]
+    driver = _select_driver(target, scenario)
+    assert driver == "h2load"
+    url, config = _build_load_config(target, scenario, driver_name=driver, duration=2, concurrency=4, rate=None)
+    assert url == config.url == f"{scheme}://127.0.0.1:{port}/plaintext"
+    hooks = _build_target_hooks(target)
+    if scheme == "https":
+        assert len(hooks) == 1
+        assert isinstance(hooks[0], EphemeralTlsCertHook)
+    else:
+        assert not hooks
+        assert target.env["VERTEBRA_H2C"] == "1"
+
+
+def test_run_without_measurements_fails(tmp_path: Path) -> None:
+    output = tmp_path / "results.jsonl"
+    result = CliRunner().invoke(cli, ["run", "-t", "vtb-h2c", "--protocol", "grpc", "-o", str(output)])
+    assert result.exit_code == 1
+    assert "No benchmark results collected" in result.output
+    assert not output.exists()
 
 
 def test_ft_run_missing_binary_raises_file_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -190,25 +223,21 @@ def test_dispatch_compiled_batch_uses_native_batch_submit(monkeypatch: pytest.Mo
     assert all(length == 8 for length in batch_lengths)
 
 
-def test_dispatch_compiled_async_batch_drives_compiled_async_and_await_item(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify dispatch_compiled_async_batch submits 8 async responses through _invoke_compiled_async and _await_async_item."""
-    invoked_coro_names: list[str] = []
-    real_await_async_item = _responses._await_async_item
+def test_dispatch_compiled_async_batch_uses_native_driver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guarded handlers follow the native async batch path."""
+    batches: list[list[int]] = []
+    drive = _dispatch.drive_native_batch
 
-    def spy_await_async_item(coro: Any, *args: Any, **kwargs: Any) -> Any:
-        invoked_coro_names.append(getattr(coro, "__qualname__", ""))
-        return real_await_async_item(coro, *args, **kwargs)
+    def record(items: list[Any], **kwargs: Any) -> Any:
+        batches.append([item[0] for item in items])
+        return drive(items, **kwargs)
 
-    monkeypatch.setattr(_dispatch, "_await_async_item", spy_await_async_item)
+    monkeypatch.setattr(_dispatch, "drive_native_batch", record)
     sample = benchmark_dispatch_compiled_async_batch(iterations=2)
-
     assert sample.name == "dispatch_compiled_async_batch"
     assert sample.median_ns > 0
     assert sample.ops_per_sec > 0
-    assert len(invoked_coro_names) == 14 * 8
-    assert all("_invoke_compiled_async" in qualname for qualname in invoked_coro_names)
+    assert batches == [list(range(1, 9))] * 14
 
 
 def test_cache_memory_and_broker_lease_benchmarks() -> None:

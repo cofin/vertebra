@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 from tools.benchmarks.runner import (
     BrokerHookConfig,
     BrokerHostHook,
+    EphemeralTlsCertHook,
     OhaRunner,
     ServerLifecycleHook,
     ServerRunner,
@@ -36,6 +38,39 @@ SAMPLE_OHA_JSON = json.dumps(
         "errorDistribution": {},
     }
 )
+
+
+def test_tls_hook_creates_matching_certificate_and_key_then_cleans_up() -> None:
+    hook = EphemeralTlsCertHook()
+    assert isinstance(hook, ServerLifecycleHook)
+    env = hook.pre_start()
+    cert = Path(env["VERTEBRA_TLS_CERT"])
+    key = Path(env["VERTEBRA_TLS_KEY"])
+    try:
+        assert cert.parent == key.parent
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
+    finally:
+        hook.post_stop()
+    hook.post_stop()
+    assert not cert.parent.exists()
+
+
+def test_tls_hook_missing_openssl_is_actionable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    hook = EphemeralTlsCertHook()
+    with pytest.raises(RuntimeError, match="openssl"):
+        hook.pre_start()
+    hook.post_stop()
+
+
+def test_tls_hook_cleans_up_on_generation_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    monkeypatch.setattr(shutil, "which", lambda _: sys.executable)
+    hook = EphemeralTlsCertHook()
+    with pytest.raises(RuntimeError, match="openssl"):
+        hook.pre_start()
+    assert not list(tmp_path.iterdir())
+    hook.post_stop()
 
 
 def _free_port() -> int:

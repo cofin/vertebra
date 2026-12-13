@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -37,12 +38,7 @@ _H2LOAD_FINISHED_RE = re.compile(r"finished in\s+[^\s,]+,\s*([0-9]+(?:\.[0-9]+)?
 _H2LOAD_REQUESTS_RE = re.compile(
     r"requests:\s*(\d+)\s+total,\s*\d+\s+started,\s*\d+\s+done,\s*(\d+)\s+succeeded,\s*(\d+)\s+failed,\s*(\d+)\s+errored"
 )
-_H2LOAD_TIME_RE = re.compile(
-    r"time for request:\s*"
-    r"([0-9]+(?:\.[0-9]+)?(?:ns|us|µs|ms|s))\s+"
-    r"([0-9]+(?:\.[0-9]+)?(?:ns|us|µs|ms|s))\s+"
-    r"([0-9]+(?:\.[0-9]+)?(?:ns|us|µs|ms|s))"
-)
+_H2LOAD_TIME_RE = re.compile(r"^(?:time for )?request[ \t]*:[ \t]*(.+)$", re.MULTILINE)
 
 
 class DriverBinaryNotFoundError(FileNotFoundError):
@@ -277,7 +273,7 @@ class H2LoadDriver:
     binary: str = "h2load"
     install_hint: str = "Run `make bench-tools` or install `nghttp2-client` (`apt-get install nghttp2-client` / `brew install nghttp2`)."
 
-    def build_command(self, config: LoadConfig) -> list[str]:
+    def build_command(self, config: LoadConfig, *, body_path: Path | None = None) -> list[str]:
         """Build the `h2load` command line with per-client RPS conversion when rate-limited."""
         _validate_rate(config.rate)
         cmd = [
@@ -295,6 +291,11 @@ class H2LoadDriver:
                 raise ValueError(msg)
             per_client_rps = config.rate / config.concurrency
             cmd.extend(["--rps", str(per_client_rps)])
+        if body_path is not None:
+            cmd.extend(["-d", str(body_path)])
+        default_method = "POST" if body_path is not None else "GET"
+        if config.method != default_method:
+            cmd.extend(["-H", f":method: {config.method}"])
         for key, value in config.headers:
             cmd.extend(["-H", f"{key}: {value}"])
         cmd.append(config.url)
@@ -317,15 +318,26 @@ class H2LoadDriver:
             msg = "h2load output reported zero total requests"
             raise ValueError(msg)
 
-        latency_max_s = _parse_duration_to_seconds(time_match.group(2))
-        latency_mean_s = _parse_duration_to_seconds(time_match.group(3))
+        if int(requests_match.group(2)) == 0:
+            msg = "h2load reported no successful requests"
+            raise ValueError(msg)
 
+        match time_match.group(1).split():
+            case [_, maximum, median, p95, p99, mean, *_]:
+                pass
+            case [_, maximum, mean, *_]:
+                median, p95, p99 = mean, maximum, maximum
+            case _:
+                msg = "Unable to parse h2load request latencies"
+                raise ValueError(msg)
+
+        latency_max_s = _parse_duration_to_seconds(maximum)
         return {
             "rps": rps,
-            "latency_mean_s": latency_mean_s,
-            "latency_p50_s": latency_mean_s,
-            "latency_p95_s": latency_max_s,
-            "latency_p99_s": latency_max_s,
+            "latency_mean_s": _parse_duration_to_seconds(mean),
+            "latency_p50_s": _parse_duration_to_seconds(median),
+            "latency_p95_s": _parse_duration_to_seconds(p95),
+            "latency_p99_s": _parse_duration_to_seconds(p99),
             "latency_p999_s": latency_max_s,
             "latency_max_s": latency_max_s,
             "total_requests": total_requests,
@@ -337,14 +349,20 @@ class H2LoadDriver:
     def run(self, config: LoadConfig) -> dict[str, Any]:
         """Run `h2load` and return normalized benchmark metrics."""
         resolve_driver_binary(self.name, self.binary, self.install_hint)
-        cmd = self.build_command(config)
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=config.duration + 30,
-        )
+        with contextlib.ExitStack() as stack:
+            body_path = None
+            if config.body:
+                directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="vertebra-bench-h2-"))
+                body_path = Path(directory) / "body"
+                body_path.write_bytes(config.body.encode())
+            cmd = self.build_command(config, body_path=body_path)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=config.duration + 30,
+            )
         return self.parse_output(result.stdout, config)
 
 

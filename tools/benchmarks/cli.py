@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -19,6 +20,7 @@ from tools.benchmarks.reports import print_comparison_table, print_runs_table, p
 from tools.benchmarks.runner import (
     BrokerHookConfig,
     BrokerHostHook,
+    EphemeralTlsCertHook,
     OhaRunner,
     ServerRunner,
     build_url,
@@ -95,11 +97,14 @@ def filter_targets(
 
 def _build_target_hooks(target: Target) -> list[ServerLifecycleHook]:
     """Build ServerRunner lifecycle hooks required for a target."""
-    if target.broker_mode.lower() != "shm_broker":
-        return []
-    shm_name = f"vertebra-bench-{target.name}-{target.port}"
-    pool_size = target.pool_size if target.pool_size is not None else 40
-    return [BrokerHostHook(BrokerHookConfig(shm_name=shm_name, pool_size=pool_size))]
+    hooks: list[ServerLifecycleHook] = []
+    if target.broker_mode.lower() == "shm_broker":
+        shm_name = f"vertebra-bench-{target.name}-{target.port}"
+        pool_size = target.pool_size if target.pool_size is not None else 40
+        hooks.append(BrokerHostHook(BrokerHookConfig(shm_name=shm_name, pool_size=pool_size)))
+    if target.scheme.lower() == "https":
+        hooks.append(EphemeralTlsCertHook())
+    return hooks
 
 
 def _select_driver(target: Target, scenario: Scenario) -> str:
@@ -136,7 +141,7 @@ def _build_load_config(
         )
         return url, config
 
-    url = build_url(target.host, target.port, scenario.path)
+    url = build_url(target.host, target.port, scenario.path, scheme=target.scheme)
     config = LoadConfig(
         url=url,
         duration=duration,
@@ -319,21 +324,21 @@ def run(
         finally:
             time.sleep(2.0)
 
-    if results:
-        console.print()
-        print_summary_table(results)
+    if not results:
+        msg = "No benchmark results collected. Check the selected targets and server startup errors."
+        raise click.ClickException(msg)
 
-        try:
-            store = BenchmarkStore()
+    console.print()
+    print_summary_table(results)
+
+    try:
+        with closing(BenchmarkStore()) as store:
             run_id = store.create_run(note=note)
-            for r in results:
-                store.insert_result(run_id, r)
-            store.close()
-            console.print(f"\n[green]Results stored in DuckDB (run_id: {run_id})[/green]")
-        except ImportError:
-            console.print("\n[dim]DuckDB not available -- results saved to JSONL only[/dim]")
-    else:
-        console.print("[yellow]No results collected.[/yellow]")
+            for result in results:
+                store.insert_result(run_id, result)
+        console.print(f"\n[green]Results stored in DuckDB (run_id: {run_id})[/green]")
+    except ImportError:
+        console.print("\n[dim]DuckDB not available -- results saved to JSONL only[/dim]")
 
 
 @cli.command("list-scenarios")
