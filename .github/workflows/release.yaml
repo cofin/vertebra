@@ -386,7 +386,7 @@ jobs:
         shell: bash
         run: |
           vtb_bin="$RUNNER_TEMP/wheel-smoke/${{ runner.os == 'Windows' && 'Scripts/vtb.exe' || 'bin/vtb' }}"
-          uv run --no-project --python 3.12 --with "msgspec>=0.18" python tools/scripts/smoke_vtb_run.py --vtb "$vtb_bin" --wheel-dir dist --workdir "$RUNNER_TEMP/vtb-smoke-app"
+          uv run --no-project --python 3.12 --with "msgspec>=0.23.0" python tools/scripts/smoke_vtb_run.py --vtb "$vtb_bin" --wheel-dir dist --workdir "$RUNNER_TEMP/vtb-smoke-app"
       - name: Check installed namespace and native exports
         if: matrix.os == 'ubuntu-latest'
         shell: bash

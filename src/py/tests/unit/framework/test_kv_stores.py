@@ -1,5 +1,6 @@
 """Unit tests for KeyValueStoreProtocol, ExpirableStoreProtocol, SQLSpecStore, and SQLAlchemyStore."""
 
+import inspect
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -361,20 +362,25 @@ async def test_stores_plugin_registers_protocol_and_custom_stores_in_di() -> Non
 async def test_sqlspec_store_sqlite_end_to_end(config_factory: Callable[[], Any]) -> None:
     """SQLSpecStore executes full KV lifecycle against async and sync SQLite SQLSpec configs."""
     config = config_factory()
-    async with SQLSpecStore(config, table_name="kv_entries") as store:
-        assert store.dialect == "sqlite"
-        assert store.table_name == "kv_entries"
-        ddl_statements = store.ddl()
-        assert len(ddl_statements) == 2
-        assert "CREATE TABLE IF NOT EXISTS kv_entries" in ddl_statements[0]
-        assert "CREATE INDEX IF NOT EXISTS idx_kv_entries_expires_at" in ddl_statements[1]
+    try:
+        async with SQLSpecStore(config, table_name="kv_entries") as store:
+            assert store.dialect == "sqlite"
+            assert store.table_name == "kv_entries"
+            ddl_statements = store.ddl()
+            assert len(ddl_statements) == 2
+            assert "CREATE TABLE IF NOT EXISTS kv_entries" in ddl_statements[0]
+            assert "CREATE INDEX IF NOT EXISTS idx_kv_entries_expires_at" in ddl_statements[1]
 
-        await store.create_table()
-        await _exercise_expirable_store(store)
-        await store.drop_table()
-        await store.create_table()
-        await store.set("after-recreate", b"ok")
-        assert await store.get("after-recreate") == b"ok"
+            await store.create_table()
+            await _exercise_expirable_store(store)
+            await store.drop_table()
+            await store.create_table()
+            await store.set("after-recreate", b"ok")
+            assert await store.get("after-recreate") == b"ok"
+    finally:
+        close_result = config.close_pool()
+        if inspect.isawaitable(close_result):
+            await close_result
 
 
 @pytest.mark.anyio
@@ -536,16 +542,19 @@ def test_sqlspec_store_rejects_unsafe_table_names(bad_name: str) -> None:
 async def test_sql_stores_reject_non_positive_ttl_and_renew_for(bad_duration: int | float | timedelta) -> None:
     """SQLSpecStore and SQLAlchemyStore reject non-positive expires_in and renew_for durations."""
     sqlspec_cfg = AiosqliteConfig(connection_config={"database": ":memory:"})
-    async with SQLSpecStore(sqlspec_cfg, table_name="ttl_validation") as sqlspec_store:
-        await sqlspec_store.create_table()
-        await sqlspec_store.set("existing", b"ok", expires_in=30)
+    try:
+        async with SQLSpecStore(sqlspec_cfg, table_name="ttl_validation") as sqlspec_store:
+            await sqlspec_store.create_table()
+            await sqlspec_store.set("existing", b"ok", expires_in=30)
 
-        with pytest.raises(ValueError, match="expires_in"):
-            await sqlspec_store.set("k", b"v", expires_in=bad_duration)
-        with pytest.raises(ValueError, match="renew_for"):
-            await sqlspec_store.get("existing", renew_for=bad_duration)
-        with pytest.raises(ValueError, match="renew_for"):
-            await sqlspec_store.get("missing", renew_for=bad_duration)
+            with pytest.raises(ValueError, match="expires_in"):
+                await sqlspec_store.set("k", b"v", expires_in=bad_duration)
+            with pytest.raises(ValueError, match="renew_for"):
+                await sqlspec_store.get("existing", renew_for=bad_duration)
+            with pytest.raises(ValueError, match="renew_for"):
+                await sqlspec_store.get("missing", renew_for=bad_duration)
+    finally:
+        await sqlspec_cfg.close_pool()
 
     sa_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:

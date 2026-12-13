@@ -779,9 +779,12 @@ async def test_async_test_client_with_memory_store() -> None:
 async def test_async_test_client_with_sqlspec_sqlite_store() -> None:
     """Verify full async session lifecycle in AsyncTestClient backed by SQLSpecStore (async SQLite)."""
     sqlspec_config = AiosqliteConfig(connection_config={"database": ":memory:"})
-    async with SQLSpecStore(sqlspec_config, table_name="test_sessions") as store:
-        await store.create_table()
-        await _run_async_session_roundtrip(store)
+    try:
+        async with SQLSpecStore(sqlspec_config, table_name="test_sessions") as store:
+            await store.create_table()
+            await _run_async_session_roundtrip(store)
+    finally:
+        await sqlspec_config.close_pool()
 
 
 @pytest.mark.anyio

@@ -570,3 +570,161 @@ async fn missing_backend_key_wakes_drain_and_retires_within_connect_timeout() {
     assert!(session.will_retire());
     srv.abort();
 }
+
+#[tokio::test]
+async fn ambient_tx_cancel_reports_in_flight_until_drain_and_rollback_waits_for_drain() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (q_seen_tx, q_seen_rx) = oneshot::channel::<()>();
+    let (cancel_seen_tx, cancel_seen_rx) = oneshot::channel::<()>();
+    let (release_err_tx, release_err_rx) = oneshot::channel::<()>();
+
+    let srv = tokio::spawn(async move {
+        let (mut primary, _) = listener.accept().await.unwrap();
+        let _ = read_startup(&mut primary).await;
+        primary
+            .write_all(&auth_ok_and_ready(6102, 0x3333_4444))
+            .await
+            .unwrap();
+
+        let begin_grp = read_command_group(&mut primary).await.unwrap();
+        assert_eq!(begin_grp[0].0, b'Q');
+        let mut r_begin = frame(b'C', b"BEGIN\0");
+        r_begin.extend_from_slice(&frame(b'Z', b"T"));
+        primary.write_all(&r_begin).await.unwrap();
+
+        let slow_grp = read_command_group(&mut primary).await.unwrap();
+        assert_eq!(slow_grp.last().unwrap().0, b'S');
+        let _ = q_seen_tx.send(());
+
+        let (mut cancel_sock, _) = listener.accept().await.unwrap();
+        let mut pkt = Vec::new();
+        cancel_sock.read_to_end(&mut pkt).await.unwrap();
+        assert_eq!(pkt.len(), 16);
+        let _ = cancel_seen_tx.send(());
+
+        release_err_rx.await.unwrap();
+
+        let mut r_err = error_response("57014", "cancelled in tx");
+        r_err.extend_from_slice(&frame(b'Z', b"E"));
+        primary.write_all(&r_err).await.unwrap();
+
+        let rb_grp = read_command_group(&mut primary).await.unwrap();
+        assert_eq!(rb_grp[0].0, b'Q');
+        assert_eq!(rb_grp[0].1, b"ROLLBACK\0");
+        let mut r_rb = frame(b'C', b"ROLLBACK\0");
+        r_rb.extend_from_slice(&frame(b'Z', b"I"));
+        primary.write_all(&r_rb).await.unwrap();
+    });
+
+    let mut session = SessionHandle::new(tcp_raw(port, Duration::from_secs(2))).unwrap();
+    session.connect().await.unwrap();
+    session.simple_query_shared("BEGIN").await.unwrap();
+
+    let session = Arc::new(session);
+    let cancel_handle = session.postgres_cancel_handle();
+    let s_q = Arc::clone(&session);
+    let q_task =
+        tokio::spawn(async move { s_q.query_shared("SELECT pg_sleep(10)", &[], None).await });
+
+    q_seen_rx.await.unwrap();
+    assert_eq!(
+        cancel_handle.cancel_with_disposition().await,
+        CancelDisposition::Sent
+    );
+    cancel_seen_rx.await.unwrap();
+
+    let inflight_err = session
+        .query_shared("SELECT 1", &[], None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&inflight_err, PostgresError::Interface(msg) if msg.contains("already in flight")),
+        "expected already in flight while cancelled query is still draining, got {inflight_err:?}"
+    );
+
+    let s_rb = Arc::clone(&session);
+    let rb_task = tokio::spawn(async move { s_rb.rollback_client().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !rb_task.is_finished(),
+        "rollback_client must wait for cancelling in-flight operation to drain"
+    );
+
+    let _ = release_err_tx.send(());
+    let q_err = q_task.await.unwrap().unwrap_err();
+    assert!(matches!(q_err, PostgresError::Server(ref s) if s.sqlstate == "57014"));
+
+    let disp = rb_task.await.unwrap().unwrap();
+    assert_eq!(disp, TransactionDisposition::RolledBack);
+    assert!(session.is_closed());
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn rollback_client_rejects_uncancelled_inflight_query_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (q_seen_tx, q_seen_rx) = oneshot::channel::<()>();
+    let (release_q_tx, release_q_rx) = oneshot::channel::<()>();
+
+    let srv = tokio::spawn(async move {
+        let (mut primary, _) = listener.accept().await.unwrap();
+        let _ = read_startup(&mut primary).await;
+        primary
+            .write_all(&auth_ok_and_ready(6103, 0x4444_5555))
+            .await
+            .unwrap();
+
+        let begin_grp = read_command_group(&mut primary).await.unwrap();
+        assert_eq!(begin_grp[0].0, b'Q');
+        let mut r_begin = frame(b'C', b"BEGIN\0");
+        r_begin.extend_from_slice(&frame(b'Z', b"T"));
+        primary.write_all(&r_begin).await.unwrap();
+
+        let slow_grp = read_command_group(&mut primary).await.unwrap();
+        assert_eq!(slow_grp.last().unwrap().0, b'S');
+        let _ = q_seen_tx.send(());
+
+        release_q_rx.await.unwrap();
+        let mut r_ok = frame(b'1', b"");
+        r_ok.extend_from_slice(&frame(b't', &0i16.to_be_bytes()));
+        r_ok.extend_from_slice(&frame(b'n', b""));
+        r_ok.extend_from_slice(&frame(b'2', b""));
+        r_ok.extend_from_slice(&frame(b'n', b""));
+        r_ok.extend_from_slice(&frame(b'C', b"SELECT 0\0"));
+        r_ok.extend_from_slice(&frame(b'3', b""));
+        r_ok.extend_from_slice(&frame(b'Z', b"T"));
+        primary.write_all(&r_ok).await.unwrap();
+
+        let rb_grp = read_command_group(&mut primary).await.unwrap();
+        assert_eq!(rb_grp[0].0, b'Q');
+        let mut r_rb = frame(b'C', b"ROLLBACK\0");
+        r_rb.extend_from_slice(&frame(b'Z', b"I"));
+        primary.write_all(&r_rb).await.unwrap();
+    });
+
+    let mut session = SessionHandle::new(tcp_raw(port, Duration::from_secs(2))).unwrap();
+    session.connect().await.unwrap();
+    session.simple_query_shared("BEGIN").await.unwrap();
+
+    let session = Arc::new(session);
+    let s_q = Arc::clone(&session);
+    let q_task =
+        tokio::spawn(async move { s_q.query_shared("SELECT pg_sleep(10)", &[], None).await });
+
+    q_seen_rx.await.unwrap();
+    let rb_err = session.rollback_client().await.unwrap_err();
+    assert!(
+        matches!(&rb_err, PostgresError::Interface(msg) if msg.contains("already in flight")),
+        "expected immediate already in flight on uncancelled query, got {rb_err:?}"
+    );
+
+    let _ = release_q_tx.send(());
+    let _ = q_task.await.unwrap().unwrap();
+    assert_eq!(
+        session.rollback_client().await.unwrap(),
+        TransactionDisposition::RolledBack
+    );
+    srv.await.unwrap();
+}
