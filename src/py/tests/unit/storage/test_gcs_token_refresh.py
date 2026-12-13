@@ -205,7 +205,7 @@ async def test_high_concurrency_async_storage_and_token_refresh_no_gil_blocking(
     token_server: _MockTokenServer,
     tmp_path: Path,
 ) -> None:
-    """Verify 200+ concurrent async storage & token refresh coroutines do not block the GIL or event loop."""
+    """Run 200 storage workers while bounding connections to the thread-per-request IAM mock."""
     adc_path = tmp_path / "adc.json"
     adc_path.write_text(
         json.dumps(
@@ -251,6 +251,8 @@ async def test_high_concurrency_async_storage_and_token_refresh_no_gil_blocking(
     hb_task = asyncio.create_task(_heartbeat())
     try:
         payload = b"x" * 65536
+        workers = 200
+        iam_slots = asyncio.Semaphore(32)
 
         async def _worker(idx: int) -> None:
             key = f"shard/obj-{idx}.bin"
@@ -262,14 +264,18 @@ async def test_high_concurrency_async_storage_and_token_refresh_no_gil_blocking(
             assert len(raw) == len(payload)
             view = await local_store.get_view(key)
             assert len(memoryview(view)) == len(payload)
-            presigned = await local_store.presign_get(key, expires_in_secs=300)
+            async with iam_slots:
+                presigned = await local_store.presign_get(key, expires_in_secs=300)
             assert key in presigned
 
-        await asyncio.gather(*(_worker(i) for i in range(200)))
+        async with asyncio.TaskGroup() as group:
+            for index in range(workers):
+                group.create_task(_worker(index))
     finally:
         stop_heartbeat = True
         await hb_task
 
+    assert token_server.iam_calls == workers
     assert max_loop_lag_s < 0.5
 
 
