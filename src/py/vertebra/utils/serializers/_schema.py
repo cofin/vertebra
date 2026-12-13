@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import os
 import threading
 import uuid as _uuid_mod
 from collections.abc import Callable, Iterable
@@ -160,7 +161,7 @@ def is_uuid_instance(value: Any) -> bool:
 
 def normalize_fallback_value(value: Any, *, format_name: str) -> Any:
     """Convert shared non-native values into serializer-compatible objects."""
-    if is_uuid_instance(value):
+    if isinstance(value, os.PathLike) or is_uuid_instance(value):
         return str(value)
     if isinstance(value, Decimal):
         return float(value)

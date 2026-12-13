@@ -993,3 +993,9 @@ def test_type_codec_registry_concurrent_barrier_uses_calling_thread_pooled_encod
     assert len({row[0] for row in encoder_ids}) == thread_count
     assert len({row[1] for row in encoder_ids}) == thread_count
     assert len({row[2] for row in encoder_ids}) == thread_count
+
+
+def test_json_path_values_match_messagepack() -> None:
+    path = Path("logs") / "run.log"
+    assert decode_json(encode_json_bytes({"file": path})) == {"file": str(path)}
+    assert encode_json_bytes_with_encoders(path, {Path: lambda _: "custom"}) == b'"custom"'

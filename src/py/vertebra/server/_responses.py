@@ -48,7 +48,7 @@ from vertebra.server._loops import spawn_loop_task
 from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.typing import UnsupportedBackendError
 from vertebra.utils.serializers import (
-    encode_json_bytes,
+    JSONSerializer,
     encode_json_bytes_with_encoders,
     encode_msgpack_bytes_with_encoders,
 )
@@ -64,6 +64,7 @@ __all__ = (
     "_await_async_item",
     "_build_response_content_type",
     "_build_route_exception_context",
+    "_classify_return_type",
     "_format_default_native_error",
     "_guard_native_coro",
     "_has_custom_not_found",
@@ -92,6 +93,50 @@ _DIRECT_SUBMIT_TYPES: Final = (
     TopicSubscription,
     GrpcResponseStream,
 )
+_DEFAULT_JSON_ENCODE: Final = JSONSerializer.default().encode_bytes
+_RETURN_KIND_RESPONSE = 1
+_RETURN_KIND_BYTES = 2
+_RETURN_KIND_STR = 3
+_RETURN_KIND_PLAIN_JSON = 4
+_RETURN_KIND_DIRECT_SUBMIT = 5
+_RETURN_KIND_OTHER = 6
+_RETURN_KIND_CACHE_MAX = 512
+_BASE_RETURN_KINDS: Final = {
+    Response: _RETURN_KIND_RESPONSE,
+    bytes: _RETURN_KIND_BYTES,
+    bytearray: _RETURN_KIND_BYTES,
+    memoryview: _RETURN_KIND_BYTES,
+    str: _RETURN_KIND_STR,
+    dict: _RETURN_KIND_PLAIN_JSON,
+    list: _RETURN_KIND_PLAIN_JSON,
+    int: _RETURN_KIND_PLAIN_JSON,
+    float: _RETURN_KIND_PLAIN_JSON,
+    bool: _RETURN_KIND_PLAIN_JSON,
+    type(None): _RETURN_KIND_PLAIN_JSON,
+}
+
+
+@functools.lru_cache(maxsize=_RETURN_KIND_CACHE_MAX)
+def _cached_return_kind(raw_type: type[Any]) -> int:
+    """Classify nominal types only. Dynamic response attributes need an instance check."""
+    if issubclass(raw_type, _RAW_BUFFER_TYPES):
+        return _RETURN_KIND_BYTES
+    if issubclass(raw_type, str):
+        return _RETURN_KIND_STR
+    if issubclass(raw_type, Response):
+        return _RETURN_KIND_RESPONSE
+    if issubclass(raw_type, _DIRECT_SUBMIT_TYPES):
+        return _RETURN_KIND_DIRECT_SUBMIT
+    return _RETURN_KIND_OTHER
+
+
+def _classify_return_type(raw_type: type[Any]) -> int:
+    """Avoid invoking user metaclass equality and hash functions on response objects."""
+    if type(raw_type) is not type:
+        return _cached_return_kind.__wrapped__(raw_type)
+    return _BASE_RETURN_KINDS.get(raw_type) or _cached_return_kind(cast("Any", raw_type))
+
+
 _DEFAULT_EXCEPTION_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()
 _SYNTHETIC_NOT_FOUND: Final[NotFoundException] = NotFoundException()
 _JSON_MEDIA_TYPE: Final = "application/json"
@@ -349,7 +394,7 @@ def _materialize_response(
     """Turn a handler return value into a Response carrying the headers the raw fast path would send."""
     if isinstance(raw, (*_RAW_BUFFER_TYPES, str, Response)) or _is_potential_special_return(raw):
         return _coerce_response(raw, request_id, status_code=status_code, type_encoders=type_encoders)
-    body = encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else encode_json_bytes(raw)
+    body = encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else _DEFAULT_JSON_ENCODE(raw)
     return Response(
         status=status_code,
         body=body,
@@ -528,7 +573,7 @@ def _coerce_response(
             if isinstance(sp_body, memoryview):
                 return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
             return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
-        body = encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else encode_json_bytes(raw)
+        body = encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else _DEFAULT_JSON_ENCODE(raw)
     return Response(status=status_code, body=body, request_id=request_id)
 
 
@@ -960,6 +1005,14 @@ def _submit_coerced(
     on_complete: Callable[[], None] | None = None,
 ) -> None:
     """Submit a handler response using raw fastpath, progressive stream frames, or Py<Response> fallback."""
+    raw_type = type(raw)
+    if raw_type is dict or raw_type is list:
+        if submit_raw is None:
+            submit(_coerce_response(raw, request_id, status_code=status_code))
+        else:
+            submit_raw(request_id, status_code, _DEFAULT_JSON_ENCODE(raw), _JSON_CONTENT_TYPE_COMPACT)
+        _invoke_on_complete(on_complete, scheduler=scheduler)
+        return
     if submit_raw is not None:
         if isinstance(raw, _RAW_BUFFER_TYPES):
             submit_raw(request_id, status_code, raw)
@@ -1008,7 +1061,7 @@ def _submit_coerced(
         return
 
     if submit_raw is not None:
-        submit_raw(request_id, status_code, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT)
+        submit_raw(request_id, status_code, _DEFAULT_JSON_ENCODE(raw), _JSON_CONTENT_TYPE_COMPACT)
         _invoke_on_complete(on_complete, scheduler=scheduler)
         return
 
@@ -1034,6 +1087,24 @@ async def _await_async_item(
     ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
     try:
         raw = await coro
+        raw_type = type(raw)
+        if (
+            (raw_type is dict or raw_type is list)
+            and not ctx.before_send
+            and (content_type is None or content_type.raw is None)
+        ):
+            if active_submit_raw is None:
+                active_submit(
+                    _coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders)
+                )
+            else:
+                encoded = (
+                    encode_json_bytes_with_encoders(raw, ctx.type_encoders)
+                    if ctx.type_encoders
+                    else _DEFAULT_JSON_ENCODE(raw)
+                )
+                active_submit_raw(request_id, status_code, encoded, _JSON_CONTENT_TYPE_COMPACT)
+            return
         if _is_background_response(raw):
             await _submit_background_response_async(
                 raw,
@@ -1094,7 +1165,9 @@ async def _await_async_item(
             return
         if active_submit_raw is not None:
             encoded = (
-                encode_json_bytes_with_encoders(raw, ctx.type_encoders) if ctx.type_encoders else encode_json_bytes(raw)
+                encode_json_bytes_with_encoders(raw, ctx.type_encoders)
+                if ctx.type_encoders
+                else _DEFAULT_JSON_ENCODE(raw)
             )
             active_submit_raw(request_id, status_code, encoded, _JSON_CONTENT_TYPE_COMPACT)
             if ctx.before_send:

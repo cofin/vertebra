@@ -6,7 +6,6 @@ Aligned with vtb.
 from __future__ import annotations
 
 import datetime
-import os
 import pathlib
 import threading
 import uuid as _uuid_mod
@@ -258,8 +257,6 @@ def decode_msgpack(
 
 def _normalize_msgpack_enc_value(value: Any) -> Any:
     """Convert non-native values into MessagePack-compatible types."""
-    if isinstance(value, os.PathLike):
-        return str(value)
     return normalize_fallback_value(value, format_name="MessagePack")
 
 
