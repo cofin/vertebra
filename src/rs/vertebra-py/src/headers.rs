@@ -464,11 +464,9 @@ impl HeadersBacking {
 
 /// Lazy zero-copy HTTP headers view.
 ///
-/// Instances returned from [`crate::request::Request::headers`] borrow directly from the
-/// underlying [`BatchSnapshot`] without copying the compact header bytes. Retaining a `Headers`
-/// instance (or a [`HeadersIterator`] created from it) past the lifetime of the request keeps the
-/// entire batch snapshot alive, including any backing shared-memory slot. Materialize a detached
-/// copy with [`Headers::as_dict`] or [`Headers::items`] when header data must outlive the request.
+/// `Request.headers` borrows compact header bytes from the [`BatchSnapshot`]. Keeping the
+/// view or a [`HeadersIterator`] alive retains the entire batch, including its shared-memory
+/// slot. Use `headers.items()` or `headers.as_dict()` for a copy that can outlive the request.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
     pyclass(

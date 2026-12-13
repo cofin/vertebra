@@ -262,10 +262,11 @@ fn classify_frame(payload: &[u8]) -> Result<FrameClass, String> {
     })
 }
 
-/// Classify a raw JSON-RPC payload into (frame_kind, Option<method>, Option<id>).
+/// Return `(frame_kind, method, id)` for a raw JSON-RPC payload.
 ///
-/// Reads `method`, `id`, and the presence of `result` and `error`; every other
-/// value is skipped. A `method` that is not a string classifies with method `None`. Payloads of `DETACH_MIN_BYTES` or more parse with the GIL released.
+/// For individual messages, read `method` and `id` and check for `result` or `error`.
+/// A missing or non-string method yields `None`. Batches return `None` for both fields.
+/// Parsing detaches from Python for payloads of at least `DETACH_MIN_BYTES` bytes.
 #[pyfunction]
 pub fn classify_jsonrpc_frame(py: Python<'_>, payload: &[u8]) -> PyResult<FrameClass> {
     let classified = if payload.len() >= DETACH_MIN_BYTES {
