@@ -190,13 +190,45 @@ fn extract_re_pattern_parts(obj: &Bound<'_, PyAny>) -> Result<(String, String), 
     Ok((pattern.to_string(), options))
 }
 
-fn check_depth(depth: usize) -> Result<(), MongoError> {
+pub(crate) fn check_depth(depth: usize) -> Result<(), MongoError> {
     if depth > MAX_BSON_NESTING_DEPTH {
         return Err(MongoError::data(format!(
             "BSON nesting depth exceeds maximum of {MAX_BSON_NESTING_DEPTH}"
         )));
     }
     Ok(())
+}
+
+/// Check scopes before materializing them or passing the raw bytes to Python.
+pub(crate) fn validate_raw_depth(
+    value: bson::RawBsonRef<'_>,
+    depth: usize,
+) -> Result<(), MongoError> {
+    check_depth(depth)?;
+    match value {
+        bson::RawBsonRef::Document(doc) => {
+            for entry in doc {
+                let (_, value) = entry.map_err(MongoError::from)?;
+                validate_raw_depth(value, depth + 1)?;
+            }
+        }
+        bson::RawBsonRef::Array(array) => {
+            for entry in array {
+                validate_raw_depth(entry.map_err(MongoError::from)?, depth + 1)?;
+            }
+        }
+        bson::RawBsonRef::JavaScriptCodeWithScope(js) => {
+            validate_raw_depth(bson::RawBsonRef::Document(js.scope), depth + 1)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn checked_scope(bytes: &[u8], depth: usize) -> Result<&bson::RawDocument, MongoError> {
+    let scope = bson::RawDocument::from_bytes(bytes).map_err(MongoError::from)?;
+    validate_raw_depth(bson::RawBsonRef::Document(scope), depth)?;
+    Ok(scope)
 }
 
 fn checked_add_size(a: usize, b: usize) -> Result<usize, MongoError> {
@@ -221,19 +253,22 @@ fn decimal_digits(index: usize) -> usize {
     }
 }
 
+fn dict_to_document(dict: &Bound<'_, PyDict>, depth: usize) -> Result<bson::Document, MongoError> {
+    let mut doc = bson::Document::new();
+    for (k, v) in dict.iter() {
+        let key = extract_key_str(&k)?;
+        doc.insert(key, py_to_bson(&v, depth + 1)?);
+    }
+    Ok(doc)
+}
+
 fn py_mapping_to_document_at_depth(
     obj: &Bound<'_, PyAny>,
     depth: usize,
 ) -> Result<bson::Document, MongoError> {
     check_depth(depth)?;
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut doc = bson::Document::new();
-        for (k, v) in dict.iter() {
-            let key = extract_key_str(&k)?;
-            let val = py_to_bson(&v, depth + 1)?;
-            doc.insert(key.to_string(), val);
-        }
-        return Ok(doc);
+        return dict_to_document(dict, depth);
     }
     if is_mapping(obj)? {
         let py = obj.py();
@@ -305,72 +340,8 @@ pub fn py_to_bson(obj: &Bound<'_, PyAny>, depth: usize) -> Result<bson::Bson, Mo
         }));
     }
 
-    if let Ok(oid) = obj.extract::<PyRef<'_, ObjectId>>() {
-        return Ok(bson::Bson::ObjectId(oid.inner()));
-    }
-    if let Ok(dec) = obj.extract::<PyRef<'_, Decimal128>>() {
-        return Ok(bson::Bson::Decimal128(dec.inner()));
-    }
-    if let Ok(i) = obj.extract::<PyRef<'_, Int64>>() {
-        return Ok(bson::Bson::Int64(i.inner()));
-    }
-    if let Ok(i) = obj.extract::<PyRef<'_, Int32>>() {
-        return Ok(bson::Bson::Int32(i.inner()));
-    }
-    if let Ok(bin) = obj.extract::<PyRef<'_, BsonBinary>>() {
-        return Ok(bson::Bson::Binary(bson::Binary {
-            subtype: bin.subtype_byte().into(),
-            bytes: bin.data_bytes().to_vec(),
-        }));
-    }
-    if let Ok(ts) = obj.extract::<PyRef<'_, BsonTimestamp>>() {
-        return Ok(bson::Bson::Timestamp(ts.inner()));
-    }
-    if let Ok(re) = obj.extract::<PyRef<'_, BsonRegex>>() {
-        let pattern =
-            bson::raw::CString::try_from(re.pattern_str().to_string()).map_err(MongoError::from)?;
-        let options =
-            bson::raw::CString::try_from(re.options_str().to_string()).map_err(MongoError::from)?;
-        return Ok(bson::Bson::RegularExpression(bson::Regex {
-            pattern,
-            options,
-        }));
-    }
-    if let Ok(js) = obj.extract::<PyRef<'_, BsonJavaScript>>() {
-        return if let Some(scope_bytes) = js.scope_bytes() {
-            let raw = bson::RawDocument::from_bytes(scope_bytes).map_err(MongoError::from)?;
-            let scope = bson::Document::try_from(raw).map_err(MongoError::from)?;
-            Ok(bson::Bson::JavaScriptCodeWithScope(
-                bson::JavaScriptCodeWithScope {
-                    code: js.code_str().to_string(),
-                    scope,
-                },
-            ))
-        } else {
-            Ok(bson::Bson::JavaScriptCode(js.code_str().to_string()))
-        };
-    }
-    if let Ok(sym) = obj.extract::<PyRef<'_, BsonSymbol>>() {
-        return Ok(bson::Bson::Symbol(sym.value_str().to_string()));
-    }
-    if obj.is_instance_of::<MinKey>() {
-        return Ok(bson::Bson::MinKey);
-    }
-    if obj.is_instance_of::<MaxKey>() {
-        return Ok(bson::Bson::MaxKey);
-    }
-    if obj.is_instance_of::<BsonUndefined>() {
-        return Ok(bson::Bson::Undefined);
-    }
-
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut doc = bson::Document::new();
-        for (k, v) in dict.iter() {
-            let key = extract_key_str(&k)?;
-            let val = py_to_bson(&v, depth + 1)?;
-            doc.insert(key.to_string(), val);
-        }
-        return Ok(bson::Bson::Document(doc));
+        return dict_to_document(dict, depth).map(bson::Bson::Document);
     }
     if let Ok(list) = obj.cast::<PyList>() {
         let mut arr = Vec::with_capacity(list.len());
@@ -387,58 +358,9 @@ pub fn py_to_bson(obj: &Bound<'_, PyAny>, depth: usize) -> Result<bson::Bson, Mo
         return Ok(bson::Bson::Array(arr));
     }
 
-    let py = obj.py();
-    let dt_cls = datetime_type(py).map_err(|e| MongoError::data(e.to_string()))?;
-    if obj
-        .is_instance(dt_cls)
-        .map_err(|e| MongoError::data(e.to_string()))?
-    {
-        return Ok(bson::Bson::DateTime(py_datetime_to_bson(obj)?));
+    if let Some(value) = extended_scalar(obj, depth)? {
+        return Ok(value);
     }
-
-    let uuid_cls = uuid_type(py).map_err(|e| MongoError::data(e.to_string()))?;
-    if obj
-        .is_instance(uuid_cls)
-        .map_err(|e| MongoError::data(e.to_string()))?
-    {
-        let raw_bytes: Vec<u8> = obj
-            .getattr(intern!(py, "bytes"))
-            .and_then(|v| v.extract())
-            .map_err(|e| MongoError::data(format!("failed to read UUID.bytes: {e}")))?;
-        return Ok(bson::Bson::Binary(bson::Binary {
-            subtype: bson::spec::BinarySubtype::Uuid,
-            bytes: raw_bytes,
-        }));
-    }
-
-    let dec_cls = decimal_type(py).map_err(|e| MongoError::data(e.to_string()))?;
-    if obj
-        .is_instance(dec_cls)
-        .map_err(|e| MongoError::data(e.to_string()))?
-    {
-        let text_obj = obj.str().map_err(|e| MongoError::data(e.to_string()))?;
-        let text = text_obj
-            .to_str()
-            .map_err(|e| MongoError::data(e.to_string()))?;
-        let dec128 = bson::Decimal128::from_str(text)
-            .map_err(|e| MongoError::data(format!("invalid Decimal128 value: {e}")))?;
-        return Ok(bson::Bson::Decimal128(dec128));
-    }
-
-    let pat_cls = re_pattern_type(py).map_err(|e| MongoError::data(e.to_string()))?;
-    if obj
-        .is_instance(pat_cls)
-        .map_err(|e| MongoError::data(e.to_string()))?
-    {
-        let (pattern, options) = extract_re_pattern_parts(obj)?;
-        let pattern = bson::raw::CString::try_from(pattern).map_err(MongoError::from)?;
-        let options = bson::raw::CString::try_from(options).map_err(MongoError::from)?;
-        return Ok(bson::Bson::RegularExpression(bson::Regex {
-            pattern,
-            options,
-        }));
-    }
-
     if is_mapping(obj)? {
         let doc = py_mapping_to_document_at_depth(obj, depth)?;
         return Ok(bson::Bson::Document(doc));
@@ -452,6 +374,120 @@ pub fn py_to_bson(obj: &Bound<'_, PyAny>, depth: usize) -> Result<bson::Bson, Mo
     Err(MongoError::data(format!(
         "unsupported BSON value type: {type_name}"
     )))
+}
+
+// Keep scalar conversion temporaries off the recursive container stack.
+fn extended_scalar(obj: &Bound<'_, PyAny>, depth: usize) -> Result<Option<bson::Bson>, MongoError> {
+    if let Ok(oid) = obj.extract::<PyRef<'_, ObjectId>>() {
+        return Ok(Some(bson::Bson::ObjectId(oid.inner())));
+    }
+    if let Ok(dec) = obj.extract::<PyRef<'_, Decimal128>>() {
+        return Ok(Some(bson::Bson::Decimal128(dec.inner())));
+    }
+    if let Ok(i) = obj.extract::<PyRef<'_, Int64>>() {
+        return Ok(Some(bson::Bson::Int64(i.inner())));
+    }
+    if let Ok(i) = obj.extract::<PyRef<'_, Int32>>() {
+        return Ok(Some(bson::Bson::Int32(i.inner())));
+    }
+    if let Ok(bin) = obj.extract::<PyRef<'_, BsonBinary>>() {
+        return Ok(Some(bson::Bson::Binary(bson::Binary {
+            subtype: bin.subtype_byte().into(),
+            bytes: bin.data_bytes().to_vec(),
+        })));
+    }
+    if let Ok(ts) = obj.extract::<PyRef<'_, BsonTimestamp>>() {
+        return Ok(Some(bson::Bson::Timestamp(ts.inner())));
+    }
+    if let Ok(re) = obj.extract::<PyRef<'_, BsonRegex>>() {
+        let pattern =
+            bson::raw::CString::try_from(re.pattern_str().to_string()).map_err(MongoError::from)?;
+        let options =
+            bson::raw::CString::try_from(re.options_str().to_string()).map_err(MongoError::from)?;
+        return Ok(Some(bson::Bson::RegularExpression(bson::Regex {
+            pattern,
+            options,
+        })));
+    }
+    if let Ok(js) = obj.extract::<PyRef<'_, BsonJavaScript>>() {
+        let js = if let Some(scope_bytes) = js.scope_bytes() {
+            let raw = checked_scope(scope_bytes, depth + 1)?;
+            let scope = bson::Document::try_from(raw).map_err(MongoError::from)?;
+            bson::Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: js.code_str().to_string(),
+                scope,
+            })
+        } else {
+            bson::Bson::JavaScriptCode(js.code_str().to_string())
+        };
+        return Ok(Some(js));
+    }
+    if let Ok(sym) = obj.extract::<PyRef<'_, BsonSymbol>>() {
+        return Ok(Some(bson::Bson::Symbol(sym.value_str().to_string())));
+    }
+    if obj.is_instance_of::<MinKey>() {
+        return Ok(Some(bson::Bson::MinKey));
+    }
+    if obj.is_instance_of::<MaxKey>() {
+        return Ok(Some(bson::Bson::MaxKey));
+    }
+    if obj.is_instance_of::<BsonUndefined>() {
+        return Ok(Some(bson::Bson::Undefined));
+    }
+
+    let py = obj.py();
+    let dt_cls = datetime_type(py).map_err(|e| MongoError::data(e.to_string()))?;
+    if obj
+        .is_instance(dt_cls)
+        .map_err(|e| MongoError::data(e.to_string()))?
+    {
+        return Ok(Some(bson::Bson::DateTime(py_datetime_to_bson(obj)?)));
+    }
+
+    let uuid_cls = uuid_type(py).map_err(|e| MongoError::data(e.to_string()))?;
+    if obj
+        .is_instance(uuid_cls)
+        .map_err(|e| MongoError::data(e.to_string()))?
+    {
+        let raw_bytes: Vec<u8> = obj
+            .getattr(intern!(py, "bytes"))
+            .and_then(|v| v.extract())
+            .map_err(|e| MongoError::data(format!("failed to read UUID.bytes: {e}")))?;
+        return Ok(Some(bson::Bson::Binary(bson::Binary {
+            subtype: bson::spec::BinarySubtype::Uuid,
+            bytes: raw_bytes,
+        })));
+    }
+
+    let dec_cls = decimal_type(py).map_err(|e| MongoError::data(e.to_string()))?;
+    if obj
+        .is_instance(dec_cls)
+        .map_err(|e| MongoError::data(e.to_string()))?
+    {
+        let text_obj = obj.str().map_err(|e| MongoError::data(e.to_string()))?;
+        let text = text_obj
+            .to_str()
+            .map_err(|e| MongoError::data(e.to_string()))?;
+        let dec128 = bson::Decimal128::from_str(text)
+            .map_err(|e| MongoError::data(format!("invalid Decimal128 value: {e}")))?;
+        return Ok(Some(bson::Bson::Decimal128(dec128)));
+    }
+
+    let pat_cls = re_pattern_type(py).map_err(|e| MongoError::data(e.to_string()))?;
+    if obj
+        .is_instance(pat_cls)
+        .map_err(|e| MongoError::data(e.to_string()))?
+    {
+        let (pattern, options) = extract_re_pattern_parts(obj)?;
+        let pattern = bson::raw::CString::try_from(pattern).map_err(MongoError::from)?;
+        let options = bson::raw::CString::try_from(options).map_err(MongoError::from)?;
+        return Ok(Some(bson::Bson::RegularExpression(bson::Regex {
+            pattern,
+            options,
+        })));
+    }
+
+    Ok(None)
 }
 
 /// Convert a top-level Python mapping into a [`bson::Document`].
@@ -592,6 +628,7 @@ pub fn py_bson_value_size(obj: &Bound<'_, PyAny>, depth: usize) -> Result<usize,
     if let Ok(js) = obj.extract::<PyRef<'_, BsonJavaScript>>() {
         let code_wire = checked_add_size(js.code_str().len(), 5)?;
         return if let Some(scope_bytes) = js.scope_bytes() {
+            checked_scope(scope_bytes, depth + 1)?;
             let with_header = checked_add_size(4, code_wire)?;
             checked_add_size(with_header, scope_bytes.len())
         } else {
@@ -626,6 +663,24 @@ pub fn py_bson_value_size(obj: &Bound<'_, PyAny>, depth: usize) -> Result<usize,
         return Ok(total);
     }
 
+    if let Some(size) = stdlib_scalar_size(obj)? {
+        return Ok(size);
+    }
+    if is_mapping(obj)? {
+        return py_bson_document_size(obj, depth);
+    }
+
+    let type_name = obj
+        .get_type()
+        .name()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string());
+    Err(MongoError::data(format!(
+        "unsupported BSON value type: {type_name}"
+    )))
+}
+
+fn stdlib_scalar_size(obj: &Bound<'_, PyAny>) -> Result<Option<usize>, MongoError> {
     let py = obj.py();
     let dt_cls = datetime_type(py).map_err(|e| MongoError::data(e.to_string()))?;
     if obj
@@ -633,7 +688,7 @@ pub fn py_bson_value_size(obj: &Bound<'_, PyAny>, depth: usize) -> Result<usize,
         .map_err(|e| MongoError::data(e.to_string()))?
     {
         let _ = py_datetime_to_bson(obj)?;
-        return Ok(8);
+        return Ok(Some(8));
     }
 
     let uuid_cls = uuid_type(py).map_err(|e| MongoError::data(e.to_string()))?;
@@ -641,7 +696,7 @@ pub fn py_bson_value_size(obj: &Bound<'_, PyAny>, depth: usize) -> Result<usize,
         .is_instance(uuid_cls)
         .map_err(|e| MongoError::data(e.to_string()))?
     {
-        return Ok(4 + 1 + 16);
+        return Ok(Some(4 + 1 + 16));
     }
 
     let dec_cls = decimal_type(py).map_err(|e| MongoError::data(e.to_string()))?;
@@ -655,7 +710,7 @@ pub fn py_bson_value_size(obj: &Bound<'_, PyAny>, depth: usize) -> Result<usize,
             .map_err(|e| MongoError::data(e.to_string()))?;
         let _ = bson::Decimal128::from_str(text)
             .map_err(|e| MongoError::data(format!("invalid Decimal128 value: {e}")))?;
-        return Ok(16);
+        return Ok(Some(16));
     }
 
     let pat_cls = re_pattern_type(py).map_err(|e| MongoError::data(e.to_string()))?;
@@ -666,21 +721,10 @@ pub fn py_bson_value_size(obj: &Bound<'_, PyAny>, depth: usize) -> Result<usize,
         let (pattern, options) = extract_re_pattern_parts(obj)?;
         let pat_len = checked_add_size(pattern.len(), 1)?;
         let opt_len = checked_add_size(options.len(), 1)?;
-        return checked_add_size(pat_len, opt_len);
+        return checked_add_size(pat_len, opt_len).map(Some);
     }
 
-    if is_mapping(obj)? {
-        return py_bson_document_size(obj, depth);
-    }
-
-    let type_name = obj
-        .get_type()
-        .name()
-        .map(|n| n.to_string())
-        .unwrap_or_else(|_| "<unknown>".to_string());
-    Err(MongoError::data(format!(
-        "unsupported BSON value type: {type_name}"
-    )))
+    Ok(None)
 }
 
 /// Encode a Python mapping document to BSON bytes.
@@ -811,6 +855,7 @@ pub fn register_bson_encode(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bson_decode::{DecodeOptions, decode_bson, document_to_py_dict};
     use vertebra_db::py_errors::resolve_db_exceptions;
 
     #[test]
@@ -1067,6 +1112,81 @@ mod tests {
             assert!(err.is_instance(py, types.data.bind(py)));
             let err = bson_size(py, deep.as_any()).expect_err("depth 130 size must fail");
             assert!(err.is_instance(py, types.data.bind(py)));
+        });
+    }
+
+    #[test]
+    fn nesting_limit_applies_to_documents_and_arrays() {
+        Python::attach(|py| {
+            let types = resolve_db_exceptions(py).unwrap();
+            for arrays in [false, true] {
+                let mut child = PyDict::new(py).into_any();
+                for _ in 1..MAX_BSON_NESTING_DEPTH {
+                    child = if arrays {
+                        PyList::new(py, [child]).unwrap().into_any()
+                    } else {
+                        let parent = PyDict::new(py);
+                        parent.set_item("n", child).unwrap();
+                        parent.into_any()
+                    };
+                }
+                let root = PyDict::new(py);
+                root.set_item("n", child).unwrap();
+                let encoded = encode_bson(py, &root).unwrap();
+                let bytes = encoded.as_bytes(py);
+                assert_eq!(bson_size(py, &root).unwrap(), bytes.len());
+                let decoded = decode_bson(py, bytes, false, false, "standard").unwrap();
+                assert!(decoded.bind(py).eq(&root).unwrap());
+
+                let parent = PyDict::new(py);
+                parent.set_item("n", root).unwrap();
+                let err = encode_bson(py, &parent).unwrap_err();
+                assert!(err.is_instance(py, types.data.bind(py)));
+                let err = bson_size(py, &parent).unwrap_err();
+                assert!(err.is_instance(py, types.data.bind(py)));
+            }
+        });
+    }
+
+    #[test]
+    fn javascript_scope_counts_nested_arrays_toward_document_depth() {
+        Python::attach(|py| {
+            let types = resolve_db_exceptions(py).unwrap();
+            for depth in [MAX_BSON_NESTING_DEPTH, MAX_BSON_NESTING_DEPTH + 1] {
+                let nested = (3..depth).fold(bson::Bson::Array(Vec::new()), |array, _| {
+                    bson::Bson::Array(vec![array])
+                });
+                let scope = bson::doc! { "n": nested };
+                let js =
+                    BsonJavaScript::new(py, "f()".into(), Some(scope.to_vec().unwrap())).unwrap();
+                let doc = PyDict::new(py);
+                doc.set_item("js", Py::new(py, js).unwrap()).unwrap();
+                let document = bson::doc! {
+                    "js": bson::Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                        code: "f()".into(), scope,
+                    })
+                };
+                let wire = document.to_vec().unwrap();
+                let encoded = encode_bson(py, &doc);
+                let size = bson_size(py, &doc);
+                let decoded = decode_bson(py, &wire, false, false, "standard");
+                let owned = document_to_py_dict(py, &document, DecodeOptions::default());
+                if depth == MAX_BSON_NESTING_DEPTH {
+                    assert_eq!(encoded.unwrap().as_bytes(py), wire);
+                    assert_eq!(size.unwrap(), wire.len());
+                    assert!(decoded.unwrap().bind(py).eq(&doc).unwrap());
+                    assert!(owned.unwrap().eq(&doc).unwrap());
+                } else {
+                    for err in [
+                        encoded.unwrap_err(),
+                        size.unwrap_err(),
+                        decoded.unwrap_err(),
+                        owned.unwrap_err(),
+                    ] {
+                        assert!(err.is_instance(py, types.data.bind(py)));
+                    }
+                }
+            }
         });
     }
 

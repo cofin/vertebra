@@ -4,7 +4,9 @@ use chrono::{Datelike, Timelike};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
 
-use crate::bson_encode::{MAX_BSON_NESTING_DEPTH, datetime_type, utc_tz, uuid_type};
+use crate::bson_encode::{
+    check_depth, checked_scope, datetime_type, utc_tz, uuid_type, validate_raw_depth,
+};
 use crate::bson_markers::{
     BsonBinary, BsonJavaScript, BsonRegex, BsonSymbol, BsonTimestamp, BsonUndefined, MaxKey, MinKey,
 };
@@ -74,53 +76,13 @@ fn decode_binary_to_py<'py>(
     )
 }
 
-fn validate_raw_document_recursive(
-    raw_doc: &bson::RawDocument,
-    depth: usize,
-) -> Result<(), MongoError> {
-    if depth > MAX_BSON_NESTING_DEPTH {
-        return Err(MongoError::data(format!(
-            "BSON nesting depth exceeds maximum of {MAX_BSON_NESTING_DEPTH}"
-        )));
-    }
-    for entry in raw_doc.iter() {
-        let (_, val) = entry.map_err(MongoError::from)?;
-        match val {
-            bson::RawBsonRef::Document(sub) => validate_raw_document_recursive(sub, depth + 1)?,
-            bson::RawBsonRef::Array(arr) => {
-                if depth + 1 > MAX_BSON_NESTING_DEPTH {
-                    return Err(MongoError::data(format!(
-                        "BSON nesting depth exceeds maximum of {MAX_BSON_NESTING_DEPTH}"
-                    )));
-                }
-                for item in arr {
-                    let elem = item.map_err(MongoError::from)?;
-                    if let bson::RawBsonRef::Document(sub) = elem {
-                        validate_raw_document_recursive(sub, depth + 2)?;
-                    }
-                }
-            }
-            bson::RawBsonRef::JavaScriptCodeWithScope(js) => {
-                validate_raw_document_recursive(js.scope, depth + 1)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 fn raw_bson_ref_to_py_depth<'py>(
     py: Python<'py>,
     value: bson::RawBsonRef<'_>,
     opts: DecodeOptions,
     depth: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if depth > MAX_BSON_NESTING_DEPTH {
-        return Err(MongoError::data(format!(
-            "BSON nesting depth exceeds maximum of {MAX_BSON_NESTING_DEPTH}"
-        ))
-        .to_py_err(py));
-    }
+    check_depth(depth).map_err(|e| e.to_py_err(py))?;
     match value {
         bson::RawBsonRef::Double(v) => Ok(v.into_pyobject(py)?.into_any()),
         bson::RawBsonRef::String(s) => Ok(PyString::new(py, s).into_any()),
@@ -154,7 +116,8 @@ fn raw_bson_ref_to_py_depth<'py>(
         .into_bound(py)
         .into_any()),
         bson::RawBsonRef::JavaScriptCodeWithScope(js) => {
-            validate_raw_document_recursive(js.scope, depth + 1).map_err(|e| e.to_py_err(py))?;
+            validate_raw_depth(bson::RawBsonRef::Document(js.scope), depth + 1)
+                .map_err(|e| e.to_py_err(py))?;
             Ok(Py::new(
                 py,
                 BsonJavaScript::from_parts(js.code.to_string(), Some(js.scope.as_bytes().to_vec())),
@@ -207,12 +170,7 @@ fn raw_document_to_py_dict_depth<'py>(
     opts: DecodeOptions,
     depth: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    if depth > MAX_BSON_NESTING_DEPTH {
-        return Err(MongoError::data(format!(
-            "BSON nesting depth exceeds maximum of {MAX_BSON_NESTING_DEPTH}"
-        ))
-        .to_py_err(py));
-    }
+    check_depth(depth).map_err(|e| e.to_py_err(py))?;
     let dict = PyDict::new(py);
     for entry_res in raw_doc.iter() {
         let (key, val) = entry_res.map_err(|e| MongoError::from(e).to_py_err(py))?;
@@ -248,12 +206,7 @@ fn bson_to_py_depth<'py>(
     opts: DecodeOptions,
     depth: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if depth > MAX_BSON_NESTING_DEPTH {
-        return Err(MongoError::data(format!(
-            "BSON nesting depth exceeds maximum of {MAX_BSON_NESTING_DEPTH}"
-        ))
-        .to_py_err(py));
-    }
+    check_depth(depth).map_err(|e| e.to_py_err(py))?;
     match value {
         bson::Bson::Double(v) => Ok(v.into_pyobject(py)?.into_any()),
         bson::Bson::String(s) => Ok(PyString::new(py, s).into_any()),
@@ -289,6 +242,7 @@ fn bson_to_py_depth<'py>(
                 .scope
                 .to_vec()
                 .map_err(|e| MongoError::from(e).to_py_err(py))?;
+            checked_scope(&scope_bytes, depth + 1).map_err(|e| e.to_py_err(py))?;
             Ok(Py::new(
                 py,
                 BsonJavaScript::from_parts(js.code.clone(), Some(scope_bytes)),
@@ -343,12 +297,7 @@ fn document_to_py_dict_depth<'py>(
     opts: DecodeOptions,
     depth: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    if depth > MAX_BSON_NESTING_DEPTH {
-        return Err(MongoError::data(format!(
-            "BSON nesting depth exceeds maximum of {MAX_BSON_NESTING_DEPTH}"
-        ))
-        .to_py_err(py));
-    }
+    check_depth(depth).map_err(|e| e.to_py_err(py))?;
     let dict = PyDict::new(py);
     for (k, v) in doc {
         let py_val = bson_to_py_depth(py, v, opts, depth + 1)?;
