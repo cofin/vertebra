@@ -6,7 +6,7 @@ title: "Migrate all BatchBridge::init callers to BatchBridge::init(max_workers)"
 description: "Update every production, test, and benchmark caller across vertebra-http and vertebra-py to the one-argument BatchBridge::init(max_workers) signature from ch05:t01 and delete the unused in-process capacity constants."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: characterization
 depends_on:
@@ -38,7 +38,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 512e6f1d
 sources:
   - id: http-main
     resource: "repo:src/rs/vertebra-http/src/main.rs"

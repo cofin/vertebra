@@ -6,7 +6,7 @@ title: "Deduplicate PostgreSQL ADK session and memory CRUD"
 description: "Configure _adk_dialect on _PostgresADKSessionSQLMixin and _PostgresADKMemorySQLMixin and remove duplicated table-drop, session CRUD, and memory delete/scope SQL builders."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 822c3753
 sources:
   - id: pg-adk-session
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/postgres/adk/session.py::_PostgresADKSessionSQLMixin"
@@ -78,3 +78,7 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_postg
 
 - [ ] Both PostgreSQL ADK mixins inherit shared CRUD SQL builders via `ADKSQLDialect(placeholder="dollar", drop_semicolon=True)`.
 - [ ] `ruff`, `mypy`, and `test_postgres.py` pass cleanly.
+
+## Notes & Discoveries
+
+The PostgreSQL engine locks state before merging it. Preserve its transaction and do not substitute a JSONB concatenation expression.

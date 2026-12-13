@@ -6,7 +6,7 @@ title: "Remove dead _vertebra DB codec bindings, update _vertebra.pyi, rebuild, 
 description: "Delete uncalled PyO3 wrappers decode_alloydb_metadata_response and strip_pg_jsonb_header from vertebra-py, remove all 7 dead function declarations from _vertebra.pyi, rebuild vertebra._vertebra, and verify mypy.stubtest."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -51,7 +51,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: d97f15e5
 sources:
   - id: py-db-codecs
     resource: "repo:src/rs/vertebra-py/src/db/codecs.rs::decode_alloydb_metadata_response"

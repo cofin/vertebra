@@ -6,7 +6,7 @@ title: "Fix build/_import_map.py explicit @vertebra/client/* subpath mappings"
 description: "Emit explicit import-map entries for every @vertebra/client subpath derived from package.json exports so @vertebra/client/react maps to /__vertebra/client/react/index.js and relative ../chunk-*.js imports resolve cleanly."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -22,8 +22,8 @@ estimated_loc: 65
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch07
+claimed_at: 2026-12-13T05:43:40Z
 commit: null
 sources:
   - id: import-map

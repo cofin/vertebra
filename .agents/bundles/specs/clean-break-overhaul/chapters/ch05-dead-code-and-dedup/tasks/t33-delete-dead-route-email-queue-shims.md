@@ -6,7 +6,7 @@ title: "Delete Route.with_prefix, framework/email/base.py compat shim, and src/p
 description: "Delete uncalled Route.with_prefix in framework/_router.py (removing - with_prefix from docs/reference/vertebra/application.md), replace the str-returning backward-compat EmailService.send shim in framework/email/base.py with EmailService.send -> EmailReceipt (dropping send_with_receipt), and delete the release_identity alias on MemoryQueueBackend."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -36,7 +36,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 097ea14a
 sources:
   - id: fw-router
     resource: "repo:src/py/vertebra/framework/_router.py::Route"

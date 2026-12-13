@@ -6,7 +6,7 @@ title: "Delete unused DataSlab, TransportArena, and BufferPool from vertebra-cor
 description: "Remove DataSlab, TransportArena, BufferPool, BatchSnapshot::new_pooled, Drop for BatchSnapshot, the pool field of SnapshotBacking::Slab, and TransportError::{ArenaFull, SlabFull} from vertebra-core transport once ch05:t01 leaves them without a caller."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: characterization
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 512e6f1d
 sources:
   - id: core-transport
     resource: "repo:src/rs/vertebra-core/src/transport/mod.rs::BufferPool"

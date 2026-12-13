@@ -6,7 +6,7 @@ title: "Expose public AsyncCacheStore KV seam and capacity == 0 support on cache
 description: "Allow _MemoryState capacity == 0 in cache/_memory.py, add remaining_ttl and ttl_milliseconds in cache/_backends.py, and expose public from_driver, driver, remaining_ttl, get_and_renew, set_if_absent, invalidate_l1, and l1_snapshot APIs on AsyncCacheStore in cache/_async.py without breaking __init__ parity, shm://, or ADR-005 ObjectKVStore."
 worksheet_format: full
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -30,9 +30,9 @@ estimated_loc: 200
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch05
-claimed_at: 2026-12-13T05:21:00Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: d9b992ff
 sources:
   - id: cache-memory
     resource: "repo:src/py/vertebra/cache/_memory.py::_MemoryState"

@@ -6,7 +6,7 @@ title: "Trim duplicate extensions/litestar/queues/ wrappers onto framework/queue
 description: "Delegate duplicated SHM ring wakeup/drain and CAS helpers in extensions/litestar/queues/shm_backend.py onto framework/queues/_shm_ops.py (keeping Litestar-only ctrl:epoch and wait_for_wakeups local) and trim duplicated AsyncQueueStore helpers in extensions/litestar/queues/backend.py onto framework/queues/_sql.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -31,7 +31,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 629a95a7
 sources:
   - id: litestar-shm-queue
     resource: "repo:src/py/vertebra/extensions/litestar/queues/shm_backend.py::_SharedQueueBackendImpl"
@@ -98,3 +98,7 @@ uv run --no-sync pytest src/py/tests/unit/extensions/litestar/test_queues.py src
 - [ ] `extensions/litestar/queues/shm_backend.py` delegates SHM wakeup/drain and CAS loops to `framework/queues/_shm_ops.py`, keeps Litestar-only `ctrl:epoch` and `wait_for_wakeups` local, and keeps `backend` unloaded on import.
 - [ ] `extensions/litestar/queues/backend.py` trims duplicated `AsyncQueueStore` wrappers onto `framework/queues/_sql.py`.
 - [ ] `ruff`, `mypy`, `test_queues.py`, and `test_mcp.py` pass cleanly.
+
+## Notes & Discoveries
+
+Task failures arrive as strings and this adapter has no dead-letter pop operation. Share result decoding and preserve binary data. Release a later attempt when the requested attempt changes during fallback claim.

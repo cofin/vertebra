@@ -6,7 +6,7 @@ title: "Send typed JSON HMR payloads from HmrNotifier and expose CodegenWatcher.
 description: "Make HmrNotifier post typed JSON bodies (types-update, full-reload, css-update, update) with Content-Type: application/json to /__vertebra/hmr/signal, and add a CodegenWatcher.is_running property."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -23,8 +23,8 @@ estimated_loc: 115
 plan_revision: 4
 plan_commit: ea74084
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch07
+claimed_at: 2026-12-13T05:43:40Z
 commit: null
 sources:
   - id: codegen-watch

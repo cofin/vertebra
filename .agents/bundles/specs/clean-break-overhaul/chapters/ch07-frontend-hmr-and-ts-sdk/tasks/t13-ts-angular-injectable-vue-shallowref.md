@@ -6,7 +6,7 @@ title: "Switch Angular ClientService to plain Injectable(...)(ClientService) and
 description: "Replace the @Injectable decorator in src/angular/index.ts with a plain Injectable({ providedIn: 'root' })(ClientService) call removing esbuild's decorator helper chunk, and switch Vue useQuery/useMutation data and error refs to shallowRef."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -25,8 +25,8 @@ estimated_loc: 95
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch07
+claimed_at: 2026-12-13T05:43:40Z
 commit: null
 sources:
   - id: ts-angular

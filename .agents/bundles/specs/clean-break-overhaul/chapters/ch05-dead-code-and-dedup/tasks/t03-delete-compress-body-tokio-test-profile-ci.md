@@ -6,7 +6,7 @@ title: "Delete duplicate compress_response_body, unused tokio-test dev-dep, and 
 description: "Remove the unused standalone response compressor (compress_response_body, CompressionConfig, negotiate_response_codec) from vertebra-http, drop the unused tokio-test dev-dependency, and remove the unused workspace [profile.ci]."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -32,7 +32,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b25f8745
 sources:
   - id: http-compression
     resource: "repo:src/rs/vertebra-http/src/compression.rs::compress_response_body"
@@ -124,3 +124,7 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http --all-targets --
 - [ ] `response_compression_negotiation_and_threshold` exercises `CompressionOffloadConfig::compress_if_eligible`.
 - [ ] `tokio-test` and `[profile.ci]` are absent from the manifests and `src/rs/Cargo.lock`.
 - [ ] `vertebra-http` tests and Clippy pass with `--locked`.
+
+## Notes & Discoveries
+
+Paused-time tests require the Tokio test-util feature. Declare it on Tokio as a dev dependency instead of depending on tokio-test.

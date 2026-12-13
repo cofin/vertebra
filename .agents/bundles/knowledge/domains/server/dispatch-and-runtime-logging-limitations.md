@@ -25,7 +25,7 @@ sources:
   title: Precompiled guard plans and security context resolution
 - id: vtb-responses
   resource: repo:src/py/vertebra/server/_responses.py::_await_async_item
-  title: Async response completion, _guard_native_coro, and before_send predicate
+  title: Async response completion and before_send predicate
 - id: vtb-worker
   resource: repo:src/py/vertebra/server/worker.py::Worker._process_native_batch
   title: Worker native batch loop and exception context wiring
@@ -63,15 +63,14 @@ sources:
 - Guards that declare explicit parameter markers run after request parameter validation, so a request failing both returns 400.
 - The error path still calls `inspect.signature` once per error response inside `_exception_policy._coerce_with_callback`. The success path has none.
 - Routes with exception handlers, `after_exception`, `before_send`, `debug=True`, or a worker `error_handler` never use `drive_native_batch`. They go through `_await_async_item` with the real request [^vtb-responses].
-- The default `drive_native_batch` path wraps each coroutine in `_guard_native_coro` and reads `request.method` and `request.path` per request. This cost is not benchmarked.
+- Native dispatch passes handler coroutines directly to Rust. Static route metadata supplies the method and path on error.
 - Unmatched 404s use app-level exception handlers and hooks only when the caller passes `exception_context` to `dispatch_batch`.
 - WSGI mount errors always use `handle_exception_sync`; async exception handlers there run through `asyncio.run` on the calling thread.
 - `Worker` builds its `ExceptionDispatchContext` only from `Vertebra` instances. A Litestar, FastAPI, or Flask app passed as `app_obj` contributes no handlers or hooks, because its same-named attributes take different arguments.
 - `Worker.run` pre-merges route exception contexts onto each `HandlerSpec.exception_context` via `compile_handler_table(..., exception_context=self._exception_context)` (`contexts_premerged=True`), so `Worker._process_native_batch` reads the merged context directly without per-request cache lookups or `merge_route` calls [^vtb-handler-spec] [^vtb-worker].
 - `Worker._process_native_batch` flushes pending raw items before submitting an error response, so one batch with errors produces several `submit_batch_raw` calls.
 - `before_send` hooks in the `Worker._process_native_batch` sync path skip streaming, tuple, Arrow cursor, and storage results, as in `dispatch_batch`.
-- A `_guard_native_coro` wrapper that is closed before it starts leaves the inner handler coroutine unawaited. `test_worker_native_only_mixed_sync_async_bypasses_partition_batch` emits one `RuntimeWarning` for this; the real `drive_native_batch` always drives the coroutine.
-- The `Worker` exception tests replace `drive_native_batch` and the submit functions with Python doubles. The Rust `drive_native_batch` handling of a `Response` returned by `_guard_native_coro` is not exercised by `test_worker_exceptions.py` [^vtb-dispatch-tests].
+- Guard and exception tests exercise native response submission with `TestResponseSink` [^vtb-dispatch-tests].
 - `Vertebra.register(plugin)` after startup rebinds app guards on every bound route and procedure, but a handler table already built by `compile_handler_table` keeps the guards it read at compile time. Register guard-contributing plugins before the server compiles its handler table, or recompile it [^vtb-handler-spec].
 <!-- truth: end -->
 
@@ -131,7 +130,7 @@ sources:
 [^vtb-dispatch]: `src/py/vertebra/server/_dispatch.py::dispatch_batch` — Native batch dispatch and exception policy routing.
 [^vtb-handler-spec]: `src/py/vertebra/server/_handler_spec.py::compile_handler_table` — Handler spec compilation and pre-merged route exception contexts.
 [^vtb-guards]: `src/py/vertebra/server/_guards.py::_GuardPlan` — Precompiled guard plans and security context resolution.
-[^vtb-responses]: `src/py/vertebra/server/_responses.py::_await_async_item` — Async response completion, `_guard_native_coro`, and `before_send` predicate.
+[^vtb-responses]: `src/py/vertebra/server/_responses.py::_await_async_item` — Async response completion and `before_send` predicate.
 [^vtb-worker]: `src/py/vertebra/server/worker.py::Worker._process_native_batch` — Worker native batch loop and exception context wiring.
 [^vtb-dispatch-tests]: `src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py` — Guard binding and dispatch exception handling tests.
 [^vtb-http-tls]: `src/rs/vertebra-http/src/tls.rs` — RFC 7239 `Forwarded` parsing and `CompiledProxyHeaders.identity_trusted` isolation.

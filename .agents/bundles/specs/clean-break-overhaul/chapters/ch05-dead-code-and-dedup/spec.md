@@ -5,13 +5,13 @@ chapter_id: ch05-dead-code-and-dedup
 title: "Chapter 05: Dead Code Deletion, 17 MiB Slab Removal & Cross-Module Deduplication"
 description: "Delete unused Rust slab BatchWriter allocations (~17 MiB startup RAM), duplicate HTTP compression and test-only twins, 7 dead _vertebra bindings, unused build config, and dead Python helpers/shims while consolidating 6,674 LOC of SQL queues, unifying KV stores on AsyncCacheStore, trimming Litestar queue wrappers, and deduplicating SSRF guards, auth helpers, and SQLSpec ADK CRUD."
 status: stable
-state: active
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch01-wire-routing-discovery
   - ch04-runtime-drivers-ingress-perf
 replan_trigger: null
-current_task: ch05:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -19,7 +19,7 @@ parent_prd: null
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: f05a5da2
 created_at: "2026-12-12T17:32:00Z"
 tags:
   - dead-code
@@ -218,7 +218,7 @@ OKF v0.3 knowledge chapter promotions and public changelog updates are consolida
 
 | Requirement | Deliverable Summary | Implementing Tasks | Primary Verification Strategy | Canonical Test Targets |
 | --- | --- | --- | --- | --- |
-| CH05-R01 | Delete unused `BatchWriter`/`BufferPool`/`TransportArena`/`DataSlab` (~17 MiB startup RAM) and simplify `BatchBridge::init(max_workers)` | `ch05:t01`, `ch05:t02` | `characterization` | `cargo test -p vertebra-core`, `cargo test -p vertebra-http`, `cargo test -p vertebra-py` |
+| CH05-R01 | Delete unused `BatchWriter`/`BufferPool`/`TransportArena`/`DataSlab` (~17 MiB startup RAM) and simplify `BatchBridge::init(max_workers)` | `ch05:t01`, `ch05:t37`, `ch05:t02` | `characterization` | `cargo test -p vertebra-core`, `cargo test -p vertebra-http`, `cargo test -p vertebra-py` |
 | CH05-R02 | Delete `compress_response_body`, `tokio-test`, `[profile.ci]`, and test-only HTTP twins across 7 `vertebra-http` modules while preserving `ch01` TLS/WS wiring | `ch05:t03`, `ch05:t04`, `ch05:t05`, `ch05:t06` | `characterization` | `cargo test -p vertebra-http --features tls,http3,compression` |
 | CH05-R03 | Remove 7 dead `_vertebra` bindings (`submit_results`, `stream_file_chunks`, `decode_alloydb_metadata_response`, `strip_pg_jsonb_header`, `uuid4_hex`, `uuid4_str`, `uuid7_str`) and update `_vertebra.pyi` | `ch05:t07`, `ch05:t08` | `static_validation` | `cargo test -p vertebra-py`, `mypy.stubtest vertebra._vertebra`, `src/py/tests/unit/ffi/test_ffi.py` |
 | CH05-R04 | Consolidate 6,674 LOC of SQL queue stores (`postgres`, `oracle`, `sqlite`, `spanner`) onto `db/driver/_sql_queue.py` | `ch05:t09`, `ch05:t10`, `ch05:t11`, `ch05:t12`, `ch05:t13` | `characterization` | `src/py/tests/unit/db/driver/test_sql_queue_base.py`, `src/py/tests/unit/db/adapters/{postgres,oracle,sqlite,spanner}/test_queue.py` |
@@ -234,40 +234,40 @@ Work on independent Python packages in parallel. Remove the bridge writer (t01),
 
 ### Task Checklist
 
-- [~] `ch05:t01` — Delete unused `BatchWriter` in `vertebra-core` (`tasks/t01-delete-unused-slab-batch-writer.md`)
-- [ ] `ch05:t37` — Remove unused transport allocation types (`tasks/t37-delete-unused-transport-slab-types.md`)
-- [ ] `ch05:t02` — Migrate all `BatchBridge::init` callers to `BatchBridge::init(max_workers)` (`tasks/t02-update-batch-bridge-init-callers.md`)
-- [ ] `ch05:t03` — Delete duplicate `compress_response_body`, unused `tokio-test` dev-dep, and `[profile.ci]` (`tasks/t03-delete-compress-body-tokio-test-profile-ci.md`)
-- [ ] `ch05:t04` — Remove test-only HTTP twins in `profile.rs`, `cors.rs`, and `access_log.rs` (`tasks/t04-remove-http-twins-profile-cors-access-log.md`)
-- [ ] `ch05:t05` — Remove test-only `SseHub::subscribe_response` and `PubSubBroker` subscribe twins (`tasks/t05-remove-http-twins-sse-pubsub.md`)
-- [ ] `ch05:t06` — Remove test-only `Supervisor` and `CorrelationSlab::sweep_for_worker` twins (`tasks/t06-remove-http-twins-supervisor-correlation.md`)
-- [ ] `ch05:t07` — Remove dead `_vertebra` bindings `stream_file_chunks`, `FileRangeError`, and UUID string wrappers (`tasks/t07-remove-dead-pyo3-file-io-and-uuid-bindings.md`)
-- [ ] `ch05:t08` — Remove dead `_vertebra` DB codec bindings, update `_vertebra.pyi`, rebuild, and verify stubtest (`tasks/t08-remove-dead-pyo3-db-codecs-and-sync-stubs.md`)
-- [~] `ch05:t09` — Build shared SQL queue dialect base in `db/driver/_sql_queue.py` (`tasks/t09-build-shared-sql-queue-base.md`)
-- [ ] `ch05:t10` — Migrate `db/adapters/postgres/queue.py` onto `db/driver/_sql_queue.py` (`tasks/t10-migrate-postgres-queue-to-shared-base.md`)
-- [ ] `ch05:t11` — Migrate `db/adapters/oracle/queue.py` onto `db/driver/_sql_queue.py` (`tasks/t11-migrate-oracle-queue-to-shared-base.md`)
-- [ ] `ch05:t12` — Migrate `db/adapters/sqlite/queue.py` onto `db/driver/_sql_queue.py` (`tasks/t12-migrate-sqlite-queue-to-shared-base.md`)
-- [ ] `ch05:t13` — Migrate `db/adapters/spanner/queue.py` onto `db/driver/_sql_queue.py` (`tasks/t13-migrate-spanner-queue-to-shared-base.md`)
-- [~] `ch05:t14` — Expose public `AsyncCacheStore` KV seam and `capacity == 0` support on `cache/{_memory,_backends,_async}.py` (`tasks/t14-cache-kv-backend-seam.md`)
-- [ ] `ch05:t15` — Delegate `framework/stores.py` onto `AsyncCacheStore` (`tasks/t15-unify-framework-stores-on-cache-backends.md`)
-- [ ] `ch05:t16` — Delegate `src/py/vertebra/extensions/litestar/store.py::_AsyncCacheStoreAdapter` onto public `AsyncCacheStore` APIs (`tasks/t16-unify-litestar-store-on-cache-backends.md`)
-- [~] `ch05:t17` — Extract shared SHM ring wakeup and CAS primitives into `framework/queues/_shm_ops.py` (`tasks/t17-extract-framework-queues-shm-ops.md`)
-- [ ] `ch05:t18` — Trim duplicate `extensions/litestar/queues/` wrappers onto `framework/queues/` (`tasks/t18-trim-litestar-queues-onto-framework-queues.md`)
-- [~] `ch05:t19` — Deduplicate SSRF IP guards into `agent/core/_validation.py` across `oauth_proxy.py` and `client.py` (`tasks/t19-dedup-mcp-ssrf-guards-oauth-and-client.md`)
-- [ ] `ch05:t20` — Migrate `agent/mcp/openapi.py` SSRF guard onto `agent/core/_validation.py` (`tasks/t20-dedup-mcp-openapi-ssrf-guard.md`)
-- [~] `ch05:t21` — Deduplicate shared auth timestamp, strict-text, security-epoch, and base64url helpers into `framework/auth/_common.py` (`tasks/t21-dedup-auth-common-helpers.md`)
-- [~] `ch05:t22` — Add `ADKSQLDialect` CRUD SQL builders and default state-delta merges to `sqlspec/_adk/` (`tasks/t22-sqlspec-adk-dialect-crud-base.md`)
-- [ ] `ch05:t23` — Deduplicate PostgreSQL ADK session and memory CRUD (`tasks/t23-dedup-postgres-adk-crud.md`)
-- [ ] `ch05:t24` — Deduplicate SQLite ADK session and memory CRUD (`tasks/t24-dedup-sqlite-adk-crud.md`)
-- [ ] `ch05:t25` — Deduplicate DuckDB ADK session and memory CRUD (`tasks/t25-dedup-duckdb-adk-crud.md`)
-- [ ] `ch05:t26` — Deduplicate MySQL ADK session and memory CRUD (`tasks/t26-dedup-mysql-adk-crud.md`)
-- [ ] `ch05:t27` — Deduplicate MSSQL ADK session and memory CRUD (`tasks/t27-dedup-mssql-adk-crud.md`)
-- [ ] `ch05:t28` — Deduplicate Oracle ADK session and memory CRUD (`tasks/t28-dedup-oracle-adk-crud.md`)
-- [ ] `ch05:t29` — Deduplicate BigQuery ADK session and memory CRUD (`tasks/t29-dedup-bigquery-adk-crud.md`)
-- [ ] `ch05:t30` — Deduplicate Spanner ADK session and memory CRUD (`tasks/t30-dedup-spanner-adk-crud.md`)
-- [~] `ch05:t31` — Delete dead Python server helpers `_guard_native_coro`, `scalar_query_converter`, `parse_lenient_bool_query`, and `_try_submit_native_special_return` (`tasks/t31-delete-dead-python-server-dispatch-helpers.md`)
-- [~] `ch05:t32` — Delete dead Python helpers `_build_mount_adapters`, `ExceptionDispatchContext.with_overrides`, and `Worker.cgroup_quota` (`tasks/t32-delete-dead-python-mount-policy-worker-helpers.md`)
-- [ ] `ch05:t33` — Delete `Route.with_prefix` (updating `docs/reference/vertebra/application.md`), `framework/email/base.py` compat shim, and `src/py/vertebra/framework/queues/memory.py::release_identity` alias (`tasks/t33-delete-dead-route-email-queue-shims.md`)
+- [x] [512e6f1d] `ch05:t01` — Delete unused `BatchWriter` in `vertebra-core` (`tasks/t01-delete-unused-slab-batch-writer.md`)
+- [x] [512e6f1d] `ch05:t37` — Remove unused transport allocation types (`tasks/t37-delete-unused-transport-slab-types.md`)
+- [x] [512e6f1d] `ch05:t02` — Migrate all `BatchBridge::init` callers to `BatchBridge::init(max_workers)` (`tasks/t02-update-batch-bridge-init-callers.md`)
+- [x] [b25f8745] `ch05:t03` — Delete duplicate `compress_response_body`, unused `tokio-test` dev-dep, and `[profile.ci]` (`tasks/t03-delete-compress-body-tokio-test-profile-ci.md`)
+- [x] [b25f8745] `ch05:t04` — Remove test-only HTTP twins in `profile.rs`, `cors.rs`, and `access_log.rs` (`tasks/t04-remove-http-twins-profile-cors-access-log.md`)
+- [x] [b25f8745] `ch05:t05` — Remove test-only `SseHub::subscribe_response` and `PubSubBroker` subscribe twins (`tasks/t05-remove-http-twins-sse-pubsub.md`)
+- [x] [b25f8745] `ch05:t06` — Remove test-only `Supervisor` and `CorrelationSlab::sweep_for_worker` twins (`tasks/t06-remove-http-twins-supervisor-correlation.md`)
+- [x] [d97f15e5] `ch05:t07` — Remove dead `_vertebra` bindings `stream_file_chunks`, `FileRangeError`, and UUID string wrappers (`tasks/t07-remove-dead-pyo3-file-io-and-uuid-bindings.md`)
+- [x] [d97f15e5] `ch05:t08` — Remove dead `_vertebra` DB codec bindings, update `_vertebra.pyi`, rebuild, and verify stubtest (`tasks/t08-remove-dead-pyo3-db-codecs-and-sync-stubs.md`)
+- [x] [f05a5da2] `ch05:t09` — Build shared SQL queue dialect base in `db/driver/_sql_queue.py` (`tasks/t09-build-shared-sql-queue-base.md`)
+- [x] [f05a5da2] `ch05:t10` — Migrate `db/adapters/postgres/queue.py` onto `db/driver/_sql_queue.py` (`tasks/t10-migrate-postgres-queue-to-shared-base.md`)
+- [x] [f05a5da2] `ch05:t11` — Migrate `db/adapters/oracle/queue.py` onto `db/driver/_sql_queue.py` (`tasks/t11-migrate-oracle-queue-to-shared-base.md`)
+- [x] [f05a5da2] `ch05:t12` — Migrate `db/adapters/sqlite/queue.py` onto `db/driver/_sql_queue.py` (`tasks/t12-migrate-sqlite-queue-to-shared-base.md`)
+- [x] [f05a5da2] `ch05:t13` — Migrate `db/adapters/spanner/queue.py` onto `db/driver/_sql_queue.py` (`tasks/t13-migrate-spanner-queue-to-shared-base.md`)
+- [x] [d9b992ff] `ch05:t14` — Expose public `AsyncCacheStore` KV seam and `capacity == 0` support on `cache/{_memory,_backends,_async}.py` (`tasks/t14-cache-kv-backend-seam.md`)
+- [x] [c99a7e6c] `ch05:t15` — Delegate `framework/stores.py` onto `AsyncCacheStore` (`tasks/t15-unify-framework-stores-on-cache-backends.md`)
+- [x] [c99a7e6c] `ch05:t16` — Delegate `src/py/vertebra/extensions/litestar/store.py::_AsyncCacheStoreAdapter` onto public `AsyncCacheStore` APIs (`tasks/t16-unify-litestar-store-on-cache-backends.md`)
+- [x] [629a95a7] `ch05:t17` — Extract shared SHM ring wakeup and CAS primitives into `framework/queues/_shm_ops.py` (`tasks/t17-extract-framework-queues-shm-ops.md`)
+- [x] [629a95a7] `ch05:t18` — Trim duplicate `extensions/litestar/queues/` wrappers onto `framework/queues/` (`tasks/t18-trim-litestar-queues-onto-framework-queues.md`)
+- [x] [8fb8738f] `ch05:t19` — Deduplicate SSRF IP guards into `agent/core/_validation.py` across `oauth_proxy.py` and `client.py` (`tasks/t19-dedup-mcp-ssrf-guards-oauth-and-client.md`)
+- [x] [8fb8738f] `ch05:t20` — Migrate `agent/mcp/openapi.py` SSRF guard onto `agent/core/_validation.py` (`tasks/t20-dedup-mcp-openapi-ssrf-guard.md`)
+- [x] [cf13dfa6] `ch05:t21` — Deduplicate shared auth timestamp, strict-text, security-epoch, and base64url helpers into `framework/auth/_common.py` (`tasks/t21-dedup-auth-common-helpers.md`)
+- [x] [822c3753] `ch05:t22` — Add `ADKSQLDialect` CRUD SQL builders and default state-delta merges to `sqlspec/_adk/` (`tasks/t22-sqlspec-adk-dialect-crud-base.md`)
+- [x] [822c3753] `ch05:t23` — Deduplicate PostgreSQL ADK session and memory CRUD (`tasks/t23-dedup-postgres-adk-crud.md`)
+- [x] [822c3753] `ch05:t24` — Deduplicate SQLite ADK session and memory CRUD (`tasks/t24-dedup-sqlite-adk-crud.md`)
+- [x] [822c3753] `ch05:t25` — Deduplicate DuckDB ADK session and memory CRUD (`tasks/t25-dedup-duckdb-adk-crud.md`)
+- [x] [822c3753] `ch05:t26` — Deduplicate MySQL ADK session and memory CRUD (`tasks/t26-dedup-mysql-adk-crud.md`)
+- [x] [822c3753] `ch05:t27` — Deduplicate MSSQL ADK session and memory CRUD (`tasks/t27-dedup-mssql-adk-crud.md`)
+- [x] [822c3753] `ch05:t28` — Deduplicate Oracle ADK session and memory CRUD (`tasks/t28-dedup-oracle-adk-crud.md`)
+- [x] [822c3753] `ch05:t29` — Deduplicate BigQuery ADK session and memory CRUD (`tasks/t29-dedup-bigquery-adk-crud.md`)
+- [x] [822c3753] `ch05:t30` — Deduplicate Spanner ADK session and memory CRUD (`tasks/t30-dedup-spanner-adk-crud.md`)
+- [x] [d3a43871] `ch05:t31` — Delete dead Python server helpers `_guard_native_coro`, `scalar_query_converter`, `parse_lenient_bool_query`, and `_try_submit_native_special_return` (`tasks/t31-delete-dead-python-server-dispatch-helpers.md`)
+- [x] [d3a43871] `ch05:t32` — Delete dead Python helpers `_build_mount_adapters`, `ExceptionDispatchContext.with_overrides`, and `Worker.cgroup_quota` (`tasks/t32-delete-dead-python-mount-policy-worker-helpers.md`)
+- [x] [097ea14a] `ch05:t33` — Delete `Route.with_prefix` (updating `docs/reference/vertebra/application.md`), `framework/email/base.py` compat shim, and `src/py/vertebra/framework/queues/memory.py::release_identity` alias (`tasks/t33-delete-dead-route-email-queue-shims.md`)
 
 ### Chapter Verification Commands
 
@@ -284,6 +284,6 @@ uv run --no-sync mypy src/py/vertebra/db/ src/py/vertebra/cache/ src/py/vertebra
 uv run --no-sync pytest src/py/tests/unit/ffi/ src/py/tests/unit/db/driver/ src/py/tests/unit/db/adapters/sqlite/test_queue.py src/py/tests/unit/db/adapters/postgres/test_queue.py src/py/tests/unit/db/adapters/oracle/test_queue.py src/py/tests/unit/db/adapters/spanner/test_queue.py src/py/tests/unit/cache/ src/py/tests/unit/framework/test_stores.py src/py/tests/unit/framework/test_kv_stores.py src/py/tests/unit/framework/test_email_providers.py src/py/tests/unit/framework/test_queue_plugin.py src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/unit/framework/test_queue_introspection_events_and_background.py src/py/tests/unit/framework/auth/ src/py/tests/unit/extensions/litestar/test_plugin.py src/py/tests/unit/extensions/litestar/test_queues.py src/py/tests/unit/extensions/litestar/test_mcp.py src/py/tests/unit/agent/mcp/test_oauth_proxy.py src/py/tests/unit/agent/mcp/test_client.py src/py/tests/unit/agent/mcp/test_composition_and_openapi.py src/py/tests/unit/extensions/sqlspec/test_adk.py src/py/tests/unit/extensions/sqlspec/adapters/ src/py/tests/unit/server/ src/py/tests/unit/testing/test_background_response_and_direct_submit.py -q --tb=short
 ```
 
-## 6. Progress
+## 6. Verification
 
-The checklist tracks 34 tasks, including the transport cleanup after the bridge writer is removed.
+The native suites exercise embedded requests, shared memory overflow, HTTP and Python integration. Stub checks cover the removed functions. The SQLSpec suite covers all eight adapters, including engine-specific locking and downgrade boundaries. Cache and queue tests cover namespace isolation, cancellation and worker ownership.

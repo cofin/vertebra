@@ -6,7 +6,7 @@ title: "Migrate agent/mcp/openapi.py SSRF guard onto agent/core/_validation.py"
 description: "Replace duplicated _parse_literal_ip, _is_blocked_ip, and _CGNAT_NETWORK in src/py/vertebra/agent/mcp/openapi.py with the shared SSRF IP guard helpers in agent/core/_validation.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 8fb8738f
 sources:
   - id: mcp-openapi
     resource: "repo:src/py/vertebra/agent/mcp/openapi.py::_is_blocked_ip"

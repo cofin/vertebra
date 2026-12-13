@@ -6,7 +6,7 @@ title: "Ship per-key QueryCache.versionOf(key) and stable React hook identities"
 description: "Add per-key QueryCache.versionOf(key) and onKeyChange(key, listener) so settled or prefix-invalidated queries wake only subscribers for matching keys, and stabilize useQuery and useMutation callback and result identities."
 worksheet_format: full
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -24,8 +24,8 @@ estimated_loc: 165
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch07
+claimed_at: 2026-12-13T05:43:40Z
 commit: null
 sources:
   - id: ts-react-cache

@@ -6,7 +6,7 @@ title: "Delete dead Python server helpers _guard_native_coro, scalar_query_conve
 description: "Delete uncalled _guard_native_coro, scalar_query_converter, parse_lenient_bool_query, and _try_submit_native_special_return after verifying src/rs/vertebra-py/src/asgi/finalize.rs string lookups do not reference them, migrating test_background_response_and_direct_submit.py onto live dispatch seams."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -34,9 +34,9 @@ estimated_loc: 80
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch05
-claimed_at: 2026-12-13T05:21:00Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: d3a43871
 sources:
   - id: py-finalize
     resource: "repo:src/rs/vertebra-py/src/asgi/finalize.rs::try_submit_native_special_checked"
@@ -103,3 +103,7 @@ uv run --no-sync pytest src/py/tests/unit/testing/test_background_response_and_d
 - [ ] `_guard_native_coro`, `scalar_query_converter`, `parse_lenient_bool_query`, and `_try_submit_native_special_return` are deleted from source and `__all__`.
 - [ ] All attributes resolved by `src/rs/vertebra-py/src/asgi/finalize.rs` remain exported and tested.
 - [ ] `ruff`, `mypy`, and all three test suites pass cleanly.
+
+## Notes & Discoveries
+
+Rust imports _DIRECT_SUBMIT_TYPES from _dispatch at runtime. Re-export it explicitly to prevent import cleanup from breaking native response classification.

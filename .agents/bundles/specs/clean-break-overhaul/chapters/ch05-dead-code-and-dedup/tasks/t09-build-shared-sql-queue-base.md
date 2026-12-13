@@ -6,7 +6,7 @@ title: "Build shared SQL queue dialect base in db/driver/_sql_queue.py"
 description: "Create SqlQueueDialect, _BaseSqlQueueStore, BaseSyncSqlQueueStore, and BaseAsyncSqlQueueStore in src/py/vertebra/db/driver/_sql_queue.py to eliminate 6,674 LOC of duplicated SQL queue code across Postgres, Oracle, SQLite, and Spanner."
 worksheet_format: full
 status: stable
-state: in_progress
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,9 +29,9 @@ estimated_loc: 250
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch05
-claimed_at: 2026-12-13T05:21:00Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: f05a5da2
 sources:
   - id: queue-rows
     resource: "repo:src/py/vertebra/db/driver/_queue_rows.py::parse_table_identifier"

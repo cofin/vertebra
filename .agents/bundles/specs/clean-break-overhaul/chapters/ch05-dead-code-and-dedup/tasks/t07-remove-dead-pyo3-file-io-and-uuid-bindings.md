@@ -6,7 +6,7 @@ title: "Remove dead _vertebra bindings stream_file_chunks, FileRangeError, and U
 description: "Delete uncalled PyO3 bindings stream_file_chunks, FileRangeError, uuid4_str, uuid4_hex, and uuid7_str from vertebra-py while preserving read_file_range_sync and vertebra-core::id."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: d97f15e5
 sources:
   - id: py-file-io
     resource: "repo:src/rs/vertebra-py/src/file_io.rs::stream_file_chunks"

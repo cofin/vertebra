@@ -6,7 +6,7 @@ title: "Expand HmrNotifier payloads and wire vtb dev and BuildOrchestrator watch
 description: "Send typed HMR JSON payloads from HmrNotifier, pass hmr_base_url unconditionally from vtb dev, dispatch CSS and full-reload signals from BuildOrchestrator native dev loops, and run CodegenWatcher during dev mode."
 worksheet_format: full
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -32,8 +32,8 @@ estimated_loc: 195
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch07
+claimed_at: 2026-12-13T05:43:40Z
 commit: null
 sources:
   - id: codegen-watch

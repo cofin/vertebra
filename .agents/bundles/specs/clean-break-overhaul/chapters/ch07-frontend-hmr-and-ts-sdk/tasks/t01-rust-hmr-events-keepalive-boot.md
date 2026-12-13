@@ -6,7 +6,7 @@ title: "Parse typed HMR signal payloads in Rust hmr.rs and broadcast structured 
 description: "Parse the JSON body of POST /__vertebra/hmr/signal into a typed HmrEvent (full-reload, css-update, update, types-update), broadcast that event to every /__vertebra/hmr WebSocket client, and reject malformed payloads with 400."
 worksheet_format: full
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -27,8 +27,8 @@ estimated_loc: 290
 plan_revision: 4
 plan_commit: ea74084
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch07
+claimed_at: 2026-12-13T05:43:40Z
 commit: null
 sources:
   - id: http-hmr

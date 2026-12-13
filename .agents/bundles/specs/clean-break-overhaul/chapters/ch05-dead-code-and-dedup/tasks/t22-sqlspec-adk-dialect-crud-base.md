@@ -6,7 +6,7 @@ title: "Add ADKSQLDialect CRUD SQL builders and default state-delta merges to sq
 description: "Introduce ADKSQLDialect and default dialect-parameterized session/memory CRUD SQL builders, drop-table lists, scope predicates, row decoders, and read-modify-upsert state-delta merges in extensions/sqlspec/_adk/{_exec,session,memory}.py."
 worksheet_format: full
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,9 +29,9 @@ estimated_loc: 240
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch05
-claimed_at: 2026-12-13T05:21:00Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 822c3753
 sources:
   - id: adk-exec
     resource: "repo:src/py/vertebra/extensions/sqlspec/_adk/_exec.py::_ADKAdapterHooksMixin"

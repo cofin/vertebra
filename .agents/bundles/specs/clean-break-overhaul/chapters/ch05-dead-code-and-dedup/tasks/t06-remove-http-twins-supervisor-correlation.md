@@ -6,7 +6,7 @@ title: "Remove test-only Supervisor and InFlightRequests::sweep_for_worker twins
 description: "Delete test-only Supervisor::poll_workers, Supervisor::handle_worker_exit, and InFlightRequests::sweep_for_worker, moving unit and integration tests onto poll_workers_with_readers, handle_worker_exit_with_readers, and take_for_worker."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -31,7 +31,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b25f8745
 sources:
   - id: http-supervisor
     resource: "repo:src/rs/vertebra-http/src/workers/supervisor.rs::Supervisor"

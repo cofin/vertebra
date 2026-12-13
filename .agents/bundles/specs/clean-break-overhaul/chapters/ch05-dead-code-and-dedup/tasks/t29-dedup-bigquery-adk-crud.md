@@ -6,7 +6,7 @@ title: "Deduplicate BigQuery ADK session and memory CRUD"
 description: "Configure _adk_dialect on _BigQueryADKSessionMixin and _BigQueryADKMemoryMixin and remove duplicated table-drop, session CRUD, default state-delta merge, and memory delete SQL builders."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 822c3753
 sources:
   - id: bq-adk-session
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/adk/session.py::_BigQueryADKSessionMixin"

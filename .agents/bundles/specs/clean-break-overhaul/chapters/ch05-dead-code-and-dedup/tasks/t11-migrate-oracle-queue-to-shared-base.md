@@ -6,7 +6,7 @@ title: "Migrate db/adapters/oracle/queue.py onto db/driver/_sql_queue.py"
 description: "Refactor SyncOracleQueueStore and AsyncOracleQueueStore onto BaseSyncSqlQueueStore and BaseAsyncSqlQueueStore from db/driver/_sql_queue.py while preserving Oracle DDL error ignoring, extra_columns, cancel_request_column, transactional FOR UPDATE SKIP LOCKED claims, MERGE leases, and TxEventQ wakeups."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: characterization
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f05a5da2
 sources:
   - id: oracle-queue
     resource: "repo:src/py/vertebra/db/adapters/oracle/queue.py::SyncOracleQueueStore"

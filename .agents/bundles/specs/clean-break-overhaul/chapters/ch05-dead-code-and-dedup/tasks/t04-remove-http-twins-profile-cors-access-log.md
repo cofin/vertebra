@@ -6,7 +6,7 @@ title: "Remove test-only HTTP twins in profile.rs, cors.rs, and access_log.rs"
 description: "Delete ProfileEndpoint::try_handle, handle_cpu_profile_sync, the uncompiled CorsOffloadConfig evaluation methods, and uncalled format_utc_clf_timestamp, moving unit and integration tests onto the functions ingress calls."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -32,7 +32,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b25f8745
 sources:
   - id: http-profile
     resource: "repo:src/rs/vertebra-http/src/profile.rs::ProfileEndpoint"

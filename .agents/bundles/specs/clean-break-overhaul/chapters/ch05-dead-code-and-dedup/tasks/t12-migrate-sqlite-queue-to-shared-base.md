@@ -6,7 +6,7 @@ title: "Migrate db/adapters/sqlite/queue.py onto db/driver/_sql_queue.py"
 description: "Refactor SyncSQLiteQueueStore and AsyncSQLiteQueueStore onto BaseSyncSqlQueueStore and BaseAsyncSqlQueueStore from db/driver/_sql_queue.py while preserving BEGIN IMMEDIATE pipelines, WAL DDL, DLQ/events companion tables, and SQLite introspection/cancel APIs."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: characterization
 depends_on:
@@ -31,7 +31,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f05a5da2
 sources:
   - id: sqlite-queue
     resource: "repo:src/py/vertebra/db/adapters/sqlite/queue.py::SyncSQLiteQueueStore"

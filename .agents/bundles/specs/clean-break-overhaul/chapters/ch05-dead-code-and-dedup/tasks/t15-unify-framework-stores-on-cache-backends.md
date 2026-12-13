@@ -6,7 +6,7 @@ title: "Delegate framework/stores.py onto AsyncCacheStore"
 description: "Refactor BaseKeyValueStore in src/py/vertebra/framework/stores.py to delegate L1 LRU caching, monotonic TTL math, RESP3 invalidation, and SCAN/UNLINK cleanup to AsyncCacheStore.from_driver and ttl_milliseconds."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -31,7 +31,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: c99a7e6c
 sources:
   - id: framework-stores
     resource: "repo:src/py/vertebra/framework/stores.py::BaseKeyValueStore"

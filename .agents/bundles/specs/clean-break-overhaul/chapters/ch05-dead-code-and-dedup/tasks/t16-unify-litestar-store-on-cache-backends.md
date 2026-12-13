@@ -6,7 +6,7 @@ title: "Delegate Litestar _AsyncCacheStoreAdapter onto public AsyncCacheStore AP
 description: "Refactor _AsyncCacheStoreAdapter in src/py/vertebra/extensions/litestar/store.py to use public AsyncCacheStore APIs (from_driver, driver, remaining_ttl, get_and_renew, invalidate_l1) and shared ttl_milliseconds, removing all private AsyncCacheStore attribute pokes while preserving url/l1_url/shm:// and ADR-005 _ObjectKVStoreImpl."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: c99a7e6c
 sources:
   - id: litestar-store
     resource: "repo:src/py/vertebra/extensions/litestar/store.py::_AsyncCacheStoreAdapter"

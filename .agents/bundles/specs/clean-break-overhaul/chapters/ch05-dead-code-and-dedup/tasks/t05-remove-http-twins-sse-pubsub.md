@@ -6,7 +6,7 @@ title: "Remove test-only SseHub::subscribe_response and PubSubBroker subscribe t
 description: "Delete SseHub::subscribe_response, PubSubBroker::subscribe_pattern, and PubSubBroker::subscribe_with_replay, moving tests and the sse_hub benchmark onto the try_subscribe_* methods ingress calls while keeping CAP_REJECT_BODY and PubSubBroker::subscribe_raw."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -33,7 +33,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b25f8745
 sources:
   - id: http-sse
     resource: "repo:src/rs/vertebra-http/src/sse.rs::SseHub"

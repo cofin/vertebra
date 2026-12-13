@@ -6,7 +6,7 @@ title: "Delete the unused slab BatchWriter path from BatchBridge and simplify Ba
 description: "Remove WriteRequest, BatchWriter, and the slab, arena, write-lock, buffer-pool, and codec fields from vertebra-core BatchBridge (~17 MiB startup RAM), leaving BatchBridge::init(max_workers) and submit_inprocess_batch as the only request path."
 worksheet_format: full
 status: stable
-state: in_progress
+state: completed
 priority: P0
 verification_strategy: characterization
 depends_on: []
@@ -28,9 +28,9 @@ estimated_loc: 230
 plan_revision: 4
 plan_commit: ea74084
 state_revision: 1
-claimed_by: codex:clean-break-ch05
-claimed_at: 2026-12-13T05:21:00Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 512e6f1d
 sources:
   - id: core-bridge
     resource: "repo:src/rs/vertebra-core/src/bridge.rs::BatchBridge"
