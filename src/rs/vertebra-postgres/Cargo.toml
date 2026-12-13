@@ -16,15 +16,15 @@ default = []
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
-arrow-array = { version = "=60.1.0", default-features = false }
+arrow-array = { version = "=60.2.0", default-features = false }
 arrow-buffer = { version = "=60.2.0", default-features = false }
-arrow-ipc = { version = "=60.1.0", default-features = false }
+arrow-ipc = { version = "=60.2.0", default-features = false }
 arrow-schema = { version = "=60.2.0", default-features = false }
 bytes = { workspace = true }
 fallible-iterator = "=0.2.0"
 half = "=2.7.1"
 jiff = { version = "=0.2.46", default-features = false, features = ["std", "tzdb-bundle-always"] }
-postgres-protocol = "=0.6.12"
+postgres-protocol = "=0.6.13"
 pyo3 = { workspace = true }
 reqwest = { workspace = true }
 rsa = { version = "0.9", features = ["pem", "sha2"] }
@@ -52,7 +52,7 @@ hmac = { workspace = true }
 pyo3 = { workspace = true, features = ["auto-initialize"] }
 rcgen = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-tokio-postgres = "=0.7.18"
+tokio-postgres = "=0.7.19"
 
 [[bench]]
 name = "postgres_native"
