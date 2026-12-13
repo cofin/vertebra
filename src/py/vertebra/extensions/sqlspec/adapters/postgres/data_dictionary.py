@@ -11,7 +11,8 @@ from sqlspec.data_dictionary.dialects.postgres.dictionary import (
 from sqlspec.data_dictionary.dialects.postgres.dictionary import (
     PostgresSyncDataDictionary as _UpstreamPostgresSyncDataDictionary,
 )
-from sqlspec.utils.serializers import from_json
+
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from sqlspec.data_dictionary import IndexMetadata
@@ -67,13 +68,13 @@ class PostgresAsyncDataDictionary(_UpstreamPostgresAsyncDataDictionary):
 
 
 def _decode_index_columns(rows: list[IndexMetadata]) -> list[IndexMetadata]:
-    """Decode JSON-encoded `columns` entries returned as raw strings by native drivers."""
+    """Decode JSON-encoded `columns` entries returned as text or buffers by native drivers."""
     normalized: list[IndexMetadata] = []
     for row in rows:
         raw_cols = row.get("columns")
-        if isinstance(raw_cols, str):
+        if isinstance(raw_cols, (str, bytes, bytearray, memoryview)):
             try:
-                decoded = from_json(raw_cols)
+                decoded = decode_json(raw_cols)
             except (TypeError, ValueError):
                 decoded = raw_cols
             updated: dict[str, Any] = dict(row)

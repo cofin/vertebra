@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.engine.interfaces import BindTyping
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlspec import StatementStack
+from sqlspec.core.cache import get_cache_config
 from sqlspec.core.filters import LimitOffsetFilter, NullFilter
 from sqlspec.core.parameters import ParameterStyle, TypedParameter
 from sqlspec.core.statement import SQL
@@ -29,13 +30,18 @@ from vertebra.db.dbapi import AsyncDBAPIConnection, SyncDBAPIConnection
 from vertebra.db.rls import TenantPredicate
 from vertebra.extensions.sqlalchemy.dialects import AsyncPostgreSQLDialect, SyncPostgreSQLDialect
 from vertebra.extensions.sqlalchemy.types import PgVector
+from vertebra.extensions.sqlspec.adapters.oracle.core import build_oracle_statement_config
 from vertebra.extensions.sqlspec.adapters.postgres import (
     PostgresAsyncConfig,
     PostgresAsyncDriver,
     PostgresSyncConfig,
     PostgresSyncDriver,
 )
-from vertebra.extensions.sqlspec.adapters.postgres.core import compile_postgres_numeric_transport
+from vertebra.extensions.sqlspec.adapters.postgres.core import (
+    build_postgres_statement_config,
+    compile_postgres_numeric_transport,
+)
+from vertebra.utils.serializers import decode_json, encode_json
 
 
 def _seed_cluster() -> FakePostgresCluster:
@@ -44,6 +50,39 @@ def _seed_cluster() -> FakePostgresCluster:
     cluster._conn.execute("CREATE TABLE items (id INTEGER, name TEXT)")
     cluster._conn.execute("INSERT INTO items (id, name) VALUES (7, 'alpha')")
     return cluster
+
+
+@pytest.mark.parametrize("builder", [build_postgres_statement_config, build_oracle_statement_config])
+def test_native_statement_configuration_isolated_across_cache_modes(
+    builder: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reuse bind planning without sharing mutable SQLSpec configuration between drivers."""
+    cache = get_cache_config()
+    for enabled in (True, False, True):
+        monkeypatch.setattr(cache, "compiled_cache_enabled", enabled)
+        config = builder()
+        assert config.enable_caching is enabled
+        assert builder(config) is config
+        parameters = config.parameter_config
+        assert parameters.json_serializer is encode_json
+        assert parameters.json_deserializer is decode_json
+        assert parameters.allow_mixed_parameter_styles
+        assert parameters.type_coercion_map.pop(TypedParameter)(TypedParameter(42, int)) == 42
+        other = builder()
+        assert other is not config
+        assert TypedParameter in other.parameter_config.type_coercion_map
+
+
+def test_postgres_and_oracle_typed_parameters_preserve_native_bind_styles() -> None:
+    """Named and positional binds reach each engine in its native placeholder syntax."""
+    params = {"x": TypedParameter(7, int)}
+    postgres = SQL("SELECT :x AS n", params, statement_config=build_postgres_statement_config())
+    assert postgres.compile() == ("SELECT $1 AS n", (7,))
+    oracle = build_oracle_statement_config()
+    named = SQL("SELECT :x AS n FROM dual", params, statement_config=oracle)
+    assert named.compile() == ("SELECT :x AS n FROM dual", {"x": 7})
+    positional = SQL("SELECT :1 AS n FROM dual", TypedParameter(9, int), statement_config=oracle)
+    assert positional.compile() == ("SELECT :1 AS n FROM dual", [9])
 
 
 def test_postgres_sqlspec_execution_style_is_numeric() -> None:

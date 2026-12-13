@@ -10,7 +10,6 @@ from uuid import uuid4
 from sqlspec.config import EventsConfig
 from sqlspec.extensions.events import BaseEventQueueStore
 from sqlspec.migrations.schema import DropStatement, SchemaTarget
-from sqlspec.utils.serializers import from_json, to_json
 from sqlspec.utils.sync_tools import async_
 
 from vertebra.extensions.sqlspec.adapters.spanner.core import (
@@ -20,6 +19,7 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
     validate_spanner_identifier,
 )
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
     "SpannerEventQueueStore",
@@ -123,7 +123,7 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
         table = validate_spanner_identifier(self.table_name, "queue_table")
         dialect = self._dialect()
         payload_bytes = self._encode_payload_bytes(payload)
-        metadata_json = to_json(dict(metadata)) if metadata is not None else None
+        metadata_json = encode_json(dict(metadata)) if metadata is not None else None
         sql = (
             f"INSERT INTO {table} "
             "(shard_id, event_id, channel, payload_json, metadata_json, status, available_at, created_at, expires_at) "
@@ -172,7 +172,7 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
         table = validate_spanner_identifier(self.table_name, "queue_table")
         dialect = self._dialect()
         payload_bytes = self._encode_payload_bytes(payload)
-        metadata_json = to_json(dict(metadata)) if metadata is not None else None
+        metadata_json = encode_json(dict(metadata)) if metadata is not None else None
         sql = (
             f"INSERT INTO {table} "
             "(shard_id, event_id, channel, payload_json, metadata_json, status, available_at, created_at, expires_at) "
@@ -427,20 +427,23 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
             return bytes(payload)
         if isinstance(payload, str):
             return payload.encode("utf-8")
-        return to_json(payload).encode("utf-8")
+        return encode_json(payload, as_bytes=True)
 
     @staticmethod
     def _decode_payload_value(raw: Any) -> Any:
         if raw is None:
             return {}
-        text = bytes(raw).decode("utf-8") if isinstance(raw, (bytes, bytearray, memoryview)) else str(raw)
-        stripped = text.strip()
-        if not stripped:
-            return {}
+        if not isinstance(raw, (str, bytes, bytearray, memoryview)):
+            return raw
         try:
-            return from_json(stripped)
-        except (ValueError, TypeError):
-            return text
+            return decode_json(raw)
+        except ValueError:
+            if not isinstance(raw, str):
+                try:
+                    raw = str(raw, "utf-8")
+                except UnicodeDecodeError:
+                    return bytes(raw)
+            return raw if raw.strip() else {}
 
     @staticmethod
     def _metadata_expr(dialect: Literal["googlesql", "spangres"]) -> str:

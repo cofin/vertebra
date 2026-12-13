@@ -54,6 +54,17 @@ from vertebra.extensions.sqlspec.adapters.sqlite.core import (
 )
 from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.serializers import decode_json, encode_json
+
+
+def test_sqlite_statement_config_uses_vertebra_json_codecs() -> None:
+    first = sqlite_default_statement_config()
+    second = sqlite_default_statement_config()
+    assert first.parameter_config is not second.parameter_config
+    assert first.parameter_config.json_serializer is encode_json
+    assert first.parameter_config.json_deserializer is decode_json
+    assert sqlite_driver_profile().extras["json_serializer"] is encode_json
+    assert sqlite_driver_profile().extras["json_deserializer"] is decode_json
 
 
 def test_sqlite_core_julian_embeddings_pragmas_and_fts_validation() -> None:

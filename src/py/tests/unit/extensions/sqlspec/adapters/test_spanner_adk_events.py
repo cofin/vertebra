@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 import pytest
 from sqlspec.config import ADKConfig
+from sqlspec.core import ParameterStyle
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import SyncMigrationRunner
 
@@ -38,7 +39,34 @@ from vertebra.extensions.sqlspec.adapters.spanner import (
     SpannerSyncConfig,
 )
 from vertebra.extensions.sqlspec.adapters.spanner import reconcile as spanner_reconcile
+from vertebra.extensions.sqlspec.adapters.spanner.core import default_statement_config
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json, encode_json
+
+
+@pytest.mark.parametrize(
+    ("dialect", "style"),
+    [("googlesql", ParameterStyle.NAMED_AT), ("spangres", ParameterStyle.NUMERIC)],
+)
+def test_spanner_dialect_templates_preserve_style_and_codecs(dialect: str, style: ParameterStyle) -> None:
+    """Dialect-specific configuration is isolated across sessions."""
+    first = default_statement_config(dialect)
+    assert first.parameter_config.default_execution_parameter_style == style
+    first.parameter_config.json_serializer = repr
+    second = default_statement_config(dialect)
+    assert second.parameter_config.json_serializer is encode_json
+    assert second.parameter_config.json_deserializer is decode_json
+
+
+def test_spanner_event_payload_buffers_and_decoded_metadata() -> None:
+    """Spanner may return JSON metadata as a buffer or a decoded mapping."""
+    payload = {"event": "created", "items": [1, 2]}
+    wire = SpannerEventQueueStore._encode_payload_bytes(payload)
+    for raw in (wire, bytearray(wire), memoryview(wire), wire.decode(), payload):
+        assert SpannerEventQueueStore._decode_payload_value(raw) == payload
+    assert SpannerEventQueueStore._decode_payload_value(b"  ") == {}
+    assert SpannerEventQueueStore._decode_payload_value(b"plain text") == "plain text"
+    assert SpannerEventQueueStore._decode_payload_value(b"\xff") == b"\xff"
 
 
 def test_spanner_sync_stores_adk_memory_artifact_kv_and_event_queue() -> None:
@@ -177,10 +205,12 @@ def test_spanner_sync_stores_adk_memory_artifact_kv_and_event_queue() -> None:
     assert "ROW DELETION POLICY" in eq_ddls[0]
     assert "STORING" in eq_ddls[1]
     eq_store.create_tables_sync()
-    pub = eq_store.publish_sync("orders", {"order_id": "o-100"})
+    pub = eq_store.publish_sync("orders", {"order_id": "o-100"}, metadata={"attempt": 2})
     pending = eq_store.consume_sync("orders")
     assert len(pending) == 1
     assert pending[0]["event_id"] == pub["event_id"]
+    assert pending[0]["payload"] == {"order_id": "o-100"}
+    assert pending[0]["metadata"] == {"attempt": 2}
     assert eq_store.ack_sync(pub["event_id"]) is True
     assert eq_store.consume_sync("orders") == []
 

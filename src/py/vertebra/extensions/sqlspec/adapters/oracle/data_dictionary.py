@@ -17,7 +17,8 @@ from sqlspec.data_dictionary.dialects.oracle.dictionary import (
 from sqlspec.data_dictionary.dialects.oracle.dictionary import (
     OracleSyncDataDictionary as _UpstreamOracleSyncDataDictionary,
 )
-from sqlspec.utils.serializers import from_json
+
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from sqlspec.data_dictionary import ColumnMetadata, ForeignKeyMetadata, IndexMetadata, TableMetadata
@@ -156,11 +157,11 @@ def _lowercase_rows(rows: Sequence[Any] | None) -> list[dict[str, Any]]:
 
 
 def _decode_index_rows(rows: Sequence[Any] | None) -> list[dict[str, Any]]:
-    """Normalize Oracle index row keys and decode JSON-encoded `columns` strings."""
+    """Normalize Oracle index row keys and decode JSON-encoded `columns` values."""
     normalized = _lowercase_rows(rows)
     for item in normalized:
         raw_cols = item.get("columns")
-        if isinstance(raw_cols, str):
+        if isinstance(raw_cols, (str, bytes, bytearray, memoryview)):
             with contextlib.suppress(TypeError, ValueError):
-                item["columns"] = from_json(raw_cols)
+                item["columns"] = decode_json(raw_cols)
     return normalized

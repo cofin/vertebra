@@ -6,10 +6,9 @@ import math
 from collections.abc import Mapping
 from typing import Any, Final
 
-from sqlspec.utils.serializers import to_json
-
 from vertebra.extensions.sqlspec._adk import adk_settings
 from vertebra.extensions.sqlspec.adapters.bigquery.core import positive_int_or_none
+from vertebra.utils.serializers import encode_json
 
 __all__ = (
     "BIGQUERY_ADK_EXTENSION_OPTIONS",
@@ -71,10 +70,10 @@ def encode_json_text(value: Any, *, serializer: Any = None) -> str:
         return "{}"
     if isinstance(value, str):
         return value
-    dumper = serializer if callable(serializer) else to_json
+    dumper = serializer if callable(serializer) else encode_json
     encoded = dumper(value)
     if isinstance(encoded, str):
         return encoded
     if isinstance(encoded, (bytes, bytearray, memoryview)):
-        return bytes(encoded).decode("utf-8")
+        return str(encoded, "utf-8")
     return str(encoded)

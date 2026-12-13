@@ -14,10 +14,8 @@ from sqlspec.core import (
     SQL,
     DriverParameterProfile,
     ParameterStyle,
-    ParameterStyleConfig,
     StatementConfig,
     TypedParameter,
-    build_statement_config_from_profile,
 )
 from sqlspec.exceptions import (
     ConnectionTimeoutError,
@@ -32,8 +30,6 @@ from sqlspec.exceptions import (
     SQLParsingError,
     SQLSpecError,
 )
-from sqlspec.utils.serializers import from_json, to_json
-from sqlspec.utils.type_converters import build_uuid_coercions
 
 from vertebra._vertebra import (
     BigQueryError,
@@ -45,9 +41,11 @@ from vertebra._vertebra import (
 )
 from vertebra.db.adapters.bigquery import BigQueryConfig, BigQueryCore, ObjectRef
 from vertebra.db.arrow import ArrowCursor
+from vertebra.extensions.sqlspec._driver import build_cached_statement_config
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import encode_json
 
 __all__ = (
     "BIGQUERY_DEFAULT_SCOPES",
@@ -83,7 +81,10 @@ BIGQUERY_DEFAULT_SCOPES: Final[tuple[str, ...]] = ("https://www.googleapis.com/a
 
 
 def driver_profile() -> DriverParameterProfile:
-    """Return the BigQuery ``@name`` SQLSpec parameter profile."""
+    """Preserve typed GoogleSQL binds until BigQuery encodes their type descriptors.
+
+    SQLSpec unwraps typed values when a coercion map is present.
+    """
     return DriverParameterProfile(
         name="BigQuery",
         default_style=ParameterStyle.NAMED_AT,
@@ -101,7 +102,6 @@ def driver_profile() -> DriverParameterProfile:
         allow_mixed_parameter_styles=True,
         preserve_original_params_for_many=False,
         json_serializer_strategy="driver",
-        custom_type_coercions=build_uuid_coercions(),
         default_dialect="bigquery",
         extras={"preserve_typed_parameters": True},
         strict_named_parameters=False,
@@ -115,32 +115,15 @@ def build_profile() -> DriverParameterProfile:
 
 def build_statement_config(
     *,
-    json_serializer: Callable[[Any], str] = to_json,
-    json_deserializer: Callable[[str], Any] = from_json,
+    json_serializer: Callable[[Any], str] | None = None,
+    json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
-    """Construct a BigQuery ``StatementConfig`` with ``@name`` execution binding."""
-    config = build_statement_config_from_profile(
-        driver_profile(),
+    """Build a ``bigquery`` statement configuration with optional JSON codecs."""
+    return build_cached_statement_config(
+        "bigquery",
+        driver_profile,
         json_serializer=json_serializer,
         json_deserializer=json_deserializer,
-    )
-    return config.replace(
-        dialect="bigquery",
-        parameter_config=ParameterStyleConfig(
-            default_parameter_style=ParameterStyle.NAMED_AT,
-            supported_parameter_styles={
-                ParameterStyle.NAMED_AT,
-                ParameterStyle.QMARK,
-                ParameterStyle.NUMERIC,
-                ParameterStyle.NAMED_COLON,
-            },
-            default_execution_parameter_style=ParameterStyle.NAMED_AT,
-            supported_execution_parameter_styles={ParameterStyle.NAMED_AT},
-            preserve_parameter_format=True,
-            needs_static_script_compilation=False,
-            allow_mixed_parameter_styles=True,
-            strict_named_parameters=False,
-        ),
     )
 
 
@@ -800,7 +783,7 @@ def _encode_single_typed_value(param: TypedParameter) -> dict[str, Any]:
         values = [_encode_single_typed_value(item) if isinstance(item, TypedParameter) else item for item in seq]
         return {"type": bq_type, "values": values}
     if bq_type == "JSON" and not isinstance(raw, str):
-        return {"type": "JSON", "value": to_json(raw)}
+        return {"type": "JSON", "value": encode_json(raw)}
     if isinstance(raw, memoryview):
         return {"type": bq_type, "value": raw.tobytes()}
     return {"type": bq_type, "value": raw}

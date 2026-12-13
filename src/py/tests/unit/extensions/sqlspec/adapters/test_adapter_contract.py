@@ -9,6 +9,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from sqlspec.core import ParameterStyle
 from sqlspec.exceptions import (
     CheckViolationError,
     ConnectionTimeoutError,
@@ -44,6 +45,7 @@ from vertebra._vertebra import (
     SpannerAbortedError,
     SpannerError,
 )
+from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -724,6 +726,36 @@ def _get_case(engine: str) -> AdapterContractCase:
     case = ENGINE_CASES[engine]
     case.ensure_available()
     return case
+
+
+@pytest.mark.parametrize(
+    ("engine", "dialect", "style"),
+    [
+        ("mysql", "mysql", ParameterStyle.QMARK),
+        ("mssql", "tsql", ParameterStyle.QMARK),
+        ("bigquery", "bigquery", ParameterStyle.NAMED_AT),
+    ],
+)
+def test_adapter_statement_config_isolates_codecs(engine: str, dialect: str, style: ParameterStyle) -> None:
+    """A driver can customize its codecs without mutating the next driver's defaults."""
+    core = import_module(f"vertebra.extensions.sqlspec.adapters.{engine}.core")
+    first = core.default_statement_config()
+    assert first.dialect == dialect
+    assert first.parameter_config.default_execution_parameter_style == style
+    assert first.parameter_config.json_serializer is encode_json
+    assert first.parameter_config.json_deserializer is decode_json
+    custom = core.build_statement_config(json_serializer=repr, json_deserializer=str)
+    assert custom.parameter_config.json_serializer is repr
+    assert custom.parameter_config.json_deserializer is str
+    first.parameter_config.type_coercion_map[bytes] = repr
+    first.parameter_config.json_serializer = str
+    second = core.default_statement_config()
+    assert bytes not in second.parameter_config.type_coercion_map
+    assert second.parameter_config.json_serializer is encode_json
+    if engine == "bigquery":
+        assert core.BIGQUERY_STATEMENT_CONFIG.parameter_config.json_serializer is encode_json
+        assert second.parameter_config.allow_mixed_parameter_styles
+        assert not second.parameter_config.strict_named_parameters
 
 
 @pytest.mark.parametrize("engine", ENGINES)
