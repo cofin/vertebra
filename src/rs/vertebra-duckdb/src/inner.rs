@@ -1360,6 +1360,24 @@ mod tests {
     }
 
     #[test]
+    fn escape_literals_only_consume_backslashes_after_an_e_prefix() {
+        for literal in [
+            r"E'it\'s ; :inside'",
+            r"e'it\'s \\'",
+            r"'plain\'",
+            r"name'plain\'",
+        ] {
+            let sql = format!("SELECT {literal}, :v");
+            assert_eq!(normalize_named_sql(&sql), format!("SELECT {literal}, $v"));
+            assert_eq!(cacheable_single_statement(&sql), Some(sql.as_str()));
+            assert_eq!(
+                cacheable_single_statement(&format!("{sql}; DROP TABLE t")),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn test_statement_facts_report_cacheable_and_schema_flags() {
         let pool = make_pool(1);
         assert!(pool.statement_facts("SELECT 1").cacheable);

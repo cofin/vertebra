@@ -57,10 +57,22 @@ fn skip_quoted_or_comment(bytes: &[u8], start: usize) -> Option<usize> {
             }
         }
         quote @ (b'\'' | b'"') => {
+            let escapes = quote == b'\''
+                && match &bytes[..start] {
+                    [b'e' | b'E'] => true,
+                    [.., prev, b'e' | b'E'] => {
+                        prev.is_ascii()
+                            && !prev.is_ascii_alphanumeric()
+                            && !matches!(prev, b'_' | b'$')
+                    }
+                    _ => false,
+                };
             i += 1;
             while i < bytes.len() {
                 i += 1;
-                if bytes[i - 1] == quote {
+                if escapes && bytes[i - 1] == b'\\' {
+                    i += usize::from(i < bytes.len());
+                } else if bytes[i - 1] == quote {
                     if bytes.get(i) != Some(&quote) {
                         break;
                     }
