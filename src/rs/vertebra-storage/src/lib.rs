@@ -793,6 +793,25 @@ impl PySyncObjectStore {
         kms_key_name: Option<String>,
     ) -> PyResult<PyObjectMeta> {
         let payload = extract_buffer_bytes(py, data)?;
+        if self.engine.is_memory()
+            && !if_not_exists
+            && if_match.is_none()
+            && if_none_match.is_none()
+            && content_type.is_none()
+            && attributes.as_ref().is_none_or(HashMap::is_empty)
+            && !checksum
+            && expected_sha256.is_none()
+            && expected_crc32c.is_none()
+            && expected_md5.is_none()
+            && kms_key_name.is_none()
+        {
+            return self
+                .engine
+                .try_put_memory_sync(path, payload)
+                .expect("memory backend always handles a default put")
+                .map(PyObjectMeta::from)
+                .map_err(to_py_err);
+        }
         let opts = PutConditionalOptions {
             if_not_exists,
             if_match,
@@ -805,11 +824,6 @@ impl PySyncObjectStore {
             expected_md5,
             kms_key_name,
         };
-        if opts == PutConditionalOptions::default()
-            && let Some(res) = self.engine.try_put_memory_sync(path, payload.clone())
-        {
-            return Ok(PyObjectMeta::from(res.map_err(to_py_err)?));
-        }
         run_sync(py, self.engine.put_opts(path, payload, opts)).map(PyObjectMeta::from)
     }
 
@@ -935,14 +949,20 @@ impl PySyncObjectStore {
         expected_sha256: Option<String>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         if expected_sha256.is_none()
-            && let Some(res) = self.engine.try_get_memory_sync(path)
+            && let Some(result) = self.engine.try_get_memory_sync(path)
         {
-            return Ok(PyBytes::new(py, &res.map_err(to_py_err)?));
+            return Ok(PyBytes::new(py, &result.map_err(to_py_err)?));
         }
-        let data = run_sync(
-            py,
-            fetch_bytes(&self.engine, path, expected_sha256.as_deref()),
-        )?;
+        let data = py
+            .detach(|| {
+                if expected_sha256.is_none()
+                    && let Some(result) = self.engine.try_get_local_sync(path)
+                {
+                    return result;
+                }
+                block_on_storage(fetch_bytes(&self.engine, path, expected_sha256.as_deref()))
+            })
+            .map_err(to_py_err)?;
         Ok(PyBytes::new(py, &data))
     }
 
@@ -982,7 +1002,15 @@ impl PySyncObjectStore {
         if let Some(res) = self.engine.try_get_range_memory_sync(path, offset, length) {
             return Ok(PyBytes::new(py, &res.map_err(to_py_err)?));
         }
-        let data = run_sync(py, self.engine.get_range(path, offset, length))?;
+        let data = py
+            .detach(|| {
+                self.engine
+                    .try_get_range_local_sync(path, offset, length)
+                    .unwrap_or_else(|| {
+                        block_on_storage(self.engine.get_range(path, offset, length))
+                    })
+            })
+            .map_err(to_py_err)?;
         Ok(PyBytes::new(py, &data))
     }
 

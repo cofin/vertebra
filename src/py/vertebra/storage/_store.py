@@ -129,7 +129,8 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
 
     __slots__ = (
         "_gcp_token_cache",
-        "_local_root",
+        "_local_root_prefix",
+        "_local_root_resolved",
         "_native",
         "_options",
         "_scheme",
@@ -181,7 +182,8 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         self._signer: _ObjectStoreSigner | None = _ObjectStoreSigner(self, signing) if signing is not None else None
         self._gcp_token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = token_cache
         self._backfill_options_from_signing()
-        self._local_root: Path | None = None
+        self._local_root_resolved: str | None = None
+        self._local_root_prefix: str | None = None
         if self._scheme in {"file", "local"}:
             root_path = Path(unquote(parsed.path))
             if create_local_dirs:
@@ -189,7 +191,9 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             elif not root_path.is_dir():
                 msg = f"Local storage root {str(root_path)!r} does not exist and create_dirs is disabled"
                 raise ImproperConfigurationError(msg)
-            self._local_root = root_path
+            root = os.path.realpath(root_path)
+            self._local_root_resolved = root
+            self._local_root_prefix = root if root.endswith(os.sep) else root + os.sep
         self._native: NativeStoreT | None = None
 
     @property
@@ -669,11 +673,12 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         opts.setdefault("scopes", ",".join(GCS_DEFAULT_SCOPES))
         return opts
 
-    def _resolve_local(self, key: str) -> Path:
-        assert self._local_root is not None
-        resolved = (self._local_root / key).resolve()
-        root_resolved = self._local_root.resolve()
-        if root_resolved not in resolved.parents and resolved != root_resolved:
+    def _resolve_local(self, key: str) -> str:
+        """Resolve the current symlink target of a normalized key under the configured root."""
+        root, prefix = self._local_root_resolved, self._local_root_prefix
+        assert root is not None and prefix is not None
+        resolved = os.path.realpath(os.path.join(root, key))
+        if resolved != root and not resolved.startswith(prefix):
             msg = f"Path traversal outside storage root rejected: {key}"
             raise ValueError(msg)
         return resolved
@@ -754,7 +759,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             ValueError: If the key contains a `..` segment or resolves outside the local root.
         """
         key = self._normalize_key(path)
-        if self._local_root is not None:
+        if self._local_root_resolved is not None:
             self._resolve_local(key)
         return key
 

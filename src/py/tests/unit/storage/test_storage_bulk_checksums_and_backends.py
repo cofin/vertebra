@@ -49,8 +49,59 @@ from vertebra.storage._arrow import (
 from vertebra.typing import (
     ImproperConfigurationError,
     IntegrityError,
+    PreconditionError,
     VertebraError,
 )
+
+
+@pytest.mark.anyio
+async def test_local_sync_reads_match_async_range_and_error_semantics(tmp_path: Path) -> None:
+    store = SyncObjectStore(tmp_path.as_uri())
+    store.put("nested/file", b"abcdef")
+    paired = store.to_async()
+    assert store.get("nested/file") == await paired.get("nested/file") == b"abcdef"
+    for offset, length, expected in [(1, 2, b"bc"), (4, 10, b"ef"), (8, 0, b"")]:
+        assert store.get_range("nested/file", offset, length) == expected
+        assert await paired.get_range("nested/file", offset, length) == expected
+    for offset in (6, 7):
+        with pytest.raises(RuntimeError, match="Requested range was invalid"):
+            store.get_range("nested/file", offset, 1)
+        with pytest.raises(RuntimeError, match="Requested range was invalid"):
+            await paired.get_range("nested/file", offset, 1)
+    with pytest.raises(ValueError, match="overflow"):
+        store.get_range("nested/file", 2**64 - 1, 1)
+    for key in ("missing", "nested"):
+        with pytest.raises(FileNotFoundError):
+            store.get(key)
+        with pytest.raises(FileNotFoundError):
+            store.get_range(key, 0, 1)
+        with pytest.raises(FileNotFoundError):
+            await paired.get(key)
+        with pytest.raises(FileNotFoundError):
+            await paired.get_range(key, 0, 1)
+
+
+def test_memory_sync_put_preserves_metadata_and_preconditions() -> None:
+    store = SyncObjectStore("memory://")
+    first = store.put("key", b"data")
+    assert first.etag and first.etag == store.head("key").etag
+    assert (first.path, first.size) == ("key", 4)
+    assert store.get("key") == b"data"
+    with pytest.raises(FileExistsError):
+        store.put("key", b"changed", if_not_exists=True)
+    with pytest.raises(PreconditionError):
+        store.put("key", b"changed", if_match="different")
+    with pytest.raises(PreconditionError):
+        store.put("key", b"changed", if_none_match=first.etag)
+    with pytest.raises(ValueError, match="kms_key_name"):
+        store.put("key", b"changed", kms_key_name="test")
+    assert store.get("key") == b"data"
+    store.put("key", b"text", content_type="text/plain")
+    assert store.head("key").content_type == "text/plain"
+    store.put("key", b"other", attributes={"author": "alice"})
+    assert store.head("key").attributes == {"author": "alice"}
+    store.put("key", b"plain")
+    assert store.head("key").attributes == {}
 
 
 @contextlib.contextmanager

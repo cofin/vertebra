@@ -77,6 +77,38 @@ def test_local_file_store_and_multipart(tmp_path: Path) -> None:
     assert store.get("chunks/combined.bin") == b"chunk-01:chunk-02:chunk-03"
 
 
+def test_local_store_reuses_root_and_checks_each_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "store"
+    store = SyncObjectStore(root.as_uri())
+    original = Path.resolve
+
+    def resolve(path: Path, *, strict: bool = False) -> Path:
+        assert path != root
+        return original(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    store.put("nested/a", b"inside")
+    assert store.get("nested/a") == b"inside"
+    assert store.get_range("nested/a", 1, 3) == b"nsi"
+    with pytest.raises(ValueError, match="Invalid relative parent segment"):
+        store.get("../store-evil/a")
+
+
+def test_local_store_rechecks_symlink_targets(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    outside = tmp_path / "store-evil"
+    store = SyncObjectStore(root.as_uri())
+    store.put("nested/a", b"inside")
+    assert store.get("nested/a") == b"inside"
+    (root / "nested").rename(outside)
+    (root / "nested").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="Path traversal outside storage root rejected: nested/a"):
+        store.get("nested/a")
+    with pytest.raises(ValueError, match="Path traversal outside storage root rejected: nested/b"):
+        store.put("nested/b", b"forbidden")
+    assert not (outside / "b").exists()
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_put_multipart_streams_parts(asynchronous: bool) -> None:
