@@ -297,7 +297,7 @@ impl StaticAssetResponse {
     }
 
     /// Read any file body into memory for callers that need a complete body.
-    async fn into_full(self) -> Option<Response<Full<Bytes>>> {
+    pub(crate) async fn into_full(self) -> Option<Response<Full<Bytes>>> {
         let (parts, body) = self.response.into_parts();
         let bytes = match body {
             AssetBody::Empty => Bytes::new(),

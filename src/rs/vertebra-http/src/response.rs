@@ -113,7 +113,7 @@ async fn handle_with_peer_inner(
     peer_identity: Option<Arc<ClientIdentity>>,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    if state.config.dev_mode && hmr::is_hmr_path(req.uri().path()) {
+    if state.config.dev_mode && state.hmr.handles_path(req.uri().path()) {
         let hmr_resp = hmr::handle(req, state).await;
         let (parts, body) = hmr_resp.into_parts();
         return Ok(Response::from_parts(parts, Either::Left(body)));

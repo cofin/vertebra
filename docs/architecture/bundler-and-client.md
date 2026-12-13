@@ -4,15 +4,15 @@ Vertebra pairs its Python and Rust backend with a built-in frontend bundler (`ve
 
 ## Built-In JavaScript Bundler
 
-`vertebra-bundler` embeds the Oxc parser and transformer alongside the Rolldown module bundler inside the `vertebra._bundler` extension:
+The native bundler uses Oxc to transform each configured JavaScript, TypeScript or JSX entry. Use Vite or the [static SPA exporter](../usage/frontend-and-ssr.md) for a module graph. Code generation produces the route manifest and TypeScript declarations separately.
 
-- **No External Node Build Server**: Compiles TypeScript (`.ts`, `.tsx`), JSX, and CSS entrypoints directly from Python via `vtb js build` or the `Bundler` API.
-- **Asset Manifests & `.d.ts` Generation**: Emits content-hashed asset manifests and isolated TypeScript declaration files.
-- **Hot Module Replacement (HMR)**: In `vtb dev`, the file watcher triggers incremental rebuilds and pushes update frames to browsers over `@vertebra/client/hmr`.
+In `vtb dev`, load `/__vertebra/hmr-boot.js` as a module to connect the browser to `/__vertebra/hmr`. The server sends a ping every 20 seconds. The watcher can refresh a stylesheet, signal new types or reload the page. With code generation enabled, changes to Python sources and stubs regenerate types in a fresh interpreter before the browser gets the update.
+
+`DevMiddleware` adds the script before the closing body tag in uncompressed HTML up to 8 MiB. Larger streams, partial responses and encoded bodies pass through unchanged. Remove any custom connection to the old development socket at `/__vertebra/ws`. Public realtime topics under `/__vertebra/ws/{topic}` are separate.
 
 ## QuickJS Server-Side Rendering Pool
 
-Instead of sending SSR requests over localhost HTTP to a Node.js sidecar, `vertebra-bundler` runs an in-process pool of QuickJS runtimes:
+The `vertebra-bundler` extension runs an in-process pool of QuickJS runtimes.
 
 1. Each QuickJS worker loads the compiled SSR bundle once at startup.
 2. Sync and async SSR clients send the Inertia page payload to a pooled worker in memory while releasing the Python GIL.
