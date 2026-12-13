@@ -225,14 +225,16 @@ impl CompiledProxyHeaders {
         peer: SocketAddr,
         secure: bool,
     ) -> ProxyForwardingOutcome {
-        if !headers.is_empty() && !self.identity_trusted.is_trusted(peer) {
-            remove_proxy_identity_headers(headers);
+        let trusted = self.trusted.is_trusted(peer);
+        if !headers.is_empty() {
+            remove_proxy_headers(
+                headers,
+                !self.identity_trusted.is_trusted(peer),
+                !trusted && self.strip_untrusted,
+            );
         }
 
-        if !self.trusted.is_trusted(peer) {
-            if !headers.is_empty() && self.strip_untrusted {
-                remove_proxy_forwarding_headers(headers);
-            }
+        if !trusted {
             return ProxyForwardingOutcome {
                 effective_peer: peer,
                 effective_secure: secure,
@@ -389,14 +391,29 @@ static PROXY_FORWARDING_HEADERS: [HeaderName; 4] = [
     http::header::FORWARDED,
 ];
 
-fn remove_proxy_identity_headers(headers: &mut HeaderMap) {
-    for name in &PROXY_IDENTITY_HEADERS {
-        headers.remove(name);
+fn remove_proxy_headers(headers: &mut HeaderMap, identity: bool, forwarding: bool) {
+    if !identity && !forwarding {
+        return;
     }
-}
-
-fn remove_proxy_forwarding_headers(headers: &mut HeaderMap) {
-    for name in &PROXY_FORWARDING_HEADERS {
+    let mut mask = 0u16;
+    for name in headers.keys() {
+        if !matches!(name.as_str().as_bytes().first(), Some(b'x' | b's' | b'f')) {
+            continue;
+        }
+        if identity && let Some(i) = PROXY_IDENTITY_HEADERS.iter().position(|key| key == name) {
+            mask |= 1 << i;
+        } else if forwarding
+            && let Some(i) = PROXY_FORWARDING_HEADERS.iter().position(|key| key == name)
+        {
+            mask |= 1 << (PROXY_IDENTITY_HEADERS.len() + i);
+        }
+    }
+    while mask != 0 {
+        let i = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let name = PROXY_IDENTITY_HEADERS
+            .get(i)
+            .unwrap_or_else(|| &PROXY_FORWARDING_HEADERS[i - PROXY_IDENTITY_HEADERS.len()]);
         headers.remove(name);
     }
 }
@@ -553,10 +570,7 @@ pub fn strip_untrusted_proxy_headers(
     if proxy_config.is_trusted(peer) || headers.is_empty() {
         return;
     }
-    remove_proxy_identity_headers(headers);
-    if !proxy_config.trusted_cidrs.is_empty() {
-        remove_proxy_forwarding_headers(headers);
-    }
+    remove_proxy_headers(headers, true, !proxy_config.trusted_cidrs.is_empty());
 }
 
 /// Normalize proxy-injected identity headers (`x-goog-iap-jwt-assertion`,
@@ -580,7 +594,7 @@ pub fn normalize_trusted_proxy_headers(
         .map(|s| s.trim().to_string());
 
     if !proxy_config.is_trusted(peer) {
-        remove_proxy_identity_headers(headers);
+        remove_proxy_headers(headers, true, false);
         return ProxyAuthMetadata {
             bearer_token,
             ..Default::default()
@@ -1261,6 +1275,31 @@ mod tests {
             "x-vertebra-mtls-subject",
         ] {
             assert!(!headers.contains_key(name), "expected {name} removed");
+        }
+    }
+
+    #[test]
+    fn unconfigured_proxy_strips_only_identity_headers() {
+        let mut headers = HeaderMap::new();
+        for name in PROXY_IDENTITY_HEADERS
+            .iter()
+            .chain(&PROXY_FORWARDING_HEADERS)
+        {
+            headers.append(name, http::HeaderValue::from_static("one"));
+            headers.append(name, http::HeaderValue::from_static("two"));
+        }
+        strip_untrusted_proxy_headers(
+            &mut headers,
+            "192.0.2.1:8080".parse().unwrap(),
+            &TrustedProxyConfig {
+                trusted_cidrs: Vec::new(),
+            },
+        );
+        for name in &PROXY_IDENTITY_HEADERS {
+            assert!(!headers.contains_key(name));
+        }
+        for name in &PROXY_FORWARDING_HEADERS {
+            assert_eq!(headers.get_all(name).iter().count(), 2);
         }
     }
 

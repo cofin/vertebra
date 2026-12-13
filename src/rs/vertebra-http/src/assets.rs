@@ -2592,7 +2592,10 @@ mod tests {
             .select_indexed(index, small, false, "", true)
             .expect("base indexed target");
         assert!(matches!(base_target.read_path, Cow::Borrowed(_)));
-        assert_eq!(base_target.read_path.as_ref(), dir.path().join(small));
+        assert_eq!(
+            base_target.read_path.as_ref(),
+            dir.path().canonicalize().unwrap().join(small)
+        );
 
         let sidecar_target = mgr
             .select_indexed(index, small, false, "br, gzip", true)
@@ -2600,7 +2603,10 @@ mod tests {
         assert!(matches!(sidecar_target.read_path, Cow::Borrowed(_)));
         assert_eq!(
             sidecar_target.read_path.as_ref(),
-            dir.path().join(format!("{small}.br"))
+            dir.path()
+                .canonicalize()
+                .unwrap()
+                .join(format!("{small}.br"))
         );
         assert_eq!(sidecar_target.encoding, Some("br"));
 
@@ -2704,7 +2710,7 @@ mod tests {
         );
         match streaming.response.body() {
             AssetBody::File { path, start, len } => {
-                assert_eq!(path, &dir.path().join(large));
+                assert_eq!(path, &dir.path().canonicalize().unwrap().join(large));
                 assert_eq!((*start, *len), (0, large_len as u64));
             }
             _ => panic!("expected streaming AssetBody::File"),

@@ -884,15 +884,23 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match Pin::new(&mut self.inner).poll_write(cx, buf) {
-            Poll::Ready(Ok(n)) => {
-                if n > 0 {
-                    self.activity = true;
-                }
-                Poll::Ready(Ok(n))
-            }
-            other => other,
-        }
+        let written = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.activity |= matches!(written, Poll::Ready(Ok(n)) if n > 0);
+        written
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.activity |= matches!(written, Poll::Ready(Ok(n)) if n > 0);
+        written
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1073,6 +1081,21 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn vectored_writes_record_only_actual_activity() {
+        let (mut peer, stream) = tokio::io::duplex(64);
+        let mut writer = IdleTimeoutStream::new(stream, Duration::ZERO);
+        assert!(writer.is_write_vectored());
+        assert_eq!(writer.write_vectored(&[]).await.unwrap(), 0);
+        assert!(!writer.activity);
+        let buffers = [io::IoSlice::new(b"ab"), io::IoSlice::new(b"cd")];
+        assert_eq!(writer.write_vectored(&buffers).await.unwrap(), 4);
+        assert!(writer.activity);
+        let mut bytes = [0u8; 4];
+        peer.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"abcd");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn idle_timeout_stream_extends_on_activity_and_times_out_when_idle() {
