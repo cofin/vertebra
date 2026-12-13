@@ -500,3 +500,15 @@ def test_pooled_bridge_transport_rejects_follow_redirects_client() -> None:
     redirecting = type("FakeClient", (), {"follow_redirects": True})()
     with pytest.raises(ValueError, match="follow redirects"):
         PooledBridgeTransport(client=cast("Any", redirecting))
+
+
+@pytest.mark.parametrize(
+    "host", ["100.64.0.1", "2130706433", "0x7f000001", "[::ffff:127.0.0.1]", "[2002:0a00:1::]", "[2001:0:7f00:1::]"]
+)
+def test_server_url_rejects_non_public_addresses(host: str) -> None:
+    from vertebra.agent.mcp.client import validate_mcp_server_url
+
+    url = f"https://{host}/mcp"
+    with pytest.raises(ValueError, match="private-address policy"):
+        validate_mcp_server_url(url)
+    assert validate_mcp_server_url(url, allow_private_addresses=True) == url

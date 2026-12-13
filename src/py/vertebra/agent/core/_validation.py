@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
+import socket
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from vertebra.utils.validation import contains_control_or_whitespace
 
@@ -13,17 +15,60 @@ if TYPE_CHECKING:
 
 __all__ = (
     "cors_allow_origin",
+    "is_disallowed_ip",
     "match_allowed_host",
     "origin_allowed",
+    "parse_literal_ip",
     "require_non_negative_finite",
     "require_non_negative_int",
     "require_positive_finite",
     "require_positive_int",
+    "resolve_os_host_ips",
     "validate_allowed_host_patterns",
 )
 
 _FORBIDDEN_HOST_CHARS: frozenset[str] = frozenset({"/", "?", "#", "@", "\\"})
 _MAX_PORT: int = 65535
+
+
+_CGNAT_NETWORK: Final = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool = False) -> bool:
+    """Require a public destination, including both endpoints of a tunnel."""
+    if isinstance(addr, ipaddress.IPv6Address):
+        if (mapped := addr.ipv4_mapped) is not None:
+            return is_disallowed_ip(mapped, allow_loopback=allow_loopback)
+        if (embedded := addr.sixtofour) is not None and is_disallowed_ip(embedded):
+            return True
+        if (endpoints := addr.teredo) is not None and any(is_disallowed_ip(ip) for ip in endpoints):
+            return True
+    elif addr in _CGNAT_NETWORK:
+        return True
+    if addr.is_loopback:
+        return not allow_loopback
+    return not addr.is_global or addr.is_multicast or addr.is_reserved or addr.is_link_local or addr.is_unspecified
+
+
+def parse_literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Recognize scoped IPv6 and numeric IPv4 literals without resolving names."""
+    literal = host.partition("%")[0]
+    try:
+        return ipaddress.ip_address(literal)
+    except ValueError:
+        pass
+    if not literal.startswith(("0x", "0X")) and not literal.isdecimal():
+        return None
+    try:
+        return ipaddress.IPv4Address(int(literal, 16 if literal.startswith(("0x", "0X")) else 10))
+    except ValueError:
+        return None
+
+
+def resolve_os_host_ips(host: str, port: int | None = None) -> tuple[str, ...]:
+    """Resolve stream addresses in system order on a worker thread."""
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return tuple(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
 def require_positive_int(value: Any, name: str) -> int:

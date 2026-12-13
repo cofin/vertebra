@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import codecs
 import contextlib
-import ipaddress
 import logging
 import secrets
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
@@ -18,7 +17,9 @@ import msgspec
 from vertebra import __version__
 from vertebra.agent.core._async import aclose_quietly, maybe_await
 from vertebra.agent.core._validation import (
+    is_disallowed_ip,
     match_allowed_host,
+    parse_literal_ip,
     require_non_negative_int,
     require_positive_finite,
     require_positive_int,
@@ -323,12 +324,8 @@ def validate_mcp_server_url(
         if host in _LOCAL_HOSTNAMES or host.endswith((".localhost", ".local")):
             msg = f"MCP server host {host!r} is blocked by private-address policy"
             raise ValueError(msg)
-        ip_candidate = host.split("%", 1)[0]
-        try:
-            literal_addr = ipaddress.ip_address(ip_candidate)
-        except ValueError:
-            literal_addr = None
-        if literal_addr is not None and _is_blocked_ip(literal_addr):
+        literal_addr = parse_literal_ip(host)
+        if literal_addr is not None and is_disallowed_ip(literal_addr):
             msg = f"MCP server IP {host!r} is blocked by private-address policy"
             raise ValueError(msg)
     return url
@@ -1463,20 +1460,6 @@ class MCPClient:
             )
         msg = f"Unsupported MCPClient target type: {type(target).__name__}"
         raise TypeError(msg)
-
-
-def _is_blocked_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return _is_blocked_ip(addr.ipv4_mapped)
-    return (
-        not addr.is_global
-        or addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_reserved
-        or addr.is_multicast
-        or addr.is_unspecified
-    )
 
 
 def _transport_accepts_http_method(transport: Callable[..., Any] | None) -> bool:

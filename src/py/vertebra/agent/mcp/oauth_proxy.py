@@ -11,7 +11,6 @@ import logging
 import math
 import re
 import secrets
-import socket
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -24,6 +23,7 @@ import msgspec
 
 from vertebra._vertebra import AsyncHttpClient, Request
 from vertebra.agent.core._async import maybe_await
+from vertebra.agent.core._validation import is_disallowed_ip, parse_literal_ip, resolve_os_host_ips
 from vertebra.agent.mcp.auth import MCPAuthError, OAuthServerMetadata
 from vertebra.agent.mcp.models import MCPHttpResponse
 from vertebra.framework._router import Route
@@ -67,7 +67,6 @@ _ERROR_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9_]+$")
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "::1", "localhost"})
 _FORBIDDEN_HOST_SUFFIXES: Final[tuple[str, ...]] = (".localhost", ".local", ".internal")
 _FORBIDDEN_REDIRECT_SCHEMES: Final[frozenset[str]] = frozenset({"javascript", "data", "vbscript", "file", "blob"})
-_CGNAT_NETWORK: Final[ipaddress.IPv4Network] = ipaddress.IPv4Network("100.64.0.0/10")
 _DCR_AUTH_METHODS: Final[frozenset[str]] = frozenset({"none", "client_secret_basic", "client_secret_post"})
 _SUPPORTED_GRANT_TYPES: Final[frozenset[str]] = frozenset({"authorization_code", "refresh_token"})
 _SUPPORTED_RESPONSE_TYPES: Final[frozenset[str]] = frozenset({"code"})
@@ -2228,34 +2227,6 @@ def _validate_endpoint_url(url: str, *, allow_insecure_localhost: bool, label: s
         raise MCPAuthError(f"Invalid OAuth URL for {label}") from None
 
 
-def _is_disallowed_ip(
-    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    *,
-    allow_loopback: bool,
-) -> bool:
-    resolved: ipaddress.IPv4Address | ipaddress.IPv6Address = addr
-    if isinstance(resolved, ipaddress.IPv6Address) and resolved.ipv4_mapped is not None:
-        resolved = resolved.ipv4_mapped
-    if allow_loopback and resolved.is_loopback:
-        return False
-    if isinstance(resolved, ipaddress.IPv4Address) and resolved in _CGNAT_NETWORK:
-        return True
-    return bool(
-        resolved.is_private
-        or resolved.is_loopback
-        or resolved.is_link_local
-        or resolved.is_multicast
-        or resolved.is_reserved
-        or resolved.is_unspecified
-        or not resolved.is_global
-    )
-
-
-def _resolve_os_host_ips(host: str) -> tuple[str, ...]:
-    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    return tuple(dict.fromkeys(str(info[4][0]) for info in infos))
-
-
 async def _assert_safe_remote_url(
     url: str,
     *,
@@ -2272,12 +2243,9 @@ async def _assert_safe_remote_url(
         raise MCPAuthError(f"{label} targets a disallowed localhost address")
     if any(host.endswith(suffix) for suffix in _FORBIDDEN_HOST_SUFFIXES):
         raise MCPAuthError(f"{label} targets a disallowed local or internal host")
-    try:
-        literal_ip = ipaddress.ip_address(host)
-    except ValueError:
-        literal_ip = None
+    literal_ip = parse_literal_ip(host)
     if literal_ip is not None:
-        if _is_disallowed_ip(literal_ip, allow_loopback=allow_insecure_localhost):
+        if is_disallowed_ip(literal_ip, allow_loopback=allow_insecure_localhost):
             raise MCPAuthError(f"{label} targets a disallowed private or non-global IP address")
         return validated
 
@@ -2290,7 +2258,7 @@ async def _assert_safe_remote_url(
         resolved_ips = tuple(raw_ips)
     elif enforce_os_dns:
         try:
-            resolved_ips = await anyio.to_thread.run_sync(_resolve_os_host_ips, host)
+            resolved_ips = await anyio.to_thread.run_sync(resolve_os_host_ips, host)
         except OSError:
             raise MCPAuthError(f"{label} DNS resolution failed") from None
     else:
@@ -2303,7 +2271,7 @@ async def _assert_safe_remote_url(
             parsed_ip = ipaddress.ip_address(raw_ip)
         except ValueError:
             raise MCPAuthError(f"{label} resolved to an invalid IP address") from None
-        if _is_disallowed_ip(parsed_ip, allow_loopback=allow_insecure_localhost):
+        if is_disallowed_ip(parsed_ip, allow_loopback=allow_insecure_localhost):
             raise MCPAuthError(f"{label} resolved to a disallowed private or non-global IP address")
     return validated
 

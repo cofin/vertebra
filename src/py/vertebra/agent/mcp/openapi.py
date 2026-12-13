@@ -11,7 +11,6 @@ from __future__ import annotations
 import inspect
 import ipaddress
 import re
-import socket
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import quote, unquote, urlencode, urlsplit
@@ -20,8 +19,11 @@ import anyio.to_thread
 import msgspec
 
 from vertebra.agent.core._validation import (
+    is_disallowed_ip,
     match_allowed_host,
+    parse_literal_ip,
     require_positive_finite,
+    resolve_os_host_ips,
     validate_allowed_host_patterns,
 )
 from vertebra.agent.core.guards import PermissionDeniedError
@@ -62,7 +64,6 @@ _BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
         "metadata.goog",
     }
 )
-_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
 
 
 class OpenAPISecurityError(PermissionDeniedError, ValueError):
@@ -237,9 +238,9 @@ async def validate_outbound_url(
         msg = f"Outbound host {host!r} is blocked by private-address SSRF policy"
         raise OpenAPISecurityError(msg)
 
-    literal_addr = _parse_literal_ip(host)
+    literal_addr = parse_literal_ip(host)
     if literal_addr is not None:
-        if _is_blocked_ip(literal_addr):
+        if is_disallowed_ip(literal_addr):
             msg = f"Outbound IP address {host!r} is blocked by private-address SSRF policy"
             raise OpenAPISecurityError(msg)
         return scheme, host, port
@@ -255,7 +256,7 @@ async def validate_outbound_url(
         except ValueError as exc:
             msg = f"Outbound host {host!r} resolved to invalid IP address {raw_ip!r}"
             raise OpenAPISecurityError(msg) from exc
-        if _is_blocked_ip(addr):
+        if is_disallowed_ip(addr):
             msg = f"Outbound host {host!r} resolved to blocked private/internal IP {cleaned_ip!r}"
             raise OpenAPISecurityError(msg)
 
@@ -479,48 +480,6 @@ def _format_host_for_authority(host: str) -> str:
     return f"[{host}]" if ":" in host else host
 
 
-def _parse_literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    cleaned = host.split("%", 1)[0]
-    try:
-        return ipaddress.ip_address(cleaned)
-    except ValueError:
-        pass
-    if cleaned.isdigit():
-        val = int(cleaned)
-        if 0 <= val <= 0xFFFFFFFF:
-            return ipaddress.IPv4Address(val)
-    if cleaned.startswith("0x") and len(cleaned) > 2:
-        try:
-            hex_val = int(cleaned, 16)
-        except ValueError:
-            return None
-        if 0 <= hex_val <= 0xFFFFFFFF:
-            return ipaddress.IPv4Address(hex_val)
-    return None
-
-
-def _is_blocked_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(addr, ipaddress.IPv6Address):
-        if addr.ipv4_mapped is not None:
-            return _is_blocked_ip(addr.ipv4_mapped)
-        if addr.sixtofour is not None and _is_blocked_ip(addr.sixtofour):
-            return True
-        if addr.teredo is not None:
-            server_ip, client_ip = addr.teredo
-            if _is_blocked_ip(server_ip) or _is_blocked_ip(client_ip):
-                return True
-    elif addr in _CGNAT_NETWORK:
-        return True
-    return (
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_reserved
-        or addr.is_multicast
-        or addr.is_unspecified
-    )
-
-
 async def _resolve_host_ips(
     host: str,
     port: int,
@@ -540,11 +499,11 @@ async def _resolve_host_ips(
         return [str(item) for item in raw]
 
     try:
-        addr_infos = await anyio.to_thread.run_sync(socket.getaddrinfo, host, port)
+        addresses = await anyio.to_thread.run_sync(resolve_os_host_ips, host, port)
     except OSError as exc:
         msg = f"Outbound host {host!r} could not be resolved"
         raise OpenAPISecurityError(msg) from exc
-    return [str(sockaddr[0]) for _family, _socktype, _proto, _canonname, sockaddr in addr_infos]
+    return list(addresses)
 
 
 def _resolve_local_pointer(root: Mapping[str, Any], pointer: str) -> Any:
