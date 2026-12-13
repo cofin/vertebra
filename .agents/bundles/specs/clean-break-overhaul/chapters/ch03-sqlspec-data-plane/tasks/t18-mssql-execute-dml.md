@@ -6,7 +6,7 @@ title: "Add execute_dml to sync and async MSSQL native drivers"
 description: "Implement execute_dml(sql, params=None) -> tuple[int, int | None] on SyncMSSQLDriver and AsyncMSSQLDriver so MSSQL SQLSpec drivers automatically activate single-call cached statement execution."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -23,11 +23,11 @@ tests:
   - src/py/tests/unit/db/adapters/mssql/test_driver.py
   - src/py/tests/unit/extensions/sqlspec/adapters/test_mssql.py
 estimated_loc: 55
-plan_revision: 3
-plan_commit: ac9f8e6
+plan_revision: 4
+plan_commit: adc70241
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch03
+claimed_at: 2026-12-13T03:30:21Z
 commit: null
 sources:
   - id: mssql-sync

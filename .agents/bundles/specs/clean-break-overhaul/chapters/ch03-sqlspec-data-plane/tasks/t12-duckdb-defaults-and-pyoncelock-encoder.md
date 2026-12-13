@@ -16,7 +16,7 @@ depends_on:
 read_set:
   - "src/rs/vertebra-db/src/duckdb/mod.rs:1-88"
   - "src/rs/vertebra-py/src/db/codecs.rs:340-368"
-  - "src/py/vertebra/_vertebra.pyi:1650-1665"
+  - "src/py/vertebra/_vertebra.pyi:1673-1680"
   - "src/py/vertebra/db/adapters/duckdb/config.py:195-275"
   - "src/rs/vertebra-duckdb/src/values.rs:50-125"
   - "src/py/tests/unit/db/adapters/duckdb/test_config.py:290-355"
@@ -29,8 +29,8 @@ files:
 tests:
   - src/py/tests/unit/db/adapters/duckdb/test_config.py
 estimated_loc: 155
-plan_revision: 3
-plan_commit: ac9f8e6
+plan_revision: 4
+plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -64,7 +64,7 @@ Stop DuckDB from autoloading `parquet` and `httpfs` extensions on default `:memo
 
 In scope:
 - Flipping `parquet_metadata_cache`, `httpfs_connection_caching`, and `enable_http_metadata_cache` defaults from `true` to `false` in `src/rs/vertebra-db/src/duckdb/mod.rs::DuckdbConfig::default()` and updating `DuckdbConfig::bootstrap_statements(&self)` to emit `SET parquet_metadata_cache = true`, `SET http_keep_alive = true`, and `SET enable_http_metadata_cache = true` only when explicitly enabled (never autoloading extensions on default `:memory:`).
-- Flipping `#[pyo3(signature = (..., parquet_metadata_cache=false, httpfs_connection_caching=false, enable_http_metadata_cache=false))]` in `src/rs/vertebra-py/src/db/codecs.rs:347-349` and matching `False` defaults in `src/py/vertebra/_vertebra.pyi:1657-1659`, rebuilding `_vertebra` and verifying `stubtest`.
+- Flipping `#[pyo3(signature = (..., parquet_metadata_cache=false, httpfs_connection_caching=false, enable_http_metadata_cache=false))]` in `src/rs/vertebra-py/src/db/codecs.rs:347-349` and matching `False` defaults in `src/py/vertebra/_vertebra.pyi:1677-1679`, rebuilding `_vertebra` and verifying `stubtest`.
 - Aligning defaults in `src/py/vertebra/db/adapters/duckdb/config.py` (`parquet_metadata_cache: bool = False`, `httpfs_connection_caching: bool = False`, `enable_http_metadata_cache: bool = False`) and deleting the `.replace("SET httpfs_connection_caching = ", "SET http_keep_alive = ")` hack at line 260.
 - Caching `PyOnceLock<Py<PyAny>>` JSON bind encoder in `src/rs/vertebra-duckdb/src/values.rs` (eliminating per-bind `py.import("vertebra.utils.serializers")` and `py.import("json")` calls).
 - Updating `src/py/tests/unit/db/adapters/duckdb/test_config.py` to assert zero extension `SET` statements on default `:memory:` for both `DuckDBConfig().bootstrap_statements()` and `vertebra._vertebra.duckdb_bootstrap_statements()`, plus explicit opt-in emission of `SET http_keep_alive = true` / `SET parquet_metadata_cache = true`.
@@ -77,7 +77,7 @@ Out of scope:
 
 - `src/rs/vertebra-db/src/duckdb/mod.rs:1-88`: `DuckdbConfig::default()`, `DuckdbConfig::bootstrap_statements`, and `test_duckdb_2_0_safe_bootstrap_statements`.
 - `src/rs/vertebra-py/src/db/codecs.rs:340-368`: `duckdb_bootstrap_statements` PyO3 signature defaults (lines 347–349).
-- `src/py/vertebra/_vertebra.pyi:1650-1665`: `duckdb_bootstrap_statements` stub signature defaults (lines 1657–1659).
+- `src/py/vertebra/_vertebra.pyi:1673-1680`: `duckdb_bootstrap_statements` stub signature defaults (lines 1677–1679).
 - `src/py/vertebra/db/adapters/duckdb/config.py:195-275`: `DuckDBConfig` fields and `bootstrap_statements()` string-replace hack at line 260.
 - `src/rs/vertebra-duckdb/src/values.rs:50-125`: `py_to_duck_value` JSON bind path importing `vertebra.utils.serializers` / `json` on every dict/list/tuple.
 - `src/py/tests/unit/db/adapters/duckdb/test_config.py:290-355`: existing assertions on default bootstrap SQL statements.
@@ -100,7 +100,7 @@ Out of scope:
 ### `src/rs/vertebra-py/src/db/codecs.rs` & `src/py/vertebra/_vertebra.pyi`
 
 1. In `src/rs/vertebra-py/src/db/codecs.rs:347-349`: change `#[pyo3(signature = (...))]` defaults on `duckdb_bootstrap_statements` to `parquet_metadata_cache=false`, `httpfs_connection_caching=false`, `enable_http_metadata_cache=false`.
-2. In `src/py/vertebra/_vertebra.pyi:1657-1659`: change `duckdb_bootstrap_statements` defaults to `parquet_metadata_cache: bool = False`, `httpfs_connection_caching: bool = False`, `enable_http_metadata_cache: bool = False`.
+2. In `src/py/vertebra/_vertebra.pyi:1677-1679`: change `duckdb_bootstrap_statements` defaults to `parquet_metadata_cache: bool = False`, `httpfs_connection_caching: bool = False`, `enable_http_metadata_cache: bool = False`.
 
 ### `src/py/vertebra/db/adapters/duckdb/config.py`
 

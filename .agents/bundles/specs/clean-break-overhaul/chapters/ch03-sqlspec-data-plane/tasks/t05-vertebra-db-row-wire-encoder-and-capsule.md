@@ -17,6 +17,7 @@ read_set:
   - "src/rs/vertebra-db/src/lib.rs:1-105"
   - "src/rs/vertebra-db/src/py_async.rs:45-135"
   - "src/rs/vertebra-db/src/py_cursor.rs:350-405"
+  - "src/rs/vertebra-py/src/msgspec_bridge.rs:109-134"
 files:
   - src/rs/vertebra-db/Cargo.toml
   - src/rs/vertebra-db/src/wire_encode.rs
@@ -27,8 +28,8 @@ tests:
   - src/rs/vertebra-db/src/wire_encode.rs
   - src/rs/vertebra-db/src/py_cursor.rs
 estimated_loc: 295
-plan_revision: 3
-plan_commit: ac9f8e6
+plan_revision: 4
+plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -76,6 +77,7 @@ Out of scope:
 - `src/rs/vertebra-db/Cargo.toml:1-121`: crate dependencies and `pyo3` feature flag (`line 83`).
 - `src/rs/vertebra-db/src/lib.rs:1-105`: module tree (`#[cfg(feature = "pyo3")] pub mod py_async;`, `pub mod py_cursor;`) and public re-exports.
 - `src/rs/vertebra-db/src/py_async.rs:45-135`: `ShmCapsule` `#[repr(C)]` layout, atomic drop function, and `PyCapsule_New` helper.
+- `src/rs/vertebra-py/src/msgspec_bridge.rs:109-134` shows how to detect keyword-only fields.
 - `src/rs/vertebra-db/src/py_cursor.rs:350-405`: `rows_to_tuples` pattern and `#[cfg(test)]` harness.
 
 ## Symbol & Signature Contracts
@@ -144,8 +146,8 @@ Key implementation contracts:
 
 ### `src/rs/vertebra-db/src/py_async.rs` (under `#[cfg(feature = "pyo3")]`)
 
-1. Define `pub const RAW_BYTES_CAPSULE_NAME: &CStr = c"vertebra.RawBytesCapsule";`.
-2. Define `#[repr(C)] pub struct RawBytesCapsule` matching `RawBytesCapsuleHeader` in `vertebra-py/src/response.rs` (`ptr`, `len`, `ctx: AtomicPtr<c_void>`, `drop_fn`).
+1. Reuse `RAW_BYTES_CAPSULE_NAME` from `ch03:t03`.
+2. Use the same `RawBytesCapsule` definition from `ch03:t03` for production and destruction.
 3. Provide:
    - `pub fn wrap_vec_as_raw_bytes_capsule<'py>(py: Python<'py>, data: Vec<u8>) -> PyResult<Bound<'py, PyAny>>`: boxes `Vec<u8>`, constructs `RawBytesCapsule` with `drop_fn` that reconstructs and drops `Box<Vec<u8>>`, and installs a `PyCapsule` destructor via `ffi::PyCapsule_New` that atomically swaps `ctx` to null and frees unconsumed buffers.
    - `pub fn vec_to_raw_response<'py>(py: Python<'py>, data: Vec<u8>, format: WireOutputFormat, status: u16) -> PyResult<Bound<'py, PyAny>>`: caches `PyOnceLock<Py<PyAny>>` references to `vertebra._vertebra.RawJsonResponse._from_bytes_capsule` and `RawMsgPackResponse._from_bytes_capsule`, creates the capsule, and calls `_from_bytes_capsule(capsule, status)` zero-copy.
@@ -166,14 +168,15 @@ where
 ```
 Key invariants enforced by `rows_to_structs`:
 1. Inspect `schema_type` ONCE before iterating rows:
-   - Detect `is_msgspec_struct` (via `msgspec.inspect` or verifying `schema_type.getattr("__struct_fields__")` + `schema_type.getattr("__struct_config__")` on a `msgspec.Struct` subclass) and read `kw_only: bool` from `__struct_config__.kw_only`.
+   - Use `msgspec.inspect.is_struct_type` and compare `__match_args__` to `__struct_fields__` as in `msgspec_bridge.rs`. Use the keyword path when positional binding is uncertain or any field is keyword-only.
+   - Reject duplicate column names with `TypeError` before constructing `kwnames`. Vectorcall requires unique argument names.
    - Build `enum StructHydrationPlan { Identity(usize), Permuted(Vec<usize>), Keywords }`:
      - If `!is_msgspec_struct || kw_only || columns.is_empty()` or `columns.len() > struct_fields.len()`: choose `Keywords`.
-     - Map each `col_idx` in `0..columns.len()` to its destination index `dst` in `struct_fields[..columns.len()]` (the **contiguous prefix `0..n`**). Track `perm = vec![usize::MAX; columns.len()]`. If any column is absent from `struct_fields[..columns.len()]` (such as `SELECT c, a` on `Struct(a, b=0, c=0)`) or duplicates an existing `dst` (`perm[dst] != usize::MAX`), choose `Keywords`.
+     - Map each `col_idx` in `0..columns.len()` to its destination index `dst` in `struct_fields[..columns.len()]` (the **contiguous prefix `0..n`**). Track `perm = vec![usize::MAX; columns.len()]`. If any column is absent from `struct_fields[..columns.len()]` (such as `SELECT c, a` on `Struct(a, b=0, c=0)`), choose `Keywords`.
      - If every `dst` satisfies `perm[dst] == dst`: choose `Identity(columns.len())`; otherwise choose `Permuted(perm)` (`perm[dst] = src_col_idx`).
 2. Hydrate every row via `ffi::PyObject_Vectorcall` (stack buffer `[ptr::null_mut(); 33]` for `<= 32` columns, heap `Vec` for `> 32` columns, zero per-row `PyTuple` or `PyDict` allocation):
    - `Identity(n)` / `Permuted(perm)`: populate `args[dst + 1] = cells[src].as_ptr()` and invoke `ffi::PyObject_Vectorcall(schema_type.as_ptr(), args.as_ptr().add(1), n | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET, ptr::null_mut())`.
-   - `Keywords`: build `kwnames: Bound<PyTuple>` ONCE from `columns` before the row loop and invoke `ffi::PyObject_Vectorcall(schema_type.as_ptr(), args.as_ptr().add(1), ffi::PY_VECTORCALL_ARGUMENTS_OFFSET, kwnames.as_ptr())` (so `kw_only=True`, middle-omitted defaults, duplicate columns, unknown columns / `forbid_unknown_fields`, dataclasses, and Pydantic/custom callables all retain exact Python error and keyword semantics).
+   - `Keywords`: build `kwnames: Bound<PyTuple>` ONCE from `columns` before the row loop and invoke `ffi::PyObject_Vectorcall(schema_type.as_ptr(), args.as_ptr().add(1), ffi::PY_VECTORCALL_ARGUMENTS_OFFSET, kwnames.as_ptr())` (so `kw_only=True`, middle-omitted defaults, unknown columns / `forbid_unknown_fields`, dataclasses, and Pydantic/custom callables all retain exact Python error and keyword semantics).
 3. Wrap all `unsafe` `PyObject_Vectorcall` calls with explicit `// SAFETY:` comments documenting pointer lifetimes (`cells` Vec stays alive across the call) and free-threaded safety.
 
 ## Edge Cases & Error Semantics
@@ -186,7 +189,7 @@ Key invariants enforced by `rows_to_structs`:
 - **`rows_to_structs` edge cases**:
   - `SELECT c, a` for `class S(msgspec.Struct): a: int; b: int = 0; c: int = 0` selects `Keywords` so `b` stays `0` and `c` is not misassigned to `b`.
   - `class K(msgspec.Struct, kw_only=True): a: int; b: str` selects `Keywords` and never raises positional `TypeError`.
-  - Duplicate column names (`["a", "a"]`) and unknown columns select `Keywords` so `msgspec` / Python raises standard `TypeError` or honors `forbid_unknown_fields`.
+  - Duplicate names such as `["a", "a"]` raise `TypeError` before invoking the constructor. Unknown names use `Keywords` and retain the constructor's behavior.
   - Wide rows (`> 32` columns) spill cleanly onto a heap `Vec<*mut ffi::PyObject>`.
 
 ## Public-Seam Test Blueprint
@@ -198,7 +201,7 @@ Key invariants enforced by `rows_to_structs`:
   - `test_column_name_escaping_in_cached_prefixes`: verify column names containing `"` and `\` encode into valid JSON and MsgPack keys across multiple rows.
 - Rust unit tests in `src/rs/vertebra-db/src/py_cursor.rs` (under `#[cfg(feature = "pyo3")]`):
   - `test_rows_to_structs_identity_permuted_and_wide`: verify identity order, permuted order (`("b", "a")`), and `> 32` columns hydrate `msgspec.Struct` via `PyObject_Vectorcall`.
-  - `test_rows_to_structs_middle_default_kw_only_duplicate_and_unknown`: verify `("c", "a")` on `Struct(a, b=0, c=0)` leaves `b == 0`, `kw_only=True` succeeds via `Keywords`, and duplicate/unknown columns match `msgspec` error semantics.
+  - `test_rows_to_structs_middle_default_kw_only_duplicate_and_unknown`: verify `("c", "a")` on `Struct(a, b=0, c=0)` leaves `b == 0`, `kw_only=True` succeeds via `Keywords`, and duplicate names fail before any constructor call and unknown names retain keyword semantics.
 
 ## Verification
 

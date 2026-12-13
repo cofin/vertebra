@@ -16,13 +16,13 @@ depends_on:
   - "ch03:t14"
   - "ch03:t15"
 read_set:
-  - "src/py/vertebra/extensions/sqlspec/_driver/base.py:99-230"
-  - "src/py/vertebra/extensions/sqlspec/_driver/base.py:745-878"
-  - "src/py/vertebra/extensions/sqlspec/_driver/base.py:879-1015"
-  - "src/py/vertebra/extensions/sqlspec/_driver/base.py:1255-1356"
-  - "src/py/vertebra/extensions/sqlspec/_driver/config.py:1-120"
+  - "src/py/vertebra/extensions/sqlspec/_driver/base.py:100-231"
+  - "src/py/vertebra/extensions/sqlspec/_driver/base.py:746-881"
+  - "src/py/vertebra/extensions/sqlspec/_driver/base.py:882-1018"
+  - "src/py/vertebra/extensions/sqlspec/_driver/base.py:1258-1359"
+  - "src/py/vertebra/extensions/sqlspec/_driver/config.py:1-121"
   - "src/py/vertebra/extensions/sqlspec/_driver/__init__.py:1-85"
-  - "src/py/tests/unit/extensions/sqlspec/test_driver.py:1-160"
+  - "src/py/tests/unit/extensions/sqlspec/test_driver.py:1-164"
   - "src/py/tests/unit/extensions/sqlspec/test_cache_hit.py:1-140"
 files:
   - src/py/vertebra/extensions/sqlspec/_driver/base.py
@@ -32,8 +32,8 @@ tests:
   - src/py/tests/unit/extensions/sqlspec/test_driver.py
   - src/py/tests/unit/extensions/sqlspec/test_cache_hit.py
 estimated_loc: 270
-plan_revision: 3
-plan_commit: ac9f8e6
+plan_revision: 4
+plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -72,13 +72,13 @@ Out of scope:
 
 ## Bounded Read Manifest
 
-- `src/py/vertebra/extensions/sqlspec/_driver/base.py:99-230`: `BaseSyncDriver.__slots__`, `__init__`, `dispatch_execute`, and `select_to_arrow`.
-- `src/py/vertebra/extensions/sqlspec/_driver/base.py:745-878`: `_single_call_pair`, `_cache_hit_callables`, `_run_cached_statement`, `_storage_pipeline`, and `_hydrate_rows_schema`.
-- `src/py/vertebra/extensions/sqlspec/_driver/base.py:879-1015`: `BaseAsyncDriver.__slots__`, `__init__`, and async execution methods.
-- `src/py/vertebra/extensions/sqlspec/_driver/base.py:1255-1356`: async `_cache_hit_callables`, `_run_cached_statement`, and `_storage_pipeline`.
-- `src/py/vertebra/extensions/sqlspec/_driver/config.py:1-120`: shared adapter config module imports and helpers.
+- `src/py/vertebra/extensions/sqlspec/_driver/base.py:100-231`: `BaseSyncDriver.__slots__`, `__init__`, `dispatch_execute`, and `select_to_arrow`.
+- `src/py/vertebra/extensions/sqlspec/_driver/base.py:746-881`: `_single_call_pair`, `_cache_hit_callables`, `_run_cached_statement`, `_storage_pipeline`, and `_hydrate_rows_schema`.
+- `src/py/vertebra/extensions/sqlspec/_driver/base.py:882-1018`: `BaseAsyncDriver.__slots__`, `__init__`, and async execution methods.
+- `src/py/vertebra/extensions/sqlspec/_driver/base.py:1258-1359`: async `_cache_hit_callables`, `_run_cached_statement`, and `_storage_pipeline`.
+- `src/py/vertebra/extensions/sqlspec/_driver/config.py:1-121`: shared adapter config module imports and helpers.
 - `src/py/vertebra/extensions/sqlspec/_driver/__init__.py:1-85`: public `_driver` re-exports.
-- `src/py/tests/unit/extensions/sqlspec/test_driver.py:1-160`: base driver unit tests.
+- `src/py/tests/unit/extensions/sqlspec/test_driver.py:1-164`: base driver unit tests.
 - `src/py/tests/unit/extensions/sqlspec/test_cache_hit.py:1-140`: cached statement executor unit tests.
 
 ## Symbol & Signature Contracts
@@ -117,7 +117,7 @@ def native_statement_config(
 - `build_cached_statement_config`:
   - Accepts either a `DriverParameterProfile` instance (such as `duckdb.core.driver_profile`) or a zero-arg callable factory (`Callable[[], DriverParameterProfile]`).
   - Uses `encode_json` and `decode_json` from `vertebra.utils.serializers` by default.
-  - When all optional override arguments (`json_serializer`, `json_deserializer`, `custom_type_coercions`, `output_transformer`, `extra_overrides`) are omitted, caches under `_STATEMENT_CONFIG_LOCK` keyed by `(dialect, profile if callable(profile) else id(profile), compiled_cache_enabled)`.
+  - When all optional override arguments (`json_serializer`, `json_deserializer`, `custom_type_coercions`, `output_transformer`, `extra_overrides`) are omitted, caches under `_STATEMENT_CONFIG_LOCK` keyed by `(dialect, profile if callable(profile) else id(profile), compiled_cache_enabled)`. Keep a strong reference to the profile in each identity-keyed entry to prevent ID reuse. Bypass caching when a callable key is unhashable.
 - `native_statement_config`:
   - Replaces the four duplicated `native_statement_config` implementations across `postgres/core.py`, `oracle/core.py`, `sqlite/core.py`, and `spanner/core.py`.
   - Computes `caching = bool(get_cache_config().compiled_cache_enabled) if enable_caching is None else bool(enable_caching)`.
@@ -148,7 +148,6 @@ def native_statement_config(
        /,
        *parameters: StatementParameters | StatementFilter,
        statement_config: StatementConfig | None = None,
-       *,
        return_format: Literal["json_bytes"],
        json_decode_mode: Literal["decode", "raw"] = "decode",
        response_status: int = 200,
@@ -162,7 +161,6 @@ def native_statement_config(
        /,
        *parameters: StatementParameters | StatementFilter,
        statement_config: StatementConfig | None = None,
-       *,
        return_format: Literal["msgpack_bytes"],
        json_decode_mode: Literal["decode", "raw"] = "decode",
        response_status: int = 200,
@@ -177,16 +175,15 @@ def native_statement_config(
        statement_config: StatementConfig | None = None,
        return_format: Literal["json_bytes", "msgpack_bytes"] | None = None,
        json_decode_mode: Literal["decode", "raw"] = "decode",
-       response_status: int = 200,
        **kwargs: Any,
    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse: ...
    ```
    Declare the matching `async def execute` `@overload` trio on `BaseAsyncDriver`.
-   - Naming the HTTP status parameter `response_status: int = 200` (and omitting it from the `return_format: None = None` overload) guarantees that queries binding a named `:status` SQL parameter via `**kwargs` (such as `driver.execute("SELECT * FROM jobs WHERE status = :status", status="PENDING")` or `driver.select(..., status="PENDING")`) pass `status` straight into SQL bind parameters without shadowing or mypy errors.
+   - Keep `response_status` explicit in the two response overloads. In the implementation take `kwargs.pop("response_status", 200)` only when a response format is selected. Plain execution preserves both `:status` and `:response_status` SQL binds.
    - Validate `return_format in (None, "json_bytes", "msgpack_bytes")` and `json_decode_mode in ("decode", "raw")`, raising `ValueError` on unknown values.
    - When `return_format is None` and `json_decode_mode == "decode"`: delegate directly to `super().execute(statement, *parameters, statement_config=statement_config, **kwargs)` with zero overhead on the existing cached-statement path.
    - When `return_format == "json_bytes"` or `"msgpack_bytes"`:
-     - Compile `(sql, params)` once via `self.prepare_statement(...)` / `self._compiled_sql(...)`.
+     - Compile `(sql, params)` once via `self.prepare_statement(...)` / `self._compiled_sql(...)` only on the direct path. Let the fallback compile its own input once.
      - If `self.native_driver` exposes `fetch_json_bytes` / `fetch_msgpack_bytes` (Postgres, SQLite, DuckDB), invoke it directly under `handle_database_exceptions()` with `status=response_status` and return the zero-copy `RawJsonResponse` / `RawMsgPackResponse`.
      - Otherwise execute via `super().execute(...)`, extract rows and columns, encode via `encode_json_bytes` / `encode_msgpack_bytes`, and wrap in `RawJsonResponse(payload, status=response_status)` / `RawMsgPackResponse(payload, status=response_status)` so every SQLSpec dialect supports `return_format`.
    - When `return_format is None` and `json_decode_mode == "raw"`:
@@ -230,7 +227,7 @@ def native_statement_config(
 ## Public-Seam Test Blueprint
 
 - `src/py/tests/unit/extensions/sqlspec/test_driver.py`:
-  - `test_execute_return_format_json_and_msgpack_sqlite_and_duckdb_sync_and_async`: verify `RawJsonResponse` and `RawMsgPackResponse` return exact bytes and `response_status` via direct Rust path and fallback path, and verify named `:status` SQL bind kwargs (`status="PENDING"`) pass through `execute` and `select` without shadowing.
+  - `test_execute_return_format_json_and_msgpack_sqlite_and_duckdb_sync_and_async`: verify `RawJsonResponse` and `RawMsgPackResponse` return exact bytes and `response_status` via direct Rust path and fallback path, and verify named `:status` SQL bind kwargs (`status="PENDING"`) pass through `execute` and `select` without shadowing. Bind `:response_status` on plain `execute` with both a string and `None`.
   - `test_execute_json_decode_mode_raw_and_select_raw_json_value`: verify `msgspec.Raw` cells on `json_decode_mode="raw"`, `select_raw_json_value` returning verbatim `RawJsonResponse`, `NULL` -> `b"null"`, and 0 rows -> `NotFoundError`.
   - `test_select_vectorcall_struct_hydration_sync_and_async`: verify `select`, `select_one`, and `select_one_or_none` hydrate `msgspec.Struct` (including reordered columns, middle-omitted defaults, and `kw_only=True`) via native `fetch_structs` and via `hydrate_rows_vectorcall`/`hydrate_one_vectorcall` fallback, enforcing 0-row / multi-row errors.
   - `test_storage_pipeline_cached_per_registry_thread_safe`: verify repeated `_storage_pipeline()` calls return the exact same object identity across threads while switching registries returns a distinct cached instance.

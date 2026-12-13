@@ -26,8 +26,8 @@ tests:
   - src/py/tests/unit/extensions/sqlspec/adapters/test_oracle.py
   - src/py/tests/unit/extensions/sqlspec/adapters/test_postgres.py
 estimated_loc: 110
-plan_revision: 3
-plan_commit: ac9f8e6
+plan_revision: 4
+plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -82,7 +82,7 @@ Out of scope:
    - Normalize `rowcount` and `lastrowid` identically to `BaseSyncDriver._normalize_rowcount` and `_normalize_last_inserted_id`.
 2. **Oracle `execute` `@overload` parity with `ch03:t16`**:
    - Mirror the three `@overload` signatures from `BaseSyncDriver.execute` / `BaseAsyncDriver.execute` (`return_format: None = None -> SQLResult` omitting `response_status` so `:status` named SQL bind kwargs are never shadowed, `return_format: Literal["json_bytes"], ..., response_status: int = 200 -> RawJsonResponse`, and `return_format: Literal["msgpack_bytes"], ..., response_status: int = 200 -> RawMsgPackResponse`) alongside `suspend_on_success: bool = False`.
-   - When `not suspend_on_success`: forward `return_format`, `json_decode_mode`, and `response_status` cleanly to `super().execute(...)`.
+   - When `not suspend_on_success`, forward `return_format`, `json_decode_mode` and the original `**kwargs` to `super().execute(...)`. Preserve `response_status` as a bind for ordinary SQL and use it as a status only in response mode.
    - When `suspend_on_success=True` and `return_format is not None`: raise `ValueError("return_format cannot be combined with suspend_on_success=True")`.
 3. **Postgres characterization**:
    - Do not add redundant `_cache_hit_owner` / `_cache_hit_callables` overrides on `PostgresSyncDriver` / `PostgresAsyncDriver`; assert via `test_postgres.py` that inherited `BaseSyncDriver._cache_hit_callables` / `BaseAsyncDriver._cache_hit_callables` already bind `execute_with_description` and `execute_dml`.

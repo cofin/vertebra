@@ -6,7 +6,7 @@ title: "Resolve PEP 695 return-type aliases without failing on names that exist 
 description: "Add one unwrap_type_alias helper that returns the alias itself when its value cannot be evaluated, and use it at the three TypeAliasType loops in _handler_spec.py and in OpenAPISpecBuilder, so a handler whose return alias names a TYPE_CHECKING-only symbol compiles and serves."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -33,7 +33,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 5c5899d3
 sources:
   - id: handler-spec
     resource: "repo:src/py/vertebra/server/_handler_spec.py::_attach_route_content_type"

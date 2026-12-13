@@ -6,7 +6,7 @@ title: "Hand ASGI apps the request path as sent"
 description: "Stop slash-normalizing scope[\"path\"] in AsgiScope so ASGI apps served or mounted by Vertebra keep their own trailing-slash rules, strip the root path by segments from the as-sent path for both path and raw_path, and keep Request.path as the normalized form for native handlers."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -22,6 +22,7 @@ files:
   - src/rs/vertebra-py/src/headers.rs
   - src/rs/vertebra-py/src/asgi/scope.rs
 tests:
+  - src/py/tests/unit/testing/test_client.py
   - src/py/tests/unit/server/test_asgi_scope_and_extensions.py
 estimated_loc: 120
 plan_revision: 4
@@ -29,7 +30,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: adc70241
 sources:
   - id: asgi-scope
     resource: "repo:src/rs/vertebra-py/src/asgi/scope.rs::AsgiScope"

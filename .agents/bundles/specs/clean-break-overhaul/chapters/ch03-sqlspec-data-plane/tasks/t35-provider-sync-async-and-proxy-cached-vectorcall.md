@@ -16,7 +16,7 @@ read_set:
   - "src/py/vertebra/extensions/sqlspec/provider/_sync.py:165-275"
   - "src/py/vertebra/extensions/sqlspec/provider/_sync.py:390-448"
   - "src/py/vertebra/extensions/sqlspec/provider/_async.py:165-275"
-  - "src/py/vertebra/extensions/sqlspec/provider/_async.py:390-460"
+  - "src/py/vertebra/extensions/sqlspec/provider/_async.py:390-459"
   - "src/py/vertebra/extensions/sqlspec/proxy.py:140-345"
   - "src/py/vertebra/extensions/sqlspec/proxy.py:855-1065"
   - "src/py/tests/unit/extensions/sqlspec/test_proxy.py:1-160"
@@ -27,8 +27,8 @@ files:
 tests:
   - src/py/tests/unit/extensions/sqlspec/test_proxy.py
 estimated_loc: 230
-plan_revision: 3
-plan_commit: ac9f8e6
+plan_revision: 4
+plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -74,7 +74,7 @@ Out of scope:
 - `src/py/vertebra/extensions/sqlspec/provider/_sync.py:165-275`: `_op_stream_fetch`, `_op_execute`, `_op_select`, `_op_select_one`.
 - `src/py/vertebra/extensions/sqlspec/provider/_sync.py:390-448`: `_read_stream_chunk` row extraction.
 - `src/py/vertebra/extensions/sqlspec/provider/_async.py:165-275`: async RPC operation handlers.
-- `src/py/vertebra/extensions/sqlspec/provider/_async.py:390-460`: async `_read_stream_chunk`.
+- `src/py/vertebra/extensions/sqlspec/provider/_async.py:390-459`: async `_read_stream_chunk`.
 - `src/py/vertebra/extensions/sqlspec/proxy.py:140-345`: `ProxySyncDriver` init, RPC dispatch, and `select*` methods.
 - `src/py/vertebra/extensions/sqlspec/proxy.py:855-1065`: `ProxyAsyncDriver` init, RPC dispatch, and `select*` methods.
 - `src/py/tests/unit/extensions/sqlspec/test_proxy.py:1-160`: proxy driver unit tests.

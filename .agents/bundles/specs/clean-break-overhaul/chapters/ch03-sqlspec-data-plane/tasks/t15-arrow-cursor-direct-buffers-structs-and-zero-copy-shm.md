@@ -16,10 +16,11 @@ depends_on:
 read_set:
   - "src/rs/vertebra-py/src/db/cursor.rs:360-520"
   - "src/rs/vertebra-py/src/db/cursor.rs:620-820"
-  - "src/rs/vertebra-py/src/msgspec_bridge.rs:1015-1135"
+  - "src/rs/vertebra-py/src/msgspec_bridge.rs:1207-1295"
+  - "src/rs/vertebra-py/src/msgspec_bridge.rs:1764-1859"
   - "src/py/vertebra/db/arrow.py:105-260"
   - "src/py/vertebra/db/arrow.py:420-580"
-  - "src/py/vertebra/_vertebra.pyi:160-260"
+  - "src/py/vertebra/_vertebra.pyi:1588-1623"
   - "src/py/tests/unit/db/test_arrow.py:1-160"
 files:
   - src/rs/vertebra-py/src/db/cursor.rs
@@ -28,8 +29,8 @@ files:
 tests:
   - src/py/tests/unit/db/test_arrow.py
 estimated_loc: 250
-plan_revision: 3
-plan_commit: ac9f8e6
+plan_revision: 4
+plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -76,10 +77,10 @@ Out of scope:
 
 - `src/rs/vertebra-py/src/db/cursor.rs:360-520`: `ArrowCursor::write_ipc_to_shm`, `columns`, `buffer_view`, and `resolve_arrow_backing`.
 - `src/rs/vertebra-py/src/db/cursor.rs:620-820`: existing Arrow IPC decoding into Python rows/tuples (`to_pylist`, `to_tuples`).
-- `src/rs/vertebra-py/src/msgspec_bridge.rs:1015-1135`: `hydrate_rows_vectorcall` signature and `ColumnPermutationPlan` execution inside `vertebra-py`.
+- `src/rs/vertebra-py/src/msgspec_bridge.rs:1207-1295` and `:1764-1859` cover `ColumnPermutationPlan` and `hydrate_rows_vectorcall`.
 - `src/py/vertebra/db/arrow.py:105-260`: `ArrowCursor` properties, `_native_ipc_cursor`, `buffer_view()`, `to_pylist()`, `to_tuples()`.
 - `src/py/vertebra/db/arrow.py:420-580`: `_hydrate_rows_with_schema` and row conversion helpers.
-- `src/py/vertebra/_vertebra.pyi:160-260`: `ArrowCursor` stub methods.
+- `src/py/vertebra/_vertebra.pyi:1588-1623`: `ArrowCursor` stub methods.
 - `src/py/tests/unit/db/test_arrow.py:1-160`: existing `ArrowCursor` unit tests.
 
 ## Symbol & Signature Contracts
@@ -105,7 +106,7 @@ Out of scope:
 3. Add three methods on Rust `ArrowCursor`:
    - `#[pyo3(signature = (status=200))] pub fn to_json_buffer(&self, py: Python<'_>, status: u16) -> PyResult<RawJsonResponse>`: validates `100 <= status <= 599` and non-released cursor, decodes IPC batches and runs `encode_rows_to_json` inside `py.detach`, and returns `RawJsonResponse::from_bytes(Bytes::from(buf), status, Vec::new())`.
    - `#[pyo3(signature = (status=200))] pub fn to_msgpack_buffer(&self, py: Python<'_>, status: u16) -> PyResult<RawMsgPackResponse>`: same inside `py.detach` using `encode_rows_to_msgpack`.
-   - `pub fn to_structs<'py>(&self, py: Python<'py>, schema_type: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>>`: decodes IPC batches under `py.detach`, materializes column names (`PyTuple`) and positional Python row tuples, and delegates directly to `crate::msgspec_bridge::hydrate_rows_vectorcall` inside `vertebra-py` so `ColumnPermutationPlan`, `kw_only=True`, contiguous prefix `0..n`, duplicate/unknown columns, and cached Pydantic validators execute through one shared bridge path.
+   - `pub fn to_structs<'py>(&self, py: Python<'py>, schema_type: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>>`: decodes IPC batches under `py.detach`, materializes column names (`PyTuple`) and positional Python row tuples, and rejects duplicate column names before delegating to `crate::msgspec_bridge::hydrate_rows_vectorcall` inside `vertebra-py` so `ColumnPermutationPlan`, `kw_only=True`, contiguous prefix `0..n`, unknown columns, and cached Pydantic validators execute through one shared bridge path.
 
 ### `src/py/vertebra/db/arrow.py` (`ArrowCursor`)
 
@@ -135,7 +136,7 @@ Update `ArrowCursor.write_ipc_to_shm` parameter `payload: Buffer` and declare `t
 - `src/py/tests/unit/db/test_arrow.py`:
   - `test_write_ipc_to_shm_accepts_readonly_and_writable_buffers`: write from `memoryview(sink.getvalue())`, `cursor.buffer_view()`, and mutable `bytearray(ipc_bytes)` verifying exact bytes and row count; verify a strided non-contiguous view raises `BufferError`.
   - `test_arrow_cursor_to_json_and_msgpack_buffers`: round-trip ints, floats, strings, booleans, nulls, binary, dates, and timestamps through `to_json_buffer(status=201)` and `to_msgpack_buffer()`, verifying `RawJsonResponse` / `RawMsgPackResponse` payloads and `memoryview` access.
-  - `test_arrow_cursor_to_structs_reordered_middle_default_kw_only_and_empty`: hydrate `msgspec.Struct` with reordered columns, middle-omitted default (`SELECT c, a` on `Struct(a, b=0, c=0)`), `kw_only=True` struct, and empty cursor.
+  - `test_arrow_cursor_to_structs_reordered_middle_default_kw_only_and_empty`: hydrate `msgspec.Struct` with reordered columns, middle-omitted default (`SELECT c, a` on `Struct(a, b=0, c=0)`), `kw_only=True` struct, and empty cursor. Check that duplicate column names raise `TypeError` before calling a constructor.
   - `test_arrow_cursor_released_raises_on_new_methods`: verify `ValueError` after `cursor.release()`.
 
 ## Verification

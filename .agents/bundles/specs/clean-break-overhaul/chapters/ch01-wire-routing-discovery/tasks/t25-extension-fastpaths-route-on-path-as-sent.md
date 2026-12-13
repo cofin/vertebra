@@ -6,7 +6,7 @@ title: "Route Django and WSGI fastpaths on the path as sent"
 description: "Match the shared WSGI fastpath dispatcher and DjangoPlugin.handle_request against Request.raw_path so URL patterns that end in a slash resolve again, and align the Django and A2A tests with the normalized Request.path that handlers observe."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: adc70241
 sources:
   - id: wsgi-fastpath
     resource: "repo:src/py/vertebra/extensions/_web/wsgi_fastpath.py"

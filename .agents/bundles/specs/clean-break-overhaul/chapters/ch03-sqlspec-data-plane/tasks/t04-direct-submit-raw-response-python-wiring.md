@@ -16,14 +16,15 @@ depends_on:
   - "ch03:t18"
   - "ch03:t36"
 read_set:
-  - "src/py/vertebra/_vertebra.pyi:1-130"
-  - "src/py/vertebra/server/_responses.py:70-120"
-  - "src/py/vertebra/server/_responses.py:440-505"
-  - "src/py/vertebra/server/_responses.py:888-1070"
-  - "src/py/vertebra/server/_responses.py:1365-1535"
-  - "src/py/vertebra/server/_fastpath_core.py:105-160"
-  - "src/py/tests/unit/server/test_zero_copy_buffer.py:1-140"
-  - "src/py/tests/unit/server/test_dispatch.py:1-140"
+  - "src/py/vertebra/_vertebra.pyi:1-136"
+  - "src/py/vertebra/_vertebra.pyi:375-420"
+  - "src/py/vertebra/server/_responses.py:76-150"
+  - "src/py/vertebra/server/_responses.py:476-547"
+  - "src/py/vertebra/server/_responses.py:930-1118"
+  - "src/py/vertebra/server/_responses.py:1413-1583"
+  - "src/py/vertebra/server/_fastpath_core.py:106-161"
+  - "src/py/tests/unit/server/test_zero_copy_buffer.py:1-152"
+  - "src/py/tests/unit/server/test_dispatch.py:1-148"
 files:
   - src/py/vertebra/_vertebra.pyi
   - src/py/vertebra/server/_responses.py
@@ -32,8 +33,8 @@ tests:
   - src/py/tests/unit/server/test_zero_copy_buffer.py
   - src/py/tests/unit/server/test_dispatch.py
 estimated_loc: 120
-plan_revision: 3
-plan_commit: ac9f8e6
+plan_revision: 4
+plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -73,14 +74,14 @@ Out of scope:
 
 ## Bounded Read Manifest
 
-- `src/py/vertebra/_vertebra.pyi:1-130`: `Response` stub declaration and `Buffer`/typing imports.
-- `src/py/vertebra/server/_responses.py:70-120`: `_DIRECT_SUBMIT_TYPES`, `_MSGPACK_MEDIA_TYPE`, and imports from `vertebra._vertebra`.
-- `src/py/vertebra/server/_responses.py:440-505`: `_coerce_response` (line 482 `Response.from_buffer` zero-copy branch) and `_direct_submit_status`.
-- `src/py/vertebra/server/_responses.py:888-1070`: `_submit_coerced`, `_await_async_item`, and `_is_potential_special_return`.
-- `src/py/vertebra/server/_responses.py:1365-1535`: `_submit_fastpath_tuple` and `_dispatch_special_return`.
-- `src/py/vertebra/server/_fastpath_core.py:105-160`: `serialize_fastpath_special_result`.
-- `src/py/tests/unit/server/test_zero_copy_buffer.py:1-140`: PEP 3118 zero-copy response buffer tests.
-- `src/py/tests/unit/server/test_dispatch.py:1-140`: route dispatch and direct-submit tests.
+- `src/py/vertebra/_vertebra.pyi:1-136` and `:375-420` cover module exports, typing imports and the `Response` stub.
+- `src/py/vertebra/server/_responses.py:76-150`: `_DIRECT_SUBMIT_TYPES`, `_MSGPACK_MEDIA_TYPE`, and imports from `vertebra._vertebra`.
+- `src/py/vertebra/server/_responses.py:476-547`: `_coerce_response` (`Response.from_buffer` at lines 493 and 525) and `_direct_submit_status`.
+- `src/py/vertebra/server/_responses.py:930-1118`: `_submit_coerced`, `_await_async_item`, and `_is_potential_special_return`.
+- `src/py/vertebra/server/_responses.py:1413-1583`: `_submit_fastpath_tuple` and `_dispatch_special_return`.
+- `src/py/vertebra/server/_fastpath_core.py:106-161`: `serialize_fastpath_special_result`.
+- `src/py/tests/unit/server/test_zero_copy_buffer.py:1-152`: PEP 3118 zero-copy response buffer tests.
+- `src/py/tests/unit/server/test_dispatch.py:1-148`: route dispatch and direct-submit tests.
 
 ## Symbol & Signature Contracts
 
@@ -130,8 +131,9 @@ Declare `RawMsgPackResponse(Buffer)` identically except `payload` omits `str`.
 1. Import `RawJsonResponse` and `RawMsgPackResponse` from `vertebra._vertebra`.
 2. Add both to `_DIRECT_SUBMIT_TYPES: Final[tuple[type[Any], ...]]` so `_is_potential_special_return` and `_apply_content_type` recognize them immediately without encoding them as JSON.
 3. In `_dispatch_special_return` (invoked by both `_submit_coerced` and `_await_async_item`) and `_coerce_response`:
-   - Route `RawJsonResponse` and `RawMsgPackResponse` via `serialize_fastpath_special_result(raw, default_status=status_code)` into `_submit_fastpath_tuple` (and `Response.from_buffer` at line 482), submitting the returned `memoryview` zero-copy with zero `msgspec.json.encode` or `.body` copy.
-   - Verify `_direct_submit_status` resolves `raw.status_code` cleanly for both types (and when wrapped in `BackgroundResponse`).
+   - Route `RawJsonResponse` and `RawMsgPackResponse` via `serialize_fastpath_special_result(raw, default_status=status_code)` into `_submit_fastpath_tuple` (`Response.from_buffer` at line 1424), submitting the returned `memoryview` zero-copy with zero `msgspec.json.encode` or `.body` copy.
+   - Align `_direct_submit_status` with dispatch. Honor explicit `Response` status, valid response tuples and direct response types, including background wrappers. For raw JSON and MessagePack responses, apply the same route-default rule as `serialize_fastpath_special_result`.
+   - Ordinary result data, including dataclasses or structs with integer `status` or `status_code` fields, uses the route default. Do not encode the body to determine the status.
 
 ### `src/py/vertebra/server/_fastpath_core.py`
 

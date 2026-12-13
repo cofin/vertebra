@@ -6,7 +6,7 @@ title: "Flatten a mounted Vertebra app only when no parent route or sibling moun
 description: "Make Vertebra.ingress_route_table flatten a mounted Vertebra app into native routes only when its prefix is out of reach of every route, WebSocket route, and sibling mount of the app that mounts it, and serve every other mount through its fallback mount entry, so vertebra-server starts and answers like SyncTestClient when a mount shares a prefix with parent routes."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -25,6 +25,8 @@ files:
   - src/py/vertebra/framework/_app.py
   - .agents/bundles/knowledge/domains/server/server-runtime-limitations.md
 tests:
+  - src/py/tests/integration/server/test_server_root_regressions.py
+  - src/py/tests/integration/server/test_server_nested_vertebra.py
   - src/py/tests/unit/server/test_discovery_documents.py
 estimated_loc: 230
 plan_revision: 4
@@ -32,7 +34,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 67bd21a8
 sources:
   - id: app-ingress-table
     resource: "repo:src/py/vertebra/framework/_app.py::ingress_route_table"
@@ -102,6 +104,10 @@ Edge cases the rule covers:
 - Sibling mounts `/admin` and `""`: overlap, both fallback only. Sibling mounts `/sub` and `/zip`: no overlap.
 - Child `C` flattened at `/api` with a route `/{x}` and a nested `Vertebra` mount at `/v2`: the nested mount is not flattened and `C` keeps its fallback entry.
 
+Only unconstrained prefixes may flatten. Constrained converters need the native mount matcher because route insertion erases the converter. Assert the normalized parent path in the shared-prefix integration test.
+
+Verify that publication updates the ingress for both topologies, including unmounted root paths. A withdrawal visits every mounted prefix. A separate unmounted app never publishes into this server.
+
 ## Test Matrix
 
 Add to `src/py/tests/unit/server/test_discovery_documents.py`, using `@pytest.mark.parametrize` with `pytest.param(..., id=...)`:
@@ -111,7 +117,7 @@ Add to `src/py/tests/unit/server/test_discovery_documents.py`, using `@pytest.ma
 - `test_ingress_route_table_keeps_overlapping_sibling_mounts_on_fallback`: mounts `/admin` and `/` on a root without routes give `flattened == {}` and `mounts == [("/admin", 0), ("", 1)]`.
 - `test_ingress_route_table_keeps_reachable_nested_mount_on_fallback`: child at `/api` with route `/{x}` and nested child at `/v2` with route `/ping` gives `mounts == [("/api", 0)]`, a flattened `/api/{x}`, and no flattened `/api/v2/ping`.
 - Extend `test_ingress_route_table_rejects_cyclic_mounts` with a `cycle-behind-reachable-mount` case: `app_a` has `GET /b`, mounts `app_b` at `/b`, and `app_b` mounts `app_a` at `/a`; `ingress_route_table()` raises `ValueError`.
-- The existing nested, low-ID, parameterized-prefix, and fallback-retention tests pass unchanged.
+- The nested, low-ID and fallback tests pass. Parameterized prefixes retain the same converter checks in both dispatch modes.
 
 `src/py/tests/integration/server/test_server_nested_vertebra.py::test_mount_and_parent_routes_share_a_prefix` passes, and `test_nested_vertebra_http[embedded]`, `test_nested_vertebra_http[shm]`, and `test_mount_shadows_parent_catch_all_at_its_prefix` keep passing. Only the Python table changes, so the `vertebra-server` binary needs no rebuild.
 

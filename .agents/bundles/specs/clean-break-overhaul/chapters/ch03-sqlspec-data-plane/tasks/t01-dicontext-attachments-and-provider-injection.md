@@ -6,7 +6,7 @@ title: "Add DIContext attachments, response_status, callback teardown, and provi
 description: "Extend DIContext with lazily allocated attachments, a response_status slot, and LIFO teardown callbacks unwound in _close_sync and _close_async; record ProviderPlan.context_param and transitive is_subgraph_context_aware in DIRegistry; and keep DIContext-aware sync subgraphs off solve_sync_fast in server/_args.py."
 worksheet_format: full
 status: stable
-state: pending
+state: in_progress
 priority: P0
 verification_strategy: behavior_tdd
 depends_on: []
@@ -21,7 +21,7 @@ read_set:
   - "src/py/vertebra/framework/di/_registry.py:64-101"
   - "src/py/vertebra/framework/di/_registry.py:273-358"
   - "src/py/vertebra/framework/di/_registry.py:458-465"
-  - "src/py/vertebra/framework/di/_registry.py:535-664"
+  - "src/py/vertebra/framework/di/_registry.py:536-665"
   - "src/py/vertebra/server/_args.py:257-294"
   - "src/py/vertebra/server/_args.py:510-550"
   - "src/py/vertebra/server/_args.py:571-590"
@@ -38,10 +38,10 @@ tests:
   - src/py/tests/unit/framework/test_di_registry.py
 estimated_loc: 230
 plan_revision: 4
-plan_commit: ea74084
+plan_commit: adc70241
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch03
+claimed_at: 2026-12-13T03:30:21Z
 commit: null
 sources:
   - id: di-context
@@ -88,7 +88,7 @@ Out of scope:
 - `src/py/vertebra/framework/di/_registry.py:64-101`: `ProviderPlan` fields.
 - `src/py/vertebra/framework/di/_registry.py:273-358`: `DIRegistry.freeze()`.
 - `src/py/vertebra/framework/di/_registry.py:458-465`: `is_pure_sync_no_gen`.
-- `src/py/vertebra/framework/di/_registry.py:535-664`: `_resolve_provider_dependencies`, called only from `freeze()` at line 309.
+- `src/py/vertebra/framework/di/_registry.py:536-665`: `_resolve_provider_dependencies`, called only from `freeze()` at line 309.
 - `src/py/vertebra/server/_args.py:257-294`: `_can_solve_subgraph_sync_fast`.
 - `src/py/vertebra/server/_args.py:510-550`, `571-590`, `632-650`: `_compile_handler_param_plans` and its two `has_gen_di` assignments at lines 577 and 637.
 - `src/py/vertebra/server/_args.py:703-717`: `_build_sync_arg_resolver` returning `None` when `plan.has_gen_di` is set.

@@ -6,28 +6,29 @@ title: "Implement Rust RawJsonResponse and RawMsgPackResponse with PEP 3118 and 
 description: "Add frozen immutable PyO3 RawJsonResponse and RawMsgPackResponse types owning bytes::Bytes with read-only PEP 3118 buffer export, application/x-msgpack media type parity, memoryview-returning to_fastpath_tuple, zero-copy RawBytesCapsule import, and native batch submission in vertebra-py."
 worksheet_format: full
 status: stable
-state: pending
+state: in_progress
 priority: P0
 verification_strategy: behavior_tdd
 depends_on: []
 read_set:
   - "src/rs/vertebra-py/src/response.rs:1-220"
-  - "src/rs/vertebra-py/src/lib.rs:1-140"
-  - "src/rs/vertebra-py/src/asgi/finalize.rs:101-245"
-  - "src/rs/vertebra-py/src/asgi/finalize.rs:246-385"
+  - "src/rs/vertebra-py/src/lib.rs:1-156"
+  - "src/rs/vertebra-py/src/asgi/finalize.rs:102-251"
+  - "src/rs/vertebra-py/src/asgi/finalize.rs:252-416"
   - "src/rs/vertebra-db/src/py_async.rs:45-130"
 files:
+  - src/rs/vertebra-db/src/py_async.rs
   - src/rs/vertebra-py/src/response.rs
   - src/rs/vertebra-py/src/lib.rs
   - src/rs/vertebra-py/src/asgi/finalize.rs
 tests:
   - src/rs/vertebra-py/src/response.rs
 estimated_loc: 230
-plan_revision: 3
-plan_commit: ac9f8e6
+plan_revision: 4
+plan_commit: adc70241
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch03
+claimed_at: 2026-12-13T03:30:21Z
 commit: null
 sources:
   - id: py-response
@@ -66,25 +67,25 @@ Out of scope:
 ## Bounded Read Manifest
 
 - `src/rs/vertebra-py/src/response.rs:1-220`: existing `Response` struct, header extraction helpers, and `PyBuffer` handling.
-- `src/rs/vertebra-py/src/lib.rs:1-140`: `m.add_class::<...>()` registration in `_vertebra`.
-- `src/rs/vertebra-py/src/asgi/finalize.rs:101-245`: `prepare_native_flushed_response` and `try_submit_native_special_checked`.
-- `src/rs/vertebra-py/src/asgi/finalize.rs:246-385`: native `Response` fastpath header and body submission into SHM/ring.
+- `src/rs/vertebra-py/src/lib.rs:1-156`: `m.add_class::<...>()` registration in `_vertebra`.
+- `src/rs/vertebra-py/src/asgi/finalize.rs:102-251`: `try_submit_native_special_checked`.
+- `src/rs/vertebra-py/src/asgi/finalize.rs:252-416`: `prepare_native_flushed_response` header and body submission into SHM/ring.
 - `src/rs/vertebra-db/src/py_async.rs:45-130`: `ShmCapsule` atomic swap ownership ABI pattern mirrored for `RawBytesCapsule`.
 
 ## Symbol & Signature Contracts
 
 ### `src/rs/vertebra-py/src/response.rs`
 
-1. Define shared internal raw-buffer carrier and capsule ABI (matching `vertebra-db` `RawBytesCapsule` layout):
+1. Define the shared capsule ABI once in `src/rs/vertebra-db/src/py_async.rs`. Import both names in `response.rs`. Keep the payload owner and response methods in `vertebra-py`.
    ```rust
-   const RAW_BYTES_CAPSULE_NAME: &std::ffi::CStr = c"vertebra.RawBytesCapsule";
+   pub const RAW_BYTES_CAPSULE_NAME: &std::ffi::CStr = c"vertebra.RawBytesCapsule";
 
    #[repr(C)]
-   struct RawBytesCapsuleHeader {
-       ptr: *const u8,
-       len: usize,
-       ctx: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
-       drop_fn: unsafe extern "C" fn(*mut std::ffi::c_void),
+   pub struct RawBytesCapsule {
+       pub ptr: *const u8,
+       pub len: usize,
+       pub ctx: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
+       pub drop_fn: unsafe extern "C" fn(*mut std::ffi::c_void),
    }
    ```
    Wrap transferred ownership in a private `struct OwnedCapsuleBytes { ptr: *const u8, len: usize, ctx: *mut c_void, drop_fn: unsafe extern "C" fn(*mut c_void) }` implementing `AsRef<[u8]>`, `Send`, `Sync`, and `Drop`, then build `Bytes::from_owner(owned)` with zero byte copy.
@@ -95,7 +96,7 @@ Out of scope:
    - `#[new] #[pyo3(signature = (payload, status=200, headers=None))] fn new(py: Python<'_>, payload: &Bound<'_, PyAny>, status: u16, headers: Option<&Bound<'_, PyAny>>) -> PyResult<Self>`
      - Accept `bytes`, `bytearray`, `memoryview`, `str` (UTF-8 encoded for `RawJsonResponse` only; reject `str` with `TypeError` on `RawMsgPackResponse`), or any contiguous C-order PEP 3118 `PyBuffer<u8>`.
      - Validate `100 <= status <= 599` (else `ValueError`).
-     - Reject CR/LF in header names and values (matching `Response`).
+     - Validate extracted header names and values, including raw byte pairs. Reject CR/LF and invalid HTTP field names before taking ownership of a capsule.
    - `#[classmethod] #[pyo3(signature = (capsule, status=200, headers=None))] fn _from_bytes_capsule(cls: &Bound<'_, PyType>, capsule: &Bound<'_, PyCapsule>, status: u16, headers: Option<&Bound<'_, PyAny>>) -> PyResult<Self>`
      - Validate capsule name equals `RAW_BYTES_CAPSULE_NAME`.
      - Validate `status` and `headers` **before** taking ownership so a validation error leaves the capsule intact for its destructor.
@@ -112,6 +113,8 @@ Out of scope:
      - Reject `PyBUF_WRITABLE` with `PyBufferError`.
      - Populate `view` via `ffi::PyBuffer_FillInfo(view, slf.as_ptr(), ptr, len, 1, flags)` which handles all PEP 3118 flags, read-only enforcement, `Py_INCREF` ownership on `view.obj`, and free-threaded safety.
 4. Expose crate-internal constructors and accessors (`pub(crate) fn from_bytes(payload: Bytes, status: u16, headers: Vec<(Vec<u8>, Vec<u8>)>) -> Self`, `pub(crate) fn payload_bytes(&self) -> &[u8]`, `pub(crate) fn status_code_u16(&self) -> u16`, `pub(crate) fn extra_headers(&self) -> &[(Vec<u8>, Vec<u8>)]`, `pub(crate) fn default_content_type(&self) -> &'static [u8]`) for `asgi/finalize.rs` and `db/cursor.rs`.
+
+5. Preserve ownership through `Response.from_buffer`. Today `extract_buffer_bytes` copies the view. For an exact, full, contiguous view of either raw response, clone its immutable `Bytes` handle after checking the owner, pointer and byte length. Keep snapshot semantics for mutable, sliced or unrelated buffers. A read-only view alone does not imply immutable backing memory.
 
 ### `src/rs/vertebra-py/src/lib.rs`
 
@@ -132,6 +135,7 @@ Extend `prepare_native_flushed_response` and `try_submit_native_special_checked`
 ## Public-Seam Test Blueprint
 
 - Unit tests in `src/rs/vertebra-py/src/response.rs`:
+  - `test_raw_response_view_shares_storage` compares native payload pointers after `Response.from_buffer` and checks lifetime after releasing the original response. Check sliced views and mutable input separately for exact snapshot contents.
   - `test_owned_capsule_bytes_drop_once`: verify `OwnedCapsuleBytes` calls `drop_fn` once when `Bytes` drops and preserves exact byte contents.
   - `test_raw_bytes_capsule_atomic_take_rejects_second_consume`: verify second atomic swap returns null and triggers no double-drop.
   - `test_header_merging_preserves_custom_content_type_and_rejects_crlf`: verify default `application/json` / `application/x-msgpack` injection, custom `Content-Type` preservation, and CR/LF rejection.

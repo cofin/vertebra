@@ -5,7 +5,7 @@ chapter_id: ch06-monolith-rewrites
 title: "Chapter 06: Python Package Monolith Splits, Rust Module Splits & tests.rs Extraction"
 description: "Decompose 15 monolithic Python files into cohesive packages under strict layout rules with zero inline comments, hoist the nested import in framework/email/ses.py, and split 10 Rust monoliths while extracting inline #[cfg(test)] suites into tests.rs submodules."
 status: stable
-state: active
+state: planned
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null

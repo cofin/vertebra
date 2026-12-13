@@ -7,18 +7,18 @@ chapter_id: ch01-wire-routing-discovery
 title: "Chapter 01: Wire Protocol v2, Native Routing, Discovery & Ingress Wiring"
 description: "Ship Wire Protocol v2, expose Rust matchit Router via PyO3 deleting server/_route_matcher.py, add Litestar path normalization, parameterized mounts, flattened mounted routes, unified SHA-256 discovery, native drive_native_batch raw headers, MsgPack type_encoders via ch02's unified serializer pool, media_type 500 errors, TLS XFCC/DER and WebSocket mount ingress wiring, and ASGI WS bridge fixes."
 status: stable
-state: active
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
 depends_on_chapters:
   - ch02-serializers-bridge-caches
 replan_trigger: null
-current_task: ch01:t20
+current_task: null
 plan_revision: 4
 plan_commit: ea74084
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 67bd21a8
 created_at: "2026-12-12T17:12:00Z"
 tags:
   - wire-protocol
@@ -324,13 +324,13 @@ Every concurrent step contains tasks with separate `files:` and `tests:` sets, a
 - [x] [ea60b4a] `ch01:t17` — Replace `_with_route_content_type` async wrapper, compile flattened mount specs (with built-in + user ancestor middlewares), wire `raw_header`/`ResponseContentType` in both `_dispatch.py` and `src/py/vertebra/server/worker.py::_process_native_batch`, and drop dead sizing env vars (`tasks/t17-worker-dispatch-raw-header-discovery-flattened.md`)
 - [x] [ea60b4a] `ch01:t18` — Migrate `MountedAppRunner` (replacing `_child_for` with `PyRouter::add_mount`), delete `server/_route_matcher.py`, and update trailing-slash tests (`tasks/t18-delete-python-route-matcher.md`)
 - [x] [ea60b4a] `ch01:t19` — Remove legacy PyO3 submit functions and `init_transport` sizing params, update `_vertebra.pyi` and all Rust/Python tests, rebuild `_vertebra`, and pass stubtest (`tasks/t19-remove-legacy-pyo3-submits-and-update-stubs.md`)
-- [ ] `ch01:t20` — Remove the last references to the deleted Python route matcher from tests and server knowledge (`tasks/t20-remove-stale-route-matcher-references.md`)
-- [ ] `ch01:t21` — Flatten a mounted `Vertebra` app only when no parent route or sibling mount reaches its prefix (`tasks/t21-flatten-only-isolated-mounts.md`)
-- [ ] `ch01:t22` — Resolve PEP 695 return-type aliases without failing on names that exist only for type checkers (`tasks/t22-unwrap-unresolved-type-aliases.md`)
-- [ ] `ch01:t23` — Hand ASGI apps the request path as sent (`tasks/t23-asgi-scope-path-as-sent.md`)
-- [ ] `ch01:t24` — Rebuild mounted-app requests from the path as sent (`tasks/t24-mounted-apps-receive-path-as-sent.md`)
-- [ ] `ch01:t25` — Route Django and WSGI fastpaths on the path as sent (`tasks/t25-extension-fastpaths-route-on-path-as-sent.md`)
-- [ ] `ch01:t26` — Compile guard parameters and dependency declarations (`tasks/t26-guard-parameters-and-dependencies.md`)
+- [x] [adc70241] `ch01:t20` — Remove the last references to the deleted Python route matcher from tests and server knowledge (`tasks/t20-remove-stale-route-matcher-references.md`)
+- [x] [67bd21a8] `ch01:t21` — Flatten a mounted `Vertebra` app only when no parent route or sibling mount reaches its prefix (`tasks/t21-flatten-only-isolated-mounts.md`)
+- [x] [5c5899d3] `ch01:t22` — Resolve PEP 695 return-type aliases without failing on names that exist only for type checkers (`tasks/t22-unwrap-unresolved-type-aliases.md`)
+- [x] [adc70241] `ch01:t23` — Hand ASGI apps the request path as sent (`tasks/t23-asgi-scope-path-as-sent.md`)
+- [x] [67bd21a8] `ch01:t24` — Rebuild mounted-app requests from the path as sent (`tasks/t24-mounted-apps-receive-path-as-sent.md`)
+- [x] [adc70241] `ch01:t25` — Route Django and WSGI fastpaths on the path as sent (`tasks/t25-extension-fastpaths-route-on-path-as-sent.md`)
+- [x] [67bd21a8] `ch01:t26` — Compile guard parameters and dependency declarations (`tasks/t26-guard-parameters-and-dependencies.md`)
 
 ### Chapter Verification Commands
 
@@ -350,8 +350,4 @@ uv run --no-sync pytest src/py/tests/unit/ffi/ src/py/tests/unit/server/ src/py/
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Chapter State**: `active` (`status: stable`, `plan_revision: 4`, `plan_commit: ea74084`). `ch01:t01`–`ch01:t19` are on HEAD in commit `ea60b4a6`; `ch01:t12` is deferred into `ch01:t08`.
-- **Measured on `ea74084`**: `ruff`, `mypy`, `pyright`, `mypy.stubtest vertebra._vertebra`, `cargo fmt`, `cargo clippy`, and `cargo test` for `vertebra-core`, `vertebra-http`, and `vertebra-py` pass. The Python unit suite has one collection error and 36 failures, and `test_mount_and_parent_routes_share_a_prefix` fails at server startup.
-- **Open Tasks**: `ch01:t20` (stale route matcher references: the collection error and two review setup tests), `ch01:t21` (mount flattening only for isolated prefixes: the startup `Conflict`), `ch01:t22` (unresolvable PEP 695 aliases: 24 `NameError` failures), `ch01:t23` (ASGI `scope["path"]` as sent), `ch01:t24` (mounted-app requests rebuilt from the path as sent), and `ch01:t25` (Django and WSGI fastpaths route on the path as sent: seven Django failures and one A2A route expectation). Two more failures belong to `ch02:t27` and `ch02:t28`.
-- **Path Contract**: `Request.path` is normalized for native handlers; `Request.raw_path` is the bytes as sent; ASGI `scope["path"]`, WSGI `PATH_INFO`, and framework URL matching use the path as sent.
-- **Run Order**: `ch01:t20`, `ch01:t21`, `ch01:t22`, `ch01:t23`, and `ch01:t25` edit separate files and run together; `ch01:t24` follows `ch01:t23`. The chapter verification commands above then run in full, plus `uv run --no-sync pytest src/py/tests/unit -q`.
+Native routes normalize the request path. ASGI and WSGI keep slash distinctions after the matched prefix. Only isolated mounts flatten. Guard arguments and the OpenAPI schema use the same explicit parameter declarations.

@@ -23,8 +23,8 @@ files:
 tests:
   - src/py/tests/unit/db/adapters/duckdb/test_cursor.py
 estimated_loc: 150
-plan_revision: 3
-plan_commit: ac9f8e6
+plan_revision: 4
+plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null

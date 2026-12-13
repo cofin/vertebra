@@ -28,7 +28,7 @@ tests:
   - src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py
 estimated_loc: 300
 plan_revision: 4
-plan_commit: ea74084
+plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null

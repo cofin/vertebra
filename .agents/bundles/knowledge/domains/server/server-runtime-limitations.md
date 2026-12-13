@@ -108,13 +108,13 @@ sources:
   title: OpenAPI built from the app's own routes only
 - id: app-discovery-py
   resource: repo:src/py/vertebra/framework/_app.py::Vertebra
-  title: Root discovery activation with preloaded documents and worker-held paths
+  title: Discovery publication and worker fallback
 - id: discovery-publish-rs
   resource: repo:src/rs/vertebra-py/src/discovery.rs::discovery_publish
-  title: Shared-memory publish as an ETag withdraw frame
+  title: Shared-memory publication of inline and overflow documents
 - id: discovery-cache-rs
   resource: repo:src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache
-  title: Ingress discovery cache and ETag-mismatch withdrawal
+  title: Ingress discovery cache and conditional withdrawal
 - id: dispatch-mw-py
   resource: repo:src/py/vertebra/server/_dispatch.py::_run_worker_middleware_request
   title: Streamed placeholder recognized by identity
@@ -156,12 +156,11 @@ sources:
 - Warm subprocess startup for `from vertebra import Vertebra, get` measures `174–178 ms` (down from `1,085.5 ms`, with `import vertebra` at `41.7 ms` and `import vertebra.framework` at `67.6 ms`), slightly above the `150 ms` target. Criterion `sse_hub` single-subscriber publish runs show `+4.9%` (`200B`) to `+9.4%` (`20KiB`) variance on shared development hardware. Free-threaded `pytest` verification against `.venv-ft` (Python `3.15t`) is not run locally when the `.venv-ft` extension build is stale and relies on the free-threaded CI matrix.
 - RSGI 1.6 `WebsocketProtocol.accept()` takes no subprotocol argument, so `RsgiWebSocketProtocol.accept()` (server and test client) never sends `Sec-WebSocket-Protocol`; RSGI mounts cannot negotiate a subprotocol offered by the client, and apps that need one must be mounted as ASGI [^rsgi-websocket-py].
 - Nested mount limits: ASGI, RSGI, and WSGI apps inside a mounted `Vertebra` app return buffered responses; root middleware never wraps WebSocket upgrades to protocol mounts, because the worker builds its WebSocket registry before `wrap_mount_runners`; a mounted app starts with a fresh `request.state` and skips the root's `before_send` hooks; and nested routes are missing from OpenAPI, which reads only `app.routes` [^vertebra-mount-py] [^server-worker-py] [^openapi-py].
-- A root document published after startup in the shared-memory topology: `discovery_publish` only sends a withdraw frame and returns `False`, so a root document published after startup lives in the worker alone. With no mount covering its path the ingress never forwards the request and answers its own `404` [^discovery-publish-rs] [^app-discovery-py].
-- A root document whose body differs between worker imports in the shared-memory topology: the ingress reads root documents at startup and each worker activates the root with `preloaded=True`. A document whose body differs between imports (an import-time value in it) gets a different ETag, so the ingress withdraws it, yet the worker still counts it as held and leaves it out of `_worker_discovery_paths`. With no mount covering its path the ingress answers its own `404`. Under a covering mount, such as one at `/`, `partition_batch` serves it from Python ahead of the mount, except on the `single_root_*` fast path (no root handlers or Python middleware, one ASGI, RSGI, or WSGI mount at `""`), which checks only `_worker_discovery_paths` and hands the request to the mounted app. MCP, A2A, and app-association documents keep explicit Python routes [^discovery-cache-rs] [^app-discovery-py] [^server-worker-py] [^dispatch-partition-py].
+- Embedded and shared-memory workers publish updates to the ingress. A successful publication can take one polling interval to become visible. Withdrawing an ingress entry keeps worker fallback by default. [^app-discovery-py] [^discovery-publish-rs] [^discovery-cache-rs]
 - Streamed results under Python middleware stay streamed only while middleware returns the placeholder `Response` object itself; a middleware that returns a new `Response` drops the stream, and a dropped mount stream cancels the mounted app. Mutate headers in place (`set_header`, `append_header`) [^dispatch-mw-py].
 - Trailers on an async body iterator or from an ASGI app reach every HTTP/2 and HTTP/3 client; cleartext HTTP/2 needs `VERTEBRA_H2C=1`, since `serve_plain` otherwise speaks HTTP/1.1 only. Over HTTP/1.1, hyper 1.13 sends them only when the request carries `TE: trailers` and the chunked response lists each field in a `Trailer` header; otherwise the response ends without them. Python compression middleware leaves streamed bodies uncompressed [^http3-rs] [^plain-server-rs] [^server-guide].
 - WebSocket root targets: two top-level mounts at `/` resolve silently to the last one, while an ASGI or RSGI app at `/` inside a mounted `Vertebra` app beside another `/` target stops the worker with `WorkerStartupError("/", "websocket")` [^server-worker-py].
-- Vertebra flattens only isolated mounts. If a parent HTTP or WebSocket route can reach the prefix, or a sibling mount overlaps it, the mount dispatcher serves the child. A root catch-all keeps all mounts on the dispatcher. [^app-ingress-table-py] [^server-main-rs].
+- Vertebra flattens only isolated mounts with static or string prefix segments. Constrained parameters stay on the mount matcher so it can reject invalid values. If a parent HTTP or WebSocket route can reach the prefix, or a sibling mount overlaps it, the mount dispatcher serves the child. A root catch-all keeps all mounts on the dispatcher. [^app-ingress-table-py] [^server-main-rs].
 <!-- truth: end -->
 
 ## Operational Context
@@ -194,9 +193,9 @@ Current server architecture and streaming transport details live in [ASGI, RSGI 
 [^server-worker-py]: `src/py/vertebra/server/worker.py::Worker` — WebSocket registry built before mount wrapping, root WebSocket targets, and the single-root discovery check.
 [^vertebra-mount-py]: `src/py/vertebra/server/_vertebra_mount.py::MountedAppRunner` — Buffered protocol children and fresh request state in mounted `Vertebra` apps.
 [^openapi-py]: `src/py/vertebra/framework/openapi.py::OpenAPISpecBuilder` — OpenAPI built from the app's own routes only.
-[^app-discovery-py]: `src/py/vertebra/framework/_app.py::Vertebra` — Root discovery activation with preloaded documents and worker-held paths.
-[^discovery-publish-rs]: `src/rs/vertebra-py/src/discovery.rs::discovery_publish` — Shared-memory publish as an ETag withdraw frame.
-[^discovery-cache-rs]: `src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache` — Ingress discovery cache and ETag-mismatch withdrawal.
+[^app-discovery-py]: `src/py/vertebra/framework/_app.py::Vertebra` — Discovery publication and worker fallback.
+[^discovery-publish-rs]: `src/rs/vertebra-py/src/discovery.rs::discovery_publish` — Shared-memory publication of inline and overflow documents.
+[^discovery-cache-rs]: `src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache` — Ingress discovery cache and conditional withdrawal.
 [^dispatch-mw-py]: `src/py/vertebra/server/_dispatch.py::_run_worker_middleware_request` — Streamed placeholder recognized by identity.
 [^dispatch-partition-py]: `src/py/vertebra/server/_dispatch.py::partition_batch` — Root discovery documents answered ahead of mounts.
 [^http3-rs]: `src/rs/vertebra-http/src/http3.rs` — HTTP/3 response trailers sent with `send_trailers`.

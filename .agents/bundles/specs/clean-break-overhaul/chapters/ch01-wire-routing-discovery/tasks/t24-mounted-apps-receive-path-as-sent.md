@@ -6,7 +6,7 @@ title: "Rebuild mounted-app requests from the path as sent"
 description: "Make MountedAppRunner, strip_mount_prefix, and the test client mount dispatch build child requests from Request.raw_path with the mount prefix segments removed, so mounted ASGI, WSGI, RSGI, and Vertebra apps receive repeated and trailing slashes as sent while routing and Request.path stay normalized."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -21,10 +21,21 @@ read_set:
   - "src/py/tests/unit/server/test_vertebra_mount.py"
   - "src/py/tests/unit/testing/test_client.py"
 files:
+  - src/py/vertebra/testing/_websocket.py
+  - src/rs/vertebra-py/src/request.rs
+  - src/py/vertebra/_vertebra.pyi
+  - src/py/vertebra/server/_asgi/_runner.py
+  - src/rs/vertebra-py/src/headers.rs
+  - src/rs/vertebra-py/src/asgi/batch.rs
+  - src/rs/vertebra-py/src/wsgi/environ.rs
+  - src/py/vertebra/server/_wsgi/_adapter.py
+  - src/py/vertebra/testing/_client.py
   - src/py/vertebra/server/_vertebra_mount.py
   - src/py/vertebra/server/_dispatch.py
   - src/py/vertebra/testing/_mounts.py
 tests:
+  - src/py/tests/unit/server/test_asgi_scope_and_extensions.py
+  - src/py/tests/unit/server/test_wsgi.py
   - src/py/tests/unit/server/test_vertebra_mount.py
   - src/py/tests/unit/server/test_dispatch.py
   - src/py/tests/unit/testing/test_client.py
@@ -34,7 +45,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 67bd21a8
 sources:
   - id: mount-runner
     resource: "repo:src/py/vertebra/server/_vertebra_mount.py::MountedAppRunner"
@@ -57,7 +68,7 @@ Mount dispatch rebuilds child requests from `request.path`, which is normalized.
 
 This task rebuilds every child request from the as-sent path. Native routing still resolves through `Router`, which collapses repeated slashes and folds trailing slashes itself, and `Request.path` on the child stays normalized by its getter.
 
-Out of scope: `AsgiScope` (`ch01:t23`), framework extension dispatchers (`ch01:t25`), and the WSGI `PATH_INFO` adjustment in `src/py/vertebra/server/_wsgi/_adapter.py`.
+The WSGI adapter and native batch path both follow the original request target.
 
 ## Bounded Read Manifest
 
@@ -65,12 +76,22 @@ Read the ranges in `read_set`: `_strip_prefix`, `handle`, `_dispatch_endpoint`, 
 
 ## Contracts & Edge Cases
 
-1. **`src/py/vertebra/server/_dispatch.py`**: add `split_mount_prefix_as_sent(raw_path: str, segment_count: int) -> tuple[str, str]` and export it in `__all__`. Walk `raw_path` from the start: for each of `segment_count` segments, skip any run of `/`, then consume characters up to the next `/`. Return `(concrete, rest)` where `concrete` is `"/" + "/".join(consumed segments)` (or `""` when `segment_count` is `0`) and `rest` is the remaining text starting at its `/`, or `"/"` when nothing remains. `strip_mount_prefix` uses it on `request.raw_path.decode("latin-1")` in place of splitting `request.path`, so `cumulative_root` holds the concrete prefix without repeated slashes and the child target is the as-sent rest.
-2. **`MountedAppRunner`**: store the prefix segment count for every prefix (static and parameterized) and replace `_strip_prefix` with a call to `split_mount_prefix_as_sent(request.raw_path.decode("latin-1"), count)[1]`. `handle` resolves with `self._router.resolve(request.method, stripped)` and builds `nested` from the as-sent `stripped`. `_dispatch_child` builds `full_path` from `request.raw_path.decode("latin-1")` in place of `request.path`.
+1. **`src/py/vertebra/server/_dispatch.py`**: add `split_mount_prefix_as_sent(raw_path: str, segment_count: int) -> tuple[str, str]` and export it in `__all__`. Walk `raw_path` from the start: for each of `segment_count` segments, skip any run of `/`, then consume characters up to the next `/`. Return `(concrete, rest)` where `concrete` is `"/" + "/".join(consumed segments)` (or `""` when `segment_count` is `0`) and `rest` is the remaining text starting at its `/`, or `"/"` when nothing remains. `strip_mount_prefix` uses it on `request.raw_path.decode()` in place of splitting `request.path`, so `cumulative_root` holds the concrete prefix without repeated slashes and the child target is the as-sent rest.
+2. **`MountedAppRunner`**: store the prefix segment count for every prefix (static and parameterized) and replace `_strip_prefix` with a call to `split_mount_prefix_as_sent(request.raw_path.decode(), count)[1]`. `handle` resolves with `self._router.resolve(request.method, stripped)` and builds `nested` from the as-sent `stripped`. `_dispatch_child` builds `full_path` from `request.raw_path.decode()` in place of `request.path`.
 3. **`src/py/vertebra/testing/_mounts.py`**: `resolve_test_mount` returns the stripped path as sent (split the as-sent path by the matched prefix's segment count with the same walk, imported from `vertebra.server._dispatch`), and `_build_mount_request` builds the mount request from it, so `SyncTestClient` and `AsyncTestClient` hand mounted apps the same path the worker does.
 4. Write zero inline `#` comments.
 
 Edge cases: `/api//v1/items/` under mount `/api` gives the child `raw_path == b"//v1/items/"` and `path == "/v1/items"`; `/tenants//42/orders/9/` under `/tenants/{tenant_id:int}` gives `raw_path == b"/orders/9/"`, `path == "/orders/9"`, and `state["root_path"] == "/tenants/42"`; a request for exactly `/api` gives the child `/`.
+
+The HTTP test client resolves mounts in `testing/_client.py::_resolve_http`. Split the original path there as well. Keep WebSocket routing independent. Use the shared alias resolver for the dispatch return annotation check.
+
+The Rust snapshot stores paths as UTF-8 strings. Reverse the raw byte export with UTF-8 when rebuilding a request. WSGI retains its PEP 3333 Latin-1 boundary and strips prefixes by segment even with repeated separators.
+
+Keep ancestor and child captures on dispatcher requests. Resolve each ASGI and WSGI batch root against its request, including joined parameterized prefixes.
+
+Single-request WSGI dispatch passes the root path to the same native implementation as batched dispatch. Split before percent decoding so an escaped slash in a capture stays inside the segment. Only brace parameters mark mount templates.
+
+Register mounts with the native router in declaration order. Parameter name length cannot influence route precedence.
 
 ## Test Matrix
 

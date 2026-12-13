@@ -16,8 +16,8 @@ planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
 parent_prd: null
-plan_revision: 3
-plan_commit: ac9f8e6
+plan_revision: 4
+plan_commit: adc70241
 state_revision: 1
 last_reviewed_commit: null
 created_at: "2026-12-12T17:05:00Z"
@@ -145,7 +145,7 @@ Chapter 03 builds on Wire Protocol v2 direct-submit semantics from `ch01-wire-ro
 
 ### Concrete Contracts & Architecture
 
-1. **`DIContext` & Route-Scoped `SQLSpecPlugin` (`ch03:t01`–`ch03:t02`)**:
+1. **`DIContext` & Route-Scoped `SQLSpecPlugin` (`ch03:t01`, `ch03:t37`, `ch03:t02`)**:
    - `DIContext` adds three lazily allocated fields in `__slots__` (`_attachments`, `_response_status`, `_teardown_callbacks`) with `get_attachment`, `set_attachment`, `pop_attachment`, `response_status`, and `add_teardown(callback, *, is_async=False)` (synchronizing through `_ensure_lock()`). `_close_sync` and `_close_async` unwind `_teardown_callbacks` in LIFO order before generator teardowns across `close()`, `aclose()`, `__exit__`, and `__aexit__`, raising `DIScopeError` when an async callback executes in a sync scope.
    - `DIRegistry` records `ProviderPlan.context_param: str | None` and transitive `ProviderPlan.is_subgraph_context_aware: bool`, sets `has_params = True`, excludes `context_param` from `dep_params`, marks `is_pure_sync_no_gen` `False`, and rejects `solve_sync_fast`. `src/py/vertebra/server/_args.py::_can_solve_subgraph_sync_fast` and `_build_sync_arg_resolver` check `is_subgraph_context_aware` so sync `DIContext`-aware providers always execute inside a scoped `DIContext` invoker.
    - `SQLSpecPlugin` removes `self._lock`, `_active_sessions`, `_secondary_sessions`, and all `before_send`/`after_exception` registrations. `route_requires_session_teardown(registry, direct_keys: Iterable[DependencyKey], *, has_di_context=False)` walks `ProviderPlan.dep_params` across string and type-alias keys. Both `server/_handler_spec.py` (unguarded) and `server/_guards.py` (guarded) set `req_ctx.response_status = _direct_submit_status(result, default_status)` before `req_ctx` exits on DB routes only (preserving `BackgroundResponse` unwrapping), while non-DB routes stay on `drive_native_batch`.
@@ -185,7 +185,7 @@ Chapter 03 builds on Wire Protocol v2 direct-submit semantics from `ch01-wire-ro
 
 - **Cross-extension `RawBytesCapsule` double-free or leak**: Mitigated by atomic `ctx.swap(null, AcqRel)` ownership transfer mirroring `ShmCapsule`, tested for both normal drop and rejected/unconsumed capsules.
 - **Sync or guarded DB routes skipping `DIContext` teardown or status capture**: Mitigated by transitive `ProviderPlan.is_subgraph_context_aware` checked in `_can_solve_subgraph_sync_fast` and `_build_sync_arg_resolver`, capturing `req_ctx.response_status` via `_direct_submit_status` across both `_handler_spec.py` and `_guards.py`, and testing sync, async, guarded, `BackgroundResponse`, and exception-handler-to-200 flows.
-- **Writable PEP 3118 buffer races under free-threaded Python 3.14t/3.15t**: Mitigated by snapshotting `!buf.readonly()` buffers under the GIL before `py.detach` in `ArrowCursor::write_ipc_to_shm` and using `threading.Lock` around shared `StatementConfig` and `StoragePipeline` caches.
+- **Writable PEP 3118 buffer races under free-threaded Python 3.14t/3.15t**: Mitigated by snapshotting mutable or untrusted buffers while attached to Python before `py.detach` in `ArrowCursor::write_ipc_to_shm` and using `threading.Lock` around shared `StatementConfig` and `StoragePipeline` caches.
 - **DuckDB tests relying on implicit `parquet`/`httpfs` autoload**: Mitigated by flipping defaults consistently across `vertebra-db`, `vertebra-py/src/db/codecs.rs`, `_vertebra.pyi`, `DuckDBConfig`, Rust clients, and SQLSpec `duckdb/core.py`, updating tests to opt in explicitly.
 - **External RPC transport doubles returning legacy dict rows**: Mitigated by emitting positional `list[list[Any]]` from `SQLSpec*Provider` (including `_BaseSQLSpecProvider._finalize_stream_rows`) while keeping `BrokerRPCResponse.rows` typed as `list[list[Any] | dict[str, Any]]` and unpacking both shapes defensively in `Proxy*Driver`.
 - **Concurrent `_vertebra` rebuild or `core.py` edit races**: Mitigated by serializing all three `make dev-ext EXT=core` rebuild tasks (`ch03:t04` in Step 2, `ch03:t12` in Step 4, and `ch03:t15` in Step 5) as solo DAG barriers. No Python `pytest`, `mypy.stubtest`, or companion `maturin develop` task reads `_vertebra*.so` or `_vertebra.pyi` mid-write. In addition, `ch03:t26` and `ch03:t27` depend on `ch03:t24` so ADK test suites never race with `core.py` edits.
@@ -201,9 +201,9 @@ Defer final OKF knowledge promotion, ADR authoring, and public changelog updates
 
 | Requirement | Owning Tasks | Verification Strategy | Canonical Test Targets |
 | --- | --- | --- | --- |
-| CH03-R01 (`SQLSpecPlugin` + `DIContext`) | `ch03:t01`, `ch03:t02` | `behavior_tdd` | `src/py/tests/unit/framework/test_di_context.py`, `src/py/tests/unit/framework/test_di_registry.py`, `src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py`, `src/py/tests/unit/server/test_dispatch_handler_spec.py` |
+| CH03-R01 (`SQLSpecPlugin` + `DIContext`) | `ch03:t01`, `ch03:t37`, `ch03:t02` | `behavior_tdd` | `src/py/tests/unit/framework/test_di_context.py`, `src/py/tests/unit/framework/test_di_registry.py`, `src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py`, `src/py/tests/unit/server/test_dispatch_handler_spec.py` |
 | CH03-R02 (`RawJsonResponse` / `RawMsgPackResponse`) | `ch03:t03`, `ch03:t04` | `behavior_tdd` | `cargo test -p vertebra-py`, `src/py/tests/unit/server/test_zero_copy_buffer.py`, `src/py/tests/unit/server/test_dispatch.py` |
-| CH03-R03 (`RowWireEncoder` + Driver Wire Encoding + `ArrowCursor`) | `ch03:t05`, `ch03:t06`, `ch03:t07`, `ch03:t08`, `ch03:t09`, `ch03:t10`, `ch03:t11`, `ch03:t13`, `ch03:t14`, `ch03:t15`, `ch03:t16` | `behavior_tdd` | `cargo test -p vertebra-db -p vertebra-postgres -p vertebra-sqlite -p vertebra-duckdb`, `src/py/tests/unit/db/test_arrow.py`, `src/py/tests/unit/extensions/sqlspec/test_driver.py` |
+| CH03-R03 (`RowWireEncoder` + Driver Wire Encoding + `ArrowCursor`) | `ch03:t03`, `ch03:t05`, `ch03:t06`, `ch03:t07`, `ch03:t08`, `ch03:t09`, `ch03:t10`, `ch03:t11`, `ch03:t13`, `ch03:t14`, `ch03:t15`, `ch03:t16` | `behavior_tdd` | `cargo test -p vertebra-db -p vertebra-postgres -p vertebra-sqlite -p vertebra-duckdb`, `src/py/tests/unit/db/test_arrow.py`, `src/py/tests/unit/extensions/sqlspec/test_driver.py` |
 | CH03-R04 (`json_decode_mode="raw"`, `select_raw_json_value()`, PG UUID) | `ch03:t06`, `ch03:t07`, `ch03:t08`, `ch03:t09`, `ch03:t10`, `ch03:t11`, `ch03:t13`, `ch03:t14`, `ch03:t16` | `regression_tdd` | `src/py/tests/unit/db/adapters/postgres/test_types.py`, `src/py/tests/unit/db/adapters/postgres/test_single_call.py`, `src/py/tests/unit/extensions/sqlspec/test_driver.py` |
 | CH03-R05 (Centralized Direct Vectorcall Struct Hydration) | `ch03:t05`, `ch03:t06`, `ch03:t07`, `ch03:t08`, `ch03:t09`, `ch03:t10`, `ch03:t11`, `ch03:t13`, `ch03:t14`, `ch03:t15`, `ch03:t16` | `behavior_tdd` | `cargo test -p vertebra-db --features pyo3`, `src/py/tests/unit/db/test_arrow.py`, `src/py/tests/unit/extensions/sqlspec/test_driver.py`, `src/py/tests/unit/extensions/sqlspec/test_cache_hit.py` |
 | CH03-R06 (Engine Bindings, `execute_dml`, `StatementConfig`, Codecs) | `ch03:t16`, `ch03:t17`, `ch03:t18`, `ch03:t19`, `ch03:t20`, `ch03:t21`, `ch03:t22`, `ch03:t23`, `ch03:t24`, `ch03:t25`, `ch03:t26`, `ch03:t27`, `ch03:t32` | `regression_tdd` | `src/py/tests/unit/extensions/sqlspec/adapters/test_*.py`, `src/py/tests/unit/db/adapters/{mysql,mssql,bigquery}/test_driver.py` |
@@ -213,14 +213,13 @@ Defer final OKF knowledge promotion, ADR authoring, and public changelog updates
 
 ## 5. Implementation Plan
 
-- [ ] t37 — Capture the response status on request DIContext scopes for plugin-flagged routes (tasks/t37-request-scope-response-status-capture.md)
-Every active task keeps `estimated_loc <= 300` and separates `files:` and `tests:` across tasks that can execute concurrently. The six original fine-grained ADK codec-swap tasks are consolidated into two mechanical tasks (`ch03:t26` and `ch03:t27`), with superseded worksheets marked `deferred`.
+The six deferred ADK worksheets are covered by `ch03:t26` and `ch03:t27`.
 
 ### Task Checklist
 
-- [ ] ch03:t01 — Add `DIContext` attachments, `response_status`, callback teardown, and provider `DIContext` injection (tasks/t01-dicontext-attachments-and-provider-injection.md)
+- [~] ch03:t01 — Add `DIContext` attachments, `response_status`, callback teardown, and provider `DIContext` injection (tasks/t01-dicontext-attachments-and-provider-injection.md)
 - [ ] ch03:t02 — Refactor `SQLSpecPlugin` to route-scoped lock-free `DIContext` teardown (tasks/t02-route-scoped-lock-free-sqlspec-plugin.md)
-- [ ] ch03:t03 — Implement Rust `RawJsonResponse` and `RawMsgPackResponse` with PEP 3118 and native batch fastpath (tasks/t03-rust-raw-json-msgpack-response-types.md)
+- [~] ch03:t03 — Implement Rust `RawJsonResponse` and `RawMsgPackResponse` with PEP 3118 and native batch fastpath (tasks/t03-rust-raw-json-msgpack-response-types.md)
 - [ ] ch03:t04 — Register `RawJsonResponse` and `RawMsgPackResponse` in `_vertebra.pyi`, `_DIRECT_SUBMIT_TYPES`, and `_fastpath_core.py` (tasks/t04-direct-submit-raw-response-python-wiring.md)
 - [ ] ch03:t05 — Add shared `RowWireEncoder` trait, JSON and MsgPack sinks, `RawBytesCapsule`, and `PyObject_Vectorcall` `rows_to_structs` in `vertebra-db` (tasks/t05-vertebra-db-row-wire-encoder-and-capsule.md)
 - [ ] ch03:t06 — Fix Postgres UUID projection, add `JsonDecodeMode::Raw`, and implement Postgres `RowWireEncoder` and cursor helpers (tasks/t06-postgres-uuid-raw-json-and-wire-encoder.md)
@@ -234,8 +233,8 @@ Every active task keeps `estimated_loc <= 300` and separates `files:` and `tests
 - [ ] ch03:t14 — Update `_duckdb.pyi` and wire direct wire encoding, raw JSON, and `fetch_structs` on Python DuckDB drivers (tasks/t14-duckdb-stubs-and-py-drivers.md)
 - [ ] ch03:t15 — Add `ArrowCursor.to_json_buffer()`, `to_msgpack_buffer()`, `to_structs()`, and zero-copy PEP 3118 `write_ipc_to_shm` (tasks/t15-arrow-cursor-direct-buffers-structs-and-zero-copy-shm.md)
 - [ ] ch03:t16 — Add `return_format`, `json_decode_mode="raw"`, `select_raw_json_value()`, vectorcall `select*`, cached `StoragePipeline`, and centralized `StatementConfig` (tasks/t16-sqlspec-base-driver-return-format-raw-json-vectorcall-pipeline.md)
-- [ ] ch03:t17 — Add `execute_dml` to sync and async MySQL native drivers (tasks/t17-mysql-execute-dml.md)
-- [ ] ch03:t18 — Add `execute_dml` to sync and async MSSQL native drivers (tasks/t18-mssql-execute-dml.md)
+- [~] ch03:t17 — Add `execute_dml` to sync and async MySQL native drivers (tasks/t17-mysql-execute-dml.md)
+- [~] ch03:t18 — Add `execute_dml` to sync and async MSSQL native drivers (tasks/t18-mssql-execute-dml.md)
 - [ ] ch03:t19 — Bind direct `execute_with_description` and `execute_dml` cache-hit executors and `execute` `@overloads` on Oracle SQLSpec drivers (tasks/t19-postgres-oracle-sqlspec-direct-bindings.md)
 - [ ] ch03:t20 — Add `execute_dml` on BigQuery native drivers and bind direct cache-hit executors on BigQuery SQLSpec drivers (tasks/t20-bigquery-execute-dml-and-direct-bindings.md)
 - [ ] ch03:t21 — Bind direct `execute_with_description` and `execute_dml` cache-hit executors on Spanner SQLSpec drivers (tasks/t21-spanner-sqlspec-direct-bindings.md)
@@ -255,25 +254,41 @@ Every active task keeps `estimated_loc <= 300` and separates `files:` and `tests
 - [ ] ch03:t33 — Eliminate triple copy in `src/py/vertebra/extensions/sqlspec/provider/arrow.py::_write_vtbarrow_cursor` and cache URI/root in `ObjectStoreBackend._qualify` (tasks/t33-provider-arrow-zero-copy-and-storage-qualify-cache.md)
 - [ ] ch03:t34 — Emit positional rows in `_BaseSQLSpecProvider` and remove double-encode in `_should_spill_select` (tasks/t34-broker-rpc-schema-and-provider-base.md)
 - [ ] ch03:t35 — Emit positional rows from SQLSpec providers and wire cached-statement execution plus vectorcall hydration on `Proxy*Driver` (tasks/t35-provider-sync-async-and-proxy-cached-vectorcall.md)
-- [ ] ch03:t36 — Remove redundant JSON and MessagePack passes in `postgres/change_stream.py` and `framework/live.py` (tasks/t36-eliminate-redundant-json-passes-queues-cdc-live.md)
+- [~] ch03:t36 — Remove redundant JSON and MessagePack passes in `postgres/change_stream.py` and `framework/live.py` (tasks/t36-eliminate-redundant-json-passes-queues-cdc-live.md)
+
+- [ ] ch03:t37 — Capture the response status on request DIContext scopes for plugin-flagged routes (tasks/t37-request-scope-response-status-capture.md)
 
 ### Execution Order
 
-1. **Step 1 (Parallel)**: `ch03:t01`, `ch03:t03`, `ch03:t17`, `ch03:t18`, `ch03:t36` (separate DI/`_args.py`, `vertebra-py` response, MySQL, MSSQL, and CDC/`LiveState` files).
-2. **Step 2 (Serialized `_vertebra` Rebuild)**: `ch03:t04` (after `t01`, `t03`, `t17`, `t18`, `t36`; edits `server/_responses.py`, `server/_fastpath_core.py`, and `_vertebra.pyi`, runs `make dev-ext EXT=core` and `mypy.stubtest vertebra._vertebra` alone with zero concurrent Python `pytest` or companion `maturin develop` workers).
-3. **Step 3 (Parallel)**: `ch03:t02` (after `t01`, `t04`), `ch03:t05` (after `t04`).
-4. **Step 4 (Serialized `_vertebra` Rebuild)**: `ch03:t12` (after `t02`, `t04`, `t05`; edits `vertebra-db/src/duckdb/mod.rs`, `vertebra-py/src/db/codecs.rs`, `_vertebra.pyi`, `duckdb/config.py`, and `vertebra-duckdb/src/values.rs`, running `make dev-ext EXT=core` and `mypy.stubtest vertebra._vertebra` alone).
-5. **Step 5 (Serialized `_vertebra` Rebuild)**: `ch03:t15` (after `t04`, `t05`, `t12`; edits `vertebra-py/src/db/cursor.rs`, `db/arrow.py`, and `_vertebra.pyi`, running the final `make dev-ext EXT=core` and `mypy.stubtest vertebra._vertebra` alone before any companion-extension build starts).
-6. **Step 6 (Parallel)**: `ch03:t06` (after `t05`, `t15`), `ch03:t10` (after `t05`, `t15`), `ch03:t13` (after `t05`, `t12`, `t15`), `ch03:t33` (after `t15`).
-7. **Step 7 (Parallel)**: `ch03:t07` (after `t06`), `ch03:t11` (after `t10`), `ch03:t14` (after `t13`), `ch03:t34` (after `t33`).
-8. **Step 8**: `ch03:t08` (after `t07`).
-9. **Step 9**: `ch03:t09` (after `t08`).
-10. **Step 10**: `ch03:t16` (after `t04`, `t09`, `t11`, `t14`, `t15`).
-11. **Step 11 (Parallel)**: `ch03:t19` (after `t16`), `ch03:t20` (after `t16`), `ch03:t21` (after `t16`), `ch03:t22` (after `t16`), `ch03:t23` (after `t12`, `t16`), `ch03:t24` (after `t16`), `ch03:t25` (after `t16`), `ch03:t35` (after `t16`, `t34`).
-12. **Step 12 (Parallel)**: `ch03:t26` (after `t23`, `t24`, `t25`), `ch03:t27` (after `t17`, `t18`, `t24`, `t25`).
-13. **Step 13**: `ch03:t32` (after `t22`, `t23`, `t24`, `t25`, `t26`, `t27`).
+Start after the routing and serializer reviews. Within each step, run independent work in groups of up to four workers.
+Run `make dev-ext` and stub checks for `t04`, `t12` and `t15` in isolation.
+Serialize all extension installs and keep Python tests out of the environment during installation.
+Status capture in `t37` precedes the plugin switch in `t02`.
 
-### Quiet Verification Commands
+1. `ch03:t01`, `ch03:t03`, `ch03:t17`, `ch03:t18`, `ch03:t36`
+2. `ch03:t04`
+3. `ch03:t37`, `ch03:t05`
+4. `ch03:t02`
+5. `ch03:t12`
+6. `ch03:t15`
+7. `ch03:t06`, `ch03:t10`, `ch03:t13`, `ch03:t33`
+8. `ch03:t07`, `ch03:t11`, `ch03:t14`, `ch03:t34`
+9. `ch03:t08`
+10. `ch03:t09`
+11. `ch03:t16`
+12. `ch03:t19`, `ch03:t20`, `ch03:t21`, `ch03:t22`, `ch03:t23`, `ch03:t24`, `ch03:t25`, `ch03:t35`
+13. `ch03:t26`, `ch03:t27`
+14. `ch03:t32`
+
+### Fast Chapter Gate
+
+Run once with the extensions built by the worksheets. Keep this check under 60 seconds.
+
+```bash
+uv run --no-sync pytest -q --tb=short src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py src/py/tests/unit/extensions/sqlspec/test_driver.py src/py/tests/unit/server/test_zero_copy_buffer.py src/py/tests/unit/db/test_arrow.py
+```
+
+### Extended verification for `ch08`
 
 Rebuild touched PyO3 extensions before running Python tests and stub checks:
 
@@ -296,7 +311,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec src/py/tests/unit/f
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Chapter State**: `status: stable`, `state: planned`, `planning_status: complete`, `plan_revision: 2`, anchored at `ac9f8e6`.
-- **Completed Tasks**: `0 / 32` active (`6` legacy ADK tasks deferred after consolidation into `ch03:t26` and `ch03:t27`).
-- **Ready Tasks**: `ch03:t01`, `ch03:t03`, `ch03:t17`, `ch03:t18`, and `ch03:t36` have no intra-chapter prerequisites once upstream chapters `ch01-wire-routing-discovery` and `ch02-serializers-bridge-caches` close.
-- **Remaining Work**: Execute the 32 active tasks in dependency order (Steps 1–13), verify zero remaining `sqlspec.utils.serializers` imports via `rg`, run the quiet verification commands above, and hand off to `ch04-runtime-drivers-ingress-perf`.
+The chapter has 33 pending tasks. Start with step 1 after both upstream reviews.
+Check that `rg 'sqlspec.utils.serializers' src/py/vertebra/extensions/sqlspec` finds no imports before advancing to `ch04`.

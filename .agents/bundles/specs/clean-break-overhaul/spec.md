@@ -15,8 +15,8 @@ chapters:
   - ch07-frontend-hmr-and-ts-sdk
   - ch06-monolith-rewrites
   - ch08-annotations-docs-verification
-current_chapter: ch01-wire-routing-discovery
-current_task: ch01:t20
+current_chapter: ch03-sqlspec-data-plane
+current_task: ch03:t01
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -314,12 +314,12 @@ Work is partitioned into eight cohesive chapters coordinated through [the chapte
 ### Chapter Execution Checklist
 
 - [x] [eb524a03] ch02-serializers-bridge-caches — `msgspec>=0.23.0`, Unified Serializer Pool, L1/L2 `msgspec_bridge.rs`, Vectorcall Hydration & Struct GC Safety (chapters/ch02-serializers-bridge-caches/spec.md)
-- [~] ch01-wire-routing-discovery — Wire Protocol v2, PyO3 `matchit` Router, Discovery, Ingress TLS/WS Wiring & WS Bridge (chapters/ch01-wire-routing-discovery/spec.md)
+- [x] [67bd21a8] ch01-wire-routing-discovery — Wire Protocol v2, PyO3 `matchit` Router, Discovery, Ingress TLS/WS Wiring & WS Bridge (chapters/ch01-wire-routing-discovery/spec.md)
 - [~] ch03-sqlspec-data-plane — Route-Scoped Lock-Free `SQLSpecPlugin`, Direct DB-to-HTTP `RawJsonResponse`/`RawMsgPackResponse` & Driver/Pipeline Cleanups (chapters/ch03-sqlspec-data-plane/spec.md)
 - [ ] ch04-runtime-drivers-ingress-perf — DuckDB `prepare_cached`, SQLite Caches, 2-Hop Async Drivers, Storage & Ingress Fast Paths, Benchmark Parity (chapters/ch04-runtime-drivers-ingress-perf/spec.md)
 - [ ] ch05-dead-code-and-dedup — 17 MiB `BatchWriter` & Dead Code Removal, 6,674 LOC SQL Queue Consolidation, KV Store & Helper Dedup (chapters/ch05-dead-code-and-dedup/spec.md)
 - [ ] ch07-frontend-hmr-and-ts-sdk — Unified Rust Dev HMR, Import-Map Subpath Fix & `@vertebra/client` Clean-Break Overhaul (chapters/ch07-frontend-hmr-and-ts-sdk/spec.md)
-- [~] ch06-monolith-rewrites — Cohesive Python Package Splits, Rust Module Splits & `tests.rs` Extraction (chapters/ch06-monolith-rewrites/spec.md)
+- [ ] ch06-monolith-rewrites — Cohesive Python Package Splits, Rust Module Splits & `tests.rs` Extraction (chapters/ch06-monolith-rewrites/spec.md)
 - [ ] ch08-annotations-docs-verification — Repo-Wide Future-Annotations Removal (`#355`), `#352`/`#353` Stability, OKF Knowledge/ADRs, Changelog & Full Release Check (chapters/ch08-annotations-docs-verification/spec.md)
 
 ### Execution Order
@@ -363,7 +363,7 @@ make bench
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- The next chapter is `ch01-wire-routing-discovery`. The task worksheets track implementation commits and the chapter specs record reviews.
+- The next chapter is `ch03-sqlspec-data-plane`. The task worksheets track implementation commits and the chapter specs record reviews.
 - **Path Contract (`#356`)**: `Request.path` is normalized for native handlers; `Request.raw_path` is the bytes as sent; ASGI `scope["path"]`, WSGI `PATH_INFO`, and framework URL matching use the path as sent, so mounted and primary ASGI and WSGI apps keep their own trailing-slash rules.
 - The routing chapter covers guard arguments and OpenAPI dependency declarations informed by Litestar PRs #5361 and #4896.
 - Check each remaining chapter against the current symbols before implementation. The execution order is SQLSpec, runtime and drivers, dead code, frontend, module splits, then annotations and verification.
