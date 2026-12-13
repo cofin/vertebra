@@ -10,6 +10,7 @@ import pytest
 
 import vertebra._duckdb as native_duckdb_mod
 from vertebra._duckdb import AsyncDuckDBClient, SyncDuckDBClient
+from vertebra._vertebra import duckdb_bootstrap_statements
 from vertebra.db import (
     DatabaseError,
     DataError,
@@ -313,7 +314,7 @@ async def test_duckdb_driver_base_bootstrap_closed_and_loose_config_coercion() -
         assert async_driver._client.max_connections == 2
         coerced_kwargs = sync_driver._native_client_kwargs(())
         assert coerced_kwargs["max_connections"] == 2
-        assert coerced_kwargs["parquet_metadata_cache"] is True
+        assert coerced_kwargs["parquet_metadata_cache"] is False
     finally:
         sync_driver.close()
         await async_driver.close()
@@ -506,3 +507,22 @@ def test_duckdb_secret_config_executes_against_duckdb() -> None:
         assert secret == {"name": "http_lake", "type": "http"}
     finally:
         client.close()
+
+
+def test_memory_bootstrap_avoids_optional_extensions() -> None:
+    assert duckdb_bootstrap_statements() == ["SET memory_limit = '2048MB'", "SET threads = 4"]
+    assert DuckDBConfig().bootstrap_statements() == ["SET memory_limit = '512MB'", "SET threads = 4"]
+
+
+@pytest.mark.parametrize(
+    ("setting", "sql"),
+    [
+        ("parquet_metadata_cache", "SET parquet_metadata_cache = true"),
+        ("httpfs_connection_caching", "SET http_keep_alive = true"),
+        ("enable_http_metadata_cache", "SET enable_http_metadata_cache = true"),
+    ],
+)
+def test_cache_options_are_independent(setting: str, sql: str) -> None:
+    options: dict[str, Any] = {setting: True}
+    assert duckdb_bootstrap_statements(**options)[2:] == [sql]
+    assert DuckDBConfig(**options).bootstrap_statements()[2:] == [sql]

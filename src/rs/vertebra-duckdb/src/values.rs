@@ -2,7 +2,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DuckValue};
+use pyo3::exceptions::PyModuleNotFoundError;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple,
 };
@@ -12,6 +14,22 @@ use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 
 use crate::errors::DuckDBClientError;
 use crate::inner::{ArrowResultPayload, BoundParams, BulkLoadSource, ShmArrowPayload};
+
+fn encode_json_param(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    static ENCODER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let py = obj.py();
+    let encoder = ENCODER.get_or_try_init(py, || -> PyResult<_> {
+        let function = match py.import("vertebra.utils.serializers") {
+            Ok(module) => module.getattr("encode_json")?,
+            Err(err) if err.is_instance_of::<PyModuleNotFoundError>(py) => {
+                py.import("json")?.getattr("dumps")?
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(function.unbind())
+    })?;
+    encoder.bind(py).call1((obj,))?.extract()
+}
 
 fn py_to_duck_value(obj: &Bound<'_, PyAny>) -> Result<DuckValue, DuckDBClientError> {
     if obj.is_none() {
@@ -66,21 +84,8 @@ fn py_to_duck_value(obj: &Bound<'_, PyAny>) -> Result<DuckValue, DuckDBClientErr
         || obj.is_instance_of::<PyList>()
         || obj.is_instance_of::<PyTuple>()
     {
-        let py = obj.py();
-        let serialized = if let Ok(serializers_mod) = py.import("vertebra.utils.serializers") {
-            serializers_mod
-                .call_method1("encode_json", (obj,))
-                .and_then(|v| v.extract::<String>())
-                .map_err(|e: PyErr| DuckDBClientError::Data(e.to_string()))?
-        } else {
-            let json_mod = py
-                .import("json")
-                .map_err(|e| DuckDBClientError::Data(e.to_string()))?;
-            json_mod
-                .call_method1("dumps", (obj,))
-                .and_then(|v| v.extract::<String>())
-                .map_err(|e: PyErr| DuckDBClientError::Data(e.to_string()))?
-        };
+        let serialized =
+            encode_json_param(obj).map_err(|e| DuckDBClientError::Data(e.to_string()))?;
         return Ok(DuckValue::Text(serialized));
     }
     if obj
@@ -518,6 +523,20 @@ pub(crate) fn shm_payloads_to_py_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_bind_encoder_survives_invalid_input() {
+        Python::attach(|py| {
+            let bad = py.eval(c"[object()]", None, None).unwrap();
+            let error = encode_json_param(&bad).unwrap_err();
+            assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+            let valid = py.eval(c"[123]", None, None).unwrap();
+            assert_eq!(
+                py_to_duck_value(&valid).unwrap(),
+                DuckValue::Text("[123]".into())
+            );
+        });
+    }
 
     #[test]
     fn test_extract_bound_params_exact_containers() {

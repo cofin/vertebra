@@ -26,9 +26,9 @@ impl Default for DuckdbConfig {
             path: ":memory:".to_string(),
             memory_limit_mb: 2048,
             threads: 4,
-            parquet_metadata_cache: true,
-            httpfs_connection_caching: true,
-            enable_http_metadata_cache: true,
+            parquet_metadata_cache: false,
+            httpfs_connection_caching: false,
+            enable_http_metadata_cache: false,
         }
     }
 }
@@ -36,31 +36,21 @@ impl Default for DuckdbConfig {
 impl DuckdbConfig {
     /// Generate DuckDB 2.0-safe post-initialization `SET` statements.
     ///
-    /// Note: `parquet_metadata_cache` MUST be applied as a post-init `SET` statement
-    /// rather than a startup config parameter because DuckDB 2.0 evaluates startup config
-    /// options before autoloading the `parquet` extension.
+    /// DuckDB autoloads extensions when their settings are referenced, even
+    /// when setting them to false. Emit only options requested by the caller.
     pub fn bootstrap_statements(&self) -> Vec<String> {
         let mut stmts = Vec::with_capacity(5);
         stmts.push(format!("SET memory_limit = '{}MB'", self.memory_limit_mb));
         stmts.push(format!("SET threads = {}", self.threads.max(1)));
-        let pq_cache = if self.parquet_metadata_cache {
-            "true"
-        } else {
-            "false"
-        };
-        stmts.push(format!("SET parquet_metadata_cache = {pq_cache}"));
-        let httpfs_cache = if self.httpfs_connection_caching {
-            "true"
-        } else {
-            "false"
-        };
-        stmts.push(format!("SET httpfs_connection_caching = {httpfs_cache}"));
-        let http_meta = if self.enable_http_metadata_cache {
-            "true"
-        } else {
-            "false"
-        };
-        stmts.push(format!("SET enable_http_metadata_cache = {http_meta}"));
+        if self.parquet_metadata_cache {
+            stmts.push("SET parquet_metadata_cache = true".into());
+        }
+        if self.httpfs_connection_caching {
+            stmts.push("SET http_keep_alive = true".into());
+        }
+        if self.enable_http_metadata_cache {
+            stmts.push("SET enable_http_metadata_cache = true".into());
+        }
         stmts
     }
 }
@@ -72,14 +62,24 @@ mod tests {
     #[test]
     fn test_duckdb_2_0_safe_bootstrap_statements() {
         let cfg = DuckdbConfig::default();
-        let stmts = cfg.bootstrap_statements();
+        assert_eq!(
+            cfg.bootstrap_statements(),
+            ["SET memory_limit = '2048MB'", "SET threads = 4"]
+        );
+        let stmts = DuckdbConfig {
+            parquet_metadata_cache: true,
+            httpfs_connection_caching: true,
+            enable_http_metadata_cache: true,
+            ..cfg
+        }
+        .bootstrap_statements();
         assert_eq!(
             stmts,
             vec![
                 "SET memory_limit = '2048MB'",
                 "SET threads = 4",
                 "SET parquet_metadata_cache = true",
-                "SET httpfs_connection_caching = true",
+                "SET http_keep_alive = true",
                 "SET enable_http_metadata_cache = true",
             ]
         );

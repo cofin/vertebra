@@ -344,9 +344,9 @@ pub fn rewrite_mssql_placeholders(py: Python<'_>, sql: &str) -> (String, usize) 
     path=":memory:",
     memory_limit_mb=2048,
     threads=4,
-    parquet_metadata_cache=true,
-    httpfs_connection_caching=true,
-    enable_http_metadata_cache=true
+    parquet_metadata_cache=false,
+    httpfs_connection_caching=false,
+    enable_http_metadata_cache=false
 ))]
 pub fn duckdb_bootstrap_statements(
     path: &str,

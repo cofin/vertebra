@@ -1754,9 +1754,9 @@ def duckdb_bootstrap_statements(
     path: str = ":memory:",
     memory_limit_mb: int = 2048,
     threads: int = 4,
-    parquet_metadata_cache: bool = True,
-    httpfs_connection_caching: bool = True,
-    enable_http_metadata_cache: bool = True,
+    parquet_metadata_cache: bool = False,
+    httpfs_connection_caching: bool = False,
+    enable_http_metadata_cache: bool = False,
 ) -> list[str]: ...
 
 @final
