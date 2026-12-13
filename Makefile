@@ -203,10 +203,7 @@ build-pgo: ts-build                                 ## Build PGO-optimized relea
 # =============================================================================
 # Test
 # =============================================================================
-.PHONY: rs-test
-rs-test:                                            ## Run Rust tests (all features + non-http3 fail-loud check)
-	@rm -rf /dev/shm/test-* /dev/shm/*vertebra* 2>/dev/null || true
-	if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
+define rust_test_env
 	py_extra_paths="$(CURDIR)/src/py"
 	if [ -n "$${PYO3_PYTHON:-}" ] && [ -x "$${PYO3_PYTHON}" ]; then
 		export PYTHONHOME="$$("$${PYO3_PYTHON}" -c 'import sys; print(sys.base_prefix)')"
@@ -222,6 +219,13 @@ rs-test:                                            ## Run Rust tests (all featu
 		export PYO3_PYTHON="$$(realpath "$${PYO3_PYTHON}")"
 	fi
 	export PYTHONPATH="$${py_extra_paths}$${PYTHONPATH:+:$${PYTHONPATH}}"
+endef
+
+.PHONY: rs-test
+rs-test:                                            ## Run Rust tests (all features + non-http3 fail-loud check)
+	@rm -rf /dev/shm/test-* /dev/shm/*vertebra* 2>/dev/null || true
+	if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
+	$(rust_test_env)
 	cd src/rs
 	cargo test --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
 	cargo test -p vertebra-http --features tls,compression --lib config::tests
@@ -305,7 +309,10 @@ oracle-test:                                        ## Run Oracle Rust unit test
 .PHONY: postgres-test
 postgres-test:                                      ## Run vertebra-postgres Rust tests and _postgres stubtest
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@PYTHONPATH="$(CURDIR)/src/py" cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres --locked
+	(
+	$(rust_test_env)
+	cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres --locked
+	)
 	@uv run --no-sync python -m mypy.stubtest vertebra._postgres
 	@echo "${OK} PostgreSQL extension tests passed"
 
