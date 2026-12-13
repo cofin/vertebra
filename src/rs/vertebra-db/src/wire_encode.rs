@@ -235,7 +235,7 @@ impl WireCellSink for MsgPackRowSink<'_> {
                 check_mp_len(raw.len())?;
                 let value = serde_json::from_slice(raw)
                     .map_err(|error| format!("Invalid JSON value: {error}"))?;
-                write_mp_json(out, &value)?;
+                write_mp_json(out, &value, &mut Some(raw))?;
             }
         }
         Ok(())
@@ -249,8 +249,35 @@ fn check_mp_len(len: usize) -> Result<(), String> {
     Ok(())
 }
 
+// serde_json can promote integers outside i64/u64 to f64. Revisit the original
+// tokens only once, and only for documents containing a float of that magnitude.
+fn check_mp_integers(mut raw: &[u8]) -> Result<(), String> {
+    while let Some(&byte) = raw.first() {
+        if !matches!(byte, b'"' | b'-' | b'0'..=b'9') {
+            raw = &raw[1..];
+            continue;
+        }
+        let mut tokens = serde_json::Deserializer::from_slice(raw).into_iter::<&RawValue>();
+        let token = tokens.next().unwrap().map_err(|e| e.to_string())?.get();
+        if byte != b'"'
+            && token.len() >= 20
+            && !token.contains(['.', 'e', 'E'])
+            && token.parse::<u64>().is_err()
+            && token.parse::<i64>().is_err()
+        {
+            return Err("JSON integer is out of range for MessagePack".into());
+        }
+        raw = &raw[tokens.byte_offset()..];
+    }
+    Ok(())
+}
+
 // The source document length bounds every nested string, array and map.
-fn write_mp_json(out: &mut Vec<u8>, value: &Value) -> Result<(), String> {
+fn write_mp_json(
+    out: &mut Vec<u8>,
+    value: &Value,
+    source: &mut Option<&[u8]>,
+) -> Result<(), String> {
     match value {
         Value::Null => out.push(0xc0),
         Value::Bool(value) => out.push(if *value { 0xc3 } else { 0xc2 }),
@@ -261,6 +288,11 @@ fn write_mp_json(out: &mut Vec<u8>, value: &Value) -> Result<(), String> {
             } else if let Some(v) = n.as_i64() {
                 write_mp_i64(out, v);
             } else if let Some(v) = n.as_f64() {
+                if v.abs() >= i64::MAX as f64
+                    && let Some(raw) = source.take()
+                {
+                    check_mp_integers(raw)?;
+                }
                 write_mp_f64(out, v);
             } else {
                 return Err("JSON number is out of range for MessagePack".into());
@@ -269,14 +301,14 @@ fn write_mp_json(out: &mut Vec<u8>, value: &Value) -> Result<(), String> {
         Value::Array(values) => {
             write_mp_array_hdr(out, values.len());
             for item in values {
-                write_mp_json(out, item)?;
+                write_mp_json(out, item, source)?;
             }
         }
         Value::Object(fields) => {
             write_mp_map_hdr(out, fields.len());
             for (key, item) in fields {
                 write_mp_str(out, key);
-                write_mp_json(out, item)?;
+                write_mp_json(out, item, source)?;
             }
         }
     }
@@ -541,6 +573,27 @@ mod tests {
         let encoded = b"\x81\xa6values\x97\xc0\xc2\xc3\xa1x\xff\x01\xcb\x3f\xe0\0\0\0\0\0\0";
         assert_eq!(packed(RawJson(json)), encoded);
         assert_eq!(packed(JsonText(json)), encoded);
+    }
+
+    #[test]
+    fn messagepack_rejects_json_integer_overflow_without_rounding() {
+        for raw in [
+            &br#"{"items":[18446744073709551616]}"#[..],
+            br#"[-9223372036854775809]"#,
+            br#"[1.5e30,{"nested":[12345678901234567890123456789]}]"#,
+        ] {
+            for cell in [WireCell::JsonText(raw), WireCell::RawJson(raw)] {
+                assert!(encode_rows_to_msgpack(&rows(&[cell])).is_err());
+                assert!(encode_rows_to_json(&rows(&[cell])).is_ok());
+            }
+        }
+        let limits = br#"[-9223372036854775808,18446744073709551615]"#;
+        let mut expected = vec![0x92];
+        expected.extend(packed(WireCell::I64(i64::MIN)));
+        expected.extend(packed(WireCell::U64(u64::MAX)));
+        assert_eq!(packed(WireCell::JsonText(limits)), expected);
+        let floats = br#"{"quoted":"\"18446744073709551616","values":[1.5e30,-1e20,18446744073709551616.0]}"#;
+        assert!(encode_rows_to_msgpack(&rows(&[WireCell::JsonText(floats)])).is_ok());
     }
 
     #[test]
