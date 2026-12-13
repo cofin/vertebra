@@ -6,7 +6,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ### FP-RT-01: SeqCst on futex wait words
 - **Applies to**: RT-03, RT-04
-- **Scope**: src/rs/vertebra-core/src/channel.rs, src/rs/vertebra-core/src/ipc.rs
+- **Scope**: src/rs/vertebra-core/src/channel/**, src/rs/vertebra-core/src/ipc.rs
 - **Do not flag**: Suggestions to weaken `Ordering::SeqCst` on `wait_read_ptr`/`wait_write_ptr`/`send_waiters`/`recv_waiters` to `Acquire`/`Release`.
 - **Why**: Store-load reordering between the cursor publish and the waiter load drops futex wakeups; see [shm gotchas](../../../bundles/knowledge/gotchas/shm-and-cross-platform-ipc.md).
 
@@ -14,7 +14,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ### FP-RT-02: Rust comments and safety invariants
 - **Applies to**: RT-01, PY-02
-- **Scope**: src/rs/vertebra-core/src/channel.rs
+- **Scope**: src/rs/vertebra-core/src/channel/**
 - **Do not flag**: `//` and `// SAFETY:` comments in Rust source code.
 - **Why**: The zero-inline-comment rule is Python-only; Rust safety comments are required by RT-01 and documented in [lock-free SHM](../../../bundles/knowledge/patterns/rust/lock-free-shm-and-sharding.md).
 

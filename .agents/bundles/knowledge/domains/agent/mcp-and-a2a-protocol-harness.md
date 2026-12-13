@@ -15,6 +15,9 @@ generated:
   by: flow/0.26.0
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 30416beb
   - by: agent:flow-learn
     at: "2026-12-12T01:56:52Z"
     commit: 565e5a797
@@ -61,6 +64,18 @@ verified:
     at: "2026-11-12T23:30:00Z"
     commit: 18baadcd
 sources:
+  - id: peer-validation
+    resource: repo:src/py/vertebra/agent/core/_validation.py::is_disallowed_ip
+    title: Shared address policy
+  - id: auth-common
+    resource: repo:src/py/vertebra/framework/auth/_common.py
+    title: Authentication utilities
+  - id: rpc-envelope
+    resource: repo:src/py/vertebra/agent/core/jsonrpc.py::_RawJSONRPCEnvelope
+    title: Deferred JSON-RPC decoding
+  - id: a2a-shared
+    resource: repo:src/py/vertebra/agent/a2a/service/shared.py
+    title: A2A response conversion
   - id: mcp-client
     resource: repo:src/py/vertebra/agent/mcp/client/facade.py::MCPClient
     title: "Unified multi-transport MCPClient and typed CallToolResult"
@@ -221,6 +236,9 @@ sources:
 - `MCPCore`, `A2AService`, and `AgentChatController` resolve their SSE broker on first use: a configured broker, else `HubStreamBroker` for a service mounted only on native routes with the hub transport ready, else the Python brokers; Python hosts call `require_python_streams()` [^src-agent-mcp-service-py].
 - `MCPClient(target)` picks its transport from the target: in-process `InMemoryMCPTransport` for an `MCPServer`, `MCPCore`, or `MCPHttpHandler`; `StdioMCPTransport` for a `StdioServerConfig` or argv; `MCPStreamableHttpClient` for an `http(s)://` URL; `MultiServerMCPTransport` for an `{"mcpServers": ...}` mapping, whose stdio entries require `allow_stdio=True` [^mcp-client] [^mcp-transports].
 - An MCP request does work proportional to the request: the combined schema digest is kept current on `put`, stateless list pages are served from encoded bytes with `304` decided first, skill packages are built once per catalog generation, and session and task stores expire lazily and index owners without scans [^src-vertebra-py-src-agent-rs] [^mcp-catalog-pages] [^mcp-cache-index].
+- `agent/core/_validation.py` centralizes IP classification and DNS resolution for SSRF checks. `framework/auth/_common.py` supplies shared UTC, security epoch and base64url helpers [^peer-validation][^auth-common].
+- `agent/core/jsonrpc.py` holds parameters as `msgspec.Raw` until dispatch to a known method. A2A converts model data with `to_json_builtins` [^rpc-envelope][^a2a-shared].
+- MCP splits OAuth, transport and tool catalog responsibilities across `agent/mcp/oauth_proxy/`, `client/` and `registry/`. The `agent/a2a/service/` package separates execution, streaming, shared helpers and v0.3 compatibility [^a2a-shared].
 <!-- truth: end -->
 
 ## 1. Dual-Mode MCP (`MCPCore`, Sessions, SSE, Skills & UI)
@@ -369,3 +387,7 @@ MCP resource reads preserve binary data and return private zero-TTL cache hints.
 [^src-agent-ui-builder-py]: `src/py/vertebra/agent/ui/builder.py` — A2UI v1.0 dual `Surface` builder and SEP-1865 HTML fallback.
 [^src-agent-aistudio-py]: `src/py/vertebra/agent/aistudio/exporter.py` — Google AI Studio Build exporter for Python 3.12+ and Node 22 runtimes.
 [^src-agent-live-gemini-py]: `src/py/vertebra/agent/live/gemini.py` — `GeminiLiveBridge` ASGI WebSocket mount and server-side tool dispatch.
+[^peer-validation]: `src/py/vertebra/agent/core/_validation.py::is_disallowed_ip` — Shared address policy.
+[^auth-common]: `src/py/vertebra/framework/auth/_common.py` — Authentication utilities.
+[^rpc-envelope]: `src/py/vertebra/agent/core/jsonrpc.py::_RawJSONRPCEnvelope` — Deferred JSON-RPC decoding.
+[^a2a-shared]: `src/py/vertebra/agent/a2a/service/shared.py` — A2A response conversion.

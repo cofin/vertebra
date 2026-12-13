@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 30416beb
   - by: agent:flow-executor
     at: "2026-12-11T16:40:00Z"
     commit: 8165d410
@@ -38,6 +41,9 @@ verified:
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
 sources:
+  - id: live-codec
+    resource: repo:src/py/vertebra/framework/live.py::StateDeltaFrame
+    title: Live frame serialization
   - id: src-framework-live-py
     resource: repo:src/py/vertebra/framework/live.py
     title: "Python implementation module (src/py/vertebra/framework/live.py)"
@@ -82,6 +88,7 @@ sources:
 - Applications supply the transport and decoding. `LiveStateRoom.broadcast_pending()` invokes its optional async publisher with encoded frames, and `LiveStateClient.applyServerDelta()` accepts decoded messages with 64-bit fields represented as `bigint`.
 - `LiveStateTicketMount` mounted on a `Vertebra` application serves authorized room WebSockets on the ingress in `Shm` and single-process `Embedded`; Rust owns origin, ticket, expiry, close codes, and fan-out, and Python runs once per connection, recheck, and client frame under `REALTIME_HANDLER_ID`.
 - `LiveStateRoom` accepts optional `project_snapshot`, `project_delta`, and `viewer_key` callbacks to project snapshots and deltas per visibility group onto `#`-delimited private topics (`"\x00rt:{prefix}:{channel}#{key}"`), keeping canonical unprojected `_history` and leaving unprojected rooms on the single-topic fast path. Projected broadcasts encode each distinct projected frame object once per delta and reuse the canonical bytes when `project_delta` returns the frame unchanged. A `project_delta` error withholds that delta from only the failing group: `broadcast_pending()` re-raises it after the other groups publish, and `handle_client_frame()` logs it without raising so the sender's socket stays open. When a group's projection returns the input frame, the room re-encodes that frame once; an in-place edit withholds the frame from every group. `_history` is a `deque(maxlen=max_history_size)` (default 1024, the CDC feed's `max_history_size` naming) of canonical frames, and `replay_since(last_sequence, principal)` returns `(sequence, frame)` pairs projected at replay time, or one `(history_sequence, snapshot)` pair outside the window.
+- `StateDeltaFrame` uses the shared `encode_msgpack_bytes` and `decode_msgpack` codecs for frame data. Grant fingerprints serialize sorted roles and scopes through the same encoder [^live-codec].
 <!-- truth: end -->
 
 Vertebra's Live Event State protocol synchronizes reactive state objects between Python (`vertebra.framework.live`) and TypeScript (`@vertebra/client/live`) using compact MessagePack array frames and 64-bit Hybrid Logical Clock (HLC) Last-Write-Wins (LWW) conflict resolution. `vertebra_core::protocol` holds the IPC control-plane flags, not LiveState types.
@@ -142,3 +149,4 @@ Apple arm64 WKWebView uses the `tauri://localhost` origin. The native smoke veri
 [^src-src-live-index-ts]: `src/ts/vertebra-client/src/live/index.ts` — TypeScript client module (src/ts/vertebra-client/src/live/index.ts).
 [^src-live-counter-example]: `docs/examples/live_state_and_ssr.py` serves the native HTTP live-state example.
 [^src-tests-live-test-ts]: `src/ts/vertebra-client/tests/live.test.ts` — TypeScript client module (src/ts/vertebra-client/tests/live.test.ts).
+[^live-codec]: `src/py/vertebra/framework/live.py::StateDeltaFrame` — Live frame serialization.

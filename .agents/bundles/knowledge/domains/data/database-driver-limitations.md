@@ -13,6 +13,9 @@ generated:
   by: flow/0.28.0
   at: "2026-11-12T01:15:00Z"
 verified:
+- by: agent:flow-docs
+  at: '2026-12-13T15:48:03Z'
+  commit: 30416beb
 - by: agent:flow-executor
   at: "2026-12-06T19:35:00Z"
   commit: 5f5ca22b
@@ -32,6 +35,18 @@ verified:
   at: "2026-11-14T17:15:00Z"
   commit: 1b191388
 sources:
+- id: duck-reuse
+  resource: repo:src/rs/vertebra-duckdb/src/exec.rs::prepare_cached
+  title: DuckDB cached statements
+- id: duck-options
+  resource: repo:src/py/vertebra/db/adapters/duckdb/config.py
+  title: DuckDB extension and statement-cache defaults
+- id: sqlite-epoch
+  resource: repo:src/rs/vertebra-sqlite/src/worker.rs::schema_epoch
+  title: SQLite schema invalidation
+- id: duck-bench
+  resource: repo:tools/benchmarks/adapters/sql/comparators.py
+  title: Approved comparator gaps
 - id: gcs-secrets
   resource: repo:src/py/vertebra/storage/_secrets.py::SyncGcsBearerSecretProvider
   title: Shipped DuckDB GCS OAuth2 bearer secret providers in vertebra.storage
@@ -143,6 +158,8 @@ sources:
 - **DuckDB & DataFusion**: Plain `:memory:` DuckDB databases are isolated per config while `:memory:<name>` shares named catalogs; `httpfs` 401/403 secret rotation relies on exception-message regex matching and re-raises without retrying [^duckdb-core] [^duckdb-secret] [^gcs-secrets] [^duckdb-driver]. `DataFusionEngine` defers registration without the `datafusion` wheel and fails closed on execution [^datafusion-core].
 - **Cloud IAM & Dialer Boundaries**: AWS RDS/DSQL and Azure Entra token providers refresh single-flight per event loop, refuse redirects, and cap responses at 1 MiB. Remote AWS/Azure configs default to `verify-full` and reject weaker modes (`disable`, `allow`, `prefer`); `external_account` WIF rejects `executable` sources; `MSSQLConfig` updates tokens via `set_aad_token` for future reconnects [^entra-auth] [^aws-sigv4-auth] [^mssql-entra] [^gcp-wif] [^aws-azure-rs-dialers] [^py-aws-azure-dialers] [^pg-mysql-cloud-tls].
 - **Stubs, CI & Arrow Hardening**: `_bigquery.pyi` and `_spanner.pyi` `TypedDict` shapes need `@typing.type_check_only` and `Mapping[str, Any]` protocol signatures [^driver-stubs]. Release wheels compile with `panic = "unwind"` so `catch_unwind` maps Rust panics to `PanicException`; `ArrowCursor` validates `CompiledIpcLayout` once, caches `validated`, guards `MAX_PYLIST_ROWS`, and checks signals every 4,096 rows / 1,024 batches [^cargo-release-profile] [^arrow-cursor-ipc] [^bench-arrow-ipc].
+- DuckDB uses `Connection::prepare_cached` for eligible statements. `statement_cache_size` defaults to 256 per connection and zero disables reuse. Plain `:memory:` connections start without loading `parquet` or `httpfs` [^duck-reuse][^duck-options].
+- The DuckDB comparator allows a gap for parameterized binds through the C API on the direct driver. The SQLSpec adapter has no such exception [^duck-bench].
 <!-- truth: end -->
 
 ## Cloud IAM, Dialers & Test Coverage Caveats
@@ -202,8 +219,8 @@ Comparatorless async timings: Spanner `2.52 ms`, BigQuery `54.34 ms`, PostgreSQL
 
 DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case. The direct driver takes 116.71 µs for a bound point select against 89.31 µs for the DuckDB wheel. The 1,000-row scan takes 77.71 µs against 175.02 µs. SQLSpec runs an unparameterized select in 38.54 µs against 219.13 µs. Only the direct driver retains a comparator exception.
 
-- Each DuckDB connection caches up to 256 prepared statements by default. Set `statement_cache_size=0` to disable reuse. A failed execution discards its cached statement. Schema changes and transaction rollback invalidate cached metadata.
-- SQLite compares live column names after stepping a statement. A schema change through a second connection can rename a column without changing the number of columns.
+- A failed execution discards the cached statement. Schema changes and transaction rollback invalidate cached metadata [^duck-reuse].
+- SQLite also compares live column names after stepping a statement. An external connection can rename a column without changing the column count [^sqlite-epoch].
 - **Sync Cursor (`cursor.rs::SyncDuckDBCursor`)**: `lastrowid` is always `None`. `TIMESTAMP` reads back as UTC-aware `datetime` and `UUID` as `str`. Empty `executemany` returns `rowcount == 0` without calling DuckDB or starting a lazy transaction.
 - Concurrent calls on the same async DuckDB cursor raise `InterfaceError`. Cancellation clears the previous result and signals the running statement. A late completion must leave any later execution intact.
 - **Driver & Secrets (`_sync.py`, `_async.py`)**: Drivers bind single-call methods on connect and swap to `_raise_closed` on close; `_client=` test doubles must implement `fetch_rows`, `fetch_dicts`, `fetch_value`, and `execute_dml`. Dynamic secrets refresh on open, lazily before query/DML/Arrow/transaction dispatch (`force=False` generation/interval check, failing loud when a required dynamic secret refresh fails rather than serving an expired token), on explicit `refresh_secrets()`, and on HTTP 401/403 (re-raising the original error with failed refresh attached as a note). `DuckDBSecretConfig.to_create_secret_sql()` emits `TEMPORARY SECRET` when `persistent=False`, permitted even on `read_only=True` connections. Native cursors are not context managers; close them in `try/finally`.
@@ -276,3 +293,7 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 [^oracle-core]: `src/py/vertebra/db/adapters/oracle/core.py::OracleCore` — Oracle native codec bindings (TNS, TTC session attributes, `VECTOR`, and `OSON`).
 [^mssql-core]: `src/py/vertebra/db/adapters/mssql/core.py::MSSQLCore` — MSSQL native placeholder rewriter binding.
 [^pg-core]: `src/py/vertebra/db/adapters/postgres/core.py::PostgreSQLCore` — PostgreSQL native JSONB and `PGCOPY` codec bindings.
+[^duck-reuse]: `src/rs/vertebra-duckdb/src/exec.rs::prepare_cached` — DuckDB cached statements.
+[^duck-options]: `src/py/vertebra/db/adapters/duckdb/config.py` — DuckDB extension and statement-cache defaults.
+[^sqlite-epoch]: `src/rs/vertebra-sqlite/src/worker.rs::schema_epoch` — SQLite schema invalidation.
+[^duck-bench]: `tools/benchmarks/adapters/sql/comparators.py` — Approved comparator gaps.

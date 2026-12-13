@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: '2026-11-04T04:33:00Z'
 verified:
+- by: agent:flow-docs
+  at: '2026-12-13T15:48:03Z'
+  commit: 30416beb
 - by: agent:codex
   at: '2026-11-29T02:53:38.051053+00:00'
   commit: 4a66a64f
@@ -24,6 +27,18 @@ verified:
   at: '2026-11-08T18:26:31.591504Z'
   commit: 067fa901
 sources:
+- id: codec-pool
+  resource: repo:src/py/vertebra/utils/serializers/_schema.py::get_thread_json_encoder
+  title: Thread-local encoder pools
+- id: gc-bases
+  resource: repo:src/py/vertebra/_typing.py::BaseStruct
+  title: Struct bases and garbage collection
+- id: codec-arena
+  resource: repo:src/py/vertebra/utils/serializers/_zero_copy.py::_acquire_writable_arena_buf
+  title: Safe scratch-buffer reuse
+- id: json-codec
+  resource: repo:src/py/vertebra/utils/serializers/_json.py
+  title: JSON encoding and typed decoding
 - id: src-vertebra-core-src-text-rs
   resource: repo:src/rs/vertebra-core/src/text.rs
   title: Rust implementation module (src/rs/vertebra-core/src/text.rs)
@@ -102,37 +117,39 @@ sources:
 
 <!-- truth: start -->
 - No module under `src/py/vertebra` outside `utils/serializers/` calls `msgspec.json.encode`, `msgspec.json.decode`, `msgspec.msgpack.encode`, `msgspec.msgpack.decode`, `json.dumps`, `json.loads`, or `orjson`.
-- `JSONSerializer.default()` and `MsgPackSerializer.default()` use double-checked locking (`_DEFAULT_LOCK`), typed decoders use a lock-protected bounded LRU `OrderedDict` (`_typed_decoders`, max `1024`), and `serializers/_schema.py` provides shared `is_uuid_instance` across JSON and MessagePack encoders.
+- With `msgspec>=0.23.0`, JSON and MessagePack use thread-local encoder pools keyed by `(enc_hook, decimal_format, uuid_format)`. Typed decoder tables publish copy-on-write snapshots [^codec-pool][^json-codec].
 - `vertebra.utils.{text,humanize,uuids}` bind directly to mandatory compiled Rust functions in `vertebra._vertebra` (`vertebra-core::{text,id}`) and stdlib `uuid` without pure-Python `_py_*` fallback tables or `_load_uuid_utils` test hooks, and `import_optional` fast-paths `sys.modules.get(module_name)` hits before probing `module_available`.
-- `BaseStruct`, `CamelizedBaseStruct`, `FrozenBaseStruct`, and `FrozenCamelizedStruct` configure `gc=False, omit_defaults=True, repr_omit_defaults=True` (with `frozen=True` on the frozen variants and `rename="camel"` on the camelized variants) and expose `.to_dict()` via `msgspec.structs.asdict`.
+- `BaseStruct` and `FrozenBaseStruct` inherit `gc=True`. Set `gc=False` only after checking that all fields hold primitives or acyclic values. A frozen struct can still contain a mutable container that points back to it [^gc-bases].
 - `async_` dispatches to `SyncPool.default()` only when `sys._is_gil_enabled()` returns `False`, and `SyncPool`, `CapacityLimiter`, and `PortalManager` rebuild their executor, semaphores, or provider when `os.getpid()` changes.
 - `vertebra.utils.config_tools` reads `[tool.vertebra]` (falling back to `[tool.vtb]`) and `vertebra.telemetry.LoggingConfig` reads `[tool.vertebra.logging]`.
+- A constant-time resize probe detects outstanding buffer exports. If a consumer still holds a view, the next encode uses fresh storage. `TypeCodecRegistry._cache` holds at most 1,024 plans [^codec-arena].
+- Use PEP 585 collections, PEP 604 unions and PEP 695 generics. For PEP 747 decoder targets, import `TypeForm` from `typing_extensions` under `TYPE_CHECKING` and quote `"TypeForm[T]"`. The import adds no runtime dependency [^json-codec].
 <!-- truth: end -->
 
 [`vertebra.utils`](../../../../../src/py/vertebra/utils/__init__.py)[^src-utils-init-py] is a namespace package (its `__init__.py` holds only a docstring) with no re-exports. Import from submodules. Module layout and lazy-import rules are covered in [module-and-class-layout](module-and-class-layout.md).
 
 ## 1. JSON & MessagePack Go Through `vertebra.utils.serializers`
 
-Every JSON or MessagePack encode or decode in `src/py/vertebra` goes through [`vertebra.utils.serializers`](../../../../../src/py/vertebra/utils/serializers/__init__.py)[^src-utils-serializers-init-py]. The package uses `msgspec.json` behind a lazily created process-wide `JSONSerializer` (`JSONSerializer.default()` / `get_default_json_serializer()` in [`_json.py`](../../../../../src/py/vertebra/utils/serializers/_json.py)[^src-utils-serializers-json-py]) and `msgspec.msgpack` behind [`MsgPackSerializer`](../../../../../src/py/vertebra/utils/serializers/_msgpack.py)[^src-utils-serializers-msgpack-py] (`MsgPackSerializer.default()` / `get_default_msgpack_serializer()`, `encode_msgpack_bytes`, `encode_msgpack_into`, `decode_msgpack`). Both `JSONSerializer.default()` and `MsgPackSerializer.default()` initialize `_default` under double-checked `_DEFAULT_LOCK = threading.Lock()`, and both `decode(...)` methods cache typed `Decoder` instances in a bounded LRU `OrderedDict` (`_typed_decoders`, capped at `_MAX_TYPED_DECODERS = 1024`) guarded by `self._decoder_lock` (promoting hits with `move_to_end`, evicting the oldest entry via `popitem(last=False)`, and falling back to an uncached `Decoder` when an unhashable `type` raises `TypeError`).
+`vertebra.utils.serializers` exposes JSON and MessagePack helpers backed by `JSONSerializer.default()` and `MsgPackSerializer.default()` [^src-utils-serializers-init-py].
 
 | Function | Behavior |
 |---|---|
 | `encode_json(data, *, as_bytes=False)` | Returns `str` (or `bytes` with `as_bytes=True`), typed with overloads. |
 | `encode_json_bytes(data)` | Returns UTF-8 `bytes`. Use it on hot paths and before writing to sockets, queues, or stores. |
 | `encode_json_into(data, buffer, offset=0)` | `msgspec` `Encoder.encode_into` into a caller-owned `bytearray` with zero stdlib fallback. |
-| `decode_json(data, *, decode_bytes=True, type=Any)` | Accepts `str` or `bytes` and caches typed `Decoder(type=...)` instances in the bounded LRU `_typed_decoders`. With `decode_bytes=False`, `bytes` input is returned unchanged. |
+| `decode_json(data, *, decode_bytes=True, type=Any)` | Passes `Buffer \| str` directly to msgspec. With `decode_bytes=False` it returns a `bytes` input unchanged. |
 | `format_json(value, *, indent=2)` | Pretty-prints with `msgspec.json.format`. |
-| `encode_msgpack_bytes(value)` / `encode_msgpack_into(value, buffer, offset=0)` / `decode_msgpack(raw, *, type=Any)` | Centralized MessagePack encoding and bounded-LRU typed decoding via `MsgPackSerializer`. |
+| `encode_msgpack_bytes`, `encode_msgpack_into`, `decode_msgpack` | MessagePack codecs support extension payloads via `msgspec.msgpack.Ext`. |
 
-`_normalize_supported_value` is the encoder `enc_hook`: it converts `datetime` (naive treated as UTC, `+00:00` → `Z`) and `date` to ISO 8601, `uuid.UUID`/`uuid_utils.UUID` (detected via shared `is_uuid_instance`) to `str`, `Decimal` to `float` (encode exact decimals as `str` first), `Enum` to `.value`, Pydantic/dataclass/attrs/`msgspec.Struct` instances to `dict`, and NumPy arrays/scalars to Python lists/scalars; unsupported types raise `TypeError("unsupported JSON value: ...")` directly without stdlib `json` fallback. `_numpy.py` exports `numpy_array_enc_hook`, `numpy_array_dec_hook`, and `numpy_array_predicate` (no-op when NumPy is absent).
+`encode_json_lines` and `decode_json_lines` expose the encoder and decoder methods `encode_lines` and `decode_lines`. Use `to_json_builtins` for JSON-compatible trees and `msgspec.Raw` for pre-encoded fragments. Decimal values default to strings [^json-codec].
 
 [`_zero_copy.py`](../../../../../src/py/vertebra/utils/serializers/_zero_copy.py)[^src-utils-serializers-zero-copy-py] provides `TypeCodecRegistry` (`TypeCodecPlan` classification across `msgspec_struct`, `pydantic`, `dataclass`, `attrs`, `typeddict`, `namedtuple`, `dict`, and `primitive`), thread-local `bytearray` scratch-arena encoders (`encode_json_into_arena`, `encode_msgpack_into_arena`), zero-copy gRPC Length-Prefixed-Message helpers (`encode_grpc_frame_bytes`, `encode_grpc_frame_into`, `decode_grpc_frame`, `decode_grpc_frames`), and `hydrate_rows_vectorcall` / `hydrate_one_vectorcall` / `orm_to_struct_vectorcall` wrappers that delegate to `vertebra._vertebra` when compiled and fall back cleanly to pure Python during documentation builds (`--only-group doc`).
 
 ## 2. Base Structs & Schema Dumping (`_schema.py`, `typing.py`)
 
 [`vertebra.typing`](../../../../../src/py/vertebra/typing.py) and [`vertebra.utils.serializers`](../../../../../src/py/vertebra/utils/serializers/__init__.py) export four canonical `msgspec.Struct` base classes, each providing `.to_dict()`:
-- `BaseStruct(Struct, gc=False, omit_defaults=True, repr_omit_defaults=True)` and `CamelizedBaseStruct(BaseStruct, rename="camel")` for mutable state objects.
-- `FrozenBaseStruct(Struct, frozen=True, gc=False, omit_defaults=True, repr_omit_defaults=True)` and `FrozenCamelizedStruct(FrozenBaseStruct, rename="camel", frozen=True)` for immutable wire models and configs.
+- `BaseStruct(Struct, gc=True, omit_defaults=True, repr_omit_defaults=True)` and `CamelizedBaseStruct(BaseStruct, rename="camel")` for mutable state objects.
+- `FrozenBaseStruct(Struct, frozen=True, gc=True, omit_defaults=True, repr_omit_defaults=True)` and `FrozenCamelizedStruct(FrozenBaseStruct, rename="camel", frozen=True)` for immutable wire models and configs.
 
 `_dump_msgspec_fields(value)` in [`_schema.py`](../../../../../src/py/vertebra/utils/serializers/_schema.py)[^src-utils-serializers-schema-py] extracts `msgspec.Struct` fields into a plain dictionary when invoked through the serializer `enc_hook`, while `resolve_uuid_utils_type()` (double-checked under `_UUID_CACHE_LOCK` using `UUID_UTILS_INSTALLED`) and `is_uuid_instance(value)` centralize `uuid.UUID` / `uuid_utils.UUID` detection for both `_json.py` and `_msgpack.py`. CDC change-feed envelope decoding and shared-feed local fan-out rules are documented in [Query Pipeline, CDC & Multi-Tenancy](../../domains/data/query-pipeline-cdc-and-tenancy.md).
 
@@ -196,3 +213,7 @@ Code generation reads the serialized field name from each msgspec descriptor. Ty
 [^src-tests-unit-utils-test-sync-tools-py]: `src/py/tests/unit/utils/test_sync_tools.py` — Python implementation module (src/py/tests/unit/utils/test_sync_tools.py).
 
 [^src-storage-codec-ownership]: `src/py/vertebra/storage/_arrow.py::_CodecBridge` — Storage codec scheduling and cancellation ownership.
+[^codec-pool]: `src/py/vertebra/utils/serializers/_schema.py::get_thread_json_encoder` — Thread-local encoder pools.
+[^gc-bases]: `src/py/vertebra/_typing.py::BaseStruct` — Struct bases and garbage collection.
+[^codec-arena]: `src/py/vertebra/utils/serializers/_zero_copy.py::_acquire_writable_arena_buf` — Safe scratch-buffer reuse.
+[^json-codec]: `src/py/vertebra/utils/serializers/_json.py` — JSON encoding and typed decoding.

@@ -12,6 +12,9 @@ generated:
   by: flow/0.40.0
   at: "2026-12-12T01:02:03Z"
 verified:
+- by: agent:flow-docs
+  at: '2026-12-13T15:48:03Z'
+  commit: 30416beb
 - by: agent:flow-learn
   at: "2026-12-12T01:56:52Z"
   commit: 565e5a797
@@ -28,6 +31,15 @@ verified:
   at: "2026-11-13T06:06:00Z"
   commit: 05d88d00
 sources:
+- id: wire-submit
+  resource: repo:src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw
+  title: Batch response handoff
+- id: wire-streams
+  resource: repo:src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame
+  title: Stream delivery
+- id: wire-frame
+  resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC
+  title: Response encoding and overflow handling
 - id: asgi-protocol-rs
   resource: repo:src/rs/vertebra-py/src/asgi/protocol.rs::AsgiProtocol
   title: Rust ASGI progressive stream flush and mid-stream FLAG_ERROR emission
@@ -39,7 +51,7 @@ sources:
   title: Embedded bridge correlation completion
 - id: ring-pair-rs
   resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::RingPair
-  title: SHM unary VRES and ordered VRSF streaming frames
+  title: Unified VRE2 SHM unary and streaming frames
 - id: shm-reader-rs
   resource: repo:src/rs/vertebra-http/src/dispatcher/shm_reader.rs::drain_worker
   title: Per-worker reader StreamPumpTable isolation and shutdown cancellation
@@ -161,6 +173,9 @@ sources:
 - Trailers on an async body iterator or from an ASGI app reach every HTTP/2 and HTTP/3 client; cleartext HTTP/2 needs `VERTEBRA_H2C=1`, since `serve_plain` otherwise speaks HTTP/1.1 only. Over HTTP/1.1, hyper 1.13 sends them only when the request carries `TE: trailers` and the chunked response lists each field in a `Trailer` header; otherwise the response ends without them. Python compression middleware leaves streamed bodies uncompressed [^http3-rs] [^plain-server-rs] [^server-guide].
 - WebSocket root targets: two top-level mounts at `/` resolve silently to the last one, while an ASGI or RSGI app at `/` inside a mounted `Vertebra` app beside another `/` target stops the worker with `WorkerStartupError("/", "websocket")` [^server-worker-py].
 - Vertebra flattens only isolated mounts with static or string prefix segments. Constrained parameters stay on the mount matcher so it can reject invalid values. If a parent HTTP or WebSocket route can reach the prefix, or a sibling mount overlaps it, the mount dispatcher serves the child. A root catch-all keeps all mounts on the dispatcher. [^app-ingress-table-py] [^server-main-rs].
+- `init_transport(mode)` selects the embedded `BatchBridge` (`"inprocess"`) or inherited SHM ring descriptors (`"shm"` on Unix). Use `submit_batch_raw` for unary replies and `submit_stream_frame` for ordered chunks [^wire-submit][^wire-streams].
+- Unary and streaming responses share a 24-byte `VRE2` header. The little-endian fields are magic (`u32`), correlation ID (`u64`), status and flags (`u16` each), then header and body lengths (`u32` each) [^wire-frame].
+- Small responses retain all 16 flag bits. Readers and writers must use the same frame layout [^wire-frame].
 <!-- truth: end -->
 
 ## Operational Context
@@ -203,3 +218,6 @@ Current server architecture and streaming transport details live in [ASGI, RSGI 
 [^server-guide]: `docs/usage/server-and-workers.md` — Trailer delivery by protocol and streamed compression.
 [^app-ingress-table-py]: `src/py/vertebra/framework/app/core.py::Vertebra.ingress_route_table` — Flattened mounted `Vertebra` route table emission.
 [^server-main-rs]: `src/rs/vertebra-http/src/main.rs` — Ingress router registration of flattened routes and fallback mounts.
+[^wire-submit]: `src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
+[^wire-streams]: `src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame` — Stream delivery.
+[^wire-frame]: `src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.

@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-12-12T01:58:02Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 30416beb
   - by: agent:flow-learn
     at: "2026-12-12T01:56:52Z"
     commit: 565e5a797
@@ -32,6 +35,27 @@ verified:
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
 sources:
+  - id: flat-routing
+    resource: repo:src/py/vertebra/framework/app/routing.py::build_ingress_route_table
+    title: Flattened routes and fallback mounts
+  - id: router-core
+    resource: repo:src/rs/vertebra-core/src/router.rs::Router
+    title: Request path and mount matching
+  - id: publish-documents
+    resource: repo:src/py/vertebra/framework/app/discovery.py::publish_discovery_document
+    title: Per-app discovery ownership
+  - id: raw-types
+    resource: repo:src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES
+    title: Directly submitted response classes
+  - id: raw-response
+    resource: repo:src/rs/vertebra-py/src/response.rs::RawJsonResponse
+    title: Immutable JSON and MessagePack response buffers
+  - id: mount-assets
+    resource: repo:src/rs/vertebra-http/src/assets/mod.rs
+    title: Static asset handling
+  - id: media-error
+    resource: repo:src/py/vertebra/framework/_exceptions.py::_UnrenderableMediaTypeError
+    title: Media-type rendering errors
   - id: src-routing-rs-fold
     resource: repo:src/rs/vertebra-http/src/routing.rs
     title: "Ingress router with trailing-slash folding"
@@ -111,7 +135,7 @@ sources:
     resource: repo:src/rs/vertebra-py/src/response.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/response.rs)"
   - id: src-server-handler-spec-content-type
-    resource: repo:src/py/vertebra/server/_handler_spec.py::_with_route_content_type
+    resource: repo:src/py/vertebra/server/_handler_spec.py::_attach_route_content_type
     title: "Route response content type decided from media_type or the return annotation"
   - id: litestar-issue-4473
     resource: https://github.com/litestar-org/litestar/issues/4473
@@ -133,10 +157,13 @@ sources:
 - `ProblemDetailsPlugin(ProblemDetailsConfig(...))` is an `InitPlugin` that registers `application/problem+json` handlers with `setdefault`, so user handlers win. It covers `ProblemDetailsException`, optionally every `HTTPException` (`enable_for_all_http_exceptions`), and mapped domain exceptions (`exception_to_problem_detail_map`, with `log_traceback_for` opting classes into traceback logging through `log_traceback_opt_in`).
 - `StaticFilesPlugin(StaticFilesConfig(...))` and `SPAPlugin(SPAConfig(...))` register `AppConfig.static_mounts` specs emitted by `Vertebra.build_offload_plan()` (`exclude_prefixes`, `precompressed`, `immutable_max_age`, `default_max_age`) alongside Python fallback middleware. Disk SPAs offload HTML (`html_mode=True`, zero Python routes), while manifest or custom-index SPAs set `html_mode=False`, exclude `index_file` from Rust when a manifest is set, and register internal `on_app_ready` `GET`/`HEAD` routes. Both runtimes block protected build metadata, `.vertebra/` paths, and Windows reserved device names, and set `Content-Type` from one case-insensitive extension table. Python fallback 404s raise `NotFoundException`, so the app's exception policy (including `ProblemDetailsPlugin`) renders them.
 - `@app.websocket(path)` and module-level `websocket(path)` build `Route(method="WEBSOCKET")` with frozen `WebSocketRouteOptions` (`subprotocols`, `allowed_origins`, `ws_security`, `receives`, `sends`) on `Route.websocket`; `WS` normalizes to `WEBSOCKET`, and paths under `/__vertebra/ws/` are rejected. `add_route` stores WebSocket routes in `websocket_routes` and stamped wrappers in the private `_websocket_handlers` map, never in `routes`, `handler_index`, or `_handlers`, and still calls `ReceiveRoutePlugin.receive_route`, which gives `SecurityPlugin` its plan. A route is served only when its handler is async and declares a parameter annotated with Vertebra's `WebSocket` (identity check after unwrapping `X | None`).
-- Default response content types match Litestar 2.x and are decided once when a route compiles. An explicit `media_type=` wins; otherwise a `str`, `bytes`, or `AnyStr` return annotation sends `text/plain; charset=utf-8` and any other annotation except `Response` sends `application/json`, so a `Literal["a", "b"]` handler sends the raw string as `application/json`. An explicit `media_type` also selects the body encoding as Litestar's `Response.render` does: `str` is UTF-8 encoded and bytes are sent unchanged under every type, so `media_type="application/json"` on a `-> str` handler sends the raw string; other results are JSON-encoded under `application/json` and `+json` types and MessagePack-encoded under `application/x-msgpack`; falsy results under `text/*` send an empty body; any other combination raises `ImproperConfigurationError`, which answers 500. A `content-type` the handler sets wins, and unannotated handlers send none.
+- `_attach_route_content_type` compiles the response header and encoder. Explicit `media_type` wins. A return annotation of `str`, `bytes`, `AnyStr` or a `Literal` made entirely of strings or bytes selects `text/plain; charset=utf-8` [^src-server-handler-spec-content-type].
 - `WebSocket` and `WebSocketConnectAuthorization` are framework seed types, served by request-scoped app-registry providers that read `request.state`; providers reach them through `TypeDependency[...]`, and HTTP routes that use either fail at handler compile time.
 - `WelcomePageRenderer` loads externalized `src/py/vertebra/framework/assets/welcome.html` and `welcome.css` via `importlib.resources` and binds unclaimed `GET /` only in debug or `VERTEBRA_DEV=1` mode without mutating `app.routes`.
 - `vertebra/__init__.py` and `vertebra/framework/__init__.py` enforce PEP 810 `__lazy_modules__` + PEP 562 `__getattr__` lazy imports (including `di`, `params`, `auth`, `database`, `realtime_auth`, `storage`, and `vite`), and all JSON and MessagePack serialization routes through `JSONSerializer` and `MsgPackSerializer` in `vertebra.utils.serializers`.
+- `framework/app/routing.py` builds the ingress route table and flattens eligible eager mounts. Parameterized mounts capture their prefix parameters. Matching folds repeated and trailing slashes while preserving `raw_path` [^flat-routing][^router-core].
+- Each app tracks its own active prefixes and discovery documents. Rust serves static mount assets through `vertebra-http/src/assets/` [^publish-documents][^mount-assets].
+- `_DIRECT_SUBMIT_TYPES` includes `RawJsonResponse` and `RawMsgPackResponse`. These immutable buffers already carry the encoded payload and media type. Submit them directly to avoid double encoding [^raw-types][^raw-response].
 <!-- truth: end -->
 
 [`vertebra`](../../../../../src/py/vertebra/__init__.py)[^src-init-py], [`vertebra.framework`](../../../../../src/py/vertebra/framework/__init__.py)[^src-framework-init-py], and [`vertebra.utils`](../../../../../src/py/vertebra/utils/__init__.py) define the Python-facing application container, pre-freeze configuration and plugin protocols, declarative router, PEP 810 `__lazy_modules__` exports, Inertia.js v3 protocol middleware, and JSON/MessagePack serialization primitives.
@@ -153,7 +180,7 @@ sources:
 | [`ProblemDetailsPlugin`](../../../../../src/py/vertebra/framework/problem_details.py)[^src-framework-problem-details-py] / [`ProblemDetailsConfig`](../../../../../src/py/vertebra/framework/problem_details.py) / [`ProblemDetailsException`](../../../../../src/py/vertebra/framework/problem_details.py) | `vertebra.framework.problem_details` | RFC 9457 support. `ProblemDetailsException(detail, *, status_code, type_, title, instance, headers, extra)` serializes through `to_dict()` (`type`, `title`, `status`, `detail`, `instance`, plus `extra` members). `ProblemDetailsConfig` is a frozen `msgspec.Struct(gc=False, kw_only=True)` with `enable_for_all_http_exceptions`, `exception_to_problem_detail_map`, `type_encoders`, `extra_headers`, and `log_traceback_for`. `ProblemDetailsPlugin.on_app_init` registers handlers on `AppConfig.exception_handlers` with `setdefault`, and `create_problem_details_response` encodes `PROBLEM_DETAILS_MEDIA_TYPE` (`application/problem+json`). |
 | [`Controller`](../../../../../src/py/vertebra/framework/_router.py)[^src-framework-router-py] | `vertebra.framework._router` | Declarative class-based route and procedure group (`path`, `dependencies`, `guards`, `exception_handlers`, `tags`, `sync_to_thread`) supporting both singleton instance binding and constructor dependency injection via `get_routes()` and `get_procedures()`. |
 | [`Router`](../../../../../src/py/vertebra/framework/_router.py) | `vertebra.framework._router` | Prefix route group (`__slots__ = ("dependencies", "exception_handlers", "guards", "prefix", "procedures", "routes", "tags")`) that collects functions decorated with module-level `get`/`post`/`put`/`delete`/`patch`, `Controller` classes/instances, `Procedure` instances, and nested `Router` instances via `register(target)` and `route_handlers`. |
-| [`Route`](../../../../../src/py/vertebra/framework/_router.py) / [`ParamSpec`](../../../../../src/py/vertebra/framework/_router.py) | `vertebra.framework._router` | Frozen `msgspec.Struct(gc=False)` (`cache_hash=True` on `ParamSpec`) with `method`, `path`, `handler`, `sync_to_thread: bool = False`, `dependencies`, `guards`, `exception_handlers`, `tags`, `status_code`, `media_type: str \| None`, and compiled `segments: tuple[str \| ParamSpec, ...]`. Stable FNV-1a 64-bit route IDs come from `handler_id(method, path)`; `extract_path_params(template, path)` coerces typed path parameters (`int`, `float`, `bool`, `uuid`, `path`, `str`). |
+| [`Route`](../../../../../src/py/vertebra/framework/_router.py) / [`ParamSpec`](../../../../../src/py/vertebra/framework/_router.py) | `vertebra.framework._router` | Frozen `Route` with GC enabled and a hash-cached, acyclic `ParamSpec` with `method`, `path`, `handler`, `sync_to_thread: bool = False`, `dependencies`, `guards`, `exception_handlers`, `tags`, `status_code`, `media_type: str \| None`, and compiled `segments: tuple[str \| ParamSpec, ...]`. Stable FNV-1a 64-bit route IDs come from `handler_id(method, path)`; `extract_path_params(template, path)` coerces typed path parameters (`int`, `float`, `bool`, `uuid`, `path`, `str`). |
 | [`WebSocket`](../../../../../src/py/vertebra/framework/_websocket.py)[^src-framework-websocket-py] / [`WebSocketRouteOptions`](../../../../../src/py/vertebra/framework/_router.py) / [`websocket`](../../../../../src/py/vertebra/framework/_router.py) | `vertebra.framework._websocket`, `vertebra.framework._router` | `WebSocket` wraps an ASGI `websocket` scope with the handshake `Request`, typed `path_params`, `query_params`, `headers`, `cookies`, offered `subprotocols` (connect-token forms removed), `accept(subprotocol, headers)` choosing by the route's preference order, `receive_*`/`iter_*`/`send_*` helpers (`1003` on a frame-kind mismatch, `1007` on invalid JSON, `WebSocketDisconnect` on client close), and idempotent `close` (reason truncated to 123 bytes). `websocket(path, ...)` takes the HTTP route keywords plus the `WebSocketRouteOptions` fields and raises `TypeError` for handlers it cannot serve. |
 | [`HandlerInfo`](../../../../../src/py/vertebra/framework/app/core.py) | `vertebra.framework.app` | Frozen `msgspec.Struct(gc=False, cache_hash=True)` storing per-handler index metadata (`handler_id`, `method`, `path`, `handler_name`, `sync_to_thread`) in `Vertebra.handler_index`. |
 | [`Request`](../../../../../src/rs/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs] | `vertebra._vertebra` | Lazy PyO3 proxy (`frozen, immutable_type`, conditional `freelist = 128`) over `Arc<BatchSnapshot>` + index implementing PEP 688 `__buffer__` (`memoryview(req)` and anchored zero-copy `body_view`), direct `batch.body(index)` slicing in `body`, `OnceLock`-cached `headers`, `method`, `path`, `raw_path`, `query`, `raw_query: bytes`, `handler_id`, `flags`, `request_id`, `asgi_scope()`, `wsgi_environ()`, `rsgi_scope()`, and `rsgi_protocol()`. |
@@ -161,9 +188,9 @@ sources:
 
 ### Response Content Types
 
-[`_with_route_content_type`](../../../../../src/py/vertebra/server/_handler_spec.py)[^src-server-handler-spec-content-type] resolves a route's `ResponseContentType` when its handler compiles, from `Route.media_type` or the return annotation, using Litestar 2.x rules. Every `text/*` type gains `; charset=utf-8`. Synchronous routes keep the pre-encoded header on `HandlerSpec.content_type`, and the batched raw submit path appends it to `str` and byte results. Asynchronous routes whose annotation admits `str` or bytes return a `Response` that carries the header, because the native coroutine driver submits plain `str` and byte results without headers. `_media_type_content_type` picks the body encoder for results other than `str` and bytes once per route and stores it on `ResponseContentType.encode`; the raw submit path calls it with the request's type encoders. `-> dict` routes without `media_type` keep `encode=None` and the default `encode_json_bytes` path with `application/json`. Tuple headers or a returned `Response` keep their own `content-type`. Litestar labels its error body with the route media type, while Vertebra error responses keep `application/json`.
+[`_attach_route_content_type`](../../../../../src/py/vertebra/server/_handler_spec.py)[^src-server-handler-spec-content-type] unwraps `Annotated` and type aliases before selecting a renderer. Other annotations default to JSON except `Response` subclasses. Unannotated byte returns have no automatic content type. Sync and async handlers share the same compiled header. Explicit response headers take precedence.
 
-Monitor Litestar issue [#4473](https://github.com/litestar-org/litestar/issues/4473)[^litestar-issue-4473]. It proposes that a `Literal[...]` return selects `text/plain` and that an explicit `media_type` also decides encoding. A maintainer endorses it, and Litestar 3.0 `main` does not include it yet. When Vertebra moves to Litestar 3.0 compatibility, it follows whatever Litestar 3.0 ships.
+A string result is UTF-8 encoded and byte results pass through unchanged. For other values, the MessagePack and JSON renderers apply request `type_encoders`. An unsupported value raises `_UnrenderableMediaTypeError`. The default non-debug 500 response has a JSON body and retains only `text/plain`, `application/json` or a `+json` content type. Other types fall back to `application/json` [^raw-types][^media-error].
 
 ## 2. Static Files & SPA Serving (`framework/static.py`)
 
@@ -215,8 +242,8 @@ Python `_MIME_TYPES` and Rust `mime_for_path` carry this table. Unlisted extensi
 | Symbol | Source | Responsibility |
 |---|---|---|
 | [`InertiaPlugin` / `SyncInertiaMiddleware` / `AsyncInertiaMiddleware`](../../../../../src/py/vertebra/framework/inertia/__init__.py)[^src-framework-inertia-init-py] | `vertebra.framework.inertia` | `InertiaPlugin` registers `SyncInertiaMiddleware` and `AsyncInertiaMiddleware` in `app.state` and DI (sharing `SSRPlugin` clients when configured) and activates native route negotiation in `vertebra.server._handler_spec`, converting `InertiaResponse` returns into full-page HTML shell / SSR replies, `X-Inertia: true` JSON visits, or `409 Conflict` (`X-Inertia-Location`) redirects while supporting partial prop filtering (`X-Inertia-Partial-Data` / `Except`) and `X-Inertia-Reset` / `X-Inertia-Except-Once-Props` resolution. |
-| [`InertiaConfig`](../../../../../src/py/vertebra/framework/inertia/__init__.py) | `vertebra.framework.inertia` | Frozen `msgspec.Struct(gc=False, kw_only=True)` configuring `enabled`, `root_template`, `version`, `ssr: SSRConfig \| None` (exposed via `ssr_enabled`), `shared_data`, `static_props`, `manifest_path`, `asset_manifest`, `entry`, `asset_url`, `early_hints`, and `csp_nonce_header`. |
-| [`InertiaResponse`](../../../../../src/py/vertebra/framework/inertia/__init__.py) / [`inertia`](../../../../../src/py/vertebra/framework/inertia/__init__.py) | `vertebra.framework.inertia` | Frozen `msgspec.Struct(gc=False)` returned by handlers (`component`, `props`, `encrypt_history`, `clear_history`); `_BaseInertiaMiddleware.build_page_object` / `abuild_page_object` emit the Inertia v3 page dict including `deferredProps`, `mergeProps`, `prependProps`, `deepMergeProps`, `scrollProps`, and `onceProps`. |
+| [`InertiaConfig`](../../../../../src/py/vertebra/framework/inertia/__init__.py) | `vertebra.framework.inertia` | Frozen `msgspec.Struct(kw_only=True)` configuring `enabled`, `root_template`, `version`, `ssr: SSRConfig \| None` (exposed via `ssr_enabled`), `shared_data`, `static_props`, `manifest_path`, `asset_manifest`, `entry`, `asset_url`, `early_hints`, and `csp_nonce_header`. |
+| [`InertiaResponse`](../../../../../src/py/vertebra/framework/inertia/__init__.py) / [`inertia`](../../../../../src/py/vertebra/framework/inertia/__init__.py) | `vertebra.framework.inertia` | Frozen `msgspec.Struct` returned by handlers (`component`, `props`, `encrypt_history`, `clear_history`); `_BaseInertiaMiddleware.build_page_object` / `abuild_page_object` emit the Inertia v3 page dict including `deferredProps`, `mergeProps`, `prependProps`, `deepMergeProps`, `scrollProps`, and `onceProps`. |
 
 ## 4. Serialization, Lazy Modules & Subdomains (`utils/`, `typing.py`, `framework/*`)
 
@@ -248,5 +275,14 @@ Python `_MIME_TYPES` and Rust `mime_for_path` carry this table. Unlisted extensi
 [^src-typing-py]: `src/py/vertebra/typing.py` — Python implementation module (src/py/vertebra/typing.py).
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Rust implementation module (src/rs/vertebra-py/src/request.rs).
 [^src-vertebra-py-src-response-rs]: `src/rs/vertebra-py/src/response.rs` — Rust implementation module (src/rs/vertebra-py/src/response.rs).
-[^src-server-handler-spec-content-type]: `src/py/vertebra/server/_handler_spec.py::_with_route_content_type` — Route response content type decided from `media_type` or the return annotation.
+[^src-server-handler-spec-content-type]: `src/py/vertebra/server/_handler_spec.py::_attach_route_content_type` — Route response content type decided from `media_type` or the return annotation.
 [^litestar-issue-4473]: https://github.com/litestar-org/litestar/issues/4473 — Litestar issue proposing `text/plain` for `Literal` returns and `media_type`-driven encoding.
+[^flat-routing]: `src/py/vertebra/framework/app/routing.py::build_ingress_route_table` — Flattened routes and fallback mounts.
+[^router-core]: `src/rs/vertebra-core/src/router.rs::Router` — Request path and mount matching.
+[^publish-documents]: `src/py/vertebra/framework/app/discovery.py::publish_discovery_document` — Per-app discovery ownership.
+[^raw-types]: `src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES` — Directly submitted response classes.
+[^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
+[^mount-assets]: `src/rs/vertebra-http/src/assets/mod.rs` — Static asset handling.
+[^media-error]: `src/py/vertebra/framework/_exceptions.py::_UnrenderableMediaTypeError` — Media-type rendering errors.
+[^src-routing-rs-fold]: `src/rs/vertebra-http/src/routing.rs` — Ingress router with trailing-slash folding.
+[^src-request-app]: `src/rs/vertebra-py/src/request.rs` — Native Request with the app getter.

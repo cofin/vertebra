@@ -8,6 +8,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 30416beb
   - by: agent:flow-archive
     at: "2026-11-14T22:49:00Z"
     commit: ff9f78cb
@@ -120,7 +123,7 @@ Around that runtime sit a Rust object-storage extension, database and cache driv
 - **Runtime Topologies**: `vtb run --topology auto|embedded|shm` selects between in-process embedded execution and multi-process shared-memory workers:
   - **Embedded**: `vertebra-server` embeds CPython via `append_to_inittab!(pymodule_init)` in [`main.rs`](../../../src/rs/vertebra-http/src/main.rs), dispatches `InProcessRequest` batches over [`BatchBridge`](../../../src/rs/vertebra-core/src/bridge/mod.rs) to [`worker/runner.py`](../../../src/py/vertebra/server/worker/runner.py), and supervises `SO_REUSEPORT` worker processes on Unix when `workers > 1`.
   - **Shared Memory (`shm`)**: Auto-selected on POSIX GIL Python when `workers > 1`; [`RingFactory`](../../../src/rs/vertebra-http/src/workers/factory.rs) spawns worker processes reading from [`MpmcRing`](../../../src/rs/vertebra-core/src/channel/mod.rs) and writing responses across [`TieredRingSet`](../../../src/rs/vertebra-core/src/transport/ring_pair.rs) tiers (`46 MiB/worker` default, `12 MiB/worker` compact) with `/tmp/vtb-*` overflow fallback.
-  - **Free-Threaded Python (`3.14t`, `3.15t`)**: All 13 PyO3 extensions declare `#[pymodule(gil_used = false)]`, disable mutex-guarded freelists under `Py_GIL_DISABLED`, freeze non-subclassed types, and run multi-thread embedded worker pools.
+  - All 17 PyO3 extensions declare `#[pymodule(gil_used = false)]`. Embedded workers support multi-threaded pools on free-threaded Python 3.14t and 3.15t.
 - **Native HTTP (`vertebra-http`)**: Hyper HTTP/1.1 and HTTP/2, opt-in h2c, `rustls` TLS/mTLS, optional HTTP/3 over QUIC, lock-free [`BackpressureController`](../../../src/rs/vertebra-http/src/backpressure.rs), and Rust offloads for health, CORS, compression, static assets, OpenAPI cache, HMR WebSockets, gRPC framing, SSE/WebSocket pub/sub, `.well-known` discovery, and multipart parsing.
 - **Bundling & SSR (`vertebra-bundler`)**: Oxc TypeScript/JSX transforms ([`bundler.rs`](../../../src/rs/vertebra-bundler/src/bundler.rs)), `rolldown-notify` HMR file watching, and pooled QuickJS SSR ([`ssr.rs`](../../../src/rs/vertebra-bundler/src/ssr.rs)).
 - **Object Storage (`vertebra-storage`, `vertebra.storage`)**: Wraps `object_store` (S3, GCS, Azure, HTTP) plus native OCI REST ([`oci.rs`](../../../src/rs/vertebra-storage/src/oci.rs)) and multicloud presigning ([`signing.rs`](../../../src/rs/vertebra-storage/src/signing.rs)) behind [`SyncObjectStore` and `AsyncObjectStore`](../../../src/py/vertebra/storage/_store/sync.py), sharing GCP token caches via C-ABI capsule, conditional writes, bulk transfers, streaming files, Arrow/Parquet/CSV codecs, and HTTP Range responses.

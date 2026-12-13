@@ -16,6 +16,9 @@ generated:
   by: flow/0.30.1
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 30416beb
   - by: agent:flow-executor
     at: "2026-11-21T21:06:00Z"
     commit: 06e99fbf
@@ -38,6 +41,30 @@ verified:
     at: "2026-11-14T18:43:00Z"
     commit: 1b191388
 sources:
+  - id: db-wire
+    resource: repo:src/rs/vertebra-db/src/wire_encode.rs::RowWireEncoder
+    title: Native row projection
+  - id: duck-reuse
+    resource: repo:src/rs/vertebra-duckdb/src/exec.rs::prepare_cached
+    title: DuckDB cached statements
+  - id: duck-options
+    resource: repo:src/py/vertebra/db/adapters/duckdb/config.py
+    title: DuckDB extension and statement-cache defaults
+  - id: sqlite-epoch
+    resource: repo:src/rs/vertebra-sqlite/src/worker.rs::schema_epoch
+    title: SQLite schema invalidation
+  - id: plan-cache
+    resource: repo:src/rs/vertebra-db/src/py_cursor.rs::PlanLruCache
+    title: Bounded query plans
+  - id: blocking-db
+    resource: repo:src/rs/vertebra-core/src/py_async.rs::spawn_blocking_completion
+    title: Blocking tasks and loop completion
+  - id: queue-dialect
+    resource: repo:src/py/vertebra/db/driver/_sql_queue.py::SqlQueueDialect
+    title: SQL queue dialects
+  - id: pg-uuid
+    resource: repo:src/rs/vertebra-postgres/src/python_values.rs
+    title: PostgreSQL value projection
   - id: src-vertebra-core-src-shm-rs
     resource: repo:src/rs/vertebra-core/src/shm.rs
     title: ShmRegion and ShmCapsule shared-memory primitives
@@ -185,6 +212,11 @@ sources:
 - **Cursor Surface, Single-Call Methods & Shared Driver Mixins (`db/driver/`)**: Every SQL driver exposes `cursor()` returning the extension's PEP 249-shaped cursor. SQLite, DuckDB, PostgreSQL, and Oracle call `fetch_rows`, `fetch_dicts`, `fetch_value`, or `execute_dml` directly for query methods; MySQL, MSSQL, Spanner, and BigQuery run queries on the cursor. `CommonDriverMixin` (`_common.py`) attaches per-connection checkout broker leases for network pools (embedded SQLite and DuckDB take none). `_resp.py` delegates RESP3 CRC16/slot/redirect helpers to native `_valkey` or `_redis` extensions, `_resp_queue_scripts.py` holds RESP queue Lua scripts, and `_cloud_auth.py` / `_auth_http.py` / `_aws_auth.py` / `_entra_auth.py` implement AWS RDS, Aurora DSQL, and Azure Entra token providers [^src-db-driver-common-py] [^src-db-driver-resp-py] [^src-db-driver-resp-queue-scripts-py] [^src-db-driver-cloud-auth-py] [^src-db-driver-auth-http-py] [^src-db-driver-aws-auth-py] [^src-db-driver-entra-auth-py].
 - **Companion Wheels & Shared Rust Helpers**: Optional driver wheels (`vertebra._postgres`, `_mysql`, `_oracle`, `_mssql`, `_duckdb`, `_sqlite`, `_bigquery`, `_spanner`, `_redis`, `_valkey`) load through `ensure_module` (raising `MissingDependencyError` with `vertebra-core[<extra>]`). `vertebra-db` centralizes stream transport (`connection.rs`), per-extension completion drainers (`py_async.rs`), `ShmCapsule` `ArrowCursor` handoff (`arrow_shm.rs`), Arrow FFI/IPC decoding (`arrow_ffi.rs::decode_arrow_ipc_or_vtbarrow`), buffer extraction (`py_bytes.rs`), cursor guards and tuple builders (`py_cursor.rs`), civil date conversion (`civil.rs`), and SQL comment stripping (`sql_text.rs`), while `vertebra-resp::py_commands` shares RESP command bindings across `_redis` and `_valkey`; `postgres`, `mysql`, `redis`, and `valkey` reject `memory://` [^src-module-loader] [^src-vertebra-db-src-connection-rs] [^src-vertebra-db-src-py-async-rs] [^src-vertebra-db-src-arrow-ffi-rs] [^src-vertebra-db-src-py-bytes-rs] [^src-vertebra-db-src-py-cursor-rs] [^src-vertebra-resp-src-py-commands-rs].
 - **Cloud Wire Extensions & Dialers**: `vertebra-postgres` handles CockroachDB (`--cluster=<id>`, `RESET ALL`, `SAVEPOINT cockroach_restart`) and AlloyDB (`v1beta`/`v1alpha` fallback, PSC DNS precedence, `MetadataExchangeResponse`). [`dialer.rs`](../../../../../src/rs/vertebra-db/src/dialer.rs)[^src-vertebra-db-src-dialer-rs] and `vertebra.db.dialer` bundle 114 AWS RDS Root CAs alongside Cloud SQL, AlloyDB, AWS RDS/Aurora DSQL, and Azure Entra dialers.
+- `vertebra_db::RowWireEncoder` streams native rows into JSON or MessagePack. PostgreSQL projects UUIDs directly from their binary representation [^db-wire][^pg-uuid].
+- DuckDB uses `Connection::prepare_cached` for eligible statements. `statement_cache_size` defaults to 256 per connection and zero disables reuse. Plain `:memory:` connections start without loading `parquet` or `httpfs` [^duck-reuse][^duck-options].
+- `SqlitePool.schema_epoch` shares an `Arc<AtomicU64>` across workers. A changed epoch invalidates cached columns without a per-query `PRAGMA`. Row builders reserve capacity and `PlanLruCache` provides constant-time lookup and promotion [^sqlite-epoch][^plan-cache].
+- SQLite, DuckDB and Oracle submit blocking work through `spawn_blocking_completion`. After the blocking call, the event loop drains the completion directly [^blocking-db].
+- MySQL, MSSQL and BigQuery expose `execute_dml` for affected-row counts and insert IDs. SQL-backed queues share statement rendering and row conversion through `db/driver/_sql_queue.py` [^queue-dialect].
 <!-- truth: end -->
 
 [`src/rs/vertebra-db`](../../../../../src/rs/vertebra-db/src/lib.rs)[^src-vertebra-db-src-lib-rs] and [`vertebra.db`](../../../../../src/py/vertebra/db/__init__.py)[^src-db-init-py] define Vertebra's engine-neutral database contracts, companion PyO3 wheel seams, `VTBARROW` `ArrowCursor` transport, wire codecs, cloud IAM token providers, and direct cloud dialers.
@@ -288,3 +320,11 @@ Cross-engine parity is enforced by [`test_driver_conformance.py`](../../../../..
 [^src-tests-integration-db-conformance-py]: `src/py/tests/integration/db/test_driver_conformance.py` — Cross-driver acceptance and conformance suite.
 [^src-module-loader]: `src/py/vertebra/utils/module_loader.py::ensure_module` — Dynamic optional dependency loader.
 [^src-packaging-extras-gate]: `src/py/tests/unit/tools/test_check_extras.py` — Packaging extras gate verifying `ensure_module` extra literals.
+[^db-wire]: `src/rs/vertebra-db/src/wire_encode.rs::RowWireEncoder` — Native row projection.
+[^duck-reuse]: `src/rs/vertebra-duckdb/src/exec.rs::prepare_cached` — DuckDB cached statements.
+[^duck-options]: `src/py/vertebra/db/adapters/duckdb/config.py` — DuckDB extension and statement-cache defaults.
+[^sqlite-epoch]: `src/rs/vertebra-sqlite/src/worker.rs::schema_epoch` — SQLite schema invalidation.
+[^plan-cache]: `src/rs/vertebra-db/src/py_cursor.rs::PlanLruCache` — Bounded query plans.
+[^blocking-db]: `src/rs/vertebra-core/src/py_async.rs::spawn_blocking_completion` — Blocking tasks and loop completion.
+[^queue-dialect]: `src/py/vertebra/db/driver/_sql_queue.py::SqlQueueDialect` — SQL queue dialects.
+[^pg-uuid]: `src/rs/vertebra-postgres/src/python_values.rs` — PostgreSQL value projection.

@@ -8,6 +8,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 30416beb
   - by: agent:flow-learn
     at: "2026-12-10T22:36:00Z"
     commit: 045964f1
@@ -18,6 +21,15 @@ verified:
     at: "2026-11-04T04:33:00Z"
     commit: f741701
 sources:
+  - id: json-codec
+    resource: repo:src/py/vertebra/utils/serializers/_json.py
+    title: JSON encoding and typed decoding
+  - id: gc-bases
+    resource: repo:src/py/vertebra/_typing.py::BaseStruct
+    title: Struct bases and garbage collection
+  - id: wire-events
+    resource: repo:src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge
+    title: Embedded sinks and SHM discovery events
   - id: src-init-py
     resource: repo:src/py/vertebra/__init__.py
     title: "Python implementation module (src/py/vertebra/__init__.py)"
@@ -58,11 +70,12 @@ sources:
 <!-- truth: start -->
 - **Clean-Break Domain Naming (`PY-07`)**: Name symbols across Python, Rust, and TypeScript after their domain role (`App`, `Router`, `Request`, `LeaseBroker`, `SyncObjectStore`, `HttpClient`) without `Vertebra*` or `Native*` prefixes (`VertebraError`, host-framework `VertebraPlugin`/`VertebraConfig`/`VertebraAppConfig`, and CLI `VertebraEnv`/`VertebraGroup`/`VertebraExtensionGroup` are the sole exceptions) and with zero backward-compatibility `X = Y` aliases.
 - **Deep Modules & Seam Classification**: Expose compact public interfaces that hide IPC, FFI, and wire-framing internals. Classify test dependencies into `In-process`, `Local-substitutable`, `Remote-owned`, and `External boundary`.
-- **Zero-Copy Hot Paths & Value Objects (`PY-04`, `PY-05`)**: Use `msgspec.Struct(..., frozen=True, gc=False)` (`array_like=True` only on internal ring frames), route JSON through `vertebra.utils.serializers`, release the GIL via `py.detach(|| ...)`, and hydrate DTOs through C-API `msgspec_bridge.rs`.
+- Use `vertebra.utils.serializers` for JSON and `msgspec_bridge.rs` for native DTO hydration. Release the GIL with `py.detach` before blocking on I/O.
 - **Python Layout & Zero Inline Comments (`PY-01`, `PY-02`, `PY-06`, `PY-08`)**: No inline `#` comments in Python files (use Google-style docstrings); top-level grouped imports; public `vertebra.typing` facade; cached `vertebra.utils.module_loader`; PEP 810 `__lazy_modules__` + PEP 562 `__getattr__`.
 - **Public-Seam Vertical-Slice TDD & Cold-Reader Docs**: Ship vertical slices with observable public-seam tests in canonical test files; keep `docs/` conceptual (`4–6` node Mermaid diagrams, `pymdownx.tabbed` install blocks, zero contributor `make` commands in user docs).
 - **Boundary-Only Validation & Public-Surface Approval (`PY-13`, `PY-14`)**: Validate only at untrusted boundaries (public API arguments, wire/protocol decode, FFI, optional imports, and host-framework objects); internal re-checks fail `make lint-all`. Public-surface changes require an approved register row before execution.
 - **Polyglot Router Parity & Git Discipline (`HTTP-10`)**: Keep FNV-1a route hashing identical between Rust (`routing.rs`) and Python (`_router.py`), and land all changes on dedicated branches via signed conventional commits (`commit.gpgsign=true`).
+- Quote individual forward references. Python modules omit `from __future__ import annotations`.
 <!-- truth: end -->
 
 ## 1. Domain Naming Without Aliases
@@ -81,15 +94,15 @@ Public and internal symbols across Python, Rust, and TypeScript name *what* the 
 
 Per-request and per-batch paths minimize heap allocations, copies, and cross-thread wakeups:
 
-- **Rust Shared Memory & Bridge**: Write serialized responses directly into ring slots via closure-based `SpscRing::try_send_with` / `MpmcRing::try_send_with`, read via zero-copy `SlotView` / `MpmcRing::try_recv_with` ([`channel.rs`](../../../src/rs/vertebra-core/src/channel/mod.rs)[^src-vertebra-core-src-channel-rs]), and recycle `TransportArena` / `DataSlab` allocations through `BufferPool`.
+- Write directly into reserved ring slots with `SpscRing::try_send_with` or `MpmcRing::try_send_with`. Read with `SlotView` or `MpmcRing::try_recv_with` [^src-vertebra-core-src-channel-rs]. Embedded workers share an `Arc<BatchSnapshot>` [^wire-events].
 - **PyO3 FFI & C-API `msgspec` Bridge**: Release the GIL with `py.detach(|| ...)` around blocking polls, batch response submits on full rings, RSGI file I/O, Oxc builds, QuickJS renders, and `_storage` calls. Decode request bodies and hydrate rows over borrowed `Py_buffer` slices via `Request.decode_msgspec`, `WsgiInput.decode_msgspec`, and `hydrate_rows_vectorcall` ([`msgspec_bridge.rs`](../../../src/rs/vertebra-py/src/msgspec_bridge.rs)).
 - **Python Dispatch**: Partition each batch once into [`BatchDispatchPlan`](../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py], pre-compile handler signatures at startup (`compile_handler_table`), run default sync routes inline in one `submit_batch_raw` flush, wake `EventLoopPool` once per shard, and drive ASGI/RSGI/WSGI batches in Rust (`drive_asgi_batch`, `drive_rsgi_batch`, `drive_wsgi_batch`).
 - **Lazy Package Startup**: Keep [`vertebra/__init__.py`](../../../src/py/vertebra/__init__.py)[^src-init-py] and [`vertebra/framework/__init__.py`](../../../src/py/vertebra/framework/__init__.py) free of eager submodule imports by pairing PEP 810 `__lazy_modules__` with PEP 562 `__getattr__`.
 
 ## 3. Python Module Organization
 
-- **Native Typing (`>=3.12`)**: Use PEP 695 generics (`def schedule[T]`, `class SQLSpecPlugin[ConfigT]`), PEP 604 unions (`X | Y`), and PEP 585 built-in collections (`list`, `dict`, `tuple`, `set`). Avoid `typing_extensions` shims.
-- **Value Objects & Base Structs**: Define config, metadata, spec, and frame objects as `msgspec.Struct(..., frozen=True, gc=False)` or subclasses of [`BaseStruct` / `FrozenBaseStruct`](../../../src/py/vertebra/typing.py)[^src-typing-py]. Use `cache_hash=True` on hashable keys, `forbid_unknown_fields=True` on inbound request schemas, and `array_like=True` strictly on internal wire/ring frames (`ChannelMessage`, `StateDeltaFrame`, `TaskEnvelope`) — never on HTTP/SSE/JSON response models.
+- Use PEP 585 collections, PEP 604 unions and PEP 695 generics. For PEP 747 decoder targets, import `TypeForm` from `typing_extensions` under `TYPE_CHECKING` and quote `"TypeForm[T]"`. The import adds no runtime dependency [^json-codec].
+- `BaseStruct` and `FrozenBaseStruct` inherit `gc=True`. Set `gc=False` only after checking that all fields hold primitives or acyclic values. A frozen struct can still contain a mutable container that points back to it [^gc-bases]. Reserve `array_like=True` for internal frames. Use named fields in public JSON schemas.
 - **JSON Serialization**: Route JSON and zero-copy arena framing through [`vertebra.utils.serializers`](../../../src/py/vertebra/utils/serializers/__init__.py)[^src-utils-serializers-py] rather than calling `msgspec.json` or `json` directly.
 - **No Inline `#` Comments**: Never add inline `#` comments in Python implementation or test files; document intent, invariants, and edge cases in Google-style docstrings.
 - **Module & Class Layout**:
@@ -140,3 +153,6 @@ Provenance sources: [^src-server-asgi-runner-py], [^src-vertebra-http-src-lib-rs
 [^src-vertebra-http-src-lib-rs]: `src/rs/vertebra-http/src/lib.rs` — Rust implementation module (src/rs/vertebra-http/src/lib.rs).
 [^src-src-index-ts]: `src/ts/vertebra-client/src/index.ts` — TypeScript client module (src/ts/vertebra-client/src/index.ts).
 [^src-review-validator]: `tools/scripts/review_setup/validator.py` — `PY-07` naming enforcement run by `make review-check`.
+[^json-codec]: `src/py/vertebra/utils/serializers/_json.py` — JSON encoding and typed decoding.
+[^gc-bases]: `src/py/vertebra/_typing.py::BaseStruct` — Struct bases and garbage collection.
+[^wire-events]: `src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.

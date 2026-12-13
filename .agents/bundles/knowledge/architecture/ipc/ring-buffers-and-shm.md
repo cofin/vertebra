@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: c39a5785
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -23,6 +26,15 @@ verified:
     at: "2026-11-04T04:33:00Z"
     commit: f741701
 sources:
+  - id: wire-frame
+    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC
+    title: Response encoding and overflow handling
+  - id: wire-node
+    resource: repo:src/rs/vertebra-core/src/transport/node.rs::TransportNode
+    title: Request descriptor and method tags
+  - id: wire-events
+    resource: repo:src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge
+    title: Embedded sinks and SHM discovery events
   - id: src-vertebra-core-src-shm-rs
     resource: repo:src/rs/vertebra-core/src/shm.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/shm.rs)"
@@ -60,6 +72,9 @@ sources:
 <!-- truth: start -->
 - `ShmRegion` maps page-aligned shared memory via sealed `memfd_create` on Linux, `shm_open` on POSIX fallbacks, and pagefile-backed sections on Windows, initialized with `ShmHeader` (`ABI_VERSION = 3`).
 - `SpscRing` and `MpmcRing` exchange frames via cache-line-padded sequence cursors, zero-copy `SlotView` borrows, and Dekker `Ordering::SeqCst` sleep/wake handshakes over `futex`, `ulock`, or pipes.
+- Unary and streaming responses share a 24-byte `VRE2` header. The little-endian fields are magic (`u32`), correlation ID (`u64`), status and flags (`u16` each), then header and body lengths (`u32` each) [^wire-frame].
+- A 64-byte `TransportNode` uses `METHOD_TAG_CUSTOM = 255` for extension methods. The slab stores path parameters, the compact peer address and finally `custom_method_len: u8` bytes of method data after the body. A method can occupy up to 64 bytes [^wire-node].
+- On `__vtb_discovery__` the opcode selects withdrawal (`0x01`), inline publication (`0x02`) or publication via overflow storage (`0x03`). A one-byte path length precedes the path [^wire-events].
 <!-- truth: end -->
 
 [`vertebra-core`](../../../../../src/rs/vertebra-core/src/lib.rs) maps fixed-slot ring buffers into shared memory. Each ring region is one mapping: a `ShmHeader`, an optional sequence array (MPMC only), then the slot area.
@@ -87,7 +102,7 @@ sources:
 
 `RingLayout::try_new(slot_size, slots, ChannelMode)` uses `checked_mul` and `checked_add` (`Option<Self>`, unwrapped by `RingLayout::new`) to compute `seq_offset()` (header end), `ring_offset()` (after the cache-line-padded MPMC sequence array), and `total_size`. `ShmHeader` enforces compile-time size (`1152` bytes on 128-byte-cacheline targets such as aarch64 macOS, `640` bytes elsewhere) and alignment (`align_of::<ShmHeader>() == align_of::<CacheLine<AtomicU64>>()`) assertions. `initialize` writes the header and sets `state = RegionState::Ready`; `attach` rejects a region whose `magic`, `abi_version` (`3`), or `state` do not match. `SpscRing`, `MpmcRing`, and `TieredRingSet` expose `prepare_sleep` (`consumer_sleeping.store(1, SeqCst)`), `cancel_sleep` (`store(0, Release)`), and `should_notify_and_clear` (`SeqCst` fence + `swap(0, AcqRel) == 1`) over `ShmHeader::consumer_sleeping` so producers skip `eventfd`/`pipe` `write()` syscalls whenever the consumer is actively polling, while `active_flags` records non-empty response tiers. Each slot starts with an 8-byte `SlotHeader { len: u32, flags: u32 }`, so `payload_capacity()` is `slot_size - 8`.
 
-## `SpscRing` & `SlotView` (`channel.rs`)
+## `SpscRing` & `SlotView` (`channel/mod.rs`)
 
 [`SpscRing`](../../../../../src/rs/vertebra-core/src/channel/mod.rs)[^src-vertebra-core-src-channel-rs] uses masked cursors (`index & mask`), so one slot always stays empty and usable capacity is `slots - 1`, and caches remote cursors (`cached_read_head` / `cached_write_head` as generation-synchronized `CacheLine<AtomicU64>` snapshots) so producers only reload `read_head` (`Acquire`) when `next == cached_read_head` and consumers reuse `cached_write_head`. `SpscRing::attach`, `SpscRing::from_region`, `MpmcRing::attach`, and `MpmcRing::from_region` run `validate_region_for_layout`, rejecting regions shorter than `layout.total_size`, overflowing layout arithmetic, or misaligned for `ShmHeader` or the MPMC sequence array with `ChannelError::InvalidLayout` or `ChannelError::CorruptedSegment(&'static str)`.
 
@@ -95,7 +110,7 @@ sources:
 - **Zero-copy receive** (`try_recv_view`, `drain_with`): `try_recv_view` checks `head == tail` **before** attempting `slot_borrowed.compare_exchange`, avoiding RMW cache-line dirties on empty tiers, validates `header.len <= payload_capacity()` (returning `ChannelError::CorruptedSlot`), and returns a `SlotView` holding `Arc<SpscRing>`, the slot index, and a bounds-clamped slice. `SlotView::release()` (also run on `Drop`) advances `read_head` (`Release`), clears the borrow flag, and wakes a parked sender when `send_waiters > 0`. `drain_with(max_items, f)` visits up to `max_items` slots zero-copy and advances `read_head` once per drained batch.
 - **Copying receive** (`read_slot_to_vec`, `try_recv`, `recv`, `recv_timeout`, `try_recv_batch`): `read_slot_to_vec` returns `Result<(Vec<u8>, u32), ChannelError>` and rejects `header.len > payload_capacity()` with `ChannelError::CorruptedSlot` without advancing `read_head` (`try_recv_batch` propagates the error); `try_recv` copies into a caller buffer and returns `BufferTooSmall` if it does not fit or `CorruptedSlot` on invalid lengths.
 
-## `MpmcRing` & `MpmcSlotView` (`channel.rs`)
+## `MpmcRing` & `MpmcSlotView` (`channel/mod.rs`)
 
 [`MpmcRing`](../../../../../src/rs/vertebra-core/src/channel/mod.rs) is Vyukov's bounded queue. A `CacheLine<AtomicU64>` sequence array (one cache line per slot to prevent false sharing, seeded with `i`) precedes the slot area. `head()` is `read_head` and `tail()` is `write_head`.
 
@@ -134,3 +149,6 @@ Batch-level LZ4/Zstd compression is applied by `BatchBridge`, not by the rings; 
 [^src-vertebra-core-src-platform-windows-rs]: `src/rs/vertebra-core/src/platform/windows.rs` — Rust implementation module (src/rs/vertebra-core/src/platform/windows.rs).
 [^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs).
 [^src-vertebra-core-src-broker-statement-cache-rs]: `src/rs/vertebra-core/src/broker/statement_cache.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/statement_cache.rs).
+[^wire-frame]: `src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
+[^wire-node]: `src/rs/vertebra-core/src/transport/node.rs::TransportNode` — Request descriptor and method tags.
+[^wire-events]: `src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.

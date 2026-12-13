@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 30416beb
   - by: agent:flow-executor
     at: "2026-11-17T08:15:00Z"
     commit: 5a833832
@@ -24,6 +27,21 @@ verified:
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
 sources:
+  - id: queue-dialect
+    resource: repo:src/py/vertebra/db/driver/_sql_queue.py::SqlQueueDialect
+    title: SQL queue dialects
+  - id: shm-queues
+    resource: repo:src/py/vertebra/framework/queues/_shm_ops.py
+    title: Ring notifications and fencing
+  - id: queue-kv
+    resource: repo:src/py/vertebra/cache/_async.py::AsyncCacheStore
+    title: Asynchronous KV store
+  - id: queue-kv-backends
+    resource: repo:src/py/vertebra/cache/_backends.py
+    title: Backend dispatch
+  - id: queue-query
+    resource: repo:src/py/vertebra/framework/queues/service/queries.py
+    title: Task envelope decoding
   - id: src-framework-queues-init-py
     resource: repo:src/py/vertebra/framework/queues/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/queues/__init__.py)"
@@ -107,6 +125,9 @@ sources:
 - `WorkerRunner` (`server/lanes.py`) enters `Container.scope()` per task attempt, maintains lease heartbeats using each backend's per-instance `claim_id`, invokes idempotent timeout-bounded `on_drain` hooks once on shutdown, and handles `TaskReleasedError` / `TASK_RELEASED` plus `asyncio.CancelledError` claim release alongside `CronScheduler` slot-keyed leader election [^src-server-lanes-py] [^src-framework-queues-service-py].
 - `ChannelsBackend` (`create_channels_backend`) bridges `SyncNotificationSource`/`AsyncNotificationSource` across Memory, Redis, Valkey, PostgreSQL, and Oracle with origin-node deduplication, while `ValkeyStore` (`vertebra._valkey`) and `RedisStore` (`vertebra._redis`) provide RESP3 `CLIENT TRACKING` L1 invalidation and prefix-scoped `SCAN` + `UNLINK` [^src-framework-channels-py] [^src-framework-stores-py].
 - `EmailService` sends transactional email across `MemoryEmailTransport`, `SMTPEmailTransport`, `ResendEmailTransport`, `SendGridEmailTransport`, `MailgunEmailTransport`, and `SESEmailTransport` behind the `EmailTransport` protocol [^src-framework-email-init-py].
+- `framework/queues/_shm_ops.py` centralizes wakeups and fenced compare-and-swap operations. SQL stores select a `SqlQueueDialect` for binding and pagination [^shm-queues][^queue-dialect].
+- `AsyncCacheStore` routes key-value operations through `cache/_backends.py`. The Litestar queue integration delegates backend operations to the framework [^queue-kv][^queue-kv-backends].
+- The queue service decodes envelopes once with `decode_json(raw_payload, type=TaskEnvelope)`. `EmailService.send` returns an `EmailReceipt` [^queue-query].
 <!-- truth: end -->
 
 Vertebra provides pluggable distributed background task queues, multi-process cron scheduling, worker execution lanes, distributed channels, RESP3 key-value stores, and transactional email dispatch through [`vertebra.framework.queues`](../../../../../src/py/vertebra/framework/queues/__init__.py)[^src-framework-queues-init-py], [`vertebra.server.lanes`](../../../../../src/py/vertebra/server/lanes.py)[^src-server-lanes-py], [`vertebra.framework.channels`](../../../../../src/py/vertebra/framework/channels.py)[^src-framework-channels-py], [`vertebra.framework.stores`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py], and [`vertebra.framework.email`](../../../../../src/py/vertebra/framework/email/__init__.py)[^src-framework-email-init-py]. See [Framework Extension Limitations](framework-extension-limitations.md) for `SharedQueue` capacity and host extra boundaries.
@@ -174,3 +195,8 @@ Provenance sources: [^src-vertebra-storage-src-lib-rs], [^src-tests-unit-framewo
 [^src-framework-queues-spanner-py]: `src/py/vertebra/framework/queues/spanner.py::SpannerQueueBackend` — Spanner queue backend.
 [^src-framework-stores-py]: `src/py/vertebra/framework/stores.py` — `ValkeyStore`, `RedisStore`, `MemoryStore`, and `KeyValueStore`.
 [^src-framework-channels-py]: `src/py/vertebra/framework/channels.py` — `ChannelsBackend` and `create_channels_backend` across 5 backends.
+[^queue-dialect]: `src/py/vertebra/db/driver/_sql_queue.py::SqlQueueDialect` — SQL queue dialects.
+[^shm-queues]: `src/py/vertebra/framework/queues/_shm_ops.py` — Ring notifications and fencing.
+[^queue-kv]: `src/py/vertebra/cache/_async.py::AsyncCacheStore` — Asynchronous KV store.
+[^queue-kv-backends]: `src/py/vertebra/cache/_backends.py` — Backend dispatch.
+[^queue-query]: `src/py/vertebra/framework/queues/service/queries.py` — Task envelope decoding.

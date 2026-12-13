@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 30416beb
   - by: agent:bb-executor
     at: "2026-12-10T01:20:00Z"
     commit: d9d180cf
@@ -27,6 +30,21 @@ verified:
     at: "2026-11-17T04:20:00Z"
     commit: 5a833832
 sources:
+  - id: cache-dto
+    resource: repo:src/rs/vertebra-py/src/msgspec_bridge.rs::ColumnPermutationPlan
+    title: Decoder lookup and DTO projection
+  - id: wire-submit
+    resource: repo:src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw
+    title: Batch response handoff
+  - id: capsule-wire
+    resource: repo:src/rs/vertebra-db/src/py_async.rs::RawBytesCapsule
+    title: Buffer ownership transfer between extensions
+  - id: blocking-db
+    resource: repo:src/rs/vertebra-core/src/py_async.rs::spawn_blocking_completion
+    title: Blocking tasks and loop completion
+  - id: json-bind
+    resource: repo:src/rs/vertebra-db/src/py_cursor.rs::encode_json_param
+    title: Cached JSON bind encoder
   - id: src-vertebra-core-src-py-async-rs
     resource: repo:src/rs/vertebra-core/src/py_async.rs
     title: "Shared PyO3 Tokio completion bridge (src/rs/vertebra-core/src/py_async.rs)"
@@ -134,6 +152,10 @@ sources:
 - Non-GC hot-path `#[pyclass]` types gate `freelist = 128` behind `#[cfg_attr(not(Py_GIL_DISABLED), ...)]` and keep `immutable_type`. Cyclic-GC types (`_SteppedCoroutine`, `CachedCallableBox`) implement `__traverse__`/`__clear__` without `freelist`; decoder caches store `PyWeakrefReference` pairs; `Request` anchors `PyBuffer_FillInfo` with borrowed `slf.as_ptr()`.
 - `drive_native_batch` caches `asyncio._get_running_loop` in a `PyOnceLock`, carries lazy 4-tuple `ProtocolFinalizer::Native { error_meta, .. }`, fast-paths `msgspec.Struct` special-return checks on `raw.get_type()`, and invokes `JSONSerializer._encoder.encode` directly.
 - `vertebra-core::py_async` provides the Tokio completion bridge; each extension supplies a distinct `drainer_attr` name, transfers `ArrowCursor` mappings through producer-owned `vertebra.ShmCapsule` callbacks without calling `Python::attach` on Tokio threads, and returns `ReadyAwaitable` (`ready_ok` / `ready_err`) for zero-I/O async methods.
+- `msgspec_bridge.rs` probes a 128-slot thread-local L1 and a shared L2 with 16 `RwLock` shards. Non-weak-referenceable targets use a bounded 256-entry LRU [^cache-dto].
+- `ColumnPermutationPlan` chooses identity order, a positional permutation or keyword arguments. On `Py_GIL_DISABLED` builds, take a critical-section snapshot of a `PyList` before reading its items outside the lock [^cache-dto].
+- `encode_json_param` caches the Python JSON encoder in a `PyOnceLock`. `RawBytesCapsule` transfers ownership of projected bytes across extension boundaries [^json-bind][^capsule-wire].
+- `spawn_blocking_completion` takes two hops. A blocking worker executes the operation and enqueues its result. The event loop runs `CompletionDrainer` to resolve the Python future [^blocking-db].
 <!-- truth: end -->
 
 All 17 PyO3 extensions (`_vertebra`[^src-vertebra-py-src-lib-rs], `_bundler`, `_storage`[^src-vertebra-storage-src-lib-rs], `_bigquery`[^src-vertebra-bigquery-src-lib-rs], `_databricks`, `_db2`, `_duckdb`, `_mongodb`, `_mssql`, `_mysql`, `_oracle`, `_postgres`[^src-vertebra-postgres-src-lib-rs], `_redis`, `_spanner`[^src-vertebra-spanner-src-lib-rs], `_sqlite`, `_sybase`, and `_valkey`) use PyO3 0.30.1 (`Bound<'py, T>` API) and declare `#[pymodule(gil_used = false)]` so importing them under free-threaded Python leaves the GIL disabled. Keep that attribute on every new `#[pymodule]`.
@@ -141,37 +163,12 @@ All 17 PyO3 extensions (`_vertebra`[^src-vertebra-py-src-lib-rs], `_bundler`, `_
 ## GIL Release, Inline Writes & Buffer Discipline
 
 - **Detach Around Blocking Work**: Any entrypoint blocking on a ring, condition, filesystem, or SHM mapping must call `py.detach(|| ...)`. [`Response::from_file`](../../../../../src/rs/vertebra-py/src/response.rs)[^src-vertebra-py-src-response-rs] validates `offset.checked_add(length)` before detaching, and [`ArrowCursor::read_ipc_from_shm`](../../../../../src/rs/vertebra-py/src/db/cursor.rs)[^src-vertebra-py-src-db-rs] runs `shm_open`/`mmap`/copy inside `py.detach`.
-- **Inline Small Non-Blocking Submits & Single-Lock `submit_batch_raw`**: Small response writes (`<= 64 KiB` in `submit_response_raw` / `submit_batch_raw` in [`transport.rs`](../../../../../src/rs/vertebra-py/src/transport/mod.rs)[^src-vertebra-py-src-transport-rs]) copy directly into the ring slot or `ResponseSink` without `py.detach` overhead, detaching only on full-ring retry. `submit_batch_raw_shm` pre-extracts all batch items while holding the GIL and acquires `SHM_RESPONSE_LOCK` once for the batch instead of once per item, releasing and retrying on mid-batch ring-full stalls.
+- `submit_batch_raw_shm` extracts Python values before acquiring the SHM lock and releases it during full-ring retries [^wire-submit].
 - **Lock-Free `LeaseBroker` Fast Path**: [`LeaseBroker.try_acquire`](../../../../../src/rs/vertebra-py/src/broker.rs)[^src-vertebra-py-src-broker-rs] and `try_acquire_in` attempt a lock-free checkout against the SHM lease table while attached and fall back to `py.detach` only when contention or waiting requires blocking.
-- **Writable `PyBuffer` Copy Rule**: Borrow immutable `PyBytes` or `readonly() && is_c_contiguous()` views only while the GIL is held; copy writable or non-contiguous `PyBuffer<u8>` views via `to_vec(py)?` and drop `PyBuffer` before `py.detach` (`with_buffer_slice` in [`transport.rs`](../../../../../src/rs/vertebra-py/src/transport/mod.rs), `extract_buffer_bytes` in [`webtransport.rs`](../../../../../src/rs/vertebra-py/src/webtransport.rs)[^src-vertebra-py-src-webtransport-rs]).
+- `with_buffer_slice` borrows contiguous, read-only bytes while attached. Copy writable or strided inputs before detaching [^wire-submit].
 - **Exact-Type Bind Extraction**: Database parameter extractors test exact `tuple`, `list`, and `dict` types before falling back to sequence/mapping protocols, returning empty containers without allocating.
 
-```rust
-#[pyfunction]
-#[pyo3(name = "get_batch", signature = (timeout_ms=100))]
-pub fn get_batch(py: Python<'_>, timeout_ms: u64) -> PyResult<Option<RequestBatch>> {
-    if let Some(transport) = SHM_TRANSPORT.get() {
-        if let Some(s) = transport.poll_batch_async() {
-            return Ok(Some(RequestBatch { snapshot: s }));
-        }
-        let snapshot = py.detach(|| transport.poll_batch(Duration::from_millis(timeout_ms)));
-        return Ok(snapshot.map(|s| RequestBatch { snapshot: s }));
-    }
-
-    let bridge = BatchBridge::get().ok_or_else(|| {
-        pyo3::exceptions::PyRuntimeError::new_err(
-            "transport not initialized; call init_transport() first",
-        )
-    })?;
-
-    if let Some(s) = bridge.try_poll_batch() {
-        return Ok(Some(RequestBatch { snapshot: s }));
-    }
-
-    let snapshot = py.detach(|| bridge.poll_batch(Duration::from_millis(timeout_ms)));
-    Ok(snapshot.map(|s| RequestBatch { snapshot: s }))
-}
-```
+`get_batch` polls first. On a miss it detaches for the timed wait and converts a returned snapshot with `RequestBatch::new`.
 
 ## Single `_vertebra` Module When Embedding
 
@@ -228,3 +225,8 @@ pub fn get_batch(py: Python<'_>, timeout_ms: u64) -> PyResult<Option<RequestBatc
 [^src-vertebra-postgres-src-replication-supervisor-rs]: `src/rs/vertebra-postgres/src/replication/supervisor.rs` — PostgreSQL replication supervisor and delivery leases (src/rs/vertebra-postgres/src/replication/supervisor.rs).
 [^src-vertebra-postgres-src-async-client-rs]: `src/rs/vertebra-postgres/src/async_client.rs` — PostgreSQL async client and PendingDeliveryGuard listener bridge (src/rs/vertebra-postgres/src/async_client.rs).
 [^src-vertebra-pyi]: `src/py/vertebra/_vertebra.pyi` — Native `_vertebra` extension type stubs (`src/py/vertebra/_vertebra.pyi`).
+[^cache-dto]: `src/rs/vertebra-py/src/msgspec_bridge.rs::ColumnPermutationPlan` — Decoder lookup and DTO projection.
+[^wire-submit]: `src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
+[^capsule-wire]: `src/rs/vertebra-db/src/py_async.rs::RawBytesCapsule` — Buffer ownership transfer between extensions.
+[^blocking-db]: `src/rs/vertebra-core/src/py_async.rs::spawn_blocking_completion` — Blocking tasks and loop completion.
+[^json-bind]: `src/rs/vertebra-db/src/py_cursor.rs::encode_json_param` — Cached JSON bind encoder.

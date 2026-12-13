@@ -116,3 +116,7 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [ADR-005: Persistent Object-Store TTL Envelopes](decisions/adr-005-persistent-object-store-ttl-envelopes.md)
   - [ADR-006: Native Cursor and Connection-Scoped Leases](decisions/adr-006-native-cursor-and-connection-scoped-leases.md)
   - [ADR-007: Agent Streams on the Ingress SSE Hub](decisions/adr-007-agent-streams-on-the-ingress-sse-hub.md)
+  - [ADR-008: Wire Protocol v2](decisions/adr-008-wire-protocol-v2.md)
+  - [ADR-009: Flattened Native Routing & Unified Discovery](decisions/adr-009-flattened-native-routing.md)
+  - [ADR-010: Direct DB-to-HTTP Data Plane](decisions/adr-010-direct-db-to-http-data-plane.md)
+  - [ADR-011: Route-Scoped SQLSpec Session Teardown](decisions/adr-011-route-scoped-sqlspec-plugin.md)

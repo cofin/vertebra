@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 6be10342
   - by: agent:flow-executor
     at: "2026-11-29T22:00:00Z"
     commit: d45b88de
@@ -29,6 +32,15 @@ verified:
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
 sources:
+  - id: dev-cli
+    resource: repo:src/py/vertebra/cli/dev.py::hmr_base_url
+    title: Dev listener selection
+  - id: dev-loop
+    resource: repo:src/py/vertebra/build/_orchestrator.py::BuildOrchestrator
+    title: Watcher and notification loop
+  - id: map-client
+    resource: repo:src/py/vertebra/build/_import_map.py::ImportMapGenerator
+    title: Explicit import targets
   - id: src-vertebra-bundler-src-lib-rs
     resource: repo:src/rs/vertebra-bundler/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/lib.rs)"
@@ -89,6 +101,7 @@ sources:
 - `Bundler.build` performs single-entry Oxc TypeScript/JSX transforms without import bundling; `BuildOrchestrator` coordinates codegen, `ImportMapGenerator.sync_wheel_client`, and native `_bundler` builds loaded via `ensure_module("vertebra._bundler")`, falling back to Vite on `ImportError`.
 - `vitePlugin` (`@vertebra/client/vite`) materializes runtime `routes` (`{ method, path }`) and `websocketRoutes` (`{ method: "WS", path }`) from `/__vertebra/manifest.json`, while `get_vertebra_client_vite_aliases()` and `VertebraVitePlugin.client_aliases` (`include_client_alias=True`) resolve every `@vertebra/client*` subpath.
 - `SSRPool` pools QuickJS contexts with generation-tagged reloads and bounded render caching, returning `PoolExhausted` immediately when all slots are busy.
+- `vtb dev` passes the HTTP listener’s `hmr_base_url` to `BuildOrchestrator`. After generation, `HmrNotifier` signals that listener and the connected browser receives the update [^dev-cli][^dev-loop].
 <!-- truth: end -->
 
 [`vertebra-bundler`](../../../../../src/rs/vertebra-bundler/src/lib.rs)[^src-vertebra-bundler-src-lib-rs] builds the `_bundler` PyO3 module (`crate-type = ["cdylib", "rlib"]`, `#[pymodule(gil_used = false)]`, module constant `GIL_USED = False`), re-exported publicly through the lazy [`vertebra.build`](../../../../../src/py/vertebra/build/_bundler.py) facade (`Bundler`, `BundleConfig`, `BundleDevConfig`, `BundleResult`, `BundleOutput`, `SourceWatcher`, `TypeDeclarationGenerator`, `minify_css`). The module also exports `precompress_assets`. [`vertebra/_bundler.pyi`](../../../../../src/py/vertebra/_bundler.pyi)[^src-bundler-pyi] declares the matching stub types alongside `SSRPool`, `SSRResult`, and `GIL_USED`. When `vertebra._bundler` is unavailable, `BuildOrchestrator._run_bundler` catches `ImportError` (`MissingDependencyError` from `ensure_module`) and delegates to Vite.
@@ -140,11 +153,11 @@ The Python class (`SourceWatcherHandle`, exported as `SourceWatcher`) takes `(wa
 | Method | Callers | Stages |
 | --- | --- | --- |
 | `build()` | `vtb js build`, `vtb build --target frontend\|all` | Returns `False` without `entry`; otherwise codegen (if `codegen`), import map + wheel SDK sync, bundler. |
-| `dev()` | `vtb dev` (background thread) | Picks a dev port (`dev-port` or first free in 5173–5199), watches frontend changes, and runs `CodegenWatcher` when code generation is enabled. A new Python interpreter regenerates files before the watcher signals the CLI listener at `hmr_base_url`. |
+| `dev()` | `vtb dev` | Watches frontend changes and starts `CodegenWatcher` when code generation is enabled. Python changes regenerate artifacts in a fresh interpreter [^dev-loop]. |
 | `codegen_only(output_dir=None, targets=None)` | `vtb js generate-types` | Codegen only, optionally overriding configured `codegen_targets` with `targets`. |
 
 1. **Codegen**: `import_app(app)`, `RouteCollector().collect(app)`, then delegate artifact emission to `CodegenPlugin(CodegenConfig.from_targets(resolved_targets, output_dir=out)).emit_all(routes, output_dir=out)` (writing `types.d.ts`, `routes.ts`, `manifest.json`, and each enabled schema target among `schemas.zod.ts`, `schemas.valibot.ts`, `openapi.json`, and `service.proto`) plus `litestar-vite.json` / `asyncapi.json` when an app plugin or state value exposes `export_vite_metadata` / `export_asyncapi_schema`. Skipped with a warning when `app` is unset. See [Codegen & Inertia](codegen-and-inertia.md).
-2. [ImportMapGenerator](../../../../../src/py/vertebra/build/_import_map.py)[^src-build-import-map-py] maps each package export to its JS file. For example, `@vertebra/client/hmr` resolves to `/__vertebra/client/hmr/index.js`. The prefix entry also supports direct file imports.
+2. `ImportMapGenerator` maps each subpath to its entry file. `@vertebra/client/react` resolves to `/__vertebra/client/react/index.js`, so relative imports such as `../chunk-*.js` resolve beside the other shared chunks at `/__vertebra/client/` [^map-client].
 3. **Bundler**: `BuildOrchestrator._run_native` resolves the extension via `ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")` (`ImportError` triggers `_run_vite`). Production passes `BundleConfig(entry, outdir, minify=True, sourcemap=True)`; dev uses `BundleDevConfig(entry, watch_dirs=[<project>/src], hmr_port=<port>)` and `start_dev`. Isolated frontend dev (`frontend_prefix` set) copies the SDK client once per session into `.vertebra/dev-sdk/client` and runs `export_static_spa(..., development=True, sdk_client=...)` on each change, which bundles without minification, skips precompression, and reuses that copy. When `bundler != "native"` or `_bundler` is unavailable, it falls back to Vite: [`DevServerProcess`](../../../../../src/py/vertebra/build/_vite.py)[^src-build-vite-py] (`vite --port` or `npx vite --port`, sets `VERTEBRA_VITE_PROXY`) in dev, `run_vite_build` (`vite build`) in production.
 
 ## Vite Virtual Module & Full `@vertebra/client/*` Aliases
@@ -175,3 +188,6 @@ Provenance sources: [^src-vertebra-bundler-src-bundler-rs], [^src-vertebra-bundl
 [^src-framework-vite-py]: `src/py/vertebra/framework/vite.py` — Framework-neutral Vite asset manifest, HMR tags, and `@vertebra/client` alias helpers.
 [^src-litestar-vite-plugin-py]: `src/py/vertebra/extensions/litestar/vite/plugin.py` — Litestar `VertebraVitePlugin` integration exposing `client_aliases`.
 [^src-ts-vite-index-ts]: `src/ts/vertebra-client/src/vite/index.ts` — Vite plugin fetching `/__vertebra/manifest.json` and polling `/__vertebra/types/version`.
+[^dev-cli]: `src/py/vertebra/cli/dev.py::hmr_base_url` — Dev listener selection.
+[^dev-loop]: `src/py/vertebra/build/_orchestrator.py::BuildOrchestrator` — Watcher and notification loop.
+[^map-client]: `src/py/vertebra/build/_import_map.py::ImportMapGenerator` — Explicit import targets.

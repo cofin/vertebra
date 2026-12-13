@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 30416beb
   - by: agent:flow-learn
     at: "2026-12-12T01:56:52Z"
     commit: 565e5a797
@@ -32,6 +35,21 @@ verified:
     at: "2026-11-04T04:33:00Z"
     commit: f741701
 sources:
+  - id: wire-node
+    resource: repo:src/rs/vertebra-core/src/transport/node.rs::TransportNode
+    title: Request descriptor and method tags
+  - id: wire-frame
+    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC
+    title: Response encoding and overflow handling
+  - id: wire-events
+    resource: repo:src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge
+    title: Embedded sinks and SHM discovery events
+  - id: router-core
+    resource: repo:src/rs/vertebra-core/src/router.rs::Router
+    title: Request path and mount matching
+  - id: wire-streams
+    resource: repo:src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame
+    title: Stream delivery
   - id: src-vertebra-http-src-dispatcher-streams-rs
     resource: repo:src/rs/vertebra-http/src/dispatcher/streams.rs
     title: Bounded response stream registry and worker lifecycle cleanup
@@ -68,24 +86,26 @@ sources:
 
 <!-- truth: start -->
 - `BatchSnapshot` backs zero-copy requests across `Vec<InProcessRequest>` (carrying `http::uri::PathAndQuery` directly), borrowed SHM slots (`MpmcSlotView`/`SlotView`), and depth-1 `VQOV`/`VROV` overflow segments, decompressing `flags::COMPRESSED` slabs eagerly (`TransportError::CorruptSegment` on corrupt or nested segments).
-- `TieredRingSet` routes unary responses by size; all `VRSF` stream frames share the `xlarge` `SpscRing` so mixed chunk sizes cannot reorder a stream [^src-vertebra-core-src-transport-ring-pair-rs].
+- `TieredRingSet` routes unary responses by size; all `VRE2` stream frames share the `xlarge` `SpscRing` so mixed chunk sizes cannot reorder a stream [^src-vertebra-core-src-transport-ring-pair-rs].
 - `BatchBridge` delivers batched unary replies through `BatchResponseSink` (with owned `Vec<u8>` handoff via `ResponseSubmitter::submit_batch_flushed`), single replies through `ResponseSink`, `ResponseStreamFrame`s through `StreamSink`, pub/sub events through `PubSubSink`, and embedded WebTransport sessions through `WebTransportSink` [^src-vertebra-core-src-bridge-rs] [^src-vertebra-http-src-dispatcher-streams-rs] [^src-vertebra-py-src-transport-rs].
-- Python exposes `submit_stream_frame` and `max_stream_frame_payload` for chunked `VRSF` delivery across ASGI, RSGI, and native streaming handlers [^src-vertebra-py-src-transport-rs].
+- Python exposes `submit_stream_frame` and `max_stream_frame_payload` for chunked `VRE2` delivery across ASGI, RSGI, and native streaming handlers [^src-vertebra-py-src-transport-rs].
+- Unary and streaming responses share a 24-byte `VRE2` header. The little-endian fields are magic (`u32`), correlation ID (`u64`), status and flags (`u16` each), then header and body lengths (`u32` each) [^wire-frame].
+- The consumer always polls `small`. Active bits cover only the larger tiers [^wire-frame].
 <!-- truth: end -->
 
 Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode passes `InProcessRequest` snapshots through [`BatchBridge`](../../../../../src/rs/vertebra-core/src/bridge/mod.rs)[^src-vertebra-core-src-bridge-rs]; SHM mode serializes batches into per-worker [`RingPair`](../../../../../src/rs/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs] slots borrowed zero-copy on the Python side. [`Transport`](../../../../../src/rs/vertebra-core/src/transport/mod.rs)[^src-vertebra-core-src-transport-mod-rs] wraps both backends.
 
 ## Request Batches (`transport/mod.rs`)
 
-- **`TransportNode` & `InProcessRequest`**: `TransportNode` (`repr(C)`, 56 B, 8-byte aligned) stores `method_tag`, `http_version_tag`, `request_flags`, `path_params_len`, `handler_id`, `correlation_id`, and offset/length pairs for path, query, headers, and body. `path_params_len` (`u32`) fills the four bytes after `_pad`, so the size is unchanged. `InProcessRequest` carries Hyper's refcounted `http::uri::PathAndQuery`, compact `headers_mp: Bytes`, `body: Bytes`, and `path_params_raw: Bytes` directly without copying the path or allocating a slab. [^src-vertebra-core-src-transport-mod-rs]
-- **Slab Layout**: Per node the slab holds the path, the query when `query_len > 0`, the compact headers, the body, and then the router-matched path parameters when `path_params_len > 0`. The parameters have no offset field; they start at `body_offset + body_len` (`TransportNode::path_params_offset`). They use the compact header format (`[name_len: u8][name][value_len: u16 LE][value]`, written by `encode_path_params` and read by `iter_raw_headers`), with values percent-encoded as matched. `validate_nodes` rejects parameters that run past the slab, and `BatchSnapshot::path_params_raw` reads them from every backing. [^src-vertebra-core-src-transport-mod-rs]
-- **Path Parameter Source**: The ingress encodes matchit's captures with `RouteMatch::encoded_params` into `PendingRequest.path_params`. The SHM dispatcher appends them after each body; the bridge dispatcher hands them to `InProcessRequest`. Python reads them as `Request.path_params`. A mount match carries no parameters; the mounted app reads the path itself. [^src-vertebra-http-src-routing-rs]
+- A 64-byte `TransportNode` uses `METHOD_TAG_CUSTOM = 255` for extension methods. The slab stores path parameters, the compact peer address and finally `custom_method_len: u8` bytes of method data after the body. A method can occupy up to 64 bytes [^wire-node].
+- Path parameters begin at `body_offset + body_len`. Each pair encodes a one-byte name length, name, little-endian two-byte value length and value. `BatchSnapshot::path_params_raw` returns the same format for embedded requests [^src-vertebra-core-src-transport-mod-rs].
+- Parameterized mounts carry matched captures into `Request.path_params`. Static mount prefixes contribute no captures [^router-core].
 - **`BatchSnapshot` Backings**: Holds either `Vec<InProcessRequest>`, a borrowed SHM slot (released on `Drop`), a one-shot `VQOV` overflow segment (unlinked immediately on open), or pooled `(slab, nodes)`. Compressed slots (`flags::COMPRESSED`) decompress eagerly and validate every node against slab bounds, returning `TransportError::CorruptSegment` on invalid data.
 - **SHM Framing & Overflow**: Batches serialize a 16-byte header, `TransportNode` array, and byte slab via `try_send_with`. Requests exceeding the 64 KiB slot spill to a named `ShmRegion` (`/vtb-rq-...`) with a compact `VQOV` envelope in the ring. `from_shm_slot_holder_with_depth` rejects nested overflow (`depth >= 1`), invalid path prefixes (must be `/vtb-` or `/tmp/vtb-`, 5–128 B), and truncated segments.
 
-## In-Process `BatchBridge` (`bridge.rs`)
+## In-Process `BatchBridge` (`bridge/mod.rs`)
 
-Initialized once via `BatchBridge::init` strictly in `Topology::Embedded`:
+`BatchBridge::init(max_workers)` registers embedded worker queues. Workers share request snapshots directly, avoiding about 17 MiB of startup allocations for a staging pool. SHM uses a separate `ShmBatchWriter` [^wire-events].
 
 - **Request Queue & Dekker Notifier**: `submit_inprocess_batch` pushes `Arc<BatchSnapshot>` onto an unbounded `crossbeam_channel` (bounded at ingress by `BackpressureController` to avoid ABBA deadlocks). Single-loop embedded workers register `loop.add_reader(request_notify_fd, ...)` with `prepare_request_sleep`/`cancel_request_sleep`; multi-thread free-threaded pools poll `get_batch` directly.
 - **Batched & Direct Response Completion (`BatchResponseSink` / `ResponseSink`)**: `BatchBridge` registers a lock-free `OnceLock<BatchResponseSink>` (with `RwLock` test override) alongside `ResponseSink`. [`ResponseSubmitter::submit_batch_flushed`](../../../../../src/rs/vertebra-py/src/transport/mod.rs)[^src-vertebra-py-src-transport-rs] hands owned `Vec<u8>` header and body buffers into `BridgeResponse` (`Bytes::from(Vec<u8>)`, zero extra memcpy) and flushes the whole batch through `BatchResponseSink`, allowing `BridgeCorrelation::complete_many` to pop `oneshot::Sender`s per shard in a single lock acquisition and wake Hyper outside shard locks.
@@ -106,9 +126,9 @@ Initialized once via `BatchBridge::init` strictly in `Topology::Embedded`:
 - **Tier Routing & `VROV` Overflow**: `select_ring_with_bit` chooses the smallest fitting tier. The reader always polls the small ring, so sending or draining a small frame leaves the activity mask untouched. Unary responses between 2 MiB and 64 MiB (`MAX_OVERFLOW_RESPONSE_SIZE`) spill to a one-shot named segment (`/vtb-rs-...`) with a `VROV` envelope in `small` (unlinked on drain); `> 64 MiB` returns `ResponseTooLarge`. Non-small sends set bits 1..3 in the small ring's `ShmHeader.active_flags` as hints. Readers also check the ring cursors before sleeping.
 - **Unary and streaming frames** use a 24-byte header (`RESPONSE_FRAME_MAGIC`, `correlation_id`, `status`, `flags`, `headers_len`, `body_len`) followed by compact headers and body, parsed zero-copy in `drain_with` / `drain_frames_with`.
 
-## Native `VRSF` Stream Frames & Bounded Delivery
+## Native `VRE2` Stream Frames & Bounded Delivery
 
-- **`VRSF` Wire Format**: 22-byte header (`"VRSF"`, `correlation_id`, `status`, `flags`, `headers_len`, `body_len`) + headers + body. All stream frames use `xlarge` so chunk order is preserved (`max_stream_frame_payload` reports usable payload budget; stream frames do not use `VROV` overflow) [^src-vertebra-core-src-transport-ring-pair-rs].
+- `submit_stream_frame` checks the `max_stream_frame_payload` budget. Stream frames stay on the `xlarge` ring and never use `VROV` [^wire-streams].
 - **Frame Draining**: `drain_frames_with` yields borrowed `ResponseFrameView`s for both unary and stream frames; the HTTP reader ([`shm_reader.rs`](../../../../../src/rs/vertebra-http/src/dispatcher/shm_reader.rs)[^src-vertebra-http-src-dispatcher-shm-reader-rs]) copies stream chunks into `Bytes` before releasing ring slots. Python uses `submit_stream_frame` and `max_stream_frame_payload` to chunk progressive ASGI, RSGI, and native responses [^src-vertebra-py-src-transport-rs].
 - **Stream Lifecycle (`streams.rs`)**: `ResponseStreamRegistry` defaults to 64 queued frames per response. The first nonterminal frame converts the correlation to `PendingResponse::streaming` and exits the 30 s pending-request timeout slab. Final data and valid trailers flush before close; error frames terminate the body cleanly. Worker crashes sweep and close that worker's streams to unblock backpressured senders [^src-vertebra-http-src-dispatcher-streams-rs].
 
@@ -124,3 +144,8 @@ Provenance sources: [^src-vertebra-core-src-protocol-codec-rs].
 [^src-vertebra-http-src-dispatcher-shm-reader-rs]: `src/rs/vertebra-http/src/dispatcher/shm_reader.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs).
 [^src-vertebra-py-src-webtransport-rs]: `src/rs/vertebra-py/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-py/src/webtransport.rs).
 [^src-vertebra-http-src-dispatcher-streams-rs]: `src/rs/vertebra-http/src/dispatcher/streams.rs` — Bounded native response delivery and worker lifecycle cleanup.
+[^wire-node]: `src/rs/vertebra-core/src/transport/node.rs::TransportNode` — Request descriptor and method tags.
+[^wire-frame]: `src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
+[^wire-events]: `src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.
+[^router-core]: `src/rs/vertebra-core/src/router.rs::Router` — Request path and mount matching.
+[^wire-streams]: `src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame` — Stream delivery.
