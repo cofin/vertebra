@@ -1,15 +1,31 @@
 //! Response builder for the Vertebra batch runner.
 
+use std::ffi::{c_int, c_void};
+use std::sync::atomic::Ordering;
+
 use bytes::Bytes;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyIOError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyBufferError, PyIOError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyAnyMethods, PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyAnyMethods, PyBytes, PyCapsule, PyCapsuleMethods, PyDict, PyList, PyMapping,
+    PyMappingMethods, PyMemoryView, PyString, PyTuple, PyType,
+};
+use vertebra_db::py_async::{RAW_BYTES_CAPSULE_NAME, RawBytesCapsule};
 
 #[inline]
 fn validate_header_pair<'a>(name: &'a str, value: &'a str) -> PyResult<(&'a [u8], &'a [u8])> {
     let name_bytes = name.as_bytes();
     let value_bytes = value.as_bytes();
+    validate_header_bytes(name_bytes, value_bytes)?;
+    Ok((name_bytes, value_bytes))
+}
+
+fn validate_header_bytes(name_bytes: &[u8], value_bytes: &[u8]) -> PyResult<()> {
+    if name_bytes.len() > u8::MAX as usize || value_bytes.len() > u16::MAX as usize {
+        return Err(PyValueError::new_err("header exceeds compact wire limits"));
+    }
     if name_bytes.is_empty() || name_bytes.iter().any(|&b| !is_http_tchar(b)) {
         return Err(PyValueError::new_err("invalid header name"));
     }
@@ -21,7 +37,7 @@ fn validate_header_pair<'a>(name: &'a str, value: &'a str) -> PyResult<(&'a [u8]
             "header value must not contain control bytes",
         ));
     }
-    Ok((name_bytes, value_bytes))
+    Ok(())
 }
 
 #[inline]
@@ -37,6 +53,11 @@ fn extract_header_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
 
 #[inline]
 fn extract_header_entry(item: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, Vec<u8>)> {
+    if item.len()? != 2 {
+        return Err(PyValueError::new_err(
+            "expected a header name and value pair",
+        ));
+    }
     let (k_obj, v_obj) = if let Ok(t) = item.cast::<PyTuple>() {
         (t.get_item(0)?, t.get_item(1)?)
     } else if let Ok(l) = item.cast::<PyList>() {
@@ -58,21 +79,33 @@ pub(crate) fn extract_buffer_bytes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Py
         return Ok(Bytes::copy_from_slice(py_str.to_str()?.as_bytes()));
     }
     if let Ok(py_buf) = PyBuffer::<u8>::get(obj) {
-        if py_buf.is_c_contiguous() {
-            let len = py_buf.item_count();
-            let slice = if len == 0 {
-                &[][..]
-            } else {
-                // SAFETY: The GIL is held (`py`); `py_buf` is a valid C-contiguous `PyBuffer<u8>`
-                // with `len > 0` whose exporter refcount pins backing memory while `py_buf` is
-                // alive, so `buf_ptr()` is non-null and valid for `len` bytes during the copy.
-                unsafe { std::slice::from_raw_parts(py_buf.buf_ptr() as *const u8, len) }
-            };
-            return Ok(Bytes::copy_from_slice(slice));
-        }
-        return Ok(Bytes::from(py_buf.to_vec(py)?));
+        return snapshot_or_share(py, obj, &py_buf);
     }
     Ok(Bytes::from(obj.extract::<Vec<u8>>()?))
+}
+
+fn snapshot_or_share(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    buffer: &PyBuffer<u8>,
+) -> PyResult<Bytes> {
+    if buffer.readonly() && buffer.is_c_contiguous() {
+        let owner;
+        let exporter = if obj.is_instance_of::<PyMemoryView>() {
+            owner = obj.getattr(pyo3::intern!(py, "obj"))?;
+            &owner
+        } else {
+            obj
+        };
+        if let Some(raw) = RawResponse::extract(exporter)
+            && buffer.buf_ptr().cast_const() == raw.payload.as_ptr().cast()
+            && buffer.len_bytes() == raw.payload.len()
+        {
+            return Ok(raw.payload.clone());
+        }
+    }
+    // A read-only view can still wrap mutable storage.
+    Ok(Bytes::from(buffer.to_vec(py)?))
 }
 
 pub(crate) fn extract_headers_list(
@@ -129,7 +162,7 @@ impl Response {
             None => Bytes::new(),
         };
 
-        let header_vec = extract_headers_list(headers)?;
+        let header_vec = response_headers(headers.as_ref())?;
 
         Ok(Self {
             status,
@@ -185,6 +218,7 @@ impl Response {
         offset: Option<u64>,
         length: Option<u64>,
     ) -> PyResult<Self> {
+        let mut header_vec = response_headers(headers.as_ref())?;
         let path_owned = path.to_string();
         let end = match (offset, length) {
             (Some(o), Some(l)) => Some(
@@ -197,7 +231,6 @@ impl Response {
             .detach(|| crate::file_io::read_file_range_sync(&path_owned, offset, end))
             .map_err(|e| PyIOError::new_err(format!("failed to read file {path}: {e}")))?;
 
-        let mut header_vec = extract_headers_list(headers)?;
         if !header_vec
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case(b"content-length"))
@@ -268,18 +301,18 @@ impl Response {
     /// Append a header unless one with the same name is already present.
     ///
     /// Names compare without regard to ASCII case. Returns `true` when the header was appended.
-    pub fn set_header_if_absent(&mut self, name: &str, value: &str) -> bool {
-        let name_bytes = name.as_bytes();
+    pub fn set_header_if_absent(&mut self, name: &str, value: &str) -> PyResult<bool> {
+        let (name_bytes, value_bytes) = validate_header_pair(name, value)?;
         if self
             .headers
             .iter()
             .any(|(existing, _)| existing.eq_ignore_ascii_case(name_bytes))
         {
-            return false;
+            return Ok(false);
         }
         self.headers
-            .push((name_bytes.to_vec(), value.as_bytes().to_vec()));
-        true
+            .push((name_bytes.to_vec(), value_bytes.to_vec()));
+        Ok(true)
     }
 
     /// Append a header pair, permitting duplicate header names such as `set-cookie`.
@@ -370,9 +403,501 @@ fn is_http_tchar(b: u8) -> bool {
         )
 }
 
+/// The consumer holds the producer's context until the final Bytes clone dies.
+struct OwnedCapsuleBytes {
+    ptr: *const u8,
+    len: usize,
+    ctx: *mut c_void,
+    drop_fn: unsafe extern "C" fn(*mut c_void),
+}
+
+// SAFETY: A producer hands off immutable bytes and a thread-independent destructor.
+unsafe impl Send for OwnedCapsuleBytes {}
+// SAFETY: Readers share only immutable data. Drop has exclusive access to ctx.
+unsafe impl Sync for OwnedCapsuleBytes {}
+
+impl AsRef<[u8]> for OwnedCapsuleBytes {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: The claimed context pins this allocation for the lifetime of self.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for OwnedCapsuleBytes {
+    fn drop(&mut self) {
+        // SAFETY: Only the winning consumer gets this context, and only its owner drops it.
+        unsafe { (self.drop_fn)(self.ctx) }
+    }
+}
+
+fn take_raw_payload(capsule: &Bound<'_, PyCapsule>) -> PyResult<Bytes> {
+    let raw = capsule
+        .pointer_checked(Some(RAW_BYTES_CAPSULE_NAME))?
+        .cast::<RawBytesCapsule>();
+    // SAFETY: The named capsule's producer supplies the shared repr(C) header. The
+    // Python reference pins that header even if a competing consumer wins the claim.
+    let header = unsafe { raw.as_ref() };
+    if header.ptr.is_null() || header.len > isize::MAX as usize {
+        return Err(PyValueError::new_err("invalid RawBytesCapsule buffer"));
+    }
+    let ctx = header.ctx.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if ctx.is_null() {
+        return Err(PyValueError::new_err("RawBytesCapsule already consumed"));
+    }
+    Ok(Bytes::from_owner(OwnedCapsuleBytes {
+        ptr: header.ptr,
+        len: header.len,
+        ctx,
+        drop_fn: header.drop_fn,
+    }))
+}
+
+type Header = (Vec<u8>, Vec<u8>);
+
+fn raw_status(status: i64) -> PyResult<u16> {
+    match status {
+        100..=599 => Ok(status as u16),
+        _ => Err(PyValueError::new_err(
+            "HTTP status must be between 100 and 599",
+        )),
+    }
+}
+
+fn response_headers(headers: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Header>> {
+    let Some(headers) = headers else {
+        return Ok(Vec::new());
+    };
+    let pairs = if headers.is_instance_of::<PyDict>()
+        || headers.is_instance_of::<PyList>()
+        || headers.is_instance_of::<PyTuple>()
+    {
+        extract_headers_list(Some(headers.clone()))?
+    } else {
+        let items = if let Ok(mapping) = headers.cast::<PyMapping>() {
+            mapping.items()?.into_any()
+        } else {
+            headers.clone()
+        };
+        items
+            .try_iter()?
+            .map(|item| extract_header_entry(&item?))
+            .collect::<PyResult<_>>()?
+    };
+    let mut has_type = false;
+    for (name, value) in &pairs {
+        validate_header_bytes(name, value)?;
+        if name.eq_ignore_ascii_case(b"content-type") {
+            if has_type {
+                return Err(PyValueError::new_err("duplicate content-type header"));
+            }
+            has_type = true;
+        }
+    }
+    Ok(pairs)
+}
+
+pub(crate) struct RawResponse {
+    pub(crate) payload: Bytes,
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<Header>,
+    pub(crate) media_type: &'static str,
+}
+
+impl RawResponse {
+    pub(crate) fn extract<'a>(obj: &'a Bound<'_, PyAny>) -> Option<&'a Self> {
+        if let Ok(raw) = obj.cast::<RawJsonResponse>() {
+            return Some(&raw.get().0);
+        }
+        obj.cast::<RawMsgPackResponse>()
+            .ok()
+            .map(|raw| &raw.get().0)
+    }
+
+    /// Response headers take precedence over route defaults. Keep repeated fields
+    /// such as Set-Cookie in their original order.
+    fn fastpath_headers<'py>(
+        &self,
+        py: Python<'py>,
+        defaults: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let defaults = response_headers(defaults)?;
+        let merged = self
+            .headers
+            .iter()
+            .chain(defaults.iter().filter(|(name, _)| {
+                !self
+                    .headers
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case(name))
+            }));
+        let mut has_type = false;
+        let out = PyList::empty(py);
+        for (name, value) in merged {
+            has_type |= name.eq_ignore_ascii_case(b"content-type");
+            out.append((PyBytes::new(py, name), PyBytes::new(py, value)))?;
+        }
+        if !has_type {
+            out.append((
+                PyBytes::new(py, b"content-type"),
+                PyBytes::new(py, self.media_type.as_bytes()),
+            ))?;
+        }
+        Ok(out)
+    }
+}
+
+// Pass the slot names at the call site so PyO3 generates its unsafe trampolines
+// with the right spans under the Rust 2024 unsafe_op_in_unsafe_fn lint.
+macro_rules! raw_response {
+    ($name:ident, $media:literal, $allow_text:literal, $get_buffer:ident, $release_buffer:ident) => {
+        #[cfg_attr(
+            not(Py_GIL_DISABLED),
+            pyclass(module = "vertebra._vertebra", frozen, immutable_type, freelist = 128)
+        )]
+        #[cfg_attr(
+            Py_GIL_DISABLED,
+            pyclass(module = "vertebra._vertebra", frozen, immutable_type)
+        )]
+        pub struct $name(RawResponse);
+
+        impl $name {
+            pub(crate) fn from_bytes(payload: Bytes, status: u16, headers: Vec<Header>) -> Self {
+                Self(RawResponse {
+                    payload,
+                    status,
+                    headers,
+                    media_type: $media,
+                })
+            }
+        }
+
+        #[pymethods]
+        impl $name {
+            #[new]
+            #[pyo3(signature = (payload, status=200, headers=None))]
+            fn new(
+                payload: &Bound<'_, PyAny>,
+                status: i64,
+                headers: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<Self> {
+                let status = raw_status(status)?;
+                let headers = response_headers(headers)?;
+                let data = if let Ok(bytes) = payload.cast::<PyBytes>() {
+                    Bytes::copy_from_slice(bytes.as_bytes())
+                } else if let Ok(text) = payload.cast::<PyString>() {
+                    if !$allow_text {
+                        return Err(PyTypeError::new_err("MessagePack requires a byte buffer"));
+                    }
+                    Bytes::copy_from_slice(text.to_str()?.as_bytes())
+                } else {
+                    let buffer = PyBuffer::<u8>::get(payload)?;
+                    if !buffer.is_c_contiguous() {
+                        return Err(PyBufferError::new_err("expected a contiguous byte buffer"));
+                    }
+                    snapshot_or_share(payload.py(), payload, &buffer)?
+                };
+                Ok(Self::from_bytes(data, status, headers))
+            }
+
+            #[classmethod]
+            #[pyo3(signature = (capsule, status=200, headers=None))]
+            fn _from_bytes_capsule(
+                _cls: &Bound<'_, PyType>,
+                capsule: &Bound<'_, PyCapsule>,
+                status: i64,
+                headers: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<Self> {
+                let status = raw_status(status)?;
+                let headers = response_headers(headers)?;
+                Ok(Self::from_bytes(
+                    take_raw_payload(capsule)?,
+                    status,
+                    headers,
+                ))
+            }
+
+            #[getter(body)]
+            fn payload_bytes(&self) -> &[u8] {
+                &self.0.payload
+            }
+
+            #[getter]
+            fn status(&self) -> u16 {
+                self.0.status
+            }
+
+            #[getter]
+            fn status_code(&self) -> u16 {
+                self.0.status
+            }
+
+            #[getter]
+            fn media_type(&self) -> &'static str {
+                self.0.media_type
+            }
+
+            #[getter]
+            fn headers(&self) -> Vec<(String, String)> {
+                self.0
+                    .headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            String::from_utf8_lossy(name).into_owned(),
+                            String::from_utf8_lossy(value).into_owned(),
+                        )
+                    })
+                    .collect()
+            }
+
+            fn __len__(&self) -> usize {
+                self.0.payload.len()
+            }
+
+            fn __bytes__<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+                PyBytes::new(py, self.payload_bytes())
+            }
+
+            fn buffer_view<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyMemoryView>> {
+                PyMemoryView::from(slf.as_any())
+            }
+
+            #[pyo3(signature = (status=None, headers=None))]
+            fn to_fastpath_tuple<'py>(
+                slf: &Bound<'py, Self>,
+                status: Option<i64>,
+                headers: Option<&Bound<'py, PyAny>>,
+            ) -> PyResult<Bound<'py, PyTuple>> {
+                let raw = &slf.get().0;
+                let status = status.map(raw_status).transpose()?.unwrap_or(raw.status);
+                let headers = raw.fastpath_headers(slf.py(), headers)?;
+                (status, headers, Self::buffer_view(slf)?).into_pyobject(slf.py())
+            }
+
+            unsafe fn $get_buffer(
+                slf: Bound<'_, Self>,
+                view: *mut ffi::Py_buffer,
+                flags: c_int,
+            ) -> PyResult<()> {
+                let data = slf.get().payload_bytes();
+                // SAFETY: The slice has a non-null pointer even when empty. FillInfo
+                // rejects writable requests and holds a strong reference to slf.
+                let result = unsafe {
+                    ffi::PyBuffer_FillInfo(
+                        view,
+                        slf.as_ptr(),
+                        data.as_ptr().cast_mut().cast(),
+                        data.len() as isize,
+                        1,
+                        flags,
+                    )
+                };
+                if result == -1 {
+                    return Err(PyErr::fetch(slf.py()));
+                }
+                Ok(())
+            }
+
+            unsafe fn $release_buffer(&self, _view: *mut ffi::Py_buffer) {}
+        }
+    };
+}
+
+raw_response!(
+    RawJsonResponse,
+    "application/json",
+    true,
+    __getbuffer__,
+    __releasebuffer__
+);
+raw_response!(
+    RawMsgPackResponse,
+    "application/x-msgpack",
+    false,
+    __getbuffer__,
+    __releasebuffer__
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_response_view_shares_storage_and_slices_snapshot() {
+        Python::attach(|py| {
+            let data = pyo3::types::PyByteArray::new(py, b"abcd");
+            let raw = py.get_type::<RawJsonResponse>().call1((&data,)).unwrap();
+            data.set_item(0, b'z').unwrap();
+            let mut writable = std::mem::MaybeUninit::<ffi::Py_buffer>::uninit();
+            // SAFETY: GetBuffer receives a live object and writable output storage.
+            let result = unsafe {
+                ffi::PyObject_GetBuffer(raw.as_ptr(), writable.as_mut_ptr(), ffi::PyBUF_WRITABLE)
+            };
+            assert_eq!(result, -1);
+            assert!(PyErr::fetch(py).is_instance_of::<PyBufferError>(py));
+            let view = raw.call_method0("buffer_view").unwrap();
+            assert!(view.getattr("readonly").unwrap().is_truthy().unwrap());
+            assert!(view.set_item(0, b'x').is_err());
+            let payload = raw.cast::<RawJsonResponse>().unwrap().get().payload_bytes();
+            let full = Response::from_buffer(py, 200, view.clone(), None, 3).unwrap();
+            assert_eq!(full.body.as_ptr(), payload.as_ptr());
+            let part = view
+                .get_item(pyo3::types::PySlice::new(py, 1, 3, 1))
+                .unwrap();
+            let partial = Response::from_buffer(py, 200, part, None, 4).unwrap();
+            assert_eq!(&partial.body[..], b"bc");
+            let readonly = PyMemoryView::from(&data)
+                .unwrap()
+                .call_method0("toreadonly")
+                .unwrap();
+            let snapshot = Response::from_buffer(py, 200, readonly, None, 5).unwrap();
+            data.set_item(0, b'1').unwrap();
+            assert_eq!(&snapshot.body[..], b"zbcd");
+            drop(raw);
+            drop(view);
+            assert_eq!(&full.body[..], b"abcd");
+        });
+    }
+
+    #[test]
+    fn raw_response_headers_status_and_payload() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("Json", py.get_type::<RawJsonResponse>())
+                .unwrap();
+            locals
+                .set_item("Pack", py.get_type::<RawMsgPackResponse>())
+                .unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+from types import MappingProxyType
+for cls, media in [(Json, b"application/json"), (Pack, b"application/x-msgpack")]:
+    for code in (100, 200, 204, 404, 503, 599):
+        raw = cls(b"", code)
+        assert raw.status_code == raw.status == code
+        assert raw.media_type == media.decode()
+        status, headers, body = raw.to_fastpath_tuple()
+        assert status == code and headers == [(b"content-type", media)]
+        assert body.obj is raw and body.readonly and len(body) == len(raw) == 0
+    for code, headers in [(-1, None), (99, None), (600, None), (200, [(b"x", b"bad\r\n")]),
+                          (200, {"x\n": "val"}), (200, [(b"x y", b"val")]),
+                          (200, {"Content-Type": "a", "content-type": "b"}),
+                          (200, {"x" * 256: ""}), (200, {"test": "v" * 65536})]:
+        try:
+            cls(b"", code, headers)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError((code, headers))
+    raw = cls(b"abc", headers=MappingProxyType({"Content-Type": "custom", "x-tag": "blue"}))
+    assert raw.headers == [("Content-Type", "custom"), ("x-tag", "blue")]
+    status, headers, view = raw.to_fastpath_tuple(201, {"content-type": "default", "x-route": "on"})
+    assert status == 201 and bytes(view) == raw.body == bytes(raw) == b"abc"
+    assert headers == [(b"Content-Type", b"custom"), (b"x-tag", b"blue"), (b"x-route", b"on")]
+assert Json("é").body == "é".encode()
+try:
+    Pack("text")
+except TypeError:
+    pass
+else:
+    raise AssertionError("MessagePack accepted a string")
+"#
+                ),
+                Some(&locals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn raw_response_capsule_transfers_once_after_validation() {
+        use std::sync::Arc;
+
+        unsafe extern "C" fn release(ctx: *mut c_void) {
+            // SAFETY: The test hands off a single Arc reference via into_raw below.
+            unsafe { drop(Arc::from_raw(ctx.cast::<Vec<u8>>())) }
+        }
+
+        Python::attach(|py| {
+            let data = Arc::new(b"payload".to_vec());
+            let mut header = RawBytesCapsule {
+                ptr: data.as_ptr(),
+                len: data.len(),
+                ctx: Arc::into_raw(data.clone())
+                    .cast_mut()
+                    .cast::<c_void>()
+                    .into(),
+                drop_fn: release,
+            };
+            // SAFETY: The header outlives the capsule and all importer calls.
+            let capsule = unsafe {
+                PyCapsule::new_with_pointer(
+                    py,
+                    std::ptr::NonNull::from(&mut header).cast(),
+                    RAW_BYTES_CAPSULE_NAME,
+                )
+            }
+            .unwrap();
+            let cls = py.get_type::<RawJsonResponse>();
+            let import = cls.getattr("_from_bytes_capsule").unwrap();
+            let other = PyCapsule::new_with_value(py, 1_u8, c"other").unwrap();
+            assert!(import.call1((&other,)).is_err());
+            assert!(import.call1((&capsule, 600)).is_err());
+            assert!(import.call1((&capsule, 200, vec![("x", "bad\r")])).is_err());
+            let raw = import.call1((&capsule,)).unwrap();
+            assert!(
+                import
+                    .call1((&capsule,))
+                    .unwrap_err()
+                    .is_instance_of::<PyValueError>(py)
+            );
+            let persisted =
+                Response::from_buffer(py, 200, raw.call_method0("buffer_view").unwrap(), None, 5)
+                    .unwrap();
+            drop(raw);
+            drop(capsule);
+            assert_eq!(persisted.body.as_ptr(), data.as_ptr());
+            assert_eq!(&persisted.body[..], b"payload");
+            assert_eq!(Arc::strong_count(&data), 2);
+            drop(persisted);
+            assert_eq!(Arc::strong_count(&data), 1);
+        });
+    }
+
+    #[test]
+    fn response_constructors_and_conditional_headers_reject_controls() {
+        Python::attach(|py| {
+            let bad = PyDict::new(py);
+            bad.set_item("x", PyBytes::new(py, b"one\r\nx: two"))
+                .unwrap();
+            let headers = Some(bad.into_any());
+            assert!(Response::new(py, 200, None, headers.clone(), 1).is_err());
+            assert!(
+                Response::from_buffer(
+                    py,
+                    200,
+                    PyBytes::new(py, b"").into_any(),
+                    headers.clone(),
+                    1
+                )
+                .is_err()
+            );
+            let err = Response::from_file(py, "unused", 200, headers, 1, None, None)
+                .err()
+                .unwrap();
+            assert!(err.is_instance_of::<PyValueError>(py));
+            let mut response = Response::new(py, 200, None, None, 1).unwrap();
+            assert!(response.set_header_if_absent("bad name", "").is_err());
+            assert!(response.set_header_if_absent("x", "one\r\n").is_err());
+            assert!(response.headers.is_empty());
+            assert!(response.set_header_if_absent("x", "one").unwrap());
+            assert!(!response.set_header_if_absent("X", "two").unwrap());
+            assert_eq!(response.headers[0].1, b"one");
+        });
+    }
 
     #[test]
     fn append_header_allows_duplicates_and_rejects_crlf_injection() {

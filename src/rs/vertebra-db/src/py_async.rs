@@ -8,7 +8,7 @@
 
 use std::ffi::{CStr, c_void};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -39,6 +39,20 @@ where
         });
         queue.pop_blocking()
     })
+}
+
+/// Cross-wheel transfer of immutable response bytes.
+pub const RAW_BYTES_CAPSULE_NAME: &CStr = c"vertebra.RawBytesCapsule";
+
+/// The producer owns the header. Swapping `ctx` to null transfers the payload
+/// and its destructor to a single consumer. The producer must supply a non-null
+/// data pointer even for an empty payload, and allow release from any thread.
+#[repr(C)]
+pub struct RawBytesCapsule {
+    pub ptr: *const u8,
+    pub len: usize,
+    pub ctx: AtomicPtr<c_void>,
+    pub drop_fn: unsafe extern "C" fn(*mut c_void),
 }
 
 /// Canonical `PyCapsule` name used for cross-extension [`ShmCapsule`] transfers.

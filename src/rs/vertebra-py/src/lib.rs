@@ -113,6 +113,8 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<headers::Headers>()?;
     m.add_class::<headers::HeadersIterator>()?;
     m.add_class::<response::Response>()?;
+    m.add_class::<response::RawJsonResponse>()?;
+    m.add_class::<response::RawMsgPackResponse>()?;
     m.add_class::<request::RequestBatch>()?;
     m.add_class::<request::RequestBatchIterator>()?;
     m.add_class::<asgi::AsgiScope>()?;

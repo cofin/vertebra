@@ -2,7 +2,6 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use bytes::Bytes;
 use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyTypeError};
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -935,11 +934,7 @@ pub fn run_wsgi_callable(
             unreachable!("run_wsgi_callable disables streaming")
         }
     };
-    let body = match flushed.body {
-        PreparedRawBody::Empty => Bytes::new(),
-        PreparedRawBody::PyBytes(py_b) => Bytes::copy_from_slice(py_b.bind(py).as_bytes()),
-        PreparedRawBody::Owned(vec) => Bytes::from(vec),
-    };
+    let body = flushed.body.into_bytes(py);
     let headers = decode_headers_raw(&flushed.headers_raw);
     Ok(Response {
         status: flushed.status,

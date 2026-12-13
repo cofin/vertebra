@@ -353,6 +353,17 @@ fn submit_bridge_responses(
     Ok(())
 }
 
+impl FlushedProtocolResponse {
+    fn into_bridge_response(self, py: Python<'_>) -> BridgeResponse {
+        BridgeResponse {
+            request_id: self.request_id,
+            status: self.status,
+            headers_raw: self.headers_raw.into(),
+            body: self.body.into_bytes(py),
+        }
+    }
+}
+
 pub struct ResponseSubmitter;
 
 impl ResponseSubmitter {
@@ -385,7 +396,6 @@ impl ResponseSubmitter {
             PyRuntimeError::new_err("transport not initialized; call init_transport() first")
         })?;
 
-        let payload_len = headers_raw.len().saturating_add(body.len());
         let resp = BridgeResponse {
             request_id,
             status,
@@ -400,6 +410,31 @@ impl ResponseSubmitter {
                 Bytes::copy_from_slice(body)
             },
         };
+        Self::submit_bridge_response(py, bridge, resp)
+    }
+
+    pub(crate) fn submit_flushed(py: Python<'_>, item: FlushedProtocolResponse) -> PyResult<()> {
+        if SHM_TRANSPORT.get().is_some() {
+            return Self::submit_raw_inner(
+                py,
+                item.request_id,
+                item.status,
+                &item.headers_raw,
+                item.body.as_slice(py),
+            );
+        }
+        let bridge = BatchBridge::get().ok_or_else(|| {
+            PyRuntimeError::new_err("transport not initialized; call init_transport() first")
+        })?;
+        Self::submit_bridge_response(py, bridge, item.into_bridge_response(py))
+    }
+
+    fn submit_bridge_response(
+        py: Python<'_>,
+        bridge: &BatchBridge,
+        resp: BridgeResponse,
+    ) -> PyResult<()> {
+        let payload_len = resp.headers_raw.len().saturating_add(resp.body.len());
         let res = if payload_len <= INLINE_SUBMIT_THRESHOLD {
             bridge.submit_response(resp)
         } else {
@@ -445,38 +480,11 @@ impl ResponseSubmitter {
         let mut total_bytes = 0usize;
         let mut bridge_responses = Vec::with_capacity(items.len());
         for item in items {
-            let headers_raw = if item.headers_raw.is_empty() {
-                Bytes::new()
-            } else {
-                Bytes::from(item.headers_raw)
-            };
-            let body = match item.body {
-                PreparedRawBody::Empty => Bytes::new(),
-                PreparedRawBody::Owned(vec) => {
-                    if vec.is_empty() {
-                        Bytes::new()
-                    } else {
-                        Bytes::from(vec)
-                    }
-                }
-                PreparedRawBody::PyBytes(py_b) => {
-                    let slice = py_b.bind(py).as_bytes();
-                    if slice.is_empty() {
-                        Bytes::new()
-                    } else {
-                        Bytes::copy_from_slice(slice)
-                    }
-                }
-            };
+            let response = item.into_bridge_response(py);
             total_bytes = total_bytes
-                .saturating_add(headers_raw.len())
-                .saturating_add(body.len());
-            bridge_responses.push(BridgeResponse {
-                request_id: item.request_id,
-                status: item.status,
-                headers_raw,
-                body,
-            });
+                .saturating_add(response.headers_raw.len())
+                .saturating_add(response.body.len());
+            bridge_responses.push(response);
         }
 
         submit_bridge_responses(py, bridge, bridge_responses, total_bytes)
@@ -1619,8 +1627,24 @@ mod tests {
             )
             .expect("submit large detached batch");
 
+            let shared = Bytes::from(b"shared payload".to_vec());
+            let sink = Arc::clone(&delivered);
+            bridge.set_response_sink(Arc::new(move |response| {
+                sink.lock().unwrap().push(response);
+            }));
+            ResponseSubmitter::submit_flushed(
+                py,
+                FlushedProtocolResponse {
+                    request_id: 5,
+                    status: 200,
+                    headers_raw: Vec::new(),
+                    body: PreparedRawBody::Shared(shared.clone()),
+                },
+            )
+            .unwrap();
             let batch = delivered.lock().unwrap();
-            assert_eq!(batch.len(), 4);
+            assert_eq!(batch.len(), 5);
+            assert_eq!(batch[4].body.as_ptr(), shared.as_ptr());
             assert_eq!(batch[0].headers_raw.as_ptr(), headers_ptr);
             assert_eq!(batch[0].body.as_ptr(), body_ptr);
             assert!(batch[1].headers_raw.is_empty());

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use bytes::Bytes;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -12,9 +13,9 @@ use pyo3::types::{
     PyTuple, PyType,
 };
 
-use vertebra_core::transport::encode_headers_compact;
+use vertebra_core::transport::{encode_headers_compact, push_compact_pair};
 
-use crate::response::Response;
+use crate::response::{RawJsonResponse, RawMsgPackResponse, RawResponse, Response};
 use crate::transport::{ResponseSubmitter, with_buffer_slice};
 
 use super::protocol::AsgiProtocol;
@@ -36,6 +37,7 @@ pub(crate) enum PreparedRawBody {
     Empty,
     PyBytes(Py<PyBytes>),
     Owned(Vec<u8>),
+    Shared(Bytes),
 }
 
 impl PreparedRawBody {
@@ -45,6 +47,16 @@ impl PreparedRawBody {
             Self::Empty => b"",
             Self::PyBytes(b) => b.bind(py).as_bytes(),
             Self::Owned(v) => v.as_slice(),
+            Self::Shared(data) => data,
+        }
+    }
+
+    pub(crate) fn into_bytes(self, py: Python<'_>) -> Bytes {
+        match self {
+            Self::Empty => Bytes::new(),
+            Self::PyBytes(b) => Bytes::copy_from_slice(b.bind(py).as_bytes()),
+            Self::Owned(v) => v.into(),
+            Self::Shared(data) => data,
         }
     }
 }
@@ -116,6 +128,8 @@ fn try_submit_native_special_checked<'py>(
         || raw.is_instance_of::<PyBool>()
         || raw.is_instance_of::<PyInt>()
         || raw.is_instance_of::<PyFloat>()
+        || raw.is_instance_of::<RawJsonResponse>()
+        || raw.is_instance_of::<RawMsgPackResponse>()
     {
         return Ok(SpecialOutcome::NotSpecial);
     }
@@ -367,7 +381,32 @@ pub(super) fn prepare_native_flushed_response(
             request_id: resolved_id,
             status: r.status,
             headers_raw,
-            body: PreparedRawBody::Owned(r.body.to_vec()),
+            body: PreparedRawBody::Shared(r.body.clone()),
+        });
+    }
+    if let Some(response) = RawResponse::extract(raw) {
+        let mut headers_raw = encode_headers_compact(&response.headers);
+        if !response
+            .headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case(b"content-type"))
+        {
+            headers_raw.reserve_exact(3 + b"content-type".len() + response.media_type.len());
+            push_compact_pair(
+                &mut headers_raw,
+                b"content-type",
+                response.media_type.as_bytes(),
+            );
+        }
+        return Ok(FlushedProtocolResponse {
+            request_id,
+            status: if response.status == 200 {
+                default_status
+            } else {
+                response.status
+            },
+            headers_raw,
+            body: PreparedRawBody::Shared(response.payload.clone()),
         });
     }
     if raw.is_instance_of::<PyByteArray>() || raw.is_instance_of::<PyMemoryView>() {
@@ -471,7 +510,7 @@ pub(super) fn prepare_native_error_response_logged(
                     request_id: resolved_id,
                     status: r.status,
                     headers_raw,
-                    body: PreparedRawBody::Owned(r.body.to_vec()),
+                    body: PreparedRawBody::Shared(r.body.clone()),
                 }));
             }
             Ok(None)
@@ -601,13 +640,7 @@ impl ProtocolFinalizer {
                         }
                     }
                 };
-                ResponseSubmitter::submit_raw_inner(
-                    py,
-                    flushed.request_id,
-                    flushed.status,
-                    &flushed.headers_raw,
-                    flushed.body.as_slice(py),
-                )?;
+                ResponseSubmitter::submit_flushed(py, flushed)?;
                 Ok(None)
             }
         }
@@ -772,6 +805,42 @@ mod tests {
     use pyo3::types::PyModule;
 
     use super::*;
+
+    #[test]
+    fn raw_responses_keep_their_payload_on_native_dispatch() {
+        Python::attach(|py| {
+            let body = Bytes::from(b"opaque".to_vec());
+            let json = RawJsonResponse::from_bytes(body.clone(), 200, vec![]);
+            let pack = RawMsgPackResponse::from_bytes(
+                body.clone(),
+                202,
+                vec![(b"Content-Type".to_vec(), b"custom".to_vec())],
+            );
+            for (raw, status, expected) in [
+                (
+                    Bound::new(py, json).unwrap().into_any(),
+                    201,
+                    JSON_CONTENT_TYPE_COMPACT,
+                ),
+                (
+                    Bound::new(py, pack).unwrap().into_any(),
+                    202,
+                    &b"\x0cContent-Type\x06\x00custom"[..],
+                ),
+            ] {
+                assert!(matches!(
+                    try_submit_native_special(py, 101, 201, &raw).unwrap(),
+                    SpecialOutcome::NotSpecial
+                ));
+                let response =
+                    prepare_native_flushed_response(py, 101, 201, &raw, None, None).unwrap();
+                drop(raw);
+                assert_eq!(response.status, status);
+                assert_eq!(response.headers_raw, expected);
+                assert_eq!(response.body.into_bytes(py).as_ptr(), body.as_ptr());
+            }
+        });
+    }
 
     #[test]
     fn plain_struct_and_enc_hook_serialization_fastpath() {
