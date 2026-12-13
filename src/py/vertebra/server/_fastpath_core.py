@@ -16,6 +16,7 @@ import msgspec
 from msgspec.inspect import is_struct
 
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.db.arrow import ArrowCursor
 from vertebra.utils.module_loader import import_optional
@@ -110,13 +111,15 @@ def serialize_fastpath_special_result(
     *,
     default_status: int = 200,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
-    """Serialize ``ArrowCursor`` or a ``msgspec.Struct`` response that defines ``to_fastpath_tuple()``.
+    """Serialize a raw response, Arrow cursor, or buffered response struct.
 
     ``StreamingStorageResponse`` and the buffered frontend response structs share that method, so this
     module recognises them by the one attribute instead of importing their modules.
     """
     if result is None:
         return None
+    if isinstance(result, (RawJsonResponse, RawMsgPackResponse)):
+        return result.to_fastpath_tuple(status=default_status if result.status == 200 else result.status)
     if isinstance(result, _ARROW_CURSOR_TYPES):
         raw_arrow: memoryview = result.buffer_view()
         return (

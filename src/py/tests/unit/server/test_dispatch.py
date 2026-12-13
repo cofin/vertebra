@@ -12,7 +12,7 @@ from typing import Any, cast
 import pytest
 
 from tests.unit.server._server_doubles import _dispatch_collect, _make_request, _SubmitCollector
-from vertebra._vertebra import Request, Response, init_transport
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response, init_transport
 from vertebra.framework._app import Vertebra
 from vertebra.framework._router import Router, get
 from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
@@ -1429,3 +1429,24 @@ async def test_compile_flattened_mount_spec_ancestor_exception_clears_worker_mw_
     assert bytes(response.body) == b"/boom"
     assert bg_tasks == []
     assert special_slot == []
+
+
+def test_raw_response_dispatch_preserves_wire_bytes() -> None:
+    def json_handler() -> RawJsonResponse:
+        return RawJsonResponse(b'{ "id" : 1 }', status=202, headers={"x-handler": "sync"})
+
+    async def pack_handler() -> RawMsgPackResponse:
+        return RawMsgPackResponse(b"\x81\xa2id\x01", status=201, headers={"x-handler": "async"})
+
+    handlers = compile_handler_table({1: json_handler, 2: pack_handler})
+    batch = [_make_request(handler_id=i, request_id=i) for i in (1, 2)]
+    sent = {response.request_id: response for response in _dispatch_collect(partition_batch(batch, handlers, []))}
+    assert (sent[1].status, sent[1].body) == (202, b'{ "id" : 1 }')
+    assert (sent[2].status, sent[2].body) == (201, b"\x81\xa2id\x01")
+    assert dict(sent[1].headers) == {b"x-handler": b"sync", b"content-type": b"application/json"}
+    assert dict(sent[2].headers) == {b"x-handler": b"async", b"content-type": b"application/x-msgpack"}
+
+
+@pytest.mark.parametrize("data", [(404, "message"), (400, {}, object()), (700, [], b"invalid"), (True, {}, "flag")])
+def test_data_tuple_does_not_override_route_status(data: tuple[Any, ...]) -> None:
+    assert _responses._direct_submit_status(data, 201) == 201

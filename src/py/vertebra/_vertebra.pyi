@@ -89,6 +89,8 @@ __all__ = [
     "ProviderToolCall",
     "QueryCancelledError",
     "RateLimiter",
+    "RawJsonResponse",
+    "RawMsgPackResponse",
     "ReadyAwaitable",
     "ReclaimedLease",
     "Request",
@@ -253,6 +255,82 @@ __all__ = [
     "uuid7_u128",
     "validate_identifier",
 ]
+
+@final
+class RawJsonResponse(Buffer):
+    def __new__(
+        cls,
+        payload: str | Buffer,
+        status: int = 200,
+        headers: Sequence[tuple[str | bytes, str | bytes]] | Mapping[str, str] | None = None,
+    ) -> Self: ...
+    @classmethod
+    def _from_bytes_capsule(
+        cls,
+        /,
+        capsule: object,
+        status: int = 200,
+        headers: Sequence[tuple[str | bytes, str | bytes]] | Mapping[str, str] | None = None,
+    ) -> Self: ...
+    @property
+    def body(self) -> bytes: ...
+    @property
+    def status(self) -> int: ...
+    @property
+    def status_code(self) -> int: ...
+    @property
+    def media_type(self) -> str: ...
+    @property
+    def headers(self) -> list[tuple[str, str]]: ...
+    def __len__(self) -> int: ...
+    def __bytes__(self) -> bytes: ...
+    def __buffer__(self, flags: int, /) -> memoryview: ...
+    def __release_buffer__(self, buffer: memoryview, /) -> None: ...
+    def buffer_view(self) -> memoryview: ...
+    def to_fastpath_tuple(
+        self,
+        /,
+        status: int | None = None,
+        headers: Sequence[tuple[str | bytes, str | bytes]] | Mapping[str, str] | None = None,
+    ) -> tuple[int, list[tuple[bytes, bytes]], memoryview]: ...
+
+@final
+class RawMsgPackResponse(Buffer):
+    def __new__(
+        cls,
+        payload: Buffer,
+        status: int = 200,
+        headers: Sequence[tuple[str | bytes, str | bytes]] | Mapping[str, str] | None = None,
+    ) -> Self: ...
+    @classmethod
+    def _from_bytes_capsule(
+        cls,
+        /,
+        capsule: object,
+        status: int = 200,
+        headers: Sequence[tuple[str | bytes, str | bytes]] | Mapping[str, str] | None = None,
+    ) -> Self: ...
+    @property
+    def body(self) -> bytes: ...
+    @property
+    def status(self) -> int: ...
+    @property
+    def status_code(self) -> int: ...
+    @property
+    def media_type(self) -> str: ...
+    @property
+    def headers(self) -> list[tuple[str, str]]: ...
+    def __len__(self) -> int: ...
+    def __bytes__(self) -> bytes: ...
+    def __buffer__(self, flags: int, /) -> memoryview: ...
+    def __release_buffer__(self, buffer: memoryview, /) -> None: ...
+    def buffer_view(self) -> memoryview: ...
+    def to_fastpath_tuple(
+        self,
+        /,
+        status: int | None = None,
+        headers: Sequence[tuple[str | bytes, str | bytes]] | Mapping[str, str] | None = None,
+    ) -> tuple[int, list[tuple[bytes, bytes]], memoryview]: ...
 
 @final
 class Request:

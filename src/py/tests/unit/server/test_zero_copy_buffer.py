@@ -17,6 +17,8 @@ from vertebra._vertebra import (
     STREAM_FLAG_FINAL,
     STREAM_FLAG_HEADERS_SENT,
     STREAM_FLAG_STREAMING,
+    RawJsonResponse,
+    RawMsgPackResponse,
     Request,
     Response,
     WsgiInput,
@@ -838,3 +840,43 @@ def test_hydrate_rows_vectorcall_40_field_mapping_and_error_propagation() -> Non
     wide_exploding = _ExplodingMapping(wide_data, fail_key="f39")
     with pytest.raises(RuntimeError, match="boom accessing f39"):
         hydrate_rows_vectorcall(wide_struct, [wide_exploding])
+
+
+@pytest.mark.parametrize(
+    ("cls", "payload", "media"),
+    [
+        (RawJsonResponse, b'{ "ok": true }', "application/json"),
+        (RawMsgPackResponse, b"\x81\xa2ok\xc3", "application/x-msgpack"),
+    ],
+)
+def test_raw_response_view_owns_immutable_payload(cls: type, payload: bytes, media: str) -> None:
+    source = bytearray(payload)
+    raw = cls(memoryview(source).toreadonly())
+    source.clear()
+    assert len(raw) == len(payload)
+    assert bytes(raw) == raw.body == payload
+    assert raw.media_type == media
+    assert memoryview(raw).readonly
+    with pytest.raises(TypeError):
+        memoryview(raw)[0] = 0
+    result = serialize_fastpath_special_result(raw, default_status=201)
+    assert result is not None
+    status, headers, view = result
+    assert status == 201
+    assert headers == [(b"content-type", media.encode())]
+    assert isinstance(view, memoryview) and view.obj is raw
+    del raw
+    assert view.readonly and bytes(view) == payload
+
+
+def test_raw_response_text_and_header_overrides() -> None:
+    raw = RawJsonResponse('"café"', headers={"Content-Type": "application/problem+json"})
+    status, headers, view = raw.to_fastpath_tuple(headers={"content-type": "text/plain", "x-default": "on"})
+    assert status == 200
+    assert [(key.lower(), value) for key, value in headers] == [
+        (b"content-type", b"application/problem+json"),
+        (b"x-default", b"on"),
+    ]
+    assert view == '"café"'.encode()
+    with pytest.raises(TypeError):
+        RawMsgPackResponse(cast("Any", "text"))

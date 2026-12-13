@@ -22,6 +22,8 @@ from vertebra._vertebra import (
     STREAM_FLAG_STREAMING,
     STREAM_FLAG_TRAILERS,
     GrpcResponseStream,
+    RawJsonResponse,
+    RawMsgPackResponse,
     Request,
     Response,
     TopicSubscription,
@@ -82,6 +84,8 @@ _JSON_CONTENT_TYPE_COMPACT = b"\x0ccontent-type\x10\x00application/json"
 _RAW_BUFFER_TYPES = (bytes, bytearray, memoryview)
 _PLAIN_RETURN_TYPES: Final = (dict, list, bool, int, float, bytes, bytearray, memoryview, str, Response)
 _DIRECT_SUBMIT_TYPES: Final = (
+    RawJsonResponse,
+    RawMsgPackResponse,
     ArrowCursor,
     RustArrowCursor,
     StreamingStorageResponse,
@@ -534,13 +538,28 @@ def _direct_submit_status(raw: Any, default_status: int) -> int:
         if raw.status_code is not None:
             return raw.status_code
         return _direct_submit_status(raw.content, default_status)
-    if isinstance(raw, tuple) and len(raw) >= 2 and isinstance(raw[0], int):
-        return raw[0]
-    for attr in ("status_code", "status"):
-        val = getattr(raw, attr, None)
-        if isinstance(val, int):
-            return val
-    return default_status
+    if isinstance(raw, Response):
+        return raw.status
+    if isinstance(raw, (RawJsonResponse, RawMsgPackResponse)):
+        return default_status if raw.status == 200 else raw.status
+    if isinstance(raw, tuple):
+        if _is_response_tuple(raw):
+            body = raw[2]
+            if isinstance(body, bytes | bytearray | memoryview | str | TopicSubscription) or _is_stream_body(body):
+                return raw[0]
+        return default_status
+    if isinstance(raw, msgspec.Struct):
+        if getattr(type(raw), "to_fastpath_tuple", None) is not None:
+            status = getattr(raw, "status_code", None)
+            if status is None:
+                status = getattr(raw, "status", None)
+            if isinstance(status, int):
+                return status
+        return default_status
+    if isinstance(raw, _PLAIN_RETURN_TYPES) or raw is None:
+        return default_status
+    stream = _extract_streaming_response(raw, default_status=default_status)
+    return stream[0] if stream is not None else default_status
 
 
 def _is_background_response(raw: Any) -> TypeGuard["BackgroundResponse"]:
@@ -1115,7 +1134,7 @@ def _runs_before_send(raw: Any) -> bool:
     """
     if _is_background_response(raw):
         return _runs_before_send(raw.content)
-    if isinstance(raw, Response) or not _is_potential_special_return(raw):
+    if isinstance(raw, (Response, RawJsonResponse, RawMsgPackResponse)) or not _is_potential_special_return(raw):
         return True
     return isinstance(raw, msgspec.Struct) and not isinstance(raw, StreamingStorageResponse)
 
@@ -1174,6 +1193,17 @@ def _is_stream_body(body: Any) -> bool:
     return isinstance(body, Iterable)
 
 
+def _is_response_tuple(raw: tuple[Any, ...]) -> TypeGuard[tuple[int, Any, Any]]:
+    """Check the status and headers without touching the response body."""
+    return (
+        len(raw) == 3
+        and isinstance(raw[0], int)
+        and not isinstance(raw[0], bool)
+        and 100 <= raw[0] <= 599
+        and _is_valid_response_headers(raw[1])
+    )
+
+
 def _extract_streaming_response(
     raw: Any,
     *,
@@ -1182,16 +1212,9 @@ def _extract_streaming_response(
     """Extract (status, byte_headers, stream_body) when raw represents a streaming response."""
     if isinstance(raw, AsyncIterable):
         return default_status, [], raw
-    if isinstance(raw, tuple) and len(raw) == 3:
-        st, hdrs, body = raw
-        if (
-            isinstance(st, int)
-            and not isinstance(st, bool)
-            and 100 <= st <= 599
-            and _is_valid_response_headers(hdrs)
-            and _is_stream_body(body)
-        ):
-            return st, _normalize_header_pairs(hdrs), body
+    if isinstance(raw, tuple):
+        if _is_response_tuple(raw) and _is_stream_body(raw[2]):
+            return raw[0], _normalize_header_pairs(raw[1]), raw[2]
         return None
     if not isinstance(
         raw,
@@ -1204,7 +1227,9 @@ def _extract_streaming_response(
         | msgspec.Struct
         | Response
         | ArrowCursor
-        | RustArrowCursor,
+        | RustArrowCursor
+        | RawJsonResponse
+        | RawMsgPackResponse,
     ) and not dataclasses.is_dataclass(raw):
         raw_status = getattr(raw, "status_code", None)
         if raw_status is None:
@@ -1219,16 +1244,10 @@ def _extract_streaming_response(
 
 def _extract_unary_tuple_response(raw: Any) -> tuple[int, list[tuple[str, str]], bytes] | None:
     """Extract (status, str_headers, body_bytes) when raw is a unary (status, headers, bytes|str) tuple."""
-    if not (isinstance(raw, tuple) and len(raw) == 3):
+    if not isinstance(raw, tuple) or not _is_response_tuple(raw):
         return None
     st, hdrs, body = raw
-    if not (
-        isinstance(st, int)
-        and not isinstance(st, bool)
-        and 100 <= st <= 599
-        and _is_valid_response_headers(hdrs)
-        and isinstance(body, bytes | bytearray | memoryview | str)
-    ):
+    if not isinstance(body, bytes | bytearray | memoryview | str):
         return None
     if isinstance(body, str):
         body_bytes = body.encode("utf-8")
@@ -1488,12 +1507,7 @@ def _make_special_middleware_sentinel(
         return Response(status=status_code, body=b"", request_id=request_id)
     if type(raw) is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
         hub_status, hub_headers, _ = raw
-        if (
-            isinstance(hub_status, int)
-            and not isinstance(hub_status, bool)
-            and 100 <= hub_status <= 599
-            and _is_valid_response_headers(hub_headers)
-        ):
+        if _is_response_tuple(raw):
             hdrs = _to_str_header_pairs(_normalize_header_pairs(hub_headers))
             return Response(status=hub_status, body=b"", headers=hdrs or None, request_id=request_id)
     stream_match = _extract_streaming_response(raw, default_status=status_code)
@@ -1556,12 +1570,7 @@ def _dispatch_special_return(
         return True
     if raw_type is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
         hub_status, hub_headers, subscription = raw
-        if (
-            isinstance(hub_status, int)
-            and not isinstance(hub_status, bool)
-            and 100 <= hub_status <= 599
-            and _is_valid_response_headers(hub_headers)
-        ):
+        if _is_response_tuple(raw):
             submit_topic_subscription(request_id, subscription, hub_status, _normalize_header_pairs(hub_headers))
             return True
     if _is_async_storage_response(raw):
