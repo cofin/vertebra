@@ -386,7 +386,8 @@ fn cors_and_compression_preserve_vary_skip_incompressible_types_and_align_versio
         allow_methods: vec!["GET".to_string(), "POST".to_string()],
         allow_credentials: true,
         ..CorsOffloadConfig::default()
-    };
+    }
+    .compile();
     let comp = CompressionOffloadConfig {
         backend: CompressionBackend::Zstd,
         minimum_size: 64,

@@ -58,7 +58,9 @@ fn bench_scoped(c: &mut Criterion) {
     }
     let _guard = runtime.enter();
     let public = SseHub::new(256, Duration::from_secs(3600));
-    let response = public.subscribe_response("bench", None);
+    let response = public
+        .try_subscribe_response_with_guard("bench", None, None)
+        .expect("subscribe");
     runtime.spawn(async move {
         use http_body_util::BodyExt;
         let mut body = response.into_body();

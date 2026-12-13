@@ -1,11 +1,12 @@
 //! Behavioral integration tests for static assets (`ETag`, `304`, `Range`, `.zst`/`.br`/`.gz`), compiled access logging, response compression, and pprof endpoints.
 
-use http::{HeaderMap, HeaderValue, StatusCode};
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, StatusCode, header};
 use http_body_util::BodyExt;
 use tempfile::tempdir;
 use vertebra_http::access_log::{AccessLogEntry, AccessLogFormat, AccessLogger};
 use vertebra_http::assets::{AssetManager, StaticAssetServeConfig};
-use vertebra_http::compression::{CompressionConfig, ResponseCodec, compress_response_body};
+use vertebra_http::compression::{CompressionBackend, CompressionOffloadConfig};
 use vertebra_http::profile::{ProfileConfig, ProfileEndpoint};
 
 #[tokio::test]
@@ -239,22 +240,37 @@ fn compiled_access_logger_tty_format_streams_concise_lines() {
 
 #[test]
 fn response_compression_negotiation_and_threshold() {
-    let cfg = CompressionConfig {
+    let config = CompressionOffloadConfig {
+        backend: CompressionBackend::Zstd,
         minimum_size: 16,
-        ..CompressionConfig::default()
+        ..CompressionOffloadConfig::default()
     };
-    let small = b"tiny";
-    assert!(compress_response_body(small, Some("zstd, br, gzip"), "text/plain", &cfg).is_none());
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    let small = config.compress_if_eligible(
+        "/small",
+        Some("zstd, br, gzip"),
+        &mut headers,
+        Bytes::from_static(b"tiny"),
+    );
+    assert_eq!(small, &b"tiny"[..]);
+    assert!(!headers.contains_key(header::CONTENT_ENCODING));
 
-    let payload = b"compressible response payload repeated for vertebra http compression test";
-    let (codec, compressed) = compress_response_body(
-        payload,
+    let payload = Bytes::from_static(
+        b"compressible response payload repeated for vertebra http compression test",
+    );
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let compressed = config.compress_if_eligible(
+        "/payload",
         Some("gzip, zstd;q=1.0, br;q=0.9"),
-        "application/json",
-        &cfg,
-    )
-    .expect("compress with zstd");
-    assert_eq!(codec, ResponseCodec::Zstd);
+        &mut headers,
+        payload.clone(),
+    );
+    assert_eq!(headers[header::CONTENT_ENCODING], "zstd");
+    assert_eq!(headers[header::VARY], "Accept-Encoding");
     let roundtrip = zstd::stream::decode_all(&compressed[..]).unwrap();
     assert_eq!(roundtrip.as_slice(), payload);
 }

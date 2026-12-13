@@ -81,7 +81,7 @@ profiling = ["dep:pprof"]
 pyo3-build-config = { workspace = true }
 
 [dev-dependencies]
-tokio-test     = "0.4"
+tokio          = { workspace = true, features = ["test-util"] }
 criterion      = { workspace = true }
 reqwest        = { version = "0.13", features = ["json", "http2", "blocking"] }
 tempfile       = "3"

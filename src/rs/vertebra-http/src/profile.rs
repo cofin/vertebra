@@ -86,15 +86,6 @@ impl ProfileEndpoint {
         Some(Ok(parse_profile_duration(query)))
     }
 
-    /// Synchronously intercept `/debug/pprof/profile` or `/debug/pprof/heap` requests when enabled.
-    pub fn try_handle(&self, uri_str: &str, headers: &HeaderMap) -> Option<Response<Full<Bytes>>> {
-        let duration = match self.preflight(uri_str, headers)? {
-            Ok(duration) => duration,
-            Err(resp) => return Some(resp),
-        };
-        Some(handle_cpu_profile_sync(duration))
-    }
-
     /// Asynchronously intercept `/debug/pprof/profile` or `/debug/pprof/heap` requests,
     /// offloading blocking `pprof` CPU sampling off the Tokio reactor.
     pub async fn try_handle_async(
@@ -162,35 +153,12 @@ fn parse_profile_duration(query: Option<&str>) -> Duration {
 }
 
 #[cfg(not(all(unix, feature = "profiling")))]
-fn handle_cpu_profile_sync(_duration: Duration) -> Response<Full<Bytes>> {
+async fn handle_cpu_profile_async(_duration: Duration) -> Response<Full<Bytes>> {
     json_error_response(
         StatusCode::NOT_FOUND,
         b"{\"error\":\"profiling feature disabled\"}",
         None,
     )
-}
-
-#[cfg(not(all(unix, feature = "profiling")))]
-async fn handle_cpu_profile_async(duration: Duration) -> Response<Full<Bytes>> {
-    handle_cpu_profile_sync(duration)
-}
-
-#[cfg(all(unix, feature = "profiling"))]
-fn handle_cpu_profile_sync(duration: Duration) -> Response<Full<Bytes>> {
-    match collect_cpu_profile(duration) {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/octet-stream")
-            .header("x-content-type-options", "nosniff")
-            .header("cache-control", "no-store")
-            .body(Full::new(Bytes::from(bytes)))
-            .expect("build pprof 200 response"),
-        Err(_) => json_error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            b"{\"error\":\"cpu profile capture failed\"}",
-            None,
-        ),
-    }
 }
 
 #[cfg(all(unix, feature = "profiling"))]
@@ -263,30 +231,38 @@ mod tests {
         headers
     }
 
-    #[test]
-    fn disabled_and_unmatched_paths_return_none() {
+    #[tokio::test]
+    async fn disabled_and_unmatched_paths_return_none() {
         let disabled = endpoint_with_token("secret", false);
         assert!(
             disabled
-                .try_handle("/debug/pprof/profile", &HeaderMap::new())
+                .try_handle_async("/debug/pprof/profile", &HeaderMap::new())
+                .await
                 .is_none()
         );
 
         let enabled = endpoint_with_token("secret", true);
-        assert!(enabled.try_handle("/health", &HeaderMap::new()).is_none());
+        assert!(
+            enabled
+                .try_handle_async("/health", &HeaderMap::new())
+                .await
+                .is_none()
+        );
     }
 
-    #[test]
-    fn auth_checked_before_heap_or_feature_gating() {
+    #[tokio::test]
+    async fn auth_checked_before_heap_or_feature_gating() {
         let endpoint = endpoint_with_token("secret-token", true);
         let missing = HeaderMap::new();
         let unauth_profile = endpoint
-            .try_handle("/debug/pprof/profile", &missing)
+            .try_handle_async("/debug/pprof/profile", &missing)
+            .await
             .expect("intercept profile");
         assert_eq!(unauth_profile.status(), StatusCode::UNAUTHORIZED);
 
         let unauth_heap = endpoint
-            .try_handle("/debug/pprof/heap", &missing)
+            .try_handle_async("/debug/pprof/heap", &missing)
+            .await
             .expect("intercept heap");
         assert_eq!(unauth_heap.status(), StatusCode::UNAUTHORIZED);
 
@@ -300,11 +276,6 @@ mod tests {
     async fn authorized_heap_always_returns_404() {
         let endpoint = endpoint_with_token("secret-token", true);
         let headers = auth_headers("secret-token");
-        let sync_resp = endpoint
-            .try_handle("/debug/pprof/heap", &headers)
-            .expect("intercept heap sync");
-        assert_eq!(sync_resp.status(), StatusCode::NOT_FOUND);
-
         let async_resp = endpoint
             .try_handle_async("/debug/pprof/heap", &headers)
             .await

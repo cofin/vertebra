@@ -470,15 +470,6 @@ impl PubSubBroker {
             .map(|tx| tx.subscribe())
     }
 
-    /// Subscribe to raw payload `Bytes` matching a wildcard pattern (e.g. `"orders.*"`).
-    ///
-    /// When the pattern table is full of active channels, returns a closed detached receiver
-    /// without inserting a new map entry.
-    pub fn subscribe_pattern(&self, pattern: &str) -> broadcast::Receiver<Bytes> {
-        self.try_subscribe_pattern(pattern)
-            .unwrap_or_else(|| broadcast::channel(1).1)
-    }
-
     /// Try subscribing to structured `PubSubEnvelope` events with `Last-Event-ID` catch-up replay,
     /// returning `None` if the topic table is full of active subscribers.
     pub fn try_subscribe_with_replay(
@@ -500,16 +491,6 @@ impl PubSubBroker {
             None => Vec::new(),
         };
         Some((replayed, rx))
-    }
-
-    /// Subscribe to structured `PubSubEnvelope` events with `Last-Event-ID` catch-up replay.
-    pub fn subscribe_with_replay(
-        &self,
-        topic: &str,
-        last_event_id: Option<u64>,
-    ) -> (Vec<PubSubEnvelope>, broadcast::Receiver<PubSubEnvelope>) {
-        self.try_subscribe_with_replay(topic, last_event_id)
-            .unwrap_or_else(|| (Vec::new(), broadcast::channel(1).1))
     }
 
     /// Publish `payload` to `topic`, returning `Some(event_id)` on delivery or `None` if

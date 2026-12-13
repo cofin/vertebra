@@ -118,23 +118,6 @@ impl CorsOffloadConfig {
         self.allow_credentials || !self.has_wildcard_origin()
     }
 
-    pub fn is_origin_allowed(&self, origin: &str) -> bool {
-        if self.is_wildcard_with_credentials() {
-            return false;
-        }
-        if self.allow_origins.iter().any(|o| o == "*" || o == origin) {
-            return true;
-        }
-        self.allow_origin_regex
-            .as_deref()
-            .and_then(|pat| Regex::new(&format!("^(?:{pat})$")).ok())
-            .is_some_and(|re| re.is_match(origin))
-    }
-
-    pub fn resolve_allow_origin(&self, origin: &str) -> Option<String> {
-        self.resolve_allow_origin_checked(origin, self.is_origin_allowed(origin))
-    }
-
     fn resolve_allow_origin_checked(&self, origin: &str, allowed: bool) -> Option<String> {
         if self.is_wildcard_with_credentials() || !allowed {
             return None;
@@ -144,20 +127,6 @@ impl CorsOffloadConfig {
         } else {
             Some(origin.to_string())
         }
-    }
-
-    pub fn evaluate_preflight(
-        &self,
-        origin: &str,
-        request_method: Option<&str>,
-        request_headers: Option<&str>,
-    ) -> (StatusCode, HeaderMap) {
-        self.evaluate_preflight_with_check(
-            origin,
-            self.is_origin_allowed(origin),
-            request_method,
-            request_headers,
-        )
     }
 
     fn evaluate_preflight_with_check(
@@ -232,10 +201,6 @@ impl CorsOffloadConfig {
         (StatusCode::NO_CONTENT, headers)
     }
 
-    pub fn apply_response_headers(&self, origin: &str, headers: &mut HeaderMap) {
-        self.apply_response_headers_with_check(origin, self.is_origin_allowed(origin), headers);
-    }
-
     fn apply_response_headers_with_check(
         &self,
         origin: &str,
@@ -279,8 +244,6 @@ mod tests {
             allow_credentials: true,
             ..CorsOffloadConfig::default()
         };
-        assert!(!cfg.is_origin_allowed("https://app.example"));
-        assert_eq!(cfg.resolve_allow_origin("https://app.example"), None);
 
         let compiled = cfg.compile();
         assert!(!compiled.is_origin_allowed("https://app.example"));

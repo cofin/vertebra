@@ -78,16 +78,9 @@ impl Supervisor {
         })
     }
 
-    /// Poll all managed workers for exit and backoff respawn eligibility.
+    /// Join exited worker readers before ring reclaim and restart readers after respawn.
     ///
-    /// Returns `true` when any worker exits with [`EXIT_STARTUP_FAILURE`], signaling
-    /// the server to abort startup rather than respawning.
-    pub async fn poll_workers(factory: &Arc<Mutex<RingFactory>>, shm: &Arc<ShmDispatcher>) -> bool {
-        Self::poll_workers_with_readers(factory, shm, None).await
-    }
-
-    /// Poll all managed workers, stopping and joining exited worker readers before ring reclaim
-    /// and restarting readers after worker respawn.
+    /// Returns `true` when a worker exits with [`EXIT_STARTUP_FAILURE`] and startup must abort.
     pub async fn poll_workers_with_readers(
         factory: &Arc<Mutex<RingFactory>>,
         shm: &Arc<ShmDispatcher>,
@@ -189,29 +182,6 @@ impl Supervisor {
         }
 
         startup_failure_detected
-    }
-
-    /// Handle worker crash for a specific worker by ID without async reader stopping.
-    pub fn handle_worker_exit(
-        factory: &Arc<Mutex<RingFactory>>,
-        shm: &Arc<ShmDispatcher>,
-        worker_id: usize,
-    ) {
-        let mut factory_lock = factory.lock().unwrap_or_else(PoisonError::into_inner);
-        let broker_table = Arc::clone(factory_lock.broker_table());
-        if let Some(lifecycle) = factory_lock.lifecycle_mut(worker_id) {
-            let exit_code = lifecycle.last_exit_code();
-            Self::prepare_worker_exit(lifecycle, shm, &broker_table, exit_code);
-            Self::finish_worker_exit(lifecycle, exit_code);
-        } else {
-            // If lifecycle not in factory (e.g. standalone test), handle directly on SHM
-            warn!(
-                worker_id,
-                "lifecycle not registered in factory, sweeping SHM directly"
-            );
-            shm.set_worker_healthy(worker_id, false);
-            shm.sweep_worker(worker_id as u32);
-        }
     }
 
     /// Handle worker crash for a specific worker by ID, stopping and joining its reader before reclaim.
@@ -333,8 +303,8 @@ mod tests {
     use std::process::Command;
     use vertebra_core::transport::ring_pair::RingPairConfig;
 
-    #[test]
-    fn supervisor_reclaims_broker_leases_on_worker_exit() {
+    #[tokio::test]
+    async fn supervisor_reclaims_broker_leases_on_worker_exit() {
         let mut factory = RingFactory::with_broker_config(1, RingPairConfig::default(), 2, 1, 512)
             .expect("factory");
         let pair = factory.ring_pair(0);
@@ -363,7 +333,7 @@ mod tests {
         .with_lease_table(Arc::clone(factory.broker_table()));
         let factory = Arc::new(Mutex::new(factory));
 
-        Supervisor::handle_worker_exit(&factory, &shm, 0);
+        Supervisor::handle_worker_exit_with_readers(&factory, &shm, None, 0).await;
 
         let stats = factory.lock().unwrap().broker_table().stats();
         assert_eq!(stats.active_leases, 0);
@@ -394,7 +364,7 @@ mod tests {
         );
         let factory = Arc::new(Mutex::new(factory));
 
-        let aborted = Supervisor::poll_workers(&factory, &shm).await;
+        let aborted = Supervisor::poll_workers_with_readers(&factory, &shm, None).await;
         assert!(!aborted);
 
         let stats = factory.lock().unwrap().broker_table().stats();
@@ -442,7 +412,7 @@ mod tests {
         );
         let factory = Arc::new(Mutex::new(factory));
 
-        let aborted = Supervisor::poll_workers(&factory, &shm).await;
+        let aborted = Supervisor::poll_workers_with_readers(&factory, &shm, None).await;
         assert!(aborted);
 
         let mut guard = factory.lock().unwrap();

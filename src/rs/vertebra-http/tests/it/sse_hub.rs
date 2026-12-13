@@ -27,7 +27,9 @@ async fn sse_hub_replays_missed_events_streams_live_frames_and_emits_keepalive_p
     hub.publish("alerts", SseEvent::new("first").with_id("1"));
     hub.publish("alerts", SseEvent::new("second").with_id("2"));
 
-    let response = hub.subscribe_response("alerts", Some("1"));
+    let response = hub
+        .try_subscribe_response_with_guard("alerts", Some("1"), None)
+        .expect("subscribe");
     assert_eq!(response.status(), http::StatusCode::OK);
     assert_eq!(
         response
@@ -491,7 +493,9 @@ mod scoped {
     #[tokio::test]
     async fn public_route_cannot_reach_scoped_topic() {
         let hub = hub();
-        let response = hub.subscribe_response("scoped", None);
+        let response = hub
+            .try_subscribe_response_with_guard("scoped", None, None)
+            .expect("subscribe");
         event(&hub, "scoped", "1", b"secret");
         let mut body = response.into_body();
         assert!(

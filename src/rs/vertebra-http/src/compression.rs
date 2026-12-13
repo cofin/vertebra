@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Supported HTTP response `Content-Encoding` codecs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResponseCodec {
+pub(crate) enum ResponseCodec {
     Zstd,
     Brotli,
     Gzip,
@@ -23,42 +23,6 @@ impl ResponseCodec {
             Self::Gzip => 1,
         }
     }
-}
-
-/// Configuration for automatic HTTP response compression in Rust.
-#[derive(Debug, Clone)]
-pub struct CompressionConfig {
-    /// Minimum uncompressed body length in bytes before compressing (default: 512).
-    pub minimum_size: usize,
-    /// Zstd compression level (1..=22, default: 3).
-    pub zstd_level: i32,
-    /// Brotli quality level (0..=11, default: 4).
-    pub brotli_quality: u32,
-    /// Gzip compression level (0..=9, default: 6).
-    pub gzip_level: u32,
-}
-
-impl Default for CompressionConfig {
-    fn default() -> Self {
-        Self {
-            minimum_size: 512,
-            zstd_level: 3,
-            brotli_quality: 4,
-            gzip_level: 6,
-        }
-    }
-}
-
-/// Negotiate the preferred `ResponseCodec` from an `Accept-Encoding` header value.
-pub fn negotiate_response_codec(accept_encoding: &str) -> Option<ResponseCodec> {
-    negotiate_response_codec_for(
-        accept_encoding,
-        &[
-            ResponseCodec::Zstd,
-            ResponseCodec::Brotli,
-            ResponseCodec::Gzip,
-        ],
-    )
 }
 
 fn negotiate_response_codec_for(
@@ -152,27 +116,6 @@ fn weaken_strong_etag(headers: &mut HeaderMap) {
     {
         headers.insert(header::ETAG, weak);
     }
-}
-
-/// Compress a response body in Rust if it meets the size threshold and compressible media type.
-pub fn compress_response_body(
-    body: &[u8],
-    accept_encoding: Option<&str>,
-    content_type: &str,
-    config: &CompressionConfig,
-) -> Option<(ResponseCodec, Bytes)> {
-    if body.len() < config.minimum_size || !is_compressible_content_type(content_type) {
-        return None;
-    }
-    let codec = negotiate_response_codec(accept_encoding?)?;
-    encode(
-        codec,
-        body,
-        config.zstd_level,
-        config.gzip_level,
-        config.brotli_quality,
-    )
-    .map(|data| (codec, data))
 }
 
 thread_local! {
