@@ -12,7 +12,14 @@ from typing import Any, cast
 import pytest
 
 from tests.unit.server._server_doubles import _dispatch_collect, _make_request
-from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response, init_transport
+from vertebra._vertebra import (
+    DISCOVERY_HANDLER_ID,
+    RawJsonResponse,
+    RawMsgPackResponse,
+    Request,
+    Response,
+    init_transport,
+)
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework._router import Router, get
 from vertebra.framework.app import Vertebra
@@ -24,7 +31,6 @@ from vertebra.server._dispatch import (
     _MOUNT_HANDLER_MASK,
     _WORKER_MW_BG_TASKS,
     _WORKER_MW_SPECIAL,
-    DISCOVERY_HANDLER_ID,
     _compile_worker_middleware_pipeline,
     _run_worker_middleware_request,
     compile_flattened_mount_spec,

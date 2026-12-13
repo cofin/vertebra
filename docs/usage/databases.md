@@ -157,7 +157,11 @@ Register `SQLSpecPlugin` to manage pools and inject a session into a guard or ha
 
 ```python
 from vertebra import RawJsonResponse, TypeDependency, Vertebra, get
-from vertebra.extensions.sqlspec import PostgresAsyncConfig, PostgresAsyncDriver, SQLSpecPlugin
+from vertebra.extensions.sqlspec import (
+    PostgresAsyncConfig,
+    PostgresAsyncDriver,
+    SQLSpecPlugin,
+)
 
 db_config = PostgresAsyncConfig(dsn="postgresql://localhost/orders")
 

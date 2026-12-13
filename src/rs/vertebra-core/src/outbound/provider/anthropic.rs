@@ -359,8 +359,6 @@ impl DialectState for AnthropicState {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::super::Dialect;
     use super::super::test_support::{replay_json, run_data};
     use super::*;
@@ -464,22 +462,42 @@ mod tests {
     }
 
     #[test]
-    fn sixty_four_thousand_text_deltas_are_linear() {
-        let delta = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"token "}}"#;
-        let mut frames = vec![
-            START,
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
-        ];
-        frames.extend(std::iter::repeat_n(delta, 64_000));
-        frames.push(r#"{"type":"content_block_stop","index":0}"#);
-        frames.push(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#);
-        frames.push(r#"{"type":"message_stop"}"#);
-        let started = Instant::now();
-        let (deltas, summary) = run(&frames);
-        let elapsed = started.elapsed();
-        eprintln!("anthropic 64000 deltas: {elapsed:?}");
-        assert_eq!(deltas.len(), 64_000);
-        assert!(summary.unwrap().complete);
-        assert!(elapsed.as_millis() < 1_000, "{elapsed:?}");
+    fn long_stream_appends_text_without_rebuilding_each_prefix() {
+        const COUNT: usize = 64_000;
+        let mut state = Box::<AnthropicState>::default();
+        let mut out = Vec::new();
+        let start = br#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#;
+        state.on_event(None, START.as_bytes(), &mut out).unwrap();
+        state.on_event(None, start, &mut out).unwrap();
+
+        let delta = br#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"token "}}"#;
+        let mut previous = std::ptr::null();
+        let mut moved_bytes = 0;
+        for i in 0..COUNT {
+            state.on_event(None, delta, &mut out).unwrap();
+            let text = state.blocks[&0].text.as_ref().unwrap();
+            if text.as_ptr() != previous {
+                moved_bytes += i * "token ".len();
+                previous = text.as_ptr();
+            }
+        }
+        // Even if every growth moves the allocation, geometric growth copies a linear amount.
+        assert!(moved_bytes <= 2 * COUNT * "token ".len());
+        for frame in [
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            state.on_event(None, frame.as_bytes(), &mut out).unwrap();
+        }
+        let expected = Delta::text("token ");
+        assert_eq!(out.len(), COUNT);
+        assert!(out.iter().all(|fragment| fragment == &expected));
+        let summary = state.finish().unwrap();
+        assert!(summary.complete);
+        assert_eq!(
+            replay_json(&summary)["content"][0]["text"],
+            "token ".repeat(COUNT)
+        );
     }
 }

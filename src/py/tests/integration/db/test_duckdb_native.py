@@ -83,156 +83,24 @@ class _LoopbackOAuthServer:
         self._thread.join(timeout=2.0)
 
 
-class _SyncFaultInjectingDuckDBCursor:
-    """Delegating synchronous DuckDB cursor wrapper raising a synthetic HTTP 401/403 when armed."""
-
-    def __init__(self, owner: "_SyncFaultInjectingDuckDBClient", inner: Any) -> None:
-        self._owner = owner
-        self._inner = inner
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-    def execute(self, sql: str, params: Any = None) -> Any:
-        """Raise a simulated HTTP status rejection when armed, else delegate to the native cursor."""
-        if self._owner.fail_with_status is not None:
-            status = self._owner.fail_with_status
-            self._owner.fail_with_status = None
-            msg = f"HTTP Error: Unable to connect to URL (HTTP {status})"
-            raise RuntimeError(msg)
-        self._inner.execute(sql, params)
-        return self
-
-
-class _SyncFaultInjectingDuckDBClient:
-    """Delegating synchronous DuckDB client wrapper that can raise a synthetic HTTP 401/403 error."""
+class _FaultInjectingDuckDBClient:
+    """Fail the next dictionary fetch and delegate every other call to the real client."""
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
         self.fail_with_status: int | None = None
 
-    def _maybe_raise_fault(self) -> None:
-        if self.fail_with_status is not None:
-            status = self.fail_with_status
-            self.fail_with_status = None
-            msg = f"HTTP Error: Unable to connect to URL (HTTP {status})"
-            raise RuntimeError(msg)
-
-    @property
-    def in_transaction(self) -> bool:
-        """Return whether the underlying client is inside an explicit transaction."""
-        return bool(self._inner.in_transaction)
-
-    def execute(self, sql: str, params: Any = None) -> int:
-        """Delegate DDL/DML execution to the native DuckDB client."""
-        return int(self._inner.execute(sql, params))
-
-    def fetch_rows(self, sql: str, params: Any = None) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Raise a simulated HTTP status rejection when armed, else delegate to the native client."""
-        self._maybe_raise_fault()
-        result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._inner.fetch_rows(sql, params)
-        return result
-
-    def fetch_dicts(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
-        """Raise a simulated HTTP status rejection when armed, else delegate to the native client."""
-        self._maybe_raise_fault()
-        result: list[dict[str, Any]] = self._inner.fetch_dicts(sql, params)
-        return result
-
-    def fetch_value(self, sql: str, params: Any = None) -> Any:
-        """Raise a simulated HTTP status rejection when armed, else delegate to the native client."""
-        self._maybe_raise_fault()
-        return self._inner.fetch_value(sql, params)
-
-    def execute_dml(self, sql: str, params: Any = None) -> tuple[int, int | None]:
-        """Raise a simulated HTTP status rejection when armed, else delegate to the native client."""
-        self._maybe_raise_fault()
-        result: tuple[int, int | None] = self._inner.execute_dml(sql, params)
-        return result
-
-    def cursor(self, *, lazy_begin: bool = False) -> _SyncFaultInjectingDuckDBCursor:
-        """Return a fault-injecting cursor backed by the native synchronous cursor."""
-        return _SyncFaultInjectingDuckDBCursor(self, self._inner.cursor(lazy_begin=lazy_begin))
-
-    def close(self) -> None:
-        """Close the underlying native DuckDB client."""
-        self._inner.close()
-
-
-class _AsyncFaultInjectingDuckDBCursor:
-    """Delegating asynchronous DuckDB cursor wrapper raising a synthetic HTTP 401/403 when armed."""
-
-    def __init__(self, owner: "_AsyncFaultInjectingDuckDBClient", inner: Any) -> None:
-        self._owner = owner
-        self._inner = inner
-
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-    async def execute(self, sql: str, params: Any = None) -> Any:
-        """Raise a simulated HTTP status rejection when armed, else delegate to the native cursor."""
-        if self._owner.fail_with_status is not None:
-            status = self._owner.fail_with_status
-            self._owner.fail_with_status = None
-            msg = f"HTTP Error: Unable to connect to URL (HTTP {status})"
-            raise RuntimeError(msg)
-        await self._inner.execute(sql, params)
-        return self
-
-
-class _AsyncFaultInjectingDuckDBClient:
-    """Delegating asynchronous DuckDB client wrapper that can raise a synthetic HTTP 401/403 error."""
-
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-        self.fail_with_status: int | None = None
-
-    def _maybe_raise_fault(self) -> None:
+    def fetch_dicts(self, sql: str, params: Any = None) -> Any:
+        """Return the native result or awaitable unless the request was rejected."""
         if self.fail_with_status is not None:
             status = self.fail_with_status
             self.fail_with_status = None
             msg = f"HTTP Error: Unable to connect to URL (HTTP {status})"
             raise RuntimeError(msg)
-
-    @property
-    def in_transaction(self) -> bool:
-        """Return whether the underlying client is inside an explicit transaction."""
-        return bool(self._inner.in_transaction)
-
-    async def execute(self, sql: str, params: Any = None) -> int:
-        """Delegate DDL/DML execution to the native async DuckDB client."""
-        return int(await self._inner.execute(sql, params))
-
-    async def fetch_rows(self, sql: str, params: Any = None) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Raise a simulated HTTP status rejection when armed, else delegate to the native async client."""
-        self._maybe_raise_fault()
-        result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = await self._inner.fetch_rows(sql, params)
-        return result
-
-    async def fetch_dicts(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
-        """Raise a simulated HTTP status rejection when armed, else delegate to the native async client."""
-        self._maybe_raise_fault()
-        result: list[dict[str, Any]] = await self._inner.fetch_dicts(sql, params)
-        return result
-
-    async def fetch_value(self, sql: str, params: Any = None) -> Any:
-        """Raise a simulated HTTP status rejection when armed, else delegate to the native async client."""
-        self._maybe_raise_fault()
-        return await self._inner.fetch_value(sql, params)
-
-    async def execute_dml(self, sql: str, params: Any = None) -> tuple[int, int | None]:
-        """Raise a simulated HTTP status rejection when armed, else delegate to the native async client."""
-        self._maybe_raise_fault()
-        result: tuple[int, int | None] = await self._inner.execute_dml(sql, params)
-        return result
-
-    def cursor(self, *, lazy_begin: bool = False) -> _AsyncFaultInjectingDuckDBCursor:
-        """Return a fault-injecting cursor backed by the native asynchronous cursor."""
-        return _AsyncFaultInjectingDuckDBCursor(self, self._inner.cursor(lazy_begin=lazy_begin))
-
-    async def close(self) -> None:
-        """Close the underlying native async DuckDB client."""
-        await self._inner.close()
+        return self._inner.fetch_dicts(sql, params)
 
 
 def _shm_arrow_segments() -> set[str]:
@@ -422,7 +290,7 @@ async def test_duckdb_loopback_gcs_bearer_secret_rotation_on_auth_rejection(
 
     if mode == "sync":
         provider = SyncGcsBearerSecretProvider.from_config(gcs_cfg, allow_ambient_adc=False)
-        proxy = _SyncFaultInjectingDuckDBClient(native_mod.SyncDuckDBClient(":memory:"))
+        proxy = _FaultInjectingDuckDBClient(native_mod.SyncDuckDBClient(":memory:"))
         driver = SyncDuckDBDriver(
             DuckDBConfig(
                 database=":memory:",
@@ -457,7 +325,7 @@ async def test_duckdb_loopback_gcs_bearer_secret_rotation_on_auth_rejection(
             driver.close()
     else:
         async_provider = AsyncGcsBearerSecretProvider.from_config(gcs_cfg, allow_ambient_adc=False)
-        async_proxy = _AsyncFaultInjectingDuckDBClient(native_mod.AsyncDuckDBClient(":memory:"))
+        async_proxy = _FaultInjectingDuckDBClient(native_mod.AsyncDuckDBClient(":memory:"))
         async_driver = AsyncDuckDBDriver(
             DuckDBConfig(
                 database=":memory:",
