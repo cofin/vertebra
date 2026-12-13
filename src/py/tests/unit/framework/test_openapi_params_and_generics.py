@@ -12,7 +12,7 @@ import pytest
 from advanced_alchemy.filters import LimitOffsetFilter, SearchFilter
 from advanced_alchemy.service import CursorPagination, OffsetPagination
 
-from vertebra import AppConfig, InitPlugin, Vertebra
+from vertebra import AppConfig, InitPlugin, RawJsonResponse, RawMsgPackResponse, Vertebra
 from vertebra._vertebra import Request, Response
 from vertebra.framework import openapi as openapi_module
 from vertebra.framework._app import _make_handler_id
@@ -1005,3 +1005,19 @@ def test_openapi_from_app_partitions_untagged_union_without_penalizing_valid_bat
     else:
         assert any(len(batch) >= 2 for batch in successful_batches)
         assert "content" not in from_app_spec["paths"]["/opaque"]["get"]["responses"]["200"]
+
+
+def test_preencoded_response_media_and_status() -> None:
+    @post("/rows", status_code=201)
+    async def created() -> RawJsonResponse:
+        return RawJsonResponse("[]")
+
+    @get("/packed")
+    async def packed() -> RawMsgPackResponse:
+        return RawMsgPackResponse(b"\x90")
+
+    app = Vertebra(route_handlers=[created, packed], openapi_config=OpenAPIConfig(title="Reports"))
+    for builder in (app.plugins.get(OpenAPIPlugin).builder, OpenAPISpecBuilder.from_app(app)):
+        paths = builder.build()["paths"]
+        assert paths["/rows"]["post"]["responses"]["201"]["content"] == {"application/json": {}}
+        assert paths["/packed"]["get"]["responses"]["200"]["content"] == {"application/x-msgpack": {}}

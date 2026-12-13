@@ -13,7 +13,7 @@ from uuid import UUID
 import msgspec
 from msgspec.inspect import is_struct_type, type_info
 
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.build._assets import escape_html_json
 from vertebra.framework._app import State, Vertebra, _make_handler_id
 from vertebra.framework._plugins import (
@@ -472,6 +472,7 @@ class _PendingRouteSpec(msgspec.Struct, frozen=True, kw_only=True):
     summary: str
     operation_id: str | None
     response_schema: Any
+    status_code: int
     request_body_schema: Any
     param_decls: tuple[ParamDeclaration, ...]
     tags: tuple[str, ...]
@@ -690,6 +691,7 @@ class OpenAPISpecBuilder:
             summary=inspect.getdoc(handler) or "",
             operation_id=route.name or getattr(handler, "__name__", None),
             response_schema=resp_schema,
+            status_code=route.status_code,
             request_body_schema=request_body_schema,
             param_decls=visible_decls,
             tags=route.tags,
@@ -710,6 +712,7 @@ class OpenAPISpecBuilder:
             summary=spec.summary,
             operation_id=spec.operation_id,
             response_schema=spec.response_schema,
+            status_code=spec.status_code,
             request_body_schema=spec.request_body_schema,
             parameters=parameters or None,
             tags=spec.tags,
@@ -725,6 +728,7 @@ class OpenAPISpecBuilder:
         summary: str = "",
         operation_id: str | None = None,
         response_schema: Any = None,
+        status_code: int = 200,
         request_body_schema: Any = None,
         parameters: list[dict[str, Any]] | None = None,
         tags: tuple[str, ...] = (),
@@ -733,10 +737,11 @@ class OpenAPISpecBuilder:
     ) -> None:
         """Register an HTTP operation in the OpenAPI path map."""
         method_lower = method.lower()
+        response: dict[str, Any] = {"description": "Successful Response"}
         op: dict[str, Any] = {
             "summary": summary,
             "operationId": operation_id or f"{method_lower}_{path.strip('/').replace('/', '_') or 'root'}",
-            "responses": {"200": {"description": "Successful Response"}},
+            "responses": {str(status_code): response},
         }
         if tags:
             op["tags"] = list(tags)
@@ -756,15 +761,18 @@ class OpenAPISpecBuilder:
                 "required": True,
                 "content": {"application/json": {"schema": resolved_body}},
             }
-        resolved_response = self._resolve_schema_object(
-            response_schema,
-            schema_plugins=schema_plugins,
-            default_name="ResponseModel",
-        )
-        if resolved_response is not None:
-            op["responses"]["200"]["content"] = {
-                "application/json": {"schema": resolved_response},
-            }
+        if response_schema is RawJsonResponse:
+            response["content"] = {"application/json": {}}
+        elif response_schema is RawMsgPackResponse:
+            response["content"] = {"application/x-msgpack": {}}
+        else:
+            resolved_response = self._resolve_schema_object(
+                response_schema,
+                schema_plugins=schema_plugins,
+                default_name="ResponseModel",
+            )
+            if resolved_response is not None:
+                response["content"] = {"application/json": {"schema": resolved_response}}
         self._paths.setdefault(path, {})[method_lower] = op
 
     def build(self) -> dict[str, Any]:
@@ -1523,6 +1531,8 @@ _NON_JSON_SCHEMA_TYPES: frozenset[Any] = frozenset(
         bytearray,
         memoryview,
         RawBody,
+        RawJsonResponse,
+        RawMsgPackResponse,
         Response,
     }
 )
