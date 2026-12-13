@@ -18,8 +18,8 @@ use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBytes, PyCFunction, PyDict, PyList, PyString, PyTuple, PyType, PyWeakrefMethods,
-    PyWeakrefReference,
+    PyByteArray, PyBytes, PyCFunction, PyDict, PyList, PyMemoryView, PySlice, PyString, PyTuple,
+    PyType, PyWeakrefMethods, PyWeakrefReference,
 };
 
 /// Length of the gRPC 5-byte Length-Prefixed Message (LPM) header.
@@ -360,6 +360,7 @@ impl TypeDispatchEntry {
                 } else {
                     PyTuple::empty(py)
                 };
+                validate_unique_kwnames(&tuple)?;
                 Ok(tuple.unbind())
             })
             .map(|t| t.bind(py).clone())
@@ -678,334 +679,87 @@ fn get_msgspec_decode_fn<'py>(
     }
 }
 
-#[inline]
-// SAFETY: `py` witnesses the attached GIL, `callable_ptr` is a valid borrowed callable
-// `PyObject*`, and `slice` remains valid and immutable for the synchronous `PyObject_Vectorcall`.
-unsafe fn vectorcall_with_memoryview<'py>(
-    py: Python<'py>,
-    callable_ptr: *mut ffi::PyObject,
-    slice: &[u8],
-    fallback_on_type_error: bool,
+/// Every view passed to Python must retain its exporter. A decoder can return
+/// the view, keep a slice or include it in an exception traceback.
+pub fn decode_with_from_buffer<'py>(
+    owner: &Bound<'py, PyAny>,
+    decoder: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    // SAFETY: `PyMemoryView_FromMemory` / `PyBytes_FromStringAndSize` yield freshly owned pointers
-    // decref'd right after `PyObject_Vectorcall` (slot 0 reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`),
-    // and `Bound::from_owned_ptr` adopts the non-null owned result under the attached GIL (`py`).
-    unsafe {
-        let ptr = if slice.is_empty() {
-            std::ptr::NonNull::<u8>::dangling().as_ptr()
-        } else {
-            slice.as_ptr()
-        };
-        let mv = ffi::PyMemoryView_FromMemory(
-            ptr as *mut std::os::raw::c_char,
-            slice.len() as ffi::Py_ssize_t,
-            ffi::PyBUF_READ,
-        );
-        if mv.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        let args = [ptr::null_mut(), mv];
-        let res = ffi::PyObject_Vectorcall(
-            callable_ptr,
-            args.as_ptr().add(1),
-            1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-            ptr::null_mut(),
-        );
-        ffi::Py_DECREF(mv);
-        if !res.is_null() {
-            return Ok(Bound::from_owned_ptr(py, res));
-        }
-
-        let err = PyErr::fetch(py);
-        if fallback_on_type_error && err.is_instance_of::<pyo3::exceptions::PyTypeError>(py) {
-            let py_bytes = ffi::PyBytes_FromStringAndSize(
-                ptr as *const std::os::raw::c_char,
-                slice.len() as ffi::Py_ssize_t,
-            );
-            if py_bytes.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            let retry_args = [ptr::null_mut(), py_bytes];
-            let retry_res = ffi::PyObject_Vectorcall(
-                callable_ptr,
-                retry_args.as_ptr().add(1),
-                1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                ptr::null_mut(),
-            );
-            ffi::Py_DECREF(py_bytes);
-            if retry_res.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            return Ok(Bound::from_owned_ptr(py, retry_res));
-        }
-        Err(err)
-    }
+    decoder.call1((PyMemoryView::from(owner)?,))
 }
 
-/// Decode a raw byte slice directly via `msgspec` using an ephemeral read-only `PyMemoryView_FromMemory` + `PyObject_Vectorcall`.
-pub fn decode_msgspec_from_slice<'py>(
-    py: Python<'py>,
-    slice: &[u8],
+pub fn decode_msgspec_from_buffer<'py>(
+    owner: &Bound<'py, PyAny>,
     target_type: Option<&Bound<'py, PyAny>>,
     format: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let py = owner.py();
     let is_msgpack = is_msgpack_format(format);
-    if let Some(ty) = target_type
-        && !ty.is_none()
-    {
+    if let Some(ty) = target_type.filter(|ty| !ty.is_none()) {
         let dispatch_box = lookup_or_create_dispatch_box(py, ty)?;
-        let callable = dispatch_box
+        let decoder = dispatch_box
             .get()
             .entry
             .get_or_init_msgspec_decoder(py, ty, is_msgpack)?;
-        // SAFETY: `py` witnesses the attached GIL, `dispatch_box` keeps `callable` alive for
-        // the synchronous vectorcall, and `slice` outlives the call.
-        return unsafe { vectorcall_with_memoryview(py, callable.as_ptr(), slice, false) };
+        return decode_with_from_buffer(owner, decoder.bind(py));
     }
-    let callable = get_msgspec_decode_fn(py, is_msgpack)?;
-    // SAFETY: `py` witnesses the attached GIL, `callable` is backed by a `PyOnceLock`, and
-    // `slice` outlives the synchronous vectorcall.
-    unsafe { vectorcall_with_memoryview(py, callable.as_ptr(), slice, false) }
+    decode_with_from_buffer(owner, get_msgspec_decode_fn(py, is_msgpack)?)
 }
 
-/// Decode a PEP 3118 buffer owner (`Request` or `WsgiInput`) directly via `msgspec` using `PyObject_Vectorcall`.
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "callers pass a borrowed PyObject* while holding Python<'py> GIL proof"
-)]
-pub fn decode_msgspec_from_buffer<'py>(
+#[cfg(test)]
+fn decode_msgspec_from_slice<'py>(
     py: Python<'py>,
-    buffer_owner_ptr: *mut ffi::PyObject,
+    slice: &[u8],
     target_type: Option<&Bound<'py, PyAny>>,
     format: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let is_msgpack = is_msgpack_format(format);
-    let dispatch_box = match target_type {
-        Some(ty) if !ty.is_none() => Some((ty, lookup_or_create_dispatch_box(py, ty)?)),
-        _ => None,
-    };
-    let callable_ptr = match &dispatch_box {
-        Some((ty, boxed)) => boxed
-            .get()
-            .entry
-            .get_or_init_msgspec_decoder(py, ty, is_msgpack)?
-            .as_ptr(),
-        None => get_msgspec_decode_fn(py, is_msgpack)?.as_ptr(),
-    };
-
-    // SAFETY: `py` witnesses the attached GIL, `buffer_owner_ptr` is a valid borrowed PEP 3118
-    // `PyObject*`, `callable_ptr` is kept alive by `dispatch_box` or `PyOnceLock`,
-    // `PyMemoryView_FromObject` returns a fresh owned view decref'd after `PyObject_Vectorcall`
-    // (slot 0 reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`), and `Bound::from_owned_ptr` adopts
-    // the non-null owned result.
-    unsafe {
-        let mv = ffi::PyMemoryView_FromObject(buffer_owner_ptr);
-        if mv.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        let args = [ptr::null_mut(), mv];
-        let res = ffi::PyObject_Vectorcall(
-            callable_ptr,
-            args.as_ptr().add(1),
-            1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-            ptr::null_mut(),
-        );
-        ffi::Py_DECREF(mv);
-        if res.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        Ok(Bound::from_owned_ptr(py, res))
-    }
+    decode_msgspec_from_buffer(PyBytes::new(py, slice).as_any(), target_type, format)
 }
 
-/// Decode a PEP 3118 buffer owner directly via a pre-compiled decoder callable using `PyObject_Vectorcall`.
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "callers pass a borrowed PyObject* while holding Python<'py> GIL proof"
-)]
-pub fn decode_with_from_buffer<'py>(
-    py: Python<'py>,
-    buffer_owner_ptr: *mut ffi::PyObject,
-    decoder: &Bound<'py, PyAny>,
+fn decode_pydantic_with_entry<'py>(
+    entry: &TypeDispatchEntry,
+    validator: &Bound<'py, PyAny>,
+    raw: &[u8],
+    view: impl FnOnce() -> PyResult<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    // SAFETY: `py` witnesses the attached GIL, `buffer_owner_ptr` is a valid borrowed PEP 3118
-    // `PyObject*`, `decoder` stays alive across the synchronous vectorcall, `PyMemoryView_FromObject`
-    // returns a fresh owned view decref'd after `PyObject_Vectorcall` (slot 0 reserved for
-    // `PY_VECTORCALL_ARGUMENTS_OFFSET`), and `Bound::from_owned_ptr` adopts the non-null result.
-    unsafe {
-        let mv = ffi::PyMemoryView_FromObject(buffer_owner_ptr);
-        if mv.is_null() {
-            return Err(PyErr::fetch(py));
+    let py = validator.py();
+    let accepts_view = &entry.pydantic_accepts_memoryview;
+    if accepts_view.load(Ordering::Relaxed) {
+        match validator.call1((view()?,)) {
+            Ok(result) => return Ok(result),
+            Err(err) if err.is_instance_of::<PyTypeError>(py) => {
+                accepts_view.store(false, Ordering::Relaxed);
+            }
+            Err(err) if err.is_instance_of::<PyValueError>(py) => {
+                // pydantic-core reports unsupported input and malformed JSON
+                // with the same exception type. Cache only a successful retry.
+                let result = validator.call1((PyBytes::new(py, raw),))?;
+                accepts_view.store(false, Ordering::Relaxed);
+                return Ok(result);
+            }
+            Err(err) => return Err(err),
         }
-        let args = [ptr::null_mut(), mv];
-        let res = ffi::PyObject_Vectorcall(
-            decoder.as_ptr(),
-            args.as_ptr().add(1),
-            1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-            ptr::null_mut(),
-        );
-        ffi::Py_DECREF(mv);
-        if res.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        Ok(Bound::from_owned_ptr(py, res))
     }
+    validator.call1((PyBytes::new(py, raw),))
 }
 
-/// Decode a raw byte slice directly via a pre-compiled decoder callable using an ephemeral `memoryview`.
-pub fn decode_with_from_slice<'py>(
-    py: Python<'py>,
-    slice: &[u8],
-    decoder: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
-    // SAFETY: `py` witnesses the attached GIL, `decoder` stays alive across the synchronous
-    // vectorcall, and `slice` outlives the ephemeral read-only `PyMemoryView_FromMemory`.
-    unsafe { vectorcall_with_memoryview(py, decoder.as_ptr(), slice, false) }
-}
-
-#[inline]
-// SAFETY: `py` witnesses the attached GIL and `callable_ptr` is a valid borrowed callable `PyObject*`.
-unsafe fn vectorcall_with_pybytes<'py>(
-    py: Python<'py>,
-    callable_ptr: *mut ffi::PyObject,
+pub fn decode_pydantic_from_buffer<'py>(
+    owner: &Bound<'py, PyAny>,
+    validator_or_type: &Bound<'py, PyAny>,
     raw: &[u8],
 ) -> PyResult<Bound<'py, PyAny>> {
-    // SAFETY: `PyBytes_FromStringAndSize` returns a fresh owned `PyBytes*` decref'd after
-    // `PyObject_Vectorcall` (slot 0 reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`), and
-    // `Bound::from_owned_ptr` adopts the non-null owned result under `py`.
-    unsafe {
-        let data_ptr = if raw.is_empty() {
-            std::ptr::NonNull::<u8>::dangling().as_ptr()
-        } else {
-            raw.as_ptr()
-        };
-        let py_bytes = ffi::PyBytes_FromStringAndSize(
-            data_ptr as *const std::os::raw::c_char,
-            raw.len() as ffi::Py_ssize_t,
-        );
-        if py_bytes.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        let args = [ptr::null_mut(), py_bytes];
-        let res = ffi::PyObject_Vectorcall(
-            callable_ptr,
-            args.as_ptr().add(1),
-            1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-            ptr::null_mut(),
-        );
-        ffi::Py_DECREF(py_bytes);
-        if res.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        Ok(Bound::from_owned_ptr(py, res))
-    }
-}
-
-// SAFETY: `py` witnesses the attached GIL and `buffer_owner_ptr` is either null or a valid
-// borrowed `PyObject*` kept alive for the synchronous call.
-unsafe fn decode_pydantic_with_entry<'py>(
-    py: Python<'py>,
-    buffer_owner_ptr: *mut ffi::PyObject,
-    entry: &TypeDispatchEntry,
-    validator_or_type: &Bound<'py, PyAny>,
-    raw_fallback: &[u8],
-) -> PyResult<Bound<'py, PyAny>> {
-    let validate_fn = entry.get_or_init_pydantic_validate_json(py, validator_or_type)?;
-    let validate_ptr = validate_fn.as_ptr();
-
-    // SAFETY: `py` witnesses the attached GIL, `validate_ptr` stays alive via `entry`'s
-    // `PyOnceLock`, `buffer_owner_ptr` (when non-null) is a valid borrowed `PyObject*`, and any
-    // freshly created `memoryview` or `PyBytes` is decref'd immediately after `PyObject_Vectorcall`.
-    unsafe {
-        if !buffer_owner_ptr.is_null()
-            && (ffi::PyBytes_Check(buffer_owner_ptr) != 0
-                || ffi::PyByteArray_Check(buffer_owner_ptr) != 0)
-        {
-            let args = [ptr::null_mut(), buffer_owner_ptr];
-            let res = ffi::PyObject_Vectorcall(
-                validate_ptr,
-                args.as_ptr().add(1),
-                1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                ptr::null_mut(),
-            );
-            if res.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            return Ok(Bound::from_owned_ptr(py, res));
-        }
-
-        if entry.pydantic_accepts_memoryview.load(Ordering::Relaxed) {
-            let mv = if !buffer_owner_ptr.is_null() {
-                ffi::PyMemoryView_FromObject(buffer_owner_ptr)
-            } else {
-                let data_ptr = if raw_fallback.is_empty() {
-                    std::ptr::NonNull::<u8>::dangling().as_ptr()
-                } else {
-                    raw_fallback.as_ptr()
-                };
-                ffi::PyMemoryView_FromMemory(
-                    data_ptr as *mut std::os::raw::c_char,
-                    raw_fallback.len() as ffi::Py_ssize_t,
-                    ffi::PyBUF_READ,
-                )
-            };
-            if mv.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            let args = [ptr::null_mut(), mv];
-            let res = ffi::PyObject_Vectorcall(
-                validate_ptr,
-                args.as_ptr().add(1),
-                1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                ptr::null_mut(),
-            );
-            ffi::Py_DECREF(mv);
-            if !res.is_null() {
-                return Ok(Bound::from_owned_ptr(py, res));
-            }
-
-            let mv_err = PyErr::fetch(py);
-            let is_type_err = mv_err.is_instance_of::<PyTypeError>(py);
-            let is_value_err = !is_type_err && mv_err.is_instance_of::<PyValueError>(py);
-            if !is_type_err && !is_value_err {
-                return Err(mv_err);
-            }
-            if is_type_err {
-                entry
-                    .pydantic_accepts_memoryview
-                    .store(false, Ordering::Relaxed);
-            }
-            let retry = vectorcall_with_pybytes(py, validate_ptr, raw_fallback);
-            if is_value_err && retry.is_ok() {
-                entry
-                    .pydantic_accepts_memoryview
-                    .store(false, Ordering::Relaxed);
-            }
-            return retry;
-        }
-
-        vectorcall_with_pybytes(py, validate_ptr, raw_fallback)
-    }
-}
-
-/// Decode a PEP 3118 buffer owner (`Request` or `WsgiInput`) via `pydantic-core` `validate_json`.
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "callers pass a borrowed PyObject* while holding Python<'py> GIL proof"
-)]
-pub fn decode_pydantic_from_buffer<'py>(
-    py: Python<'py>,
-    buffer_owner_ptr: *mut ffi::PyObject,
-    validator_or_type: &Bound<'py, PyAny>,
-    raw_fallback: &[u8],
-) -> PyResult<Bound<'py, PyAny>> {
+    let py = owner.py();
     let dispatch_box = lookup_or_create_dispatch_box(py, validator_or_type)?;
     let entry = &dispatch_box.get().entry;
-    // SAFETY: `py` witnesses the attached GIL and `buffer_owner_ptr` is null or a valid borrowed
-    // `PyObject*` kept alive by the caller.
-    unsafe {
-        decode_pydantic_with_entry(py, buffer_owner_ptr, entry, validator_or_type, raw_fallback)
+    let validator = entry
+        .get_or_init_pydantic_validate_json(py, validator_or_type)?
+        .bind(py);
+    if owner.is_instance_of::<PyBytes>() || owner.is_instance_of::<PyByteArray>() {
+        return validator.call1((owner,));
     }
+    decode_pydantic_with_entry(entry, validator, raw, || {
+        Ok(PyMemoryView::from(owner)?.into_any())
+    })
 }
 
 /// Strip a 5-byte gRPC Length-Prefixed Message (LPM) header from `raw` without copying.
@@ -1029,68 +783,95 @@ pub fn strip_grpc_lpm_header(raw: &[u8]) -> PyResult<(bool, &[u8], usize)> {
     Ok((false, raw, raw.len()))
 }
 
-/// Decode a single gRPC payload slice into `target_type` using `msgspec` (MsgPack/JSON), `pydantic-core`, or Protobuf `FromString`.
-pub fn decode_grpc_payload_slice<'py>(
+/// Slice the exported body so a decoder retaining any frame pins its backing storage.
+fn decode_grpc_payload<'py>(
+    body: &Bound<'py, PyMemoryView>,
+    start: usize,
+    payload: &[u8],
+    target_type: Option<&Bound<'py, PyAny>>,
+    format: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = body.py();
+    let view = || {
+        body.get_item(PySlice::new(
+            py,
+            start as isize,
+            (start + payload.len()) as isize,
+            1,
+        ))
+    };
+    let is_msgpack = is_msgpack_format(format);
+    let Some(ty) = target_type.filter(|ty| !ty.is_none()) else {
+        return get_msgspec_decode_fn(py, is_msgpack)?.call1((view()?,));
+    };
+    let dispatch_box = lookup_or_create_dispatch_box(py, ty)?;
+    let entry = &dispatch_box.get().entry;
+    if (entry.kind == DispatchKind::Protobuf || is_proto_format(format))
+        && let Some(Some(proto_fn)) = entry.protobuf_decoder.get(py)
+    {
+        let decoder = proto_fn.bind(py);
+        return match decoder.call1((view()?,)) {
+            Err(err) if err.is_instance_of::<PyTypeError>(py) => {
+                decoder.call1((PyBytes::new(py, payload),))
+            }
+            result => result,
+        };
+    }
+    if entry.kind == DispatchKind::Pydantic && !is_msgpack {
+        let validator = entry.get_or_init_pydantic_validate_json(py, ty)?.bind(py);
+        return decode_pydantic_with_entry(entry, validator, payload, view);
+    }
+    entry
+        .get_or_init_msgspec_decoder(py, ty, is_msgpack)?
+        .bind(py)
+        .call1((view()?,))
+}
+
+#[cfg(test)]
+fn decode_grpc_payload_slice<'py>(
     py: Python<'py>,
     payload: &[u8],
     target_type: Option<&Bound<'py, PyAny>>,
     format: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if let Some(ty) = target_type
-        && !ty.is_none()
-    {
-        let dispatch_box = lookup_or_create_dispatch_box(py, ty)?;
-        let entry = &dispatch_box.get().entry;
-        if (entry.kind == DispatchKind::Protobuf || is_proto_format(format))
-            && let Some(Some(proto_fn)) = entry.protobuf_decoder.get(py)
-        {
-            // SAFETY: `py` witnesses the attached GIL, `dispatch_box` keeps `proto_fn` alive,
-            // and `payload` outlives the synchronous vectorcall.
-            return unsafe { vectorcall_with_memoryview(py, proto_fn.as_ptr(), payload, true) };
-        }
-        if entry.kind == DispatchKind::Pydantic && !is_msgpack_format(format) {
-            // SAFETY: `py` witnesses the attached GIL and `ptr::null_mut()` selects the slice
-            // memoryview/bytes path in `decode_pydantic_with_entry`.
-            return unsafe { decode_pydantic_with_entry(py, ptr::null_mut(), entry, ty, payload) };
-        }
-        let is_msgpack = is_msgpack_format(format);
-        let callable = entry.get_or_init_msgspec_decoder(py, ty, is_msgpack)?;
-        // SAFETY: `py` witnesses the attached GIL, `dispatch_box` keeps `callable` alive,
-        // and `payload` outlives the synchronous vectorcall.
-        return unsafe { vectorcall_with_memoryview(py, callable.as_ptr(), payload, false) };
-    }
-    decode_msgspec_from_slice(py, payload, target_type, format)
+    let body = PyMemoryView::from(PyBytes::new(py, payload).as_any())?;
+    decode_grpc_payload(&body, 0, payload, target_type, format)
 }
 
-/// Decode a unary gRPC LPM frame from `raw` in zero copy via `PyMemoryView_FromMemory` + `PyObject_Vectorcall`.
-pub fn decode_grpc_unary_from_slice<'py>(
-    py: Python<'py>,
+pub fn decode_grpc_unary_from_buffer<'py>(
+    owner: &Bound<'py, PyAny>,
     raw: &[u8],
     target_type: Option<&Bound<'py, PyAny>>,
     format: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (_compressed, payload, _consumed) = strip_grpc_lpm_header(raw)?;
-    decode_grpc_payload_slice(py, payload, target_type, format)
+    let (_, payload, consumed) = strip_grpc_lpm_header(raw)?;
+    decode_grpc_payload(
+        &PyMemoryView::from(owner)?,
+        consumed - payload.len(),
+        payload,
+        target_type,
+        format,
+    )
 }
 
-/// Decode all concatenated 5-byte LPM gRPC frames in `raw` into a Python `list` in zero copy.
-pub fn decode_grpc_frames_from_slice<'py>(
-    py: Python<'py>,
+pub fn decode_grpc_frames_from_buffer<'py>(
+    owner: &Bound<'py, PyAny>,
     raw: &[u8],
     target_type: Option<&Bound<'py, PyAny>>,
     format: &str,
 ) -> PyResult<Bound<'py, PyList>> {
+    let py = owner.py();
     if raw.is_empty() {
         return Ok(PyList::empty(py));
     }
 
-    let mut slices: Vec<&[u8]> = Vec::with_capacity(4);
+    let mut slices = Vec::with_capacity(4);
     let mut offset = 0usize;
     while offset + GRPC_LPM_HEADER_LEN <= raw.len() {
         let flag = raw[offset];
         if flag > 1 {
             if offset == 0 {
-                slices.push(raw);
+                slices.push(0..raw.len());
                 break;
             }
             return Err(PyValueError::new_err(format!(
@@ -1105,14 +886,16 @@ pub fn decode_grpc_frames_from_slice<'py>(
         ]) as usize;
         if offset + GRPC_LPM_HEADER_LEN + msg_len > raw.len() {
             if offset == 0 {
-                slices.push(raw);
+                slices.push(0..raw.len());
             }
             break;
         }
-        slices.push(&raw[offset + GRPC_LPM_HEADER_LEN..offset + GRPC_LPM_HEADER_LEN + msg_len]);
+        let start = offset + GRPC_LPM_HEADER_LEN;
+        slices.push(start..start + msg_len);
         offset += GRPC_LPM_HEADER_LEN + msg_len;
     }
 
+    let body = PyMemoryView::from(owner)?;
     // SAFETY: `py` witnesses the attached GIL; `PyList_New` allocates an owned list of exact
     // `slices.len()`, `PyList_SET_ITEM` steals each freshly owned `item.into_ptr()` at `i < len`,
     // errors decref `out_list`, and `Bound::from_owned_ptr` adopts the populated `PyList*`.
@@ -1121,8 +904,8 @@ pub fn decode_grpc_frames_from_slice<'py>(
         if out_list.is_null() {
             return Err(PyErr::fetch(py));
         }
-        for (i, payload) in slices.into_iter().enumerate() {
-            match decode_grpc_payload_slice(py, payload, target_type, format) {
+        for (i, range) in slices.into_iter().enumerate() {
+            match decode_grpc_payload(&body, range.start, &raw[range], target_type, format) {
                 Ok(item) => {
                     ffi::PyList_SET_ITEM(out_list, i as ffi::Py_ssize_t, item.into_ptr());
                 }
@@ -1162,6 +945,7 @@ fn resolve_struct_fields<'py>(
     explicit_fields: Option<&Bound<'py, PyTuple>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     if let Some(f) = explicit_fields {
+        validate_unique_kwnames(f)?;
         return Ok(f.clone());
     }
     let dispatch_box = lookup_or_create_dispatch_box(py, schema_type)?;
@@ -1508,65 +1292,26 @@ fn build_column_permutation_plan(
     }
 }
 
-fn validate_unique_kwnames(py: Python<'_>, kwnames: &Bound<'_, PyTuple>) -> PyResult<()> {
-    let n = kwnames.len();
-    if n < 2 {
-        return Ok(());
-    }
-    let ptr = kwnames.as_ptr();
-    // SAFETY: `py` witnesses the attached thread state, `kwnames` is a live `PyTuple` of length `n`,
-    // `PyTuple_GET_ITEM` reads in-bounds `0..n`, and `PyUnicode_Check` guards `PyString` casts.
-    unsafe {
-        if n <= 32 {
-            for i in 0..n {
-                let lhs_ptr = ffi::PyTuple_GET_ITEM(ptr, i as ffi::Py_ssize_t);
-                if ffi::PyUnicode_Check(lhs_ptr) == 0 {
-                    continue;
-                }
-                let lhs_bound =
-                    Bound::from_borrowed_ptr(py, lhs_ptr).cast_into_unchecked::<PyString>();
-                let Ok(lhs_str) = lhs_bound.to_str() else {
-                    continue;
-                };
-                for j in (i + 1)..n {
-                    let rhs_ptr = ffi::PyTuple_GET_ITEM(ptr, j as ffi::Py_ssize_t);
-                    if lhs_ptr == rhs_ptr {
-                        return Err(PyTypeError::new_err(format!(
-                            "got multiple values for keyword argument '{lhs_str}'"
-                        )));
-                    }
-                    if ffi::PyUnicode_Check(rhs_ptr) == 0 {
-                        continue;
-                    }
-                    let rhs_bound =
-                        Bound::from_borrowed_ptr(py, rhs_ptr).cast_into_unchecked::<PyString>();
-                    if rhs_bound.to_str().ok() == Some(lhs_str) {
-                        return Err(PyTypeError::new_err(format!(
-                            "got multiple values for keyword argument '{lhs_str}'"
-                        )));
-                    }
-                }
-            }
-            return Ok(());
-        }
-
-        let mut seen: HashSet<&str> = HashSet::with_capacity(n);
-        let mut owned_strings: Vec<Bound<'_, PyString>> = Vec::with_capacity(n);
-        for i in 0..n {
-            let item_ptr = ffi::PyTuple_GET_ITEM(ptr, i as ffi::Py_ssize_t);
-            if ffi::PyUnicode_Check(item_ptr) != 0 {
-                owned_strings
-                    .push(Bound::from_borrowed_ptr(py, item_ptr).cast_into_unchecked::<PyString>());
-            }
-        }
-        for s in &owned_strings {
-            if let Ok(name) = s.to_str()
-                && !seen.insert(name)
-            {
-                return Err(PyTypeError::new_err(format!(
-                    "got multiple values for keyword argument '{name}'"
-                )));
-            }
+/// Vectorcall requires unique string keywords. Borrow the tuple entries once per batch.
+fn validate_unique_kwnames(kwnames: &Bound<'_, PyTuple>) -> PyResult<()> {
+    let names = kwnames.as_slice();
+    let mut short = [""; 32];
+    let mut long = (names.len() > short.len()).then(|| HashSet::with_capacity(names.len()));
+    for (i, key) in names.iter().enumerate() {
+        let name = key
+            .cast::<PyString>()
+            .map_err(|_| PyTypeError::new_err("keywords must be strings"))?
+            .to_str()?;
+        let duplicate = if let Some(seen) = &mut long {
+            !seen.insert(name)
+        } else {
+            short[i] = name;
+            short[..i].contains(&name)
+        };
+        if duplicate {
+            return Err(PyTypeError::new_err(format!(
+                "got multiple values for keyword argument '{name}'"
+            )));
         }
     }
     Ok(())
@@ -1588,17 +1333,18 @@ unsafe fn hydrate_single_item<'py>(
     // across `PyObject_Vectorcall` (slot 0 reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`), owned
     // temporaries are decref'd on every path, and `Ok` returns a freshly owned `PyObject*`.
     unsafe {
-        if ffi::PyObject_IsInstance(item_ptr, schema_type.as_ptr()) == 1 {
-            ffi::Py_INCREF(item_ptr);
-            return Ok(item_ptr);
+        match ffi::PyObject_IsInstance(item_ptr, schema_type.as_ptr()) {
+            -1 => return Err(PyErr::fetch(py)),
+            1 => return Ok(ffi::Py_NewRef(item_ptr)),
+            _ => {}
         }
 
         if ffi::PyDict_Check(item_ptr) != 0 {
             if let Some(val_fn) = pydantic_validate_python {
-                let args = [ptr::null_mut(), item_ptr];
+                let mut args = [ptr::null_mut(), item_ptr];
                 let res = ffi::PyObject_Vectorcall(
                     val_fn.as_ptr(),
-                    args.as_ptr().add(1),
+                    args.as_mut_ptr().add(1),
                     1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
                     ptr::null_mut(),
                 );
@@ -1970,8 +1716,7 @@ fn normalize_columns_tuple_with_entry<'py>(
             return Ok(t.clone());
         }
         if let Ok(l) = cols.cast::<PyList>() {
-            let items: Vec<Bound<'py, PyAny>> = l.iter().collect();
-            return PyTuple::new(py, items);
+            return Ok(l.to_tuple());
         }
         let mut items = Vec::new();
         for item in cols.try_iter()? {
@@ -1998,7 +1743,7 @@ pub fn hydrate_one_vectorcall<'py>(
     let kwnames = normalize_columns_tuple_with_entry(py, columns, schema_type, entry)?;
     let plan = build_column_permutation_plan(py, entry, schema_type, &kwnames);
     if columns.is_some() && matches!(plan, ColumnPermutationPlan::Keywords) {
-        validate_unique_kwnames(py, &kwnames)?;
+        validate_unique_kwnames(&kwnames)?;
     }
     let pydantic_val = entry
         .get_or_init_pydantic_validate_python(py, schema_type)?
@@ -2027,7 +1772,7 @@ pub fn hydrate_rows_vectorcall<'py>(
     let kwnames = normalize_columns_tuple_with_entry(py, columns, schema_type, entry)?;
     let plan = build_column_permutation_plan(py, entry, schema_type, &kwnames);
     if columns.is_some() && matches!(plan, ColumnPermutationPlan::Keywords) {
-        validate_unique_kwnames(py, &kwnames)?;
+        validate_unique_kwnames(&kwnames)?;
     }
     let pydantic_val = entry
         .get_or_init_pydantic_validate_python(py, schema_type)?
@@ -3056,6 +2801,87 @@ union_ty = StressRow | int
     }
 
     #[test]
+    fn test_hydration_rejects_invalid_keyword_names_before_dispatch() {
+        Python::attach(|py| {
+            let m = run_py_module(
+                py,
+                r#"
+class Schema:
+    def __init__(self, **kwargs):
+        raise AssertionError("constructor called")
+
+class Record:
+    def __getattr__(self, name):
+        raise AssertionError("attribute read")
+
+record = Record()
+"#,
+                "test_invalid_keyword_names",
+            );
+            let schema = m.getattr("Schema").unwrap();
+            let record = m.getattr("record").unwrap();
+            for width in [1, 2, 32, 33] {
+                let row = PyTuple::new(py, 0..width).unwrap();
+                let rows = PyList::new(py, [&row]).unwrap();
+                let names = PyList::new(py, (0..width).map(|i| format!("key{i}"))).unwrap();
+                names.set_item(width - 1, 42).unwrap();
+                let fields = names.to_tuple();
+                for columns in [names.as_any(), fields.as_any()] {
+                    let single = hydrate_one_vectorcall(py, &schema, row.as_any(), Some(columns))
+                        .expect_err("non-string column");
+                    let batch = hydrate_rows_vectorcall(py, &schema, rows.as_any(), Some(columns))
+                        .expect_err("non-string column in batch");
+                    for err in [single, batch] {
+                        assert!(err.is_instance_of::<PyTypeError>(py));
+                        assert!(err.to_string().contains("keywords must be strings"));
+                    }
+                }
+                let err = orm_to_struct_vectorcall(py, &schema, &record, Some(&fields))
+                    .expect_err("non-string ORM field");
+                assert!(err.is_instance_of::<PyTypeError>(py));
+                if width > 1 {
+                    names.set_item(width - 1, "key0").unwrap();
+                    let err =
+                        orm_to_struct_vectorcall(py, &schema, &record, Some(&names.to_tuple()))
+                            .expect_err("duplicate ORM field");
+                    assert!(err.is_instance_of::<PyTypeError>(py));
+                    assert!(
+                        err.to_string()
+                            .contains("multiple values for keyword argument 'key0'")
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_hydration_preserves_instance_check_exceptions() {
+        Python::attach(|py| {
+            let m = run_py_module(
+                py,
+                r#"
+class Meta(type):
+    def __instancecheck__(cls, row):
+        raise RuntimeError("instance check failed")
+
+class Schema(metaclass=Meta):
+    pass
+"#,
+                "test_instance_check",
+            );
+            let schema = m.getattr("Schema").unwrap();
+            let row = PyDict::new(py);
+            let rows = PyList::new(py, [&row]).unwrap();
+            let single = hydrate_one_vectorcall(py, &schema, row.as_any(), None).unwrap_err();
+            let batch = hydrate_rows_vectorcall(py, &schema, rows.as_any(), None).unwrap_err();
+            for err in [single, batch] {
+                assert!(err.is_instance_of::<PyRuntimeError>(py));
+                assert!(err.to_string().contains("instance check failed"));
+            }
+        });
+    }
+
+    #[test]
     fn test_column_permutation_plan_and_hydration() {
         Python::attach(|py| {
             let m = run_py_module(
@@ -3434,8 +3260,7 @@ ValidationError = pydantic_core.ValidationError
             let id_model = m.getattr("IdentityModel").unwrap();
             let raw = br#"{"k": 1}"#;
             let py_bytes = PyBytes::new(py, raw);
-            let res_bytes =
-                decode_pydantic_from_buffer(py, py_bytes.as_ptr(), &id_model, raw).unwrap();
+            let res_bytes = decode_pydantic_from_buffer(py_bytes.as_any(), &id_model, raw).unwrap();
             assert_eq!(
                 res_bytes.get_item("k").unwrap().extract::<i64>().unwrap(),
                 1
@@ -3448,12 +3273,20 @@ ValidationError = pydantic_core.ValidationError
             assert_eq!(seen_objs.get_item(0).unwrap().as_ptr(), py_bytes.as_ptr());
 
             let py_ba = pyo3::types::PyByteArray::new(py, raw);
-            let res_ba = decode_pydantic_from_buffer(py, py_ba.as_ptr(), &id_model, raw).unwrap();
+            let res_ba = decode_pydantic_from_buffer(py_ba.as_any(), &id_model, raw).unwrap();
             assert_eq!(res_ba.get_item("k").unwrap().extract::<i64>().unwrap(), 1);
             assert_eq!(seen_objs.get_item(1).unwrap().as_ptr(), py_ba.as_ptr());
 
             let buf_model = m.getattr("BufferCapableModel").unwrap();
-            let err_bad = decode_pydantic_from_buffer(py, ptr::null_mut(), &buf_model, b"{bad")
+            fn decode_view<'py>(
+                model: &Bound<'py, PyAny>,
+                raw: &[u8],
+            ) -> PyResult<Bound<'py, PyAny>> {
+                let py = model.py();
+                let owner = PyMemoryView::from(PyBytes::new(py, raw).as_any())?;
+                decode_pydantic_from_buffer(owner.as_any(), model, raw)
+            }
+            let err_bad = decode_view(&buf_model, b"{bad")
                 .expect_err("malformed JSON must propagate ValueError");
             assert!(err_bad.is_instance_of::<PyValueError>(py));
             let buf_box = lookup_or_create_dispatch_box(py, &buf_model).unwrap();
@@ -3465,9 +3298,7 @@ ValidationError = pydantic_core.ValidationError
                     .load(Ordering::Relaxed),
                 "malformed JSON on call #1 must not disable memoryview zero-copy"
             );
-            let ok_buf =
-                decode_pydantic_from_buffer(py, ptr::null_mut(), &buf_model, br#"{"ok": true}"#)
-                    .unwrap();
+            let ok_buf = decode_view(&buf_model, br#"{"ok": true}"#).unwrap();
             assert!(ok_buf.get_item("ok").unwrap().extract::<bool>().unwrap());
             let buf_seen: Vec<String> = buf_model
                 .getattr("__pydantic_validator__")
@@ -3479,9 +3310,7 @@ ValidationError = pydantic_core.ValidationError
             assert_eq!(buf_seen, vec!["memoryview", "bytes", "memoryview"]);
 
             let te_model = m.getattr("TypeErrorModel").unwrap();
-            let ok_te1 =
-                decode_pydantic_from_buffer(py, ptr::null_mut(), &te_model, br#"{"v": 1}"#)
-                    .unwrap();
+            let ok_te1 = decode_view(&te_model, br#"{"v": 1}"#).unwrap();
             assert_eq!(ok_te1.get_item("v").unwrap().extract::<i64>().unwrap(), 1);
             let te_box = lookup_or_create_dispatch_box(py, &te_model).unwrap();
             assert!(
@@ -3491,9 +3320,7 @@ ValidationError = pydantic_core.ValidationError
                     .pydantic_accepts_memoryview
                     .load(Ordering::Relaxed)
             );
-            let ok_te2 =
-                decode_pydantic_from_buffer(py, ptr::null_mut(), &te_model, br#"{"v": 2}"#)
-                    .unwrap();
+            let ok_te2 = decode_view(&te_model, br#"{"v": 2}"#).unwrap();
             assert_eq!(ok_te2.get_item("v").unwrap().extract::<i64>().unwrap(), 2);
             let te_seen: Vec<String> = te_model
                 .getattr("__pydantic_validator__")
@@ -3506,13 +3333,7 @@ ValidationError = pydantic_core.ValidationError
 
             let real_model = m.getattr("RealPydanticUser").unwrap();
             let val_err_cls = m.getattr("ValidationError").unwrap();
-            let u1 = decode_pydantic_from_buffer(
-                py,
-                ptr::null_mut(),
-                &real_model,
-                br#"{"id": 1, "name": "Ada"}"#,
-            )
-            .unwrap();
+            let u1 = decode_view(&real_model, br#"{"id": 1, "name": "Ada"}"#).unwrap();
             assert_eq!(u1.getattr("id").unwrap().extract::<i64>().unwrap(), 1);
             assert_eq!(
                 u1.getattr("name").unwrap().extract::<String>().unwrap(),
@@ -3528,13 +3349,7 @@ ValidationError = pydantic_core.ValidationError
                 "pydantic_core must flip pydantic_accepts_memoryview to false after first probe"
             );
 
-            let u2 = decode_pydantic_from_buffer(
-                py,
-                ptr::null_mut(),
-                &real_model,
-                br#"{"id": 2, "name": "Grace"}"#,
-            )
-            .unwrap();
+            let u2 = decode_view(&real_model, br#"{"id": 2, "name": "Grace"}"#).unwrap();
             assert_eq!(u2.getattr("id").unwrap().extract::<i64>().unwrap(), 2);
 
             let u_grpc = decode_grpc_payload_slice(
@@ -3546,19 +3361,14 @@ ValidationError = pydantic_core.ValidationError
             .unwrap();
             assert_eq!(u_grpc.getattr("id").unwrap().extract::<i64>().unwrap(), 3);
 
-            let schema_err = decode_pydantic_from_buffer(
-                py,
-                ptr::null_mut(),
-                &real_model,
-                br#"{"id": "not-an-int", "name": "Bad"}"#,
-            )
-            .expect_err("invalid pydantic schema must raise ValidationError");
+            let schema_err = decode_view(&real_model, br#"{"id": "not-an-int", "name": "Bad"}"#)
+                .expect_err("invalid pydantic schema must raise ValidationError");
             assert!(schema_err.value(py).is_instance(&val_err_cls).unwrap());
         });
     }
 
     #[test]
-    fn test_decode_with_from_slice_and_buffer() {
+    fn test_decode_with_bytes_and_bytearray() {
         Python::attach(|py| {
             let m = run_py_module(
                 py,
@@ -3578,24 +3388,25 @@ DecodeError = msgspec.DecodeError
             let decoder = m.getattr("decoder").unwrap();
             let decode_err_cls = m.getattr("DecodeError").unwrap();
 
-            let item =
-                decode_with_from_slice(py, br#"{"id": 42, "label": "ok"}"#, &decoder).unwrap();
+            let decode =
+                |raw: &[u8]| decode_with_from_buffer(PyBytes::new(py, raw).as_any(), &decoder);
+            let item = decode(br#"{"id": 42, "label": "ok"}"#).unwrap();
             assert_eq!(item.getattr("id").unwrap().extract::<i64>().unwrap(), 42);
             assert_eq!(
                 item.getattr("label").unwrap().extract::<String>().unwrap(),
                 "ok"
             );
 
-            let bad_err = decode_with_from_slice(py, b"{malformed", &decoder)
-                .expect_err("malformed JSON must raise msgspec.DecodeError");
+            let bad_err =
+                decode(b"{malformed").expect_err("malformed JSON must raise msgspec.DecodeError");
             assert!(bad_err.value(py).is_instance(&decode_err_cls).unwrap());
 
-            let empty_err = decode_with_from_slice(py, b"", &decoder)
-                .expect_err("empty JSON buffer must raise msgspec.DecodeError");
+            let empty_err =
+                decode(b"").expect_err("empty JSON buffer must raise msgspec.DecodeError");
             assert!(empty_err.value(py).is_instance(&decode_err_cls).unwrap());
 
             let ba = pyo3::types::PyByteArray::new(py, br#"{"id": 99, "label": "buf"}"#);
-            let item_buf = decode_with_from_buffer(py, ba.as_ptr(), &decoder).unwrap();
+            let item_buf = decode_with_from_buffer(ba.as_any(), &decoder).unwrap();
             assert_eq!(
                 item_buf.getattr("id").unwrap().extract::<i64>().unwrap(),
                 99

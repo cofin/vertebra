@@ -405,8 +405,7 @@ impl Request {
         target_type: Option<&Bound<'py, PyAny>>,
         format: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let py = slf.py();
-        crate::msgspec_bridge::decode_msgspec_from_buffer(py, slf.as_ptr(), target_type, format)
+        crate::msgspec_bridge::decode_msgspec_from_buffer(slf.as_any(), target_type, format)
     }
 
     /// Decode this request's body directly from its SHM PEP 3118 buffer via a pre-compiled decoder callable without a `PyBytes` copy.
@@ -414,8 +413,7 @@ impl Request {
         slf: Bound<'py, Self>,
         decoder: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let py = slf.py();
-        crate::msgspec_bridge::decode_with_from_buffer(py, slf.as_ptr(), decoder)
+        crate::msgspec_bridge::decode_with_from_buffer(slf.as_any(), decoder)
     }
 
     /// Decode this request's body directly from its SHM PEP 3118 buffer via `pydantic-core` `validate_json`.
@@ -423,15 +421,9 @@ impl Request {
         slf: Bound<'py, Self>,
         validator_or_type: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let py = slf.py();
         let req = slf.get();
         let slice = req.batch.body(req.index);
-        crate::msgspec_bridge::decode_pydantic_from_buffer(
-            py,
-            slf.as_ptr(),
-            validator_or_type,
-            slice,
-        )
+        crate::msgspec_bridge::decode_pydantic_from_buffer(slf.as_any(), validator_or_type, slice)
     }
 
     /// Decode a unary 5-byte LPM gRPC request body directly from the SHM slice in zero copy (`msgspec`, `pydantic`, or Protobuf).
@@ -441,10 +433,14 @@ impl Request {
         target_type: Option<&Bound<'py, PyAny>>,
         format: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let py = slf.py();
         let req = slf.get();
         let slice = req.batch.body(req.index);
-        crate::msgspec_bridge::decode_grpc_unary_from_slice(py, slice, target_type, format)
+        crate::msgspec_bridge::decode_grpc_unary_from_buffer(
+            slf.as_any(),
+            slice,
+            target_type,
+            format,
+        )
     }
 
     /// Decode all concatenated 5-byte LPM gRPC frames in this request's SHM body into a Python `list` in zero copy.
@@ -454,10 +450,14 @@ impl Request {
         target_type: Option<&Bound<'py, PyAny>>,
         format: &str,
     ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
-        let py = slf.py();
         let req = slf.get();
         let slice = req.batch.body(req.index);
-        crate::msgspec_bridge::decode_grpc_frames_from_slice(py, slice, target_type, format)
+        crate::msgspec_bridge::decode_grpc_frames_from_buffer(
+            slf.as_any(),
+            slice,
+            target_type,
+            format,
+        )
     }
 
     // SAFETY: Invoked by CPython's buffer protocol with the GIL attached (`slf` is a live

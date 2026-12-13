@@ -1,7 +1,5 @@
 """Unit tests for zero-copy Py_buffer response submission and Request.body_view."""
 
-from __future__ import annotations
-
 import gc
 import itertools
 import os
@@ -515,12 +513,14 @@ class _ExplodingMapping(Mapping[str, Any]):
 class _BufferCapturingValidator:
     def __init__(self) -> None:
         self.seen_types: list[type[Any]] = []
+        self.exporter: object | None = None
         self.seen_readonly: list[bool] = []
         self.seen_bytes: list[bytes] = []
 
     def validate_json(self, buf: Buffer) -> dict[str, Any]:
         self.seen_types.append(type(buf))
         if isinstance(buf, memoryview):
+            self.exporter = buf.obj
             self.seen_readonly.append(buf.readonly)
         else:
             self.seen_readonly.append(False)
@@ -560,6 +560,67 @@ def test_decode_with_zero_copy_memoryview_and_decoders(source_kind: str) -> None
         assert wsgi_inspected.decode_with(_inspect_and_decode(msgpack_decoder)) == expected
         assert wsgi_inspected.read() == b""
         assert seen_views == [(True, True, payload)]
+
+
+def test_wsgi_input_decoder_can_keep_a_slice_and_read_the_consumed_stream() -> None:
+    """The decoder sees EOF on the stream and can return a slice of the unread bytes."""
+
+    def decode(stream: WsgiInput) -> memoryview:
+        assert stream.read(5) == b"skip:"
+
+        def retain(buf: Buffer) -> memoryview:
+            assert stream.read() == b""
+            assert isinstance(buf, memoryview)
+            return buf[7:]
+
+        return stream.decode_with(retain)
+
+    view = decode(WsgiInput(b"skip:prefix:payload"))
+    assert isinstance(view.obj, WsgiInput)
+    assert view.readonly
+    assert bytes(view) == b"payload"
+
+
+def test_wsgi_input_msgpack_retains_the_source_of_binary_fields() -> None:
+    """Typed MessagePack decoding can return a view directly into the request body."""
+    stream = WsgiInput(b"skip:" + msgspec.msgpack.encode(b"payload"))
+    assert stream.read(5) == b"skip:"
+    view = stream.decode_msgspec(memoryview, "msgpack")
+    del stream
+    assert isinstance(view.obj, WsgiInput)
+    assert view.readonly
+    assert bytes(view) == b"payload"
+
+
+@pytest.mark.parametrize("source_kind", ["request", "wsgi"])
+@pytest.mark.parametrize("frames", [False, True], ids=["unary", "stream"])
+def test_grpc_decoder_can_keep_individual_frame_views(source_kind: str, frames: bool) -> None:
+    """Each returned view pins the original exporter and excludes the frame header."""
+
+    class Message:
+        @staticmethod
+        def from_bytes(payload: memoryview) -> memoryview:
+            return payload
+
+    payloads = [b"first", b"", b"last"] if frames else [b"first"]
+    body = b"".join(struct.pack(">BI", 0, len(payload)) + payload for payload in payloads)
+    source: Request | WsgiInput
+    if source_kind == "request":
+        source = Request.from_parts("POST", "/grpc", body)
+    else:
+        source = WsgiInput(b"XX" + body)
+        assert source.read(2) == b"XX"
+
+    message_type: object = Message
+    views = source.decode_grpc_frames(message_type, "proto") if frames else [source.decode_grpc(message_type, "proto")]
+    if isinstance(source, WsgiInput):
+        assert source.read() == b""
+    del source
+    for view, payload in zip(views, payloads, strict=True):
+        assert isinstance(view, memoryview)
+        assert isinstance(view.obj, Request if source_kind == "request" else WsgiInput)
+        assert view.readonly
+        assert bytes(view) == payload
 
 
 def test_wsgi_input_decode_with_partial_read_decodes_remaining_and_hits_eof() -> None:
@@ -698,6 +759,7 @@ def test_wsgi_input_decode_pydantic_json_passes_unread_memoryview(prefix_len: in
     decoded = wsgi_in.decode_pydantic_json(validator)
     assert decoded == {"id": 99, "name": "unread-slice"}
     assert validator.seen_types == [memoryview]
+    assert isinstance(validator.exporter, WsgiInput)
     assert validator.seen_readonly == [True]
     assert validator.seen_bytes == [payload]
     assert wsgi_in.read() == b""

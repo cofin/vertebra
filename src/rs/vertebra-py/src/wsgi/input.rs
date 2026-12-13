@@ -54,6 +54,23 @@ impl WsgiInput {
             pos: 0,
         }
     }
+
+    /// Pin the old cursor independently and release the original stream before calling Python.
+    fn take_unread<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, Self>> {
+        let unread = {
+            let mut stream = slf.try_borrow_mut()?;
+            let len = stream.source.as_slice().len();
+            Self {
+                source: stream.source.clone(),
+                pos: std::mem::replace(&mut stream.pos, len),
+            }
+        };
+        Bound::new(slf.py(), unread)
+    }
+
+    fn remaining(&self) -> &[u8] {
+        &self.source.as_slice()[self.pos..]
+    }
 }
 
 #[pymethods]
@@ -136,93 +153,74 @@ impl WsgiInput {
     /// Return a zero-copy read-only Python `memoryview` anchored to this `WsgiInput`.
     #[getter]
     pub fn body_view(slf: Bound<'_, Self>) -> PyResult<Py<PyAny>> {
-        let py = slf.py();
-        // SAFETY: `py` witnesses the attached GIL, `slf.as_ptr()` is a valid borrowed `WsgiInput`
-        // implementing PEP 3118 (`__getbuffer__`), and on non-null return `PyMemoryView_FromObject`
-        // yields a fresh owned `PyObject*` whose reference `Bound::from_owned_ptr` adopts.
-        unsafe {
-            let mv = ffi::PyMemoryView_FromObject(slf.as_ptr());
-            if mv.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            Ok(Bound::from_owned_ptr(py, mv).unbind())
-        }
+        Ok(pyo3::types::PyMemoryView::from(slf.as_any())?
+            .into_any()
+            .unbind())
     }
 
-    /// Decode the unread slice of this `WsgiInput` directly via `msgspec` without a `PyBytes` copy.
+    /// Decode all unread bytes using msgspec.
     #[pyo3(signature = (target_type=None, format="json"))]
     pub fn decode_msgspec<'py>(
-        &mut self,
-        py: Python<'py>,
+        slf: Bound<'py, Self>,
         target_type: Option<&Bound<'py, PyAny>>,
         format: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let data = self.source.as_slice();
-        let remaining = &data[self.pos.min(data.len())..];
-        self.pos = data.len();
-        crate::msgspec_bridge::decode_msgspec_from_slice(py, remaining, target_type, format)
+        let unread = Self::take_unread(&slf)?;
+        crate::msgspec_bridge::decode_msgspec_from_buffer(unread.as_any(), target_type, format)
     }
 
-    /// Decode the unread slice of this `WsgiInput` directly via a pre-compiled decoder callable without a `PyBytes` copy.
+    /// Pass a read-only view of the unread bytes to the decoder.
     pub fn decode_with<'py>(
-        &mut self,
-        py: Python<'py>,
+        slf: Bound<'py, Self>,
         decoder: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let data = self.source.as_slice();
-        let remaining = &data[self.pos.min(data.len())..];
-        self.pos = data.len();
-        crate::msgspec_bridge::decode_with_from_slice(py, remaining, decoder)
+        let unread = Self::take_unread(&slf)?;
+        crate::msgspec_bridge::decode_with_from_buffer(unread.as_any(), decoder)
     }
 
-    /// Decode the unread slice of this `WsgiInput` directly via `pydantic-core` `validate_json`.
+    /// Decode the unread bytes with a Pydantic JSON validator.
     pub fn decode_pydantic_json<'py>(
         slf: Bound<'py, Self>,
         validator_or_type: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let py = slf.py();
-        let (source_clone, start) = {
-            let mut borrow = slf.borrow_mut();
-            let len = borrow.source.as_slice().len();
-            let start = borrow.pos.min(len);
-            borrow.pos = len;
-            (borrow.source.clone(), start)
-        };
-        let rem = &source_clone.as_slice()[start..];
+        let unread = Self::take_unread(&slf)?;
         crate::msgspec_bridge::decode_pydantic_from_buffer(
-            py,
-            std::ptr::null_mut(),
+            unread.as_any(),
             validator_or_type,
-            rem,
+            unread.borrow().remaining(),
         )
     }
 
-    /// Decode a unary 5-byte LPM gRPC body from `WsgiInput` in zero copy.
+    /// Decode a unary gRPC message from the unread bytes.
     #[pyo3(signature = (target_type=None, format="msgpack"))]
     pub fn decode_grpc<'py>(
-        &mut self,
-        py: Python<'py>,
+        slf: Bound<'py, Self>,
         target_type: Option<&Bound<'py, PyAny>>,
         format: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let data = self.source.as_slice();
-        let remaining = &data[self.pos.min(data.len())..];
-        self.pos = data.len();
-        crate::msgspec_bridge::decode_grpc_unary_from_slice(py, remaining, target_type, format)
+        let unread = Self::take_unread(&slf)?;
+        crate::msgspec_bridge::decode_grpc_unary_from_buffer(
+            unread.as_any(),
+            unread.borrow().remaining(),
+            target_type,
+            format,
+        )
     }
 
-    /// Decode all concatenated 5-byte LPM gRPC frames in `WsgiInput` into a Python `list` in zero copy.
+    /// Decode all length-prefixed gRPC messages in the unread bytes.
     #[pyo3(signature = (target_type=None, format="msgpack"))]
     pub fn decode_grpc_frames<'py>(
-        &mut self,
-        py: Python<'py>,
+        slf: Bound<'py, Self>,
         target_type: Option<&Bound<'py, PyAny>>,
         format: &str,
     ) -> PyResult<Bound<'py, PyList>> {
-        let data = self.source.as_slice();
-        let remaining = &data[self.pos.min(data.len())..];
-        self.pos = data.len();
-        crate::msgspec_bridge::decode_grpc_frames_from_slice(py, remaining, target_type, format)
+        let unread = Self::take_unread(&slf)?;
+        crate::msgspec_bridge::decode_grpc_frames_from_buffer(
+            unread.as_any(),
+            unread.borrow().remaining(),
+            target_type,
+            format,
+        )
     }
 
     // SAFETY: Invoked by CPython's buffer protocol with the GIL attached (`slf` is a live
@@ -237,8 +235,7 @@ impl WsgiInput {
     ) -> PyResult<()> {
         let py = slf.py();
         let borrow = slf.borrow();
-        let data = borrow.source.as_slice();
-        let slice = &data[borrow.pos.min(data.len())..];
+        let slice = borrow.remaining();
         let ptr = if slice.is_empty() {
             std::ptr::NonNull::<u8>::dangling().as_ptr()
         } else {
