@@ -24,7 +24,7 @@ verified:
     commit: ebe14eed
 sources:
   - id: src-framework-security-plugin-py
-    resource: repo:src/py/vertebra/framework/security/plugin.py
+    resource: repo:src/py/vertebra/framework/security/_plugin/core.py
     title: SecurityPlugin guards, RateLimitGuard, CsrfMiddleware, JWTAuthGuard, and JWKSVerifier
   - id: src-telemetry-plugin-py
     resource: repo:src/py/vertebra/telemetry/plugin.py
@@ -33,7 +33,7 @@ sources:
     resource: repo:src/py/vertebra/server/platform.py
     title: ZPagesPlugin RPC tracker and adapter discovery
   - id: src-server-responses-py
-    resource: repo:src/py/vertebra/server/_responses.py
+    resource: repo:src/py/vertebra/server/responses/coercion.py
     title: Native dispatch before_send predicate (_runs_before_send)
   - id: src-server-handler-spec-py
     resource: repo:src/py/vertebra/server/_handler_spec.py
@@ -69,7 +69,7 @@ sources:
     resource: repo:src/py/vertebra/server/_asgi/_ws_bridge.py
     title: AsgiWebSocketRegistry session tracking without periodic background recheck
   - id: src-auth-oauth-accounts-py
-    resource: repo:src/py/vertebra/framework/auth/oauth_accounts.py
+    resource: repo:src/py/vertebra/framework/auth/oauth_accounts/services.py
     title: OAuthAccountService account ID generation and ProviderTokenSet storage
   - id: src-pyproject-toml
     resource: repo:pyproject.toml
@@ -101,22 +101,22 @@ sources:
 
 ## Operational Boundaries
 
-- **Rate-limit keys and proxies**: [`SecurityPlugin`](../../../../../src/py/vertebra/framework/security/plugin.py)[^src-framework-security-plugin-py] reads every `X-Forwarded-For` field line, drops empty hops, and takes the hop `trusted_proxy_hops` from the right. One proxy that appends the client address needs `1`; a load balancer that appends the client address and then its own needs `2`. `key_header=None` applies one shared limit. `max_keys` bounds the number of tracked keys, not their length; when the table is full, the native limiter drops idle full buckets first and then evicts the oldest tracked key.
+- **Rate-limit keys and proxies**: [`SecurityPlugin`](../../../../../src/py/vertebra/framework/security/_plugin/core.py)[^src-framework-security-plugin-py] reads every `X-Forwarded-For` field line, drops empty hops, and takes the hop `trusted_proxy_hops` from the right. One proxy that appends the client address needs `1`; a load balancer that appends the client address and then its own needs `2`. `key_header=None` applies one shared limit. `max_keys` bounds the number of tracked keys, not their length; when the table is full, the native limiter drops idle full buckets first and then evicts the oldest tracked key.
 - **Audience is always checked**: `JWTAuthGuard` and `JWKSVerifier` take the expected issuer and audience from their own configuration or from the verify call. `SecurityPlugin` passes `SecurityConfig.jwt_issuer` and `jwt_audience` where the guard or verifier has none. Callers that hold a verifier directly (the gRPC registry, agent identity sources, the Litestar and Starlette backends) set `JWKSConfig.audience`.
 - **Spans follow `before_send`**: the [`TelemetryPlugin`](../../../../../src/py/vertebra/telemetry/plugin.py)[^src-telemetry-plugin-py] guard opens a span for each matched route and the `before_send` hook closes it. A response that never reaches the hook leaves its entry in the open-span map until it is evicted, and a request rejected before guards run is matched to an open span only when its request id agrees.
 - **Shared plugin instances**: plugins that hold per-application objects ([`InertiaPlugin`](../../../../../src/py/vertebra/framework/inertia/__init__.py)[^src-framework-inertia-init-py], [`QueuePlugin`](../../../../../src/py/vertebra/framework/queues/plugin.py)[^src-framework-queues-plugin-py], `SecurityPlugin`) are built for one application each. Create one instance per application.
 - **Store ownership**: [`StoresPlugin`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py] hands its stores to the application, which closes them at shutdown. `PasskeyPlugin` never closes a store, and `OAuthPlugin`, `SSRPlugin`, `GrpcPlugin`, and `SecurityPlugin` close only the clients they built.
-- **Security platform boundaries**: [`enforce_csrf`](../../../../../src/py/vertebra/framework/security/plugin.py)[^src-framework-security-plugin-py] applies `exclude_prefixes` only when a route carries no explicit plan (`plan is None`), preserving opted-in `csrf_required=True` under excluded prefixes while bypassing safe HTTP methods. [`rate_limit.py`](../../../../../src/py/vertebra/framework/security/rate_limit.py)[^src-security-rate-limit-py] rejects `trusted_proxy_hops` when `trusted_proxies` is empty; cross-worker atomic rate-limit increments require a shared store rather than per-process limiters. [`sessions.py`](../../../../../src/py/vertebra/framework/security/sessions.py)[^src-security-sessions-py] leaves `KVSessionStore` / `SQLSpecSessionStore` account index maintenance non-atomic across concurrent multi-key mutations, [`AsgiWebSocketRegistry`](../../../../../src/py/vertebra/server/_asgi/_ws_bridge.py)[^src-asgi-ws-bridge-py] checks ticket/epoch validity at connect without a background periodic watcher, and [`oauth_accounts.py`](../../../../../src/py/vertebra/framework/auth/oauth_accounts.py)[^src-auth-oauth-accounts-py] relies on a configured protector to encrypt persisted `ProviderTokenSet` payloads.
+- **Security platform boundaries**: [`enforce_csrf`](../../../../../src/py/vertebra/framework/security/_plugin/core.py)[^src-framework-security-plugin-py] applies `exclude_prefixes` only when a route carries no explicit plan (`plan is None`), preserving opted-in `csrf_required=True` under excluded prefixes while bypassing safe HTTP methods. [`rate_limit.py`](../../../../../src/py/vertebra/framework/security/rate_limit.py)[^src-security-rate-limit-py] rejects `trusted_proxy_hops` when `trusted_proxies` is empty; cross-worker atomic rate-limit increments require a shared store rather than per-process limiters. [`sessions.py`](../../../../../src/py/vertebra/framework/security/sessions.py)[^src-security-sessions-py] leaves `KVSessionStore` / `SQLSpecSessionStore` account index maintenance non-atomic across concurrent multi-key mutations, [`AsgiWebSocketRegistry`](../../../../../src/py/vertebra/server/_asgi/_ws_bridge.py)[^src-asgi-ws-bridge-py] checks ticket/epoch validity at connect without a background periodic watcher, and [`oauth_accounts.py`](../../../../../src/py/vertebra/framework/auth/oauth_accounts/services.py)[^src-auth-oauth-accounts-py] relies on a configured protector to encrypt persisted `ProviderTokenSet` payloads.
 
 - **Static fallback scope**: the [`StaticFilesPlugin` and `SPAPlugin`](../../../../../src/py/vertebra/framework/static.py)[^src-framework-static-py] Python fallback, which in-process test clients and apps without Rust offload use, reads each file whole and answers a `Range` request with `200` and the full body. Rust serves ranges in production. Python sends HTML as `text/html; charset=utf-8` and Rust as `text/html`, because cross-origin isolation compares the MIME string exactly. Extensions outside the [static extension table](routing-and-app.md#static-extension-table) are `application/octet-stream` in both runtimes, including `.csv` and `.zip`.
 - **Root-mount route shadowing**: protected names (build metadata files, `.vertebra/`, and Windows device names such as `lpt1` or `aux`, with any extension) return `404` before routing in both runtimes. Under a static or SPA plugin mounted at `/`, a native route with such a segment, such as `/api/printers/lpt1`, never runs. List route prefixes such as `/api` in `exclude_prefixes`.
 
 Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 
-[^src-framework-security-plugin-py]: `src/py/vertebra/framework/security/plugin.py` — `SecurityPlugin` guards, `RateLimitGuard`, `CsrfMiddleware`, `JWTAuthGuard`, and `JWKSVerifier`.
+[^src-framework-security-plugin-py]: `src/py/vertebra/framework/security/_plugin/core.py` — `SecurityPlugin` guards, `RateLimitGuard`, `CsrfMiddleware`, `JWTAuthGuard`, and `JWKSVerifier`.
 [^src-telemetry-plugin-py]: `src/py/vertebra/telemetry/plugin.py` — `TelemetryPlugin` request span guard, `before_send` hook, and logging lifecycle.
 [^src-server-platform-py]: `src/py/vertebra/server/platform.py` — `ZPagesPlugin` RPC tracker and adapter discovery.
-[^src-server-responses-py]: `src/py/vertebra/server/_responses.py` — Native dispatch `before_send` predicate (`_runs_before_send`).
+[^src-server-responses-py]: `src/py/vertebra/server/responses/coercion.py` — Native dispatch `before_send` predicate (`_runs_before_send`).
 [^src-server-handler-spec-py]: `src/py/vertebra/server/_handler_spec.py` — Inertia handler wrapping in `compile_handler_spec`.
 [^src-framework-inertia-init-py]: `src/py/vertebra/framework/inertia/__init__.py` — `InertiaPlugin` middleware pair and SSR client adoption.
 [^src-framework-queues-plugin-py]: `src/py/vertebra/framework/queues/plugin.py` — `QueuePlugin` application binding.
@@ -128,6 +128,6 @@ Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 [^src-security-sessions-py]: `src/py/vertebra/framework/security/sessions.py` — `KVSessionStore` and `SQLSpecSessionStore` account index and `rebind` semantics.
 [^src-server-guards-py]: `src/py/vertebra/server/_guards.py` — Guard `AuthorizationSnapshot` DI override restriction intersection.
 [^src-asgi-ws-bridge-py]: `src/py/vertebra/server/_asgi/_ws_bridge.py` — `AsgiWebSocketRegistry` session tracking without periodic background recheck.
-[^src-auth-oauth-accounts-py]: `src/py/vertebra/framework/auth/oauth_accounts.py` — `OAuthAccountService` account ID generation and `ProviderTokenSet` storage.
+[^src-auth-oauth-accounts-py]: `src/py/vertebra/framework/auth/oauth_accounts/services.py` — `OAuthAccountService` account ID generation and `ProviderTokenSet` storage.
 [^src-pyproject-toml]: `pyproject.toml` — Optional `cryptography` dependency extra declaration.
 [^src-framework-static-py]: `src/py/vertebra/framework/static.py` — `StaticFilesPlugin` and `SPAPlugin` Python fallback middleware.

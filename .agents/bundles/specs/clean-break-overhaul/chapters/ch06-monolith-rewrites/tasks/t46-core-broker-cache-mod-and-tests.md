@@ -6,7 +6,7 @@ title: "Split vertebra-core/src/broker/cache.rs into broker/cache/{mod,layout,op
 description: "Convert vertebra-core/src/broker/cache.rs into broker/cache/mod.rs, extract SHM layout/locking helpers into layout.rs, public CRUD and invalidation into ops.rs, and the inline #[cfg(test)] suite into tests.rs in one cohesive job."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -28,9 +28,9 @@ estimated_loc: 280
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: c39a5785
 sources:
   - id: core-broker-cache
     resource: "repo:src/rs/vertebra-core/src/broker/cache.rs::SharedCache"

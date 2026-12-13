@@ -6,7 +6,7 @@ title: "Convert framework/auth/oauth_accounts.py into oauth_accounts/{__init__,m
 description: "Convert framework/auth/oauth_accounts.py into a same-name package (preserving existing framework/auth/oauth.py without shadowing) by extracting models and token vault encoding into submodules."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -26,9 +26,9 @@ estimated_loc: 210
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: auth-oauth-accounts
     resource: "repo:src/py/vertebra/framework/auth/oauth_accounts.py::OAuthAccountService"

@@ -6,7 +6,7 @@ title: "Convert agent/mcp/registry.py into registry/{__init__,helpers,discovery,
 description: "Convert agent/mcp/registry.py into a same-name package extracting UI/tag/digest helpers and route/controller discovery into dedicated submodules."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -27,9 +27,9 @@ estimated_loc: 240
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: mcp-registry
     resource: "repo:src/py/vertebra/agent/mcp/registry.py::ToolRegistry"

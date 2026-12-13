@@ -6,7 +6,7 @@ title: "Remove future annotations across non-MCP vertebra/agent and telemetry"
 description: "Remove from __future__ import annotations from non-MCP agent subpackages (a2a, acp, aistudio, bridges, core, live, providers, tools, ui), root agent modules, and src/py/vertebra/telemetry (#355) in Step 1 parallel with agent/mcp tasks."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: static_validation
 depends_on: []
@@ -45,8 +45,8 @@ estimated_loc: 240
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch08
+claimed_at: 2026-12-13T15:33:56Z
 commit: null
 sources:
   - id: agent-runtime

@@ -6,7 +6,7 @@ title: "Extract framework/app/{offload,discovery,plugins}.py from framework/_app
 description: "Create focused offload, discovery, and plugin submodules under src/py/vertebra/framework/app/ preserving all upstream ch01-ch05 behavior and strict Python layout rules."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: high
 verification_strategy: characterization
 depends_on: []
@@ -24,9 +24,9 @@ estimated_loc: 240
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: framework-app
     resource: "repo:src/py/vertebra/framework/_app.py::Vertebra"
@@ -56,7 +56,7 @@ Create the first three submodules of the new `vertebra.framework.app` package (`
   - Define `_RouteLayers` (preserving `ch02` GC audit settings), `build_offload_plan(app: Vertebra) -> OffloadPlan`, and `serialize_offload_config_json(app: Vertebra) -> str`.
   - `__all__ = ("_RouteLayers", "build_offload_plan", "serialize_offload_config_json")`.
 - `src/py/vertebra/framework/app/discovery.py`:
-  - Define typed helpers operating on `app: Vertebra`: `publish_discovery_document`, `withdraw_discovery_document`, `activate_discovery`, `track_root_document`, `send_discovery_document`, and `is_discovery_shadowed`.
+  - Define typed helpers operating on `app: Vertebra`: `publish_discovery_document`, `withdraw_discovery_document`, `activate_discovery`, `send_discovery_document`, and `is_discovery_shadowed`.
   - Reflect the post-`ch01` discovery contract (no `_INSTANCES`, no `_BUILDING_MOUNT_TARGET`, no `_worker_discovery_paths`).
 - `src/py/vertebra/framework/app/plugins.py`:
   - Define typed helpers operating on `app: Vertebra`: `build_app_registry`, `check_app_divergence`, `is_plugin`, `register_plugin`, `run_dynamic_plugin_init`, and `refresh_bound_route_metadata`.
@@ -84,3 +84,5 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_app.py -q --tb=short
 - `offload.py`, `discovery.py`, and `plugins.py` exist under `src/py/vertebra/framework/app/` with sorted `__all__` tuples, Google-style docstrings, and zero inline `#` comments.
 - All post-`ch01` discovery and post-`ch02` struct GC semantics are preserved verbatim.
 - `framework/_app.py` remains untouched until `ch06:t04`.
+
+Discovery activation serves the current mount paths. Drop the unused preloaded flag. There is no separate root tracker.

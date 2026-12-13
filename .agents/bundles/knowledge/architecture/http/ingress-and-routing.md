@@ -42,11 +42,11 @@ sources:
     resource: repo:src/rs/vertebra-http/src/server.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/server.rs)"
   - id: src-vertebra-http-src-response-rs
-    resource: repo:src/rs/vertebra-http/src/response.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/response.rs)"
+    resource: repo:src/rs/vertebra-http/src/response/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/response/mod.rs)"
   - id: src-vertebra-http-src-config-rs
-    resource: repo:src/rs/vertebra-http/src/config.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/config.rs)"
+    resource: repo:src/rs/vertebra-http/src/config/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/config/mod.rs)"
   - id: src-vertebra-http-src-routing-rs
     resource: repo:src/rs/vertebra-http/src/routing.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/routing.rs)"
@@ -57,8 +57,8 @@ sources:
     resource: repo:src/rs/vertebra-http/src/compression.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/compression.rs)"
   - id: src-vertebra-http-src-assets-rs
-    resource: repo:src/rs/vertebra-http/src/assets.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/assets.rs)"
+    resource: repo:src/rs/vertebra-http/src/assets/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/assets/mod.rs)"
   - id: src-vertebra-http-src-tls-rs
     resource: repo:src/rs/vertebra-http/src/tls.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/tls.rs)"
@@ -114,7 +114,7 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 
 ## Startup Sequence (`main.rs`)
 
-`vertebra-server` reads `VERTEBRA_*` env vars via [`ServerConfig::from_env`](../../../../../src/rs/vertebra-http/src/config.rs)[^src-vertebra-http-src-config-rs] (default app `app:app`) and executes in order:
+`vertebra-server` reads `VERTEBRA_*` env vars via [`ServerConfig::from_env`](../../../../../src/rs/vertebra-http/src/config/mod.rs)[^src-vertebra-http-src-config-rs] (default app `app:app`) and executes in order:
 
 1. **Tokio Runtime**: `build_tokio_runtime(worker_threads)` builds a current-thread runtime when `<= 1`, else a multi-thread runtime.
 2. **Multi-Process Embedded Supervision**: On Unix when `Topology::Embedded`, `workers.count > 1`, and `VERTEBRA_EMBEDDED_WORKER` is unset, starts `EmbeddedSupervisor` to pre-allocate SHM broker/pubsub FDs and supervise `W` `SO_REUSEPORT` child `vertebra-server` processes.
@@ -134,7 +134,7 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 
 ## Per-Request Pipeline (`response.rs`)
 
-[`response::handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs] and `handle_buffered` share `dispatch_request_inner` in fixed order:
+[`response::handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response/mod.rs)[^src-vertebra-http-src-response-rs] and `handle_buffered` share `dispatch_request_inner` in fixed order:
 
 1. **Dev HMR**: `/__vertebra/hmr` and `/__vertebra/hmr/signal` when `VERTEBRA_DEV=1` ([`hmr.rs`](../../../../../src/rs/vertebra-http/src/hmr.rs)[^src-vertebra-http-src-hmr-rs]).
 2. **Health Probes**: `/healthz`, `/livez`, `/readyz`, and `/__vertebra/health` (with live `BackpressureMetricsSnapshot`).
@@ -182,12 +182,12 @@ Provenance sources: [^src-vertebra-http-src-cors-rs], [^src-vertebra-http-src-co
 
 [^src-vertebra-http-src-main-rs]: `src/rs/vertebra-http/src/main.rs` — Rust implementation module (src/rs/vertebra-http/src/main.rs).
 [^src-vertebra-http-src-server-rs]: `src/rs/vertebra-http/src/server.rs` — Rust implementation module (src/rs/vertebra-http/src/server.rs).
-[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response.rs` — Rust implementation module (src/rs/vertebra-http/src/response.rs).
-[^src-vertebra-http-src-config-rs]: `src/rs/vertebra-http/src/config.rs` — Rust implementation module (src/rs/vertebra-http/src/config.rs).
+[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/response/mod.rs).
+[^src-vertebra-http-src-config-rs]: `src/rs/vertebra-http/src/config/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/config/mod.rs).
 [^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-http/src/routing.rs` — Rust implementation module (src/rs/vertebra-http/src/routing.rs).
 [^src-vertebra-http-src-cors-rs]: `src/rs/vertebra-http/src/cors.rs` — Rust implementation module (src/rs/vertebra-http/src/cors.rs).
 [^src-vertebra-http-src-compression-rs]: `src/rs/vertebra-http/src/compression.rs` — Rust implementation module (src/rs/vertebra-http/src/compression.rs).
-[^src-vertebra-http-src-assets-rs]: `src/rs/vertebra-http/src/assets.rs` — Rust implementation module (src/rs/vertebra-http/src/assets.rs).
+[^src-vertebra-http-src-assets-rs]: `src/rs/vertebra-http/src/assets/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/assets/mod.rs).
 [^src-vertebra-http-src-tls-rs]: `src/rs/vertebra-http/src/tls.rs` — Rust implementation module (src/rs/vertebra-http/src/tls.rs).
 [^src-vertebra-http-src-hmr-rs]: `src/rs/vertebra-http/src/hmr.rs` — Rust implementation module (src/rs/vertebra-http/src/hmr.rs).
 [^src-vertebra-http-src-health-rs]: `src/rs/vertebra-http/src/health.rs` — Rust implementation module (src/rs/vertebra-http/src/health.rs).

@@ -6,7 +6,7 @@ title: "Convert agent/mcp/client.py into client/{__init__,models,http}.py"
 description: "Convert agent/mcp/client.py into a same-name package extracting types, protocol, URL/header helpers, and SSE/transport utilities into models.py, preserving all 11 public __all__ exports plus the 11 sibling-imported transport/route names on client/__init__.py, and retargeting test_mcp_cli.py decode_json patch."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -33,9 +33,9 @@ estimated_loc: 245
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: mcp-client
     resource: "repo:src/py/vertebra/agent/mcp/client.py::MCPStreamableHttpClient"

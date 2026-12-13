@@ -33,8 +33,8 @@ sources:
   resource: repo:src/rs/vertebra-py/src/lib.rs
   title: Rust implementation module (src/rs/vertebra-py/src/lib.rs)
 - id: src-vertebra-py-src-transport-rs
-  resource: repo:src/rs/vertebra-py/src/transport.rs
-  title: Rust implementation module (src/rs/vertebra-py/src/transport.rs)
+  resource: repo:src/rs/vertebra-py/src/transport/mod.rs
+  title: Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs)
 - id: src-vertebra-py-src-request-rs
   resource: repo:src/rs/vertebra-py/src/request.rs
   title: Rust implementation module (src/rs/vertebra-py/src/request.rs)
@@ -93,8 +93,8 @@ sources:
   resource: repo:src/rs/vertebra-postgres/src/replication/mod.rs
   title: AsyncPostgresReplication bridge, future cancellation, and delivery gating
 - id: src-server-worker-py
-  resource: repo:src/py/vertebra/server/worker.py
-  title: Python implementation module (src/py/vertebra/server/worker.py)
+  resource: repo:src/py/vertebra/server/worker/runner.py
+  title: Python implementation module (src/py/vertebra/server/worker/runner.py)
 - id: src-server-dispatch-py
   resource: repo:src/py/vertebra/server/_dispatch.py
   title: BatchDispatchPlan, partition_batch, and dispatch_batch
@@ -102,7 +102,7 @@ sources:
   resource: repo:src/py/vertebra/server/_handler_spec.py
   title: HandlerSpec and compile_handler_table compilation
 - id: src-server-responses-py
-  resource: repo:src/py/vertebra/server/_responses.py
+  resource: repo:src/py/vertebra/server/responses/coercion.py
   title: Response coercion and progressive stream submission
 - id: src-server-mounts-py
   resource: repo:src/py/vertebra/server/_mounts.py
@@ -135,7 +135,7 @@ sources:
   resource: repo:src/rs/vertebra-core/src/gcp_auth/cache.rs::GcpTokenCache
   title: Canonical GCP token authority
 - id: src-storage-python-facade
-  resource: repo:src/py/vertebra/storage/_store.py
+  resource: repo:src/py/vertebra/storage/_store/sync.py
   title: Storage facade and shared cache handles
 - id: src-storage-codec-bridge
   resource: repo:src/py/vertebra/storage/_arrow.py::_CodecBridge
@@ -151,7 +151,7 @@ sources:
 - Optional database extensions (`_bigquery`, `_duckdb`, `_mssql`, `_mysql`, `_oracle`, `_postgres`, `_redis`, `_spanner`, `_sqlite`, `_valkey`) isolate per-loop completion drainers (`spawn_rust_db_task_with_attr` / `_and_future` / `_and_cancel`), guard ordered replication and listener leases with RAII guards, and transfer Arrow tables via `vertebra.ShmCapsule`.
 <!-- truth: end -->
 
-[`vertebra-py`](../../../../../src/rs/vertebra-py/src/lib.rs)[^src-vertebra-py-src-lib-rs] builds `vertebra._vertebra` (`#[pymodule(gil_used = false)]`, [`_vertebra.pyi`](../../../../../src/py/vertebra/_vertebra.pyi)[^src-vertebra-pyi]) alongside 12 companion extensions ([`_bundler.pyi`](../../../../../src/py/vertebra/_bundler.pyi)[^src-bundler-pyi], [`_storage.pyi`](../../../../../src/py/vertebra/_storage.pyi)[^src-storage-pyi], [`_bigquery.pyi`](../../../../../src/py/vertebra/_bigquery.pyi)[^src-bigquery-pyi], `_duckdb.pyi`, `_mssql.pyi`, `_mysql.pyi`, `_oracle.pyi`, [`_postgres.pyi`](../../../../../src/py/vertebra/_postgres.pyi)[^src-postgres-pyi] from [`vertebra-postgres`](../../../../../src/rs/vertebra-postgres/src/lib.rs)[^src-vertebra-postgres-src-lib-rs], `_redis.pyi`, [`_spanner.pyi`](../../../../../src/py/vertebra/_spanner.pyi)[^src-spanner-pyi], `_sqlite.pyi`, and `_valkey.pyi`). [`Worker`](../../../../../src/py/vertebra/server/worker.py)[^src-server-worker-py] pulls `RequestBatch` snapshots across FFI, executes inline sync, adaptive WSGI (`drive_wsgi_batch`), and event-loop async/ASGI/RSGI batches (`drive_native_batch`, `drive_asgi_batch`, `drive_rsgi_batch`), and flushes responses to Rust.
+[`vertebra-py`](../../../../../src/rs/vertebra-py/src/lib.rs)[^src-vertebra-py-src-lib-rs] builds `vertebra._vertebra` (`#[pymodule(gil_used = false)]`, [`_vertebra.pyi`](../../../../../src/py/vertebra/_vertebra.pyi)[^src-vertebra-pyi]) alongside 12 companion extensions ([`_bundler.pyi`](../../../../../src/py/vertebra/_bundler.pyi)[^src-bundler-pyi], [`_storage.pyi`](../../../../../src/py/vertebra/_storage.pyi)[^src-storage-pyi], [`_bigquery.pyi`](../../../../../src/py/vertebra/_bigquery.pyi)[^src-bigquery-pyi], `_duckdb.pyi`, `_mssql.pyi`, `_mysql.pyi`, `_oracle.pyi`, [`_postgres.pyi`](../../../../../src/py/vertebra/_postgres.pyi)[^src-postgres-pyi] from [`vertebra-postgres`](../../../../../src/rs/vertebra-postgres/src/lib.rs)[^src-vertebra-postgres-src-lib-rs], `_redis.pyi`, [`_spanner.pyi`](../../../../../src/py/vertebra/_spanner.pyi)[^src-spanner-pyi], `_sqlite.pyi`, and `_valkey.pyi`). [`Worker`](../../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py] pulls `RequestBatch` snapshots across FFI, executes inline sync, adaptive WSGI (`drive_wsgi_batch`), and event-loop async/ASGI/RSGI batches (`drive_native_batch`, `drive_asgi_batch`, `drive_rsgi_batch`), and flushes responses to Rust.
 
 ## Module surface (`lib.rs`, `transport.rs`)
 
@@ -167,9 +167,9 @@ sources:
 - [`msgspec_bridge.rs`](../../../../../src/rs/vertebra-py/src/msgspec_bridge.rs)[^src-vertebra-py-src-msgspec-bridge-rs] provides `Request.decode_msgspec` / `WsgiInput.decode_msgspec` / `AsgiScope.decode_msgspec`, `Request.decode_pydantic_json` / `AsgiScope.decode_pydantic_json`, `Request.decode_grpc` / `decode_grpc_frames` / `AsgiScope.decode_grpc` / `decode_grpc_frames`, `hydrate_{one,rows}_vectorcall`, `instantiate_struct_vectorcall`, `orm_to_struct_vectorcall`, `call_vectorcall`, and `pack_grpc_lpm_frame`. [`_zero_copy.py`](../../../../../src/py/vertebra/utils/serializers/_zero_copy.py)[^src-utils-zero-copy-py] imports those native primitives directly from `vertebra._vertebra` with zero pure-Python fallbacks.
 - [`Headers`](../../../../../src/rs/vertebra-py/src/headers.rs)[^src-vertebra-py-src-headers-rs] and [`Response`](../../../../../src/rs/vertebra-py/src/response.rs)[^src-vertebra-py-src-response-rs] allocate via `PyBytes::new_with` and intern common header names via `pyo3::intern!`.
 
-## Startup compilation & batch execution (`worker.py`, `_handler_spec.py`, `_dispatch.py`, `_responses.py`, `_mounts.py`, `_loops.py`)
+## Startup compilation & batch execution (`worker/runner.py`, `_handler_spec.py`, `_dispatch.py`, `responses/coercion.py`, `_mounts.py`, `_loops.py`)
 
-- [`compile_handler_table`](../../../../../src/py/vertebra/server/_handler_spec.py)[^src-server-handler-spec-py] compiles routes into frozen `HandlerSpec` entries (pre-merging per-route `ExceptionDispatchContext`, with `sync_to_thread=False` default running inline and flushing via `submit_batch_raw`). [`_submit_coerced` / `_coerce_response`](../../../../../src/py/vertebra/server/_responses.py)[^src-server-responses-py] accept `_RAW_BUFFER_TYPES` copy-free; returning `(status, headers, AsyncIterable | Iterable)` streams non-empty chunks progressively over `submit_stream_frame` / `max_stream_frame_payload` with per-loop stream-task tracking.
+- [`compile_handler_table`](../../../../../src/py/vertebra/server/_handler_spec.py)[^src-server-handler-spec-py] compiles routes into frozen `HandlerSpec` entries (pre-merging per-route `ExceptionDispatchContext`, with `sync_to_thread=False` default running inline and flushing via `submit_batch_raw`). [`_submit_coerced` / `_coerce_response`](../../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py] accept `_RAW_BUFFER_TYPES` copy-free; returning `(status, headers, AsyncIterable | Iterable)` streams non-empty chunks progressively over `submit_stream_frame` / `max_stream_frame_payload` with per-loop stream-task tracking.
 - `Worker._process_batch` delegates pure-sync (`all_sync_native`) and mixed sync/async (`native_only`) batches to `Worker._process_native_batch` in a single pass (flushing sync completions via `submit_batch_raw` and stepping `async def` handlers in C via `drive_native_batch`, zero `asyncio.Task` allocations on `PYGEN_RETURN`), and routes mixed mount or threaded batches through [`partition_batch` / `dispatch_batch`](../../../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py].
 - [`_mounts.py`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] validates and lazily resolves `module:attr` / `module:factory()` mount targets at worker startup and hosts `_AsgiMountRunner` and `_instantiate_mount_runners`; [`_fastpath_core.py`](../../../../../src/py/vertebra/server/_fastpath_core.py)[^src-server-fastpath-core-py] defines `CompiledRouteBase`, canonical `__vertebra_fastpath__` attachment helpers (`get_attached_fastpath` / `set_attached_fastpath`), `RouteDispatchProvider`, and `CompiledHandlerPlan`; [`attach_framework_fastpath`](../../../../../src/py/vertebra/server/_fastpath.py)[^src-server-fastpath-py] wraps mounted Litestar, FastAPI, Starlette, Flask, and Django apps resolved strictly in `O(1)` via `MOUNT_HANDLER_BASE | mount_idx`.
 - [`_loops.py`](../../../../../src/py/vertebra/server/_loops.py)[^src-server-loops-py] resolves `LoopBackend` (`uvloop`, `winloop`, `rloop`, `zuvloop`, `asyncio`) via `create_event_loop`; single-loop workers register `_on_notify_readable` on `loop.add_reader(notify_fd, ...)` and delegate draining to `_drain_batches` with Dekker guards.
@@ -183,7 +183,7 @@ sources:
 Provenance sources: [^src-vertebra-py-src-transport-rs].
 
 [^src-vertebra-py-src-lib-rs]: `src/rs/vertebra-py/src/lib.rs` — Rust implementation module.
-[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport.rs` — Rust transport, `ShmResponseLock`, `submit_batch_flushed`, and stream FFI.
+[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport/mod.rs` — Rust transport, `ShmResponseLock`, `submit_batch_flushed`, and stream FFI.
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Zero-copy `RequestBatch` and `Request`.
 [^src-vertebra-py-src-headers-rs]: `src/rs/vertebra-py/src/headers.rs` — `Headers` native wrapper.
 [^src-vertebra-py-src-response-rs]: `src/rs/vertebra-py/src/response.rs` — `Response` native wrapper.
@@ -203,10 +203,10 @@ Provenance sources: [^src-vertebra-py-src-transport-rs].
 [^src-postgres-pyi]: `src/py/vertebra/_postgres.pyi` — PostgreSQL extension type stubs.
 [^src-vertebra-postgres-src-lib-rs]: `src/rs/vertebra-postgres/src/lib.rs` — PostgreSQL extension exports & `gil_used = false`.
 [^src-vertebra-postgres-src-replication-mod-rs]: `src/rs/vertebra-postgres/src/replication/mod.rs` — `AsyncPostgresReplication` cancel-safe delivery bridge.
-[^src-server-worker-py]: `src/py/vertebra/server/worker.py` — Worker batch loop & lifespan runner.
+[^src-server-worker-py]: `src/py/vertebra/server/worker/runner.py` — Worker batch loop & lifespan runner.
 [^src-server-dispatch-py]: `src/py/vertebra/server/_dispatch.py` — `BatchDispatchPlan`, `partition_batch`, and `dispatch_batch`.
 [^src-server-handler-spec-py]: `src/py/vertebra/server/_handler_spec.py` — `HandlerSpec` and `compile_handler_table` compilation.
-[^src-server-responses-py]: `src/py/vertebra/server/_responses.py` — Response coercion and progressive stream submission.
+[^src-server-responses-py]: `src/py/vertebra/server/responses/coercion.py` — Response coercion and progressive stream submission.
 [^src-server-mounts-py]: `src/py/vertebra/server/_mounts.py` — Lazy import-string mount resolution.
 [^src-server-loops-py]: `src/py/vertebra/server/_loops.py` — Unified event loop backend resolution.
 [^src-server-fastpath-py]: `src/py/vertebra/server/_fastpath.py` — Framework DirectRouteDispatcher attachment.
@@ -217,5 +217,5 @@ Provenance sources: [^src-vertebra-py-src-transport-rs].
 [^src-py-arrow-cursor]: `src/rs/vertebra-py/src/db/mod.rs` — `ArrowCursor` capsule adoption, dialers, and native DB exports.
 [^src-storage-native-completion]: `src/rs/vertebra-storage/src/lib.rs::spawn_rust_task` — Native storage completion & cancellation.
 [^src-storage-core-gcp]: `src/rs/vertebra-core/src/gcp_auth/cache.rs::GcpTokenCache` — Canonical GCP token authority.
-[^src-storage-python-facade]: `src/py/vertebra/storage/_store.py` — Storage facade & shared cache handles.
+[^src-storage-python-facade]: `src/py/vertebra/storage/_store/sync.py` — Storage facade & shared cache handles.
 [^src-storage-codec-bridge]: `src/py/vertebra/storage/_arrow.py::_CodecBridge` — Caller-loop I/O & worker codec ownership.

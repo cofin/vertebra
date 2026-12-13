@@ -53,8 +53,8 @@ sources:
     resource: repo:src/rs/vertebra-http/src/mcp_bridge.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/mcp_bridge.rs)"
   - id: src-vertebra-http-src-response-rs
-    resource: repo:src/rs/vertebra-http/src/response.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/response.rs)"
+    resource: repo:src/rs/vertebra-http/src/response/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/response/mod.rs)"
   - id: src-vertebra-http-src-server-rs
     resource: repo:src/rs/vertebra-http/src/server.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/server.rs)"
@@ -65,8 +65,8 @@ sources:
     resource: repo:src/rs/vertebra-http/src/compression.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/compression.rs)"
   - id: src-vertebra-http-src-assets-rs
-    resource: repo:src/rs/vertebra-http/src/assets.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/assets.rs)"
+    resource: repo:src/rs/vertebra-http/src/assets/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/assets/mod.rs)"
   - id: src-vertebra-http-src-h2c-rs
     resource: repo:src/rs/vertebra-http/src/h2c.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/h2c.rs)"
@@ -138,7 +138,7 @@ sources:
 - Realtime, diagnostic, body-streaming, and framing modules (`body.rs`, `grpc.rs`, `sse.rs`, `ws_mount.rs`, `pubsub.rs`, `multipart.rs`, `mcp_bridge.rs`, `http3.rs`, `zpages.rs`) expose Rust protocol primitives wired into `ServerState`, `server::run_with_listener`, `response::handle_with_peer_shard`, and `response::handle_buffered` (alongside standalone library helpers).
 <!-- truth: end -->
 
-[`lib.rs`](../../../../../src/rs/vertebra-http/src/lib.rs)[^src-vertebra-http-src-lib-rs] exports every top-level module as `pub mod` (gating `webtransport` behind `#[cfg(feature = "http3")]`, whereas `dispatcher::direct` in [`dispatcher/mod.rs`](../../../../../src/rs/vertebra-http/src/dispatcher/mod.rs) is a private `mod direct;`). The modules in the first table below are wired directly into `main.rs`, `server.rs`, and [`response::handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs]. The remaining modules are standalone library components exercised by `src/rs/vertebra-http/tests/`, unit tests, and `benches/server_throughput.rs` (`vertebra-py` does not depend on `vertebra-http`).
+[`lib.rs`](../../../../../src/rs/vertebra-http/src/lib.rs)[^src-vertebra-http-src-lib-rs] exports every top-level module as `pub mod` (gating `webtransport` behind `#[cfg(feature = "http3")]`, whereas `dispatcher::direct` in [`dispatcher/mod.rs`](../../../../../src/rs/vertebra-http/src/dispatcher/mod.rs) is a private `mod direct;`). The modules in the first table below are wired directly into `main.rs`, `server.rs`, and [`response::handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response/mod.rs)[^src-vertebra-http-src-response-rs]. The remaining modules are standalone library components exercised by `src/rs/vertebra-http/tests/`, unit tests, and `benches/server_throughput.rs` (`vertebra-py` does not depend on `vertebra-http`).
 
 ## Wired into the server
 
@@ -148,7 +148,7 @@ sources:
 | [`health.rs`](../../../../../src/rs/vertebra-http/src/health.rs)[^src-vertebra-http-src-health-rs] | `HealthEndpoint`, `HealthState` (`Healthy`, `Draining`, `ShuttingDown`) | Cached once on `ServerState::health_endpoint`; `try_intercept` answers `/healthz`, `/livez`, `/__vertebra/health`, `/readyz` |
 | [`cors.rs`](../../../../../src/rs/vertebra-http/src/cors.rs)[^src-vertebra-http-src-cors-rs] | `CorsOffloadConfig`, `CompiledCorsOffload` (`evaluate_preflight`, `apply_response_headers`), `append_vary_token` | Configured via `VERTEBRA_OFFLOAD_CONFIG` / `VertebraPlugin`; intercepts `OPTIONS` preflights and attaches CORS + multi-token `Vary` response headers |
 | [`compression.rs`](../../../../../src/rs/vertebra-http/src/compression.rs)[^src-vertebra-http-src-compression-rs] | `CompressionBackend` (`Zstd`, `Brotli`, `Gzip`), `CompressionOffloadConfig` (`compress_if_eligible`) | Configured via `VERTEBRA_OFFLOAD_CONFIG` / `VertebraPlugin`; negotiates `Accept-Encoding`, skips incompressible `Content-Type`s, compresses unary bodies >= `minimum_size`, and delegates `Vary: Accept-Encoding` to `cors::append_vary_token` |
-| [`assets.rs`](../../../../../src/rs/vertebra-http/src/assets.rs)[^src-vertebra-http-src-assets-rs] & [`server.rs`](../../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] | `AssetManager`, `StaticAssetServeConfig`, `AssetDirectoryMode`, `StaticAssetMount`, `CompiledOpenApiCache` | Configured via `VERTEBRA_OFFLOAD_CONFIG` / `VertebraPlugin`; serves pre-rendered OpenAPI JSON (`ETag`/`304`) and static directories (pre-compressed sidecars, `ETag`/`304`, `Range`/`206`, SPA fallback, startup index, streamed and cached bodies) before backpressure/Python |
+| [`assets.rs`](../../../../../src/rs/vertebra-http/src/assets/mod.rs)[^src-vertebra-http-src-assets-rs] & [`server.rs`](../../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] | `AssetManager`, `StaticAssetServeConfig`, `AssetDirectoryMode`, `StaticAssetMount`, `CompiledOpenApiCache` | Configured via `VERTEBRA_OFFLOAD_CONFIG` / `VertebraPlugin`; serves pre-rendered OpenAPI JSON (`ETag`/`304`) and static directories (pre-compressed sidecars, `ETag`/`304`, `Range`/`206`, SPA fallback, startup index, streamed and cached bodies) before backpressure/Python |
 | [`h2c.rs`](../../../../../src/rs/vertebra-http/src/h2c.rs)[^src-vertebra-http-src-h2c-rs] | `H2C_PREFACE`, `CleartextProtocol`, `detect_cleartext_protocol` | Gated behind `ServerConfig::enable_h2c_prior_knowledge` (`VERTEBRA_H2C=1`); selects `configure_auto_builder(...).http2_only()` on `CleartextProtocol::H2cPriorKnowledge`, skipped on the default zero-peek `http1::Builder` fastpath |
 | [`http3.rs`](../../../../../src/rs/vertebra-http/src/http3.rs)[^src-vertebra-http-src-http3-rs] & [`webtransport.rs`](../../../../../src/rs/vertebra-http/src/webtransport.rs)[^src-vertebra-http-src-webtransport-rs] | `Http3Config` (`enabled: false`, `alt_svc_max_age: 86_400`, `max_concurrent_bidi_streams: 256`, `keep_alive_interval_ms: 15_000`, `enable_webtransport: true`, `max_webtransport_sessions: 64`), `Http3Error`, `format_alt_svc_header`, `strip_hop_by_hop_headers`, `build_quic_server_config`, `serve_http3_with_bridge`, `inject_alt_svc_header`, `WebTransportSession`, `WebTransportStream`, `WebTransportRegistry`, `WebTransportError` | Feature `http3`; `server::run_with_listener` validates TLS + feature flags (`validate_http3`), binds the UDP `quinn::Endpoint` (`bind_udp_listener`), enforces `max_body_size` pre-buffering, strips RFC 9114 hop-by-hop response headers, dispatches HTTP/3 requests via `response::handle_buffered`, routes extended `CONNECT` WebTransport sessions through `BatchBridge::submit_webtransport_session` (`Topology::Embedded`) or returns `501 Not Implemented` (`Topology::Shm`), and gates `Alt-Svc` on `ServerState::http3_port` |
 | [`tls.rs`](../../../../../src/rs/vertebra-http/src/tls.rs)[^src-vertebra-http-src-tls-rs] | `TlsAcceptor` (`from_config`, `accept`, `rustls_config`, `peer_identity`), `MtlsConfig`, `ClientAuthMode` | Acceptor used by `serve_tls` (feature `tls`) |
@@ -173,7 +173,7 @@ sources:
 | SHM | `ShmDispatcher` installs the sink at construction. It pushes the id onto the worker's [`ClosedStreamRing`](../../../../../src/rs/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs] (`RingPair::push_closed_stream`), a single-producer single-consumer ring of `1,024` ids placed after the request ring layout in the request region, so it needs no extra descriptor. A full ring keeps the id in a backlog of at most `CLOSED_STREAM_PENDING_LIMIT` (`4,096`, oldest dropped) that `sweep_expired` retries every second. `reclaim` resets the ring when a worker exits. |
 | Embedded | No sink. The worker submits a zero-body `STREAMING` frame, which `deliver_blocking` answers with `Closed` once the receiver is gone and otherwise ignores. |
 
-Workers read the notice through `vertebra-py/src/transport.rs::closed_streams`: SHM `stream_closed` drains the ring under one mutex into a set of ids that `GrpcResponseStream` registered and discards the rest; `submit_stream_frames_inner` refuses a reported id. A route that never creates a `GrpcResponseStream` touches no ring or lock, because a live-stream counter is checked first.
+Workers read the notice through `vertebra-py/src/transport/mod.rs::closed_streams`: SHM `stream_closed` drains the ring under one mutex into a set of ids that `GrpcResponseStream` registered and discards the rest; `submit_stream_frames_inner` refuses a reported id. A route that never creates a `GrpcResponseStream` touches no ring or lock, because a live-stream counter is checked first.
 
 ## Ingress SSE hub for agent streams
 
@@ -225,11 +225,11 @@ Additional domain-specific modules:
 [^src-vertebra-http-src-lib-rs]: `src/rs/vertebra-http/src/lib.rs` — Rust implementation module (src/rs/vertebra-http/src/lib.rs).
 [^src-vertebra-http-src-body-rs]: `src/rs/vertebra-http/src/body.rs` — Rust implementation module (src/rs/vertebra-http/src/body.rs).
 [^src-vertebra-http-src-mcp-bridge-rs]: `src/rs/vertebra-http/src/mcp_bridge.rs` — Rust implementation module (src/rs/vertebra-http/src/mcp_bridge.rs).
-[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response.rs` — Rust implementation module (src/rs/vertebra-http/src/response.rs).
+[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/response/mod.rs).
 [^src-vertebra-http-src-server-rs]: `src/rs/vertebra-http/src/server.rs` — Rust implementation module (src/rs/vertebra-http/src/server.rs).
 [^src-vertebra-http-src-cors-rs]: `src/rs/vertebra-http/src/cors.rs` — Rust implementation module (src/rs/vertebra-http/src/cors.rs).
 [^src-vertebra-http-src-compression-rs]: `src/rs/vertebra-http/src/compression.rs` — Rust implementation module (src/rs/vertebra-http/src/compression.rs).
-[^src-vertebra-http-src-assets-rs]: `src/rs/vertebra-http/src/assets.rs` — Rust implementation module (src/rs/vertebra-http/src/assets.rs).
+[^src-vertebra-http-src-assets-rs]: `src/rs/vertebra-http/src/assets/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/assets/mod.rs).
 [^src-vertebra-http-src-h2c-rs]: `src/rs/vertebra-http/src/h2c.rs` — Rust implementation module (src/rs/vertebra-http/src/h2c.rs).
 [^src-vertebra-http-src-http3-rs]: `src/rs/vertebra-http/src/http3.rs` — Rust implementation module (src/rs/vertebra-http/src/http3.rs).
 [^src-vertebra-http-src-tls-rs]: `src/rs/vertebra-http/src/tls.rs` — Rust implementation module (src/rs/vertebra-http/src/tls.rs).

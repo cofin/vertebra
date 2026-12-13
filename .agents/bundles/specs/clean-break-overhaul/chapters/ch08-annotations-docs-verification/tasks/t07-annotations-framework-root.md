@@ -6,7 +6,7 @@ title: "Remove remaining future annotations across vertebra/framework"
 description: "Remove from __future__ import annotations from inertia, middleware, ssr, framework root modules, and ch06 split packages across src/py/vertebra/framework (#355), confirming zero matches in framework/."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -25,8 +25,8 @@ estimated_loc: 245
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch08
+claimed_at: 2026-12-13T15:33:56Z
 commit: null
 sources:
   - id: fw-init

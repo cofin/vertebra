@@ -15,8 +15,8 @@ chapters:
   - ch07-frontend-hmr-and-ts-sdk
   - ch06-monolith-rewrites
   - ch08-annotations-docs-verification
-current_chapter: ch06-monolith-rewrites
-current_task: ch06:t01
+current_chapter: ch08-annotations-docs-verification
+current_task: ch08:t01
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -319,8 +319,8 @@ Work is partitioned into eight cohesive chapters coordinated through [the chapte
 - [x] [ab00b396] ch04-runtime-drivers-ingress-perf — DuckDB `prepare_cached`, SQLite Caches, 2-Hop Async Drivers, Storage & Ingress Fast Paths, Benchmark Parity (chapters/ch04-runtime-drivers-ingress-perf/spec.md)
 - [x] [f05a5da2] ch05-dead-code-and-dedup — 17 MiB `BatchWriter` & Dead Code Removal, 6,674 LOC SQL Queue Consolidation, KV Store & Helper Dedup (chapters/ch05-dead-code-and-dedup/spec.md)
 - [x] [6be10342] ch07-frontend-hmr-and-ts-sdk — Unified Rust Dev HMR, Import-Map Subpath Fix & `@vertebra/client` Clean-Break Overhaul (chapters/ch07-frontend-hmr-and-ts-sdk/spec.md)
-- [~] ch06-monolith-rewrites — Cohesive Python Package Splits, Rust Module Splits & `tests.rs` Extraction (chapters/ch06-monolith-rewrites/spec.md)
-- [ ] ch08-annotations-docs-verification — Repo-Wide Future-Annotations Removal (`#355`), `#352`/`#353` Stability, OKF Knowledge/ADRs, Changelog & Full Release Check (chapters/ch08-annotations-docs-verification/spec.md)
+- [x] [7db01c75] ch06-monolith-rewrites — Cohesive Python Package Splits, Rust Module Splits & `tests.rs` Extraction (chapters/ch06-monolith-rewrites/spec.md)
+- [~] ch08-annotations-docs-verification — Repo-Wide Future-Annotations Removal (`#355`), `#352`/`#353` Stability, OKF Knowledge/ADRs, Changelog & Full Release Check (chapters/ch08-annotations-docs-verification/spec.md)
 
 ### Execution Order
 
@@ -332,7 +332,7 @@ Chapters execute strictly sequentially (one chapter at a time, with parallel sep
 4. **Step 4**: `ch04-runtime-drivers-ingress-perf` runs after `ch01` and `ch03` so DuckDB `prepare_cached`, SQLite `schema_epoch` caches, 2-hop async drivers, ingress vectored writes, and Python dispatch fast paths land on finalized wire and driver seams.
 5. **Step 5**: `ch05-dead-code-and-dedup` runs after `ch01` and `ch04` so dead Rust/Python surfaces, ~17 MiB `BatchWriter` allocations, `Cargo.lock` removals, and 6,674 LOC of duplicated SQL queues are removed after all active callers settle.
 6. **Step 6**: `ch07-frontend-hmr-and-ts-sdk` runs after `ch05` so `vertebra-http/src/hmr.rs`, `dev.py`, `_import_map.py`, and `@vertebra/client` execute cleanly without colliding with `.venv` rebuilds or `Cargo.lock` edits.
-7. **Step 7**: `ch06-monolith-rewrites` runs after `ch05` and `ch07` so Python and Rust monoliths (and `test_orchestrator.py`) are split once in their final deduplicated form.
+7. **Step 7**: `ch06-monolith-rewrites` runs after `ch05` and `ch07` so Python and Rust monoliths are split once in their final deduplicated form.
 8. **Step 8**: `ch08-annotations-docs-verification` runs after `ch06` and `ch07` to strip `from __future__ import annotations` across the final module tree, verify `#352` and `#353`, curate OKF v0.3 docs and four ADRs, update `docs/changelog/index.md` and `CHANGELOG.md`, and run final full verification and benchmarks.
 
 ### Quiet Verification Commands
@@ -363,8 +363,8 @@ make bench
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- The next chapter is `ch06-monolith-rewrites`. The task worksheets track implementation commits and the chapter specs record reviews.
+- The next chapter is `ch08-annotations-docs-verification`. The task worksheets track implementation commits and the chapter specs record reviews.
 - **Path Contract (`#356`)**: `Request.path` is normalized for native handlers; `Request.raw_path` is the bytes as sent; ASGI `scope["path"]`, WSGI `PATH_INFO`, and framework URL matching use the path as sent, so mounted and primary ASGI and WSGI apps keep their own trailing-slash rules.
 - The routing chapter covers guard arguments and OpenAPI dependency declarations informed by Litestar PRs #5361 and #4896.
-- Check each remaining chapter against the current symbols before implementation. Module splits precede annotations and verification.
+- Check each remaining chapter against the current symbols before implementation. Annotations, documentation and verification remain.
 - The branch targets #339–#356 and #359. Track #360–#375 separately except where their behavior overlaps the contracts above.

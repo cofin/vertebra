@@ -6,7 +6,7 @@ title: "Extract storage/_store/async_store.py from _store/sync.py"
 description: "Move AsyncObjectStore out of storage/_store/sync.py into storage/_store/async_store.py and update storage/_store/__init__.py."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -25,9 +25,9 @@ estimated_loc: 180
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 6886701d
 sources:
   - id: storage-store
     resource: "repo:src/py/vertebra/storage/_store.py::AsyncObjectStore"

@@ -6,7 +6,7 @@ title: "Extract vertebra-core/src/transport/{tests,headers}.rs from transport/mo
 description: "Extract the inline #[cfg(test)] suite into transport/tests.rs and compact header/path-parameter wire codecs into transport/headers.rs from transport/mod.rs."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -23,9 +23,9 @@ estimated_loc: 110
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: c39a5785
 sources:
   - id: core-transport
     resource: "repo:src/rs/vertebra-core/src/transport/mod.rs::BatchSnapshot"

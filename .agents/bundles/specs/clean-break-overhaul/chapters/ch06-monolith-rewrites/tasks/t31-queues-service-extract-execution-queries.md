@@ -6,7 +6,7 @@ title: "Extract framework/queues/service/{execution,queries}.py from service/cor
 description: "Extract task execution, DI resolution, cancellation, result persistence into execution.py and task/result/DLQ/statistics coercion and introspection helpers into queries.py."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -25,9 +25,9 @@ estimated_loc: 230
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: f54331af
 sources:
   - id: queues-service
     resource: "repo:src/py/vertebra/framework/queues/service.py::QueueService"
@@ -80,3 +80,5 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_queue_task_api_and_di.p
 - `framework/queues/service/` contains `__init__.py`, `identity.py`, `enqueue.py`, `execution.py`, `queries.py`, and `core.py`.
 - `QueueService` preserves explicit `__slots__` and all public behavior.
 - All static checks and queue test suites pass.
+
+Start cancellation handling before emitting the started event so cancellation releases ownership and scope resources.

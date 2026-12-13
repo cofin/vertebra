@@ -6,7 +6,7 @@ title: "Convert framework/queues/service.py into service/{__init__,identity,enqu
 description: "Convert framework/queues/service.py into a same-name package extracting idempotency/identity reservation and envelope/enqueue helpers into dedicated submodules, and retargeting test_queue_plugin.py import_string monkeypatches to queues.service.enqueue."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -29,9 +29,9 @@ estimated_loc: 245
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: f54331af
 sources:
   - id: queues-service
     resource: "repo:src/py/vertebra/framework/queues/service.py::QueueService"
@@ -90,3 +90,5 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_queue_plugin.py src/py/
 - `framework/queues/service.py` is deleted and replaced by `framework/queues/service/{__init__,identity,enqueue,core}.py`.
 - All 12 production callers resolve `QueueService` without edits, and `src/py/tests/unit/framework/test_queue_plugin.py` (lines 266 and 320) patches `queues.service.enqueue.import_string`.
 - All static checks and queue test suites pass.
+
+Pass the task name to SQL identity reservation. Release a failed enqueue only when the reservation still belongs to the same job.

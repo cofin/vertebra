@@ -35,7 +35,7 @@ sources:
     resource: repo:src/py/vertebra/agent/mcp/models.py
     title: "A2UI protocol constants shared with the MCP models"
   - id: a2ui-registry
-    resource: repo:src/py/vertebra/agent/mcp/registry.py::ToolRegistry.mcp_tool_visible
+    resource: repo:src/py/vertebra/agent/mcp/registry/core.py::ToolRegistry.mcp_tool_visible
     title: "SEP-1865 and A2UI tool visibility and capability projection"
   - id: a2ui-service
     resource: repo:src/py/vertebra/agent/mcp/service.py::MCPCore
@@ -131,7 +131,7 @@ AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0
 [^a2ui-builder]: `src/py/vertebra/agent/ui/builder.py::Surface` — `Surface`, `SurfaceTemplate`, component structs, and A2UI message projection.
 [^a2ui-html]: `src/py/vertebra/agent/ui/html_fallback.py::render_sep1865_html` — Escaped SEP-1865 HTML fallback with a restrictive CSP.
 [^a2ui-models]: `src/py/vertebra/agent/mcp/models.py` — `A2UI_*` protocol constants.
-[^a2ui-registry]: `src/py/vertebra/agent/mcp/registry.py::ToolRegistry.mcp_tool_visible` — SEP-1865 and A2UI visibility, `a2ui_binding`, and `has_a2ui_surface`.
+[^a2ui-registry]: `src/py/vertebra/agent/mcp/registry/core.py::ToolRegistry.mcp_tool_visible` — SEP-1865 and A2UI visibility, `a2ui_binding`, and `has_a2ui_surface`.
 [^a2ui-service]: `src/py/vertebra/agent/mcp/service.py::MCPCore` — `_prepare_a2ui_tool_call` reserved-tool gate and renderer data model scoping.
 [^a2ui-server]: `src/py/vertebra/agent/mcp/server.py::MCPServer` — `tool(ui=...)` resource registration and `_merge_ui_meta`.
 [^a2ui-ts]: `src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore` — TypeScript A2UI surface store, projection, and HTML rendering.

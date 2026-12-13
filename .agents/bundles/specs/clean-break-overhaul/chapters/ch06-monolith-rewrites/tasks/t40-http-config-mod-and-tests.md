@@ -6,7 +6,7 @@ title: "Split vertebra-http/src/config.rs into config/{mod,allowed_hosts,mounts,
 description: "Convert vertebra-http/src/config.rs into config/mod.rs, extract allowed-host matching into config/allowed_hosts.rs, mount/offload structs into config/mounts.rs, and the inline #[cfg(test)] suite into config/tests.rs in one cohesive job."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -27,9 +27,9 @@ estimated_loc: 240
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 5fb1bbbc
 sources:
   - id: http-config
     resource: "repo:src/rs/vertebra-http/src/config.rs::ServerConfig"

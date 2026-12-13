@@ -6,7 +6,7 @@ title: "Extract agent/mcp/registry/catalog.py from registry/core.py"
 description: "Extract effective catalog transforms, tag filtering, enable/disable toggles, UI link validation, ETag fingerprinting, and schema cache rebuild into agent/mcp/registry/catalog.py."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -23,9 +23,9 @@ estimated_loc: 220
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: mcp-registry
     resource: "repo:src/py/vertebra/agent/mcp/registry.py::ToolRegistry"

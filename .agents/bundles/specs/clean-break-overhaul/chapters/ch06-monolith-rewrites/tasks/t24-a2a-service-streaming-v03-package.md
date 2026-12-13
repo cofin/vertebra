@@ -6,7 +6,7 @@ title: "Convert agent/a2a/service.py into service/{__init__,streaming,v03,core}.
 description: "Convert agent/a2a/service.py into a same-name package extracting hub wire streaming and A2A 0.3 JSON-RPC handlers into dedicated submodules, keeping all exports intact, and retargeting test_routes.py and test_service.py monkeypatches to defining submodules."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -33,9 +33,9 @@ estimated_loc: 255
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: a2a-service
     resource: "repo:src/py/vertebra/agent/a2a/service.py::A2AService"

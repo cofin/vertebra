@@ -6,7 +6,7 @@ title: "Extract vertebra-postgres/src/replication/{tests,py_bridge}.rs from repl
 description: "Extract the inline #[cfg(test)] suite into replication/tests.rs and Python conversion plus AsyncPostgresReplication PyO3 bridge code into replication/py_bridge.rs."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -26,9 +26,9 @@ estimated_loc: 185
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 2b3db99b
 sources:
   - id: pg-replication
     resource: "repo:src/rs/vertebra-postgres/src/replication/mod.rs::AsyncPostgresReplication"

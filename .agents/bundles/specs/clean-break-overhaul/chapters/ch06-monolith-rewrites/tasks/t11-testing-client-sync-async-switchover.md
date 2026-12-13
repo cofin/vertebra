@@ -6,7 +6,7 @@ title: "Extract testing/{_sync,_async}.py, update testing/__init__.py, and delet
 description: "Move SyncTestClient and create_test_client into testing/_sync.py, AsyncTestClient and create_async_test_client into testing/_async.py, update testing/__init__.py, and delete testing/_client.py."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -28,9 +28,9 @@ estimated_loc: 210
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: testing-client
     resource: "repo:src/py/vertebra/testing/_client.py::SyncTestClient"

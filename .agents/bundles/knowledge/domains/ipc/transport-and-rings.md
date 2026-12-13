@@ -33,8 +33,8 @@ sources:
     resource: repo:src/rs/vertebra-core/src/buffer.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/buffer.rs)"
   - id: src-vertebra-core-src-channel-rs
-    resource: repo:src/rs/vertebra-core/src/channel.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/channel.rs)"
+    resource: repo:src/rs/vertebra-core/src/channel/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs)"
   - id: src-vertebra-core-src-notify-rs
     resource: repo:src/rs/vertebra-core/src/notify.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/notify.rs)"
@@ -60,11 +60,11 @@ sources:
     resource: repo:src/rs/vertebra-core/src/tiered_ring.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/tiered_ring.rs)"
   - id: src-vertebra-core-src-bridge-rs
-    resource: repo:src/rs/vertebra-core/src/bridge.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/bridge.rs)"
+    resource: repo:src/rs/vertebra-core/src/bridge/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs)"
   - id: src-vertebra-py-src-transport-rs
-    resource: repo:src/rs/vertebra-py/src/transport.rs
-    title: "Rust implementation module (src/rs/vertebra-py/src/transport.rs)"
+    resource: repo:src/rs/vertebra-py/src/transport/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs)"
   - id: src-vertebra-py-src-request-rs
     resource: repo:src/rs/vertebra-py/src/request.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/request.rs)"
@@ -95,9 +95,9 @@ Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshak
 | [`ShmRegion`](../../../../../src/rs/vertebra-core/src/shm.rs)[^src-vertebra-core-src-shm-rs], `ShmHandle`, `ShmError`, `ShmOwnerHeader`, `ShmCapsule`, `NamedAttach` | `shm` | Mapped region from `memfd_create` (Linux), `shm_open` (`/vtb-*`, Unix fallback), `/tmp/vtb-*` file-backed overflow (`create_file_backed`), or a Windows section; `create`, `map`, `from_fd`, `create_named`, `open_named`, `open_or_create_named`, `create_overflow_region`. |
 | [`ShmHeader`](../../../../../src/rs/vertebra-core/src/buffer.rs)[^src-vertebra-core-src-buffer-rs], `CacheLine<T>`, `RegionState`, `MAGIC`, `ABI_VERSION` (`3`) | `buffer` | `#[repr(C)]` region header with compile-time size (`1152`/`640`) and alignment assertions: metadata, `generation`, `state` (`RegionState::Ready`), cache-line-wrapped `read_head`/`write_head`, wait words, Dekker `consumer_sleeping`, and `active_flags`. |
 | `RingLayout`, `ChannelMode`, `SlotHeader` | `buffer` | Checked header/sequence/slot offsets (`RingLayout::try_new` via `checked_mul`/`checked_add`, `RingLayout::new`, `slots_from_total_size` inverse layout calculation, and `CacheLine<AtomicU64>`-padded MPMC sequence words); 8-byte per-slot `{ len, flags }`. |
-| [`SpscRing`](../../../../../src/rs/vertebra-core/src/channel.rs)[^src-vertebra-core-src-channel-rs], `SlotView`, `RingStats` | `channel` | Single-producer ring with checked `attach`/`from_region` layout validation, slot-length bounds checks on `read_slot_to_vec` and views, generation-synchronized cached remote heads, fast-empty `try_recv_view`, zero-copy `try_send_with` / `drain_with`, Dekker sleep helpers (`prepare_sleep`, `cancel_sleep`, `should_notify_and_clear`), bounded `Backoff` spin before `park_send`, and futex-style waits. |
+| [`SpscRing`](../../../../../src/rs/vertebra-core/src/channel/mod.rs)[^src-vertebra-core-src-channel-rs], `SlotView`, `RingStats` | `channel` | Single-producer ring with checked `attach`/`from_region` layout validation, slot-length bounds checks on `read_slot_to_vec` and views, generation-synchronized cached remote heads, fast-empty `try_recv_view`, zero-copy `try_send_with` / `drain_with`, Dekker sleep helpers (`prepare_sleep`, `cancel_sleep`, `should_notify_and_clear`), bounded `Backoff` spin before `park_send`, and futex-style waits. |
 | `MpmcRing`, `MpmcSlotView`, `ChannelError` | `channel` | Vyukov bounded MPMC ring with checked `attach`/`from_region` alignment/bounds validation and cache-line-padded sequence slots; zero-copy `try_send_with`, borrowed `MpmcSlotView` reads (`try_recv_view`), and error variants (`Full`, `Empty`, `PayloadTooLarge`, `BufferTooSmall`, `CorruptedSlot`, `CorruptedSegment`, `SlotBorrowed`, `NotReady`, `InvalidLayout`, `Shm`, `Sync`). Used as the SHM request ring. |
-| [`ShmLeaseTable`](../../../../../src/rs/vertebra-core/src/broker/lease.rs), [`ShmStatementCache`](../../../../../src/rs/vertebra-core/src/broker/statement_cache.rs), [`BrokerError`](../../../../../src/rs/vertebra-core/src/broker/mod.rs)[^src-vertebra-core-src-broker-rs] | `broker` | Shared-memory connection lease table (`SHM_PUBSUB_CHANNEL` channel support) and 4-way statement cache (`insert` bounded at `MAX_STUCK_SPINS = 2048` for crashed-writer odd seqlock recovery); `checked_aligned_section` returns `BrokerError::MisalignedRegion { offset, align }` or `RegionTooSmall`. |
+| [`ShmLeaseTable`](../../../../../src/rs/vertebra-core/src/broker/lease/mod.rs), [`ShmStatementCache`](../../../../../src/rs/vertebra-core/src/broker/statement_cache.rs), [`BrokerError`](../../../../../src/rs/vertebra-core/src/broker/mod.rs)[^src-vertebra-core-src-broker-rs] | `broker` | Shared-memory connection lease table (`SHM_PUBSUB_CHANNEL` channel support) and 4-way statement cache (`insert` bounded at `MAX_STUCK_SPINS = 2048` for crashed-writer odd seqlock recovery); `checked_aligned_section` returns `BrokerError::MisalignedRegion { offset, align }` or `RegionTooSmall`. |
 | [`Notifier`](../../../../../src/rs/vertebra-core/src/notify.rs)[^src-vertebra-core-src-notify-rs], `AsyncCompletionQueue`, `SyncCompletionQueue` | `notify` | Inheritable wakeup primitive (`eventfd(0, EFD_NONBLOCK)` on Linux, non-blocking pipe on other Unix, `WaitOnAddress` atomic word on Windows) plus coalesced completion queues. |
 | [`sync`](../../../../../src/rs/vertebra-core/src/sync.rs)[^src-vertebra-core-src-sync-rs] functions and types | `sync` | `wait_on_address`, `wait_on_address_timeout`, `wake_one`, `wake_all`, `WaitWord`, `SyncError`. |
 
@@ -118,7 +118,7 @@ Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshak
 | `TransportNode`, `BatchSnapshot`, `ShmSlotHolder`, `ShmBatchWriter`, `REQUEST_OVERFLOW_MAGIC` (`VQOV`) | `transport` | Request descriptors, zero-copy `BatchSnapshot` backings (`Slab`, `InProcess(Vec<InProcessRequest>)`, `ShmSlot(ShmSlotHolder::Mpmc(MpmcSlotView) \| Spsc(SlotView) \| Overflow)` with depth-1 overflow cap and eager `decompress_slab`), compact binary header codec (`encode_headers_compact`, `iter_raw_headers`), and SHM batch/overflow serializer. |
 | [`RingPair`, `RingPairConfig`, `RingPairFds`, `RingPairError`, `TieredRingSet`, `RESPONSE_OVERFLOW_MAGIC` (`VROV`)](../../../../../src/rs/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs] | `transport::ring_pair` | Per-worker request `MpmcRing` + four-tier response `SpscRing`s + notifiers (`RingPairConfig::default` `46 MiB/worker`, `compact` `12 MiB/worker`, `for_environment(worker_count)`); active-tier bitmask ordering (`mark_tier_active` before `write_head` + `has_non_small_data()`), Dekker `prepare_request_sleep`/`prepare_response_sleep`, `VROV` overflow region transfer, and zero-copy `drain_with` / `drain_frames_with`. |
 | [`TieredRingConfig`, `RingTier`](../../../../../src/rs/vertebra-core/src/tiered_ring.rs)[^src-vertebra-core-src-tiered-ring-rs] | `tiered_ring` | Default tier geometry (`small` 4 KiB×512, `medium` 32 KiB×128, `large` 256 KiB×32, `xlarge` 2 MiB×8; ~30 MiB total), `compact()` geometry (`8 MiB` total), and `select_tier`. |
-| [`BatchBridge`, `BridgeResponse`, `ResponseSink`, `BatchResponseSink`, `StreamSink`, `ResponseStreamFrame`, `StreamDelivery`, `PubSubSink`, `WebTransportSink`, `WebTransportSessionOps`, `WebTransportStreamOps`, `WebTransportBridgeError`](../../../../../src/rs/vertebra-core/src/bridge.rs)[^src-vertebra-core-src-bridge-rs] | `bridge` | Lock-free unbounded in-process transport for `Topology::Embedded` with zero-copy `submit_inprocess_batch`, `BridgeResponse { request_id, status, headers_raw, body }`, direct `BatchResponseSink`/`ResponseSink`/`StreamSink`/`PubSubSink`/`WebTransportSink` callbacks, `SHM_PUBSUB_CHANNEL` (framed by `ipc::encode_pubsub_message` with `CHAN_MAX_PAYLOAD_BYTES`), and single-consumer Dekker request `Notifier`. |
+| [`BatchBridge`, `BridgeResponse`, `ResponseSink`, `BatchResponseSink`, `StreamSink`, `ResponseStreamFrame`, `StreamDelivery`, `PubSubSink`, `WebTransportSink`, `WebTransportSessionOps`, `WebTransportStreamOps`, `WebTransportBridgeError`](../../../../../src/rs/vertebra-core/src/bridge/mod.rs)[^src-vertebra-core-src-bridge-rs] | `bridge` | Lock-free unbounded in-process transport for `Topology::Embedded` with zero-copy `submit_inprocess_batch`, `BridgeResponse { request_id, status, headers_raw, body }`, direct `BatchResponseSink`/`ResponseSink`/`StreamSink`/`PubSubSink`/`WebTransportSink` callbacks, `SHM_PUBSUB_CHANNEL` (framed by `ipc::encode_pubsub_message` with `CHAN_MAX_PAYLOAD_BYTES`), and single-consumer Dekker request `Notifier`. |
 
 [`lib.rs`](../../../../../src/rs/vertebra-core/src/lib.rs)[^src-vertebra-core-src-lib-rs] re-exports `BatchBridge`, `BridgeResponse`, `ResponseSink`, `ResponseStreamFrame`, `StreamDelivery`, `StreamSink`, `WriteRequest`, `MpmcSlotView`, `SlotView`, `CacheLine`, `Notifier`, `AsyncCompletionQueue`, `SyncCompletionQueue`, `RingPair`, `TieredRingSet`, `BatchSnapshot`, `InProcessRequest`, `TransportError`, `TransportNode`, and the `broker` / `broker_attach` types at the crate root.
 
@@ -127,7 +127,7 @@ Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshak
 | Symbol | Source | Responsibility |
 |---|---|---|
 | [`RequestBatch`, `RequestBatchIterator`](../../../../../src/rs/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs] | `request.rs` | Sequence view over `Arc<BatchSnapshot>` yielding lazy `Request` proxies (implementing PEP 688 `__buffer__` / anchored `body_view`). |
-| [`init_transport`](../../../../../src/rs/vertebra-py/src/transport.rs)[^src-vertebra-py-src-transport-rs] | `transport.rs` | `mode="inprocess"` (default) attaches `BatchBridge`; `mode="shm"` attaches `RingPair::from_env`. |
+| [`init_transport`](../../../../../src/rs/vertebra-py/src/transport/mod.rs)[^src-vertebra-py-src-transport-rs] | `transport.rs` | `mode="inprocess"` (default) attaches `BatchBridge`; `mode="shm"` attaches `RingPair::from_env`. |
 | `get_batch`, `try_get_batch` | `transport.rs` | Blocking poll with the GIL released, or non-blocking SHM / `BatchBridge` poll. |
 | `submit_response_raw`, `submit_batch_raw`, `ResponseSubmitter::submit_batch_flushed` | `transport.rs` | Zero-copy raw response/batch writers accepting any contiguous buffer-protocol body (`bytes`, `bytearray`, `memoryview`), moving owned `Vec<u8>` buffers into `BridgeResponse` in Embedded mode, writing inline for `<= 64 KiB`, and coalescing Dekker `notify_if_sleeping` once per batch. |
 | `submit_results`, `submit_response`, `submit_raw_response`, `submit_stream_frame`, `max_stream_frame_payload` | `transport.rs` | `Response` object submission, `VRSF` chunked stream framing, and chunked raw-buffer response delivery. |
@@ -138,7 +138,7 @@ Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshak
 [^src-vertebra-core-src-lib-rs]: `src/rs/vertebra-core/src/lib.rs` — Rust implementation module (src/rs/vertebra-core/src/lib.rs).
 [^src-vertebra-core-src-shm-rs]: `src/rs/vertebra-core/src/shm.rs` — Rust implementation module (src/rs/vertebra-core/src/shm.rs).
 [^src-vertebra-core-src-buffer-rs]: `src/rs/vertebra-core/src/buffer.rs` — Rust implementation module (src/rs/vertebra-core/src/buffer.rs).
-[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel.rs` — Rust implementation module (src/rs/vertebra-core/src/channel.rs).
+[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs).
 [^src-vertebra-core-src-notify-rs]: `src/rs/vertebra-core/src/notify.rs` — Rust implementation module (src/rs/vertebra-core/src/notify.rs).
 [^src-vertebra-core-src-sync-rs]: `src/rs/vertebra-core/src/sync.rs` — Rust implementation module (src/rs/vertebra-core/src/sync.rs).
 [^src-vertebra-core-src-ipc-rs]: `src/rs/vertebra-core/src/ipc.rs` — Rust implementation module (src/rs/vertebra-core/src/ipc.rs).
@@ -147,8 +147,8 @@ Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshak
 [^src-vertebra-core-src-transport-mod-rs]: `src/rs/vertebra-core/src/transport/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/transport/mod.rs).
 [^src-vertebra-core-src-transport-ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs` — Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs).
 [^src-vertebra-core-src-tiered-ring-rs]: `src/rs/vertebra-core/src/tiered_ring.rs` — Rust implementation module (src/rs/vertebra-core/src/tiered_ring.rs).
-[^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge.rs).
-[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport.rs` — Rust implementation module (src/rs/vertebra-py/src/transport.rs).
+[^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs).
+[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport/mod.rs` — Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs).
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Rust implementation module (src/rs/vertebra-py/src/request.rs).
 [^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs).
 [^src-vertebra-py-src-broker-rs]: `src/rs/vertebra-py/src/broker.rs` — Rust implementation module (src/rs/vertebra-py/src/broker.rs).

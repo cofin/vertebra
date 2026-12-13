@@ -30,8 +30,8 @@ sources:
     resource: repo:src/rs/vertebra-core/src/buffer.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/buffer.rs)"
   - id: src-vertebra-core-src-channel-rs
-    resource: repo:src/rs/vertebra-core/src/channel.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/channel.rs)"
+    resource: repo:src/rs/vertebra-core/src/channel/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs)"
   - id: src-vertebra-core-src-notify-rs
     resource: repo:src/rs/vertebra-core/src/notify.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/notify.rs)"
@@ -89,7 +89,7 @@ sources:
 
 ## `SpscRing` & `SlotView` (`channel.rs`)
 
-[`SpscRing`](../../../../../src/rs/vertebra-core/src/channel.rs)[^src-vertebra-core-src-channel-rs] uses masked cursors (`index & mask`), so one slot always stays empty and usable capacity is `slots - 1`, and caches remote cursors (`cached_read_head` / `cached_write_head` as generation-synchronized `CacheLine<AtomicU64>` snapshots) so producers only reload `read_head` (`Acquire`) when `next == cached_read_head` and consumers reuse `cached_write_head`. `SpscRing::attach`, `SpscRing::from_region`, `MpmcRing::attach`, and `MpmcRing::from_region` run `validate_region_for_layout`, rejecting regions shorter than `layout.total_size`, overflowing layout arithmetic, or misaligned for `ShmHeader` or the MPMC sequence array with `ChannelError::InvalidLayout` or `ChannelError::CorruptedSegment(&'static str)`.
+[`SpscRing`](../../../../../src/rs/vertebra-core/src/channel/mod.rs)[^src-vertebra-core-src-channel-rs] uses masked cursors (`index & mask`), so one slot always stays empty and usable capacity is `slots - 1`, and caches remote cursors (`cached_read_head` / `cached_write_head` as generation-synchronized `CacheLine<AtomicU64>` snapshots) so producers only reload `read_head` (`Acquire`) when `next == cached_read_head` and consumers reuse `cached_write_head`. `SpscRing::attach`, `SpscRing::from_region`, `MpmcRing::attach`, and `MpmcRing::from_region` run `validate_region_for_layout`, rejecting regions shorter than `layout.total_size`, overflowing layout arithmetic, or misaligned for `ShmHeader` or the MPMC sequence array with `ChannelError::InvalidLayout` or `ChannelError::CorruptedSegment(&'static str)`.
 
 - **Send** (`try_send`, `try_send_with(len, flags, writer)`): rejects `len > payload_capacity()` with `PayloadTooLarge`; checks cached `read_head` before reloading `header.read_head` (`Acquire`); returns `Full` when `(write_head + 1) & mask == read_head`. `try_send_with` lets the closure write directly into the slot, stores `write_head` (`Release`), and only executes the `wait_write` `SeqCst` `fetch_add` + futex wake when `recv_waiters > 0`. Blocking `send_with` spins up to 32 `Backoff` steps before entering `park_send`.
 - **Zero-copy receive** (`try_recv_view`, `drain_with`): `try_recv_view` checks `head == tail` **before** attempting `slot_borrowed.compare_exchange`, avoiding RMW cache-line dirties on empty tiers, validates `header.len <= payload_capacity()` (returning `ChannelError::CorruptedSlot`), and returns a `SlotView` holding `Arc<SpscRing>`, the slot index, and a bounds-clamped slice. `SlotView::release()` (also run on `Drop`) advances `read_head` (`Release`), clears the borrow flag, and wakes a parked sender when `send_waiters > 0`. `drain_with(max_items, f)` visits up to `max_items` slots zero-copy and advances `read_head` once per drained batch.
@@ -97,7 +97,7 @@ sources:
 
 ## `MpmcRing` & `MpmcSlotView` (`channel.rs`)
 
-[`MpmcRing`](../../../../../src/rs/vertebra-core/src/channel.rs) is Vyukov's bounded queue. A `CacheLine<AtomicU64>` sequence array (one cache line per slot to prevent false sharing, seeded with `i`) precedes the slot area. `head()` is `read_head` and `tail()` is `write_head`.
+[`MpmcRing`](../../../../../src/rs/vertebra-core/src/channel/mod.rs) is Vyukov's bounded queue. A `CacheLine<AtomicU64>` sequence array (one cache line per slot to prevent false sharing, seeded with `i`) precedes the slot area. `head()` is `read_head` and `tail()` is `write_head`.
 
 - **Producers** (`try_send`, `try_send_with(flags, f)`): CAS `tail` when `seq - tail == 0`, write the slot, then store `seq = tail + 1` (`Release`). `has_capacity()` checks `(seq as i64 - tail as i64) >= 0`.
 - **Consumers** (`try_recv`, `try_recv_with_flags`, `try_recv_view`): CAS `head` when `seq - (head + 1) == 0`, validate slot length against `payload_capacity()` (`ChannelError::CorruptedSlot`), read or borrow the slot (`MpmcSlotView` releases `seq = head + slots` on `Drop`), and expose zero-copy slices directly to `BatchSnapshot` without heap copying.
@@ -126,7 +126,7 @@ Batch-level LZ4/Zstd compression is applied by `BatchBridge`, not by the rings; 
 
 [^src-vertebra-core-src-shm-rs]: `src/rs/vertebra-core/src/shm.rs` — Rust implementation module (src/rs/vertebra-core/src/shm.rs).
 [^src-vertebra-core-src-buffer-rs]: `src/rs/vertebra-core/src/buffer.rs` — Rust implementation module (src/rs/vertebra-core/src/buffer.rs).
-[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel.rs` — Rust implementation module (src/rs/vertebra-core/src/channel.rs).
+[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs).
 [^src-vertebra-core-src-notify-rs]: `src/rs/vertebra-core/src/notify.rs` — Rust implementation module (src/rs/vertebra-core/src/notify.rs).
 [^src-vertebra-core-src-sync-rs]: `src/rs/vertebra-core/src/sync.rs` — Rust implementation module (src/rs/vertebra-core/src/sync.rs).
 [^src-vertebra-core-src-platform-linux-rs]: `src/rs/vertebra-core/src/platform/linux.rs` — Rust implementation module (src/rs/vertebra-core/src/platform/linux.rs).

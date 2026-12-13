@@ -62,7 +62,7 @@ sources:
   resource: repo:src/rs/vertebra-py/src/queue_ring.rs::SharedQueue
   title: Rust SharedQueue fixed-capacity POSIX SHM ring and CAS store
 - id: transport-py-rs
-  resource: repo:src/rs/vertebra-py/src/transport.rs::init_transport
+  resource: repo:src/rs/vertebra-py/src/transport/mod.rs::init_transport
   title: Unix-only SHM transport and Windows notify-FD fallback
 - id: channel-bus-py
   resource: repo:src/py/vertebra/server/_channels.py::ChannelBus
@@ -98,7 +98,7 @@ sources:
   resource: repo:src/rs/vertebra-http/src/zpages.rs::ZPagesEndpoint
   title: Opt-in HTTP Z-Pages authorization, timeout, and SHM fan-out aggregation
 - id: server-worker-py
-  resource: repo:src/py/vertebra/server/worker.py::Worker
+  resource: repo:src/py/vertebra/server/worker/runner.py::Worker
   title: WebSocket registry built before mount wrapping, root WebSocket targets, and the single-root discovery check
 - id: vertebra-mount-py
   resource: repo:src/py/vertebra/server/_vertebra_mount.py::MountedAppRunner
@@ -107,7 +107,7 @@ sources:
   resource: repo:src/py/vertebra/framework/openapi.py::OpenAPISpecBuilder
   title: OpenAPI built from the app's own routes only
 - id: app-discovery-py
-  resource: repo:src/py/vertebra/framework/_app.py::Vertebra
+  resource: repo:src/py/vertebra/framework/app/core.py::Vertebra
   title: Discovery publication and worker fallback
 - id: discovery-publish-rs
   resource: repo:src/rs/vertebra-py/src/discovery.rs::discovery_publish
@@ -119,7 +119,7 @@ sources:
   resource: repo:src/py/vertebra/server/_dispatch.py::_run_worker_middleware_request
   title: Streamed placeholder recognized by identity
 - id: app-ingress-table-py
-  resource: repo:src/py/vertebra/framework/_app.py::Vertebra.ingress_route_table
+  resource: repo:src/py/vertebra/framework/app/core.py::Vertebra.ingress_route_table
   title: Flattened mounted Vertebra route table emission
 - id: server-main-rs
   resource: repo:src/rs/vertebra-http/src/main.rs
@@ -178,7 +178,7 @@ Current server architecture and streaming transport details live in [ASGI, RSGI 
 [^queue-base-py]: `src/py/vertebra/framework/queues/base.py::QueueBackendSettings` — Platform-aware queue backend default (`memory` on `win32`, `shm` on POSIX).
 [^shm-queue-py]: `src/py/vertebra/framework/queues/backends.py::SharedQueueBackend` — Multi-process POSIX `SharedQueue` queue backend.
 [^queue-ring-rs]: `src/rs/vertebra-py/src/queue_ring.rs::SharedQueue` — Rust `SharedQueue` fixed-capacity POSIX SHM ring and CAS store.
-[^transport-py-rs]: `src/rs/vertebra-py/src/transport.rs::init_transport` — Unix-only SHM transport and Windows notify-FD fallback.
+[^transport-py-rs]: `src/rs/vertebra-py/src/transport/mod.rs::init_transport` — Unix-only SHM transport and Windows notify-FD fallback.
 [^channel-bus-py]: `src/py/vertebra/server/_channels.py::ChannelBus` — Bounded subscriber backpressure and notification bridge.
 [^pg-notify-py]: `src/py/vertebra/db/adapters/postgres/notify.py::AsyncPostgresNotificationSource` — PostgreSQL `NOTIFY` 8000-byte frame limit and spill envelopes.
 [^ora-notify-py]: `src/py/vertebra/db/adapters/oracle/notify.py::AsyncOracleNotificationSource` — Oracle `TxEventQ` and `DBMS_AQ` notification transport.
@@ -190,10 +190,10 @@ Current server architecture and streaming transport details live in [ASGI, RSGI 
 [^server-platform-py]: `src/py/vertebra/server/platform.py::ZPagesRegistry` — Diagnostic `/taskz` cross-shard call-graph timeout and fallback boundaries.
 [^rsgi-websocket-py]: `src/py/vertebra/server/_rsgi/_websocket.py::RsgiWebSocketProtocol` — RSGI 1.6 WebSocket protocol without subprotocol negotiation.
 [^http-zpages-rs]: `src/rs/vertebra-http/src/zpages.rs::ZPagesEndpoint` — Opt-in HTTP Z-Pages authorization, `2.0 s` diagnostic timeout, and SHM fan-out aggregation.
-[^server-worker-py]: `src/py/vertebra/server/worker.py::Worker` — WebSocket registry built before mount wrapping, root WebSocket targets, and the single-root discovery check.
+[^server-worker-py]: `src/py/vertebra/server/worker/runner.py::Worker` — WebSocket registry built before mount wrapping, root WebSocket targets, and the single-root discovery check.
 [^vertebra-mount-py]: `src/py/vertebra/server/_vertebra_mount.py::MountedAppRunner` — Buffered protocol children and fresh request state in mounted `Vertebra` apps.
 [^openapi-py]: `src/py/vertebra/framework/openapi.py::OpenAPISpecBuilder` — OpenAPI built from the app's own routes only.
-[^app-discovery-py]: `src/py/vertebra/framework/_app.py::Vertebra` — Discovery publication and worker fallback.
+[^app-discovery-py]: `src/py/vertebra/framework/app/core.py::Vertebra` — Discovery publication and worker fallback.
 [^discovery-publish-rs]: `src/rs/vertebra-py/src/discovery.rs::discovery_publish` — Shared-memory publication of inline and overflow documents.
 [^discovery-cache-rs]: `src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache` — Ingress discovery cache and conditional withdrawal.
 [^dispatch-mw-py]: `src/py/vertebra/server/_dispatch.py::_run_worker_middleware_request` — Streamed placeholder recognized by identity.
@@ -201,5 +201,5 @@ Current server architecture and streaming transport details live in [ASGI, RSGI 
 [^http3-rs]: `src/rs/vertebra-http/src/http3.rs` — HTTP/3 response trailers sent with `send_trailers`.
 [^plain-server-rs]: `src/rs/vertebra-http/src/server.rs` — Cleartext connections served as HTTP/1.1 unless h2c prior knowledge is enabled.
 [^server-guide]: `docs/usage/server-and-workers.md` — Trailer delivery by protocol and streamed compression.
-[^app-ingress-table-py]: `src/py/vertebra/framework/_app.py::Vertebra.ingress_route_table` — Flattened mounted `Vertebra` route table emission.
+[^app-ingress-table-py]: `src/py/vertebra/framework/app/core.py::Vertebra.ingress_route_table` — Flattened mounted `Vertebra` route table emission.
 [^server-main-rs]: `src/rs/vertebra-http/src/main.rs` — Ingress router registration of flattened routes and fallback mounts.

@@ -6,7 +6,7 @@ title: "Extract server/responses/{media,background,streaming}.py from server/_re
 description: "Create media, background, and streaming submodules under src/py/vertebra/server/responses/ preserving all ch01-ch05 response encoding, direct-submit, and streaming behavior."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: high
 verification_strategy: characterization
 depends_on: []
@@ -24,9 +24,9 @@ estimated_loc: 240
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: server-responses
     resource: "repo:src/py/vertebra/server/_responses.py::ResponseContentType"
@@ -80,3 +80,5 @@ uv run --no-sync pytest src/py/tests/unit/server/test_dispatch.py -q --tb=short
 
 - `media.py`, `background.py`, and `streaming.py` live under `src/py/vertebra/server/responses/` with acyclic imports, sorted `__all__` tuples, and zero inline `#` comments.
 - All post-`ch05` media encoding, background execution, and streaming behaviors are preserved.
+
+Keep the response module graph acyclic. Media owns shared response predicates and encoders. Background owns callbacks and the error stub. Streaming handles frames. Coercion coordinates background submission and stream dispatch.

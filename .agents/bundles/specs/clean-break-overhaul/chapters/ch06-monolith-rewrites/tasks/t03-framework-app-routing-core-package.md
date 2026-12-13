@@ -6,7 +6,7 @@ title: "Extract framework/app/{routing,core,__init__}.py from framework/_app.py"
 description: "Create framework/app/routing.py, framework/app/core.py defining State, HandlerInfo, MountAncestor, FlattenedMountRoute, and Vertebra with explicit __slots__, and framework/app/__init__.py."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -25,9 +25,9 @@ estimated_loc: 255
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: framework-app
     resource: "repo:src/py/vertebra/framework/_app.py::Vertebra"
@@ -84,3 +84,5 @@ uv run --no-sync pyright src/py/vertebra/framework/app/
 - `src/py/vertebra/framework/app/` contains `__init__.py`, `core.py`, `routing.py`, `plugins.py`, `discovery.py`, and `offload.py`, each cleanly scoped and passing `ruff`, `mypy`, and `pyright`.
 - `FlattenedMountRoute` and `MountAncestor` are exported from `vertebra.framework.app` for `server/_handler_spec.py` and `server/worker.py`.
 - `Vertebra` retains explicit `__slots__` and every public method and property contract with zero inline `#` comments.
+
+Expose the route builder via the public route method. Single-verb decorators pass http_method directly. A2A uses the same public registration method.

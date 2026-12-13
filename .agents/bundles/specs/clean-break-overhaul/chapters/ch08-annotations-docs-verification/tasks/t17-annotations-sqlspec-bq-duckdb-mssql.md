@@ -6,7 +6,7 @@ title: "Remove future annotations in sqlspec/adapters/bigquery, duckdb, and mssq
 description: "Remove from __future__ import annotations across src/py/vertebra/extensions/sqlspec/adapters/{bigquery,duckdb,mssql} (#355), quoting only genuine forward and TYPE_CHECKING-only names."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: static_validation
 depends_on: []
@@ -24,8 +24,8 @@ estimated_loc: 120
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch08
+claimed_at: 2026-12-13T15:33:56Z
 commit: null
 sources:
   - id: sqlspec-bq

@@ -39,8 +39,8 @@ sources:
     resource: repo:src/py/vertebra/framework/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/__init__.py)"
   - id: src-framework-app-py
-    resource: repo:src/py/vertebra/framework/_app.py
-    title: "Python implementation module (src/py/vertebra/framework/_app.py)"
+    resource: repo:src/py/vertebra/framework/app/core.py
+    title: "Python implementation module (src/py/vertebra/framework/app/core.py)"
   - id: src-framework-router-py
     resource: repo:src/py/vertebra/framework/_router.py
     title: "Python implementation module (src/py/vertebra/framework/_router.py)"
@@ -111,7 +111,7 @@ Classes order members strictly as: class attributes / `__slots__` $\to$ `__init_
   - **Inheritance Rules**: At runtime, `msgspec`'s `__struct_config__` automatically propagates `frozen`, `gc`, `rename`, `omit_defaults`, `repr_omit_defaults`, `forbid_unknown_fields`, `cache_hash`, `array_like`, and `tag_field` to subclasses, but **`kw_only=True` applies only to fields declared in that specific class body**. Under `mypy --strict` (PEP 681 `dataclass_transform`), subclasses of a frozen base must still repeat `frozen=True` in their class header (`class AgentSkill(FrozenCamelizedStruct, frozen=True, kw_only=True):`), and frozen structs cannot inherit from a non-frozen base.
 - **Option Selection Matrix**:
   - `frozen=True`: Default for all configs, specs, DTOs, and wire frames. If `__post_init__` computes a derived attribute (e.g., [`Provider`](../../../../../src/py/vertebra/framework/di/__init__.py)), use `msgspec.structs.force_setattr(self, name, value)`.
-  - `cache_hash=True`: Enable on `frozen=True` value objects whose fields are strictly hashable (no `dict`, `list`, or `set` fields) and that are used as cache keys, route/parameter specs, or URI descriptors ([`BuildTarget`](../../../../../src/py/vertebra/build/packaging/targets.py), [`StatementPlan`](../../../../../src/py/vertebra/extensions/broker/_config.py), [`ParamSpec`](../../../../../src/py/vertebra/framework/_router.py)[^src-framework-router-py], [`HandlerInfo`](../../../../../src/py/vertebra/framework/_app.py)[^src-framework-app-py], [`TraceContext`](../../../../../src/py/vertebra/telemetry/otel.py), [`GenAiUsage`](../../../../../src/py/vertebra/telemetry/otel.py)).
+  - `cache_hash=True`: Enable on `frozen=True` value objects whose fields are strictly hashable (no `dict`, `list`, or `set` fields) and that are used as cache keys, route/parameter specs, or URI descriptors ([`BuildTarget`](../../../../../src/py/vertebra/build/packaging/targets.py), [`StatementPlan`](../../../../../src/py/vertebra/extensions/broker/_config.py), [`ParamSpec`](../../../../../src/py/vertebra/framework/_router.py)[^src-framework-router-py], [`HandlerInfo`](../../../../../src/py/vertebra/framework/app/core.py)[^src-framework-app-py], [`TraceContext`](../../../../../src/py/vertebra/telemetry/otel.py), [`GenAiUsage`](../../../../../src/py/vertebra/telemetry/otel.py)).
   - `array_like=True`: Serializes the struct in JSON and MessagePack as a **positional array (`[f1, f2, ...]`)** rather than a keyed object (`{"f1": ...}`). It does not alter Python's in-memory C-struct layout. Use `array_like=True` **strictly** on internal binary/MessagePack/IPC ring-buffer frames where both producer and consumer share the exact `Struct` definition ([`ChannelMessage`](../../../../../src/py/vertebra/extensions/broker/_config.py), [`StateDeltaFrame`](../../../../../src/py/vertebra/framework/live.py), [`TaskEnvelope`](../../../../../src/py/vertebra/framework/queues/base.py), [`DeadLetterEntry`](../../../../../src/py/vertebra/framework/queues/base.py)). Never set `array_like=True` on structs serialized to HTTP/REST/SSE/OpenAPI JSON ([`GenAiUsage`](../../../../../src/py/vertebra/telemetry/otel.py), [`AgentStreamFrame`](../../../../../src/py/vertebra/agent/runtime.py), [`EmailReceipt`](../../../../../src/py/vertebra/framework/email/base.py)).
   - `forbid_unknown_fields=True`: Enable on strict inbound request/command envelopes ([`ChatRequest`](../../../../../src/py/vertebra/agent/controller.py), [`ConfirmationDecisionRequest`](../../../../../src/py/vertebra/agent/controller.py), [`JSONRPCRequest`](../../../../../src/py/vertebra/agent/core/jsonrpc.py)).
 - **`__slots__` on Stateful Classes**: Stateful service and runtime classes (`App`, `Router`, `SyncInertiaMiddleware`, `AsyncInertiaMiddleware`, `JSONSerializer`) declare explicit `__slots__` to eliminate per-instance `__dict__` allocation.
@@ -121,7 +121,7 @@ Provenance sources: [^src-typing-py-2].
 
 [^src-init-py]: `src/py/vertebra/__init__.py` — Python implementation module (src/py/vertebra/__init__.py).
 [^src-framework-init-py]: `src/py/vertebra/framework/__init__.py` — Python implementation module (src/py/vertebra/framework/__init__.py).
-[^src-framework-app-py]: `src/py/vertebra/framework/_app.py` — Python implementation module (src/py/vertebra/framework/_app.py).
+[^src-framework-app-py]: `src/py/vertebra/framework/app/core.py` — Python implementation module (src/py/vertebra/framework/app/core.py).
 [^src-framework-router-py]: `src/py/vertebra/framework/_router.py` — Python implementation module (src/py/vertebra/framework/_router.py).
 [^src-utils-module-loader-py]: `src/py/vertebra/utils/module_loader.py` — Python implementation module (src/py/vertebra/utils/module_loader.py).
 [^src-typing-py]: `src/py/vertebra/typing.py` — Python implementation module (src/py/vertebra/typing.py).

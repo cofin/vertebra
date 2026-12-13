@@ -5,7 +5,7 @@ chapter_id: ch08-annotations-docs-verification
 title: "Chapter 08: Future-Annotations Removal, Stability Checks, OKF Docs/ADRs & Release Verification"
 description: "Remove from __future__ import annotations across src/py/vertebra, src/py/tests, tools, and _valkey.pyi (#355), add .agents/bundles/specs/index.md link-integrity validation to make review-check, verify #352 and #353 test stability, author ADR-008 through ADR-011, curate OKF v0.3 knowledge, docs/changelog/index.md, and CHANGELOG.md, and run full release, free-threaded 3.14t/3.15t, and benchmark verification for one clean PR closing all 19 issues."
 status: stable
-state: planned
+state: active
 planning_status: complete
 depends_on_chapters:
   - ch06-monolith-rewrites
@@ -87,7 +87,7 @@ sources:
 
 <!-- truth: start -->
 - Chapter 08 delivers root requirement `R-14`, closing `#352`, `#353`, and `#355` and completing final verification for the consolidated clean-break PR closing all 19 open issues (`#339` through `#356`, plus `#359`).
-- All 1,144 Python files carrying `from __future__ import annotations` across `src/py/vertebra/` (768 `.py` + `_valkey.pyi`), `src/py/tests/` (321 `.py`), and `tools/` (54 `.py`) drop the future import, quoting only genuine forward references and `TYPE_CHECKING`-only names while keeping optional dependencies lazy[^valkey-stub][^typing-facade][^pyproject].
+- All Python files carrying `from __future__ import annotations` across `src/py/vertebra/`, `src/py/tests/`, and `tools/` drop the future import, quoting only genuine forward references and `TYPE_CHECKING`-only names while keeping optional dependencies lazy[^valkey-stub][^typing-facade][^pyproject].
 - `ReviewSetupValidator._check_bundles` in `tools/scripts/review_setup/validator.py` extracts a shared `_check_relative_links` helper and validates relative `.md` links across `.agents/bundles/specs/index.md` and every bundle `index.md` file under `make review-check`[^review-validator][^review-tests][^specs-index].
 - Four new Architectural Decision Records (`adr-008-wire-protocol-v2.md`, `adr-009-flattened-native-routing.md`, `adr-010-direct-db-to-http-data-plane.md`, `adr-011-route-scoped-sqlspec-plugin.md`) are authored and linked from `decisions/index.md`, `knowledge/index.md`, and `.agents/bundles/index.md`[^decisions-index][^knowledge-index][^bundles-index].
 - All affected OKF v0.3 product and knowledge chapters (29 primary chapters across `t33`–`t41`, remaining moved-source chapters in `t43`, `workflow.md` in `t42`, and `benchmarks-and-free-threaded.md` in `t44`) plus `checklist.md`, `false-positive-suppressions.md`, and `areas.toml` are curated from shipped `ch01`–`ch07` code with `verified[0].at >= generated.at`, passing `make review-check` and `bb validate --okf --strict --workspace . --json`[^workflow-doc][^review-checklist].
@@ -101,7 +101,7 @@ Chapter 08 is the final convergence and release-verification chapter of `clean-b
 
 Primary-source inspection of the repository at `ac9f8e6` established five concrete baselines that anchor this chapter:
 
-1. **Future-annotations inventory (`#355`)**: Exactly 1,144 tracked files import `from __future__ import annotations`: 768 `.py` modules and 1 stub (`src/py/vertebra/_valkey.pyi`) under `src/py/vertebra/`, 321 `.py` files under `src/py/tests/` (305 unit, 16 integration), and 54 `.py` files under `tools/` (47 in `tools/benchmarks/`, 7 in `tools/scripts/`, 0 in `tools/scripts/review_setup/`, `tools/docs/`, `tools/pgo/`, or `docs/examples/`)[^valkey-stub][^typing-facade]. Ruff (`UP037`, `TC006`, `F821`, `PLC0415`), Mypy (`strict = true`), bare Pyright (`src/py/vertebra`, `tools`), and 17-extension `mypy.stubtest` are all enforced by `make lint-all`[^pyproject][^makefile].
+1. **Future-annotations inventory (`#355`)**: The remaining tracked files import `from __future__ import annotations`: 768 `.py` modules and 1 stub (`src/py/vertebra/_valkey.pyi`) under `src/py/vertebra/`, 321 `.py` files under `src/py/tests/` (305 unit, 16 integration), and 54 `.py` files under `tools/` (47 in `tools/benchmarks/`, 7 in `tools/scripts/`, 0 in `tools/scripts/review_setup/`, `tools/docs/`, `tools/pgo/`, or `docs/examples/`)[^valkey-stub][^typing-facade]. Ruff (`UP037`, `TC006`, `F821`, `PLC0415`), Mypy (`strict = true`), bare Pyright (`src/py/vertebra`, `tools`), and 17-extension `mypy.stubtest` are all enforced by `make lint-all`[^pyproject][^makefile].
 2. **Missing `specs/index.md` link validation**: `ReviewSetupValidator._check_bundles` skips every reserved filename (`index.md`, `log.md`) when walking `.agents/bundles/specs/` and only validates relative `.md` links inside non-reserved `knowledge/` and `product/` files[^review-validator]. Deleting or archiving a specification leaves dangling links in `.agents/bundles/specs/index.md` undetected by `make review-check`[^specs-index][^review-tests].
 3. **Accumulated OKF knowledge and ADR handoffs**: Chapters `ch01` through `ch07` deferred all OKF v0.3 knowledge updates and public changelog edits to `ch08`. Upstream chapters deleted `server/_route_matcher.py`, unused slab `BatchWriter`, and duplicated SQL queue and KV store files, and rewrote `server/_mount_pipeline.py` onto native Rust mount hooks (`WsgiMountCapture`, `RsgiMountProtocol`, `AsgiStreamChannel`) while keeping it on disk as a thin orchestrator. They also split 15 Python monoliths and 10 Rust monoliths into packages, so existing `sources[].resource` URIs, relative links, `areas.toml` shard globs, and `false-positive-suppressions.md` `Scope` entries must update in lockstep before repo-wide `make review-check` runs in `ch08:t43`.
 4. **Test stability (`#352`, `#353`) and free-threaded `3.14t`/`3.15t` readiness**: PR stack `#338` (`#357` and `#358`) added extensive mounted-app, WebSocket, discovery, and content-type test suites. All 17 PyO3 extensions declare `#[pymodule(gil_used = false)]` verified by `src/py/tests/unit/test_freethreaded_gil.py` and `make bench-ft`[^ft-tests][^makefile].
@@ -246,36 +246,36 @@ Tasks are partitioned into seven dependency steps so every parallel worker edits
 
 ### Task Checklist
 
-- [ ] ch08:t01 — Remove future annotations in `_typing.py`, `typing.py`, and `_valkey.pyi` (tasks/t01-annotations-root-typing-and-valkey-stub.md)
-- [ ] ch08:t02 — Remove future annotations in `vertebra/server`, `supervisor`, and `testing` (tasks/t02-annotations-server-supervisor-testing.md)
-- [ ] ch08:t03 — Remove future annotations in `vertebra/cache`, `storage`, and `utils` (tasks/t03-annotations-cache-storage-utils.md)
-- [ ] ch08:t04 — Remove future annotations in `vertebra/build`, `cli`, and `embeddings` (tasks/t04-annotations-build-cli-embeddings.md)
-- [ ] ch08:t05 — Remove future annotations in `framework/auth`, `security`, and `email` (tasks/t05-annotations-framework-auth-security-email.md)
-- [ ] ch08:t06 — Remove future annotations in `framework/queues`, `di`, and `params` (tasks/t06-annotations-framework-queues-di-params.md)
-- [ ] ch08:t07 — Remove remaining future annotations across `vertebra/framework` (tasks/t07-annotations-framework-root.md)
-- [ ] ch08:t08 — Remove future annotations in `agent/mcp/_core` and `agent/mcp/transports` (tasks/t08-annotations-agent-mcp-core-transports.md)
-- [ ] ch08:t09 — Remove remaining future annotations across `vertebra/agent/mcp` (tasks/t09-annotations-agent-mcp-root.md)
-- [ ] ch08:t10 — Remove future annotations across non-MCP `vertebra/agent` and `telemetry` (tasks/t10-annotations-agent-and-telemetry.md)
-- [ ] ch08:t11 — Remove future annotations in `db/adapters/postgres` and `sqlite` (tasks/t11-annotations-db-postgres-sqlite.md)
-- [ ] ch08:t12 — Remove future annotations in `db/adapters/oracle`, `spanner`, and `bigquery` (tasks/t12-annotations-db-oracle-spanner-bigquery.md)
-- [ ] ch08:t13 — Remove future annotations in `db/adapters/mongodb`, `redis`, and `valkey` (tasks/t13-annotations-db-mongodb-redis-valkey.md)
-- [ ] ch08:t14 — Remove future annotations in `db/adapters/db2`, `mssql`, and `mysql` (tasks/t14-annotations-db-db2-mssql-mysql.md)
-- [ ] ch08:t15 — Remove future annotations in `db/adapters/databricks`, `duckdb`, and `sybase` (tasks/t15-annotations-db-databricks-duckdb-sybase.md)
-- [ ] ch08:t16 — Remove remaining future annotations across `vertebra/db` core and `datafusion` (tasks/t16-annotations-db-core.md)
-- [ ] ch08:t17 — Remove future annotations in `sqlspec/adapters/bigquery`, `duckdb`, and `mssql` (tasks/t17-annotations-sqlspec-bq-duckdb-mssql.md)
-- [ ] ch08:t18 — Remove future annotations in `sqlspec/adapters/mysql`, `oracle`, and `postgres` (tasks/t18-annotations-sqlspec-mysql-oracle-pg.md)
-- [ ] ch08:t19 — Remove future annotations in `sqlspec/adapters/spanner`, `sqlite`, and `_adk` (tasks/t19-annotations-sqlspec-spanner-sqlite-adk.md)
-- [ ] ch08:t20 — Remove remaining future annotations across `vertebra/extensions/sqlspec` (tasks/t20-annotations-sqlspec-core.md)
-- [ ] ch08:t21 — Remove future annotations in `vertebra/extensions/litestar` (tasks/t21-annotations-ext-litestar.md)
-- [ ] ch08:t22 — Remove future annotations in `extensions/django`, `_web`, and `starlette` (tasks/t22-annotations-ext-django-web-starlette.md)
-- [ ] ch08:t23 — Remove future annotations in `extensions/fastapi`, `flask`, and `grpc` (tasks/t23-annotations-ext-fastapi-flask-grpc.md)
-- [ ] ch08:t24 — Remove future annotations in `extensions/alchemy` and `apex` (tasks/t24-annotations-ext-alchemy-apex.md)
-- [ ] ch08:t25 — Remove future annotations in `extensions/sqlalchemy`, `broker`, and `_storage_common.py` (tasks/t25-annotations-ext-sqlalchemy-broker.md)
-- [ ] ch08:t26 — Add `.agents/bundles/specs/index.md` link-integrity check to `ReviewSetupValidator` (tasks/t26-review-setup-specs-index-links.md)
-- [ ] ch08:t27 — Remove future annotations in `tools/benchmarks` and `tools/scripts` (tasks/t27-annotations-tools.md)
-- [ ] ch08:t28 — Remove future annotations in `src/py/tests/unit/db/adapters` (tasks/t28-annotations-tests-db-adapters.md)
-- [ ] ch08:t29 — Remove future annotations in `src/py/tests/unit/extensions` and `framework` (tasks/t29-annotations-tests-ext-framework.md)
-- [ ] ch08:t30 — Remove remaining test future annotations and verify repo-wide `#355` checks (tasks/t30-annotations-tests-remaining-and-verify.md)
+- [~] ch08:t01 — Remove future annotations in `_typing.py`, `typing.py`, and `_valkey.pyi` (tasks/t01-annotations-root-typing-and-valkey-stub.md)
+- [~] ch08:t02 — Remove future annotations in `vertebra/server`, `supervisor`, and `testing` (tasks/t02-annotations-server-supervisor-testing.md)
+- [~] ch08:t03 — Remove future annotations in `vertebra/cache`, `storage`, and `utils` (tasks/t03-annotations-cache-storage-utils.md)
+- [~] ch08:t04 — Remove future annotations in `vertebra/build`, `cli`, and `embeddings` (tasks/t04-annotations-build-cli-embeddings.md)
+- [~] ch08:t05 — Remove future annotations in `framework/auth`, `security`, and `email` (tasks/t05-annotations-framework-auth-security-email.md)
+- [~] ch08:t06 — Remove future annotations in `framework/queues`, `di`, and `params` (tasks/t06-annotations-framework-queues-di-params.md)
+- [~] ch08:t07 — Remove remaining future annotations across `vertebra/framework` (tasks/t07-annotations-framework-root.md)
+- [~] ch08:t08 — Remove future annotations in `agent/mcp/_core` and `agent/mcp/transports` (tasks/t08-annotations-agent-mcp-core-transports.md)
+- [~] ch08:t09 — Remove remaining future annotations across `vertebra/agent/mcp` (tasks/t09-annotations-agent-mcp-root.md)
+- [~] ch08:t10 — Remove future annotations across non-MCP `vertebra/agent` and `telemetry` (tasks/t10-annotations-agent-and-telemetry.md)
+- [~] ch08:t11 — Remove future annotations in `db/adapters/postgres` and `sqlite` (tasks/t11-annotations-db-postgres-sqlite.md)
+- [~] ch08:t12 — Remove future annotations in `db/adapters/oracle`, `spanner`, and `bigquery` (tasks/t12-annotations-db-oracle-spanner-bigquery.md)
+- [~] ch08:t13 — Remove future annotations in `db/adapters/mongodb`, `redis`, and `valkey` (tasks/t13-annotations-db-mongodb-redis-valkey.md)
+- [~] ch08:t14 — Remove future annotations in `db/adapters/db2`, `mssql`, and `mysql` (tasks/t14-annotations-db-db2-mssql-mysql.md)
+- [~] ch08:t15 — Remove future annotations in `db/adapters/databricks`, `duckdb`, and `sybase` (tasks/t15-annotations-db-databricks-duckdb-sybase.md)
+- [~] ch08:t16 — Remove remaining future annotations across `vertebra/db` core and `datafusion` (tasks/t16-annotations-db-core.md)
+- [~] ch08:t17 — Remove future annotations in `sqlspec/adapters/bigquery`, `duckdb`, and `mssql` (tasks/t17-annotations-sqlspec-bq-duckdb-mssql.md)
+- [~] ch08:t18 — Remove future annotations in `sqlspec/adapters/mysql`, `oracle`, and `postgres` (tasks/t18-annotations-sqlspec-mysql-oracle-pg.md)
+- [~] ch08:t19 — Remove future annotations in `sqlspec/adapters/spanner`, `sqlite`, and `_adk` (tasks/t19-annotations-sqlspec-spanner-sqlite-adk.md)
+- [~] ch08:t20 — Remove remaining future annotations across `vertebra/extensions/sqlspec` (tasks/t20-annotations-sqlspec-core.md)
+- [~] ch08:t21 — Remove future annotations in `vertebra/extensions/litestar` (tasks/t21-annotations-ext-litestar.md)
+- [~] ch08:t22 — Remove future annotations in `extensions/django`, `_web`, and `starlette` (tasks/t22-annotations-ext-django-web-starlette.md)
+- [~] ch08:t23 — Remove future annotations in `extensions/fastapi`, `flask`, and `grpc` (tasks/t23-annotations-ext-fastapi-flask-grpc.md)
+- [~] ch08:t24 — Remove future annotations in `extensions/alchemy` and `apex` (tasks/t24-annotations-ext-alchemy-apex.md)
+- [~] ch08:t25 — Remove future annotations in `extensions/sqlalchemy`, `broker`, and `_storage_common.py` (tasks/t25-annotations-ext-sqlalchemy-broker.md)
+- [~] ch08:t26 — Add `.agents/bundles/specs/index.md` link-integrity check to `ReviewSetupValidator` (tasks/t26-review-setup-specs-index-links.md)
+- [~] ch08:t27 — Remove future annotations in `tools/benchmarks` and `tools/scripts` (tasks/t27-annotations-tools.md)
+- [~] ch08:t28 — Remove future annotations in `src/py/tests/unit/db/adapters` (tasks/t28-annotations-tests-db-adapters.md)
+- [~] ch08:t29 — Remove future annotations in `src/py/tests/unit/extensions` and `framework` (tasks/t29-annotations-tests-ext-framework.md)
+- [~] ch08:t30 — Remove remaining test future annotations and verify repo-wide `#355` checks (tasks/t30-annotations-tests-remaining-and-verify.md)
 - [ ] ch08:t31 — Author ADR-008 (Wire Protocol v2) and ADR-009 (Flattened Native Routing) (tasks/t31-adr-008-wire-v2-and-adr-009-routing.md)
 - [ ] ch08:t32 — Author ADR-010 (Direct DB-to-HTTP Data Plane) and ADR-011 (Route-Scoped SQLSpecPlugin) (tasks/t32-adr-010-data-plane-and-adr-011-sqlspec-plugin.md)
 - [ ] ch08:t33 — Link ADR-008 through ADR-011 in all three bundle indexes, curate `product.md`, and update `false-positive-suppressions.md` (tasks/t33-link-adrs-in-bundle-indexes.md)
@@ -308,7 +308,4 @@ make bench-diff
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Chapter State**: `status: stable`, `state: planned`, `planning_status: complete`, `plan_revision: 2`, anchored to `ac9f8e6`.
-- **Completed Tasks**: `0 / 44`.
-- **Ready Tasks**: `ch08:t01`–`ch08:t06`, `ch08:t08`, `ch08:t10`–`ch08:t15`, `ch08:t17`–`ch08:t19`, `ch08:t21`–`ch08:t26` (all 22 Step 1 parallel roots, blocked on upstream `ch06-monolith-rewrites` and `ch07-frontend-hmr-and-ts-sdk`).
-- **Resolved Decisions**: Clean-break overhaul changelog entries append under existing `## 0.12.0` in both `docs/changelog/index.md` and `CHANGELOG.md` (matching `pyproject.toml` `current_version = "0.12.0"`).
+Discover files from the working tree. Validate annotations with strict Mypy, Pyright and Python 3.12 imports. Build free-threaded extensions in isolated source snapshots. The release gate runs on the feature branch. Delivery remains local.

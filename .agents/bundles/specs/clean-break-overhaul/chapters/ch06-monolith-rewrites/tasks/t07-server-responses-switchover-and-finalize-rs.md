@@ -6,7 +6,7 @@ title: "Switch all callers, pyproject.toml, and finalize.rs to server/responses,
 description: "Atomically migrate every vertebra.server._responses import across src/py, src/rs/vertebra-py/src/asgi/finalize.rs, and pyproject.toml BLE001 per-file-ignores to vertebra.server.responses, retarget test monkeypatches to defining submodules, delete _responses.py, and rebuild _vertebra."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -74,9 +74,9 @@ estimated_loc: 210
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: server-responses
     resource: "repo:src/py/vertebra/server/_responses.py::ResponseContentType"
@@ -116,7 +116,7 @@ Perform the atomic clean-break switchover from `vertebra.server._responses` to `
   - `src/py/tests/unit/server/test_dispatch.py:686,690` and `src/py/tests/unit/server/test_worker.py:475,492`: retarget `ThreadPoolExecutor` patches and mutable `_WORKER_EXECUTOR` inspections to `vertebra.server.responses.background`.
   - `src/py/tests/unit/server/test_asgi.py:1439`, `src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py:326`, and `src/py/tests/unit/server/test_worker_exceptions.py:288`: retarget `handle_exception_sync` patches to `vertebra.server.responses.coercion`.
   - `src/py/tests/unit/testing/test_background_response_and_direct_submit.py:272,295,728`: update `logger="vertebra.server._responses"` to `logger="vertebra.server.responses"`.
-  - `src/py/tests/unit/server/test_responses_fastpaths.py`: update imports and `_RETURN_KIND_CACHE` assertions to `vertebra.server.responses` / `vertebra.server.responses.coercion`.
+  - `src/py/tests/unit/server/test_responses_fastpaths.py`: update imports and `_cached_return_kind` assertions to `vertebra.server.responses` / `vertebra.server.responses.coercion`.
 - Delete `src/py/vertebra/server/_responses.py`.
 - Rebuild the native `_vertebra` extension via `make dev-ext EXT=core` before running `pytest` so Rust `finalize.rs` loads `vertebra.server.responses` at runtime.
 
@@ -146,3 +146,5 @@ uv run --no-sync pytest src/py/tests/unit/server/test_dispatch.py src/py/tests/u
 - Zero matches remain for `server\._responses|from vertebra\.server import.*\b_responses\b` across `src/py/`, `src/rs/vertebra-*`, and `pyproject.toml`.
 - `pyproject.toml` and `src/rs/vertebra-py/src/asgi/finalize.rs` reference `vertebra.server.responses`.
 - `make dev-ext EXT=core`, `cargo test -p vertebra-py finalize`, `ruff check`, and all retargeted response/dispatch/mount/worker tests pass.
+
+Patch submit_stream_frame on streaming, submit_batch_raw on coercion and ThreadPoolExecutor on background, including the embedded Rust test.

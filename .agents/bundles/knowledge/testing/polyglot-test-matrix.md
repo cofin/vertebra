@@ -120,7 +120,7 @@ sources:
     resource: repo:src/py/tests/unit/agent/mcp/test_skills.py
     title: MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite
   - id: src-agent-mcp-registry-py
-    resource: repo:src/py/vertebra/agent/mcp/registry.py
+    resource: repo:src/py/vertebra/agent/mcp/registry/core.py
     title: Unified ToolRegistry implementation
   - id: src-sqlalchemy-dialect-tests
     resource: repo:src/py/tests/unit/extensions/sqlalchemy/test_dialects.py
@@ -225,7 +225,7 @@ sources:
     resource: repo:src/py/tests/unit/db/adapters/postgres/test_notify.py
     title: PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests
   - id: src-testing-client-py
-    resource: repo:src/py/vertebra/testing/_client.py
+    resource: repo:src/py/vertebra/testing/_base.py
     title: In-process SyncTestClient and AsyncTestClient HTTP, mount, and WebSocket test harness
   - id: src-integration-server-conftest
     resource: repo:src/py/tests/integration/server/conftest.py
@@ -340,7 +340,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 
 ## 6. In-Process Test Clients (`vertebra.testing`)
 
-[`SyncTestClient` and `AsyncTestClient`](../../../../src/py/vertebra/testing/_client.py)[^src-testing-client-py] run full request lifecycles in process without binding a socket:
+[`SyncTestClient` and `AsyncTestClient`](../../../../src/py/vertebra/testing/_base.py)[^src-testing-client-py] run full request lifecycles in process without binding a socket:
 
 - **Mounted sub-app dispatch**: [`_mounts.py`](../../../../src/py/vertebra/testing/_mounts.py)[^src-testing-mounts-py] compiles declared mounts (`compile_test_mounts()`) and selects the matching target using longest segment-boundary prefix resolution (`resolve_test_mount()`). The client resolves routes and mounts through the same native PyO3 `Router` the worker uses, so both pick the same target. Mount dispatch supports nested `Vertebra` applications, ASGI and WSGI sub-apps, and lazy `"module:attr"` or `"module:factory()"` targets. `MountLifespanManager` starts compiled `Vertebra` and ASGI mount lifespans on client entry and shuts them down in reverse LIFO order on exit (unwinding already-started mounts on failure). Requests routed to mounted sub-apps keep client cookie jar persistence (`Cookie` and `Set-Cookie`) and outer middleware execution parity. With `proxy_headers_config`, HTTP requests pass through `ProxyHeadersMiddleware` and mounts receive the resolved scheme, `Host`, and client; `_apply_trusted_proxy_headers` gives every WebSocket handshake (native route, ASGI mount, or RSGI mount) the same view through `ProxyHeadersMiddleware.resolve`, matching what the server applies before an upgrade, including the stripping of an untrusted peer's proxy headers.
 - **WebSocket sessions (`websocket_connect`)**: [`_websocket.py`](../../../../src/py/vertebra/testing/_websocket.py)[^src-testing-websocket-py] backs `SyncTestClient.websocket_connect(...)` (`SyncWebSocketTestSession`) and `AsyncTestClient.websocket_connect(...)` (`AsyncWebSocketTestSession`) over recursively resolved mounted ASGI and RSGI WebSocket targets (`resolve_websocket_mount()`). HTTP upgrade denials and unmatched routes raise `WebSocketDenialError` (a `WebSocketDisconnect` subclass exposing `status_code`, `response`, `headers`, and `body`, while recording `Set-Cookie` headers in the client cookie jar). Pre-accept and post-accept server closures raise `WebSocketDisconnect` while preserving application and protocol close codes including `4401`, `4403`, and `1013`. The client calls a mounted ASGI callable with an ASGI 3.0 `websocket` scope and wraps a mounted RSGI app in the server's `RsgiWebSocketApp`[^src-server-rsgi-websocket-py], so RSGI apps get the same RSGI 1.6 `ws` scope and WebSocket protocol as under the server; native WebSocket routes match before mounts and run through `WebSocketRouteApp`, and the Rust ingress bridges are not involved. Tests cover `LiveStatePlugin`[^src-live-state-plugin] registration, a `LiveStatePlugin` app nested under a parent `Vertebra` mount (ticket and socket under the accumulated root; a reused ticket and a ticket issued by the same mount instance at another root both denied with `401`), native-route precedence (a native `GET` route under an ASGI or RSGI mount prefix serves HTTP while the mount receives the WebSocket with the stripped path), and RSGI mounts at a prefix, nested under a `Vertebra` mount, at the root, and shadowing a shorter ASGI mount (scope fields, text and binary echo, close code `4001`, `close(401)` before accept denied with `401`, and an unaccepted socket denied with `403`). The worker bridge test drives the same RSGI app through `AsgiWebSocketRegistry`, a registry test pins `blocked_prefixes` (a WSGI prefix shadowing a shorter ASGI mount answers `404` on segment boundaries), and a worker test builds the registry through `Worker._build_asgi_websocket_registry` from real mount runners to confirm RSGI and ASGI mounts accept the upgrade while a path under a WSGI mount gets `404`. A WebSocket URL gets `404` when no native WebSocket route matches and no ASGI or RSGI mount covers it, or when the longest matching mount is WSGI.
@@ -382,7 +382,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-tests-unit-agent-mcp-core-py]: `src/py/tests/unit/agent/mcp/core/test_lifecycle.py` — MCPCore lifecycle, HTTP, tools, streams, resources, subscriptions, tasks, and skills unit suites under `src/py/tests/unit/agent/mcp/core/`.
 [^src-tests-unit-agent-mcp-sessions-py]: `src/py/tests/unit/agent/mcp/test_sessions.py` — MCP session stores, protocol negotiation, routes, registry, and stdio unit suites under `src/py/tests/unit/agent/mcp/`.
 [^src-tests-unit-agent-mcp-skills-py]: `src/py/tests/unit/agent/mcp/test_skills.py` — MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite.
-[^src-agent-mcp-registry-py]: `src/py/vertebra/agent/mcp/registry.py` — Unified ToolRegistry implementation.
+[^src-agent-mcp-registry-py]: `src/py/vertebra/agent/mcp/registry/core.py` — Unified ToolRegistry implementation.
 [^src-sqlalchemy-dialect-tests]: `src/py/tests/unit/extensions/sqlalchemy/test_dialects.py` — SQLAlchemy 2.1 +vtb dialects, native cursors, and PEP 249 DBAPI tests.
 [^src-sqlspec-stack-tests]: `src/py/tests/unit/extensions/sqlspec/test_stacks.py` — SQLSpec StatementStack execution tests.
 [^src-broker-proxy-tests]: `src/py/tests/unit/extensions/sqlalchemy/test_pool.py` — SyncBrokerPool and AsyncBrokerPool isolation tests.
@@ -417,7 +417,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-ext-import-boundary-tests]: `src/py/tests/unit/extensions/test_import_boundaries.py` — Extension AST import-boundary and SQLSpec public-seam gate tests.
 [^src-core-import-boundary-tests]: `src/py/tests/unit/test_import_boundaries.py` — Permanent core architectural import-boundary gates.
 [^src-postgres-notify-tests]: `src/py/tests/unit/db/adapters/postgres/test_notify.py` — PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests.
-[^src-testing-client-py]: `src/py/vertebra/testing/_client.py` — In-process `SyncTestClient` and `AsyncTestClient` HTTP, mount, and WebSocket test harness.
+[^src-testing-client-py]: `src/py/vertebra/testing/_base.py` — In-process `SyncTestClient` and `AsyncTestClient` HTTP, mount, and WebSocket test harness.
 [^src-integration-server-conftest]: `src/py/tests/integration/server/conftest.py` — Shared `vtb run` launch and raw HTTP helpers for server integration tests.
 [^src-testing-mounts-py]: `src/py/vertebra/testing/_mounts.py` — In-process mounted sub-app compilation, longest-prefix resolution, and LIFO lifespan manager.
 [^src-server-rsgi-websocket-py]: `src/py/vertebra/server/_rsgi/_websocket.py` — RSGI 1.6 WebSocket protocol served through the ASGI WebSocket session (src/py/vertebra/server/_rsgi/_websocket.py).

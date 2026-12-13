@@ -33,8 +33,8 @@ sources:
     resource: repo:src/rs/vertebra-http/src/body.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/body.rs)"
   - id: src-vertebra-http-src-response-rs
-    resource: repo:src/rs/vertebra-http/src/response.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/response.rs)"
+    resource: repo:src/rs/vertebra-http/src/response/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/response/mod.rs)"
   - id: src-vertebra-http-src-batcher-rs
     resource: repo:src/rs/vertebra-http/src/batcher.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/batcher.rs)"
@@ -85,7 +85,7 @@ sources:
 - `ResponseReaderRegistry` isolates slow response streams via per-stream `StreamPumpTable` queues (`DEFAULT_STREAM_QUEUE_DEPTH = 64`) and joins worker reader tasks before `RingPair::reclaim()`.
 <!-- truth: end -->
 
-After [`server.rs`](../../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] reads an HTTP request over a lazy `IdleTimeoutStream` (tracking socket `activity` and only polling or resetting its Tokio `Sleep` deadline when `poll_read` returns `Poll::Pending` after the prior deadline expires), [`response::handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs] admits and routes the request (see [HTTP Ingress](ingress-and-routing.md)), enqueues a `PendingRequest` on the connection's pinned `RequestBatcher` shard, and awaits its `oneshot` reply. Batchers drain ready requests without lingering timers and hand each batch to [`Dispatcher`](../../../../../src/rs/vertebra-http/src/dispatcher/mod.rs)[^src-vertebra-http-src-dispatcher-mod-rs].
+After [`server.rs`](../../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] reads an HTTP request over a lazy `IdleTimeoutStream` (tracking socket `activity` and only polling or resetting its Tokio `Sleep` deadline when `poll_read` returns `Poll::Pending` after the prior deadline expires), [`response::handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response/mod.rs)[^src-vertebra-http-src-response-rs] admits and routes the request (see [HTTP Ingress](ingress-and-routing.md)), enqueues a `PendingRequest` on the connection's pinned `RequestBatcher` shard, and awaits its `oneshot` reply. Batchers drain ready requests without lingering timers and hand each batch to [`Dispatcher`](../../../../../src/rs/vertebra-http/src/dispatcher/mod.rs)[^src-vertebra-http-src-dispatcher-mod-rs].
 
 ```mermaid
 flowchart LR
@@ -143,7 +143,7 @@ flowchart LR
 Provenance sources: [^src-vertebra-http-src-backpressure-rs], [^src-vertebra-http-src-dispatcher-types-rs], [^src-vertebra-http-src-main-rs].
 
 [^src-vertebra-http-src-body-rs]: `src/rs/vertebra-http/src/body.rs` — Rust implementation module (src/rs/vertebra-http/src/body.rs).
-[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response.rs` — Rust implementation module (src/rs/vertebra-http/src/response.rs).
+[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/response/mod.rs).
 [^src-vertebra-http-src-batcher-rs]: `src/rs/vertebra-http/src/batcher.rs` — Rust implementation module (src/rs/vertebra-http/src/batcher.rs).
 [^src-vertebra-http-src-backpressure-rs]: `src/rs/vertebra-http/src/backpressure.rs` — Rust implementation module (src/rs/vertebra-http/src/backpressure.rs).
 [^src-vertebra-http-src-dispatcher-mod-rs]: `src/rs/vertebra-http/src/dispatcher/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/mod.rs).

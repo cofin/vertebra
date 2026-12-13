@@ -6,7 +6,7 @@ title: "Switch all Python, Rust main.rs, docs, stub, tool, and test callers to f
 description: "Atomically migrate every vertebra.framework._app import, ensure_module string, mkdocstrings directive, and test reference across src/py, src/rs/vertebra-http/src/main.rs, docs/reference, and tools/benchmarks to vertebra.framework.app and delete framework/_app.py."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -162,9 +162,9 @@ estimated_loc: 210
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: framework-app
     resource: "repo:src/py/vertebra/framework/_app.py::Vertebra"

@@ -30,11 +30,11 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-core-src-bridge-rs
-    resource: repo:src/rs/vertebra-core/src/bridge.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/bridge.rs)"
+    resource: repo:src/rs/vertebra-core/src/bridge/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs)"
   - id: src-vertebra-core-src-channel-rs
-    resource: repo:src/rs/vertebra-core/src/channel.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/channel.rs)"
+    resource: repo:src/rs/vertebra-core/src/channel/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs)"
   - id: src-vertebra-core-src-ipc-rs
     resource: repo:src/rs/vertebra-core/src/ipc.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/ipc.rs)"
@@ -88,8 +88,8 @@ sources:
 
 ## 1. `BatchBridge` Deadlock Prevention, `SlotView` Borrow Flag & Dekker `SeqCst` Barriers
 
-- **Never Block Tokio Worker Threads on Bounded `BatchBridge` Channels**: In [`bridge.rs`](../../../../src/rs/vertebra-core/src/bridge.rs)[^src-vertebra-core-src-bridge-rs], `batch_tx` and fallback `resp_tx` must remain **unbounded** (`crossbeam_channel::unbounded` / `tokio::sync::mpsc::unbounded_channel`), with unary completions delivered inline through `BatchResponseSink` / `ResponseSink` and concurrency bounded at ingress by [`BackpressureController`](../../../../src/rs/vertebra-http/src/backpressure.rs)[^src-vertebra-http-src-backpressure-rs]. Bounding `batch_tx` and `resp_tx` causes an ABBA deadlock whenever Tokio worker threads block in `batch_tx.send` while Python blocks in `resp_tx.blocking_send`.
-- **Single Active `SlotView` Borrow & Fast-Empty Check**: [`SpscRing::try_recv_view()`](../../../../src/rs/vertebra-core/src/channel.rs)[^src-vertebra-core-src-channel-rs] borrows the SHM slot in place (`slot_borrowed` flag; `try_recv_view` checks `read_head == write_head` *before* the `slot_borrowed` CAS so empty tier polls never dirty cache lines). Never hold a `SlotView` or `MpmcSlotView` across `await` points or long Python calls.
+- **Never Block Tokio Worker Threads on Bounded `BatchBridge` Channels**: In [`bridge.rs`](../../../../src/rs/vertebra-core/src/bridge/mod.rs)[^src-vertebra-core-src-bridge-rs], `batch_tx` and fallback `resp_tx` must remain **unbounded** (`crossbeam_channel::unbounded` / `tokio::sync::mpsc::unbounded_channel`), with unary completions delivered inline through `BatchResponseSink` / `ResponseSink` and concurrency bounded at ingress by [`BackpressureController`](../../../../src/rs/vertebra-http/src/backpressure.rs)[^src-vertebra-http-src-backpressure-rs]. Bounding `batch_tx` and `resp_tx` causes an ABBA deadlock whenever Tokio worker threads block in `batch_tx.send` while Python blocks in `resp_tx.blocking_send`.
+- **Single Active `SlotView` Borrow & Fast-Empty Check**: [`SpscRing::try_recv_view()`](../../../../src/rs/vertebra-core/src/channel/mod.rs)[^src-vertebra-core-src-channel-rs] borrows the SHM slot in place (`slot_borrowed` flag; `try_recv_view` checks `read_head == write_head` *before* the `slot_borrowed` CAS so empty tier polls never dirty cache lines). Never hold a `SlotView` or `MpmcSlotView` across `await` points or long Python calls.
 - **Store-Load `SeqCst` Barriers (`send_waiters`, `consumer_sleeping`, `active_flags`, `BackpressureController`)**:
   - In `SlotView::release()`, `wait_read_ptr().fetch_add(1, Ordering::SeqCst)` must execute unconditionally before `send_waiters().load(Ordering::SeqCst)`.
   - In [`TieredRingSet`](../../../../src/rs/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs], the producer must call `mark_tier_active(bit)` *before* publishing `write_head` in `try_send_with` and test-and-clear `TieredRingSet::should_notify_and_clear()` (`ShmHeader::consumer_sleeping`) with `SeqCst` *after* `write_head` is visible; otherwise a waking consumer can miss a medium/large/xlarge response when `has_non_small_data()` reads `0`.
@@ -99,7 +99,7 @@ sources:
 
 ## 2. `MpmcRing::has_capacity()` Sequence Check & Padded Sequence Array (`channel.rs`)
 
-- Never use SPSC capacity arithmetic (`write_head - read_head < capacity`) on [`MpmcRing`](../../../../src/rs/vertebra-core/src/channel.rs). In Vyukov's bounded MPMC queue, a slot at `tail = write_head` is available for writing if and only if `(slot.sequence.load(Acquire) as i64) - (tail as i64) >= 0`, and each sequence slot is `CacheLine<AtomicU64>`-padded to eliminate false sharing.
+- Never use SPSC capacity arithmetic (`write_head - read_head < capacity`) on [`MpmcRing`](../../../../src/rs/vertebra-core/src/channel/mod.rs). In Vyukov's bounded MPMC queue, a slot at `tail = write_head` is available for writing if and only if `(slot.sequence.load(Acquire) as i64) - (tail as i64) >= 0`, and each sequence slot is `CacheLine<AtomicU64>`-padded to eliminate false sharing.
 
 ## 3. macOS XNU `shm_open`, `pipe` FDs, `__ulock_wait`, Cache Lines & gVisor `SO_REUSEPORT`
 
@@ -122,8 +122,8 @@ sources:
 
 Provenance sources: [^src-vertebra-http-src-dispatcher-shm-rs].
 
-[^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge.rs).
-[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel.rs` — Rust implementation module (src/rs/vertebra-core/src/channel.rs).
+[^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs).
+[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs).
 [^src-vertebra-core-src-ipc-rs]: `src/rs/vertebra-core/src/ipc.rs` — Rust implementation module (src/rs/vertebra-core/src/ipc.rs).
 [^src-vertebra-core-src-shm-rs]: `src/rs/vertebra-core/src/shm.rs` — Rust implementation module (src/rs/vertebra-core/src/shm.rs).
 [^src-vertebra-core-src-notify-rs]: `src/rs/vertebra-core/src/notify.rs` — Rust implementation module (src/rs/vertebra-core/src/notify.rs).

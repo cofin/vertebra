@@ -6,7 +6,7 @@ title: "Convert agent/mcp/oauth_proxy.py into oauth_proxy/{__init__,models,proxy
 description: "Convert agent/mcp/oauth_proxy.py into a same-name package by extracting PKCE, config/record models, and URL/SSRF/ASGI helpers into models.py, normalizing __all__ to a sorted tuple, and retargeting test_oauth_proxy.py ensure_module monkeypatch to oauth_proxy.models."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -26,9 +26,9 @@ estimated_loc: 245
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: mcp-oauth-proxy
     resource: "repo:src/py/vertebra/agent/mcp/oauth_proxy.py::OAuthProxy"

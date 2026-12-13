@@ -6,7 +6,7 @@ title: "Add .agents/bundles/specs/index.md link-integrity check to ReviewSetupVa
 description: "Extract _check_relative_links in tools/scripts/review_setup/validator.py::ReviewSetupValidator._check_bundles to validate relative .md links across .agents/bundles/specs/index.md, specs/*/chapters/index.md, and all bundle index.md files under make review-check, with unit tests in test_review_setup.py."
 worksheet_format: full
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -23,8 +23,8 @@ estimated_loc: 85
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch08
+claimed_at: 2026-12-13T15:33:56Z
 commit: null
 sources:
   - id: review-validator

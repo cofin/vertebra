@@ -6,7 +6,7 @@ title: "Convert extensions/sqlspec/proxy.py into proxy/{__init__,base,streaming,
 description: "Convert extensions/sqlspec/proxy.py into a same-name package separating base mixin, chunk row sources, and sync proxy driver while preserving ch03 cached-statement and vectorcall optimizations."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -25,9 +25,9 @@ estimated_loc: 230
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 6886701d
 sources:
   - id: sqlspec-proxy
     resource: "repo:src/py/vertebra/extensions/sqlspec/proxy.py::ProxySyncDriver"
@@ -83,3 +83,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_proxy.py -q --
 - `extensions/sqlspec/proxy.py` is deleted and replaced by `extensions/sqlspec/proxy/{__init__,base,streaming,sync}.py`.
 - All `ch03` cached-statement and vectorcall optimizations remain intact.
 - All static checks and `test_proxy.py` pass.
+
+Retarget the private _raise_for_error import to proxy.base. Projection and validation helpers stay with the base.

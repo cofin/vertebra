@@ -40,8 +40,8 @@ verified:
     commit: 067fa901
 sources:
   - id: src-server-worker-py
-    resource: repo:src/py/vertebra/server/worker.py
-    title: "Python implementation module (src/py/vertebra/server/worker.py)"
+    resource: repo:src/py/vertebra/server/worker/runner.py
+    title: "Python implementation module (src/py/vertebra/server/worker/runner.py)"
   - id: src-server-mounts-py
     resource: repo:src/py/vertebra/server/_mounts.py
     title: "Lazy mount resolution and mount adapter/runner builders (src/py/vertebra/server/_mounts.py)"
@@ -88,8 +88,8 @@ sources:
     resource: repo:src/py/vertebra/server/_vertebra_mount.py::MountedAppRunner
     title: "Buffered protocol children of a mounted Vertebra app"
   - id: src-server-responses-py
-    resource: repo:src/py/vertebra/server/_responses.py
-    title: "Progressive stream frames and trailers on async body iterators (src/py/vertebra/server/_responses.py)"
+    resource: repo:src/py/vertebra/server/responses/coercion.py
+    title: "Progressive stream frames and trailers on async body iterators (src/py/vertebra/server/responses/coercion.py)"
   - id: src-server-dispatch-mw-py
     resource: repo:src/py/vertebra/server/_dispatch.py::_run_worker_middleware_request
     title: "Worker middleware request runner and streamed placeholder hand-off"
@@ -129,7 +129,7 @@ sources:
 - ASGI, RSGI, and WSGI children of a mounted `Vertebra` app answer buffered: ASGI through `run_single` (`pathsend` as `Response.from_file`), RSGI through `run_single` and `take_response`, and WSGI on the worker executor with a plain `500` for an exception [^src-server-vertebra-mount-py].
 <!-- truth: end -->
 
-Mounted applications (`App.mount(prefix, app_or_spec, protocol=..., lazy=True)` or `vtb run --mount`) run through protocol adapters built via [`_instantiate_mount_runners`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] for [`Worker`](../../../../../src/py/vertebra/server/worker.py)[^src-server-worker-py] after resolving lazy string specs via `resolve_mount_target` (`detect_interface` checks `__rsgi__`, then ASGI, then WSGI) on the loop selected by [`resolve_loop_backend`](../../../../../src/py/vertebra/server/_loops.py)[^src-server-loops-py]. Mounts resolve strictly in `O(1)` via `MOUNT_HANDLER_BASE | mount_idx` in [`partition_batch`](../../../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py] (see [PyO3 FFI & Batch Dispatch](pyo3-ffi-and-batch-dispatch.md) and [Framework Extensions](../../domains/extensions/litestar.md)).
+Mounted applications (`App.mount(prefix, app_or_spec, protocol=..., lazy=True)` or `vtb run --mount`) run through protocol adapters built via [`_instantiate_mount_runners`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] for [`Worker`](../../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py] after resolving lazy string specs via `resolve_mount_target` (`detect_interface` checks `__rsgi__`, then ASGI, then WSGI) on the loop selected by [`resolve_loop_backend`](../../../../../src/py/vertebra/server/_loops.py)[^src-server-loops-py]. Mounts resolve strictly in `O(1)` via `MOUNT_HANDLER_BASE | mount_idx` in [`partition_batch`](../../../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py] (see [PyO3 FFI & Batch Dispatch](pyo3-ffi-and-batch-dispatch.md) and [Framework Extensions](../../domains/extensions/litestar.md)).
 
 ## ASGI 3.0 (`asgi/`, `_asgi/_runner.py`)
 
@@ -172,13 +172,13 @@ Mounted applications (`App.mount(prefix, app_or_spec, protocol=..., lazy=True)` 
 - `WsgiMountCapture` runs the application on a worker thread. It can return a materialized body or a file response directly. A generator hands off the first chunk before the producer continues. Closing the consumer wakes a writer blocked on a full queue.
 - `RsgiMountProtocol` tracks the response and exposes disconnects. A later response replaces the earlier one. File operations raise in the app. Stream sends honor backpressure and report a closed peer with `ConnectionResetError`. An app that exits without a response produces a 500.
 - **Stream hand-off**: [`_run_worker_middleware_request`](../../../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-mw-py] streams only when middleware returns the placeholder object itself, then merges its headers; built-in CORS and compression set headers in place (`_merge_response_headers`) to keep streams streaming. Each endpoint passes a multi-chunk body to `_StreamHolder.hand_off`, which registers the stream with the worker middleware dispatcher and returns the placeholder; it returns `None` for a buffered request or outside that dispatcher, and the endpoint reads the stream whole with `_join`. An endpoint that ends before a stream exists cancels and awaits the app task, and `_StreamHolder.aclose_if_unconsumed` closes a stream that middleware replaced or raised over, which cancels a running app.
-- **Trailers and HTTP version**: [`_stream_async_iterable`](../../../../../src/py/vertebra/server/_responses.py)[^src-server-responses-py] reads `body_iter.trailers` after the last chunk and sends them on the final frame with `STREAM_FLAG_TRAILERS | STREAM_FLAG_FINAL`. Rebuilt mount requests use `Request.from_parts(..., http_version=...)` (default `"1.1"`), so children see the client's version ([`MountedAppRunner`](../../../../../src/py/vertebra/server/_vertebra_mount.py)[^src-server-vertebra-mount-py]).
+- **Trailers and HTTP version**: [`_stream_async_iterable`](../../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py] reads `body_iter.trailers` after the last chunk and sends them on the final frame with `STREAM_FLAG_TRAILERS | STREAM_FLAG_FINAL`. Rebuilt mount requests use `Request.from_parts(..., http_version=...)` (default `"1.1"`), so children see the client's version ([`MountedAppRunner`](../../../../../src/py/vertebra/server/_vertebra_mount.py)[^src-server-vertebra-mount-py]).
 
 ## Wire Helpers & `isinstance` Rule
 
 [`_asgi/_wire.py`](../../../../../src/py/vertebra/server/_asgi/_wire.py)[^src-server-asgi-wire-py] provides ASGI wire helpers, and [`_wsgi/_adapter.py`](../../../../../src/py/vertebra/server/_wsgi/_adapter.py) constructs synthetic `WsgiEnviron` mappings for unit tests. Always import native FFI classes (`AsgiScope`, `WsgiEnviron`, `Request`, `Response`, `Headers`) from `vertebra._vertebra` for `isinstance` checks.
 
-[^src-server-worker-py]: `src/py/vertebra/server/worker.py` — Python implementation module (src/py/vertebra/server/worker.py).
+[^src-server-worker-py]: `src/py/vertebra/server/worker/runner.py` — Python implementation module (src/py/vertebra/server/worker/runner.py).
 [^src-server-mounts-py]: `src/py/vertebra/server/_mounts.py` — Lazy mount resolution and mount adapter/runner builders (src/py/vertebra/server/_mounts.py).
 [^src-server-loops-py]: `src/py/vertebra/server/_loops.py` — Python implementation module (src/py/vertebra/server/_loops.py).
 [^src-server-dispatch-py]: `src/py/vertebra/server/_dispatch.py` — Batch partitioning and O(1) mount decoding (src/py/vertebra/server/_dispatch.py).
@@ -194,7 +194,7 @@ Mounted applications (`App.mount(prefix, app_or_spec, protocol=..., lazy=True)` 
 [^src-server-wsgi-adapter-py]: `src/py/vertebra/server/_wsgi/_adapter.py` — Python implementation module (src/py/vertebra/server/_wsgi/_adapter.py).
 [^src-server-mount-pipeline-py]: `src/py/vertebra/server/_mount_pipeline.py::MiddlewareMountRunner` — Root Python middleware around ASGI, RSGI, and WSGI mounts with bounded streams.
 [^src-server-vertebra-mount-py]: `src/py/vertebra/server/_vertebra_mount.py::MountedAppRunner` — Buffered protocol children of a mounted `Vertebra` app.
-[^src-server-responses-py]: `src/py/vertebra/server/_responses.py` — Progressive stream frames and trailers on async body iterators.
+[^src-server-responses-py]: `src/py/vertebra/server/responses/coercion.py` — Progressive stream frames and trailers on async body iterators.
 [^src-server-dispatch-mw-py]: `src/py/vertebra/server/_dispatch.py::_run_worker_middleware_request` — Worker middleware request runner and streamed placeholder hand-off.
 [^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi/mod.rs` — Rust ASGI module root and submodule exports (src/rs/vertebra-py/src/asgi/mod.rs).
 [^src-vertebra-py-src-rsgi-mod-rs]: `src/rs/vertebra-py/src/rsgi/mod.rs` — Rust implementation module (src/rs/vertebra-py/src/rsgi/mod.rs).

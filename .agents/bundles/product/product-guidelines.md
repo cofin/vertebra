@@ -40,8 +40,8 @@ sources:
     resource: repo:src/py/vertebra/_typing.py
     title: "Python implementation module (src/py/vertebra/_typing.py)"
   - id: src-vertebra-core-src-channel-rs
-    resource: repo:src/rs/vertebra-core/src/channel.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/channel.rs)"
+    resource: repo:src/rs/vertebra-core/src/channel/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs)"
   - id: src-vertebra-http-src-lib-rs
     resource: repo:src/rs/vertebra-http/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/lib.rs)"
@@ -81,7 +81,7 @@ Public and internal symbols across Python, Rust, and TypeScript name *what* the 
 
 Per-request and per-batch paths minimize heap allocations, copies, and cross-thread wakeups:
 
-- **Rust Shared Memory & Bridge**: Write serialized responses directly into ring slots via closure-based `SpscRing::try_send_with` / `MpmcRing::try_send_with`, read via zero-copy `SlotView` / `MpmcRing::try_recv_with` ([`channel.rs`](../../../src/rs/vertebra-core/src/channel.rs)[^src-vertebra-core-src-channel-rs]), and recycle `TransportArena` / `DataSlab` allocations through `BufferPool`.
+- **Rust Shared Memory & Bridge**: Write serialized responses directly into ring slots via closure-based `SpscRing::try_send_with` / `MpmcRing::try_send_with`, read via zero-copy `SlotView` / `MpmcRing::try_recv_with` ([`channel.rs`](../../../src/rs/vertebra-core/src/channel/mod.rs)[^src-vertebra-core-src-channel-rs]), and recycle `TransportArena` / `DataSlab` allocations through `BufferPool`.
 - **PyO3 FFI & C-API `msgspec` Bridge**: Release the GIL with `py.detach(|| ...)` around blocking polls, batch response submits on full rings, RSGI file I/O, Oxc builds, QuickJS renders, and `_storage` calls. Decode request bodies and hydrate rows over borrowed `Py_buffer` slices via `Request.decode_msgspec`, `WsgiInput.decode_msgspec`, and `hydrate_rows_vectorcall` ([`msgspec_bridge.rs`](../../../src/rs/vertebra-py/src/msgspec_bridge.rs)).
 - **Python Dispatch**: Partition each batch once into [`BatchDispatchPlan`](../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py], pre-compile handler signatures at startup (`compile_handler_table`), run default sync routes inline in one `submit_batch_raw` flush, wake `EventLoopPool` once per shard, and drive ASGI/RSGI/WSGI batches in Rust (`drive_asgi_batch`, `drive_rsgi_batch`, `drive_wsgi_batch`).
 - **Lazy Package Startup**: Keep [`vertebra/__init__.py`](../../../src/py/vertebra/__init__.py)[^src-init-py] and [`vertebra/framework/__init__.py`](../../../src/py/vertebra/framework/__init__.py) free of eager submodule imports by pairing PEP 810 `__lazy_modules__` with PEP 562 `__getattr__`.
@@ -136,7 +136,7 @@ Provenance sources: [^src-server-asgi-runner-py], [^src-vertebra-http-src-lib-rs
 [^src-utils-serializers-py]: `src/py/vertebra/utils/serializers/__init__.py` — Python implementation module (src/py/vertebra/utils/serializers/__init__.py).
 [^src-typing-py]: `src/py/vertebra/typing.py` — Python implementation module (src/py/vertebra/typing.py).
 [^src-typing-py-2]: `src/py/vertebra/_typing.py` — Python implementation module (src/py/vertebra/_typing.py).
-[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel.rs` — Rust implementation module (src/rs/vertebra-core/src/channel.rs).
+[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs).
 [^src-vertebra-http-src-lib-rs]: `src/rs/vertebra-http/src/lib.rs` — Rust implementation module (src/rs/vertebra-http/src/lib.rs).
 [^src-src-index-ts]: `src/ts/vertebra-client/src/index.ts` — TypeScript client module (src/ts/vertebra-client/src/index.ts).
 [^src-review-validator]: `tools/scripts/review_setup/validator.py` — `PY-07` naming enforcement run by `make review-check`.

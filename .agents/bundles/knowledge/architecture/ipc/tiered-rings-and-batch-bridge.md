@@ -48,14 +48,14 @@ sources:
     resource: repo:src/rs/vertebra-core/src/tiered_ring.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/tiered_ring.rs)"
   - id: src-vertebra-core-src-bridge-rs
-    resource: repo:src/rs/vertebra-core/src/bridge.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/bridge.rs)"
+    resource: repo:src/rs/vertebra-core/src/bridge/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs)"
   - id: src-vertebra-core-src-protocol-codec-rs
     resource: repo:src/rs/vertebra-core/src/protocol/codec.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/protocol/codec.rs)"
   - id: src-vertebra-py-src-transport-rs
-    resource: repo:src/rs/vertebra-py/src/transport.rs
-    title: "Rust implementation module (src/rs/vertebra-py/src/transport.rs)"
+    resource: repo:src/rs/vertebra-py/src/transport/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs)"
   - id: src-vertebra-http-src-dispatcher-shm-reader-rs
     resource: repo:src/rs/vertebra-http/src/dispatcher/shm_reader.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs)"
@@ -73,7 +73,7 @@ sources:
 - Python exposes `submit_stream_frame` and `max_stream_frame_payload` for chunked `VRSF` delivery across ASGI, RSGI, and native streaming handlers [^src-vertebra-py-src-transport-rs].
 <!-- truth: end -->
 
-Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode passes `InProcessRequest` snapshots through [`BatchBridge`](../../../../../src/rs/vertebra-core/src/bridge.rs)[^src-vertebra-core-src-bridge-rs]; SHM mode serializes batches into per-worker [`RingPair`](../../../../../src/rs/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs] slots borrowed zero-copy on the Python side. [`Transport`](../../../../../src/rs/vertebra-core/src/transport/mod.rs)[^src-vertebra-core-src-transport-mod-rs] wraps both backends.
+Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode passes `InProcessRequest` snapshots through [`BatchBridge`](../../../../../src/rs/vertebra-core/src/bridge/mod.rs)[^src-vertebra-core-src-bridge-rs]; SHM mode serializes batches into per-worker [`RingPair`](../../../../../src/rs/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs] slots borrowed zero-copy on the Python side. [`Transport`](../../../../../src/rs/vertebra-core/src/transport/mod.rs)[^src-vertebra-core-src-transport-mod-rs] wraps both backends.
 
 ## Request Batches (`transport/mod.rs`)
 
@@ -88,7 +88,7 @@ Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode p
 Initialized once via `BatchBridge::init` strictly in `Topology::Embedded`:
 
 - **Request Queue & Dekker Notifier**: `submit_inprocess_batch` pushes `Arc<BatchSnapshot>` onto an unbounded `crossbeam_channel` (bounded at ingress by `BackpressureController` to avoid ABBA deadlocks). Single-loop embedded workers register `loop.add_reader(request_notify_fd, ...)` with `prepare_request_sleep`/`cancel_request_sleep`; multi-thread free-threaded pools poll `get_batch` directly.
-- **Batched & Direct Response Completion (`BatchResponseSink` / `ResponseSink`)**: `BatchBridge` registers a lock-free `OnceLock<BatchResponseSink>` (with `RwLock` test override) alongside `ResponseSink`. [`ResponseSubmitter::submit_batch_flushed`](../../../../../src/rs/vertebra-py/src/transport.rs)[^src-vertebra-py-src-transport-rs] hands owned `Vec<u8>` header and body buffers into `BridgeResponse` (`Bytes::from(Vec<u8>)`, zero extra memcpy) and flushes the whole batch through `BatchResponseSink`, allowing `BridgeCorrelation::complete_many` to pop `oneshot::Sender`s per shard in a single lock acquisition and wake Hyper outside shard locks.
+- **Batched & Direct Response Completion (`BatchResponseSink` / `ResponseSink`)**: `BatchBridge` registers a lock-free `OnceLock<BatchResponseSink>` (with `RwLock` test override) alongside `ResponseSink`. [`ResponseSubmitter::submit_batch_flushed`](../../../../../src/rs/vertebra-py/src/transport/mod.rs)[^src-vertebra-py-src-transport-rs] hands owned `Vec<u8>` header and body buffers into `BridgeResponse` (`Bytes::from(Vec<u8>)`, zero extra memcpy) and flushes the whole batch through `BatchResponseSink`, allowing `BridgeCorrelation::complete_many` to pop `oneshot::Sender`s per shard in a single lock acquisition and wake Hyper outside shard locks.
 - **Streaming, Pub/Sub & WebTransport Sinks**: `StreamSink` delivers `ResponseStreamFrame`s via `ResponseStreamRegistry::deliver_blocking` on a detached producer thread (returning `Closed` if mistakenly called inside Tokio) [^src-vertebra-http-src-dispatcher-streams-rs]. `PubSubSink` delivers `pubsub_publish` straight to `PubSubBroker` (SHM workers use `SHM_PUBSUB_CHANNEL`). `WebTransportSink` forwards `WebTransportSessionHandle` / `WebTransportStreamHandle` to embedded Python handlers ([`webtransport.rs`](../../../../../src/rs/vertebra-py/src/webtransport.rs)[^src-vertebra-py-src-webtransport-rs]).
 
 ## Per-Worker `RingPair` & Response Tiers (`ring_pair.rs`, `tiered_ring.rs`)
@@ -118,9 +118,9 @@ Provenance sources: [^src-vertebra-core-src-protocol-codec-rs].
 [^src-vertebra-core-src-transport-ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs` — Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs).
 [^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-http/src/routing.rs` — `RouteMatch::encoded_params` and the method-tag-indexed matchit router.
 [^src-vertebra-core-src-tiered-ring-rs]: `src/rs/vertebra-core/src/tiered_ring.rs` — Rust implementation module (src/rs/vertebra-core/src/tiered_ring.rs).
-[^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge.rs).
+[^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs).
 [^src-vertebra-core-src-protocol-codec-rs]: `src/rs/vertebra-core/src/protocol/codec.rs` — Rust implementation module (src/rs/vertebra-core/src/protocol/codec.rs).
-[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport.rs` — Rust implementation module (src/rs/vertebra-py/src/transport.rs).
+[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport/mod.rs` — Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs).
 [^src-vertebra-http-src-dispatcher-shm-reader-rs]: `src/rs/vertebra-http/src/dispatcher/shm_reader.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs).
 [^src-vertebra-py-src-webtransport-rs]: `src/rs/vertebra-py/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-py/src/webtransport.rs).
 [^src-vertebra-http-src-dispatcher-streams-rs]: `src/rs/vertebra-http/src/dispatcher/streams.rs` — Bounded native response delivery and worker lifecycle cleanup.

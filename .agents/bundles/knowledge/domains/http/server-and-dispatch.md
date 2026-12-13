@@ -41,14 +41,14 @@ sources:
     resource: repo:src/rs/vertebra-http/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/lib.rs)"
   - id: src-vertebra-http-src-config-rs
-    resource: repo:src/rs/vertebra-http/src/config.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/config.rs)"
+    resource: repo:src/rs/vertebra-http/src/config/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/config/mod.rs)"
   - id: src-vertebra-http-src-server-rs
     resource: repo:src/rs/vertebra-http/src/server.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/server.rs)"
   - id: src-vertebra-http-src-response-rs
-    resource: repo:src/rs/vertebra-http/src/response.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/response.rs)"
+    resource: repo:src/rs/vertebra-http/src/response/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/response/mod.rs)"
   - id: src-vertebra-http-src-routing-rs
     resource: repo:src/rs/vertebra-http/src/routing.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/routing.rs)"
@@ -89,8 +89,8 @@ sources:
     resource: repo:src/rs/vertebra-http/src/workers/factory.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/workers/factory.rs)"
   - id: src-vertebra-http-src-assets-rs
-    resource: repo:src/rs/vertebra-http/src/assets.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/assets.rs)"
+    resource: repo:src/rs/vertebra-http/src/assets/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/assets/mod.rs)"
   - id: src-vertebra-http-src-zpages-rs
     resource: repo:src/rs/vertebra-http/src/zpages.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/zpages.rs)"
@@ -116,9 +116,9 @@ sources:
 
 | Symbol | Module | Responsibility |
 |---|---|---|
-| [`ServerConfig`](../../../../../src/rs/vertebra-http/src/config.rs)[^src-vertebra-http-src-config-rs] / `Topology` (`Embedded`, `Shm`) / `WorkerConfig` / `TlsConfig` / `StaticMountConfig` / `OpenApiCacheConfig` / `ZPagesConfig` | `vertebra_http::config` | Environment-driven configuration (`ServerConfig::from_env`, `apply_offload_json`, `enable_http3`, `validate_http3`, `compute_batcher_shard_count`). |
+| [`ServerConfig`](../../../../../src/rs/vertebra-http/src/config/mod.rs)[^src-vertebra-http-src-config-rs] / `Topology` (`Embedded`, `Shm`) / `WorkerConfig` / `TlsConfig` / `StaticMountConfig` / `OpenApiCacheConfig` / `ZPagesConfig` | `vertebra_http::config` | Environment-driven configuration (`ServerConfig::from_env`, `apply_offload_json`, `enable_http3`, `validate_http3`, `compute_batcher_shard_count`). |
 | [`ServerState`](../../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] / `StaticAssetMount` / `CompiledOpenApiCache` / `bind_listener` / `run_with_listener` / `run_with_listener_state` / `run_with_collector_state` | `vertebra_http::server` | `SO_REUSEADDR` / `SO_REUSEPORT` listener binding (`listen(2048)`), `TCP_NODELAY`, zero-peek tuned `http1::Builder` (or opt-in `VERTEBRA_H2C=1` `AutoBuilder`), optional TLS + UDP HTTP/3 (`http3_port`), cached offloads/z-pages, and graceful drain. |
-| [`handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs] / `handle_buffered` / `ResponseBody` / `HttpResponse` / `FrameReceiver` / `full_body` / `stream_body` | `vertebra_http::response` (`vertebra_http::body`) | Shared TCP/QUIC ingress pipeline (`HMR` -> health -> profile -> z-pages -> discovery -> SSE/WS -> CORS preflight -> OpenAPI -> static mounts -> admission -> route lookup -> `collect_bounded_body` / `decode_buffered_body` -> batcher -> offloads -> `Alt-Svc` -> circuit breaker -> access log). |
+| [`handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response/mod.rs)[^src-vertebra-http-src-response-rs] / `handle_buffered` / `ResponseBody` / `HttpResponse` / `FrameReceiver` / `full_body` / `stream_body` | `vertebra_http::response` (`vertebra_http::body`) | Shared TCP/QUIC ingress pipeline (`HMR` -> health -> profile -> z-pages -> discovery -> SSE/WS -> CORS preflight -> OpenAPI -> static mounts -> admission -> route lookup -> `collect_bounded_body` / `decode_buffered_body` -> batcher -> offloads -> `Alt-Svc` -> circuit breaker -> access log). |
 | [`AccessLogger`](../../../../../src/rs/vertebra-http/src/access_log.rs)[^src-vertebra-http-src-access-log-rs] / `AccessLogFormat` (`Common`, `Combined`, `Json`, `Tty { color }`, `Custom`) / `AccessLogEntry` | `vertebra_http::access_log` | Access log writer that defaults to `stderr` (`AccessLogger::new`; `with_writer` accepts another sink). `ServerConfig::from_env()` enables it by default only when `stderr` is a terminal; `VERTEBRA_ACCESS_LOG=0` (`false`, `off`, `no`) opts out, `1` (`true`, `on`, `yes`) opts in, and any other value is a format name or custom pattern. The format resolves from `VERTEBRA_ACCESS_LOG_FORMAT` (`tty`, `json`, `common`, `combined`, or a custom pattern), then `Json` when `VERTEBRA_LOG_FORMAT=json`, then `Tty` on a terminal (colored unless `NO_COLOR` is set), then `Combined`. |
 | [`vertebra-server`](../../../../../src/rs/vertebra-http/src/main.rs)[^src-vertebra-http-src-main-rs] (`init_tracing`, `build_rust_log_filter`, `StartupFailure`) | `vertebra-http/src/main.rs` | Installs the `tracing_subscriber` on `stderr`. A non-blank `RUST_LOG` is used verbatim; when it is unset, `VERTEBRA_LOG_LEVEL` sets the level for the Vertebra crates while `hyper`, `h2`, `quinn`, and `rustls` stay at `warn`, and `VERTEBRA_LOG_FORMAT=json` selects JSON output instead of compact lines. Embedded Python workers call `configure_logging_from_env(preserve_user_handlers=True)` after the application import. An application import failure, an embedded worker `WorkerStartupError`, or an SHM worker startup failure logs its root cause once and returns `StartupFailure`, which `main` maps to `ExitCode` `78` (`EXIT_STARTUP_FAILURE`) without a second error dump. |
 | [`ZPagesEndpoint`](../../../../../src/rs/vertebra-http/src/zpages.rs)[^src-vertebra-http-src-zpages-rs] / `ZPagesConfig` / `ZPagesRequest` / `WorkerZPageOutcome` / `merge_shm_zpages_responses` | `vertebra_http::zpages` | Opt-in `/taskz`, `/debug/zpages/tasks`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, and `/debug/zpages/broker` preflight auth (Bearer token or loopback) and SHM worker fan-out merging. |
@@ -159,14 +159,14 @@ Python workers emit `ResponseStreamFrame` chunks through `submit_stream_frame` /
 | [`BackpressureController`](../../../../../src/rs/vertebra-http/src/backpressure.rs)[^src-vertebra-http-src-backpressure-rs] / `BackpressureConfig` / `CircuitBreakerConfig` / `AdmissionPermit` / `RejectionReason` / `StreamGuard` / `BackpressureMetricsSnapshot` | `vertebra_http::backpressure` | Lock-free zero-`Arc` atomic admission permits with `SeqCst` wakeup barriers, priority-route bypass, and 4×16 sharded atomic sliding-window circuit breaker (`503` on saturation/timeout, `429` on open circuit). |
 | [`EmbeddedSupervisor`](../../../../../src/rs/vertebra-http/src/workers/factory.rs)[^src-vertebra-http-src-workers-factory-rs] | `vertebra_http::workers::factory` | Multi-process `SO_REUSEPORT` supervisor for `Topology::Embedded` (`workers > 1`), pre-allocating shared SHM broker FDs, computing CPU-clamped per-worker `(tokio_threads, py_threads)`, forwarding signals, and respawning crashed children. |
 | [`RingFactory`](../../../../../src/rs/vertebra-http/src/workers/factory.rs) / `Supervisor` / `WorkerLifecycle` / `cleanup_stale_shm` / `install_panic_cleanup_hook` | `vertebra_http::workers` (`factory`, `supervisor`) | Per-worker `RingPair` factory, SHM worker spawner (`python -m vertebra.supervisor._worker`), crash-backoff supervisor (`EXIT_STARTUP_FAILURE = 78`), and dead-owner `/dev/shm` cleanup helpers. |
-| [`AssetManager`](../../../../../src/rs/vertebra-http/src/assets.rs)[^src-vertebra-http-src-assets-rs] / `StaticAssetServeConfig` / `ManifestEntry` | `vertebra_http::assets` | Static file serving (sidecar compression, `ETag`/`304`, `Range`/`206`, SPA fallback) and Vite manifest resolver. |
+| [`AssetManager`](../../../../../src/rs/vertebra-http/src/assets/mod.rs)[^src-vertebra-http-src-assets-rs] / `StaticAssetServeConfig` / `ManifestEntry` | `vertebra_http::assets` | Static file serving (sidecar compression, `ETag`/`304`, `Range`/`206`, SPA fallback) and Vite manifest resolver. |
 
 Provenance sources: [^src-vertebra-http-src-dispatcher-bridge-rs].
 
 [^src-vertebra-http-src-lib-rs]: `src/rs/vertebra-http/src/lib.rs` — Rust implementation module (src/rs/vertebra-http/src/lib.rs).
-[^src-vertebra-http-src-config-rs]: `src/rs/vertebra-http/src/config.rs` — Rust implementation module (src/rs/vertebra-http/src/config.rs).
+[^src-vertebra-http-src-config-rs]: `src/rs/vertebra-http/src/config/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/config/mod.rs).
 [^src-vertebra-http-src-server-rs]: `src/rs/vertebra-http/src/server.rs` — Rust implementation module (src/rs/vertebra-http/src/server.rs).
-[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response.rs` — Rust implementation module (src/rs/vertebra-http/src/response.rs).
+[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/response/mod.rs).
 [^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-http/src/routing.rs` — Rust implementation module (src/rs/vertebra-http/src/routing.rs).
 [^src-vertebra-http-src-cors-rs]: `src/rs/vertebra-http/src/cors.rs` — Rust implementation module (src/rs/vertebra-http/src/cors.rs).
 [^src-vertebra-http-src-compression-rs]: `src/rs/vertebra-http/src/compression.rs` — Rust implementation module (src/rs/vertebra-http/src/compression.rs).
@@ -180,7 +180,7 @@ Provenance sources: [^src-vertebra-http-src-dispatcher-bridge-rs].
 [^src-vertebra-http-src-dispatcher-shm-reader-rs]: `src/rs/vertebra-http/src/dispatcher/shm_reader.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs).
 [^src-vertebra-http-src-backpressure-rs]: `src/rs/vertebra-http/src/backpressure.rs` — Rust implementation module (src/rs/vertebra-http/src/backpressure.rs).
 [^src-vertebra-http-src-workers-factory-rs]: `src/rs/vertebra-http/src/workers/factory.rs` — Rust implementation module (src/rs/vertebra-http/src/workers/factory.rs).
-[^src-vertebra-http-src-assets-rs]: `src/rs/vertebra-http/src/assets.rs` — Rust implementation module (src/rs/vertebra-http/src/assets.rs).
+[^src-vertebra-http-src-assets-rs]: `src/rs/vertebra-http/src/assets/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/assets/mod.rs).
 [^src-vertebra-http-src-zpages-rs]: `src/rs/vertebra-http/src/zpages.rs` — Rust implementation module (src/rs/vertebra-http/src/zpages.rs).
 [^src-vertebra-http-src-access-log-rs]: `src/rs/vertebra-http/src/access_log.rs` — Rust implementation module (src/rs/vertebra-http/src/access_log.rs).
 [^src-vertebra-http-src-main-rs]: `src/rs/vertebra-http/src/main.rs` — Rust implementation module (src/rs/vertebra-http/src/main.rs).

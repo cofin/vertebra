@@ -6,7 +6,7 @@ title: "Extract server/worker/runtime.py from server/worker/runner.py"
 description: "Move _WorkerRuntime, runtime setup and shutdown, loop telemetry, co-located queue resolution, exception context, and middleware resolution out of worker/runner.py into worker/runtime.py and retarget runtime monkeypatches in unit tests."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -38,9 +38,9 @@ estimated_loc: 285
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: server-worker
     resource: "repo:src/py/vertebra/server/worker.py::_WorkerRuntime"
@@ -113,3 +113,5 @@ uv run --no-sync pytest src/py/tests/unit/server/test_worker.py src/py/tests/uni
 - `src/py/vertebra/server/worker/` contains `__init__.py`, `runner.py`, `runtime.py`, `mounts.py`, and `lifespan.py`.
 - `runner.py` focuses on `Worker` dispatch and reserved-request routing while retaining thin delegating `_setup_runtime`, `_start_runtime_mounts`, and `_shutdown_runtime` methods; `runtime.py` owns runtime setup, teardown, telemetry, and co-located queue helpers.
 - All runtime-level test monkeypatches (including all 49 `get_request_notify_fd` sites across 9 test files) target `vertebra.server.worker.runtime` and all static checks plus 10 test suites pass.
+
+Mount context and middleware resolution belong in mounts.py to avoid a cycle. Re-export the helpers for testing. The CLI consumes the runtime telemetry flag helper.

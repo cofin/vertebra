@@ -6,7 +6,7 @@ title: "Remove remaining test future annotations and verify repo-wide #355 check
 description: "Remove from __future__ import annotations from all remaining files in src/py/tests/unit and src/py/tests/integration, verify zero occurrences across the entire repository, and pass Ruff, Mypy strict, bare Pyright, check_extras, test_import_boundaries, and 17-extension mypy.stubtest (#355)."
 worksheet_format: full
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -26,8 +26,8 @@ estimated_loc: 235
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch08
+claimed_at: 2026-12-13T15:33:56Z
 commit: null
 sources:
   - id: import-boundaries

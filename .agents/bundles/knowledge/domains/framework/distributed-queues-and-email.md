@@ -58,7 +58,7 @@ sources:
     resource: repo:src/py/vertebra/db/adapters/spanner/queue.py
     title: "SyncSpannerQueueStore and AsyncSpannerQueueStore"
   - id: src-framework-queues-service-py
-    resource: repo:src/py/vertebra/framework/queues/service.py::QueueService._build_backend
+    resource: repo:src/py/vertebra/framework/queues/service/core.py::QueueService._build_backend
     title: "Queue URL scheme routing and QueueBackendSettings construction"
   - id: src-framework-queues-postgres-py
     resource: repo:src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend
@@ -161,7 +161,7 @@ Provenance sources: [^src-vertebra-storage-src-lib-rs], [^src-tests-unit-framewo
 [^src-db-pg-queue-py]: `src/py/vertebra/db/adapters/postgres/queue.py` — `SyncPostgresQueueStore` and `AsyncPostgresQueueStore`.
 [^src-db-ora-queue-py]: `src/py/vertebra/db/adapters/oracle/queue.py` — `SyncOracleQueueStore` and `AsyncOracleQueueStore`.
 [^src-db-spn-queue-py]: `src/py/vertebra/db/adapters/spanner/queue.py` — `SyncSpannerQueueStore` and `AsyncSpannerQueueStore`.
-[^src-framework-queues-service-py]: `src/py/vertebra/framework/queues/service.py::QueueService._build_backend` — Queue URL scheme routing and `QueueBackendSettings` construction.
+[^src-framework-queues-service-py]: `src/py/vertebra/framework/queues/service/core.py::QueueService._build_backend` — Queue URL scheme routing and `QueueBackendSettings` construction.
 [^src-framework-queues-backends-py]: `src/py/vertebra/framework/queues/backends.py::SharedQueueBackend` — Cross-process `SharedQueueBackend` over Rust `SharedQueue`.
 [^src-rs-queue-ring-rs]: `src/rs/vertebra-py/src/queue_ring.rs::SharedQueue` — POSIX shared-memory queue ring and CAS record store.
 [^src-framework-queues-resp-py]: `src/py/vertebra/framework/queues/_resp.py` — Shared `RESPQueueDialect`, `RESPStreamQueueBackend`, and `RESPQueueStoreBase`.

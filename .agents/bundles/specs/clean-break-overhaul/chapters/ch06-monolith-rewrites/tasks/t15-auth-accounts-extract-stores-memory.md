@@ -6,7 +6,7 @@ title: "Extract framework/auth/accounts/{stores,memory}.py from accounts/service
 description: "Extract store protocols into framework/auth/accounts/stores.py and in-memory stores into framework/auth/accounts/memory.py, leaving only the four lifecycle services in services.py."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -26,9 +26,9 @@ estimated_loc: 230
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: auth-accounts
     resource: "repo:src/py/vertebra/framework/auth/accounts.py::MemoryAccountStore"

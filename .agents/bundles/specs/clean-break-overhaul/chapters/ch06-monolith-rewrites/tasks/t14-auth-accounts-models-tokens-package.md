@@ -6,7 +6,7 @@ title: "Convert framework/auth/accounts.py into accounts/{__init__,models,tokens
 description: "Convert framework/auth/accounts.py into a same-name package by extracting models and token codec submodules while keeping all 47 public vertebra.framework.auth.accounts exports intact."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -28,9 +28,9 @@ estimated_loc: 240
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7db01c75
 sources:
   - id: auth-accounts
     resource: "repo:src/py/vertebra/framework/auth/accounts.py::RegistrationService"

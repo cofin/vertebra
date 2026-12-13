@@ -6,7 +6,7 @@ title: "Remove remaining future annotations across vertebra/db core and datafusi
 description: "Remove from __future__ import annotations from db root modules, dbapi, dialer, driver (including _sql_queue.py), and adapters/datafusion across src/py/vertebra/db (#355), confirming zero matches in db/."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -28,8 +28,8 @@ estimated_loc: 130
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch08
+claimed_at: 2026-12-13T15:33:56Z
 commit: null
 sources:
   - id: db-common

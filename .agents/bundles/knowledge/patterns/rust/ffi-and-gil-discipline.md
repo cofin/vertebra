@@ -37,8 +37,8 @@ sources:
     resource: repo:src/rs/vertebra-py/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/lib.rs)"
   - id: src-vertebra-py-src-transport-rs
-    resource: repo:src/rs/vertebra-py/src/transport.rs
-    title: "Rust implementation module (src/rs/vertebra-py/src/transport.rs)"
+    resource: repo:src/rs/vertebra-py/src/transport/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs)"
   - id: src-vertebra-py-src-request-rs
     resource: repo:src/rs/vertebra-py/src/request.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/request.rs)"
@@ -141,9 +141,9 @@ All 17 PyO3 extensions (`_vertebra`[^src-vertebra-py-src-lib-rs], `_bundler`, `_
 ## GIL Release, Inline Writes & Buffer Discipline
 
 - **Detach Around Blocking Work**: Any entrypoint blocking on a ring, condition, filesystem, or SHM mapping must call `py.detach(|| ...)`. [`Response::from_file`](../../../../../src/rs/vertebra-py/src/response.rs)[^src-vertebra-py-src-response-rs] validates `offset.checked_add(length)` before detaching, and [`ArrowCursor::read_ipc_from_shm`](../../../../../src/rs/vertebra-py/src/db/cursor.rs)[^src-vertebra-py-src-db-rs] runs `shm_open`/`mmap`/copy inside `py.detach`.
-- **Inline Small Non-Blocking Submits & Single-Lock `submit_batch_raw`**: Small response writes (`<= 64 KiB` in `submit_response_raw` / `submit_batch_raw` in [`transport.rs`](../../../../../src/rs/vertebra-py/src/transport.rs)[^src-vertebra-py-src-transport-rs]) copy directly into the ring slot or `ResponseSink` without `py.detach` overhead, detaching only on full-ring retry. `submit_batch_raw_shm` pre-extracts all batch items while holding the GIL and acquires `SHM_RESPONSE_LOCK` once for the batch instead of once per item, releasing and retrying on mid-batch ring-full stalls.
+- **Inline Small Non-Blocking Submits & Single-Lock `submit_batch_raw`**: Small response writes (`<= 64 KiB` in `submit_response_raw` / `submit_batch_raw` in [`transport.rs`](../../../../../src/rs/vertebra-py/src/transport/mod.rs)[^src-vertebra-py-src-transport-rs]) copy directly into the ring slot or `ResponseSink` without `py.detach` overhead, detaching only on full-ring retry. `submit_batch_raw_shm` pre-extracts all batch items while holding the GIL and acquires `SHM_RESPONSE_LOCK` once for the batch instead of once per item, releasing and retrying on mid-batch ring-full stalls.
 - **Lock-Free `LeaseBroker` Fast Path**: [`LeaseBroker.try_acquire`](../../../../../src/rs/vertebra-py/src/broker.rs)[^src-vertebra-py-src-broker-rs] and `try_acquire_in` attempt a lock-free checkout against the SHM lease table while attached and fall back to `py.detach` only when contention or waiting requires blocking.
-- **Writable `PyBuffer` Copy Rule**: Borrow immutable `PyBytes` or `readonly() && is_c_contiguous()` views only while the GIL is held; copy writable or non-contiguous `PyBuffer<u8>` views via `to_vec(py)?` and drop `PyBuffer` before `py.detach` (`with_buffer_slice` in [`transport.rs`](../../../../../src/rs/vertebra-py/src/transport.rs), `extract_buffer_bytes` in [`webtransport.rs`](../../../../../src/rs/vertebra-py/src/webtransport.rs)[^src-vertebra-py-src-webtransport-rs]).
+- **Writable `PyBuffer` Copy Rule**: Borrow immutable `PyBytes` or `readonly() && is_c_contiguous()` views only while the GIL is held; copy writable or non-contiguous `PyBuffer<u8>` views via `to_vec(py)?` and drop `PyBuffer` before `py.detach` (`with_buffer_slice` in [`transport.rs`](../../../../../src/rs/vertebra-py/src/transport/mod.rs), `extract_buffer_bytes` in [`webtransport.rs`](../../../../../src/rs/vertebra-py/src/webtransport.rs)[^src-vertebra-py-src-webtransport-rs]).
 - **Exact-Type Bind Extraction**: Database parameter extractors test exact `tuple`, `list`, and `dict` types before falling back to sequence/mapping protocols, returning empty containers without allocating.
 
 ```rust
@@ -199,7 +199,7 @@ pub fn get_batch(py: Python<'_>, timeout_ms: u64) -> PyResult<Option<RequestBatc
 [^src-vertebra-core-src-py-async-rs]: `src/rs/vertebra-core/src/py_async.rs` — Shared PyO3 Tokio completion bridge (`src/rs/vertebra-core/src/py_async.rs`).
 [^src-vertebra-py-build-rs]: `src/rs/vertebra-py/build.rs` — Rust implementation module (src/rs/vertebra-py/build.rs).
 [^src-vertebra-py-src-lib-rs]: `src/rs/vertebra-py/src/lib.rs` — Rust implementation module (src/rs/vertebra-py/src/lib.rs).
-[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport.rs` — Rust implementation module (src/rs/vertebra-py/src/transport.rs).
+[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport/mod.rs` — Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs).
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Rust implementation module (src/rs/vertebra-py/src/request.rs).
 [^src-vertebra-py-src-response-rs]: `src/rs/vertebra-py/src/response.rs` — Rust implementation module (src/rs/vertebra-py/src/response.rs).
 [^src-vertebra-py-src-headers-rs]: `src/rs/vertebra-py/src/headers.rs` — Rust implementation module (src/rs/vertebra-py/src/headers.rs).

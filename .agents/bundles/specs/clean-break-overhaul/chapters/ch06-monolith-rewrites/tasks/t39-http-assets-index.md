@@ -6,7 +6,7 @@ title: "Extract vertebra-http/src/assets/index.rs"
 description: "Extract startup asset indexing, cache policies, live resolution, precompressed sidecar selection, and MIME lookup out of assets/mod.rs into assets/index.rs."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -23,9 +23,9 @@ estimated_loc: 170
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch06
-claimed_at: 2026-12-13T07:18:41Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 5fb1bbbc
 sources:
   - id: http-assets
     resource: "repo:src/rs/vertebra-http/src/assets.rs::AssetManager"
