@@ -7,13 +7,12 @@ from typing import Any, ClassVar, Literal
 
 import msgspec
 
+from vertebra._vertebra import Router
 from vertebra.framework._exceptions import WebSocketDisconnect
 from vertebra.framework._router import ParamSpec, _coerce_param
 from vertebra.server._websocket_routes import WebSocketRouteMatch, WebSocketRouter
 from vertebra.testing._mounts import (
     CompiledTestMount,
-    _NativeRouter,
-    _new_native_router,
     _normalize_request_path,
     _split_matched_prefix,
     parse_server_tuple,
@@ -147,7 +146,7 @@ def _resolve_entry_root_prefix(
     if "{" not in root_path_template:
         stripped = normalized_path[len(root_path_template) :] or "/"
         return root_path_template, stripped, {}
-    mount_router = _new_native_router()
+    mount_router = Router()
     mount_router.add_mount(root_path_template, 0)
     prefix_match = mount_router.resolve("GET", normalized_path)
     if prefix_match.kind != "found" or not prefix_match.is_mount:
@@ -165,7 +164,7 @@ def _resolve_websocket_mount_recursive(
     """Walk precompiled mounts via PyO3 ``Router`` to locate a leaf ASGI or RSGI WebSocket target."""
     if not mounts:
         return None
-    router = _new_native_router()
+    router = Router()
     for mount_idx, mount in enumerate(mounts):
         router.add_mount(mount.prefix or "/", mount_idx)
     match = router.resolve("GET", path)
@@ -203,12 +202,12 @@ class WebSocketTestRouter:
         """Compile native WebSocket routes and top-level mounts into one PyO3 ``Router``."""
         self._entries = ws_router._entries
         self._mounts = tuple(mounts)
-        router = _new_native_router()
+        router = Router()
         for entry_idx, entry in enumerate(self._entries):
             router.add_route("GET", entry.full_path, entry_idx)
         for mount_idx, mount in enumerate(self._mounts):
             router.add_mount(mount.prefix or "/", mount_idx)
-        self._router: _NativeRouter = router
+        self._router: Router = router
 
     def resolve(self, raw_path: str) -> WebSocketResolvedRoute | WebSocketMountMatch | None:
         """Resolve ``raw_path`` against native WebSocket routes and mounted ASGI or RSGI targets."""

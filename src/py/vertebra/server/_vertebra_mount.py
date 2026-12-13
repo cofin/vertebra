@@ -5,10 +5,9 @@ import functools
 import logging
 from collections.abc import Callable, Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, cast
 
-from vertebra import _vertebra
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import Request, Response, Router, normalize_request_path
 from vertebra.framework._exceptions import MethodNotAllowedException
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
 from vertebra.server._discovery import find_document
@@ -38,43 +37,6 @@ __all__ = ("MountedAppRunner",)
 
 _logger = logging.getLogger(__name__)
 _DISCOVERY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-
-
-class _NativeRouteMatchResult(Protocol):
-    """Typed view of ``vertebra._vertebra.RouteMatchResult``."""
-
-    @property
-    def kind(self) -> str: ...
-    @property
-    def handler_id(self) -> int | None: ...
-    @property
-    def is_mount(self) -> bool: ...
-    @property
-    def mount_index(self) -> int | None: ...
-    @property
-    def matched_prefix_len(self) -> int | None: ...
-    @property
-    def params(self) -> list[tuple[str, str]]: ...
-    @property
-    def allowed_methods(self) -> list[str]: ...
-
-
-class _NativeRouter(Protocol):
-    """Typed view of ``vertebra._vertebra.Router``."""
-
-    def add_route(self, method: str, path: str, handler_id: int) -> None: ...
-    def add_mount(self, prefix: str, mount_index: int) -> None: ...
-    def resolve(self, method: str, path: str) -> _NativeRouteMatchResult: ...
-    def allowed_methods(self, path: str) -> list[str]: ...
-    @property
-    def route_count(self) -> int: ...
-    @property
-    def mount_count(self) -> int: ...
-
-
-_NATIVE_EXT: Any = _vertebra
-Router: Callable[[], _NativeRouter] = _NATIVE_EXT.Router
-normalize_request_path: Callable[[str], str] = _NATIVE_EXT.normalize_request_path
 
 
 class MountedAppRunner:

@@ -1,51 +1,11 @@
 """Unit tests for the native PyO3 ``Router`` and ``normalize_request_path`` bindings."""
 
-from collections.abc import Callable
-from typing import Any, Protocol
-
 import pytest
 
-from vertebra import _vertebra
+from vertebra._vertebra import Router, normalize_request_path
 
 
-class _NativeRouteMatchResult(Protocol):
-    """Typed view of ``vertebra._vertebra.RouteMatchResult``."""
-
-    @property
-    def kind(self) -> str: ...
-    @property
-    def handler_id(self) -> int | None: ...
-    @property
-    def is_mount(self) -> bool: ...
-    @property
-    def mount_index(self) -> int | None: ...
-    @property
-    def matched_prefix_len(self) -> int | None: ...
-    @property
-    def params(self) -> list[tuple[str, str]]: ...
-    @property
-    def allowed_methods(self) -> list[str]: ...
-
-
-class _NativeRouter(Protocol):
-    """Typed view of ``vertebra._vertebra.Router``."""
-
-    def add_route(self, method: str, path: str, handler_id: int) -> None: ...
-    def add_mount(self, prefix: str, mount_index: int) -> None: ...
-    def resolve(self, method: str, path: str) -> _NativeRouteMatchResult: ...
-    def allowed_methods(self, path: str) -> list[str]: ...
-    @property
-    def route_count(self) -> int: ...
-    @property
-    def mount_count(self) -> int: ...
-
-
-_NATIVE_EXT: Any = _vertebra
-Router: Callable[[], _NativeRouter] = _NATIVE_EXT.Router
-normalize_request_path: Callable[[str], str] = _NATIVE_EXT.normalize_request_path
-
-
-def _build_router() -> _NativeRouter:
+def _build_router() -> Router:
     """Create a native router with static, typed-param, catch-all, and custom-method routes."""
     router = Router()
     router.add_route("GET", "/items/new", 1)
@@ -197,7 +157,7 @@ def test_parameterized_and_static_mounts_enforce_segment_boundaries_and_types(
     assert result.params == expected_params
 
 
-def _trailing_slash_router() -> _NativeRouter:
+def _trailing_slash_router() -> Router:
     """Create a router with plain, parameter, catch-all, method-specific, and exact-slash routes."""
     router = Router()
     router.add_route("GET", "/users", 1)

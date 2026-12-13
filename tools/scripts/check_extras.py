@@ -407,7 +407,11 @@ def _resolve_module_target(module_name: str) -> tuple[str | None, str | None] | 
         return slug, f"vertebra-{slug}"
 
     top_level = module_name.split(".", 1)[0]
-    if module_name == "compression.zstd" or top_level in sys.stdlib_module_names or _is_app_provided_module(module_name):
+    if (
+        module_name == "compression.zstd"
+        or top_level in sys.stdlib_module_names
+        or _is_app_provided_module(module_name)
+    ):
         return None
 
     for prefix, mapped_extra in _MODULE_TO_EXTRA:

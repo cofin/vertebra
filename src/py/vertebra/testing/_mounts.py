@@ -3,14 +3,14 @@
 import contextlib
 import inspect
 import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, cast
 
 import msgspec
 
-from vertebra import _vertebra
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import Request, Response, Router
+from vertebra._vertebra import normalize_request_path as _normalize_request_path
 from vertebra.framework.app import Vertebra
 from vertebra.server._asgi._queues import AsgiReceive, AsgiSend
 from vertebra.server._asgi._runner import AsgiLifespan
@@ -33,53 +33,6 @@ __all__ = (
 
 type MountProtocol = Literal["vertebra", "asgi", "wsgi", "rsgi"]
 type MountHttpResult = tuple[int, list[tuple[str, str]], bytes, list[bytes] | None]
-
-
-class _NativeRouteMatchResult(Protocol):
-    """Typed view of ``vertebra._vertebra.RouteMatchResult``."""
-
-    @property
-    def kind(self) -> str: ...
-    @property
-    def handler_id(self) -> int | None: ...
-    @property
-    def is_mount(self) -> bool: ...
-    @property
-    def mount_index(self) -> int | None: ...
-    @property
-    def matched_prefix_len(self) -> int | None: ...
-    @property
-    def params(self) -> list[tuple[str, str]]: ...
-    @property
-    def allowed_methods(self) -> list[str]: ...
-
-
-class _NativeRouter(Protocol):
-    """Typed view of ``vertebra._vertebra.Router``."""
-
-    def add_route(self, method: str, path: str, handler_id: int) -> None: ...
-    def add_mount(self, prefix: str, mount_index: int) -> None: ...
-    def resolve(self, method: str, path: str) -> _NativeRouteMatchResult: ...
-    def allowed_methods(self, path: str) -> list[str]: ...
-    @property
-    def route_count(self) -> int: ...
-    @property
-    def mount_count(self) -> int: ...
-
-
-_NATIVE_EXT: Any = _vertebra
-_NATIVE_ROUTER_CLS: Callable[[], _NativeRouter] = _NATIVE_EXT.Router
-_NORMALIZE_REQUEST_PATH: Callable[[str], str] = _NATIVE_EXT.normalize_request_path
-
-
-def _new_native_router() -> _NativeRouter:
-    """Create a fresh PyO3 ``vertebra._vertebra.Router`` instance."""
-    return _NATIVE_ROUTER_CLS()
-
-
-def _normalize_request_path(path: str) -> str:
-    """Normalize ``path`` following Litestar repeated-slash and trailing-slash rules."""
-    return _NORMALIZE_REQUEST_PATH(path)
 
 
 def _split_matched_prefix(normalized_path: str, matched_prefix_len: int) -> tuple[str, str]:
@@ -214,7 +167,7 @@ def resolve_test_mount(
     """Return the most specific matching ``(mount, stripped_path)`` for ``path``, or ``None``."""
     if not mounts:
         return None
-    router = _new_native_router()
+    router = Router()
     for mount_idx, mount in enumerate(mounts):
         router.add_mount(mount.prefix or "/", mount_idx)
     match = router.resolve("GET", path)

@@ -7,9 +7,9 @@ import signal
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
-import vertebra._vertebra as _native_ext
+from vertebra._vertebra import DISCOVERY_HANDLER_ID as _DISCOVERY_HANDLER_ID
 from vertebra._vertebra import Request as _NativeRequest
 from vertebra._vertebra import (
     RequestBatch,
@@ -26,6 +26,7 @@ from vertebra._vertebra import (
     submit_stream_frame,
     try_get_batch,
 )
+from vertebra._vertebra import normalize_request_path as _normalize_request_path
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework.app import Vertebra
 from vertebra.server._asgi._runner import AsgiRunner
@@ -105,8 +106,6 @@ __all__ = ("Worker", "WorkerStartupError", "run_worker")
 logger = logging.getLogger(__name__)
 _INLINE_DRAIN_BUDGET = 16
 _LOOP_POOL_ZPAGES_NAME = "worker"
-_DISCOVERY_HANDLER_ID: int = int(cast("Any", _native_ext).DISCOVERY_HANDLER_ID)
-_normalize_request_path: Callable[[str], str] = cast("Any", _native_ext).normalize_request_path
 _DISCOVERY_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 _RESERVED_HANDLER_IDS = frozenset(
     {_ZPAGES_HANDLER_ID, _REALTIME_HANDLER_ID, _WEBSOCKET_HANDLER_ID, _DISCOVERY_HANDLER_ID}
@@ -795,7 +794,7 @@ class Worker:
         if raw_items:
             submit_batch_raw(raw_items)
         if async_native_items:
-            drive_native_batch(cast("Any", async_native_items), loop_obj=loop_pool.primary_loop)
+            drive_native_batch(async_native_items, loop_obj=loop_pool.primary_loop)
         if async_coros:
             _schedule_coros(loop_pool, async_coros)
 

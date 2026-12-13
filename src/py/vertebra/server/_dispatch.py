@@ -11,12 +11,13 @@ from typing import TYPE_CHECKING, Annotated, Any, Union, cast, get_args, get_ori
 
 import msgspec
 
-import vertebra._vertebra as _native_ext
 from vertebra._vertebra import (
+    DISCOVERY_HANDLER_ID,
     Request,
     RequestBatch,
     Response,
     drive_native_batch,
+    normalize_request_path,
     submit_batch_raw,
 )
 from vertebra.framework._exceptions import NotFoundException
@@ -93,8 +94,6 @@ __all__ = (
     "strip_mount_prefix",
 )
 
-DISCOVERY_HANDLER_ID: int = int(cast("Any", _native_ext).DISCOVERY_HANDLER_ID)
-normalize_request_path: Callable[[str], str] = cast("Any", _native_ext).normalize_request_path
 _DISCOVERY_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 _REBIND_PARAM_NAMES: frozenset[str] = frozenset({"request", "app", "state"})
 _REBIND_ANNOTATION_TYPES: tuple[type, ...] = (Request, Vertebra, State)
@@ -438,7 +437,7 @@ def dispatch_batch(
                 submit_batch_raw(raw_batch)
                 raw_batch.clear()
             drive_native_batch(
-                cast("Any", native_items),
+                native_items,
                 loop_obj=scheduler.primary_loop if scheduler is not None else None,
             )
         if async_coros:

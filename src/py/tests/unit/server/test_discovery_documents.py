@@ -7,29 +7,25 @@ import logging
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
-from typing import Any, cast
+from typing import Any
 
 import msgspec
 import pytest
 from starlette.applications import Starlette
 
-import vertebra._vertebra as _native_ext
-from vertebra._vertebra import Request, Response, discovery_publish
+from vertebra._vertebra import DISCOVERY_HANDLER_ID, Request, Response, Router, discovery_publish, discovery_withdraw
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework import Vertebra
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import FlattenedMountRoute, HandlerInfo, MountAncestor
 from vertebra.framework.app import discovery as app_discovery
-from vertebra.server import worker as worker_module
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._dispatch import _MOUNT_HANDLER_MASK
 from vertebra.server._offload import StaticMountOffloadSpec
-from vertebra.server.worker import Worker
+from vertebra.server.worker import Worker, runner
+from vertebra.server.worker import runtime as worker_runtime
 from vertebra.supervisor._worker import resolve_worker_targets
-
-DISCOVERY_HANDLER_ID: int = int(cast("Any", _native_ext).DISCOVERY_HANDLER_ID)
-discovery_withdraw: Callable[[str, str], bool] = cast("Any", _native_ext).discovery_withdraw
 
 _PUBLISH_WITHOUT_SERVER = (
     "from vertebra._vertebra import discovery_publish\n"
@@ -201,7 +197,7 @@ def published(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, bytes]]:
         return result
 
     monkeypatch.setattr(app_discovery, "discovery_publish", record)
-    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_runtime, "get_request_notify_fd", lambda: -1)
     return calls
 
 
@@ -354,11 +350,11 @@ _PREFLIGHT = (("Access-Control-Allow-Origin", "*"),)
 
 def _enter_topology(monkeypatch: pytest.MonkeyPatch, ingress: str) -> None:
     """Make the native publisher behave as ``ingress``: an embedded ingress that holds or rejects, or shm."""
-    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_runtime, "get_request_notify_fd", lambda: -1)
     if ingress == "shm":
         monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
         monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
-        monkeypatch.setattr(worker_module.runtime, "init_transport", lambda **_kwargs: None)
+        monkeypatch.setattr(worker_runtime, "init_transport", lambda **_kwargs: None)
         return
     monkeypatch.delenv("VERTEBRA_TRANSPORT_MODE", raising=False)
     held = ingress == "holds"
@@ -390,9 +386,9 @@ def _serve_single_root_batch(
     def fast_wsgi(_app: Any, batch: Any, **_kw: Any) -> None:
         outcomes.extend(("mounted", batch[index].request_id) for index in range(len(batch)))
 
-    monkeypatch.setattr(worker_module.runner, "RequestBatch", _FakeRequestBatch)
-    monkeypatch.setattr(worker_module.runner, "get_batch", next_batch)
-    monkeypatch.setattr(worker_module.runner, "drive_wsgi_batch", fast_wsgi)
+    monkeypatch.setattr(runner, "RequestBatch", _FakeRequestBatch)
+    monkeypatch.setattr(runner, "get_batch", next_batch)
+    monkeypatch.setattr(runner, "drive_wsgi_batch", fast_wsgi)
 
     with NativeSink() as sink:
         Worker(root, max_batches=1, batch_timeout_ms=10).run()
@@ -795,7 +791,7 @@ def test_ingress_route_table_preserves_mount_converters(
 
     root.mount(prefix, child)
     routes, mounts, flattened = root.ingress_route_table()
-    router = _native_ext.Router()
+    router = Router()
     for method, path, handler_id in routes:
         router.add_route(method, path, handler_id)
     for path, mount_index in mounts:

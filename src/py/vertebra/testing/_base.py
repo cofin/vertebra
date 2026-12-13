@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import msgspec
 
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import Request, Response, Router
 from vertebra.framework._exceptions import HTTPException, MethodNotAllowedException, NotFoundException
 from vertebra.framework._router import _make_handler_id
 from vertebra.framework.middleware._builtin import ProxyHeadersMiddleware
@@ -52,8 +52,6 @@ from vertebra.testing._mounts import (
     MountLifespanManager,
     _dispatch_wsgi_mount,
     _mount_cache_key,
-    _NativeRouter,
-    _new_native_router,
     _normalize_mount_prefix,
     _normalize_request_path,
     compile_test_mounts,
@@ -241,7 +239,7 @@ class _BaseTestClient:
         self._discovery_docs: dict[str, DiscoveryDocument]
         self._nested_clients: dict[int, _BaseTestClient]
         self._app_middleware_pipeline: NextHandler | None
-        self._router: _NativeRouter
+        self._router: Router
         self._table_signature: tuple[int, int, int, int, bool]
         self._websocket_router: WebSocketTestRouter | None = None
         self._compile_tables()
@@ -288,7 +286,7 @@ class _BaseTestClient:
                 _nested_caches=self._nested_mount_caches,
             )
             self._mount_cache = new_cache
-        router = _new_native_router()
+        router = Router()
         for route in self._app.routes:
             method_upper = route.method.upper()
             router.add_route(method_upper, route.path, _make_handler_id(method_upper, route.path))

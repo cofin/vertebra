@@ -1,11 +1,9 @@
 """Publish application discovery documents at active mount paths."""
 
 import logging
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 
-import vertebra._vertebra as _native_ext
-from vertebra._vertebra import discovery_publish
+from vertebra._vertebra import discovery_publish, discovery_withdraw, normalize_request_path
 
 if TYPE_CHECKING:
     from vertebra.framework.app.core import Vertebra
@@ -19,8 +17,6 @@ __all__ = (
     "withdraw_discovery_document",
 )
 logger = logging.getLogger(__name__)
-discovery_withdraw: Callable[[str, str], bool] = cast("Any", _native_ext).discovery_withdraw
-normalize_request_path: Callable[[str], str] = cast("Any", _native_ext).normalize_request_path
 
 
 def activate_discovery(app: "Vertebra", mount_path: str, *, ancestors: "tuple[Vertebra, ...]" = ()) -> None:
