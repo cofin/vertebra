@@ -5,10 +5,8 @@ import contextlib
 import inspect
 import threading
 import weakref
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
-from copy import copy, deepcopy
-from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, Self, cast
 
 import msgspec
@@ -25,12 +23,10 @@ from vertebra.extensions.sqlspec._driver.contexts import (
 from vertebra.typing import ImproperConfigurationError as VertebraImproperConfigurationError
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_optional_attr
-from vertebra.utils.serializers import decode_json, encode_json
 
 try:
     from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
-    from sqlspec.core import ParameterStyle, ParameterStyleConfig, StatementConfig, build_statement_config_from_profile
-    from sqlspec.core.cache import get_cache_config
+    from sqlspec.core import StatementConfig
     from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 except ImportError as exc:
     raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
@@ -38,7 +34,6 @@ except ImportError as exc:
 if TYPE_CHECKING:
     from uuid import UUID
 
-    from sqlspec.core import DriverParameterProfile
     from sqlspec.driver import AsyncRoutingSession, SyncRoutingSession
 
 __all__ = (
@@ -46,176 +41,7 @@ __all__ = (
     "LazyStoreAttr",
     "SyncAdapterConfig",
     "_build_companion_index",
-    "build_cached_statement_config",
-    "native_statement_config",
 )
-
-
-_STATEMENT_CONFIG_LOCK: Final = threading.RLock()
-
-
-class _StatementTemplate(NamedTuple):
-    """Reuse parameter planning while each driver owns its mutable SQLSpec state."""
-
-    dialect: str
-    caching: bool
-    parameters: ParameterStyleConfig
-    options: dict[str, Any] | None = None
-
-    def build(self) -> StatementConfig:
-        """SQLSpec's copy protocol rebuilds the parameter style and its coercion map."""
-        parameters = copy(self.parameters)
-        if self.options:
-            return StatementConfig(parameter_config=parameters, **deepcopy(self.options))
-        return StatementConfig(parameter_config=parameters, dialect=self.dialect, enable_caching=self.caching)
-
-
-@lru_cache(maxsize=128)
-def _profile_template(
-    dialect: str, profile: "DriverParameterProfile | Callable[[], DriverParameterProfile]", caching: bool
-) -> _StatementTemplate:
-    resolved = profile() if callable(profile) else profile
-    config = build_statement_config_from_profile(
-        resolved,
-        statement_overrides={"dialect": dialect, "enable_caching": caching},
-        json_serializer=encode_json,
-        json_deserializer=decode_json,
-    )
-    options = None
-    if resolved.statement_kwargs:
-        options = {k: v for k, v in resolved.statement_kwargs.items() if v is not None}
-        options.update(dialect=dialect, enable_caching=caching)
-    return _StatementTemplate(dialect, caching, config.parameter_config, options)
-
-
-def build_cached_statement_config(
-    dialect: str,
-    profile: "DriverParameterProfile | Callable[[], DriverParameterProfile]",
-    *,
-    json_serializer: Callable[[Any], str] | None = None,
-    json_deserializer: Callable[[str], Any] | None = None,
-    custom_type_coercions: Mapping[type[Any], Callable[[Any], Any]] | None = None,
-    output_transformer: Callable[[str, Any], tuple[str, Any]] | None = None,
-    **extra_overrides: Any,
-) -> StatementConfig:
-    """Build an isolated SQLSpec configuration from a profile or a zero-argument profile factory."""
-    caching = bool(get_cache_config().compiled_cache_enabled)
-    if (
-        json_serializer is None
-        and json_deserializer is None
-        and custom_type_coercions is None
-        and output_transformer is None
-        and not extra_overrides
-        and _can_cache_key(profile)
-    ):
-        with _STATEMENT_CONFIG_LOCK:
-            template = _profile_template(dialect, profile, caching)
-        return template.build()
-
-    parameters: dict[str, Any] = {}
-    if custom_type_coercions is not None:
-        parameters["type_coercion_map"] = custom_type_coercions
-    if output_transformer is not None:
-        parameters["output_transformer"] = output_transformer
-    return build_statement_config_from_profile(
-        profile() if callable(profile) else profile,
-        parameter_overrides=parameters,
-        statement_overrides={"dialect": dialect, "enable_caching": caching, **extra_overrides},
-        json_serializer=encode_json if json_serializer is None else json_serializer,
-        json_deserializer=decode_json if json_deserializer is None else json_deserializer,
-    )
-
-
-def _can_cache_key(key: object) -> bool:
-    try:
-        hash(key)
-    except TypeError:
-        return False
-    return True
-
-
-@lru_cache(maxsize=128)
-def _native_template(
-    dialect: str,
-    execution_style: ParameterStyle | None,
-    default_style: ParameterStyle,
-    inputs: frozenset[ParameterStyle],
-    outputs: frozenset[ParameterStyle],
-    preserve: bool,
-    mixed: bool,
-    coercions: tuple[tuple[type[Any], Callable[[Any], Any]], ...],
-    caching: bool,
-) -> _StatementTemplate:
-    return _StatementTemplate(
-        dialect,
-        caching,
-        ParameterStyleConfig(
-            default_parameter_style=default_style,
-            supported_parameter_styles=inputs,
-            default_execution_parameter_style=execution_style,
-            supported_execution_parameter_styles=outputs,
-            preserve_parameter_format=preserve,
-            allow_mixed_parameter_styles=mixed,
-            type_coercion_map=dict(coercions),
-            json_serializer=encode_json,
-            json_deserializer=decode_json,
-        ),
-    )
-
-
-def native_statement_config(
-    dialect: str,
-    parameter_style: ParameterStyle | None,
-    *,
-    default_style: ParameterStyle = ParameterStyle.QMARK,
-    supported_styles: Collection[ParameterStyle] | None = None,
-    supported_execution_styles: Collection[ParameterStyle] | None = None,
-    preserve_parameter_format: bool = True,
-    allow_mixed_parameter_styles: bool = False,
-    type_coercion_map: Mapping[type[Any], Callable[[Any], Any]] | None = None,
-    enable_caching: bool | None = None,
-    **overrides: Any,
-) -> StatementConfig:
-    """Build an isolated configuration for a native adapter's bind syntax."""
-    caching = bool(get_cache_config().compiled_cache_enabled if enable_caching is None else enable_caching)
-    if supported_styles is None:
-        if parameter_style is None:
-            supported_styles = tuple(ParameterStyle)
-        elif parameter_style == ParameterStyle.NAMED_COLON:
-            supported_styles = (ParameterStyle.QMARK, ParameterStyle.NAMED_COLON)
-        else:
-            supported_styles = (default_style, parameter_style)
-    if supported_execution_styles is None:
-        supported_execution_styles = tuple(ParameterStyle) if parameter_style is None else (parameter_style,)
-
-    coercions = tuple(type_coercion_map.items()) if type_coercion_map else ()
-    if not overrides and _can_cache_key(coercions):
-        with _STATEMENT_CONFIG_LOCK:
-            template = _native_template(
-                dialect,
-                parameter_style,
-                default_style,
-                frozenset(supported_styles),
-                frozenset(supported_execution_styles),
-                preserve_parameter_format,
-                allow_mixed_parameter_styles,
-                coercions,
-                caching,
-            )
-        return template.build()
-    if "parameter_config" not in overrides:
-        overrides["parameter_config"] = ParameterStyleConfig(
-            default_parameter_style=default_style,
-            supported_parameter_styles=supported_styles,
-            default_execution_parameter_style=parameter_style,
-            supported_execution_parameter_styles=supported_execution_styles,
-            preserve_parameter_format=preserve_parameter_format,
-            allow_mixed_parameter_styles=allow_mixed_parameter_styles,
-            type_coercion_map=type_coercion_map,
-            json_serializer=overrides.pop("json_serializer", encode_json),
-            json_deserializer=overrides.pop("json_deserializer", decode_json),
-        )
-    return StatementConfig(dialect=dialect, enable_caching=caching, **overrides)
 
 
 class LazyStoreAttr:

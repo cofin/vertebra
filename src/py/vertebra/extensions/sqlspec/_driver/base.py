@@ -36,8 +36,9 @@ from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver.capabilities import AsyncPipelineCapable, SyncPipelineCapable
 from vertebra.db.rls import TenantPredicate
-from vertebra.extensions.sqlspec._driver.config import AsyncAdapterConfig, SyncAdapterConfig, native_statement_config
+from vertebra.extensions.sqlspec._driver.config import AsyncAdapterConfig, SyncAdapterConfig
 from vertebra.extensions.sqlspec._driver.contexts import _DriverAsyncCursorContext, _DriverSyncCursorContext
+from vertebra.extensions.sqlspec._statement import native_statement_config
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, ensure_pyarrow, import_optional
 from vertebra.utils.serializers import TypeCodecRegistry, decode_json
@@ -82,7 +83,7 @@ except ImportError as exc:
     raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
 
 if TYPE_CHECKING:
-    from sqlspec.builder._base import QueryBuilder
+    from sqlspec.builder import QueryBuilder
     from sqlspec.core import StatementFilter
     from sqlspec.core.cache import CachedQuery
     from sqlspec.core.statement import Statement
@@ -95,8 +96,10 @@ from vertebra.extensions.sqlspec._driver.projection import (
     JsonMode,
     SyncProjection,
     WireFormat,
+    checked_status,
     hydrate_result,
     projection_config,
+    raw_json_response,
     raw_result,
     response_status,
     single_row,
@@ -111,6 +114,70 @@ __all__ = (
 )
 
 type ExceptionMapper = Callable[[BaseException], Exception | None]
+
+
+_WIRE_METHODS = {
+    None: "fetch_raw_json_value",
+    "json_bytes": "fetch_json_bytes",
+    "msgpack_bytes": "fetch_msgpack_bytes",
+}
+
+
+class _WireProjection(msgspec.Struct, frozen=True):
+    """Encode on the active connection within SQLSpec's transaction and observer lifecycle."""
+
+    format: WireFormat | None
+    status: int
+
+    def prepare(
+        self,
+        driver: "BaseSyncDriver | BaseAsyncDriver",
+        statement: "Statement | QueryBuilder",
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+    ) -> SQL:
+        """Attach the projection to this statement only, including pre-built SQL objects."""
+        config = config or driver.statement_config
+        config = config.replace(execution_args={**(config.execution_args or {}), "vertebra_wire": self})
+        prepared = driver.prepare_statement(statement, parameters, statement_config=config, kwargs=kwargs)
+        if prepared.statement_config is not config:
+            return prepared.copy(statement_config=config)
+        return prepared
+
+    def fetch(self, connection: Any, sql: str, params: Any) -> Any:
+        """Return a native response or the corresponding asynchronous operation."""
+        fetch = getattr(connection, _WIRE_METHODS[self.format])
+        return fetch(sql, params, status=self.status)
+
+    def result(
+        self,
+        driver: "BaseSyncDriver | BaseAsyncDriver",
+        cursor: Any,
+        response: RawJsonResponse | RawMsgPackResponse | None,
+    ) -> ExecutionResult:
+        """Report the native row count to SQLSpec without interpreting column values."""
+        count = None
+        if not driver.observability.is_idle:
+            if self.format is None or response is None:
+                count = int(response is not None)
+            elif self.format == "json_bytes":
+                count = len(decode_json(response.buffer_view(), type=list[msgspec.Raw]))
+            else:
+                count = _msgpack_array_length(response.buffer_view())
+        return driver.create_execution_result(
+            cursor, is_select_result=True, data_row_count=count, special_data={"vertebra_wire": response}
+        )
+
+
+def _msgpack_array_length(data: memoryview) -> int:
+    """Read the native encoder's fixarray, array16 or array32 header."""
+    marker = data[0]
+    if marker == 0xDC:
+        return int.from_bytes(data[1:3])
+    if marker == 0xDD:
+        return int.from_bytes(data[1:5])
+    return marker & 0x0F
 
 
 def _json_column_config(
@@ -163,27 +230,34 @@ def _uses_standard_dispatch(driver: "BaseSyncDriver | BaseAsyncDriver") -> bool:
         cls.build_statement_result is owner.build_statement_result
         and cls.create_execution_result is owner.create_execution_result
         and cls.dispatch_statement_execution is owner.dispatch_statement_execution
+        and cls.dispatch_special_handling is owner.dispatch_special_handling
         and cls.dispatch_execute is owner.dispatch_execute
         and cls.execute is owner.execute
     )
 
 
 def _native_projection(driver: "BaseSyncDriver | BaseAsyncDriver", name: str) -> Callable[..., Any] | None:
-    method = getattr(driver.connection, name, None)
-    if (
-        method is None
-        or driver._cache_hit_executor is None
-        or driver._auto_begin_on_write
-        or not driver.observability.is_idle
-    ):
+    if not driver._native_projections_enabled or driver._auto_begin_on_write or not driver.observability.is_idle:
         return None
-    return cast("Callable[..., Any]", method)
+    return getattr(driver.connection, name, None)
+
+
+def _wire_projection(
+    driver: "BaseSyncDriver | BaseAsyncDriver", format: WireFormat | None, status: int
+) -> Callable[..., Any] | _WireProjection | None:
+    """Use native encoding directly or within SQLSpec dispatch when its lifecycle is active."""
+    if not driver._native_projections_enabled:
+        return None
+    fetch: Callable[..., Any] | None = getattr(driver.connection, _WIRE_METHODS[format], None)
+    if fetch is not None and (driver._auto_begin_on_write or not driver.observability.is_idle):
+        return _WireProjection(format, checked_status(status))
+    return fetch
 
 
 class BaseSyncDriver(SyncProjection):
     """Base synchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
 
-    __slots__ = ("_driver_closed", "_exception_handler", "_shared_pool")
+    __slots__ = ("_driver_closed", "_exception_handler", "_native_projections_enabled", "_shared_pool")
 
     dialect: Any = "generic"
     _execution_parameter_style: ClassVar[ParameterStyle | None] = None
@@ -210,12 +284,15 @@ class BaseSyncDriver(SyncProjection):
         self._driver_closed: bool = False
         self._exception_handler: _DeferredSyncExceptionHandler = _DeferredSyncExceptionHandler(self._map_exception)
         callables = self._cache_hit_callables()
-        if callables is not None and _uses_standard_dispatch(self):
-            self.set_cached_statement_executor(
+        self._native_projections_enabled = (
+            callables is not None
+            and _uses_standard_dispatch(self)
+            and self.set_cached_statement_executor(
                 BaseSyncDriver._run_cached_statement,
                 state=(callables[0], callables[1], self._map_exception),
                 owner=self._cache_hit_owner(),
             )
+        )
 
     @property
     def native_driver(self) -> Any:
@@ -244,6 +321,9 @@ class BaseSyncDriver(SyncProjection):
         """Execute a single compiled statement against the Vertebra native cursor."""
         sql, params = self._compiled_sql(statement, statement.statement_config)
         options = statement.statement_config.execution_args
+        if options and isinstance(wire := options.get("vertebra_wire"), _WireProjection) and statement.returns_rows():
+            response = wire.fetch(self.connection, sql, params)
+            return wire.result(self, cursor, response)
         if options and (mode := options.get("vertebra_json")) and statement.returns_rows():
             rows, names = self.connection.execute_with_description(sql, params, json_decode_mode="raw")
             return _project_json_rows(self, cursor, rows, names, mode)
@@ -296,18 +376,23 @@ class BaseSyncDriver(SyncProjection):
     ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
         if return_format is not None:
             status = response_status(kwargs)
-            fetch = _native_projection(
-                self, "fetch_json_bytes" if return_format == "json_bytes" else "fetch_msgpack_bytes"
-            )
+            fetch = _wire_projection(self, return_format, status)
             if fetch is None:
                 config = _json_column_config(self, statement_config, raw=False)
                 result = SyncDriverAdapterBase.execute(
                     self, statement, *parameters, statement_config=config or statement_config, **kwargs
                 )
-                return wire_response(result.get_data() if result.data else [], return_format, status)
-            _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
-            response: RawJsonResponse | RawMsgPackResponse = self._project(fetch, sql, params, status=status)
-            return response
+            elif isinstance(fetch, _WireProjection):
+                prepared = fetch.prepare(self, statement, parameters, statement_config, kwargs)
+                result = self.dispatch_statement_execution(prepared, self.connection)
+                encoded: RawJsonResponse | RawMsgPackResponse | None = result.metadata.get("vertebra_wire")
+                if encoded is not None:
+                    return encoded
+            else:
+                _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+                response: RawJsonResponse | RawMsgPackResponse = self._project(fetch, sql, params, status=status)
+                return response
+            return wire_response(result.get_data() if result.data else [], return_format, status)
 
         if _native_projection(self, "fetch_raw_json_value") is None:
             config = _json_column_config(self, statement_config, raw=True)
@@ -338,7 +423,12 @@ class BaseSyncDriver(SyncProjection):
         **kwargs: Any,
     ) -> RawJsonResponse:
         """Return one JSON document verbatim, distinguishing SQL NULL from no rows."""
-        fetch = _native_projection(self, "fetch_raw_json_value")
+        fetch = _wire_projection(self, None, response_status)
+        if isinstance(fetch, _WireProjection):
+            prepared = fetch.prepare(self, statement, parameters, statement_config, kwargs)
+            result = self.dispatch_statement_execution(prepared, self.connection)
+            encoded: RawJsonResponse | None = result.metadata.get("vertebra_wire")
+            return encoded if encoded is not None else raw_json_response(result, response_status)
         if fetch is None:
             return super().select_raw_json_value(
                 statement, *parameters, statement_config=statement_config, response_status=response_status, **kwargs
@@ -1023,7 +1113,7 @@ class BaseSyncDriver(SyncProjection):
 class BaseAsyncDriver(AsyncProjection):
     """Base asynchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
 
-    __slots__ = ("_driver_closed", "_exception_handler", "_shared_pool")
+    __slots__ = ("_driver_closed", "_exception_handler", "_native_projections_enabled", "_shared_pool")
 
     dialect: Any = "generic"
     _execution_parameter_style: ClassVar[ParameterStyle | None] = None
@@ -1050,12 +1140,15 @@ class BaseAsyncDriver(AsyncProjection):
         self._driver_closed: bool = False
         self._exception_handler: _DeferredAsyncExceptionHandler = _DeferredAsyncExceptionHandler(self._map_exception)
         callables = self._cache_hit_callables()
-        if callables is not None and _uses_standard_dispatch(self):
-            self.set_cached_statement_executor(
+        self._native_projections_enabled = (
+            callables is not None
+            and _uses_standard_dispatch(self)
+            and self.set_cached_statement_executor(
                 BaseAsyncDriver._run_cached_statement,
                 state=(callables[0], callables[1], self._map_exception),
                 owner=self._cache_hit_owner(),
             )
+        )
 
     @property
     def native_driver(self) -> Any:
@@ -1084,6 +1177,9 @@ class BaseAsyncDriver(AsyncProjection):
         """Execute a single compiled statement asynchronously against the Vertebra native cursor."""
         sql, params = self._compiled_sql(statement, statement.statement_config)
         options = statement.statement_config.execution_args
+        if options and isinstance(wire := options.get("vertebra_wire"), _WireProjection) and statement.returns_rows():
+            response = await wire.fetch(self.connection, sql, params)
+            return wire.result(self, cursor, response)
         if options and (mode := options.get("vertebra_json")) and statement.returns_rows():
             rows, names = await self.connection.execute_with_description(sql, params, json_decode_mode="raw")
             return _project_json_rows(self, cursor, rows, names, mode)
@@ -1136,18 +1232,23 @@ class BaseAsyncDriver(AsyncProjection):
     ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
         if return_format is not None:
             status = response_status(kwargs)
-            fetch = _native_projection(
-                self, "fetch_json_bytes" if return_format == "json_bytes" else "fetch_msgpack_bytes"
-            )
+            fetch = _wire_projection(self, return_format, status)
             if fetch is None:
                 config = _json_column_config(self, statement_config, raw=False)
                 result = await AsyncDriverAdapterBase.execute(
                     self, statement, *parameters, statement_config=config or statement_config, **kwargs
                 )
-                return wire_response(result.get_data() if result.data else [], return_format, status)
-            _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
-            response: RawJsonResponse | RawMsgPackResponse = await self._project(fetch, sql, params, status=status)
-            return response
+            elif isinstance(fetch, _WireProjection):
+                prepared = fetch.prepare(self, statement, parameters, statement_config, kwargs)
+                result = await self.dispatch_statement_execution(prepared, self.connection)
+                encoded: RawJsonResponse | RawMsgPackResponse | None = result.metadata.get("vertebra_wire")
+                if encoded is not None:
+                    return encoded
+            else:
+                _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+                response: RawJsonResponse | RawMsgPackResponse = await self._project(fetch, sql, params, status=status)
+                return response
+            return wire_response(result.get_data() if result.data else [], return_format, status)
 
         if _native_projection(self, "fetch_raw_json_value") is None:
             config = _json_column_config(self, statement_config, raw=True)
@@ -1178,7 +1279,12 @@ class BaseAsyncDriver(AsyncProjection):
         **kwargs: Any,
     ) -> RawJsonResponse:
         """Return one JSON document verbatim, distinguishing SQL NULL from no rows."""
-        fetch = _native_projection(self, "fetch_raw_json_value")
+        fetch = _wire_projection(self, None, response_status)
+        if isinstance(fetch, _WireProjection):
+            prepared = fetch.prepare(self, statement, parameters, statement_config, kwargs)
+            result = await self.dispatch_statement_execution(prepared, self.connection)
+            encoded: RawJsonResponse | None = result.metadata.get("vertebra_wire")
+            return encoded if encoded is not None else raw_json_response(result, response_status)
         if fetch is None:
             return await super().select_raw_json_value(
                 statement, *parameters, statement_config=statement_config, response_status=response_status, **kwargs

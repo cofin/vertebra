@@ -13,7 +13,7 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_ms
 
 if TYPE_CHECKING:
     from sqlspec import SQLResult
-    from sqlspec.builder._base import QueryBuilder
+    from sqlspec.builder import QueryBuilder
     from sqlspec.core import StatementConfig, StatementFilter
     from sqlspec.core.statement import Statement
     from sqlspec.typing import StatementParameters
@@ -41,10 +41,10 @@ def validate_projection(return_format: WireFormat | None, json_decode_mode: Json
 
 def response_status(kwargs: dict[str, Any]) -> int:
     """Consume the status option only for wire responses."""
-    return _checked_status(kwargs.pop("response_status", 200))
+    return checked_status(kwargs.pop("response_status", 200))
 
 
-def _checked_status(status: object) -> int:
+def checked_status(status: object) -> int:
     if not isinstance(status, int) or not 100 <= status <= 599:
         msg = "HTTP status must be between 100 and 599"
         raise ValueError(msg)
@@ -58,7 +58,7 @@ def wire_response(rows: list[dict[str, Any]], format: WireFormat, status: int) -
     return RawMsgPackResponse(encode_msgpack_bytes(rows), status=status)
 
 
-def _raw_json_response(result: "SQLResult", status: int) -> RawJsonResponse:
+def raw_json_response(result: "SQLResult", status: int) -> RawJsonResponse:
     """Preserve a JSON scalar's original representation after syntax validation."""
     row = single_row(result.raw_data[0] if result.data else [], optional=False)
     if row is None or len(row) != 1:
@@ -197,9 +197,9 @@ class SyncProjection(SyncDriverAdapterBase):
         **kwargs: Any,
     ) -> RawJsonResponse:
         """Return one JSON document verbatim, distinguishing SQL NULL from no rows."""
-        _checked_status(response_status)
+        checked_status(response_status)
         result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
-        return _raw_json_response(result, response_status)
+        return raw_json_response(result, response_status)
 
     @overload
     def select[T](
@@ -434,9 +434,9 @@ class AsyncProjection(AsyncDriverAdapterBase):
         **kwargs: Any,
     ) -> RawJsonResponse:
         """Return one JSON document verbatim, distinguishing SQL NULL from no rows."""
-        _checked_status(response_status)
+        checked_status(response_status)
         result = await self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
-        return _raw_json_response(result, response_status)
+        return raw_json_response(result, response_status)
 
     @overload
     async def select[T](

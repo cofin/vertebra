@@ -14,9 +14,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict, assert_type
 import msgspec
 import pydantic
 import pytest
+from sqlspec import SQLResult
 from sqlspec.core import SQL, ParameterStyle, ParameterStyleConfig, StatementConfig
 from sqlspec.driver import (
     AsyncDriverAdapterBase,
+    ExecutionResult,
     SyncDriverAdapterBase,
 )
 from sqlspec.exceptions import (
@@ -39,7 +41,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 from sqlspec.exceptions import ImproperConfigurationError as SQLSpecConfigurationError
-from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime
+from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime, StatementEvent
 
 from tests.unit.db._doubles import settle
 from tests.unit.extensions.sqlspec._doubles import (
@@ -2281,7 +2283,7 @@ async def test_released_session_cannot_project(mode: Literal["sync", "async"]) -
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_projection_keeps_json_and_text_distinct(mode: Literal["sync", "async"]) -> None:
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
-    events: list[Any] = []
+    events: list[StatementEvent] = []
     runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
     driver = adapter(native(config), observability=runtime)
     try:
@@ -2306,7 +2308,7 @@ async def test_observed_projection_keeps_json_and_text_distinct(mode: Literal["s
 async def test_sqlite_json_numeric_affinity(mode: Literal["sync", "async"], observed: bool) -> None:
     """SQLite may store valid JSON numbers as native integers or reals."""
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
-    events: list[Any] = []
+    events: list[StatementEvent] = []
     runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
     driver = adapter(native(config), observability=runtime) if observed else adapter(native(config))
     try:
@@ -2323,5 +2325,131 @@ async def test_sqlite_json_numeric_affinity(mode: Literal["sync", "async"], obse
             assert isinstance(row["payload"], msgspec.Raw)
             assert bytes(row["payload"]) == expected
             assert row["counter"] == key
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_observed_duckdb_wire_matches_native_encoding(mode: Literal["sync", "async"]) -> None:
+    """Statement observers see row counts without changing any DuckDB cell representation."""
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "duckdb"]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    connection = native(config)
+    driver = adapter(connection, observability=runtime)
+    try:
+        sql = (
+            "SELECT INTERVAL '1 year' AS period, 18446744073709551616::HUGEINT AS n, "
+            "TIMESTAMP '2024-03-01 10:11:12' AS stamp FROM range(2)"
+        )
+        prepared = SQL(sql, statement_config=driver.statement_config)
+        for fmt, fetch in (
+            ("json_bytes", connection.fetch_json_bytes),
+            ("msgpack_bytes", connection.fetch_msgpack_bytes),
+        ):
+            expected = await settle(mode, fetch(sql))
+            for query in (sql, prepared):
+                response = await settle(mode, driver.execute(query, return_format=fmt, response_status=202))
+                assert response.status == 202
+                assert bytes(response.buffer_view()) == bytes(expected.buffer_view())
+        scalar = await settle(mode, driver.select_raw_json_value("SELECT INTERVAL '1 year'", response_status=201))
+        assert scalar.status == 201
+        assert msgspec.json.decode(scalar.buffer_view()) == {"months": 12, "days": 0, "nanos": 0}
+        with pytest.raises(NotFoundError):
+            await settle(mode, driver.select_raw_json_value("SELECT 1 WHERE false"))
+        assert [event.rows_affected for event in events] == [2, 2, 2, 2, 1, 0]
+        assert prepared.statement_config is driver.statement_config
+        for count in (16, 65536):
+            await settle(mode, driver.execute(f"SELECT 1 AS n FROM range({count})", return_format="msgpack_bytes"))
+            assert events[-1].rows_affected == count
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
+async def test_observed_json_rejects_nonfinite_numbers(mode: Literal["sync", "async"], engine: str) -> None:
+    """Encoding failures reach the statement observer and the caller."""
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, engine]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    driver = adapter(native(config), observability=runtime)
+    try:
+        with pytest.raises(ValueError, match="Non-finite"):
+            await settle(mode, driver.execute("SELECT 1e999", return_format="json_bytes"))
+        with pytest.raises(ValueError, match="Non-finite"):
+            await settle(mode, driver.select_raw_json_value("SELECT 1e999"))
+        assert [event.rows_affected for event in events] == [None, None]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_observed_wire_respects_lazy_transactions(mode: Literal["sync", "async"]) -> None:
+    """A projected write runs inside SQLSpec’s transaction and can be rolled back."""
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    driver = adapter(native(config), observability=runtime)
+    try:
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER)"))
+        driver._auto_begin_on_write = True
+        response = await settle(
+            mode, driver.execute("INSERT INTO items VALUES (?) RETURNING id", 7, return_format="json_bytes")
+        )
+        assert msgspec.json.decode(response.buffer_view()) == [{"id": 7}]
+        await settle(mode, driver.rollback())
+        assert await settle(mode, driver.select_value("SELECT COUNT(*) FROM items")) == 0
+    finally:
+        await settle(mode, driver.close())
+
+    assert [event.operation for event in events] == ["DDL", "INSERT", "SELECT"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_observed_wire_respects_custom_results(mode: Literal["sync", "async"]) -> None:
+    """A subclass can replace the selected data on every call."""
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+
+    def build_result(self: BaseSyncDriver | BaseAsyncDriver, statement: SQL, execution: ExecutionResult) -> SQLResult:
+        result: SQLResult = adapter.build_statement_result(self, statement, execution._replace(selected_data=[(42,)]))
+        return result
+
+    custom = type("Custom", (adapter,), {"build_statement_result": build_result})(native(config), observability=runtime)
+    try:
+        for _ in range(2):
+            response = await settle(mode, custom.execute("SELECT 1 AS n", return_format="msgpack_bytes"))
+            assert msgspec.msgpack.decode(response.buffer_view()) == [{"n": 42}]
+        assert [event.rows_affected for event in events] == [1, 1]
+    finally:
+        await settle(mode, custom.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
+async def test_nested_integer_limits_in_msgpack_projection(mode: Literal["sync", "async"], engine: str) -> None:
+    """Nested JSON integers must fit MessagePack without floating-point rounding."""
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, engine]
+    driver = adapter(native(config))
+    low, high = -(1 << 63), (1 << 64) - 1
+    try:
+        await settle(mode, driver.execute("CREATE TABLE docs(id INTEGER, payload JSON)"))
+        for key, value in enumerate((low, high, low - 1, high + 1)):
+            payload = f'{{"nested":[{value}]}}'
+            await settle(mode, driver.execute("INSERT INTO docs VALUES (?, ?)", key, payload))
+        sql = "SELECT payload FROM docs WHERE id = ?"
+        for key, value in enumerate((low, high)):
+            response = await settle(mode, driver.execute(sql, key, return_format="msgpack_bytes"))
+            rows = msgspec.msgpack.decode(response.buffer_view())
+            assert rows == [{"payload": {"nested": [value]}}]
+            assert isinstance(rows[0]["payload"]["nested"][0], int)
+        for key in (2, 3):
+            with pytest.raises(ValueError, match="JSON integer is out of range for MessagePack"):
+                await settle(mode, driver.execute(sql, key, return_format="msgpack_bytes"))
     finally:
         await settle(mode, driver.close())

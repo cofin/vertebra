@@ -23,8 +23,6 @@ from vertebra.extensions.sqlspec._driver.config import (
     AsyncAdapterConfig,
     LazyStoreAttr,
     SyncAdapterConfig,
-    build_cached_statement_config,
-    native_statement_config,
 )
 from vertebra.extensions.sqlspec._driver.config import (
     _AdapterLifecycleMixin as _AdapterLifecycleMixin,
@@ -74,6 +72,7 @@ from vertebra.extensions.sqlspec._driver.contexts import (
 from vertebra.extensions.sqlspec._driver.contexts import (
     _rollback_connection_sync as _rollback_connection_sync,
 )
+from vertebra.extensions.sqlspec._statement import build_cached_statement_config, native_statement_config
 
 __all__ = (
     "AsyncAdapterConfig",

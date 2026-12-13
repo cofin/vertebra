@@ -57,7 +57,7 @@ from vertebra.db.adapters.spanner import (
 )
 from vertebra.db.adapters.spanner._farmhash import farm_fingerprint64 as farmhash_fingerprint64
 from vertebra.db.adapters.spanner.core import SpannerCore
-from vertebra.extensions.sqlspec._driver import native_statement_config
+from vertebra.extensions.sqlspec._statement import native_statement_config
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError

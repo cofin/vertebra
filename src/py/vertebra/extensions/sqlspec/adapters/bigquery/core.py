@@ -39,7 +39,7 @@ from vertebra._vertebra import (
 )
 from vertebra.db.adapters.bigquery import BigQueryConfig, BigQueryCore, ObjectRef
 from vertebra.db.arrow import ArrowCursor
-from vertebra.extensions.sqlspec._driver import build_cached_statement_config
+from vertebra.extensions.sqlspec._statement import build_cached_statement_config
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError

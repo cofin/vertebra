@@ -34,7 +34,7 @@ from sqlspec.exceptions import (
 from sqlspec.utils.type_converters import build_decimal_converter
 
 from vertebra.db.adapters.mysql.config import MySQLConfig
-from vertebra.extensions.sqlspec._driver import build_cached_statement_config
+from vertebra.extensions.sqlspec._statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 

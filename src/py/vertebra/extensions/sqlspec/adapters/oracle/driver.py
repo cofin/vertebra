@@ -35,7 +35,7 @@ from vertebra.extensions.sqlspec.adapters.oracle.data_dictionary import (
 from vertebra.utils.module_loader import import_optional_attr
 
 if TYPE_CHECKING:
-    from sqlspec.builder._base import QueryBuilder
+    from sqlspec.builder import QueryBuilder
     from sqlspec.core import StatementFilter
     from sqlspec.core.statement import Statement
     from sqlspec.driver import ExecutionResult

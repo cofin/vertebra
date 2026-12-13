@@ -53,7 +53,7 @@ from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra._vertebra import NotFoundError as NativeNotFoundError
 from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.db.adapters.oracle.core import OracleCore
-from vertebra.extensions.sqlspec._driver.config import native_statement_config
+from vertebra.extensions.sqlspec._statement import native_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 

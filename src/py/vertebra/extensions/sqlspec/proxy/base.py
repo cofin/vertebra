@@ -224,12 +224,7 @@ class _BaseProxyDriverMixin:
     def _can_project(self, owner: type[Any]) -> bool:
         """Use the normal SQLSpec pipeline for observers, automatic transactions and custom drivers."""
         driver = cast("Any", self)
-        return (
-            type(self) is owner
-            and driver._cache_hit_executor is not None
-            and not driver._auto_begin_on_write
-            and driver.observability.is_idle
-        )
+        return type(self) is owner and not driver._auto_begin_on_write and driver.observability.is_idle
 
     @staticmethod
     def _raise_for_error(response: BrokerRPCResponse) -> None:
