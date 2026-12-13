@@ -129,6 +129,16 @@ def _coerce_pyarrow_table(pa: Any, data: Any, columns: Sequence[str] | None = No
                     return pa.Table.from_batches([converted])
                 return converted
             return _coerce_pyarrow_table(pa, converted, columns=columns)
+    if (
+        columns
+        and isinstance(data, (list, tuple))
+        and all(isinstance(row, (list, tuple)) and len(row) == len(columns) for row in data)
+    ):
+        arrays = zip(*data, strict=True) if data else (() for _ in columns)
+        try:
+            return pa.Table.from_arrays([pa.array(values) for values in arrays], names=list(columns))
+        except (pa.ArrowInvalid, pa.ArrowTypeError):
+            pass
     dict_rows, cols = _coerce_dict_rows(data, columns=columns)
     if not dict_rows:
         if cols:
@@ -143,32 +153,26 @@ def _write_vtbarrow_cursor(
     columns: Sequence[str] | None = None,
 ) -> ArrowCursor:
     """Write a PyArrow table or row sequence into a VTBARROW POSIX SHM ArrowCursor."""
+    if isinstance(data, ArrowCursor) and (view := data.buffer_view()):
+        row_count = data.row_count
+        native = NativeArrowCursor.write_ipc_to_shm(ArrowCursor._next_shm_segment_name(), view, row_count)
+        return ArrowCursor(native, columns=data.columns, used_shm=True, row_count=row_count)
+
     pa = import_optional("pyarrow")
-    if pa is not None:
+    if pa is None:
+        rows, names = _coerce_dict_rows(data, columns=columns)
+        payload = memoryview(encode_json_bytes(rows))
+        row_count = len(rows)
+    else:
         table = _coerce_pyarrow_table(pa, data, columns=columns)
         sink = pa.BufferOutputStream()
         with pa.ipc.new_stream(sink, table.schema) as writer:
             writer.write_table(table)
-        ipc_bytes = sink.getvalue().to_pybytes()
-        shm_name = ArrowCursor._next_shm_segment_name()
-        row_count = int(table.num_rows)
-        native_cur = NativeArrowCursor.write_ipc_to_shm(shm_name, ipc_bytes, row_count)
-        return ArrowCursor(
-            native_cur,
-            columns=tuple(str(c) for c in table.column_names),
-            used_shm=True,
-            row_count=row_count,
-        )
-    dict_rows, cols = _coerce_dict_rows(data, columns=columns)
-    json_bytes = encode_json_bytes(dict_rows)
-    shm_name = ArrowCursor._next_shm_segment_name()
-    native_cur = NativeArrowCursor.write_ipc_to_shm(shm_name, json_bytes, len(dict_rows))
-    return ArrowCursor(
-        native_cur,
-        columns=tuple(cols),
-        used_shm=True,
-        row_count=len(dict_rows),
-    )
+        payload = memoryview(sink.getvalue())
+        row_count = table.num_rows
+        names = table.column_names
+    native = NativeArrowCursor.write_ipc_to_shm(ArrowCursor._next_shm_segment_name(), payload, row_count)
+    return ArrowCursor(native, columns=names, used_shm=True, row_count=row_count)
 
 
 def _unlink_arrow_shm(shm_name: str, cursor: ArrowCursor | None = None) -> bool:

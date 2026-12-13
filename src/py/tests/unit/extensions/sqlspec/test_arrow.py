@@ -19,6 +19,7 @@ from tests.unit.extensions.sqlspec._doubles import (
 )
 from vertebra.db.arrow import ArrowCursor
 from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver, SQLiteSyncDriver
+from vertebra.extensions.sqlspec.provider import arrow as provider_arrow
 
 
 @pytest.mark.anyio
@@ -252,3 +253,33 @@ async def test_base_drivers_arrow_dispatch_branches_on_native_streaming() -> Non
     async_fallback = SampleAsyncAdapter(_CursorOnlyAsyncConn())
     assert async_fallback.dispatch_select_stream(SQL("SELECT id FROM items"), chunk_size=2) is None
     assert (await async_fallback.select_to_arrow("SELECT id FROM items")).rows_affected == 1
+
+
+def test_provider_passes_existing_ipc_directly_to_shm(monkeypatch: pytest.MonkeyPatch) -> None:
+    table = pa.table({"id": [1, 2]})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    data = sink.getvalue()
+
+    def unexpected_table(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("existing IPC should be copied directly into shared memory")
+
+    monkeypatch.setattr(provider_arrow, "_coerce_pyarrow_table", unexpected_table)
+    original = ArrowCursor(data, row_count=2, columns=["id"])
+    with provider_arrow._write_vtbarrow_cursor(original) as result:
+        assert result.buffer_view().cast("B") == memoryview(data).cast("B")
+        assert result.row_count == 2
+        assert result.columns == ["id"]
+    assert original.to_pylist() == table.to_pylist()
+
+
+@pytest.mark.parametrize("rows", [[], [(1, "abc"), (2, "def")]])
+def test_provider_positional_rows_preserve_schema(rows: list[tuple[int, str]], monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_dicts(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("rectangular positional rows should feed Arrow arrays directly")
+
+    monkeypatch.setattr(provider_arrow, "_coerce_dict_rows", unexpected_dicts)
+    with provider_arrow._write_vtbarrow_cursor(rows, columns=["id", "name"]) as result:
+        assert result.columns == ["id", "name"]
+        assert result.to_pylist() == [{"id": i, "name": name} for i, name in rows]

@@ -81,7 +81,18 @@ class ArrowFlightSerializer:
 class ObjectStoreBackend(ObjectStoreBase):
     """SQLSpec ObjectStoreBase implementation backed by Vertebra's native ObjectStore."""
 
-    __slots__ = ("_async_store", "_base_path", "_closed", "_owns_store", "_sync_store", "protocol", "store_uri")
+    __slots__ = (
+        "_async_store",
+        "_base_path",
+        "_closed",
+        "_local_root",
+        "_owns_store",
+        "_parsed_store_uri",
+        "_store_prefix",
+        "_sync_store",
+        "protocol",
+        "store_uri",
+    )
 
     backend_type: ClassVar[str] = "vertebra"
 
@@ -152,13 +163,14 @@ class ObjectStoreBackend(ObjectStoreBase):
         self._base_path = combined_prefix
         self._owns_store = not isinstance(target, (SyncObjectStore, AsyncObjectStore))
         self._closed = False
-        if store is not None and isinstance(uri, str) and uri.strip():
-            self.store_uri = uri
-            parsed_scheme = urlparse(uri).scheme
-            self.protocol = self._normalize_protocol(parsed_scheme or sync_store.scheme)
-        else:
-            self.store_uri = sync_store.url
-            self.protocol = self._normalize_protocol(sync_store.scheme)
+        self.store_uri = uri if store is not None and isinstance(uri, str) and uri.strip() else sync_store.url
+        parsed = self._parsed_store_uri = urlparse(self.store_uri)
+        self.protocol = self._normalize_protocol(parsed.scheme or sync_store.scheme)
+        self._store_prefix = parsed.path.strip("/")
+        self._local_root: Path | None = None
+        if self.protocol == "file":
+            authority = parsed.netloc if parsed.netloc.lower() != "localhost" else ""
+            self._local_root = Path(unquote(authority + parsed.path)).resolve()
 
     @property
     def closed(self) -> bool:
@@ -222,16 +234,14 @@ class ObjectStoreBackend(ObjectStoreBase):
     def resolve_uri(self, path: str | Path) -> str:
         """Resolve a backend-relative path to its unsigned canonical address."""
         resolved = self._qualify(path)
-        parsed = urlparse(self.store_uri)
-        if self.protocol == "file":
-            raw_root = (
-                unquote(parsed.netloc + parsed.path)
-                if parsed.netloc and parsed.netloc.lower() != "localhost"
-                else unquote(parsed.path)
-            )
-            root = Path(raw_root)
-            return str((root / resolved).resolve()) if resolved else str(root.resolve())
-        joined = "/".join(part.strip("/") for part in (parsed.path, resolved) if part.strip("/"))
+        parsed = self._parsed_store_uri
+        if self._local_root is not None:
+            candidate = (self._local_root / resolved).resolve()
+            if not candidate.is_relative_to(self._local_root):
+                msg = f"Path traversal outside storage root rejected: {path}"
+                raise ValueError(msg)
+            return str(candidate)
+        joined = "/".join(part for part in (self._store_prefix, resolved.strip("/")) if part)
         authority = f"{parsed.scheme}://{parsed.netloc}"
         if parsed.netloc:
             return f"{authority}/{joined}" if joined else authority
@@ -684,16 +694,16 @@ class ObjectStoreBackend(ObjectStoreBase):
         if "://" not in stripped:
             return stripped
         parsed_in = urlparse(stripped)
-        parsed_store = urlparse(self.store_uri)
+        parsed_store = self._parsed_store_uri
         in_proto = self._normalize_protocol(parsed_in.scheme)
-        store_proto = self._normalize_protocol(parsed_store.scheme or self.protocol)
-        if in_proto != store_proto:
+        if in_proto != self.protocol:
             msg = f"URI scheme {parsed_in.scheme!r} does not match store URI {self.store_uri!r}"
             raise ValueError(msg)
         if in_proto == "file":
-            if parsed_in.netloc and parsed_in.netloc.lower() != "localhost":
-                return unquote(parsed_in.netloc + parsed_in.path)
-            return unquote(parsed_in.path)
+            authority = parsed_in.netloc if parsed_in.netloc.lower() != "localhost" else ""
+            local_path = unquote(authority + parsed_in.path)
+            self._reject_traversal(local_path)
+            return local_path
         if in_proto == "memory":
             if parsed_store.netloc and parsed_in.netloc and parsed_in.netloc != parsed_store.netloc:
                 msg = f"Memory store authority {parsed_in.netloc!r} does not match {self.store_uri!r}"
@@ -703,7 +713,7 @@ class ObjectStoreBackend(ObjectStoreBase):
             msg = f"URI bucket {parsed_in.netloc!r} does not match store URI {self.store_uri!r}"
             raise ValueError(msg)
         rel_path = parsed_in.path.lstrip("/")
-        store_prefix = parsed_store.path.strip("/")
+        store_prefix = self._store_prefix
         if store_prefix and rel_path.startswith(f"{store_prefix}/"):
             rel_path = rel_path[len(store_prefix) + 1 :]
         elif store_prefix and rel_path == store_prefix:
@@ -728,14 +738,8 @@ class ObjectStoreBackend(ObjectStoreBase):
         """Normalize a relative, URI-qualified, or local-root-qualified path into an ObjectStore key."""
         raw_str = path.as_posix() if isinstance(path, Path) else str(path)
         raw_str = self._strip_matching_uri_prefix(raw_str)
-        if self.protocol == "file":
-            parsed = urlparse(self.store_uri)
-            raw_root = (
-                unquote(parsed.netloc + parsed.path)
-                if parsed.netloc and parsed.netloc.lower() != "localhost"
-                else unquote(parsed.path)
-            )
-            local_root = Path(raw_root).resolve()
+        local_root = self._local_root
+        if local_root is not None:
             candidate = Path(raw_str)
             if candidate.is_absolute():
                 resolved_candidate = candidate.resolve()

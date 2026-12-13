@@ -1935,3 +1935,23 @@ async def test_fastpath_zero_copy_arrow_cursor_and_streaming_storage() -> None:
     )
     assert dj_resp is not None
     assert bytes(dj_resp.body) == b"PAR1-binary-data"
+
+
+def test_store_qualification_reuses_parsed_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    local = SQLSpecObjectStoreBackend(store=SyncObjectStore.from_local(tmp_path))
+    cloud = SQLSpecObjectStoreBackend("gs://bucket/prefix", store=SyncObjectStore.from_local(tmp_path))
+    parse = sqlspec_storage_mod.urlparse
+
+    def track(url: str) -> Any:
+        assert url not in (local.store_uri, cloud.store_uri)
+        return parse(url)
+
+    monkeypatch.setattr(sqlspec_storage_mod, "urlparse", track)
+    assert local.resolve_uri("object.bin") == str(tmp_path / "object.bin")
+    assert cloud.resolve_uri("gs://bucket/prefix/object.bin") == "gs://bucket/prefix/object.bin"
+    with pytest.raises(ValueError, match="bucket"):
+        cloud.resolve_uri("gs://other/file")
+    with pytest.raises(ValueError, match="traversal"):
+        local.resolve_uri("../other")
+    with pytest.raises(ValueError, match="traversal"):
+        local.resolve_uri(f"{tmp_path.as_uri()}/%2e%2e/other")
