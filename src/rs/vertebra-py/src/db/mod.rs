@@ -21,15 +21,13 @@ use arrow_py::MAX_PYLIST_ROWS;
 use cursor::{ARROW_ARRAY_STREAM_CAPSULE_NAME, ARROW_SCHEMA_CAPSULE_NAME, ArrowBacking};
 
 pub use codecs::{
-    PgCopyRowBatch, ResolvedTnsAlias, decode_alloydb_metadata_response,
-    decode_oracle_vector_binary, decode_oracle_vector_f32, decode_oracle_vector_f64,
-    decode_oracle_vector_i8, decode_oson_payload, decode_pgcopy_rows, decode_pgvector_bit,
-    decode_pgvector_f16, decode_pgvector_f32, duckdb_bootstrap_statements,
+    PgCopyRowBatch, ResolvedTnsAlias, decode_oracle_vector_binary, decode_oracle_vector_f32,
+    decode_oracle_vector_f64, decode_oracle_vector_i8, decode_oson_payload, decode_pgcopy_rows,
+    decode_pgvector_bit, decode_pgvector_f16, decode_pgvector_f32, duckdb_bootstrap_statements,
     encode_alloydb_metadata_exchange, encode_oracle_vector_binary, encode_oracle_vector_f32,
     encode_oracle_vector_f64, encode_oracle_vector_i8, encode_oson_payload, encode_pg_jsonb,
     encode_pgcopy_rows, encode_pgvector_bit, encode_pgvector_f16, encode_pgvector_f32,
     encode_ttc_session_attrs, parse_tnsnames_ora, resolve_tns_alias, rewrite_mssql_placeholders,
-    strip_pg_jsonb_header,
 };
 pub use cursor::ArrowCursor;
 pub use dialers::{
@@ -48,8 +46,6 @@ pub fn register_db_bindings(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(aws_rds_root_ca_pem, m)?)?;
     m.add_function(wrap_pyfunction!(encode_alloydb_metadata_exchange, m)?)?;
-    m.add_function(wrap_pyfunction!(decode_alloydb_metadata_response, m)?)?;
-    m.add_function(wrap_pyfunction!(strip_pg_jsonb_header, m)?)?;
     m.add_function(wrap_pyfunction!(encode_pg_jsonb, m)?)?;
     m.add_function(wrap_pyfunction!(encode_pgcopy_rows, m)?)?;
     m.add_function(wrap_pyfunction!(decode_pgcopy_rows, m)?)?;

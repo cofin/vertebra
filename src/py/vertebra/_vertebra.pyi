@@ -151,7 +151,6 @@ __all__ = [
     "cancel_request_sleep",
     "classify_jsonrpc_frame",
     "clear_request_notification",
-    "decode_alloydb_metadata_response",
     "decode_gemini_embed_grpc_frame_to_batch",
     "decode_oracle_vector_binary",
     "decode_oracle_vector_f32",
@@ -245,8 +244,6 @@ __all__ = [
     "sse_open_topic",
     "sse_publish",
     "stable_hash64",
-    "stream_file_chunks",
-    "strip_pg_jsonb_header",
     "submit_batch_raw",
     "submit_stream_frame",
     "submit_topic_subscription",
@@ -254,10 +251,7 @@ __all__ = [
     "truncate",
     "truncate_utf8_bytes",
     "try_get_batch",
-    "uuid4_hex",
-    "uuid4_str",
     "uuid4_u128",
-    "uuid7_str",
     "uuid7_u128",
     "validate_identifier",
 ]
@@ -1060,12 +1054,6 @@ def submit_topic_subscription(
 def _set_stream_sink(
     sink: Callable[[int, int, int, list[tuple[bytes, bytes]], bytes], bool | None] | None = None,
 ) -> None: ...
-def stream_file_chunks(
-    path: str,
-    start: int | None = None,
-    end: int | None = None,
-    chunk_size: int = 65536,
-) -> list[bytes]: ...
 def run_wsgi_callable(
     app: object,
     environ: WsgiEnviron,
@@ -1806,8 +1794,6 @@ def encode_alloydb_metadata_exchange(
     oauth2_token: str = "",
     iam_auth: bool = True,
 ) -> bytes: ...
-def decode_alloydb_metadata_response(data: bytes) -> tuple[int, str]: ...
-def strip_pg_jsonb_header(data: bytes) -> bytes: ...
 def encode_pg_jsonb(data: bytes) -> bytes: ...
 def encode_pgcopy_rows(rows: list[list[bytes | None]]) -> bytes: ...
 def decode_pgcopy_rows(data: bytes) -> list[list[bytes | None]]: ...
@@ -2062,10 +2048,7 @@ def humanize_rate(
     precision: int = 1,
 ) -> str: ...
 def uuid4_u128() -> int: ...
-def uuid4_str() -> str: ...
-def uuid4_hex() -> str: ...
 def uuid7_u128() -> int: ...
-def uuid7_str() -> str: ...
 def nanoid_generate(size: int = 21) -> str: ...
 
 class TaskPanicError(RuntimeError):

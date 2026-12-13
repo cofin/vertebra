@@ -1,4 +1,4 @@
-"""Tests for the native FFI bridge (Ch6)."""
+"""Tests for the native FFI bridge."""
 
 import asyncio
 import base64
@@ -58,6 +58,22 @@ from vertebra.server._dispatch import (
 )
 from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.server._loops import EventLoopPool
+
+
+def test_native_bridge_exports() -> None:
+    exports = set(vars(_native))
+    assert {"encode_pg_jsonb", "uuid4_u128", "uuid7_u128", "submit_batch_raw"} <= exports
+    assert not exports.intersection(
+        {
+            "decode_alloydb_metadata_response",
+            "stream_file_chunks",
+            "strip_pg_jsonb_header",
+            "submit_results",
+            "uuid4_hex",
+            "uuid4_str",
+            "uuid7_str",
+        }
+    )
 
 
 def test_vertebra_response_construct_basic() -> None:

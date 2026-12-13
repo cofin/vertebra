@@ -157,23 +157,8 @@ pub fn uuid4_u128() -> u128 {
 }
 
 #[pyfunction]
-pub fn uuid4_str() -> String {
-    id::uuid4_str()
-}
-
-#[pyfunction]
-pub fn uuid4_hex() -> String {
-    id::uuid4_hex()
-}
-
-#[pyfunction]
 pub fn uuid7_u128() -> u128 {
     id::uuid7_u128()
-}
-
-#[pyfunction]
-pub fn uuid7_str() -> String {
-    id::uuid7_str()
 }
 
 #[pyfunction]
@@ -209,10 +194,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(humanize_number, m)?)?;
     m.add_function(wrap_pyfunction!(humanize_rate, m)?)?;
     m.add_function(wrap_pyfunction!(uuid4_u128, m)?)?;
-    m.add_function(wrap_pyfunction!(uuid4_str, m)?)?;
-    m.add_function(wrap_pyfunction!(uuid4_hex, m)?)?;
     m.add_function(wrap_pyfunction!(uuid7_u128, m)?)?;
-    m.add_function(wrap_pyfunction!(uuid7_str, m)?)?;
     m.add_function(wrap_pyfunction!(nanoid_generate, m)?)?;
     Ok(())
 }
