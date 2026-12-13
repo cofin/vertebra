@@ -78,9 +78,10 @@ class _BaseCacheStore:
         arena_bytes: int | None = None,
         shared_state: _MemoryState | None = None,
         l1_store: Any = None,
+        min_capacity: int = 1,
     ) -> tuple[str, str]:
-        if isinstance(capacity, bool) or capacity < 1:
-            raise ValueError("capacity must be >= 1")
+        if type(capacity) is not int or capacity < min_capacity:
+            raise ValueError(f"capacity must be >= {min_capacity}, got {capacity}")
         scheme = _keys.parse_url_scheme(url)
         if l1_url is not None and _keys.parse_url_scheme(l1_url) == "shm":
             _, l1_params = _keys._parse_shm_url(l1_url)

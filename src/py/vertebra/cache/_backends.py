@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
 from vertebra.cache import _keys
@@ -31,7 +32,25 @@ __all__ = (
     "_SyncObjectBackend",
     "_SyncRespBackend",
     "_SyncSharedBackend",
+    "ttl_milliseconds",
+    "ttl_seconds",
 )
+
+
+def ttl_milliseconds(expires_in: int | timedelta | None) -> int | None:
+    """Round a positive key-value lifetime up to a whole millisecond."""
+    if expires_in is None:
+        return None
+    seconds = expires_in.total_seconds() if isinstance(expires_in, timedelta) else expires_in
+    if seconds <= 0:
+        raise ValueError("expires_in must be a positive duration")
+    return _keys._resolve_px_ms(seconds)
+
+
+def ttl_seconds(expires_in: int | timedelta | None) -> float | None:
+    """Convert a key-value lifetime to seconds at the driver's precision."""
+    ms = ttl_milliseconds(expires_in)
+    return None if ms is None else ms / 1000
 
 
 class _SyncCacheBackend(Protocol):
@@ -120,6 +139,10 @@ class _SyncCacheBackend(Protocol):
 
 class _AsyncCacheBackend(Protocol):
     """Internal asynchronous backend protocol delegated to by ``AsyncCacheStore``."""
+
+    async def remaining_ttl(self, key: str) -> float | None:
+        """Return the remaining lifetime in seconds when available."""
+        ...
 
     async def get(self, key: str) -> bytes | None:
         """Return live cached bytes for ``key`` or ``None``, updating backend stats."""
@@ -359,6 +382,11 @@ class _AsyncMemoryBackend(_BaseMemoryBackend):
 
     __slots__ = ()
 
+    async def remaining_ttl(self, key: str) -> float | None:
+        """Return the remaining lifetime in seconds when available."""
+        hit = self._state.get_with_expiry(key, record_stats=False)
+        return None if hit is None else self._remaining_ttl(hit[1])
+
     async def get(self, key: str) -> bytes | None:
         """Return live cached bytes for ``key`` or ``None``, updating memory stats."""
         return self._get_sync(key)
@@ -586,6 +614,10 @@ class _AsyncSharedBackend(_BaseSharedBackend):
     """Asynchronous POSIX shared-memory cache backend holding a non-optional ``SharedCache``."""
 
     __slots__ = ()
+
+    async def remaining_ttl(self, key: str) -> float | None:
+        """Return the remaining lifetime in seconds when available."""
+        return None
 
     async def get(self, key: str) -> bytes | None:
         """Retrieve cached bytes for ``key`` from shared memory."""
@@ -929,6 +961,14 @@ class _AsyncRespBackend(_BaseRespBackend):
         """Return the underlying asynchronous Redis or Valkey driver."""
         return self._driver
 
+    async def remaining_ttl(self, key: str) -> float | None:
+        """Return the remaining lifetime in seconds when available."""
+        pttl = getattr(self._driver, "pttl", None)
+        if pttl is None:
+            return None
+        remaining = await pttl(self._driver_key(key))
+        return None if remaining < 0 else float(remaining) / 1000
+
     async def get(self, key: str) -> bytes | None:
         """Fetch ``key`` from the RESP server and update hit/miss counters."""
         return self._record_get(await self._driver.get(self._driver_key(key)))
@@ -939,7 +979,13 @@ class _AsyncRespBackend(_BaseRespBackend):
         raw = self._record_get(await self._driver.get(dkey))
         if raw is None:
             return None
-        return raw, self._remaining_pttl(await self._driver.pttl(dkey))
+        pttl = getattr(self._driver, "pttl", None)
+        if pttl is None:
+            return raw, None
+        remaining = await pttl(dkey)
+        if remaining == -2:
+            return None
+        return raw, None if remaining < 0 else remaining / 1000
 
     async def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
         """Store ``value`` under ``key`` with optional millisecond ``PX`` expiry."""
@@ -952,14 +998,17 @@ class _AsyncRespBackend(_BaseRespBackend):
     async def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool:
         """Insert ``value`` using ``SET ... NX`` when ``key`` is absent."""
         dkey = self._driver_key(key)
+        execute = getattr(self._driver, "execute_command", None)
         if effective_ttl is not None and effective_ttl <= 0:
-            return not bool(await self._driver.execute_command("EXISTS", dkey))
-        if effective_ttl is not None:
-            res = await self._driver.execute_command(
-                "SET", dkey, value, "PX", _keys._resolve_px_ms(effective_ttl), "NX"
-            )
+            return not await self.has(key)
+        px = _keys._resolve_px_ms(effective_ttl) if effective_ttl is not None else None
+        if execute is None:
+            set_value: Any = self._driver.set
+            res = await set_value(dkey, value, px=px, nx=True)
+        elif px is None:
+            res = await execute("SET", dkey, value, "NX")
         else:
-            res = await self._driver.execute_command("SET", dkey, value, "NX")
+            res = await execute("SET", dkey, value, "PX", px, "NX")
         return res is not None and res is not False
 
     async def delete(self, key: str) -> bool:
@@ -1430,6 +1479,10 @@ class _AsyncObjectBackend(_BaseObjectBackend):
     def replace_store(self, store: AsyncObjectStore) -> None:
         """Replace the underlying object store handle in place."""
         self._store = store
+
+    async def remaining_ttl(self, key: str) -> float | None:
+        """Return the remaining lifetime in seconds when available."""
+        return None
 
     async def get(self, key: str) -> bytes | None:
         """Retrieve live cached bytes for ``key`` from object storage."""

@@ -838,10 +838,8 @@ async def test_append_capped_driver_script_arguments() -> None:
     assert sync_store.delete_capped("log") is True
     assert driver.calls[-1][1] == ("DEL", "{vtb:capped:log}:log", "{vtb:capped:log}:seq")
 
-    async_store = AsyncCacheStore("memory://", key_prefix="vtb:capped:")
     async_driver = _AsyncRecordingDriver()
-    async_store._state = None
-    async_store._driver = cast("Any", async_driver)
+    async_store = AsyncCacheStore.from_driver(cast("Any", async_driver), key_prefix="vtb:capped:", capacity=0)
     assert await async_store.append_capped("log", b"v", maxlen=4) == 7
     assert async_driver.calls[-1][2] == (b"v", 4, 0, "")
     assert await async_store.read_capped("log") == (3, [b"a", b"b"])
@@ -1302,3 +1300,62 @@ def test_cache_envelope_rejects_truncated_or_bad_magic(bad_frame: bytes | memory
     """Truncated or bad-magic envelopes raise ``ValueError`` for bytes and memoryview inputs."""
     with pytest.raises(ValueError, match="Invalid cache object envelope magic or version"):
         _decode_envelope(bad_frame)
+
+
+@pytest.mark.anyio
+async def test_driver_cache_capacity_renewal_and_snapshot() -> None:
+    now = [10.0]
+    disabled = AsyncCacheStore.from_driver(capacity=0)
+    await disabled.set("a", b"old")
+    assert await disabled.set_if_absent("a", b"new")
+    assert await disabled.get("a") is None
+    assert disabled.l1_snapshot() == {}
+
+    cache = AsyncCacheStore.from_driver(capacity=2, key_prefix="p:", _clock=lambda: now[0])
+    assert await cache.set_if_absent("a", b"1")
+    assert not await cache.set_if_absent("a", b"2")
+    await cache.set("b", b"2")
+    assert await cache.get_and_renew("a", renew_for=4, renew_only_expiring=True) == b"1"
+    assert await cache.remaining_ttl("a") is None
+    await cache.set("c", b"3")
+    assert list(cache.l1_snapshot()) == ["p:a", "p:c"]
+    assert await cache.get_and_renew("a", renew_for=2) == b"1"
+    now[0] += 1
+    assert await cache.remaining_ttl("a") == 1
+    assert await cache.get_and_renew("a", renew_for=4, renew_only_expiring=True) == b"1"
+    snapshot = cache.l1_snapshot()
+    assert snapshot["p:a"] == (b"1", 15.0)
+    now[0] = 15
+    assert cache.l1_snapshot() == {"p:c": (b"3", None)}
+    assert "p:a" in snapshot
+
+
+@pytest.mark.anyio
+async def test_injected_cache_does_not_retain_failed_writes_or_expired_reads() -> None:
+    class Driver:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, bytes, int | None, bool]] = []
+
+        async def set(self, key: str, value: bytes, *, px: int | None = None, nx: bool = False) -> bool:
+            self.calls.append((key, value, px, nx))
+            if not nx:
+                raise ConnectionError
+            return True
+
+        async def get(self, key: str) -> bytes:
+            return b"expiring"
+
+        async def pttl(self, key: str) -> int:
+            return -2
+
+    driver = Driver()
+    cache = AsyncCacheStore.from_driver(cast("Any", driver), key_prefix="p:")
+    assert cache.driver is cast("Any", driver)
+    assert await cache.set_if_absent("a", b"1", ttl=0.25)
+    assert driver.calls == [("p:a", b"1", 250, True)]
+    assert await cache.get("a") == b"1"
+    cache.invalidate_l1([b"p:a"])
+    assert await cache.get("a") is None
+    with pytest.raises(ConnectionError):
+        await cache.set("b", b"2")
+    assert not cache.l1_snapshot()

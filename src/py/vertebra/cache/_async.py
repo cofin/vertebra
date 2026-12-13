@@ -16,7 +16,7 @@ from vertebra.cache._sync import SyncCacheStore, _BaseCacheStore
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 
     from vertebra.cache._memory import _MemoryState
     from vertebra.cache._types import CacheStats
@@ -90,6 +90,92 @@ class AsyncCacheStore(_BaseCacheStore):
         )
 
     @classmethod
+    def from_driver(
+        cls,
+        driver: AsyncValkeyDriver | AsyncRedisDriver | None = None,
+        *,
+        key_prefix: str = "vertebra:",
+        capacity: int = 2048,
+        client_tracking: bool = True,
+        is_valkey: bool = False,
+        default_ttl: float | None = None,
+        _clock: Callable[[], float] | None = None,
+    ) -> Self:
+        """Use an existing driver with a local LRU, or only the LRU when omitted.
+
+        Set capacity to zero to disable local retention. Closing the store also closes its driver.
+        """
+        instance = cls.__new__(cls)
+        url = "memory://" if driver is None else "valkey://" if is_valkey else "redis://"
+        scheme, prefix = instance._init_common(
+            url=url,
+            l1_url=None,
+            capacity=capacity,
+            min_capacity=0,
+            default_ttl=default_ttl,
+            key_prefix=key_prefix,
+            clock=_clock,
+        )
+        if driver is None:
+            instance._bind_backend(instance._build_backend(scheme=scheme, url=url))
+        else:
+            instance._bind_backend(
+                _AsyncRespBackend(
+                    driver, key_prefix=prefix, default_ttl=default_ttl, capacity=capacity, is_valkey=is_valkey
+                )
+            )
+            if capacity:
+                instance._l1 = cls(capacity=capacity, key_prefix=prefix, default_ttl=default_ttl, _clock=_clock)
+                if client_tracking and hasattr(driver, "add_invalidation_listener"):
+                    driver.add_invalidation_listener(instance.invalidate_l1)
+        return instance
+
+    def invalidate_l1(self, keys: Iterable[str | bytes]) -> None:
+        """Evict logical or driver-prefixed keys from local memory."""
+        state = self._l1._state if self._l1 is not None else self._state
+        if state is not None:
+            for key in keys:
+                text = key.decode() if isinstance(key, bytes) else key
+                state.delete(text.removeprefix(self._key_prefix))
+
+    def l1_snapshot(self) -> dict[str, tuple[bytes, float | None]]:
+        """Return live prefixed keys and their local values and deadlines in LRU order."""
+        state = self._l1._state if self._l1 is not None else self._state
+        return state.snapshot_entries(key_prefix=self._key_prefix) if state is not None else {}
+
+    async def remaining_ttl(self, key: str) -> float | None:
+        """Inspect the lifetime in seconds without changing recency or hit counters."""
+        if self._l1 is not None and self._l1._state is not None:
+            hit = self._l1._state.get_with_expiry(key, record_stats=False)
+            if hit is not None:
+                return None if hit[1] is None else max(0.0, hit[1] - self._l1._clock())
+        return await self._backend.remaining_ttl(key)
+
+    async def get_and_renew(
+        self, key: str, *, renew_for: float | None = None, renew_only_expiring: bool = False
+    ) -> bytes | None:
+        """Fetch a value and optionally extend its lifetime, preserving permanent keys on request."""
+        if renew_for is None:
+            return await self.get(key)
+        if renew_only_expiring:
+            value = await self.get(key)
+            if value is not None and await self.remaining_ttl(key) is not None:
+                await self.touch(key, ttl=renew_for)
+            return value
+        value = await self._l1.get(key) if self._l1 is not None else None
+        if value is None:
+            value = await self._get(key)
+        else:
+            self._backend.record_hit()
+        if value is not None:
+            await self.set(key, value, ttl=renew_for)
+        return value
+
+    async def set_if_absent(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
+        """Insert only if the key has no live value."""
+        return await self.add(key, value, ttl=ttl)
+
+    @classmethod
     def from_sync(cls, sync_store: SyncCacheStore) -> Self:
         """Create an ``AsyncCacheStore`` sharing in-process or SHM state with ``sync_store``.
 
@@ -136,13 +222,12 @@ class AsyncCacheStore(_BaseCacheStore):
             await self.delete(key)
             return
 
+        await self._set(key, value, effective_ttl)
         if self._l1 is not None:
             if self._l1._scheme == "shm" and len(value) > self._l1._shm_max_value_bytes:
                 await self._l1.delete(key)
             else:
                 await self._l1.set(key, value, ttl=ttl)
-
-        await self._set(key, value, effective_ttl)
 
     async def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
         """Store ``value`` only if ``key`` is absent or expired, returning True when inserted."""
@@ -175,9 +260,13 @@ class AsyncCacheStore(_BaseCacheStore):
     async def touch(self, key: str, *, ttl: float | None = None) -> bool:
         """Refresh the expiration timestamp for ``key``, returning True if a live key existed."""
         effective_ttl = self._effective_ttl(ttl)
+        touched = await self._backend.touch(key, effective_ttl)
         if self._l1 is not None:
-            await self._l1.touch(key, ttl=ttl)
-        return await self._backend.touch(key, effective_ttl)
+            if touched:
+                await self._l1.touch(key, ttl=ttl)
+            else:
+                await self._l1.delete(key)
+        return touched
 
     async def incr(self, key: str, delta: int = 1) -> int:
         """Increment an integer value stored at ``key`` or initialize missing keys to ``delta``."""
@@ -291,21 +380,9 @@ class AsyncCacheStore(_BaseCacheStore):
         await self._backend.aclose()
 
     @property
-    def _driver(self) -> AsyncValkeyDriver | AsyncRedisDriver | None:
+    def driver(self) -> AsyncValkeyDriver | AsyncRedisDriver | None:
+        """Return the configured Redis or Valkey driver, if any."""
         return self._backend.driver if isinstance(self._backend, _AsyncRespBackend) else None
-
-    @_driver.setter
-    def _driver(self, value: AsyncValkeyDriver | AsyncRedisDriver | None) -> None:
-        if value is not None:
-            self._bind_backend(
-                _AsyncRespBackend(
-                    value,
-                    key_prefix=self._key_prefix,
-                    default_ttl=self._default_ttl,
-                    capacity=self._capacity,
-                    is_valkey=self._scheme in _keys._VALKEY_SCHEMES,
-                )
-            )
 
     @property
     def _store(self) -> AsyncObjectStore | None:
