@@ -279,6 +279,7 @@ Chapter 01 changes core wire, routing, discovery, and FFI contracts documented i
 | `R-03` / `#351` | Label unrenderable 500 errors with route `media_type` | `ch01:t05` |
 | `R-03` | Register `TopicSubscription` and `GrpcResponseStream` in `_DIRECT_SUBMIT_TYPES` and Rust finalize dispatch | `ch01:t05`, `ch01:t10` |
 | `R-03` | Fix `_asgi/_ws_bridge.py` `_SESSION_OWNERS_LOCK`, owner-checked pop, and `CancelledError`/`RuntimeError` in `_forward` | `ch01:t03` |
+| `R-03` | Compile explicit guard parameters and reflect their dependencies in OpenAPI | `ch01:t26` |
 
 ## 5. Implementation Plan
 
@@ -299,6 +300,8 @@ Every concurrent step contains tasks with separate `files:` and `tests:` sets, a
 - **Step 11 (1 task, final `_vertebra` + `vertebra-server` rebuild + stubtest)**: `ch01:t19`
 - **Step 12 (5 parallel, separate files)**: `ch01:t20`, `ch01:t21`, `ch01:t22`, `ch01:t23`, `ch01:t25`
 - **Step 13 (1 task, after `ch01:t23`)**: `ch01:t24`
+
+- **Step 14**: `ch01:t26` follows `ch01:t22` in the OpenAPI module.
 
 ### Task Checklist
 
@@ -327,6 +330,7 @@ Every concurrent step contains tasks with separate `files:` and `tests:` sets, a
 - [ ] `ch01:t23` — Hand ASGI apps the request path as sent (`tasks/t23-asgi-scope-path-as-sent.md`)
 - [ ] `ch01:t24` — Rebuild mounted-app requests from the path as sent (`tasks/t24-mounted-apps-receive-path-as-sent.md`)
 - [ ] `ch01:t25` — Route Django and WSGI fastpaths on the path as sent (`tasks/t25-extension-fastpaths-route-on-path-as-sent.md`)
+- [ ] `ch01:t26` — Compile guard parameters and dependency declarations (`tasks/t26-guard-parameters-and-dependencies.md`)
 
 ### Chapter Verification Commands
 

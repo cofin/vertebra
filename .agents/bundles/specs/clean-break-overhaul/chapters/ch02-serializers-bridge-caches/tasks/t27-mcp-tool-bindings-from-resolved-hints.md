@@ -6,7 +6,7 @@ title: "Resolve MCP tool dependency bindings from the hints the Tool resolved at
 description: "Let inspect_callable_bindings and DIRegistry.resolve_callable_bindings accept resolved hints, expose the Tool signature and hints, and pass them from ToolHandlers._invoke_tool_with_di, so a tool whose dependency type is local to the defining function resolves at call time at any stack depth."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -33,7 +33,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: eb524a03
 sources:
   - id: di-core
     resource: "repo:src/py/vertebra/framework/di/_core.py::inspect_callable_bindings"

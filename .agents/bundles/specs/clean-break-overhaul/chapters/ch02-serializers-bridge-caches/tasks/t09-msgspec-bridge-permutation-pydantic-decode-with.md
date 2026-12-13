@@ -25,7 +25,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: 8a0d5302
+commit: 0cc59cfc
 sources:
   - id: msgspec-bridge
     resource: "repo:src/rs/vertebra-py/src/msgspec_bridge.rs::decode_pydantic_from_buffer"
@@ -46,7 +46,7 @@ Add the four `msgspec_bridge.rs` acceleration primitives for `#341` on top of `c
 1. `ColumnPermutationPlan` positional `PyObject_Vectorcall` Struct hydration (bypassing keyword argument matching when query columns match or permute a contiguous prefix of `__struct_fields__`).
 2. Reuse cached `__pydantic_validator__.validate_python` from `TypeDispatchEntry` in `hydrate_one_vectorcall` and `hydrate_rows_vectorcall` (eliminating per-call `getattr` probes).
 3. Zero-copy `decode_pydantic_from_buffer` (direct pass-through when `buffer_owner_ptr` is `PyBytes`/`PyByteArray`, plus cached `pydantic_accepts_memoryview` probe with `PyTypeError | PyValueError` fallback fixing `pydantic_core 2.50.5` gRPC/buffer decoding).
-4. `decode_with_from_buffer` and `decode_with_from_slice` helpers for direct pre-compiled decoder vectorcall (exposed on `Request` and `WsgiInput` in `ch02:t10`).
+4. Exporter-backed decode helpers for direct pre-compiled decoder vectorcall (exposed on `Request` and `WsgiInput` in `ch02:t10`).
 
 Out of scope: `Request.decode_with` / `WsgiInput.decode_with` method bindings (`ch02:t10`) and Python driver/ORM edits (`ch02:t11`).
 
@@ -84,26 +84,17 @@ Out of scope: `Request.decode_with` / `WsgiInput.decode_with` method bindings (`
    - `hydrate_rows_vectorcall` computes `plan` ONCE before iterating rows so every row executes zero string/keyword hashing.
 2. **Cached `__pydantic_validator__` in row hydration**:
    - In `hydrate_one_vectorcall` and `hydrate_rows_vectorcall`, obtain `dispatch_box = lookup_or_create_dispatch_box(py, schema_type)?` once and fetch `pydantic_val = dispatch_box.get().entry.get_or_init_pydantic_validate_python(py, schema_type)?`, eliminating per-call `schema_type.getattr("__pydantic_validator__")` + `.getattr("validate_python")`.
-3. **Zero-copy `decode_pydantic_from_buffer` & `pydantic_core` fallback**:
-   - Signature remains `pub fn decode_pydantic_from_buffer<'py>(py: Python<'py>, buffer_owner_ptr: *mut ffi::PyObject, validator_or_type: &Bound<'py, PyAny>, raw_fallback: &[u8]) -> PyResult<Bound<'py, PyAny>>`.
-   - Look up `dispatch_box = lookup_or_create_dispatch_box(py, validator_or_type)?` and `validate_fn = entry.get_or_init_pydantic_validate_json(py, validator_or_type)?`.
-   - **Fast path 1 (zero-copy `bytes` / `bytearray`)**: If `!buffer_owner_ptr.is_null()` and `(ffi::PyBytes_Check(buffer_owner_ptr) != 0 || ffi::PyByteArray_Check(buffer_owner_ptr) != 0)`, pass `buffer_owner_ptr` directly to `PyObject_Vectorcall(validate_fn, [buffer_owner_ptr])` with zero copy.
-   - **Fast path 2 (PEP 3118 `memoryview` probe cached per type)**: If `entry.pydantic_accepts_memoryview.load(Ordering::Relaxed)` is `true`, try calling `validate_fn` with an ephemeral `PyMemoryView_FromObject(buffer_owner_ptr)` (when non-null) or `PyMemoryView_FromMemory(raw_fallback)`.
-     - If the `memoryview` call fails with `PyTypeError`: store `entry.pydantic_accepts_memoryview.store(false, Ordering::Relaxed)` immediately and retry with `PyBytes_FromStringAndSize(raw_fallback)`.
-     - If the `memoryview` call fails with `PyValueError` (catching `pydantic_core.ValidationError` `json_type`, which inherits `ValueError`): retry with `PyBytes_FromStringAndSize(raw_fallback)` first, and store `entry.pydantic_accepts_memoryview.store(false, Ordering::Relaxed)` **ONLY if the `PyBytes` retry succeeds**. If the `PyBytes` retry also fails (for example malformed JSON on call #1), keep `pydantic_accepts_memoryview` unchanged as `true` and return the `PyBytes` error so malformed JSON on call #1 never disables `memoryview` zero-copy for buffer-capable validators.
-   - **Fast path 3 (cached `pydantic_core` path)**: When `pydantic_accepts_memoryview` is `false`, skip the `memoryview` attempt completely and call `PyBytes_FromStringAndSize(raw_fallback)` directly with zero exception overhead.
-   - Apply the same `decode_pydantic_from_buffer(py, ptr::null_mut(), ty, payload)` path inside `decode_grpc_payload_slice` for `DispatchKind::Pydantic` so gRPC Pydantic decoding also works cleanly on `pydantic_core 2.50.5`.
-4. **`decode_with_from_buffer` and `decode_with_from_slice`**:
-   - `pub fn decode_with_from_buffer<'py>(py: Python<'py>, buffer_owner_ptr: *mut ffi::PyObject, decoder: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>>`: creates `PyMemoryView_FromObject(buffer_owner_ptr)`, invokes `PyObject_Vectorcall(decoder.as_ptr(), [mv], 1 | PY_VECTORCALL_ARGUMENTS_OFFSET, ptr::null_mut())`, decrefs `mv`, and returns the result with zero cache lookup and zero copy.
-   - `pub fn decode_with_from_slice<'py>(py: Python<'py>, slice: &[u8], decoder: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>>`: invokes `vectorcall_with_memoryview(py, decoder.as_ptr(), slice, false)`.
+3. Pydantic validators receive the original bytes or a read-only view that owns its exporter. Retry with bytes for incompatible validators. Cache incompatibility on TypeError or a successful retry after ValueError. A malformed payload must not disable the fast path.
+4. A custom decoder can return a view or retain any slice of it. Pass an exporter-backed view even for an empty input. A gRPC frame view pins the body containing that frame.
+5. Vectorcall requires distinct string keywords and writable scratch space when the offset flag is set. Validate names once per batch or cached schema and propagate exceptions from instance checks.
 
 ## Edge Cases & Error Semantics
 
 - **Middle optional field omitted**: `class S(Struct): a: int; b: int = 0; c: int = 0` with `columns = ("c", "a")` has indices `{0, 2}`, which is NOT the contiguous prefix `0..2`, so `build_column_permutation_plan` selects `Keywords` and sets `a` and `c` accurately while `b` stays `0`.
 - **Trailing optional field omitted**: Same `S` with `columns = ("b", "a")` covers contiguous prefix `0..2`, so `Permuted([1, 0])` calls `S(row[1], row[0])` positionally and `c` takes default `0`.
 - **`kw_only=True` Struct**: `build_column_permutation_plan` returns `Keywords` so `msgspec` never raises `TypeError: positional arguments not allowed`.
-- **Duplicate or unknown columns**: `build_column_permutation_plan` returns `Keywords` so `msgspec` raises its standard `TypeError`.
-- **Empty buffer on `decode_with_from_slice`**: Uses `NonNull::<u8>::dangling().as_ptr()` with length `0` so `PyMemoryView_FromMemory` never receives a null data pointer.
+- **Duplicate or unknown columns**: `build_column_permutation_plan` returns `Keywords` and duplicate keys raise `TypeError` before dispatch.
+- Empty input yields an empty read-only view with a live exporter.
 - **Invalid JSON on `decode_pydantic_from_buffer`**: Genuine JSON syntax or schema validation errors propagate cleanly as `pydantic_core.ValidationError` without being swallowed, and malformed JSON on call #1 for a buffer-capable validator raising `ValueError` leaves `pydantic_accepts_memoryview` as `true` because the `PyBytes` retry also fails.
 
 ## Public-Seam Test Blueprint
@@ -117,7 +108,7 @@ In `src/rs/vertebra-py/src/msgspec_bridge.rs` `#[cfg(test)] mod tests`:
   - Direct zero-copy pass-through with a `PyBytes` `buffer_owner_ptr`.
   - Custom buffer-accepting validator receiving a `memoryview` directly without copy, including a negative-first test where malformed JSON raises `ValueError` on call #1 and call #2 still receives a `memoryview` (`pydantic_accepts_memoryview` remains `true`).
   - Real `pydantic.BaseModel` (`pydantic_core`) decoding cleanly on first and second calls (asserting `pydantic_accepts_memoryview` flips to `false` after first probe and genuine schema validation errors still raise `ValidationError`).
-- `decode_with_from_slice` test invoking `msgspec.json.Decoder(MyStruct).decode` directly and propagating `DecodeError` on malformed JSON.
+- the decoder test invoking `msgspec.json.Decoder(MyStruct).decode` directly and propagating `DecodeError` on malformed JSON.
 
 ## Verification
 
@@ -132,7 +123,7 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-py msgspec_bridge -q
 - `ColumnPermutationPlan` hydrates matching and permuted `msgspec.Struct` rows positionally via `PyObject_Vectorcall` with `kwnames = NULL`, falling back safely to `Keywords` for `kw_only`, middle-omitted defaults, duplicates, unknown columns, and non-Struct types.
 - `hydrate_one_vectorcall` and `hydrate_rows_vectorcall` read cached `__pydantic_validator__.validate_python` from `TypeDispatchEntry`.
 - `decode_pydantic_from_buffer` passes `PyBytes`/`PyByteArray` owners zero-copy and caches `pydantic_accepts_memoryview` cleanly (flipping to `false` on `PyTypeError` or only when a `PyValueError` `PyBytes` retry succeeds).
-- `decode_with_from_buffer` and `decode_with_from_slice` compile cleanly and pass Rust unit tests.
+- Rust tests cover decoder results, empty buffers and errors.
 
 ## Notes & Discoveries
 

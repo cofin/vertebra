@@ -6,7 +6,7 @@ title: "Assert the A2A bridge request by its JSON wire shape"
 description: "Make test_remote_a2a_bridge_sends_v03_slash_method compare the request after a JSON encode and decode, because to_json_builtins keeps tuple fields as tuples and the transport double sees the payload before it is encoded."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -25,7 +25,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 5c36c8a9
 sources:
   - id: json-builtins
     resource: "repo:src/py/vertebra/utils/serializers/_json.py::to_json_builtins"

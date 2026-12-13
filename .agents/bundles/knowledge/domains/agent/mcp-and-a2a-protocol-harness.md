@@ -252,6 +252,8 @@ With a Redis or Valkey `cache_store`, `HubStreamBroker` runs in shared mode: `pu
 
 ## 2. MCP Request-Path State
 
+A tool captures its signature and resolved annotations at registration. MCP uses both to bind dependencies at invocation, so types defined in a local scope still resolve after the declaring function returns.
+
 - **Combined schema digest.** `SchemaDigestCache` (Rust, with the Python twin `_FallbackSchemaDigestCache`) keeps an order-independent sum: `contribution(key, digest) = fnv1a_64(key_utf8 ++ digest.to_le_bytes())` and `combined` is the wrapping sum over all entries. `put` subtracts the replaced contribution and adds the new one under the write lock, so `combined_etag()` returns a stored `"W/<16 hex>"` string; an empty cache returns `"W/0000000000000000"`. `classify_jsonrpc_frame` reads only `method`, `id`, and the presence of `result`/`error`, skipping other values with `IgnoredAny`, and parses payloads of 64 KiB or more with the GIL released. [^src-vertebra-py-src-agent-rs]
 - **Call shapes at registration.** `callable_shape` (`agent/core/jsonrpc.py`) reads `inspect.signature` once. `JSONRPCRouter`, `SkillCatalog.add_listener`, `ToolRegistry.add_listener`/`register_completion`, and `MCPCore` (subscription authorizer) store the shape; `UNKNOWN_CALL_SHAPE` marks a callable without a signature and is compared with `is`. [^src-agent-mcp-registry-py]
 - **Catalog caches.** `ToolRegistry` stores sorted views, projected tool mappings, and compiled template patterns until the matching `register_*` call; `generation` advances per registration. `SkillsBinding` builds packages, nested-file merges, and manifest entries once per `SkillCatalog.generation`. [^src-agent-mcp-registry-py] [^src-agent-mcp-skills-py]

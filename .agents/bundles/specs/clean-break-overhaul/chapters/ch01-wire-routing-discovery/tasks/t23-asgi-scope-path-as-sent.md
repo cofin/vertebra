@@ -13,12 +13,13 @@ depends_on:
   - "ch01:t19"
 read_set:
   - "src/rs/vertebra-py/src/asgi/scope.rs:363-392"
-  - "src/rs/vertebra-py/src/asgi/scope.rs::strip_root_path"
+  - "src/rs/vertebra-py/src/headers.rs::strip_root_path"
   - "src/rs/vertebra-py/src/asgi/scope.rs:895-1000"
   - "src/rs/vertebra-py/src/request.rs:352-362"
   - "src/rs/vertebra-py/src/asgi/batch.rs:285-295"
   - "src/py/tests/unit/server/test_asgi_scope_and_extensions.py:441-500"
 files:
+  - src/rs/vertebra-py/src/headers.rs
   - src/rs/vertebra-py/src/asgi/scope.rs
 tests:
   - src/py/tests/unit/server/test_asgi_scope_and_extensions.py

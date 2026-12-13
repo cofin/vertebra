@@ -3,7 +3,7 @@ type: Task
 id: "ch02:t10"
 chapter_id: ch02-serializers-bridge-caches
 title: "Expose Request.decode_with & WsgiInput.decode_with and update _vertebra.pyi stubs"
-description: "Add Request.decode_with and WsgiInput.decode_with PyO3 methods backed by msgspec_bridge::decode_with_*, pass ptr::null_mut() from WsgiInput.decode_pydantic_json so unread slices build PyMemoryView_FromMemory without reading post-EOF __getbuffer__, update _vertebra.pyi, and add Python-side integration tests."
+description: "Pin request bodies and unread WSGI bytes for the lifetime of decoder views and test the public methods."
 worksheet_format: full
 status: stable
 state: completed
@@ -45,7 +45,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: 8a0d5302
+commit: 0cc59cfc
 sources:
   - id: py-request
     resource: "repo:src/rs/vertebra-py/src/request.rs::Request"
@@ -67,7 +67,7 @@ blocked_reason: null
 
 ## Objective & Scope Boundary
 
-Expose `Request.decode_with(decoder)` and `WsgiInput.decode_with(decoder)` over zero-copy PEP 3118 `memoryview` buffers, and fix `WsgiInput.decode_pydantic_json` to pass `ptr::null_mut()` to `decode_pydantic_from_buffer` so buffer-accepting validators receive a `PyMemoryView_FromMemory(rem)` view over the unread bytes instead of a post-EOF 0-byte `WsgiInput::__getbuffer__` view[^py-request][^py-wsgi-input]. Update `src/py/vertebra/_vertebra.pyi` with typed signatures[^py-stubs]. Run the serialized `make dev-ext EXT=core` extension rebuild and `python -m mypy.stubtest vertebra._vertebra` check in Step 4 (isolated from concurrent Python pytest workers). Add Python integration tests in `src/py/tests/unit/server/test_zero_copy_buffer.py` covering `#340` and `#341` (`decode_with`, `ColumnPermutationPlan`, `GenericAlias`/`UnionType` caching, `kw_len > 32` mappings, `KeyError` vs `RuntimeError`, and Pydantic `memoryview`/zero-copy decoding).
+Expose `Request.decode_with(decoder)` and `WsgiInput.decode_with(decoder)` with read-only PEP 3118 views. Each view retains its exporter even after the decoder returns [^py-request] [^py-wsgi-input]. Update `src/py/vertebra/_vertebra.pyi` with typed signatures[^py-stubs]. Run the serialized `make dev-ext EXT=core` extension rebuild and `python -m mypy.stubtest vertebra._vertebra` check in Step 4 (isolated from concurrent Python pytest workers). Add Python integration tests in `src/py/tests/unit/server/test_zero_copy_buffer.py` covering `#340` and `#341` (`decode_with`, `ColumnPermutationPlan`, `GenericAlias`/`UnionType` caching, `kw_len > 32` mappings, `KeyError` vs `RuntimeError`, and Pydantic `memoryview`/zero-copy decoding).
 
 Out of scope: `Request.from_parts` / `TransportNode` layout changes (`ch01`) and FastAPI `CompiledRoute` adoption (`ch02:t12`).
 
@@ -80,32 +80,8 @@ Out of scope: `Request.from_parts` / `TransportNode` layout changes (`ch01`) and
 
 ## Symbol & Signature Contracts
 
-1. **`src/rs/vertebra-py/src/request.rs`**[^py-request]:
-   - Add method right after `decode_msgspec`:
-     ```rust
-     pub fn decode_with<'py>(
-         slf: Bound<'py, Self>,
-         decoder: &Bound<'py, PyAny>,
-     ) -> PyResult<Bound<'py, PyAny>> {
-         let py = slf.py();
-         crate::msgspec_bridge::decode_with_from_buffer(py, slf.as_ptr(), decoder)
-     }
-     ```
-2. **`src/rs/vertebra-py/src/wsgi/input.rs`**[^py-wsgi-input]:
-   - Add `decode_with`:
-     ```rust
-     pub fn decode_with<'py>(
-         &mut self,
-         py: Python<'py>,
-         decoder: &Bound<'py, PyAny>,
-     ) -> PyResult<Bound<'py, PyAny>> {
-         let data = self.source.as_slice();
-         let remaining = &data[self.pos.min(data.len())..];
-         self.pos = data.len();
-         crate::msgspec_bridge::decode_with_from_slice(py, remaining, decoder)
-     }
-     ```
-   - In `WsgiInput::decode_pydantic_json` (`src/rs/vertebra-py/src/wsgi/input.rs:167-181`): keep `WsgiInputSource` (`Snapshot { batch, index }` and `Owned(Bytes)`) and `source_clone` pinning the unread byte range `rem = &source_clone.as_slice()[start..]`, and pass `ptr::null_mut()` instead of `slf.as_ptr()` to `crate::msgspec_bridge::decode_pydantic_from_buffer(py, ptr::null_mut(), validator_or_type, rem)`. Because `borrow.pos = len` runs before calling `decode_pydantic_from_buffer`, `WsgiInput::__getbuffer__` (`src/rs/vertebra-py/src/wsgi/input.rs:224`) would yield an empty 0-byte view if `slf.as_ptr()` were passed; passing `ptr::null_mut()` lets `decode_pydantic_from_buffer` build `PyMemoryView_FromMemory(rem)` directly over the exact unread bytes for both unread (`start == 0`) and partially read (`start > 0`) inputs.
+1. Request decoders export the immutable request body without copying.
+2. WSGI decoders capture the unread range and advance the input cursor to EOF before invoking Python. The exported range pins its storage independently of the cursor. Release mutable borrows before callbacks.
 3. **`src/py/vertebra/_vertebra.pyi`**[^py-stubs]:
    - Add to both `Request` (after `decode_pydantic_json`) and `WsgiInput` (after `decode_pydantic_json`):
      ```python
@@ -143,7 +119,7 @@ uv run --no-sync pytest src/py/tests/unit/server/test_zero_copy_buffer.py -q --t
 ## Acceptance Criteria
 
 - `Request.decode_with` and `WsgiInput.decode_with` are exposed, documented in `_vertebra.pyi`, and pass `mypy.stubtest vertebra._vertebra`.
-- `WsgiInput.decode_pydantic_json` passes `ptr::null_mut()` to `decode_pydantic_from_buffer` so unread and partially read byte ranges construct a non-empty `PyMemoryView_FromMemory(rem)` view without touching post-EOF `WsgiInput::__getbuffer__`.
+- A decoder may keep a subview after the input is released. Reading the original input inside the callback returns EOF.
 - All Rust tests, `python -m mypy.stubtest vertebra._vertebra`, ruff, and Python zero-copy buffer tests exit `0`.
 
 ## Notes & Discoveries

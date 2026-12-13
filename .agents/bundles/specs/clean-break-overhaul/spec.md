@@ -313,7 +313,7 @@ Work is partitioned into eight cohesive chapters coordinated through [the chapte
 
 ### Chapter Execution Checklist
 
-- [~] ch02-serializers-bridge-caches — `msgspec>=0.23.0`, Unified Serializer Pool, L1/L2 `msgspec_bridge.rs`, Vectorcall Hydration & Struct GC Safety (chapters/ch02-serializers-bridge-caches/spec.md)
+- [x] [eb524a03] ch02-serializers-bridge-caches — `msgspec>=0.23.0`, Unified Serializer Pool, L1/L2 `msgspec_bridge.rs`, Vectorcall Hydration & Struct GC Safety (chapters/ch02-serializers-bridge-caches/spec.md)
 - [~] ch01-wire-routing-discovery — Wire Protocol v2, PyO3 `matchit` Router, Discovery, Ingress TLS/WS Wiring & WS Bridge (chapters/ch01-wire-routing-discovery/spec.md)
 - [~] ch03-sqlspec-data-plane — Route-Scoped Lock-Free `SQLSpecPlugin`, Direct DB-to-HTTP `RawJsonResponse`/`RawMsgPackResponse` & Driver/Pipeline Cleanups (chapters/ch03-sqlspec-data-plane/spec.md)
 - [ ] ch04-runtime-drivers-ingress-perf — DuckDB `prepare_cached`, SQLite Caches, 2-Hop Async Drivers, Storage & Ingress Fast Paths, Benchmark Parity (chapters/ch04-runtime-drivers-ingress-perf/spec.md)
@@ -363,11 +363,8 @@ make bench
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Root Spec State**: `status: stable`, `state: active`, `plan_revision: 4`, verified against code commit `ea74084` on `feat/clean-break-overhaul`. Execution is paused.
-- **On HEAD**: `ch02:t01`–`ch02:t26` (commit `8a0d5302`), `ch01:t01`–`ch01:t19` (commit `ea60b4a6`), and the Redoc CDN pin and `Session.clear()` ID rotation (commit `eae372aa`). Neither chapter has had an independent review.
-- **Measured on `ea74084`**: `ruff`, `mypy`, `pyright`, `mypy.stubtest vertebra._vertebra`, `cargo fmt`, `cargo clippy`, and `cargo test` for `vertebra-core`, `vertebra-http`, and `vertebra-py` pass. The Python unit suite reports 19,336 passed, 36 failed, and one collection error; `test_mount_and_parent_routes_share_a_prefix` fails at server startup; `python -m tools.scripts.review_setup validate` reports one error.
-- **Open Tasks That Clear Those Failures**: `ch02:t27` (MCP tool dependency bindings from resolved hints) and `ch02:t28` (A2A bridge test asserts the wire shape); `ch01:t20` (stale route matcher references), `ch01:t21` (flatten only isolated mounts), `ch01:t22` (unresolvable PEP 695 aliases), `ch01:t23` (ASGI `scope["path"]` as sent), `ch01:t24` (mounted-app requests from the path as sent), and `ch01:t25` (Django and WSGI fastpaths route on the path as sent).
+- The next chapter is `ch01-wire-routing-discovery`. The task worksheets track implementation commits and the chapter specs record reviews.
 - **Path Contract (`#356`)**: `Request.path` is normalized for native handlers; `Request.raw_path` is the bytes as sent; ASGI `scope["path"]`, WSGI `PATH_INFO`, and framework URL matching use the path as sent, so mounted and primary ASGI and WSGI apps keep their own trailing-slash rules.
-- **Worksheet Refinement Against `ea74084`**: every `ch01` and `ch02` open worksheet is at `plan_revision: 4`. In `ch03`, `ch04`, `ch05`, and `ch07`, the worksheets marked `plan_revision: 4` are re-anchored to HEAD; the worksheets still at `plan_revision: 3` in those chapters, and all of `ch06` and `ch08`, keep anchors from `ac9f8e6` and need `/black_belt_studio:spec refine` before their chapter runs. A script comparison with HEAD finds stale line anchors or removed symbols in 128 of the 199 worksheets written at `ac9f8e6`.
-- **Run Order**: `ch02:t27`–`ch02:t28`, `ch01:t20`–`ch01:t25`, the full Python unit suite, then `ch03` -> `ch04` -> `ch05` -> `ch07` -> `ch06` -> `ch08`, each after its remaining worksheets are refined. The spec then closes out, a range review covers `main..HEAD`, and one PR from `feat/clean-break-overhaul` closes `#339`–`#356` and `#359`.
-- **Follow-Up Issues Outside This PR**: `#366`–`#370` (Pydantic v2, `attrs`, Django, and SQLAlchemy bridge and hydration work) and `#371`–`#375` (remaining Litestar v3 alignment).
+- The routing chapter covers guard arguments and OpenAPI dependency declarations informed by Litestar PRs #5361 and #4896.
+- Check each remaining chapter against the current symbols before implementation. The execution order is SQLSpec, runtime and drivers, dead code, frontend, module splits, then annotations and verification.
+- The branch targets #339–#356 and #359. Track #360–#375 separately except where their behavior overlaps the contracts above.
