@@ -4,7 +4,7 @@ description: Use when implementing or debugging HTTP/1.1, HTTP/2, HTTP/3, or gRP
 ---
 
 <!-- truth: start -->
-- **Crate**: `src/rs/vertebra-http` (`main.rs`, `server.rs`, `response.rs`, `routing.rs`, `batcher.rs`, `dispatcher/{mod,bridge,shm,shm_reader,streams}.rs`, `http3.rs`, `grpc.rs`, `sse.rs`, `pubsub.rs`, `ws_mount.rs`, `cors.rs`, `compression.rs`, `assets.rs`, `payload.rs`, `multipart.rs`).
+- **Crate**: `src/rs/vertebra-http` (`main.rs`, `server.rs`, `response/`, `routing.rs`, `batcher.rs`, `dispatcher/{mod,bridge,shm,shm_reader,streams}.rs`, `http3.rs`, `grpc.rs`, `sse.rs`, `pubsub.rs`, `ws_mount.rs`, `cors.rs`, `compression.rs`, `assets/`, `payload.rs`, `multipart.rs`).
 - **Stream Delivery**: `ResponseStreamRegistry` (`dispatcher/streams.rs`) unifies progressive `PendingResponse::streaming` backpressure across `BridgeCorrelation` (`deliver_blocking`) and `shm_reader::drain_worker` (`deliver`).
 - **Payload Bounds**: Enforce `payload_limits`, `multipart_limits`, and `max_grpc_message_size` via `collect_bounded_body` before buffering into memory or SHM (`HTTP-01`).
 - **Backpressure**: `BackpressureController` sheds excess load with `503 Service Unavailable` and `Retry-After`; priority routes bypass admission shedding (`HTTP-02`).
@@ -40,7 +40,7 @@ Implementation guide for the Rust Hyper/Tokio/Quinn ingress engine, `response::h
 3. **Radix Router & Offload Paths (`HTTP-08`, `HTTP-10`)**:
    - Keep `RouteTable` (`routing.rs`) path normalization (`normalize_typed_path` in `vertebra-core/src/router.rs`) and FNV-1a handler hashes identical between Rust and Python (`vertebra.framework._router`).
    - Keep mounted sub-apps (`MOUNT_HANDLER_BASE | mount_idx`) out of matchit: `Router` resolves them by longest prefix for every HTTP method, after a parent miss or a parent catch-all no deeper than the prefix, and builds only through `Router::from_table`.
-   - Canonicalize static asset offload paths (`assets.rs`) and verify the resolved path remains inside the configured root directory.
+   - Canonicalize static asset offload paths (`assets/`) and verify the resolved path remains inside the configured root directory.
 
 4. **Graceful Connection Draining & Feature Gates (`HTTP-03`, `HTTP-09`, `HTTP-12`)**:
    - Propagate `CancellationToken` shutdown across HTTP/1.1 keep-alive loops, HTTP/2 `GOAWAY` frames, HTTP/3 Quinn endpoints (`http3.rs`, gated behind `--features http3`), and active WebSocket/SSE registries (`ws_registry.close_all`).

@@ -509,11 +509,3 @@ with driver.pipeline() as pipe:
 Async drivers use an async context manager and await `pipe.results()`. Results come back in queue order, one entry per statement.
 
 SQLSpec `execute_stack` automatically uses native pipelining when a stack has multiple execute operations and `continue_on_error=False`. Other stacks run sequentially inside a transaction. When `continue_on_error=True`, each operation commits or rolls back independently so later operations still run. Spanner keeps native batch DML for all-DML stacks, and BigQuery keeps its session transaction behavior.
-
-## Topic Guides
-
-| Guide | What You Will Learn |
-| --- | --- |
-| **[Cloud SQL & AlloyDB Dialers](cloud-dialers.md)** | Direct mTLS and IAM auth for Cloud SQL, AlloyDB, AWS RDS, Aurora DSQL, and Azure Entra ID. |
-| **[RLS, CDC & Arrow Analytics](analytics-and-cdc.md)** | Multi-tenant row-level security, logical replication change feeds, and shared-memory Arrow queries. |
-| **[SQLSpec, SQLAlchemy & Extensions](extensions.md)** | Integrations for Litestar, SQLSpec, SQLAlchemy, Advanced Alchemy, Django, gRPC, Oracle APEX, and session brokers. |

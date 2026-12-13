@@ -14,6 +14,9 @@ generated:
   at: "2026-11-06T18:28:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-12-13T15:43:21Z"
+    commit: 73515656
+  - by: agent:flow-executor
     at: "2026-12-09T23:50:00Z"
     commit: ecf49a73
   - by: agent:flow-setup
@@ -95,7 +98,7 @@ uv run --no-sync pytest src/py/tests/unit/server/test_dispatch.py -q
 cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core
 # TypeScript Biome + tsc and Vitest, only when src/ts/ changed
 make lint-ts && make ts-test
-# Review manifests, skills, agents, and OKF bundle, only when .agents/ changed
+# Check review manifests, skills, agents and relative Markdown links in every bundle index, including specs/index.md
 make review-check
 # Route changed files to owning review areas and shards (BASE=origin/main)
 make review-route
@@ -159,9 +162,13 @@ make build
 make bench-tools
 # make build + bench-run (also bench-run, bench-all, bench-all-run, bench-ft, rs-bench, bench-micro, bench-baseline [NAME=pre-refactor], bench-check [BASELINE=pre-refactor], bench-report)
 make bench
+# Run the core, HTTP (including static_serving) and PostgreSQL Criterion suites
+make rs-bench
 ```
 
 ## Enabled Static Lint & Type Enforcement
+
+Use native Python annotations. Quote individual forward references and types imported under `TYPE_CHECKING`. Omit `from __future__ import annotations` in application code, tools, tests and examples.
 
 `make lint-all` composes `lint-ts`, `lint-py`, `stubtest`, and `lint-rs` ([`Makefile`](../../../Makefile)[^src-makefile]):
 
@@ -185,7 +192,7 @@ make bench
 ## GitHub Actions CI Tiers & Caching
 
 - **Single Native Build per Python Version**: `.github/workflows/ci.yml` builds wheels once in `build-native` via `tools/scripts/build_ci_wheels.py build` (`maturin build --strip --auditwheel skip --profile dev`) and shares them (`retention-days: 1`) across `test-python` (`-n auto --dist loadscope`), `verify-wheels`, and database conformance jobs (`uv sync --frozen --no-install-local`).
-- **Reusable Actions & Profiles**: `.github/actions/setup-rust-build` configures fast linkers, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, optional remote `sccache`, and `Swatinem/rust-cache@v2` (`save-if` on `main`); `.github/actions/setup-python-env` handles Python setup. `src/rs/Cargo.toml` defines `[profile.ci]` (`opt-level = 2`, `lto = false`, `codegen-units = 16`, `strip = "symbols"`) and `[profile.release]` (`lto = "thin"`, `codegen-units = 4`).
+- **Reusable Actions & Profiles**: `.github/actions/setup-rust-build` configures fast linkers, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, optional remote `sccache`, and `Swatinem/rust-cache@v2` (`save-if` on `main`); `.github/actions/setup-python-env` handles Python setup. `src/rs/Cargo.toml` sets `[profile.release]` to full LTO, one codegen unit, optimization level 3 and `panic = "unwind"`.
 - **PR vs. Full Matrix**: Lightweight lint, TypeScript, docs, and cleanup jobs run on `ubuntu-slim`. Pull requests run a lean tier (`3.12`, `3.14t`, `3.15t`; PostgreSQL `14` and `18`; representative DB rows). Add label `full-ci` for the full Python/database/macOS matrix or `macos` for macOS Rust tests (`push` to `main` and nightly runs execute the full matrix). `.github/workflows/cache-cleanup.yml` prunes closed-PR caches.
 
 ## Direct Markdown Continuity & Chapter-Batch Loop
