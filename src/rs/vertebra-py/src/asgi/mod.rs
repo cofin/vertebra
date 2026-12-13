@@ -2,6 +2,7 @@
 
 pub mod awaitables;
 pub mod batch;
+pub(crate) mod channel;
 pub mod finalize;
 pub mod protocol;
 pub mod scope;

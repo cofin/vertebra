@@ -74,7 +74,7 @@ pub(crate) fn wire_str<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Bound<'py
     if !bytes.is_ascii() {
         return Ok(PyString::new(py, &String::from_utf8_lossy(bytes)));
     }
-    // SAFETY: `py` proves the GIL is held. `PyUnicode_New(len, 127)` returns a new, uninitialized
+    // SAFETY: `py` proves this thread is attached. `PyUnicode_New(len, 127)` returns a new, uninitialized
     // compact ASCII string of exactly `len` one-byte code units, or NULL with an exception set.
     // Every byte copied in is ASCII, so the string satisfies its declared maximum character.
     unsafe {
@@ -271,7 +271,7 @@ pub(crate) fn wire_latin1_str<'py>(
     bytes: &[u8],
 ) -> PyResult<Bound<'py, PyString>> {
     let max_char = if bytes.is_ascii() { 127 } else { 255 };
-    // SAFETY: `py` proves the GIL is held. `PyUnicode_New(len, max_char)` returns a new compact
+    // SAFETY: `py` proves this thread is attached. `PyUnicode_New(len, max_char)` returns a new compact
     // 1-byte string (`kind = 1BYTE`) for `max_char <= 255`, or NULL with an exception set.
     // Every byte is `<= max_char` (ASCII `<= 127`, latin-1 `<= 255`).
     unsafe {

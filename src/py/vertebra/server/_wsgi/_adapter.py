@@ -8,7 +8,6 @@ from vertebra._vertebra import (
     RequestBatch,
     Response,
     WsgiEnviron,
-    WsgiFileWrapper,
     drive_wsgi_batch,
     run_wsgi_callable,
 )
@@ -137,7 +136,10 @@ class WsgiAdapter:
         """Execute the WSGI application against an existing ``WsgiEnviron``."""
         if self._mount_prefix:
             self._apply_mount_prefix(environ)
-        return self._run_callable(environ, request_id)
+        try:
+            return run_wsgi_callable(self._app, environ, request_id)
+        except RuntimeError as exc:
+            raise WsgiError(str(exc)) from exc
 
     def _apply_mount_prefix(self, environ: WsgiEnviron) -> None:
         """Adjust SCRIPT_NAME and PATH_INFO on a WsgiEnviron for mounted apps at segment boundaries."""
@@ -160,102 +162,3 @@ class WsgiAdapter:
             return
         environ["SCRIPT_NAME"] = concrete
         environ["PATH_INFO"] = remainder
-
-    def _run_callable(
-        self,
-        environ: WsgiEnviron,
-        request_id: int,
-    ) -> Response:
-        """Invoke the WSGI callable and collect status, headers, and body."""
-        status_code: int | None = None
-        response_headers: list[tuple[str, str]] = []
-        headers_sent = False
-        write_chunks: list[bytes] = []
-
-        def start_response(
-            status: str,
-            headers: list[tuple[str, str]],
-            exc_info: tuple[type[BaseException] | None, BaseException | None, Any] | None = None,
-        ) -> Callable[[bytes], None]:
-            nonlocal status_code, response_headers, headers_sent
-
-            if exc_info is not None:
-                try:
-                    if headers_sent and exc_info[1] is not None:
-                        raise exc_info[1].with_traceback(exc_info[2])
-                finally:
-                    exc_info = None
-            elif status_code is not None:
-                msg = "start_response called a second time without exc_info"
-                raise WsgiError(msg)
-
-            parts = status.split(" ", 1)
-            try:
-                code = int(parts[0])
-            except (ValueError, IndexError) as exc:
-                msg = f"Invalid WSGI status string: {status!r}"
-                raise WsgiError(msg) from exc
-
-            if code < 100 or code > 999:
-                msg = f"WSGI status code out of range: {code}"
-                raise WsgiError(msg)
-
-            status_code = code
-            response_headers = [(str(k).lower(), str(v)) for k, v in headers]
-
-            def write(data: bytes) -> None:
-                nonlocal headers_sent
-                if data:
-                    headers_sent = True
-                    write_chunks.append(bytes(data))
-
-            return write
-
-        result_iter = self._app(environ, start_response)
-
-        if isinstance(result_iter, WsgiFileWrapper):
-            file_path = result_iter.path
-            if file_path is not None and status_code is not None:
-                result_iter.close()
-                return Response.from_file(
-                    file_path,
-                    status=status_code,
-                    headers=response_headers,
-                    request_id=request_id,
-                )
-            if status_code is not None:
-                raw_bytes = bytes(result_iter.read_all_bytes() or b"")
-                result_iter.close()
-                return Response(
-                    status=status_code,
-                    body=raw_bytes,
-                    headers=response_headers,
-                    request_id=request_id,
-                )
-
-        body_parts: list[bytes] = []
-        try:
-            for chunk in result_iter:
-                if status_code is None:
-                    msg = "WSGI application yielded body bytes before calling start_response"
-                    raise WsgiError(msg)
-                if chunk:
-                    headers_sent = True
-                    body_parts.append(bytes(chunk))
-        finally:
-            close = getattr(result_iter, "close", None)
-            if callable(close):
-                close()
-
-        if status_code is None:
-            msg = "WSGI application returned without calling start_response"
-            raise WsgiError(msg)
-
-        all_chunks = write_chunks + body_parts
-        body = b"".join(all_chunks)
-        return Response(
-            status=status_code,
-            body=body,
-            headers=response_headers,
-            request_id=request_id,
-        )

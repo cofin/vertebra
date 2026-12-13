@@ -16,7 +16,7 @@ use pyo3::types::{
 use vertebra_core::transport::{encode_headers_compact, push_compact_pair};
 
 use crate::response::{RawJsonResponse, RawMsgPackResponse, RawResponse, Response};
-use crate::transport::{ResponseSubmitter, with_buffer_slice};
+use crate::transport::ResponseSubmitter;
 
 use super::protocol::AsgiProtocol;
 
@@ -54,7 +54,7 @@ impl PreparedRawBody {
     pub(crate) fn into_bytes(self, py: Python<'_>) -> Bytes {
         match self {
             Self::Empty => Bytes::new(),
-            Self::PyBytes(b) => Bytes::copy_from_slice(b.bind(py).as_bytes()),
+            Self::PyBytes(b) => crate::transport::extract_pybytes_into_bytes(b.bind(py)),
             Self::Owned(v) => v.into(),
             Self::Shared(data) => data,
         }
@@ -64,11 +64,11 @@ impl PreparedRawBody {
 pub(crate) struct FlushedProtocolResponse {
     pub(crate) request_id: u64,
     pub(crate) status: u16,
-    pub(crate) headers_raw: Vec<u8>,
+    pub(crate) headers_raw: Bytes,
     pub(crate) body: PreparedRawBody,
 }
 
-pub(crate) const JSON_CONTENT_TYPE_COMPACT: &[u8] = b"\x0ccontent-type\x10\x00application/json";
+pub(crate) static JSON_CONTENT_TYPE_COMPACT: &[u8] = b"\x0ccontent-type\x10\x00application/json";
 pub(crate) const ERROR_403_BODY: &[u8] = b"forbidden";
 pub(crate) const ERROR_500_HANDLER_BODY: &[u8] = b"internal server error";
 
@@ -352,7 +352,8 @@ pub(super) fn prepare_native_flushed_response(
     content_type: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<FlushedProtocolResponse> {
     if let Ok(py_b) = raw.cast::<PyBytes>() {
-        let headers_raw = raw_header.map_or_else(Vec::new, |h| h.as_bytes().to_vec());
+        let headers_raw =
+            raw_header.map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h.as_bytes()));
         return Ok(FlushedProtocolResponse {
             request_id,
             status: default_status,
@@ -361,7 +362,8 @@ pub(super) fn prepare_native_flushed_response(
         });
     }
     if let Ok(py_s) = raw.cast::<PyString>() {
-        let headers_raw = raw_header.map_or_else(Vec::new, |h| h.as_bytes().to_vec());
+        let headers_raw =
+            raw_header.map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h.as_bytes()));
         return Ok(FlushedProtocolResponse {
             request_id,
             status: default_status,
@@ -376,7 +378,7 @@ pub(super) fn prepare_native_flushed_response(
         } else {
             r.request_id
         };
-        let headers_raw = encode_headers_compact(&r.headers);
+        let headers_raw = Bytes::from(encode_headers_compact(&r.headers));
         return Ok(FlushedProtocolResponse {
             request_id: resolved_id,
             status: r.status,
@@ -405,24 +407,26 @@ pub(super) fn prepare_native_flushed_response(
             } else {
                 response.status
             },
-            headers_raw,
+            headers_raw: headers_raw.into(),
             body: PreparedRawBody::Shared(response.payload.clone()),
         });
     }
     if raw.is_instance_of::<PyByteArray>() || raw.is_instance_of::<PyMemoryView>() {
-        let owned = with_buffer_slice(py, raw, |s| Ok(s.to_vec()))?;
-        let headers_raw = raw_header.map_or_else(Vec::new, |h| h.as_bytes().to_vec());
+        let owned = crate::response::extract_byte_buffer(py, raw)?;
+        let headers_raw =
+            raw_header.map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h.as_bytes()));
         return Ok(FlushedProtocolResponse {
             request_id,
             status: default_status,
             headers_raw,
-            body: PreparedRawBody::Owned(owned),
+            body: PreparedRawBody::Shared(owned),
         });
     }
     let (encoded_any, headers_raw) = if let Some(ct) = content_type {
         let encode_attr = ct.getattr(pyo3::intern!(py, "encode"))?;
         let encoded_header_any = ct.getattr(pyo3::intern!(py, "encoded_header"))?;
-        let encoded_header = encoded_header_any.cast::<PyBytes>()?.as_bytes().to_vec();
+        let encoded_header =
+            Bytes::copy_from_slice(encoded_header_any.cast::<PyBytes>()?.as_bytes());
         let encoded = if encode_attr.is_none() {
             encode_default_json(py, raw)?
         } else {
@@ -432,7 +436,7 @@ pub(super) fn prepare_native_flushed_response(
     } else {
         (
             encode_default_json(py, raw)?,
-            JSON_CONTENT_TYPE_COMPACT.to_vec(),
+            Bytes::from_static(JSON_CONTENT_TYPE_COMPACT),
         )
     };
     if let Ok(py_b) = encoded_any.cast::<PyBytes>() {
@@ -443,12 +447,12 @@ pub(super) fn prepare_native_flushed_response(
             body: PreparedRawBody::PyBytes(py_b.clone().unbind()),
         });
     }
-    let extracted = with_buffer_slice(py, &encoded_any, |s| Ok(s.to_vec()))?;
+    let extracted = crate::response::extract_byte_buffer(py, &encoded_any)?;
     Ok(FlushedProtocolResponse {
         request_id,
         status: default_status,
         headers_raw,
-        body: PreparedRawBody::Owned(extracted),
+        body: PreparedRawBody::Shared(extracted),
     })
 }
 
@@ -465,14 +469,14 @@ pub(super) fn prepare_native_error_response(
         FlushedProtocolResponse {
             request_id,
             status: 403,
-            headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+            headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
             body: PreparedRawBody::Owned(ERROR_403_BODY.to_vec()),
         }
     } else {
         FlushedProtocolResponse {
             request_id,
             status: 500,
-            headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+            headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
             body: PreparedRawBody::Owned(ERROR_500_HANDLER_BODY.to_vec()),
         }
     }
@@ -505,7 +509,7 @@ pub(super) fn prepare_native_error_response_logged(
                 } else {
                     r.request_id
                 };
-                let headers_raw = encode_headers_compact(&r.headers);
+                let headers_raw = Bytes::from(encode_headers_compact(&r.headers));
                 return Ok(Some(FlushedProtocolResponse {
                     request_id: resolved_id,
                     status: r.status,
@@ -901,7 +905,14 @@ def make_unserializable():
                 .expect("order flushed");
             assert_eq!(flushed_order.request_id, 101);
             assert_eq!(flushed_order.status, 200);
-            assert_eq!(flushed_order.headers_raw, JSON_CONTENT_TYPE_COMPACT);
+            assert_eq!(
+                flushed_order.headers_raw.as_ptr(),
+                JSON_CONTENT_TYPE_COMPACT.as_ptr()
+            );
+            assert_eq!(
+                crate::headers::iter_raw_headers(&flushed_order.headers_raw).collect::<Vec<_>>(),
+                [(b"content-type".as_slice(), b"application/json".as_slice())]
+            );
             assert_eq!(
                 flushed_order.body.as_slice(py),
                 br#"{"order_id":9,"status":"shipped","status_code":200}"#

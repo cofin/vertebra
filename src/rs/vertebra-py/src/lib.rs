@@ -113,6 +113,7 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<headers::Headers>()?;
     m.add_class::<headers::HeadersIterator>()?;
     m.add_class::<response::Response>()?;
+    m.add_class::<transport::TestResponseSink>()?;
     m.add_class::<response::RawJsonResponse>()?;
     m.add_class::<response::RawMsgPackResponse>()?;
     m.add_class::<request::RequestBatch>()?;
@@ -120,6 +121,8 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<asgi::AsgiScope>()?;
     m.add_class::<asgi::AsgiScopeIterator>()?;
     m.add_class::<asgi::AsgiProtocol>()?;
+    m.add_class::<asgi::channel::AsgiStreamChannel>()?;
+    m.add_function(wrap_pyfunction!(asgi::channel::encode_sse_message, m)?)?;
     m.add_class::<asgi::EmptyAwaitable>()?;
     m.add_class::<asgi::ValueAwaitable>()?;
     m.add_class::<wsgi::WsgiEnviron>()?;
@@ -127,9 +130,12 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<wsgi::WsgiInput>()?;
     m.add_class::<wsgi::WsgiFileWrapper>()?;
     m.add_class::<wsgi::WsgiStartResponse>()?;
+    m.add_class::<wsgi::runner::mount::WsgiMountCapture>()?;
     m.add_class::<rsgi::RsgiScope>()?;
     m.add_class::<rsgi::RsgiHttpProtocol>()?;
     m.add_class::<rsgi::RsgiTransport>()?;
+    m.add_class::<rsgi::mount::RsgiMountProtocol>()?;
+    m.add_class::<rsgi::mount::RsgiMountTransport>()?;
     m.add_class::<telemetry::LogSink>()?;
     m.add_class::<telemetry::JWTGuard>()?;
     m.add_class::<telemetry::RateLimiter>()?;

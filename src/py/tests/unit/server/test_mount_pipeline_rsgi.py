@@ -638,3 +638,8 @@ async def test_dropped_stream_stops_app_once(
     assert client.frames == []
     assert app.outcome.count("finally") == 1
     assert "cancelled" in app.outcome
+
+
+def test_mount_pipeline_uses_native_protocols() -> None:
+    for name in ("_WsgiCall", "_RsgiHttpShim", "_RsgiTransportShim"):
+        assert not hasattr(_mount_pipeline, name)

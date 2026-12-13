@@ -1,7 +1,10 @@
 //! Native Rust WSGI callable and batch runners (`run_wsgi_callable`, `drive_wsgi_batch`).
 
+pub(crate) mod mount;
+
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use bytes::Bytes;
 use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyTypeError};
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -141,25 +144,18 @@ pub struct WsgiStartResponse {
     state: Mutex<StartResponseState>,
 }
 
-#[pymethods]
 impl WsgiStartResponse {
-    #[pyo3(signature = (arg1, response_headers=None, exc_info=None))]
-    pub fn __call__(
-        slf: Bound<'_, Self>,
+    fn start(
+        &self,
         py: Python<'_>,
         arg1: &Bound<'_, PyAny>,
-        response_headers: Option<&Bound<'_, PyAny>>,
+        headers_obj: &Bound<'_, PyAny>,
         exc_info: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        let Some(headers_obj) = response_headers else {
-            slf.borrow().write(py, arg1)?;
-            return Ok(py.None());
-        };
-
+        max_status: u16,
+    ) -> PyResult<()> {
         let has_exc = exc_info.as_ref().is_some_and(|e| !e.is_none());
         if has_exc {
-            let headers_already_sent = slf
-                .borrow()
+            let headers_already_sent = self
                 .state
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?
@@ -179,8 +175,7 @@ impl WsgiStartResponse {
                 }
             }
         } else {
-            let already_called = slf
-                .borrow()
+            let already_called = self
                 .state
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?
@@ -197,7 +192,7 @@ impl WsgiStartResponse {
         let status_code = code_str.parse::<u16>().map_err(|e| {
             PyRuntimeError::new_err(format!("invalid WSGI status line {status:?}: {e}"))
         })?;
-        if !(100..=999).contains(&status_code) {
+        if !(100..=max_status).contains(&status_code) {
             return Err(PyRuntimeError::new_err(format!(
                 "WSGI status code out of range: {status_code}"
             )));
@@ -214,8 +209,7 @@ impl WsgiStartResponse {
             &mut content_length,
         )?;
 
-        let this = slf.borrow();
-        let mut st = this
+        let mut st = self
             .state
             .lock()
             .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
@@ -224,9 +218,27 @@ impl WsgiStartResponse {
         st.headers_raw = headers_raw;
         st.has_content_length = has_content_length;
         st.content_length = content_length;
-        drop(st);
-        drop(this);
 
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl WsgiStartResponse {
+    #[pyo3(signature = (arg1, response_headers=None, exc_info=None))]
+    pub fn __call__(
+        slf: Bound<'_, Self>,
+        py: Python<'_>,
+        arg1: &Bound<'_, PyAny>,
+        response_headers: Option<&Bound<'_, PyAny>>,
+        exc_info: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let Some(headers_obj) = response_headers else {
+            slf.borrow().write(py, arg1)?;
+            return Ok(py.None());
+        };
+
+        slf.borrow().start(py, arg1, headers_obj, exc_info, 999)?;
         Ok(slf.into_any().unbind())
     }
 
@@ -489,7 +501,7 @@ fn collect_exact_single_bytes(
         return Ok(FlushedProtocolResponse {
             request_id,
             status: st.status,
-            headers_raw: std::mem::take(&mut st.headers_raw),
+            headers_raw: Bytes::from(std::mem::take(&mut st.headers_raw)),
             body: if slice.is_empty() {
                 PreparedRawBody::Empty
             } else {
@@ -504,7 +516,7 @@ fn collect_exact_single_bytes(
     Ok(FlushedProtocolResponse {
         request_id,
         status: st.status,
-        headers_raw: std::mem::take(&mut st.headers_raw),
+        headers_raw: Bytes::from(std::mem::take(&mut st.headers_raw)),
         body: PreparedRawBody::Owned(body_buf),
     })
 }
@@ -532,7 +544,7 @@ fn finalize_exact_sequence(
     Ok(FlushedProtocolResponse {
         request_id,
         status: st.status,
-        headers_raw: std::mem::take(&mut st.headers_raw),
+        headers_raw: Bytes::from(std::mem::take(&mut st.headers_raw)),
         body: if body_buf.is_empty() {
             PreparedRawBody::Empty
         } else {
@@ -668,7 +680,7 @@ fn execute_wsgi_into_raw(
         return Ok(WsgiRunOutcome::Unary(FlushedProtocolResponse {
             request_id,
             status: st.status,
-            headers_raw: std::mem::take(&mut st.headers_raw),
+            headers_raw: Bytes::from(std::mem::take(&mut st.headers_raw)),
             body: if body_buf.is_empty() {
                 PreparedRawBody::Empty
             } else {
@@ -895,7 +907,7 @@ fn execute_wsgi_into_raw(
         return Ok(WsgiRunOutcome::Unary(FlushedProtocolResponse {
             request_id,
             status: st.status,
-            headers_raw: std::mem::take(&mut st.headers_raw),
+            headers_raw: Bytes::from(std::mem::take(&mut st.headers_raw)),
             body,
         }));
     }
@@ -909,7 +921,7 @@ fn execute_wsgi_into_raw(
     Ok(WsgiRunOutcome::Unary(FlushedProtocolResponse {
         request_id,
         status: st.status,
-        headers_raw: std::mem::take(&mut st.headers_raw),
+        headers_raw: Bytes::from(std::mem::take(&mut st.headers_raw)),
         body: if body_buf.is_empty() {
             PreparedRawBody::Empty
         } else {
@@ -988,7 +1000,7 @@ pub(super) fn execute_single_wsgi_item(
             Some(FlushedProtocolResponse {
                 request_id,
                 status: 500,
-                headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+                headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
                 body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
             })
         }

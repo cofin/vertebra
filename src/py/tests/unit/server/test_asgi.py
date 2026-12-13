@@ -1591,3 +1591,14 @@ async def test_await_async_item_lazy_error_stub_and_placeholder_validation_detai
     )
     assert len(bg_submitted) == 1
     assert hook_targets == [(err_method, err_path, 9702)]
+
+
+def test_send_processes_messages_synchronously() -> None:
+    send = AsgiSend()
+    start = {"type": "http.response.start", "status": 201}
+    result = send(start)
+    assert type(result) is EmptyAwaitable
+    assert send.started
+    with pytest.raises(AsgiProtocolError, match="Duplicate"):
+        send(start)
+    assert send({"type": "http.response.body", "body": b"ok"}) is result

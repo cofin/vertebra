@@ -73,7 +73,7 @@ fn extract_header_entry(item: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, Vec<u8>)>
 
 pub(crate) fn extract_buffer_bytes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
     if let Ok(py_bytes) = obj.cast::<PyBytes>() {
-        return Ok(Bytes::copy_from_slice(py_bytes.as_bytes()));
+        return Ok(crate::transport::extract_pybytes_into_bytes(py_bytes));
     }
     if let Ok(py_str) = obj.cast::<PyString>() {
         return Ok(Bytes::copy_from_slice(py_str.to_str()?.as_bytes()));
@@ -82,6 +82,10 @@ pub(crate) fn extract_buffer_bytes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Py
         return snapshot_or_share(py, obj, &py_buf);
     }
     Ok(Bytes::from(obj.extract::<Vec<u8>>()?))
+}
+
+pub(crate) fn extract_byte_buffer(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
+    snapshot_or_share(py, obj, &PyBuffer::<u8>::get(obj)?)
 }
 
 fn snapshot_or_share(
@@ -97,6 +101,15 @@ fn snapshot_or_share(
         } else {
             obj
         };
+        if let Ok(bytes) = exporter.cast::<PyBytes>()
+            && buffer.len_bytes() >= crate::transport::ZERO_COPY_BYTES_THRESHOLD
+            && let Some(start) =
+                (buffer.buf_ptr() as usize).checked_sub(bytes.as_bytes().as_ptr() as usize)
+            && let Some(end) = start.checked_add(buffer.len_bytes())
+            && end <= bytes.as_bytes().len()
+        {
+            return Ok(crate::transport::extract_pybytes_into_bytes(bytes).slice(start..end));
+        }
         if let Some(raw) = RawResponse::extract(exporter)
             && buffer.buf_ptr().cast_const() == raw.payload.as_ptr().cast()
             && buffer.len_bytes() == raw.payload.len()

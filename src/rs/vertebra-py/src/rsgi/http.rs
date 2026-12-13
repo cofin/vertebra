@@ -350,7 +350,7 @@ impl RsgiHttpProtocol {
             return FlushedProtocolResponse {
                 request_id,
                 status: stream.status,
-                headers_raw,
+                headers_raw: headers_raw.into(),
                 body,
             };
         }
@@ -365,7 +365,7 @@ impl RsgiHttpProtocol {
         FlushedProtocolResponse {
             request_id,
             status: st.status,
-            headers_raw: std::mem::take(&mut st.headers_raw),
+            headers_raw: Bytes::from(std::mem::take(&mut st.headers_raw)),
             body,
         }
     }
@@ -481,7 +481,7 @@ impl RsgiHttpProtocol {
                     Some(FlushedProtocolResponse {
                         request_id: self.request_id,
                         status: 500,
-                        headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+                        headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
                         body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
                     })
                 } else {
@@ -511,7 +511,7 @@ impl RsgiHttpProtocol {
                 Some(FlushedProtocolResponse {
                     request_id: self.request_id,
                     status: 500,
-                    headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+                    headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
                     body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
                 })
             }
@@ -524,7 +524,7 @@ impl RsgiHttpProtocol {
                 .map(|_| FlushedProtocolResponse {
                     request_id: self.request_id,
                     status: 500,
-                    headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+                    headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
                     body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
                 });
         }

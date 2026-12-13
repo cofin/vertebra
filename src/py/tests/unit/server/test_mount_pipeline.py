@@ -1108,3 +1108,18 @@ async def test_wsgi_file_wrapper_returns_file_response(
     assert _header(response, "x-root") == "1"
     assert opened[0].closed
     assert opened[0].close_thread.startswith("vertebra-worker")
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_cancelled_asgi_app_notifies_mount_consumer(started: bool, pool: EventLoopPool, client: _Client) -> None:
+    """A child task cancelled before or after the response head must wake the waiting middleware."""
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        if started:
+            await send({"type": "http.response.start", "status": 200})
+        raise asyncio.CancelledError
+
+    wrapped = _wrap(_inner("runner", app, pool), pool, add_root_header)
+    await _spawn(wrapped, client)
+    assert [response.status for response in client.responses] == [500]
+    assert client.frames == []

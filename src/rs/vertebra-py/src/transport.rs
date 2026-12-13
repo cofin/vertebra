@@ -6,11 +6,13 @@
 //!
 //! The transport mode is selected by the `mode` parameter of `init_transport()`.
 
+mod capture;
+pub use capture::TestResponseSink;
+
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyList, PyTuple};
@@ -31,57 +33,76 @@ use crate::response::Response;
 /// Global SHM transport, set once by `init_transport(mode="shm")`.
 static SHM_TRANSPORT: OnceLock<Transport> = OnceLock::new();
 /// Serializes multi-thread producer writes to the single-producer SHM response rings.
+#[derive(Default)]
 struct ShmResponseLock {
-    locked: Mutex<bool>,
+    state: Mutex<ShmLockState>,
     cv: Condvar,
 }
 
+#[derive(Default)]
+struct ShmLockState {
+    locked: bool,
+    waiters: usize,
+}
+
 static SHM_RESPONSE_LOCK: ShmResponseLock = ShmResponseLock {
-    locked: Mutex::new(false),
+    state: Mutex::new(ShmLockState {
+        locked: false,
+        waiters: 0,
+    }),
     cv: Condvar::new(),
 };
 const DEFAULT_INPROCESS_SLAB_CAPACITY: usize = 4096 * 64;
 const DEFAULT_INPROCESS_ARENA_CAPACITY: usize = 64;
 const DEFAULT_INPROCESS_CHANNEL_DEPTH: usize = 4;
 
-struct ShmResponseGuard;
+struct ShmResponseGuard<'a>(&'a ShmResponseLock);
 
-impl Drop for ShmResponseGuard {
+impl Drop for ShmResponseGuard<'_> {
     fn drop(&mut self) {
-        let mut locked = SHM_RESPONSE_LOCK
-            .locked
+        let mut state = self
+            .0
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *locked = false;
-        SHM_RESPONSE_LOCK.cv.notify_one();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.locked = false;
+        let should_notify = state.waiters != 0;
+        drop(state);
+        if should_notify {
+            self.0.cv.notify_one();
+        }
     }
 }
 
-#[inline]
-fn lock_shm_response(py: Python<'_>) -> ShmResponseGuard {
-    if let Ok(mut locked) = SHM_RESPONSE_LOCK.locked.try_lock()
-        && !*locked
-    {
-        *locked = true;
-        return ShmResponseGuard;
+impl ShmResponseLock {
+    #[inline]
+    fn acquire(&self, py: Python<'_>) -> ShmResponseGuard<'_> {
+        if let Ok(mut state) = self.state.try_lock()
+            && !state.locked
+        {
+            state.locked = true;
+            return ShmResponseGuard(self);
+        }
+        py.detach(|| self.acquire_detached())
     }
-    py.detach(lock_shm_response_detached)
-}
 
-#[inline]
-fn lock_shm_response_detached() -> ShmResponseGuard {
-    let mut locked = SHM_RESPONSE_LOCK
-        .locked
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    while *locked {
-        locked = SHM_RESPONSE_LOCK
-            .cv
-            .wait(locked)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    #[inline]
+    fn acquire_detached(&self) -> ShmResponseGuard<'_> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.locked {
+            state.waiters += 1;
+            state = self
+                .cv
+                .wait_while(state, |state| state.locked)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.waiters -= 1;
+        }
+        state.locked = true;
+        ShmResponseGuard(self)
     }
-    *locked = true;
-    ShmResponseGuard
 }
 
 /// Report whether `init_transport(mode="shm")` installed the SHM ring transport in this process.
@@ -247,6 +268,17 @@ pub fn cancel_request_sleep() {
     }
 }
 
+pub(crate) const ZERO_COPY_BYTES_THRESHOLD: usize = 4096;
+
+#[inline]
+pub(crate) fn extract_pybytes_into_bytes(obj: &Bound<'_, PyBytes>) -> Bytes {
+    if obj.as_bytes().len() >= ZERO_COPY_BYTES_THRESHOLD {
+        Bytes::from_owner(pyo3::pybacked::PyBackedBytes::from(obj.clone()))
+    } else {
+        Bytes::copy_from_slice(obj.as_bytes())
+    }
+}
+
 const INLINE_SUBMIT_THRESHOLD: usize = 65_536;
 
 #[inline]
@@ -258,25 +290,7 @@ pub(crate) fn with_buffer_slice<R>(
     if let Ok(py_bytes) = obj.cast::<PyBytes>() {
         return f(py_bytes.as_bytes());
     }
-    let py_buf = PyBuffer::<u8>::get(obj)?;
-    if py_buf.readonly() && py_buf.is_c_contiguous() {
-        let len = py_buf.item_count();
-        let slice = if len == 0 {
-            &[][..]
-        } else {
-            // SAFETY: `py_buf` is verified readonly and C-contiguous (`PyBuffer<u8>`),
-            // `len > 0` ensures `buf_ptr()` is non-null and valid for `len` bytes, and
-            // `py_buf` stays alive across `f(slice)` while the GIL is held.
-            unsafe { std::slice::from_raw_parts(py_buf.buf_ptr() as *const u8, len) }
-        };
-        let res = f(slice);
-        drop(py_buf);
-        res
-    } else {
-        let owned = py_buf.to_vec(py)?;
-        drop(py_buf);
-        f(&owned)
-    }
+    f(&crate::response::extract_byte_buffer(py, obj)?)
 }
 
 #[inline]
@@ -358,10 +372,24 @@ impl FlushedProtocolResponse {
         BridgeResponse {
             request_id: self.request_id,
             status: self.status,
-            headers_raw: self.headers_raw.into(),
+            headers_raw: self.headers_raw,
             body: self.body.into_bytes(py),
         }
     }
+}
+
+fn validate_stream_headers(frames: &[StreamFramePart<'_>], max_payload: usize) -> PyResult<()> {
+    if max_payload == 0
+        || frames
+            .iter()
+            .any(|frame| frame.headers_raw.len() > max_payload)
+    {
+        return Err(PyValueError::new_err(
+            "stream frame headers exceed max_stream_frame_payload",
+        ));
+    }
+
+    Ok(())
 }
 
 pub struct ResponseSubmitter;
@@ -374,8 +402,17 @@ impl ResponseSubmitter {
         headers_raw: &[u8],
         body: &[u8],
     ) -> PyResult<()> {
+        if let Some(sink) = capture::active() {
+            sink.record([BridgeResponse {
+                request_id,
+                status,
+                headers_raw: Bytes::copy_from_slice(headers_raw),
+                body: Bytes::copy_from_slice(body),
+            }]);
+            return Ok(());
+        }
         if let Some(transport) = SHM_TRANSPORT.get() {
-            let _shm_guard = lock_shm_response(py);
+            let _shm_guard = SHM_RESPONSE_LOCK.acquire(py);
             let mut pending = false;
             send_shm_response_inline_or_detached(
                 py,
@@ -414,6 +451,11 @@ impl ResponseSubmitter {
     }
 
     pub(crate) fn submit_flushed(py: Python<'_>, item: FlushedProtocolResponse) -> PyResult<()> {
+        if let Some(sink) = capture::active() {
+            let response = item.into_bridge_response(py);
+            sink.record([response]);
+            return Ok(());
+        }
         if SHM_TRANSPORT.get().is_some() {
             return Self::submit_raw_inner(
                 py,
@@ -444,7 +486,7 @@ impl ResponseSubmitter {
         Ok(())
     }
 
-    /// Submit owned flushed protocol responses, moving `Vec<u8>` headers and owned bodies zero-copy on Embedded mode.
+    /// Submit owned flushed protocol responses, moving compact headers and owned bodies zero-copy on Embedded mode.
     pub(crate) fn submit_batch_flushed(
         py: Python<'_>,
         items: Vec<FlushedProtocolResponse>,
@@ -453,8 +495,16 @@ impl ResponseSubmitter {
             return Ok(());
         }
 
+        if let Some(sink) = capture::active() {
+            let responses: Vec<_> = items
+                .into_iter()
+                .map(|item| item.into_bridge_response(py))
+                .collect();
+            sink.record(responses);
+            return Ok(());
+        }
         if let Some(transport) = SHM_TRANSPORT.get() {
-            let _shm_guard = lock_shm_response(py);
+            let _shm_guard = SHM_RESPONSE_LOCK.acquire(py);
             let mut pending = false;
             for item in &items {
                 send_shm_response_inline_or_detached(
@@ -463,7 +513,7 @@ impl ResponseSubmitter {
                     &mut pending,
                     item.request_id,
                     item.status,
-                    item.headers_raw.as_slice(),
+                    item.headers_raw.as_ref(),
                     item.body.as_slice(py),
                 )
                 .map_err(map_shm_submit_err)?;
@@ -528,6 +578,19 @@ impl ResponseSubmitter {
             }
         }
 
+        if let Some(sink) = capture::active() {
+            validate_stream_headers(frames, max_stream_frame_payload())?;
+            capture::lock(&sink)
+                .frames
+                .extend(frames.iter().map(|frame| ResponseStreamFrame {
+                    request_id,
+                    status,
+                    flags: frame.flags,
+                    headers_raw: Bytes::copy_from_slice(frame.headers_raw),
+                    body: Bytes::copy_from_slice(frame.body),
+                }));
+            return Ok(StreamDelivery::Accepted);
+        }
         if let Some(transport) = SHM_TRANSPORT.get() {
             if closed_streams::reported_closed(request_id) {
                 return Ok(StreamDelivery::Closed);
@@ -541,15 +604,7 @@ impl ResponseSubmitter {
         })?;
 
         let max_payload = default_max_stream_frame_payload();
-        if max_payload == 0
-            || frames
-                .iter()
-                .any(|frame| frame.headers_raw.len() > max_payload)
-        {
-            return Err(PyValueError::new_err(
-                "stream frame headers exceed max_stream_frame_payload",
-            ));
-        }
+        validate_stream_headers(frames, max_payload)?;
 
         py.detach(|| -> Result<StreamDelivery, TransportError> {
             let mut current_delivery = StreamDelivery::Accepted;
@@ -880,12 +935,11 @@ fn prepare_raw_body(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Prepared
         }
         return Ok(PreparedRawBody::PyBytes(py_bytes.clone().unbind()));
     }
-    with_buffer_slice(py, obj, |s| {
-        if s.is_empty() {
-            Ok(PreparedRawBody::Empty)
-        } else {
-            Ok(PreparedRawBody::Owned(s.to_vec()))
-        }
+    let body = crate::response::extract_byte_buffer(py, obj)?;
+    Ok(if body.is_empty() {
+        PreparedRawBody::Empty
+    } else {
+        PreparedRawBody::Shared(body)
     })
 }
 
@@ -976,7 +1030,7 @@ fn submit_batch_raw_shm(
         return Ok(());
     }
 
-    let _shm_guard = lock_shm_response(py);
+    let _shm_guard = SHM_RESPONSE_LOCK.acquire(py);
     let mut pending = false;
     for (req_id, status, body, headers) in &prepared {
         if let Err(err) = send_shm_response_inline_or_detached(
@@ -1002,6 +1056,11 @@ fn submit_batch_raw_shm(
 #[pyfunction]
 #[pyo3(name = "submit_batch_raw", signature = (items))]
 pub fn submit_batch_raw(py: Python<'_>, items: &Bound<'_, PyAny>) -> PyResult<()> {
+    if let Some(sink) = capture::active() {
+        let (records, _) = collect_batch(py, items)?;
+        sink.record(records);
+        return Ok(());
+    }
     if let Some(transport) = SHM_TRANSPORT.get() {
         return submit_batch_raw_shm(py, transport, items);
     }
@@ -1010,11 +1069,19 @@ pub fn submit_batch_raw(py: Python<'_>, items: &Bound<'_, PyAny>) -> PyResult<()
         PyRuntimeError::new_err("transport not initialized; call init_transport() first")
     })?;
 
-    let cap = items.len().unwrap_or(8);
-    if cap == 0 && (items.cast::<PyList>().is_ok() || items.cast::<PyTuple>().is_ok()) {
+    let (bridge_responses, total_bytes) = collect_batch(py, items)?;
+    if bridge_responses.is_empty() {
         return Ok(());
     }
 
+    submit_bridge_responses(py, bridge, bridge_responses, total_bytes)
+}
+
+fn collect_batch(
+    py: Python<'_>,
+    items: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<BridgeResponse>, usize)> {
+    let cap = items.len().unwrap_or(8);
     let mut total_bytes = 0usize;
     let mut bridge_responses = Vec::with_capacity(cap);
     let mut collect_one = |item: Bound<'_, PyAny>| -> PyResult<()> {
@@ -1039,32 +1106,21 @@ pub fn submit_batch_raw(py: Python<'_>, items: &Bound<'_, PyAny>) -> PyResult<()
             return Ok(());
         }
         let (req_id, status, body_obj, headers_obj) = extract_batch_tuple_parts(&item)?;
-        with_buffer_slice(py, &body_obj, |body_slice| {
-            let mut push_with_hdr = |hdr_slice: &[u8]| -> PyResult<()> {
-                total_bytes = total_bytes
-                    .saturating_add(hdr_slice.len())
-                    .saturating_add(body_slice.len());
-                bridge_responses.push(BridgeResponse {
-                    request_id: req_id,
-                    status,
-                    headers_raw: if hdr_slice.is_empty() {
-                        Bytes::new()
-                    } else {
-                        Bytes::copy_from_slice(hdr_slice)
-                    },
-                    body: if body_slice.is_empty() {
-                        Bytes::new()
-                    } else {
-                        Bytes::copy_from_slice(body_slice)
-                    },
-                });
-                Ok(())
-            };
-            match headers_obj {
-                Some(ref hdr) => with_buffer_slice(py, hdr, push_with_hdr),
-                None => push_with_hdr(b""),
-            }
-        })
+        let body = prepare_raw_body(py, &body_obj)?.into_bytes(py);
+        let headers_raw = match headers_obj {
+            Some(hdr) => prepare_raw_body(py, &hdr)?.into_bytes(py),
+            None => Bytes::new(),
+        };
+        total_bytes = total_bytes
+            .saturating_add(headers_raw.len())
+            .saturating_add(body.len());
+        bridge_responses.push(BridgeResponse {
+            request_id: req_id,
+            status,
+            headers_raw,
+            body,
+        });
+        Ok(())
     };
 
     if let Ok(list) = items.cast::<PyList>() {
@@ -1081,11 +1137,7 @@ pub fn submit_batch_raw(py: Python<'_>, items: &Bound<'_, PyAny>) -> PyResult<()
         }
     }
 
-    if bridge_responses.is_empty() {
-        return Ok(());
-    }
-
-    submit_bridge_responses(py, bridge, bridge_responses, total_bytes)
+    Ok((bridge_responses, total_bytes))
 }
 
 fn send_shm_stream_frame_detached(
@@ -1140,7 +1192,7 @@ fn submit_shm_stream_frames(
         ));
     }
     py.detach(|| -> Result<(), (bool, TransportError)> {
-        let _shm_guard = lock_shm_response_detached();
+        let _shm_guard = SHM_RESPONSE_LOCK.acquire_detached();
         let mut pending = false;
         for frame in frames {
             for_each_stream_chunk(
@@ -1247,6 +1299,74 @@ mod tests {
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
 
     use super::*;
+
+    #[test]
+    fn test_sink_intercepts_internal_submissions() {
+        let _guard = lock_test_bridge();
+        Python::attach(|py| -> PyResult<()> {
+            let sink = py.get_type::<TestResponseSink>().call0()?;
+            sink.call_method0("__enter__")?;
+            let response = |request_id| FlushedProtocolResponse {
+                request_id,
+                status: 200,
+                headers_raw: Bytes::new(),
+                body: PreparedRawBody::Empty,
+            };
+            ResponseSubmitter::submit_raw_inner(py, 1, 200, b"", b"raw")?;
+            ResponseSubmitter::submit_flushed(py, response(2))?;
+            ResponseSubmitter::submit_batch_flushed(py, vec![response(3), response(4)])?;
+            ResponseSubmitter::submit_stream_frame_inner(
+                py,
+                5,
+                200,
+                FLAG_STREAMING,
+                b"",
+                b"chunk",
+            )?;
+            sink.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
+            assert_eq!(sink.getattr("responses")?.len()?, 4);
+            assert_eq!(sink.getattr("stream_frames")?.len()?, 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn shm_lock_serializes_contending_producers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let lock = ShmResponseLock::default();
+        let busy = AtomicBool::new(false);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..500 {
+                        let _guard = lock.acquire_detached();
+                        assert!(!busy.swap(true, Ordering::SeqCst));
+                        busy.store(false, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(lock.state.lock().unwrap().waiters, 0);
+    }
+
+    #[test]
+    fn large_immutable_bodies_keep_python_storage_alive() {
+        Python::attach(|py| {
+            for size in [ZERO_COPY_BYTES_THRESHOLD - 1, ZERO_COPY_BYTES_THRESHOLD] {
+                let original = PyBytes::new(py, &vec![42; size]);
+                let body = extract_pybytes_into_bytes(&original);
+                assert_eq!(
+                    body.as_ptr() == original.as_bytes().as_ptr(),
+                    size >= ZERO_COPY_BYTES_THRESHOLD
+                );
+                drop(original);
+                assert_eq!(body.as_ref(), vec![42; size]);
+            }
+        });
+    }
 
     #[test]
     fn shm_submit_notifies_and_recovers_from_mid_batch_ring_full() {
@@ -1548,7 +1668,7 @@ mod tests {
                 for j in 0..PER_THREAD {
                     let req_id = tid * PER_THREAD + j + 1;
                     let body = format!("resp-{req_id}");
-                    let _shm_guard = lock_shm_response_detached();
+                    let _shm_guard = SHM_RESPONSE_LOCK.acquire_detached();
                     let mut pending = false;
                     send_shm_response_detached(&t, &mut pending, req_id, 200, b"", body.as_bytes())
                         .expect("send concurrent response");
@@ -1597,19 +1717,19 @@ mod tests {
                     FlushedProtocolResponse {
                         request_id: 1,
                         status: 200,
-                        headers_raw: headers_vec,
+                        headers_raw: headers_vec.into(),
                         body: PreparedRawBody::Owned(body_vec),
                     },
                     FlushedProtocolResponse {
                         request_id: 2,
                         status: 204,
-                        headers_raw: Vec::new(),
+                        headers_raw: Bytes::new(),
                         body: PreparedRawBody::Empty,
                     },
                     FlushedProtocolResponse {
                         request_id: 3,
                         status: 200,
-                        headers_raw: Vec::new(),
+                        headers_raw: Bytes::new(),
                         body: PreparedRawBody::PyBytes(py_bytes),
                     },
                 ],
@@ -1621,7 +1741,7 @@ mod tests {
                 vec![FlushedProtocolResponse {
                     request_id: 4,
                     status: 200,
-                    headers_raw: Vec::new(),
+                    headers_raw: Bytes::new(),
                     body: PreparedRawBody::Owned(large_body),
                 }],
             )
@@ -1637,7 +1757,7 @@ mod tests {
                 FlushedProtocolResponse {
                     request_id: 5,
                     status: 200,
-                    headers_raw: Vec::new(),
+                    headers_raw: Bytes::new(),
                     body: PreparedRawBody::Shared(shared.clone()),
                 },
             )
@@ -1717,7 +1837,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_raw_body_preserves_pybytes_and_copies_buffer_objects() {
+    fn prepare_raw_body_preserves_immutable_storage_and_snapshots_mutable_views() {
         pyo3::Python::attach(|py| {
             let py_bytes = PyBytes::new(py, b"zero-copy-bytes");
             let bytes_ptr = py_bytes.as_bytes().as_ptr();
@@ -1747,13 +1867,32 @@ mod tests {
 
             let ba = locals.get_item("ba").unwrap().unwrap();
             let prepared_ba = prepare_raw_body(py, &ba).expect("prepare bytearray");
-            assert!(matches!(prepared_ba, PreparedRawBody::Owned(_)));
+            assert!(matches!(prepared_ba, PreparedRawBody::Shared(_)));
             assert_eq!(prepared_ba.as_slice(py), b"mutable-ba");
 
             let mv = locals.get_item("mv").unwrap().unwrap();
             let prepared_mv = prepare_raw_body(py, &mv).expect("prepare memoryview");
-            assert!(matches!(prepared_mv, PreparedRawBody::Owned(_)));
+            assert!(matches!(prepared_mv, PreparedRawBody::Shared(_)));
             assert_eq!(prepared_mv.as_slice(py), b"view-payload");
+
+            let readonly = py
+                .eval(c"memoryview(ba).toreadonly()", None, Some(&locals))
+                .unwrap();
+            with_buffer_slice(py, &readonly, |data| {
+                ba.set_item(0, b'X')?;
+                assert_eq!(data, b"mutable-ba");
+                Ok(())
+            })
+            .unwrap();
+
+            let payload = PyBytes::new(py, &[0; ZERO_COPY_BYTES_THRESHOLD + 2]);
+            locals.set_item("payload", &payload).unwrap();
+            let view = py
+                .eval(c"memoryview(payload)[1:-1]", None, Some(&locals))
+                .unwrap();
+            let shared = prepare_raw_body(py, &view).unwrap().into_bytes(py);
+            assert_eq!(shared.as_ptr(), payload.as_bytes()[1..].as_ptr());
+            assert_eq!(shared.len(), ZERO_COPY_BYTES_THRESHOLD);
         });
     }
 
@@ -1781,7 +1920,7 @@ mod tests {
                 None,
                 None,
                 |args: &Bound<'_, PyTuple>, _| -> PyResult<()> {
-                    let _guard = lock_shm_response(args.py());
+                    let _guard = SHM_RESPONSE_LOCK.acquire(args.py());
                     Ok(())
                 },
             )

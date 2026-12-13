@@ -13,6 +13,7 @@ from vertebra._vertebra import (
     STREAM_FLAG_STREAMING,
     STREAM_FLAG_TRAILERS,
     AsgiScope,
+    AsgiStreamChannel,
     Headers,
     Request,
     RequestBatch,
@@ -31,9 +32,6 @@ from vertebra.server._asgi._queues import (
     AsgiReceive,
     AsgiResponse,
     AsgiSend,
-    AsgiStreamQueuePair,
-    AsgiStreamReceive,
-    AsgiStreamSend,
     ChunkCallback,
     StreamSubmitter,
 )
@@ -498,9 +496,9 @@ class AsgiRunner:
         *,
         high_watermark: int = DEFAULT_STREAM_HIGH_WATERMARK,
         low_watermark: int = DEFAULT_STREAM_LOW_WATERMARK,
-    ) -> AsgiStreamQueuePair:
-        """Create a bounded AsgiStreamQueuePair for SSE or WebSocket streaming."""
-        return AsgiStreamQueuePair(
+    ) -> AsgiStreamChannel:
+        """Create a bounded AsgiStreamChannel for SSE or WebSocket streaming."""
+        return AsgiStreamChannel(
             maxsize=maxsize,
             high_watermark=high_watermark,
             low_watermark=low_watermark,
@@ -509,44 +507,11 @@ class AsgiRunner:
     async def run_stream_session(
         self,
         scope_or_request: Request | AsgiScope | dict[str, Any],
-        queues: AsgiStreamQueuePair | AsgiStreamReceive,
-        send: AsgiStreamSend | None = None,
+        channel: AsgiStreamChannel,
     ) -> None:
-        """Run the wrapped ASGI application against a bounded AsgiStreamQueuePair or stream queues."""
-        if isinstance(queues, AsgiStreamQueuePair):
-            scope_arg = (
-                scope_or_request
-                if isinstance(scope_or_request, dict | AsgiScope)
-                else self._build_scope(scope_or_request)
-            )
-            await self._app(scope_arg, queues.receive, queues.send)
-            return
-
-        if send is None:
-            msg = "send queue is required when queues is an AsgiStreamReceive"
-            raise ValueError(msg)
-        scope = (
-            scope_or_request if isinstance(scope_or_request, dict | AsgiScope) else self._build_scope(scope_or_request)
-        )
-        try:
-            await self._app(scope, queues, send)
-        except Exception:
-            logger.exception("Unhandled exception in streaming ASGI session for %s", scope.get("path", "/"))
-            if not send.started:
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": 500,
-                        "headers": [(b"content-type", b"text/plain")],
-                    }
-                )
-                await send(
-                    {
-                        "type": "http.response.body",
-                        "body": b"Internal Server Error",
-                        "more_body": False,
-                    }
-                )
+        """Run the wrapped ASGI application on the channel's bounded queues."""
+        scope = self._build_scope(scope_or_request) if isinstance(scope_or_request, Request) else scope_or_request
+        await self._app(scope, channel.receive, channel.send)
 
     def close(self) -> None:
         """Shut down the owned event loop pool if one was created."""

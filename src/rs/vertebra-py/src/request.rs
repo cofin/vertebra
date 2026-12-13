@@ -100,7 +100,6 @@ fn next_synthetic_request_id() -> u64 {
 pub struct Request {
     pub(crate) batch: Arc<BatchSnapshot>,
     pub(crate) index: usize,
-    cached_headers: OnceLock<Headers>,
     state: OnceLock<Py<PyDict>>,
     app: OnceLock<Py<PyAny>>,
 }
@@ -111,7 +110,6 @@ impl Request {
         Self {
             batch,
             index,
-            cached_headers: OnceLock::new(),
             state: OnceLock::new(),
             app: OnceLock::new(),
         }
@@ -138,9 +136,7 @@ impl Request {
     }
 
     pub fn get_headers(&self) -> Headers {
-        self.cached_headers
-            .get_or_init(|| Headers::from_snapshot(Arc::clone(&self.batch), self.index))
-            .clone()
+        Headers::from_snapshot(Arc::clone(&self.batch), self.index)
     }
 }
 
@@ -350,9 +346,9 @@ impl Request {
     }
 
     #[getter]
-    fn path<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+    fn path<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
         let path = normalize_request_path(self.batch.path(self.index));
-        PyString::new(py, path.as_ref())
+        crate::headers::wire_str(py, path.as_bytes())
     }
 
     #[getter]
@@ -362,8 +358,11 @@ impl Request {
     }
 
     #[getter]
-    fn query<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyString>> {
-        self.batch.query(self.index).map(|q| PyString::new(py, q))
+    fn query<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyString>>> {
+        self.batch
+            .query(self.index)
+            .map(|q| crate::headers::wire_str(py, q.as_bytes()))
+            .transpose()
     }
 
     #[getter]
@@ -686,8 +685,8 @@ impl Request {
     fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("method", self.method(py))?;
-        d.set_item("path", self.path(py))?;
-        d.set_item("query", self.query(py))?;
+        d.set_item("path", self.path(py)?)?;
+        d.set_item("query", self.query(py)?)?;
         d.set_item("body", self.body(py))?;
         d.set_item("handler_id", self.handler_id())?;
         d.set_item("request_id", self.request_id())?;
