@@ -12,6 +12,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T15:59:32Z"
+    commit: b8b0ffe3
   - by: agent:flow-docs
     at: '2026-12-13T15:48:03Z'
     commit: 6be10342
@@ -176,7 +179,7 @@ export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions } fr
 
 `src/acp.ts` and `src/agent/a2ui.ts` expose implementations from `src/acp/` and `src/agent/a2ui/`. Protocol clients share `src/internal/abort.ts` and `src/agent/json.ts`. The root barrel exports `computeBackoffDelay` directly from `client/retry` [^client-root][^abort-helper][^agent-json].
 
-Angular applies `Injectable(...)(ClientService)`. Vue uses `shallowRef`, React preserves hook identities and Svelte selects fields with `selectField`. `SessionStore` reads `localStorage` lazily on access to persisted keys [^lazy-store].
+Angular applies `Injectable(...)(ClientService)`. Vue uses `shallowRef`, React preserves hook identities and Svelte uses `derived` with an identity check in `selectField`. It queues changes to loading, data and error together so combined subscribers observe one completion. `SessionStore` reads `localStorage` lazily on access to persisted keys [^lazy-store].
 
 ## Rules
 
