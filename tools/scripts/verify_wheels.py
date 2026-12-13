@@ -1,7 +1,5 @@
 """Build and verify standalone companion and optional extension wheel isolation."""
 
-from __future__ import annotations
-
 import argparse
 import sys
 import tempfile
@@ -114,7 +112,7 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         module_name="vertebra._storage",
         stub_entry="vertebra/_storage.pyi",
         binary_prefix="vertebra/_storage",
-        core_sentinel="vertebra/storage/_store.py",
+        core_sentinel="vertebra/storage/_store/__init__.py",
         install_target="vertebra-core[storage]",
         exports=("SyncObjectStore", "AsyncObjectStore", "FREE_THREADED", "GIL_USED"),
         leaked_core_attr="SyncObjectStore",

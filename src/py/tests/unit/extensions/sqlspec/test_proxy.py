@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec SHM proxy drivers and configs."""
 
-from __future__ import annotations
-
 import asyncio
 import os
 import threading
@@ -78,8 +76,8 @@ from vertebra.extensions.sqlspec.proxy import (
     ProxyAsyncSessionContext,
     ProxySyncDriver,
     ProxySyncSessionContext,
-    _raise_for_error,
 )
+from vertebra.extensions.sqlspec.proxy.base import _raise_for_error
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -1534,10 +1532,14 @@ async def test_proxy_projections_and_cached_statements(mode: Literal["sync", "as
         id: int
 
     seed = [(1, "alpha"), (2, "beta")]
-    cfg = make_sync_items_config(seed_rows=seed) if mode == "sync" else await make_async_items_config(seed_rows=seed)
-    provider = (SQLSpecSyncProvider if mode == "sync" else SQLSpecAsyncProvider)(
-        cfg, arrow_threshold_rows=1 if spill else 10
-    )
+    cfg: SQLiteSyncConfig | SQLiteAsyncConfig
+    provider: SQLSpecSyncProvider | SQLSpecAsyncProvider
+    if mode == "sync":
+        cfg = make_sync_items_config(seed_rows=seed)
+        provider = SQLSpecSyncProvider(cfg, arrow_threshold_rows=1 if spill else 10)
+    else:
+        cfg = await make_async_items_config(seed_rows=seed)
+        provider = SQLSpecAsyncProvider(cfg, arrow_threshold_rows=1 if spill else 10)
     operations: list[str] = []
 
     def transport(request: BrokerRPCRequest) -> Any:
@@ -1642,9 +1644,17 @@ async def test_proxy_cached_reads_keep_custom_result_hooks(mode: Literal["sync",
         def build_statement_result(self, statement: SQL, execution_result: Any) -> SQLResult:
             return SQLResult(data=[{"id": 7, "name": "custom"}])
 
-    cfg = make_sync_items_config() if mode == "sync" else await make_async_items_config()
-    provider = (SQLSpecSyncProvider if mode == "sync" else SQLSpecAsyncProvider)(cfg)
-    proxy = (CustomSync if mode == "sync" else CustomAsync)(provider)
+    cfg: SQLiteSyncConfig | SQLiteAsyncConfig
+    provider: SQLSpecSyncProvider | SQLSpecAsyncProvider
+    proxy: ProxySyncDriver | ProxyAsyncDriver
+    if mode == "sync":
+        cfg = make_sync_items_config()
+        provider = SQLSpecSyncProvider(cfg)
+        proxy = CustomSync(provider)
+    else:
+        cfg = await make_async_items_config()
+        provider = SQLSpecAsyncProvider(cfg)
+        proxy = CustomAsync(provider)
     try:
         async with enter_context(mode, proxy) as driver:
             sql = "SELECT id, name FROM items WHERE id = ?"
@@ -1662,13 +1672,21 @@ async def test_proxy_cached_reads_keep_custom_result_hooks(mode: Literal["sync",
 @pytest.mark.parametrize("spill", [False, True])
 async def test_proxy_json_positions_across_messagepack_frames(mode: Literal["sync", "async"], spill: bool) -> None:
     """Declared JSON and JSON-looking TEXT keep distinct types through inline and Arrow responses."""
-    cfg = make_sync_items_config() if mode == "sync" else await make_async_items_config()
-    provider = (SQLSpecSyncProvider if mode == "sync" else SQLSpecAsyncProvider)(
-        cfg, arrow_threshold_rows=1 if spill else 10
-    )
-    proxy = (ProxySyncDriver if mode == "sync" else ProxyAsyncDriver)(
-        provider.handle_raw_frame, statement_config=cfg.statement_config, driver_features=cfg.driver_features
-    )
+    cfg: SQLiteSyncConfig | SQLiteAsyncConfig
+    provider: SQLSpecSyncProvider | SQLSpecAsyncProvider
+    proxy: ProxySyncDriver | ProxyAsyncDriver
+    if mode == "sync":
+        cfg = make_sync_items_config()
+        provider = SQLSpecSyncProvider(cfg, arrow_threshold_rows=1 if spill else 10)
+        proxy = ProxySyncDriver(
+            provider.handle_raw_frame, statement_config=cfg.statement_config, driver_features=cfg.driver_features
+        )
+    else:
+        cfg = await make_async_items_config()
+        provider = SQLSpecAsyncProvider(cfg, arrow_threshold_rows=1 if spill else 10)
+        proxy = ProxyAsyncDriver(
+            provider.handle_raw_frame, statement_config=cfg.statement_config, driver_features=cfg.driver_features
+        )
     sql = "SELECT payload, json_name FROM docs ORDER BY id"
     try:
         async with enter_context(mode, proxy) as driver:
@@ -1705,7 +1723,7 @@ def test_proxy_struct_construction_trusts_driver_values() -> None:
     try:
         with ProxySyncDriver(provider) as proxy:
             record = proxy.select_one("SELECT '7' AS id, 'seven' AS name", schema_type=ItemRow)
-            assert record.id == "7"
+            assert msgspec.structs.astuple(record) == ("7", "seven")
     finally:
         provider.close()
         cfg.close_pool()

@@ -582,18 +582,16 @@ class _PlaceholderListingNative:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
-async def test_glob_skips_trailing_slash_directory_placeholders(asynchronous: bool) -> None:
+async def test_glob_skips_trailing_slash_directory_placeholders(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """glob never returns keys ending in `/` even when the pattern matches them."""
     base = SyncObjectStore(MemoryConfig())
     base.put("runs/2026/part-00.parquet", b"p")
     paired = base.to_async() if asynchronous else base
     native = _PlaceholderListingNative(paired._require_native(), asynchronous, "runs/2026/")
-    store: Any = (
-        AsyncObjectStore(MemoryConfig(), _native_instance=native)
-        if asynchronous
-        else SyncObjectStore(MemoryConfig(), _native_instance=native)
-    )
-    matched = await _resolve(store.glob("runs/*"))
+    monkeypatch.setattr(paired, "_native", native)
+    matched = await _resolve(paired.glob("runs/*"))
     assert [meta.path for meta in matched] == ["runs/2026/part-00.parquet"]
 
 
