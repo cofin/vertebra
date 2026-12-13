@@ -324,7 +324,7 @@ impl SyncSQLiteClient {
         let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
         let pool = &self.pool;
         let (rowid, value) = py
-            .detach(|| query_projected(pool, pool.next_op_id(), sql, bound, track_json, project))
+            .detach(|| query_projected(pool, pool.sync_op_id(), sql, bound, track_json, project))
             .map_err(|e| e.into_py_err(py))?;
         self.last_statement_rowid.store(rowid, Ordering::Release);
         Ok(value)
@@ -723,6 +723,28 @@ impl AsyncSQLiteClient {
         )
     }
 
+    fn spawn_operation<'py, T: Send + 'static>(
+        &self,
+        py: Python<'py>,
+        run: impl FnOnce(&SqlitePool, u64) -> Result<T, SqliteClientError> + Send + 'static,
+        map_ok: impl FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        let pool = Arc::clone(&self.pool);
+        let cancel_pool = Arc::clone(&self.pool);
+        let op_id = pool.next_op_id();
+        spawn_blocking_completion_with_cancel(
+            py,
+            move || run(&pool, op_id),
+            map_ok,
+            |py, err| err.into_py_err(py),
+            move || {
+                cancel_pool.cancel_operation(op_id);
+            },
+            SQLITE_COMPLETION_DRAINER_ATTR,
+        )
+        .inspect_err(|_| self.pool.discard_op(op_id))
+    }
+
     fn spawn_projected<'py, T: Send + 'static, M>(
         &self,
         py: Python<'py>,
@@ -736,24 +758,16 @@ impl AsyncSQLiteClient {
         M: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
     {
         let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
-        let pool = Arc::clone(&self.pool);
         let sql_owned = sql.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
         let last_rowid = Arc::clone(&self.last_statement_rowid);
 
-        spawn_blocking_completion_with_cancel(
+        self.spawn_operation(
             py,
-            move || query_projected(&pool, op_id, &sql_owned, bound, track_json, project),
+            move |pool, op_id| query_projected(pool, op_id, &sql_owned, bound, track_json, project),
             move |py, (rowid, value)| {
                 last_rowid.store(rowid, Ordering::Release);
                 map_ok(py, value)
             },
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 }
@@ -845,20 +859,12 @@ impl AsyncSQLiteClient {
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
-        let pool = Arc::clone(&self.pool);
         let sql_owned = sql.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_blocking_completion_with_cancel(
+        self.spawn_operation(
             py,
-            move || pool.execute_with_op_id(op_id, sql_owned, bound),
+            move |pool, op_id| pool.execute_with_op_id(op_id, sql_owned, bound),
             |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
@@ -869,20 +875,12 @@ impl AsyncSQLiteClient {
         params_seq: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let seq = extract_params_sequence(params_seq).map_err(|e| e.into_py_err(py))?;
-        let pool = Arc::clone(&self.pool);
         let sql_owned = sql.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_blocking_completion_with_cancel(
+        self.spawn_operation(
             py,
-            move || pool.execute_many_with_op_id(op_id, sql_owned, seq),
+            move |pool, op_id| pool.execute_many_with_op_id(op_id, sql_owned, seq),
             |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
@@ -891,20 +889,12 @@ impl AsyncSQLiteClient {
         py: Python<'py>,
         sql_script: &str,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let pool = Arc::clone(&self.pool);
         let script_owned = sql_script.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_blocking_completion_with_cancel(
+        self.spawn_operation(
             py,
-            move || pool.execute_script_with_op_id(op_id, script_owned),
+            move |pool, op_id| pool.execute_script_with_op_id(op_id, script_owned),
             |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
@@ -916,19 +906,11 @@ impl AsyncSQLiteClient {
         use_savepoint: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let ops = extract_operations(operations).map_err(|e| e.into_py_err(py))?;
-        let pool = Arc::clone(&self.pool);
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_blocking_completion_with_cancel(
+        self.spawn_operation(
             py,
-            move || pool.execute_pipeline_with_op_id(op_id, ops, use_savepoint),
+            move |pool, op_id| pool.execute_pipeline_with_op_id(op_id, ops, use_savepoint),
             |py, results| pipeline_to_py(py, results).map(Py::into_any),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
@@ -941,20 +923,12 @@ impl AsyncSQLiteClient {
         batch_size: usize,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
-        let pool = Arc::clone(&self.pool);
         let sql_owned = sql.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_blocking_completion_with_cancel(
+        self.spawn_operation(
             py,
-            move || pool.select_to_arrow_with_op_id(op_id, sql_owned, bound, batch_size),
+            move |pool, op_id| pool.select_to_arrow_with_op_id(op_id, sql_owned, bound, batch_size),
             arrow_payload_to_py_cursor,
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
@@ -967,20 +941,14 @@ impl AsyncSQLiteClient {
         columns: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let input = extract_sqlite_arrow_input(py, source).map_err(|e| e.into_py_err(py))?;
-        let pool = Arc::clone(&self.pool);
         let tbl_owned = table_name.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_blocking_completion_with_cancel(
+        self.spawn_operation(
             py,
-            move || pool.load_from_arrow_input_with_op_id(op_id, tbl_owned, input, columns),
-            |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
+            move |pool, op_id| {
+                pool.load_from_arrow_input_with_op_id(op_id, tbl_owned, input, columns)
             },
-            SQLITE_COMPLETION_DRAINER_ATTR,
+            |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
         )
     }
 
@@ -992,20 +960,14 @@ impl AsyncSQLiteClient {
         pages_per_step: i32,
         sleep_ms: u64,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let pool = Arc::clone(&self.pool);
         let target_owned = target_path.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_blocking_completion_with_cancel(
+        self.spawn_operation(
             py,
-            move || pool.backup_to_with_op_id(op_id, target_owned, pages_per_step, sleep_ms),
-            |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
+            move |pool, op_id| {
+                pool.backup_to_with_op_id(op_id, target_owned, pages_per_step, sleep_ms)
             },
-            SQLITE_COMPLETION_DRAINER_ATTR,
+            |py, ()| Ok(py.None()),
         )
     }
 
@@ -1017,80 +979,38 @@ impl AsyncSQLiteClient {
         pages_per_step: i32,
         sleep_ms: u64,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let pool = Arc::clone(&self.pool);
         let source_owned = source_path.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_blocking_completion_with_cancel(
+        self.spawn_operation(
             py,
-            move || pool.restore_from_with_op_id(op_id, source_owned, pages_per_step, sleep_ms),
-            |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
+            move |pool, op_id| {
+                pool.restore_from_with_op_id(op_id, source_owned, pages_per_step, sleep_ms)
             },
-            SQLITE_COMPLETION_DRAINER_ATTR,
+            |py, ()| Ok(py.None()),
         )
     }
 
     #[pyo3(signature = (mode = "IMMEDIATE"))]
     pub fn begin<'py>(&self, py: Python<'py>, mode: &str) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let pool = Arc::clone(&self.pool);
         let mode_owned = mode.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_blocking_completion_with_cancel(
+        self.spawn_operation(
             py,
-            move || pool.begin_with_op_id(op_id, mode_owned),
+            move |pool, op_id| pool.begin_with_op_id(op_id, mode_owned),
             |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
     pub fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let pool = Arc::clone(&self.pool);
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
-
-        spawn_blocking_completion_with_cancel(
-            py,
-            move || pool.commit_with_op_id(op_id),
-            |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
-        )
+        self.spawn_operation(py, SqlitePool::commit_with_op_id, |py, ()| Ok(py.None()))
     }
 
     pub fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let pool = Arc::clone(&self.pool);
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
-
-        spawn_blocking_completion_with_cancel(
-            py,
-            move || pool.rollback_with_op_id(op_id),
-            |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
-        )
+        self.spawn_operation(py, SqlitePool::rollback_with_op_id, |py, ()| Ok(py.None()))
     }
 
     pub fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
         let pool = Arc::clone(&self.pool);
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
         spawn_blocking_completion_with_cancel(
             py,
@@ -1100,9 +1020,7 @@ impl AsyncSQLiteClient {
             },
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
+            || {},
             SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }

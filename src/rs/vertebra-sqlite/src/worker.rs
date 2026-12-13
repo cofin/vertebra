@@ -1,6 +1,6 @@
 //! SQLite connection pool with 1 writer and N readers, executed on the calling thread.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -21,7 +21,6 @@ use crate::value::{
     BoundParams, JsonColumn, PipelineResultItem, QueryResult, SqliteValue, StatementOutcome,
 };
 
-const MAX_CANCELLED_OP_IDS: usize = 4096;
 const STATEMENT_CACHE_CAPACITY: usize = 256;
 const PROGRESS_HANDLER_INTERVAL: i32 = 1024;
 
@@ -46,8 +45,9 @@ impl Drop for RunningOpGuard<'_> {
 #[derive(Default)]
 struct InterruptState {
     slots: Vec<SlotInterrupt>,
-    cancelled: HashSet<u64>,
-    cancelled_order: VecDeque<u64>,
+    // Queued operations retain their cancellation bit until a connection takes
+    // ownership. Late callbacks cannot create entries for completed requests.
+    pending: HashMap<u64, bool>,
 }
 
 impl InterruptState {
@@ -62,12 +62,8 @@ impl InterruptState {
         (running_op, cancelled_op)
     }
 
-    fn take_if_cancelled(&mut self, op_id: u64) -> bool {
-        self.cancelled.remove(&op_id)
-    }
-
     fn begin_op(&mut self, op_id: u64, running_op: &AtomicU64, cancelled_op: &AtomicU64) -> bool {
-        if self.cancelled.remove(&op_id) {
+        if self.pending.remove(&op_id) == Some(true) {
             return false;
         }
         cancelled_op.store(0, Ordering::Release);
@@ -85,13 +81,8 @@ impl InterruptState {
                 }
             }
         }
-        if self.cancelled.insert(op_id) {
-            if self.cancelled_order.len() >= MAX_CANCELLED_OP_IDS
-                && let Some(oldest) = self.cancelled_order.pop_front()
-            {
-                self.cancelled.remove(&oldest);
-            }
-            self.cancelled_order.push_back(op_id);
+        if let Some(cancelled) = self.pending.get_mut(&op_id) {
+            *cancelled = true;
         }
         true
     }
@@ -215,6 +206,7 @@ impl WorkerSlot {
     ) -> Result<T, SqliteClientError> {
         let mut guard = self.conn.lock();
         let Some((conn, cache)) = guard.as_mut() else {
+            self.interrupts.lock().pending.remove(&op_id);
             return Err(SqliteClientError::operational(
                 "SQLite connection is closed",
             ));
@@ -914,7 +906,7 @@ impl SqlitePool {
 
     fn ensure_open(&self, op_id: u64) -> Result<(), SqliteClientError> {
         if self.closed.load(Ordering::Acquire) {
-            self.interrupts.lock().take_if_cancelled(op_id);
+            self.discard_op(op_id);
             return Err(SqliteClientError::InvalidInput(
                 "SQLite connection pool is closed".to_string(),
             ));
@@ -922,9 +914,20 @@ impl SqlitePool {
         Ok(())
     }
 
-    /// Allocate the next unique operation ID.
-    pub fn next_op_id(&self) -> u64 {
+    pub(crate) fn sync_op_id(&self) -> u64 {
         self.next_op_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Reserve a cancellable ID for one queued call to a `*_with_op_id` method.
+    pub fn next_op_id(&self) -> u64 {
+        let id = self.sync_op_id();
+        self.interrupts.lock().pending.insert(id, false);
+        id
+    }
+
+    /// Release an operation ID if submission failed before reaching a worker.
+    pub fn discard_op(&self, op_id: u64) {
+        self.interrupts.lock().pending.remove(&op_id);
     }
 
     /// Route to a reader worker or fallback to writer.
@@ -954,7 +957,7 @@ impl SqlitePool {
 
     /// Execute a DDL or DML statement.
     pub fn execute(&self, sql: String, params: BoundParams) -> Result<usize, SqliteClientError> {
-        self.execute_with_op_id(self.next_op_id(), sql, params)
+        self.execute_with_op_id(self.sync_op_id(), sql, params)
     }
 
     /// Execute a DDL or DML statement using a caller-allocated `op_id`.
@@ -986,7 +989,7 @@ impl SqlitePool {
         sql: String,
         params_seq: Vec<BoundParams>,
     ) -> Result<usize, SqliteClientError> {
-        self.execute_many_with_op_id(self.next_op_id(), sql, params_seq)
+        self.execute_many_with_op_id(self.sync_op_id(), sql, params_seq)
     }
 
     /// Execute multiple parameter sets using a caller-allocated `op_id`.
@@ -1009,7 +1012,7 @@ impl SqlitePool {
 
     /// Execute a multi-statement SQL script.
     pub fn execute_script(&self, sql_script: String) -> Result<(), SqliteClientError> {
-        self.execute_script_with_op_id(self.next_op_id(), sql_script)
+        self.execute_script_with_op_id(self.sync_op_id(), sql_script)
     }
 
     /// Execute a multi-statement SQL script using a caller-allocated `op_id`.
@@ -1033,7 +1036,7 @@ impl SqlitePool {
         sql: String,
         params: BoundParams,
     ) -> Result<QueryResult, SqliteClientError> {
-        self.fetch_all_with_op_id(self.next_op_id(), sql, params)
+        self.fetch_all_with_op_id(self.sync_op_id(), sql, params)
     }
 
     /// Fetch all rows of a query using a caller-allocated `op_id`.
@@ -1071,7 +1074,7 @@ impl SqlitePool {
         sql: &str,
         params: BoundParams,
     ) -> Result<StatementOutcome, SqliteClientError> {
-        self.run_with_op_id(self.next_op_id(), sql, params)
+        self.run_with_op_id(self.sync_op_id(), sql, params)
     }
 
     /// Run any statement using a caller-allocated `op_id`.
@@ -1122,7 +1125,7 @@ impl SqlitePool {
         sql: String,
         params_seq: Vec<BoundParams>,
     ) -> Result<StatementOutcome, SqliteClientError> {
-        self.run_many_with_op_id(self.next_op_id(), sql, params_seq)
+        self.run_many_with_op_id(self.sync_op_id(), sql, params_seq)
     }
 
     /// Run one statement once per parameter set using a caller-allocated `op_id`.
@@ -1133,6 +1136,7 @@ impl SqlitePool {
         params_seq: Vec<BoundParams>,
     ) -> Result<StatementOutcome, SqliteClientError> {
         let count = if params_seq.is_empty() {
+            self.discard_op(op_id);
             0
         } else {
             self.execute_many_with_op_id(op_id, sql, params_seq)?
@@ -1151,7 +1155,7 @@ impl SqlitePool {
         operations: Vec<(bool, String, BoundParams)>,
         use_savepoint: bool,
     ) -> Result<Vec<PipelineResultItem>, SqliteClientError> {
-        self.execute_pipeline_with_op_id(self.next_op_id(), operations, use_savepoint)
+        self.execute_pipeline_with_op_id(self.sync_op_id(), operations, use_savepoint)
     }
 
     /// Execute atomic batch pipeline using a caller-allocated `op_id`.
@@ -1175,7 +1179,7 @@ impl SqlitePool {
         params: BoundParams,
         batch_size: usize,
     ) -> Result<ArrowResultPayload, SqliteClientError> {
-        self.select_to_arrow_with_op_id(self.next_op_id(), sql, params, batch_size)
+        self.select_to_arrow_with_op_id(self.sync_op_id(), sql, params, batch_size)
     }
 
     /// Select to Arrow shared memory using a caller-allocated `op_id`.
@@ -1205,7 +1209,7 @@ impl SqlitePool {
         table_name: String,
         arrow_ipc_bytes: Vec<u8>,
     ) -> Result<usize, SqliteClientError> {
-        self.load_from_arrow_with_op_id(self.next_op_id(), table_name, arrow_ipc_bytes)
+        self.load_from_arrow_with_op_id(self.sync_op_id(), table_name, arrow_ipc_bytes)
     }
 
     /// Bulk ingest Arrow IPC stream bytes using a caller-allocated `op_id`.
@@ -1230,7 +1234,7 @@ impl SqlitePool {
         input: ArrowFfiInput,
         columns: Option<Vec<String>>,
     ) -> Result<usize, SqliteClientError> {
-        self.load_from_arrow_input_with_op_id(self.next_op_id(), table_name, input, columns)
+        self.load_from_arrow_input_with_op_id(self.sync_op_id(), table_name, input, columns)
     }
 
     /// Bulk ingest an [`ArrowFfiInput`] stream using a caller-allocated `op_id`.
@@ -1256,7 +1260,7 @@ impl SqlitePool {
         pages_per_step: i32,
         sleep_ms: u64,
     ) -> Result<(), SqliteClientError> {
-        self.backup_to_with_op_id(self.next_op_id(), target_path, pages_per_step, sleep_ms)
+        self.backup_to_with_op_id(self.sync_op_id(), target_path, pages_per_step, sleep_ms)
     }
 
     /// Online backup to destination path using a caller-allocated `op_id`.
@@ -1281,7 +1285,7 @@ impl SqlitePool {
         pages_per_step: i32,
         sleep_ms: u64,
     ) -> Result<(), SqliteClientError> {
-        self.restore_from_with_op_id(self.next_op_id(), source_path, pages_per_step, sleep_ms)
+        self.restore_from_with_op_id(self.sync_op_id(), source_path, pages_per_step, sleep_ms)
     }
 
     /// Online restore from source path using a caller-allocated `op_id`.
@@ -1302,7 +1306,7 @@ impl SqlitePool {
 
     /// Begin an explicit transaction.
     pub fn begin(&self, mode: String) -> Result<(), SqliteClientError> {
-        self.begin_with_op_id(self.next_op_id(), mode)
+        self.begin_with_op_id(self.sync_op_id(), mode)
     }
 
     /// Begin an explicit transaction using a caller-allocated `op_id`.
@@ -1310,7 +1314,7 @@ impl SqlitePool {
         let begin_sql = match normalize_begin_sql(&mode) {
             Ok(sql) => sql,
             Err(err) => {
-                self.interrupts.lock().take_if_cancelled(op_id);
+                self.discard_op(op_id);
                 return Err(err);
             }
         };
@@ -1324,7 +1328,7 @@ impl SqlitePool {
 
     /// Commit the active transaction.
     pub fn commit(&self) -> Result<(), SqliteClientError> {
-        self.commit_with_op_id(self.next_op_id())
+        self.commit_with_op_id(self.sync_op_id())
     }
 
     /// Commit the active transaction using a caller-allocated `op_id`.
@@ -1339,7 +1343,7 @@ impl SqlitePool {
 
     /// Roll back the active transaction.
     pub fn rollback(&self) -> Result<(), SqliteClientError> {
-        self.rollback_with_op_id(self.next_op_id())
+        self.rollback_with_op_id(self.sync_op_id())
     }
 
     /// Roll back the active transaction using a caller-allocated `op_id`.
@@ -1517,6 +1521,52 @@ mod tests {
             .expect_err("pre-cancelled op must return Cancelled");
         assert!(matches!(err, SqliteClientError::Cancelled(_)));
         pool.close();
+    }
+
+    #[test]
+    fn queued_cancellations_survive_large_backlogs_and_late_callbacks() {
+        let pool = SqlitePool::open(SqliteClientConfig::default()).unwrap();
+        pool.execute_script("CREATE TABLE items (value INTEGER)".into())
+            .unwrap();
+        let queued: Vec<_> = (0..4100).map(|_| pool.next_op_id()).collect();
+        for &id in &queued {
+            assert!(pool.cancel_operation(id));
+        }
+        for id in queued {
+            let result = pool.execute_with_op_id(
+                id,
+                "INSERT INTO items VALUES (1)".into(),
+                BoundParams::Empty,
+            );
+            assert!(
+                matches!(result, Err(SqliteClientError::Cancelled(_))),
+                "operation {id}: {result:?}"
+            );
+            pool.cancel_operation(id);
+        }
+        let rows = pool
+            .run("SELECT count(*) FROM items", BoundParams::Empty)
+            .unwrap()
+            .rows;
+        assert_eq!(rows, vec![vec![SqliteValue::Integer(0)]]);
+        assert!(pool.interrupts.lock().pending.is_empty());
+    }
+
+    #[test]
+    fn queue_cleanup_handles_rejected_and_empty_operations() {
+        let pool = SqlitePool::open(SqliteClientConfig::default()).unwrap();
+        let rejected = pool.next_op_id();
+        pool.discard_op(rejected);
+        pool.cancel_operation(rejected);
+        assert!(
+            pool.begin_with_op_id(pool.next_op_id(), "invalid".into())
+                .is_err()
+        );
+        pool.run_many_with_op_id(pool.next_op_id(), "SELECT ?".into(), vec![])
+            .unwrap();
+        pool.close();
+        assert!(pool.commit_with_op_id(pool.next_op_id()).is_err());
+        assert!(pool.interrupts.lock().pending.is_empty());
     }
 
     #[test]

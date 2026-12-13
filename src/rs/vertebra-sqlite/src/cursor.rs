@@ -455,6 +455,9 @@ impl AsyncSQLiteCursor {
     {
         let this = slf.get();
         let pool = Arc::clone(&this.pool);
+        // BEGIN and the statement each claim a worker slot. Keep the statement
+        // cancellable across the handoff even when BEGIN has already returned.
+        let begin_id = begin.then(|| pool.next_op_id());
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
         let cursor = slf.clone().unbind();
@@ -464,8 +467,13 @@ impl AsyncSQLiteCursor {
             slf.py(),
             move || {
                 let result = (|| {
-                    if begin && !pool.in_transaction() {
-                        pool.begin_with_op_id(op_id, "IMMEDIATE".to_string())?;
+                    if let Some(id) = begin_id {
+                        if pool.in_transaction() {
+                            pool.discard_op(id);
+                        } else {
+                            pool.begin_with_op_id(id, "IMMEDIATE".to_string())
+                                .inspect_err(|_| pool.discard_op(op_id))?;
+                        }
                     }
                     run(&pool, op_id)
                 })();
@@ -490,10 +498,19 @@ impl AsyncSQLiteCursor {
             },
             move || {
                 cancel_pool.cancel_operation(op_id);
+                if let Some(id) = begin_id {
+                    cancel_pool.cancel_operation(id);
+                }
                 cancel_guard.settle_with(CursorState::clear_result);
             },
             SQLITE_COMPLETION_DRAINER_ATTR,
         )
+        .inspect_err(|_| {
+            this.pool.discard_op(op_id);
+            if let Some(id) = begin_id {
+                this.pool.discard_op(id);
+            }
+        })
     }
 }
 
