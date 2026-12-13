@@ -3,7 +3,7 @@
 import asyncio
 import sys
 import time
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
@@ -1340,6 +1340,27 @@ def test_sync_client_asgi_mount_root_path_and_authority(
         assert body["query_string"] == expected_query
         assert body["scheme"] == expected_scheme
         assert body["server"] == expected_server
+
+
+@pytest.mark.parametrize("suffix", ["/items/", "//items/"])
+@pytest.mark.parametrize(
+    ("prefix", "root_key", "path_key"),
+    [("/asgi", "root_path", "path"), ("/wsgi", "script_name", "path_info")],
+)
+def test_sync_client_mount_preserves_path_suffix(prefix: str, root_key: str, path_key: str, suffix: str) -> None:
+    """Mounted applications keep repeated and trailing slashes in their relative paths."""
+    app = Vertebra()
+    app.mount("/asgi", _make_asgi_echo_app("api"))
+    app.mount("/wsgi", _make_wsgi_echo_app("legacy"), protocol="wsgi")
+
+    with SyncTestClient(app) as client:
+        response = client.get(f"{prefix}{suffix}?page=1")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload[root_key] == prefix
+    assert payload[path_key] == suffix
+    assert payload["query_string"] == "page=1"
 
 
 def _build_live_state_ticket_app(*, allow_insecure_loopback: bool = False) -> Vertebra:
@@ -3054,3 +3075,267 @@ async def test_async_client_dynamic_shell_spa_does_not_shadow_mounted_subapp(tmp
 
         unmounted_post = await async_client.post("/dashboard")
         assert unmounted_post.status_code == 405
+
+
+def _make_asgi_param_echo_app() -> Callable[[dict[str, Any], Any, Any], Any]:
+    """Build an ASGI echo app returning ``root_path``, ``path``, ``raw_path``, and ``path_params``."""
+
+    async def asgi_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            while True:
+                event = await receive()
+                if event["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif event["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        body = encode_json_bytes(
+            {
+                "root_path": scope.get("root_path"),
+                "path": scope.get("path"),
+                "raw_path": scope.get("raw_path", b"").decode("latin-1"),
+                "path_params": dict(scope.get("path_params") or {}),
+            }
+        )
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+    return asgi_app
+
+
+@pytest.mark.parametrize(
+    ("request_path", "expected_status", "expected_root", "expected_path", "expected_params"),
+    [
+        pytest.param("/tenants/42/orders", 200, "/tenants/42", "/orders", {"tenant_id": "42"}, id="param-subpath"),
+        pytest.param("/tenants/42", 200, "/tenants/42", "/", {"tenant_id": "42"}, id="param-mount-root"),
+        pytest.param(
+            "/tenants//42/orders/", 200, "/tenants/42", "/orders/", {"tenant_id": "42"}, id="param-normalized"
+        ),
+        pytest.param("/tenants/abc/orders", 404, None, None, None, id="non-int-mismatch"),
+    ],
+)
+@pytest.mark.parametrize("with_middleware", [False, True], ids=["direct", "middleware"])
+def test_parameterized_asgi_mount_populates_root_path_and_path_params(
+    request_path: str,
+    expected_status: int,
+    expected_root: str | None,
+    expected_path: str | None,
+    expected_params: dict[str, str] | None,
+    with_middleware: bool,
+) -> None:
+    """Verify parameterized ASGI mounts forward concrete ``root_path`` and ``scope['path_params']``."""
+
+    async def passthrough_mw(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        return await call_next(request)
+
+    app = Vertebra(middleware=[passthrough_mw] if with_middleware else [])
+    app.mount("/tenants/{tenant_id:int}", _make_asgi_param_echo_app(), protocol="asgi")
+
+    with SyncTestClient(app) as client:
+        res = client.get(request_path)
+        assert res.status_code == expected_status
+        if expected_status == 200:
+            payload = res.json()
+            assert payload["root_path"] == expected_root
+            assert payload["path"] == expected_path
+            assert payload["raw_path"] == expected_path
+            assert payload["path_params"] == expected_params
+
+
+@pytest.mark.anyio
+async def test_parameterized_mounts_across_vertebra_wsgi_and_rsgi_targets() -> None:
+    """Verify concrete ``root_path`` and ``path_params`` propagation across Vertebra, WSGI, and RSGI mounts."""
+    nested_vertebra = Vertebra()
+
+    @nested_vertebra.get("/orders/{order_id:int}")
+    def get_order(order_id: int, request: Request) -> dict[str, Any]:
+        return {"order_id": order_id, "path_params": dict(request.path_params), "path": request.path}
+
+    nested_vertebra.mount("/projects/{project_id:int}", _make_asgi_param_echo_app(), protocol="asgi")
+
+    def wsgi_app(environ: Mapping[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
+        start_response("200 OK", [("Content-Type", "application/json")])
+        return [
+            encode_json_bytes(
+                {
+                    "script_name": environ.get("SCRIPT_NAME"),
+                    "path_info": environ.get("PATH_INFO"),
+                }
+            )
+        ]
+
+    class RsgiParamEcho:
+        async def __rsgi__(self, scope: Any, protocol: Any) -> None:
+            protocol.response_bytes(
+                200,
+                [("content-type", "application/json")],
+                encode_json_bytes({"root_path": scope.root_path, "path": scope.path}),
+            )
+
+    root = Vertebra()
+    root.mount("/tenants/{tenant_id:int}", nested_vertebra)
+    root.mount("/wsgi/{tenant_id:int}", wsgi_app, protocol="wsgi")
+    root.mount("/rsgi/{tenant_id:int}", RsgiParamEcho(), protocol="rsgi")
+
+    async with AsyncTestClient(root) as client:
+        vtb_res = await client.get("/tenants/42/orders/7")
+        assert vtb_res.status_code == 200
+        assert vtb_res.json() == {
+            "order_id": 7,
+            "path_params": {"tenant_id": "42", "order_id": "7"},
+            "path": "/orders/7",
+        }
+
+        grandchild_res = await client.get("/tenants/42/projects/9/tasks")
+        assert grandchild_res.status_code == 200
+        assert grandchild_res.json() == {
+            "root_path": "/tenants/42/projects/9",
+            "path": "/tasks",
+            "raw_path": "/tasks",
+            "path_params": {"tenant_id": "42", "project_id": "9"},
+        }
+
+        repeated = await client.get("/tenants//42//projects//9//tasks/")
+        assert repeated.status_code == 200
+        assert repeated.json() == {
+            "root_path": "/tenants/42/projects/9",
+            "path": "//tasks/",
+            "raw_path": "//tasks/",
+            "path_params": {"tenant_id": "42", "project_id": "9"},
+        }
+
+        wsgi_res = await client.get("/wsgi/15/items")
+        assert wsgi_res.status_code == 200
+        assert wsgi_res.json() == {"script_name": "/wsgi/15", "path_info": "/items"}
+
+        rsgi_res = await client.get("/rsgi/19/status")
+        assert rsgi_res.status_code == 200
+        assert rsgi_res.json() == {"root_path": "/rsgi/19", "path": "/status"}
+
+        assert (await client.get("/wsgi/not-an-int/items")).status_code == 404
+        assert (await client.get("/rsgi/not-an-int/status")).status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("request_path", "expected_payload"),
+    [
+        pytest.param(
+            "/users//42/",
+            {"id": 42, "path": "/users/42", "raw_path": "/users//42/"},
+            id="double-slash-and-trailing-slash",
+        ),
+        pytest.param(
+            "/strict//",
+            {"strict": True, "path": "/strict", "raw_path": "/strict//"},
+            id="preserve-trailing-slash-collapsed",
+        ),
+        pytest.param(
+            "/strict/",
+            {"strict": True, "path": "/strict", "raw_path": "/strict/"},
+            id="preserve-trailing-slash-exact",
+        ),
+        pytest.param(
+            "/strict",
+            {"strict": False, "path": "/strict", "raw_path": "/strict"},
+            id="preserve-trailing-slash-bare",
+        ),
+    ],
+)
+@pytest.mark.parametrize("with_middleware", [False, True], ids=["direct", "middleware"])
+def test_litestar_path_normalization_and_raw_path_preservation(
+    request_path: str,
+    expected_payload: dict[str, Any],
+    with_middleware: bool,
+) -> None:
+    """Verify ``request.path`` is Litestar-normalized while ``request.raw_path`` remains verbatim."""
+
+    @get("/users/{user_id:int}")
+    def get_user(user_id: int, request: Request) -> dict[str, Any]:
+        return {
+            "id": user_id,
+            "path": request.path,
+            "raw_path": request.raw_path.decode("latin-1"),
+        }
+
+    def strict_slash(request: Request) -> dict[str, Any]:
+        return {"strict": True, "path": request.path, "raw_path": request.raw_path.decode("latin-1")}
+
+    def strict_bare(request: Request) -> dict[str, Any]:
+        return {"strict": False, "path": request.path, "raw_path": request.raw_path.decode("latin-1")}
+
+    async def passthrough_mw(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        return await call_next(request)
+
+    app = Vertebra(
+        route_handlers=[
+            get_user,
+            Route(method="GET", path="/strict/", handler=strict_slash, preserve_trailing_slash=True),
+            Route(method="GET", path="/strict", handler=strict_bare, preserve_trailing_slash=True),
+        ],
+        middleware=[passthrough_mw] if with_middleware else [],
+    )
+
+    with SyncTestClient(app) as client:
+        res = client.get(request_path)
+        assert res.status_code == 200
+        assert res.json() == expected_payload
+
+
+@pytest.mark.parametrize(
+    ("method", "request_path", "expected_status", "expected_body", "expected_allow"),
+    [
+        pytest.param("PROPFIND", "/dav/a", 200, {"method": "PROPFIND", "item": "a"}, None, id="propfind"),
+        pytest.param("PURGE", "/dav/cache-key", 200, {"method": "PURGE", "item": "cache-key"}, None, id="purge"),
+        pytest.param("DELETE", "/dav/a", 405, None, "PROPFIND, PURGE", id="custom-method-405"),
+    ],
+)
+def test_custom_http_methods_through_test_client(
+    method: str,
+    request_path: str,
+    expected_status: int,
+    expected_body: dict[str, str] | None,
+    expected_allow: str | None,
+) -> None:
+    """Verify custom HTTP verbs route through PyO3 ``Router`` and appear in ``405 Allow`` headers."""
+
+    @route("/dav/{item}", http_method=["PROPFIND", "PURGE"])
+    def dav_handler(item: str, request: Request) -> dict[str, str]:
+        return {"method": request.method, "item": item}
+
+    app = Vertebra(route_handlers=[dav_handler])
+
+    with SyncTestClient(app) as client:
+        res = client.request(method, request_path)
+        assert res.status_code == expected_status
+        if expected_body is not None:
+            assert res.json() == expected_body
+        if expected_allow is not None:
+            assert res.headers["allow"] == expected_allow
+
+
+@pytest.mark.parametrize("name", ["hello%2Fworld", "hello%20world"])
+def test_wsgi_mount_splits_before_decoding_parameters(name: str) -> None:
+    """Escapes inside the mount prefix cannot move the boundary of PATH_INFO."""
+    app = Vertebra()
+    app.mount("/org/{name}", _make_wsgi_echo_app("legacy"), protocol="wsgi")
+    with SyncTestClient(app) as client:
+        response = client.get(f"/org/{name}/my%20files/")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["script_name"] == f"/org/{name}"
+    assert payload["path_info"] == "/my files/"
+
+
+def test_mount_precedence_ignores_parameter_name_length() -> None:
+    """Equally specific templates tie by registration order."""
+    app = Vertebra()
+    app.mount("/org/{id}", _make_wsgi_echo_app("first"), protocol="wsgi")
+    app.mount("/{username}/bob", _make_wsgi_echo_app("second"), protocol="wsgi")
+    with SyncTestClient(app) as client:
+        assert client.get("/org/bob/files").json()["label"] == "first"

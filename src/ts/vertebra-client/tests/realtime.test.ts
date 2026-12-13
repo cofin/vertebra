@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpClient } from "../src/client/client";
-import { HotReloadClient, type HotReloadOptions, initHotReload } from "../src/hmr/index";
+import { HotReloadClient, type HotReloadOptions, initHotReload, type ServerMessage } from "../src/hmr/index";
 import { SseClient, WebSocketClient } from "../src/index";
 import { BoundedKeySet } from "../src/internal/lru_set";
 import type {
@@ -351,6 +351,14 @@ describe("SseClient & WebSocketClient", () => {
     if (!ws) throw new Error("expected HMR WebSocket instance");
     ws.simulateOpen();
 
+    const link = { href: "http://localhost:8000/src/app.css?theme=light", getAttribute: () => "/src/app.css" };
+    vi.stubGlobal("document", { querySelectorAll: () => [link] });
+    const cssMessage: ServerMessage = { type: "css-update", path: "src/app.css", timestamp: 1 };
+    ws.simulateMessage(cssMessage);
+    const updated = new URL(link.href);
+    expect(updated.searchParams.get("theme")).toBe("light");
+    expect(updated.searchParams.has("t")).toBe(true);
+    expect(reloadSpy).not.toHaveBeenCalled();
     ws.simulateMessage({
       event: "full-reload",
       path: "/src/app.py",
@@ -376,14 +384,25 @@ describe("SseClient & WebSocketClient", () => {
     expect(bks.has("k4")).toBe(true);
   });
 
-  it("HttpClient.subscribe delegates to WebSocketClient and unsubscribes when last listener leaves", () => {
-    const client = new HttpClient({ baseURL: "http://api.test", wsURL: "ws://api.test/__vertebra/ws" });
+  it("cancels a pending lazy subscription without opening a socket", async () => {
+    const client = new HttpClient({ baseURL: "https://api.test" });
+    const unsubscribe = client.subscribe("cancelled", vi.fn());
+    unsubscribe();
+    unsubscribe();
+    await vi.dynamicImportSettled();
+    expect(MockWebSocket.instances).toHaveLength(0);
+  });
+
+  it("HttpClient.subscribe delegates to WebSocketClient and unsubscribes when last listener leaves", async () => {
+    const client = new HttpClient({ baseURL: "http://api.test/" });
     const received: string[] = [];
     const unsubscribe1 = client.subscribe<string>("chat", (data) => received.push(data));
     const unsubscribe2 = client.subscribe<string>("chat", (data) => received.push(data));
 
-    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(MockWebSocket.instances).toHaveLength(0);
+    await vi.waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
     const ws = MockWebSocket.instances[0];
+    expect(ws?.url).toBe("ws://api.test/__vertebra/ws");
     if (!ws) throw new Error("expected WebSocket instance");
     ws.simulateOpen();
 
@@ -394,7 +413,13 @@ describe("SseClient & WebSocketClient", () => {
     });
     expect(received).toEqual(["hello", "hello"]);
 
-    // Remove first listener - topic still has 1 listener
+    const later = vi.fn();
+    const unsubscribe3 = client.subscribe("chat", later);
+    ws.simulateMessage({ type: "event", topic: "chat", data: "immediate" });
+    expect(later).toHaveBeenCalledWith("immediate");
+    expect(MockWebSocket.instances).toHaveLength(1);
+    unsubscribe3();
+
     unsubscribe1();
     expect(ws.sent.some((f) => JSON.parse(f).type === "unsubscribe")).toBe(false);
 
@@ -421,10 +446,50 @@ describe("SseClient & WebSocketClient", () => {
     vi.stubGlobal("window", fakeWindow);
 
     expect(fakeWindow.__vertebra_hmr).toBeUndefined();
-    const hmr = initHotReload("/__vertebra/hmr");
+    const hmr = initHotReload();
     expect(fakeWindow.__vertebra_hmr).toBe(hmr);
-    expect(MockWebSocket.instances.length).toBeGreaterThan(0);
+    hmr.connect();
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(MockWebSocket.instances[0]?.url).toBe("ws://localhost:3000/__vertebra/hmr");
     hmr.destroy();
+    expect(fakeWindow.__vertebra_hmr).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("answers Rust keepalives, dispatches type events, and reconnects after a missed heartbeat", () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal("window", {
+      location: { protocol: "https:", host: "localhost:8443", reload: vi.fn() },
+      dispatchEvent,
+    });
+    const client = initHotReload();
+    const socket = MockWebSocket.instances[0];
+    if (!socket) throw new Error("expected HMR WebSocket instance");
+    expect(socket.url).toBe("wss://localhost:8443/__vertebra/hmr");
+    socket.simulateOpen();
+    const payload = {
+      type: "types-update",
+      event: "vertebra:types-changed",
+      generation: 3,
+      version: "3",
+      path: "models.ts",
+      updates: [{ path: "models.ts", timestamp: 3 }],
+      timestamp: 3,
+      reason: "models.ts",
+    };
+    socket.simulateMessage(payload);
+    expect(dispatchEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "vertebra:types-update", detail: payload }),
+    );
+    vi.advanceTimersByTime(20_000);
+    socket.simulateMessage({ type: "ping", timestamp: Date.now() });
+    expect(socket.sent).toEqual(['{"type":"pong"}']);
+    vi.advanceTimersByTime(44_999);
+    expect(client.isConnected()).toBe(true);
+    vi.advanceTimersByTime(2_001);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    client.destroy();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it.each<{ label: string; options: HotReloadOptions | undefined; expectLogs: boolean }>([

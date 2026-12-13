@@ -12,7 +12,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use vertebra_core::transport::{BatchSnapshot, encode_headers_compact};
 
-use crate::headers::{decode_asgi_headers, percent_decode_utf8, strip_root_path};
+use crate::headers::{decode_asgi_headers, path_params_dict, percent_decode_utf8, strip_root_path};
 use crate::request::Request;
 use crate::synthetic::SyntheticRequest;
 
@@ -48,6 +48,7 @@ pub const KNOWN_KEYS: [&str; 24] = [
 ];
 
 const IDX_STATE: usize = 12;
+const IDX_PATH_PARAMS: usize = 16;
 /// Slots `14..24` begin unset until populated by framework routing or middleware.
 const INITIAL_UNSET_MASK: u32 = 0b11_1111_1111 << 14;
 
@@ -252,6 +253,10 @@ impl AsgiScope {
         index: usize,
         root_path: Arc<str>,
     ) -> Self {
+        let mut deleted_known = INITIAL_UNSET_MASK;
+        if !batch.path_params_raw(index).is_empty() {
+            deleted_known &= !(1u32 << IDX_PATH_PARAMS);
+        }
         Self {
             batch,
             index,
@@ -260,7 +265,7 @@ impl AsgiScope {
             populated_mask: 0,
             state_cache: None,
             lifespan_state: None,
-            deleted_known: INITIAL_UNSET_MASK,
+            deleted_known,
             extras: None,
         }
     }
@@ -363,7 +368,7 @@ impl AsgiScope {
             2 => crate::request::intern_http_version(py, node.http_version())
                 .into_any()
                 .unbind(),
-            3 => crate::request::intern_http_method(py, node.method_name())
+            3 => crate::request::intern_http_method(py, self.batch.method(self.index))
                 .into_any()
                 .unbind(),
             4 => {
@@ -445,6 +450,9 @@ impl AsgiScope {
                 };
                 build_extensions_dict(py, is_tls)?.into_any().unbind()
             }
+            16 => path_params_dict(py, self.batch.path_params_raw(self.index))?
+                .into_any()
+                .unbind(),
             _ => {
                 return Err(PyKeyError::new_err(KNOWN_KEYS[idx].to_string()));
             }
@@ -881,4 +889,146 @@ fn unpack_update_pair(item: &Bound<'_, PyAny>) -> PyResult<(String, Py<PyAny>)> 
         ));
     }
     Ok((first.extract()?, second.unbind()))
+}
+
+#[cfg(test)]
+mod tests {
+    use vertebra_core::transport::encode_path_params;
+
+    use super::*;
+
+    #[test]
+    fn asgi_scope_path_is_decoded_path_as_sent() {
+        let cases: &[(&str, &str, &str, &[u8])] = &[
+            ("//api//items/", "/api", "//items/", b"//items/"),
+            ("//api//a%2Fb/", "/api", "//a/b/", b"//a%2Fb/"),
+            ("/users//42/", "", "/users//42/", b"/users//42/"),
+            ("/tenants//42/", "/tenants/42", "/", b"/"),
+            ("/tenants/42/items/", "/tenants/42", "/items/", b"/items/"),
+            ("/api/items", "/api", "/items", b"/items"),
+            ("/a//bc", "/a/b", "/a//bc", b"/a//bc"),
+            ("///", "", "///", b"///"),
+        ];
+
+        Python::attach(|py| {
+            for &(full_path, root_path, expected_path, expected_raw_path) in cases {
+                let snap = SyntheticRequest::build("GET", full_path, None, b"", b"", 1, 0, "1.1");
+                let mut scope = AsgiScope::new(snap, 0, root_path.to_owned());
+
+                let path_obj = scope
+                    .get_item_opt(py, "path")
+                    .expect("path lookup")
+                    .expect("path present");
+                let path_str = path_obj.bind(py).extract::<String>().expect("path str");
+                assert_eq!(path_str, expected_path, "path mismatch for {full_path:?}");
+
+                let raw_obj = scope
+                    .get_item_opt(py, "raw_path")
+                    .expect("raw_path lookup")
+                    .expect("raw_path present");
+                let raw_bytes = raw_obj
+                    .bind(py)
+                    .cast::<PyBytes>()
+                    .expect("raw_path bytes")
+                    .as_bytes();
+                assert_eq!(
+                    raw_bytes, expected_raw_path,
+                    "raw_path mismatch for {full_path:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn asgi_scope_exposes_custom_method_and_mount_path_params() {
+        Python::attach(|py| {
+            let empty_snap =
+                SyntheticRequest::build("PROPFIND", "/dav", None, b"", b"", 2, 0, "1.1");
+            let mut empty_scope = AsgiScope::new(empty_snap, 0, String::new());
+            let method = empty_scope
+                .get_item_opt(py, "method")
+                .expect("method lookup")
+                .expect("method present")
+                .bind(py)
+                .extract::<String>()
+                .expect("method str");
+            assert_eq!(method, "PROPFIND");
+            assert!(
+                empty_scope
+                    .get_item_opt(py, "path_params")
+                    .expect("empty path_params lookup")
+                    .is_none(),
+                "slot 16 must remain unset when path_params_raw is empty"
+            );
+
+            let params_raw = encode_path_params([("tenant", "acme"), ("id", "42")]);
+            let param_snap = SyntheticRequest::build_with_path_params(
+                "MKCOL",
+                "/tenants/acme/items/42",
+                None,
+                b"",
+                b"",
+                3,
+                0,
+                "1.1",
+                0,
+                &params_raw,
+            );
+            let mut param_scope = AsgiScope::new(param_snap, 0, String::new());
+            let custom_method = param_scope
+                .get_item_opt(py, "method")
+                .expect("custom method lookup")
+                .expect("custom method present")
+                .bind(py)
+                .extract::<String>()
+                .expect("custom method str");
+            assert_eq!(custom_method, "MKCOL");
+
+            let params_obj = param_scope
+                .get_item_opt(py, "path_params")
+                .expect("path_params lookup")
+                .expect("path_params present when wire bytes are non-empty");
+            let params_dict = params_obj
+                .bind(py)
+                .cast::<PyDict>()
+                .expect("path_params dict");
+            assert_eq!(
+                params_dict
+                    .get_item("tenant")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "acme"
+            );
+            assert_eq!(
+                params_dict
+                    .get_item("id")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "42"
+            );
+
+            params_dict.set_item("x", "1").unwrap();
+            let cached_obj = param_scope
+                .get_item_opt(py, "path_params")
+                .expect("cached path_params lookup")
+                .expect("cached path_params present");
+            let cached_dict = cached_obj
+                .bind(py)
+                .cast::<PyDict>()
+                .expect("cached path_params dict");
+            assert_eq!(
+                cached_dict
+                    .get_item("x")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "1"
+            );
+        });
+    }
 }

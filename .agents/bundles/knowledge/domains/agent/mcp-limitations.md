@@ -76,7 +76,7 @@ sources:
   resource: repo:src/py/vertebra/agent/acp/routes.py::ACPMount
   title: Opt-in ACP Streamable HTTP profile and per-session capability tokens
 - id: mcp-oauth-proxy
-  resource: repo:src/py/vertebra/agent/mcp/oauth_proxy.py::OAuthProxy
+  resource: repo:src/py/vertebra/agent/mcp/oauth_proxy/proxy.py::OAuthProxy
   title: OAuthProxy in-memory state and optional oauth extra for PyJWT signing
 - id: gemini-live-bridge
   resource: repo:src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge
@@ -122,5 +122,5 @@ Shared MCP continuations require a shared signing key and atomically consumed re
 [^mcp-skills]: `src/py/vertebra/agent/mcp/skills.py` — MCP skill wire metadata assembly preserving first-defined keys.
 [^a2a-config]: `src/py/vertebra/agent/a2a/config.py::A2AConfig` — A2A configuration advertising `HTTP+JSON` unconditionally.
 [^acp-http-routes]: `src/py/vertebra/agent/acp/routes.py::ACPMount` — Opt-in ACP Streamable HTTP profile and per-session capability tokens.
-[^mcp-oauth-proxy]: `src/py/vertebra/agent/mcp/oauth_proxy.py::OAuthProxy` — `OAuthProxy` process-local defaults and optional `oauth` extra for PyJWT signing.
+[^mcp-oauth-proxy]: `src/py/vertebra/agent/mcp/oauth_proxy/proxy.py::OAuthProxy` — `OAuthProxy` process-local defaults and optional `oauth` extra for PyJWT signing.
 [^gemini-live-bridge]: `src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge` — `GeminiLiveBridge` optional `acp` extra requirement for live upstream sockets.

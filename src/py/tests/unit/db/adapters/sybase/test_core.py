@@ -1,7 +1,5 @@
 """Unit tests for SybaseCore native bridge, normalizers, and _SybaseDriverBase."""
 
-from __future__ import annotations
-
 import sys
 import types
 from typing import Any, Literal

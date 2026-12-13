@@ -1,7 +1,5 @@
 """Starlette middleware and static mount introspection for Rust ingress offloading."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from vertebra.extensions._web.offload import (

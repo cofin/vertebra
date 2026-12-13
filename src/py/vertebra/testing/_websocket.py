@@ -7,9 +7,16 @@ from typing import Any, ClassVar, Literal
 
 import msgspec
 
+from vertebra._vertebra import Router
 from vertebra.framework._exceptions import WebSocketDisconnect
-from vertebra.server._route_matcher import match_mount_prefix
-from vertebra.testing._mounts import CompiledTestMount, parse_server_tuple
+from vertebra.framework._router import ParamSpec, _coerce_param
+from vertebra.server._websocket_routes import WebSocketRouteMatch, WebSocketRouter
+from vertebra.testing._mounts import (
+    CompiledTestMount,
+    _normalize_request_path,
+    _split_matched_prefix,
+    parse_server_tuple,
+)
 from vertebra.testing._response import ResponseHeaders, TestResponse, apply_set_cookies
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -17,6 +24,9 @@ __all__ = (
     "AsyncWebSocketTestSession",
     "SyncWebSocketTestSession",
     "WebSocketDenialError",
+    "WebSocketMountMatch",
+    "WebSocketResolvedRoute",
+    "WebSocketTestRouter",
     "build_websocket_scope",
     "resolve_websocket_mount",
 )
@@ -85,25 +95,156 @@ def _decode_asgi_headers(raw_headers: Iterable[tuple[Any, Any]]) -> tuple[tuple[
     return tuple(decoded)
 
 
+class WebSocketMountMatch(msgspec.Struct, frozen=True, kw_only=True):
+    """Resolved leaf ASGI or RSGI WebSocket mount carrying concrete ``root_path`` and parameters."""
+
+    mount: CompiledTestMount
+    root_path: str
+    stripped_path: str
+    path_params: dict[str, str]
+
+
+class WebSocketResolvedRoute(msgspec.Struct, frozen=True, kw_only=True):
+    """Resolved native WebSocket route carrying concrete ``root_path`` and mount parameters."""
+
+    match: WebSocketRouteMatch
+    root_path: str
+    mount_params: dict[str, str]
+
+
+def _coerce_websocket_params(
+    segments: Sequence[str | ParamSpec],
+    raw_params: Mapping[str, str],
+) -> dict[str, Any] | None:
+    """Convert raw captured route parameters according to ``segments``, returning ``None`` on mismatch."""
+    typed: dict[str, Any] = {}
+    for segment in segments:
+        if isinstance(segment, str):
+            continue
+        value = raw_params.get(segment.name)
+        if value is None:
+            return None
+        if segment.param_type == "path":
+            if not value:
+                return None
+            typed[segment.name] = value
+            continue
+        try:
+            typed[segment.name] = _coerce_param(segment.param_type, value)
+        except ValueError:
+            return None
+    return typed
+
+
+def _resolve_entry_root_prefix(
+    root_path_template: str,
+    normalized_path: str,
+) -> tuple[str, str, dict[str, str]] | None:
+    """Resolve concrete ``(root_path, stripped_path, mount_params)`` for a WebSocket route entry."""
+    if not root_path_template:
+        return "", normalized_path, {}
+    if "{" not in root_path_template:
+        stripped = normalized_path[len(root_path_template) :] or "/"
+        return root_path_template, stripped, {}
+    mount_router = Router()
+    mount_router.add_mount(root_path_template, 0)
+    prefix_match = mount_router.resolve("GET", normalized_path)
+    if prefix_match.kind != "found" or not prefix_match.is_mount:
+        return None
+    concrete_root, stripped = _split_matched_prefix(normalized_path, prefix_match.matched_prefix_len or 0)
+    return concrete_root, stripped, dict(prefix_match.params)
+
+
 def _resolve_websocket_mount_recursive(
     mounts: Sequence[CompiledTestMount],
     path: str,
     parent_root_path: str,
-) -> tuple[CompiledTestMount, str, str] | None:
-    """Walk precompiled mounts recursively to locate a leaf ASGI or RSGI mount and accumulated root path."""
-    for mount in mounts:
-        stripped = match_mount_prefix(path, mount.prefix)
-        if stripped is None:
-            continue
-        full_root_path = f"{parent_root_path}{mount.prefix}"
-        if mount.protocol in {"asgi", "rsgi"}:
-            return mount, full_root_path, stripped
-        if mount.protocol == "vertebra":
-            if not mount.children:
-                return None
-            return _resolve_websocket_mount_recursive(mount.children, stripped, full_root_path)
+    parent_params: Mapping[str, str],
+) -> WebSocketMountMatch | None:
+    """Walk precompiled mounts via PyO3 ``Router`` to locate a leaf ASGI or RSGI WebSocket target."""
+    if not mounts:
         return None
+    router = Router()
+    for mount_idx, mount in enumerate(mounts):
+        router.add_mount(mount.prefix or "/", mount_idx)
+    match = router.resolve("GET", path)
+    if match.kind != "found" or not match.is_mount or match.mount_index is None:
+        return None
+    mount = mounts[match.mount_index]
+    normalized = _normalize_request_path(path)
+    concrete_prefix, stripped = _split_matched_prefix(normalized, match.matched_prefix_len or 0)
+    full_root_path = f"{parent_root_path}{concrete_prefix}"
+    merged_params = {**parent_params, **dict(match.params)} if match.params else dict(parent_params)
+    if mount.protocol in {"asgi", "rsgi"}:
+        return WebSocketMountMatch(
+            mount=mount,
+            root_path=full_root_path,
+            stripped_path=stripped,
+            path_params=merged_params,
+        )
+    if mount.protocol == "vertebra":
+        if not mount.children:
+            return None
+        return _resolve_websocket_mount_recursive(mount.children, stripped, full_root_path, merged_params)
     return None
+
+
+class WebSocketTestRouter:
+    """PyO3 ``Router``-backed WebSocket route and mount resolver for test clients."""
+
+    __slots__ = ("_entries", "_mounts", "_router")
+
+    def __init__(
+        self,
+        ws_router: WebSocketRouter,
+        mounts: Sequence[CompiledTestMount],
+    ) -> None:
+        """Compile native WebSocket routes and top-level mounts into one PyO3 ``Router``."""
+        self._entries = ws_router._entries
+        self._mounts = tuple(mounts)
+        router = Router()
+        for entry_idx, entry in enumerate(self._entries):
+            router.add_route("GET", entry.full_path, entry_idx)
+        for mount_idx, mount in enumerate(self._mounts):
+            router.add_mount(mount.prefix or "/", mount_idx)
+        self._router: Router = router
+
+    def resolve(self, raw_path: str) -> WebSocketResolvedRoute | WebSocketMountMatch | None:
+        """Resolve ``raw_path`` against native WebSocket routes and mounted ASGI or RSGI targets."""
+        normalized = _normalize_request_path(raw_path)
+        match = self._router.resolve("GET", raw_path)
+        if match.kind != "found":
+            return None
+        if not match.is_mount and match.handler_id is not None:
+            entry = self._entries[match.handler_id]
+            raw_params = dict(match.params)
+            root_info = _resolve_entry_root_prefix(entry.root_path, normalized)
+            if root_info is not None:
+                concrete_root, stripped, mount_params = root_info
+                typed_params = _coerce_websocket_params(entry.route.segments, raw_params)
+                if typed_params is not None:
+                    return WebSocketResolvedRoute(
+                        match=WebSocketRouteMatch(entry, stripped, raw_params, typed_params),
+                        root_path=concrete_root,
+                        mount_params=mount_params,
+                    )
+            return _resolve_websocket_mount_recursive(self._mounts, raw_path, "", {})
+        if match.is_mount and match.mount_index is not None:
+            mount = self._mounts[match.mount_index]
+            concrete_prefix, stripped = _split_matched_prefix(normalized, match.matched_prefix_len or 0)
+            mount_params = dict(match.params)
+            if mount.protocol in {"asgi", "rsgi"}:
+                return WebSocketMountMatch(
+                    mount=mount,
+                    root_path=concrete_prefix,
+                    stripped_path=stripped,
+                    path_params=mount_params,
+                )
+            if mount.protocol == "vertebra":
+                if not mount.children:
+                    return None
+                return _resolve_websocket_mount_recursive(mount.children, stripped, concrete_prefix, mount_params)
+        return None
 
 
 def resolve_websocket_mount(
@@ -116,13 +257,16 @@ def resolve_websocket_mount(
     or re-invoking lazy factories, preserving each mount's started ``lifespan_state``.
 
     Args:
-        mounts: Top-level compiled mounts sorted longest prefix first.
-        path: Normalized request path beginning with ``"/"``.
+        mounts: Top-level compiled mounts in registration order.
+        path: Request path beginning with ``"/"``.
 
     Returns:
         Tuple of ``(leaf_mount, full_root_path, stripped_path)``, or ``None`` if no ASGI or RSGI mount matches.
     """
-    return _resolve_websocket_mount_recursive(mounts, path, "")
+    matched = _resolve_websocket_mount_recursive(mounts, path, "", {})
+    if matched is None:
+        return None
+    return matched.mount, matched.root_path, matched.stripped_path
 
 
 def build_websocket_scope(
@@ -137,6 +281,8 @@ def build_websocket_scope(
     subprotocols: Sequence[str],
     lifespan_state: Mapping[str, Any],
     extensions: Mapping[str, Mapping[str, Any]] | None,
+    raw_path: bytes | None = None,
+    path_params: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Assemble an ASGI 3.0 WebSocket scope dictionary for an in-process test session."""
     normalized_scheme = (scheme or "http").lower()
@@ -153,13 +299,13 @@ def build_websocket_scope(
         if extensions is not None
         else {"websocket.http.response": {}}
     )
-    return {
+    scope: dict[str, Any] = {
         "type": "websocket",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
         "http_version": "1.1",
         "scheme": ws_scheme,
         "path": stripped_path,
-        "raw_path": stripped_path.encode("latin-1"),
+        "raw_path": raw_path if raw_path is not None else stripped_path.encode("latin-1"),
         "query_string": raw_query.encode("latin-1"),
         "root_path": full_root_path,
         "headers": raw_headers,
@@ -169,6 +315,9 @@ def build_websocket_scope(
         "state": dict(lifespan_state),
         "extensions": resolved_extensions,
     }
+    if path_params:
+        scope["path_params"] = dict(path_params)
+    return scope
 
 
 class AsyncWebSocketTestSession:

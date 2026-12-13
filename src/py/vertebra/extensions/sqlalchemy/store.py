@@ -1,7 +1,5 @@
 """Standalone SQLAlchemy Core key-value store supporting sync and async engines and sessionmakers."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Self
 
@@ -90,12 +88,12 @@ class SQLAlchemyStore:
         self._ensure_lock: anyio.Lock | None = None
 
     @property
-    def table(self) -> Table:
+    def table(self) -> "Table":
         """SQLAlchemy Core ``Table`` object representing this key-value store."""
         return self._table
 
     @property
-    def metadata(self) -> MetaData:
+    def metadata(self) -> "MetaData":
         """SQLAlchemy ``MetaData`` owning ``table`` for Alembic ``target_metadata`` integration."""
         return self._metadata
 

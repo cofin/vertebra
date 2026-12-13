@@ -1,7 +1,5 @@
 """Opt-in live Databricks SQL Warehouse and HiveServer2 Thrift cluster integration tests."""
 
-from __future__ import annotations
-
 import os
 
 import pytest

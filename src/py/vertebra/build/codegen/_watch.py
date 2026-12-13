@@ -8,12 +8,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import encode_json
+from vertebra.utils.serializers import encode_json, encode_json_bytes
 
 __all__ = ("CodegenWatcher", "HmrEventRouter", "HmrNotifier", "classify_file")
 
@@ -61,14 +61,42 @@ class HmrNotifier:
         self._url = f"{base_url.rstrip('/')}/__vertebra/hmr/signal"
 
     def notify(self) -> None:
-        """POST to the HMR signal endpoint without surfacing delivery errors."""
-        self.notify_reload()
+        """Notify the browser that generated types changed."""
+        self.notify_types_update()
+
+    def notify_types_update(self, version: str = "") -> None:
+        """Send the new schema version when available."""
+        event = {"type": "types-update"}
+        if version:
+            event["version"] = version
+        self._post_event(event)
 
     def notify_reload(self, reason: str = "") -> None:
-        """POST a reload notification to the HMR signal endpoint."""
-        data = encode_json({"reason": reason}).encode("utf-8") if reason else b""
-        request = urllib.request.Request(self._url, data=data, method="POST")
+        """Request a page reload after a successful build."""
+        event = {"type": "full-reload"}
+        if reason:
+            event.update(reason=reason, path=reason)
+        self._post_event(event)
+
+    def notify_css_update(self, path: str) -> None:
+        """Refresh a stylesheet in place."""
+        self._post_event({"type": "css-update", "path": path})
+
+    def notify_update(self, paths: Sequence[str]) -> None:
+        """Send individual stylesheet changes or one mixed module update."""
+        if not paths:
+            return
+        if all(path.lower().endswith(".css") for path in paths):
+            for path in paths:
+                self.notify_css_update(path)
+        else:
+            self._post_event({"type": "update", "path": paths[0], "updates": list(paths)})
+
+    def _post_event(self, payload: dict[str, Any]) -> None:
         try:
+            request = urllib.request.Request(
+                self._url, data=encode_json_bytes(payload), headers={"Content-Type": "application/json"}, method="POST"
+            )
             with urllib.request.urlopen(request, timeout=1):
                 return
         except (urllib.error.URLError, OSError, http.client.HTTPException):
@@ -95,19 +123,26 @@ class CodegenWatcher:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._native_watcher: Any = None
-        self._snapshot = self._take_snapshot()
+        self._snapshot: dict[str, int] = {}
 
     @property
     def uses_native_watcher(self) -> bool:
         """Return True when backed by the Rust notify-based SourceWatcher."""
         return self._native_watcher is not None
 
+    @property
+    def is_running(self) -> bool:
+        """Return whether the watcher thread is alive."""
+        return self._thread is not None and self._thread.is_alive()
+
     def start(self) -> None:
         """Start watching Python source files using native SourceWatcher when available."""
-        if self._thread is not None and self._thread.is_alive():
+        if self.is_running:
             return
         self._stop_event.clear()
         self._native_watcher = self._try_create_native_watcher()
+        if self._native_watcher is None:
+            self._snapshot = self._take_snapshot()
         target = self._native_watch_loop if self._native_watcher is not None else self._watch_loop
         self._thread = threading.Thread(
             target=target,
@@ -180,13 +215,13 @@ class CodegenWatcher:
 
     def _take_snapshot(self) -> dict[str, int]:
         snapshot: dict[str, int] = {}
-        for path in self.project_dir.rglob("*.py"):
-            if not _should_watch(path):
-                continue
-            try:
-                snapshot[str(path)] = path.stat().st_mtime_ns
-            except OSError:
-                continue
+        for root, directories, files in self.project_dir.walk():
+            directories[:] = [name for name in directories if name not in _IGNORED_PATH_PARTS]
+            for name in files:
+                if name.endswith((".py", ".pyi")):
+                    path = root / name
+                    with contextlib.suppress(OSError):
+                        snapshot[str(path)] = path.stat().st_mtime_ns
         return snapshot
 
 

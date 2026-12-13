@@ -1,7 +1,5 @@
 """Canonical local-account rate-limit operation constants, policies, and dual-bucket guard."""
 
-from __future__ import annotations
-
 import hashlib
 import hmac
 import logging
@@ -9,7 +7,7 @@ import math
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import anyio
 import msgspec
@@ -20,9 +18,12 @@ from vertebra.framework.security.events import (
     SecurityEventSink,
     emit_security_event,
 )
-from vertebra.framework.stores import KeyValueStoreProtocol, MemoryStore
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.validation import FrozenDict
+
+if TYPE_CHECKING:
+    from vertebra.framework.stores import KeyValueStoreProtocol
 
 __all__ = (
     "DEFAULT_RATE_LIMIT_POLICIES",
@@ -227,7 +228,7 @@ class FixedWindowOperationRateLimiter:
 
     def __init__(
         self,
-        store: KeyValueStoreProtocol | None = None,
+        store: "KeyValueStoreProtocol | None" = None,
         *,
         policies: Mapping[str, RateLimitPolicy] = DEFAULT_RATE_LIMIT_POLICIES,
         key_prefix: str = "vertebra:op_rate_limit",
@@ -253,7 +254,9 @@ class FixedWindowOperationRateLimiter:
                 msg = "Rate limit policy operation names must be non-empty without control characters"
                 raise ImproperConfigurationError(msg)
             validated_policies[name] = policy
-        self._store: KeyValueStoreProtocol = store if store is not None else MemoryStore()
+        self._store: KeyValueStoreProtocol = (
+            store if store is not None else ensure_module("vertebra.framework.stores").MemoryStore()
+        )
         self._policies: FrozenDict[str, RateLimitPolicy] = FrozenDict(validated_policies)
         self._key_prefix = key_prefix.strip(":")
         self._clock: Callable[[], datetime] = clock or _utc_now

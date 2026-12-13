@@ -1,7 +1,5 @@
 """GCS bearer-token secret providers backed by native GCP token caches."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from typing import Self
 

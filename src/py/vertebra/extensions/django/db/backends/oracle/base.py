@@ -1,7 +1,5 @@
 """Django Oracle DatabaseWrapper over vertebra.db.dbapi with mTLS Wallet and LeaseBroker."""
 
-from __future__ import annotations
-
 import functools
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, cast
@@ -199,7 +197,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         cfg = OracleConfig(**cfg_kwargs)
         return {"config": cfg}
 
-    def get_new_connection(self, conn_params: Mapping[str, Any]) -> SyncDBAPIConnection:
+    def get_new_connection(self, conn_params: "Mapping[str, Any]") -> SyncDBAPIConnection:
         """Open a native SyncDBAPIConnection using OracleConfig."""
         cfg = conn_params["config"]
         conn = SyncDBAPIConnection(cfg)
@@ -293,7 +291,7 @@ class _OracleOperations(BaseDatabaseOperations):
         """Return pattern operand unchanged for Oracle iexact lookups."""
         return x
 
-    def date_extract_sql(self, lookup_type: str, sql: str, params: Sequence[Any]) -> tuple[str, tuple[Any, ...]]:
+    def date_extract_sql(self, lookup_type: str, sql: str, params: "Sequence[Any]") -> tuple[str, tuple[Any, ...]]:
         """Render Oracle ``EXTRACT`` or ``TO_CHAR`` SQL for date components."""
         if lookup_type == "week_day":
             return f"TO_NUMBER(TO_CHAR({sql}, 'D'))", tuple(params)
@@ -311,7 +309,7 @@ class _OracleOperations(BaseDatabaseOperations):
         self,
         lookup_type: str,
         sql: str,
-        params: Sequence[Any],
+        params: "Sequence[Any]",
         tzname: str | None,
     ) -> tuple[str, tuple[Any, ...]]:
         """Render Oracle datetime extraction SQL."""
@@ -322,7 +320,7 @@ class _OracleOperations(BaseDatabaseOperations):
         self,
         lookup_type: str,
         sql: str,
-        params: Sequence[Any],
+        params: "Sequence[Any]",
         tzname: str | None = None,
     ) -> tuple[str, tuple[Any, ...]]:
         """Render Oracle ``TRUNC(...)`` SQL for dates."""
@@ -334,7 +332,7 @@ class _OracleOperations(BaseDatabaseOperations):
         self,
         lookup_type: str,
         sql: str,
-        params: Sequence[Any],
+        params: "Sequence[Any]",
         tzname: str | None,
     ) -> Any:
         """Render Oracle ``TRUNC(...)`` SQL for timestamps."""
@@ -343,7 +341,7 @@ class _OracleOperations(BaseDatabaseOperations):
     def sql_flush(
         self,
         style: Any,
-        tables: Sequence[str],
+        tables: "Sequence[str]",
         *,
         reset_sequences: bool = False,
         allow_cascade: bool = False,
@@ -358,7 +356,7 @@ class _OracleOperations(BaseDatabaseOperations):
             for table in tables
         ]
 
-    def bulk_batch_size(self, fields: Sequence[Any], objs: Sequence[Any]) -> int:
+    def bulk_batch_size(self, fields: "Sequence[Any]", objs: "Sequence[Any]") -> int:
         """Limit Oracle bulk insert batch sizes to stay within bind limits."""
         _ = fields
         return max(1, min(len(objs) or 1, 1000))
@@ -439,7 +437,7 @@ class _OracleIntrospection(BaseDatabaseIntrospection):
             for row in cursor.fetchall()
         }
 
-    def get_sequences(self, cursor: Any, table_name: str, table_fields: Iterable[Any] = ()) -> list[Any]:
+    def get_sequences(self, cursor: Any, table_name: str, table_fields: "Iterable[Any]" = ()) -> list[Any]:
         """Return identity sequence descriptors attached to ``table_name``."""
         _ = table_fields
         cursor.execute(

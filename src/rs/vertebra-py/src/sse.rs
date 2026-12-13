@@ -1,9 +1,9 @@
 //! Python binding for the ingress SSE hub.
 //!
 //! Workers publish each event once with `sse_publish` and hand a connection to the
-//! hub by returning a [`TopicSubscription`]. Both travel as flagged `VRSF` stream
-//! frames through the active embedded or SHM transport, so the ingress applies
-//! them in the order one worker submitted them.
+//! hub by returning a [`TopicSubscription`]. Embedded workers send flagged
+//! stream frames directly to the bridge. SHM workers encode them as `VRE2`
+//! frames on the same tier to preserve submission order.
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};

@@ -1,7 +1,5 @@
 """MySQL and MariaDB SQL parameter compilation, coercion, and error classification helpers."""
 
-from __future__ import annotations
-
 import datetime
 import re
 from collections.abc import Mapping, Sequence

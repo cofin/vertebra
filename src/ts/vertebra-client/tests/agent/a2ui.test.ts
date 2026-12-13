@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import * as a2ui from "../../src/agent/a2ui";
 import {
   A2UI_BASIC_CATALOG_ID,
   A2UI_PROTOCOL_VERSION,
@@ -14,16 +15,127 @@ import {
   resolveA2UIBinding,
   resolveA2UIPointer,
 } from "../../src/agent/a2ui";
-import { A2UISurfaceStore as AgentBarrelStore } from "../../src/agent/index";
-import { A2UISurfaceStore as RootStore, createA2UIActionPayload as rootCreateAction } from "../../src/index";
+import { deleteAtPointer, upsertAtPointer } from "../../src/agent/a2ui/pointer";
+import * as agent from "../../src/agent/index";
+import * as root from "../../src/index";
 
-describe("A2UI v1.0 processor and renderer", () => {
-  it("re-exports A2UI APIs from agent subpath and root @vertebra/client entrypoint", () => {
-    expect(AgentBarrelStore).toBe(A2UISurfaceStore);
-    expect(RootStore).toBe(A2UISurfaceStore);
-    expect(rootCreateAction).toBe(createA2UIActionPayload);
+describe("A2UI structural sharing", () => {
+  it("exports the same runtime API through the agent and root barrels", () => {
+    for (const [name, value] of Object.entries(a2ui)) {
+      expect(Reflect.get(agent, name)).toBe(value);
+      expect(Reflect.get(root, name)).toBe(value);
+    }
   });
 
+  it("copies only the path and detaches incoming payloads in replace and merge modes", () => {
+    const state = { a: { b: { c: 1, keep: {} }, sibling: {} }, unrelated: {} };
+    const payload = { child: [4] };
+    const updated = upsertAtPointer(state, ["a", "b", "c"], payload, "replace");
+    expect(updated).not.toBe(state);
+    expect(updated.a).not.toBe(state.a);
+    expect(resolveA2UIPointer("/a/b", updated)).not.toBe(state.a.b);
+    expect(resolveA2UIPointer("/a/sibling", updated)).toBe(state.a.sibling);
+    expect(updated.unrelated).toBe(state.unrelated);
+    const merged = upsertAtPointer(state, ["a"], { b: payload }, "merge");
+    expect(merged.unrelated).toBe(state.unrelated);
+    expect(resolveA2UIPointer("/a/b/keep", merged)).toBe(state.a.b.keep);
+    expect(resolveA2UIPointer("/a/sibling", merged)).toBe(state.a.sibling);
+    payload.child.push(9);
+    expect(resolveA2UIPointer("/a/b/c/child", updated)).toEqual([4]);
+    expect(resolveA2UIPointer("/a/b/child", merged)).toEqual([4]);
+    expect(state.a.b.c).toBe(1);
+  });
+
+  it("copies modified arrays and leaves invalid writes and missing deletes untouched", () => {
+    const state = { items: [{ id: 1 }, { id: 2 }], sibling: {} };
+    for (const index of ["1", "2", "-"]) {
+      const result = upsertAtPointer(state, ["items", index], { id: 3 }, "replace");
+      expect(result.items).not.toBe(state.items);
+      expect(result.sibling).toBe(state.sibling);
+      expect(resolveA2UIPointer("/items/0", result)).toBe(state.items[0]);
+      expect(resolveA2UIPointer(index === "1" ? "/items/1" : "/items/2", result)).toEqual({ id: 3 });
+    }
+    const deleted = deleteAtPointer(state, ["items", "0"]);
+    expect(deleted.items).toEqual([{ id: 2 }]);
+    expect(resolveA2UIPointer("/items/0", deleted)).toBe(state.items[1]);
+    expect(deleted.sibling).toBe(state.sibling);
+    expect(state.items).toEqual([{ id: 1 }, { id: 2 }]);
+    for (const index of ["01", "bad", "1.5", "-1", "4294967294"]) {
+      expect(deleteAtPointer(state, ["items", index])).toBe(state);
+      expect(upsertAtPointer(state, ["items", index, "id"], 7, "replace")).toBe(state);
+    }
+    expect(deleteAtPointer(state, ["items", "1", "missing"])).toBe(state);
+    expect(deleteAtPointer(state, ["missing", "x"])).toBe(state);
+  });
+
+  it("updates and deletes deep pointers without consuming the JavaScript call stack", () => {
+    const store = new A2UISurfaceStore();
+    const surfaceId = "deep";
+    store.processMessage({ createSurface: { surfaceId } });
+    const path = "/a".repeat(12000);
+    const update = (value: unknown) => store.processMessage({ updateDataModel: { surfaceId, path, value } });
+    expect(update(42).ok).toBe(true);
+    const before = store.getSurface(surfaceId)?.dataModel;
+    expect(resolveA2UIPointer(path, before)).toBe(42);
+    expect(update(null).ok).toBe(true);
+    expect(resolveA2UIPointer(path, store.getSurface(surfaceId)?.dataModel)).toBeUndefined();
+    expect(resolveA2UIPointer(path, before)).toBe(42);
+  });
+
+  it("rejects incomplete and invalid pointer escapes without interpreting them as literal keys", () => {
+    const store = new A2UISurfaceStore();
+    const surfaceId = "escaped";
+    const dataModel = { "~": 1, "~2": 2, "~1": 3, "/": 4 };
+    store.processMessage({ createSurface: { surfaceId, dataModel } });
+    const before = store.getSurface(surfaceId);
+    for (const path of ["/~", "/~2", "/a/~b", "/a/~~1"]) {
+      expect(resolveA2UIPointer(path, dataModel)).toBeUndefined();
+      const result = store.processMessage({ updateDataModel: { surfaceId, path, value: 5 } });
+      expect(result.error?.code).toBe("INVALID_PATH");
+      expect(store.getSurface(surfaceId)).toBe(before);
+    }
+    expect(resolveA2UIPointer("/~0", dataModel)).toBe(1);
+    expect(resolveA2UIPointer("/~02", dataModel)).toBe(2);
+    expect(resolveA2UIPointer("/~01", dataModel)).toBe(3);
+    expect(resolveA2UIPointer("/~1", dataModel)).toBe(4);
+  });
+
+  it("rejects sparse or non-integer array updates without changing the surface", () => {
+    const store = new A2UISurfaceStore();
+    const surfaceId = "prices";
+    store.processMessage({ createSurface: { surfaceId, dataModel: { items: [5] } } });
+    const original = store.getSurface(surfaceId);
+    for (const path of ["/items/4294967294", "/items/1.1", "/items/abc/id"]) {
+      const result = store.processMessage({ updateDataModel: { surfaceId, path, value: 7 } });
+      expect(result.error?.code).toBe("INVALID_PATH");
+      expect(store.getSurface(surfaceId)).toBe(original);
+    }
+    expect(store.processMessage({ updateDataModel: { surfaceId, path: "/items/0", value: 5 } }).ok).toBe(true);
+  });
+
+  it("preserves snapshots and sibling references on store updates, deletes and root merges", () => {
+    const store = new A2UISurfaceStore();
+    const surfaceId = "s";
+    store.processMessage({ createSurface: { surfaceId, dataModel: { a: { x: 1 }, big: { nested: [1, 2, 3] } } } });
+    const before = store.getSurface(surfaceId)?.dataModel;
+    expect(before).toBeDefined();
+    store.processMessage({ updateDataModel: { surfaceId, path: "/a/x", value: 2 } });
+    const updated = store.getSurface(surfaceId)?.dataModel;
+    expect(updated).not.toBe(before);
+    expect(updated?.a).not.toBe(before?.a);
+    expect(updated?.big).toBe(before?.big);
+    expect(resolveA2UIPointer("/a/x", before)).toBe(1);
+    store.processMessage({ updateDataModel: { surfaceId, path: "/a/x", value: null } });
+    const deleted = store.getSurface(surfaceId)?.dataModel;
+    expect(deleted?.big).toBe(before?.big);
+    expect(resolveA2UIPointer("/a/x", updated)).toBe(2);
+    expect(resolveA2UIPointer("/a/x", deleted)).toBeUndefined();
+    store.processMessage({ updateDataModel: { surfaceId, path: "", op: "merge", value: null } });
+    expect(store.getSurface(surfaceId)?.dataModel).toBe(deleted);
+  });
+});
+
+describe("A2UI v1.0 processor and renderer", () => {
   it("processes createSurface, updateComponents, updateDataModel (replace/merge), and deleteSurface", () => {
     const store = new A2UISurfaceStore();
 

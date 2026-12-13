@@ -1,7 +1,5 @@
 """Valkey 8.0+ / 9.0+ RESP3 configuration supporting Cluster, Sentinel, and GCP Memorystore IAM."""
 
-from __future__ import annotations
-
 from typing import ClassVar, Self
 
 import msgspec
@@ -17,7 +15,7 @@ __all__ = (
 )
 
 
-class ValkeyConfig(BaseRESPConfig, frozen=True, gc=False, kw_only=True):
+class ValkeyConfig(BaseRESPConfig, frozen=True, kw_only=True):
     """Configuration for Valkey 8.0+ / 9.0+ standalone, Sentinel, Cluster, and GCP Memorystore."""
 
     dialect: ClassVar[str] = "valkey"

@@ -1,7 +1,5 @@
 """Base configuration, typed database exceptions, and driver classes for Vertebra database drivers."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

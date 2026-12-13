@@ -1,14 +1,12 @@
 """Unit tests for Vertebra SQLSpec Spanner adapter, driver, cursor, and cache-hit execution."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import json
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -27,6 +25,7 @@ from sqlspec.exceptions import (
 )
 from sqlspec.utils.adapters import resolve_adapter_name
 
+from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.spanner._doubles import (
     ClosableFakeSpannerClient,
     FakeAsyncSpannerClient,
@@ -704,7 +703,7 @@ def _make_spanner_error(message: str, code: int | None = None) -> SpannerError:
 class _RecordingSyncSnapshot:
     """Offline synchronous snapshot handle for ``SpannerSyncConfig.provide_session`` tests."""
 
-    def __init__(self, parent: _RecordingSpannerSyncNative, staleness: StalenessBound | None) -> None:
+    def __init__(self, parent: "_RecordingSpannerSyncNative", staleness: StalenessBound | None) -> None:
         self.parent = parent
         self.staleness = staleness
         self.closed = False
@@ -831,7 +830,7 @@ class _RecordingSpannerSyncNative:
 class _RecordingAsyncSnapshot:
     """Offline asynchronous snapshot handle for ``SpannerAsyncConfig.provide_session`` tests."""
 
-    def __init__(self, parent: _RecordingSpannerAsyncNative, staleness: StalenessBound | None) -> None:
+    def __init__(self, parent: "_RecordingSpannerAsyncNative", staleness: StalenessBound | None) -> None:
         self.parent = parent
         self.staleness = staleness
         self.closed = False
@@ -880,7 +879,9 @@ class _RecordingSpannerAsyncNative:
         )
 
     @asynccontextmanager
-    async def snapshot(self, staleness: StalenessBound | None = None, *, multi_use: bool = True) -> Any:
+    async def snapshot(
+        self, staleness: StalenessBound | None = None, *, multi_use: bool = True
+    ) -> AsyncIterator[_RecordingAsyncSnapshot]:
         snap = _RecordingAsyncSnapshot(self, staleness)
         self.calls.append(("snapshot", (staleness, multi_use), {}))
         try:
@@ -1140,7 +1141,7 @@ def test_spanner_async_provide_session_and_driver() -> None:
             assert rw.in_transaction is True
             assert await rw.execute_partitioned_dml("DELETE FROM users WHERE TRUE") == 4
             job = await rw.load_from_arrow("users", pa.table({"id": [10, 20]}), overwrite=True)
-            assert job.telemetry["rows_processed"] == 2
+            assert job.telemetry.get("rows_processed") == 2
             load_call = [c for c in async_native.calls if c[0] == "load_from_arrow"][-1]
             assert load_call[2]["upsert"] is False
             with pytest.raises(NotSupportedError, match="savepoints"):
@@ -1200,7 +1201,7 @@ def test_spanner_statement_stack_batch_dml_and_arrow_bridge() -> None:
     tbl = pa.table({"id": [1, 2, 3]})
     job = drv.load_from_arrow("events", tbl, overwrite=False)
     assert job.status == "completed"
-    assert job.telemetry["rows_processed"] == 3
+    assert job.telemetry.get("rows_processed") == 3
     load_call = [c for c in native.calls if c[0] == "load_from_arrow"][-1]
     assert load_call[2]["upsert"] is True
 
@@ -1239,8 +1240,8 @@ def test_spanner_data_dictionary_capabilities() -> None:
 
     google_cols = sync_dd.get_columns(google_sync_drv, table="users")
     spangres_cols = spangres_dd.get_columns(spangres_sync_drv, table="users")
-    assert len(google_cols) == 1 and google_cols[0]["column_name"] == "id"
-    assert len(spangres_cols) == 1 and spangres_cols[0]["column_name"] == "id"
+    assert len(google_cols) == 1 and google_cols[0].get("column_name") == "id"
+    assert len(spangres_cols) == 1 and spangres_cols[0].get("column_name") == "id"
     assert any("INFORMATION_SCHEMA.COLUMNS" in c[1][0].upper() for c in google_native.calls)
     assert any("INFORMATION_SCHEMA.COLUMNS" in c[1][0].upper() for c in spangres_native.calls)
 
@@ -1552,7 +1553,7 @@ def test_spanner_select_to_storage_streaming(tmp_path: Path) -> None:
         sync_job = sync_drv.select_to_storage("SELECT id, name FROM users", sync_out, format_hint="parquet")
     assert sync_job.status == "completed"
     assert sync_out.exists()
-    assert sync_job.telemetry["rows_processed"] == 2
+    assert sync_job.telemetry.get("rows_processed") == 2
 
     async_native = _RecordingSpannerAsyncNative()
     async_native.description_cols = ["id", "name"]
@@ -1572,11 +1573,16 @@ def test_spanner_select_to_storage_streaming(tmp_path: Path) -> None:
     async_job = asyncio.run(_run_async())
     assert async_job.status == "completed"
     assert async_out.exists()
-    assert async_job.telemetry["rows_processed"] == 1
+    assert async_job.telemetry.get("rows_processed") == 1
+
+
+type _SpannerProjection = tuple[list[tuple[int]], tuple[str]]
 
 
 class _CountingSpannerConnection:
     """Minimal Spanner connection double issuing counting sync or async cursors."""
+
+    execute_with_description: Callable[[str, tuple[int]], _SpannerProjection | Awaitable[_SpannerProjection]]
 
     def __init__(
         self,
@@ -1608,6 +1614,59 @@ class _CountingSpannerConnection:
         )
         self.cursors.append(sync_cursor)
         return CountingAsyncCursor(sync_cursor) if self._asynchronous else sync_cursor
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("dml_method", ["execute", "execute_dml"])
+async def test_spanner_cached_bound_calls_respect_session(mode: Literal["sync", "async"], dml_method: str) -> None:
+    """Cached reads and writes recheck session tags and read-only protection for each call."""
+    connection = _CountingSpannerConnection(
+        asynchronous=mode == "async",
+        rows=[(1,)],
+        description=(("a", None, None, None, None, None, None),),
+    )
+    calls: list[tuple[str, Any]] = []
+
+    def fetch(sql: str, params: tuple[int]) -> _SpannerProjection:
+        calls.append(("fetch", params))
+        return [(2,)], ("a",)
+
+    def dml(sql: str, params: Any) -> int | tuple[int, int]:
+        calls.append(("dml", params))
+        return 3 if dml_method == "execute" else (3, 99)
+
+    async def async_fetch(sql: str, params: tuple[int]) -> _SpannerProjection:
+        return fetch(sql, params)
+
+    async def async_dml(sql: str, params: Any) -> int | tuple[int, int]:
+        return dml(sql, params)
+
+    connection.execute_with_description = fetch if mode == "sync" else async_fetch
+    setattr(connection, dml_method, dml if mode == "sync" else async_dml)
+    connection.spanner_dialect = "spangres"
+    driver = SpannerSyncDriver(connection) if mode == "sync" else SpannerAsyncDriver(connection)
+    read = "SELECT a FROM items WHERE id = $1"
+    update = "UPDATE items SET a = 1 WHERE id = $1"
+    await settle(mode, driver.execute(read, (1,)))
+    await settle(mode, driver.execute(update, (1,)))
+    connection.cursor_kwargs.clear()
+    calls.clear()
+    rows = await settle(mode, driver.execute(read, (2,)))
+    assert rows.all() == [{"a": 2}]
+    changed = await settle(mode, driver.execute(update, (3,)))
+    assert changed.rows_affected == 3
+    assert changed.last_inserted_id is None
+    assert calls == [("fetch", (2,)), ("dml", (3,))]
+    assert connection.cursor_kwargs == []
+    driver.driver_features["transaction_tag"] = "tag"
+    await settle(mode, driver.execute(read, (4,)))
+    assert connection.cursor_kwargs == [{"transaction_tag": "tag"}]
+    driver.driver_features.clear()
+    driver._read_only = True
+    with pytest.raises(ImproperConfigurationError, match="read-only"):
+        await settle(mode, driver.execute(update, (5,)))
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

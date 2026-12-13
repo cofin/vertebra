@@ -1,7 +1,5 @@
 """Unit tests for Redis and Valkey RESP3 handshakes, IAM auth, LRU client cache, Cluster/Sentinel, and Pub/Sub."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import binascii
@@ -760,7 +758,7 @@ async def test_multiplexed_resp3_pubsub_and_broker_forwarding() -> None:
         await server.wait_closed()
 
 
-def test_sync_multiplexed_pubsub_and_cluster_moved_ask(resp3_server: Resp3FakeServer) -> None:
+def test_sync_multiplexed_pubsub_and_cluster_moved_ask(resp3_server: "Resp3FakeServer") -> None:
     """SyncRedisDriver must support subscribe, psubscribe, ssubscribe, drain_messages, and Cluster MOVED/ASK."""
     broker = RecordingBroker()
     driver = SyncRedisDriver(RedisConfig(url=resp3_server.redis_url), broker=broker)
@@ -865,7 +863,7 @@ def test_redis_notification_source_contracts_and_missing_wheel(monkeypatch: pyte
         reset_dependency_cache("vertebra._redis")
 
 
-def test_sync_redis_notification_source_loopback(resp3_server: Resp3FakeServer) -> None:
+def test_sync_redis_notification_source_loopback(resp3_server: "Resp3FakeServer") -> None:
     """SyncRedisNotificationSource streams live pub/sub messages, supports pattern/shard subscriptions, and hydrates envelopes."""
     driver = SyncRedisDriver(RedisConfig(url=f"redis://127.0.0.1:{resp3_server.port}/0"))
     feed = ChangeFeed()
@@ -939,7 +937,7 @@ def test_sync_redis_notification_source_loopback(resp3_server: Resp3FakeServer) 
 
 
 @pytest.mark.anyio
-async def test_async_redis_notification_source_loopback_and_channelbus(resp3_server: Resp3FakeServer) -> None:
+async def test_async_redis_notification_source_loopback_and_channelbus(resp3_server: "Resp3FakeServer") -> None:
     """AsyncRedisNotificationSource streams live frames, hydrates envelopes, and bridges ChannelBus."""
     driver = AsyncRedisDriver(RedisConfig(url=f"redis://127.0.0.1:{resp3_server.port}/0"))
     source = driver.notification_source(
@@ -1318,7 +1316,7 @@ async def _start_mock_cluster_nodes(
 def _running_mock_cluster_nodes(
     moved_key: str,
     ask_key: str,
-) -> Iterator[tuple[tuple[int, int, int], list[list[str]]]]:
+) -> "Iterator[tuple[tuple[int, int, int], list[list[str]]]]":
     """Run the 3-node mock RESP3 cluster on a background event loop for sync or async clients."""
     ready = threading.Event()
     stop_event: asyncio.Event | None = None
@@ -1480,7 +1478,7 @@ async def test_driver_slot_map_delegates_cluster_slots_and_moved(
 
 
 @pytest.mark.anyio
-async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_server: Resp3FakeServer) -> None:
+async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_server: "Resp3FakeServer") -> None:
     """Verify Valkey RESP3 handshake, client-side cache invalidation push, and Litestar Store/Channels."""
     vcfg = ValkeyConfig(
         url="valkeys://cache.internal:6379/0",

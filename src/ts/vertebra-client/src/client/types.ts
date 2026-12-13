@@ -1,5 +1,3 @@
-export { computeBackoffDelay } from "./retry";
-
 interface ClientConfig {
   /** Base URL of the Vertebra Python server. */
   baseURL: string;
@@ -9,7 +7,7 @@ interface ClientConfig {
   timeout?: number;
   /** Retry configuration for failed requests. */
   retry?: RetryConfig;
-  /** WebSocket URL for HMR updates. */
+  /** WebSocket URL for channel subscriptions. */
   wsURL?: string;
   /** Read the current bearer token before each HTTP request. */
   getAccessToken?: () => string | null | Promise<string | null>;

@@ -1,210 +1,251 @@
-"""Unit tests for the shared segment trie route matcher."""
+"""Unit tests for the native PyO3 ``Router`` and ``normalize_request_path`` bindings."""
 
 import pytest
 
-from vertebra import Route, Vertebra, get, post
-from vertebra.server._discovery import DiscoveryDocument
-from vertebra.server._route_matcher import (
-    DiscoveryMatch,
-    MethodNotAllowedMatch,
-    NotFoundMatch,
-    RouteMatch,
-    RouteMatcher,
-    RouteResolution,
-    catchall_static_prefix_len,
-    match_mount_prefix,
-)
+from vertebra._vertebra import Router, normalize_request_path
 
 
-def _build_app() -> Vertebra:
-    """Create an app with static, parameter, typed, catch-all, and method-specific routes."""
-
-    @get("/items/new")
-    def new_item() -> str:
-        return "new"
-
-    @get("/items/{item_id:int}")
-    def read_item(item_id: int) -> int:
-        return item_id
-
-    @get("/files/{rest:path}")
-    def read_file(rest: str) -> str:
-        return rest
-
-    @get("/ping")
-    def ping() -> str:
-        return "pong"
-
-    @post("/echo")
-    def echo() -> str:
-        return "echo"
-
-    app = Vertebra(route_handlers=[new_item, read_item, read_file, ping, echo])
-    app.publish_discovery_document(DiscoveryDocument(path="/.well-known/service.json", body=b'{"service":"vertebra"}'))
-    return app
-
-
-def _route_match(resolution: RouteResolution) -> RouteMatch:
-    """Return ``resolution`` narrowed to a ``RouteMatch``."""
-    assert isinstance(resolution, RouteMatch)
-    return resolution
+def _build_router() -> Router:
+    """Create a native router with static, typed-param, catch-all, and custom-method routes."""
+    router = Router()
+    router.add_route("GET", "/items/new", 1)
+    router.add_route("GET", "/items/{id:int}", 2)
+    router.add_route("GET", "/files/{rest:path}", 3)
+    router.add_route("GET", "/ping", 4)
+    router.add_route("POST", "/echo", 5)
+    router.add_route("PROPFIND", "/dav/{rest:path}", 6)
+    return router
 
 
 @pytest.mark.parametrize(
-    ("method", "path", "route_path", "raw_params"),
+    ("method", "path", "handler_id", "params"),
     [
-        ("GET", "/items/new", "/items/new", {}),
-        ("GET", "/items/3", "/items/{item_id:int}", {"item_id": "3"}),
-        ("GET", "/files/a/b", "/files/{rest:path}", {"rest": "a/b"}),
-        ("get", "/ping", "/ping", {}),
+        ("GET", "/items/new", 1, []),
+        ("GET", "/items/3", 2, [("id", "3")]),
+        ("GET", "/files/a/b", 3, [("rest", "a/b")]),
+        ("get", "/ping", 4, []),
+        ("PROPFIND", "/dav/folder/doc.xml", 6, [("rest", "folder/doc.xml")]),
+        ("propfind", "/dav/root.xml", 6, [("rest", "root.xml")]),
     ],
 )
-def test_resolve_matches_routes_with_static_precedence(
+def test_resolve_matches_static_param_catchall_and_custom_method_routes(
     method: str,
     path: str,
-    route_path: str,
-    raw_params: dict[str, str],
+    handler_id: int,
+    params: list[tuple[str, str]],
 ) -> None:
-    """Static segments beat parameters, and captures keep their raw segment text."""
-    matched = _route_match(RouteMatcher.from_app(_build_app()).resolve(method, path))
-    assert matched.route.path == route_path
-    assert matched.raw_path_params == raw_params
-
-
-def test_resolve_keeps_typed_parameter_converter_on_route() -> None:
-    """A typed parameter resolves to its route, which carries the converter the dispatcher applies."""
-    matched = _route_match(RouteMatcher.from_app(_build_app()).resolve("GET", "/items/3"))
-    param = matched.route.segments[-1]
-    assert not isinstance(param, str)
-    assert (param.name, param.param_type) == ("item_id", "int")
+    """Static segments beat parameters, captures preserve raw text, and custom methods resolve."""
+    router = _build_router()
+    assert router.route_count == 6
+    assert router.mount_count == 0
+    matched = router.resolve(method, path)
+    assert matched.kind == "found"
+    assert matched.is_mount is False
+    assert matched.mount_index is None
+    assert matched.matched_prefix_len is None
+    assert matched.handler_id == handler_id
+    assert matched.params == params
+    assert matched.allowed_methods == []
 
 
 @pytest.mark.parametrize(
     ("method", "path", "allowed"),
     [
-        ("POST", "/ping", ("GET",)),
-        ("GET", "/echo", ("POST",)),
+        ("POST", "/ping", ["GET"]),
+        ("GET", "/echo", ["POST"]),
+        ("HEAD", "/ping", ["GET"]),
+        ("HEAD", "/items/3", ["GET"]),
+        ("DELETE", "/dav/a/b", ["PROPFIND"]),
     ],
 )
-def test_resolve_reports_method_mismatch(method: str, path: str, allowed: tuple[str, ...]) -> None:
-    """A path served only by other methods resolves to ``MethodNotAllowedMatch``."""
-    resolution = RouteMatcher.from_app(_build_app()).resolve(method, path)
-    assert resolution == MethodNotAllowedMatch(allowed=allowed)
+def test_resolve_reports_method_not_allowed_without_head_fallback(
+    method: str,
+    path: str,
+    allowed: list[str],
+) -> None:
+    """Unregistered methods including ``HEAD`` on ``GET``-only routes resolve to 405."""
+    router = _build_router()
+    result = router.resolve(method, path)
+    assert result.kind == "method_not_allowed"
+    assert result.handler_id is None
+    assert result.is_mount is False
+    assert result.allowed_methods == allowed
+    assert router.allowed_methods(path) == allowed
 
 
 @pytest.mark.parametrize("path", ["/missing", "/files", "/items/3/extra"])
 def test_resolve_reports_not_found(path: str) -> None:
-    """A path no route or document serves resolves to ``NotFoundMatch``."""
-    assert RouteMatcher.from_app(_build_app()).resolve("GET", path) == NotFoundMatch()
-
-
-@pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS"])
-def test_resolve_matches_published_discovery_document(method: str) -> None:
-    """A published discovery document resolves for read and preflight methods."""
-    resolution = RouteMatcher.from_app(_build_app()).resolve(method, "/.well-known/service.json")
-    assert isinstance(resolution, DiscoveryMatch)
-    assert resolution.document.body == b'{"service":"vertebra"}'
+    """Paths served by no route or mount resolve to ``not_found``."""
+    result = _build_router().resolve("GET", path)
+    assert result.kind == "not_found"
+    assert result.handler_id is None
+    assert result.is_mount is False
+    assert result.allowed_methods == []
 
 
 @pytest.mark.parametrize(
-    ("path", "prefix", "expected"),
+    ("route_path", "mount_prefix", "request_path", "expect_mount"),
     [
-        ("/sub", "/sub", "/"),
-        ("/sub/x", "/sub", "/x"),
-        ("/sub/x/y", "/sub", "/x/y"),
-        ("/subway", "/sub", None),
-        ("/other", "/sub", None),
-        ("/x", "", "/x"),
-        ("x", "", "/x"),
+        ("/files/{rest:path}", "/files", "/files/x", True),
+        ("/files/{rest:path}", "/files/static", "/files/static/x", True),
+        ("/files/{rest:path}", "/files/static", "/files/other", False),
+        ("/{rest:path}", "/asgi", "/asgi/x", True),
+        ("/a/b/{rest:path}", "/a", "/a/b/c", False),
+        ("/asgi/x", "/asgi", "/asgi/x", False),
     ],
 )
-def test_match_mount_prefix_strips_on_segment_boundaries(path: str, prefix: str, expected: str | None) -> None:
-    """A prefix matches only whole segments and leaves a path beginning with ``/``."""
-    assert match_mount_prefix(path, prefix) == expected
-
-
-@pytest.mark.parametrize(
-    ("path", "expected"),
-    [
-        ("/files/{rest:path}", 1),
-        ("/{rest:path}", 0),
-        ("/a/{b}/{rest:path}", 2),
-        ("/items/{item_id:int}", None),
-        ("/ping", None),
-    ],
-)
-def test_catchall_static_prefix_len_counts_segments_before_catchall(path: str, expected: int | None) -> None:
-    """The segment count before a ``:path`` parameter is returned, or ``None`` without one."""
-    app = Vertebra(route_handlers=[Route(method="GET", path=path, handler=lambda: None)])
-    assert catchall_static_prefix_len(app.routes[0]) == expected
-
-
-def _trailing_slash_app() -> Vertebra:
-    """Create an app with plain, parameter, catch-all, method-specific, and exact-slash routes."""
-
-    def handler() -> None:
-        return None
-
-    routes = [
-        Route(method="GET", path="/users", handler=handler),
-        Route(method="GET", path="/p/{x:int}", handler=handler),
-        Route(method="GET", path="/files/{rest:path}", handler=handler),
-        Route(method="GET", path="/files/readme", handler=handler),
-        Route(method="POST", path="/postonly", handler=handler),
-        Route(method="GET", path="/strict/", handler=handler, preserve_trailing_slash=True),
-        Route(method="GET", path="/strict", handler=handler, preserve_trailing_slash=True),
-        Route(method="GET", path="/onlyslash/", handler=handler, preserve_trailing_slash=True),
-        Route(method="GET", path="/only", handler=handler, preserve_trailing_slash=True),
-    ]
-    app = Vertebra(route_handlers=routes)
-    app.publish_discovery_document(DiscoveryDocument(path="/.well-known/service.json", body=b'{"service":"vertebra"}'))
-    return app
-
-
-@pytest.mark.parametrize(
-    ("method", "path", "expected"),
-    [
-        ("GET", "/users/", "/users"),
-        ("GET", "/users//", "/users"),
-        ("GET", "/users///", "/users"),
-        ("GET", "/p/1/", "/p/{x:int}"),
-        ("GET", "/files/a/b/", "/files/{rest:path}"),
-        ("GET", "/files/readme/", "/files/readme"),
-        ("POST", "/postonly/", "/postonly"),
-        ("GET", "/strict", "/strict"),
-        ("GET", "/strict/", "/strict/"),
-        ("GET", "/strict//", "/strict/"),
-        ("GET", "/only/", "/only"),
-        ("GET", "/onlyslash//", "/onlyslash/"),
-        ("GET", "/files/", NotFoundMatch()),
-        ("GET", "/files//", NotFoundMatch()),
-        ("GET", "/", NotFoundMatch()),
-        ("GET", "//", NotFoundMatch()),
-        ("GET", "/onlyslash", NotFoundMatch()),
-        ("POST", "/users/", MethodNotAllowedMatch(allowed=("GET",))),
-        ("GET", "/postonly/", MethodNotAllowedMatch(allowed=("POST",))),
-    ],
-)
-def test_resolve_folds_trailing_slashes_onto_the_route_without_them(
-    method: str, path: str, expected: str | RouteResolution
+def test_mount_precedence_respects_catch_all_depth(
+    route_path: str,
+    mount_prefix: str,
+    request_path: str,
+    expect_mount: bool,
 ) -> None:
-    """A path ending in slashes serves the route without them unless a route keeps that slash."""
-    resolution = RouteMatcher.from_app(_trailing_slash_app()).resolve(method, path)
-    if isinstance(expected, str):
-        assert _route_match(resolution).route.path == expected
+    """A mount wins when ``catch_all_depth <= mount.depth`` and loses to deeper catch-alls or plain routes."""
+    router = Router()
+    router.add_route("GET", route_path, 10)
+    router.add_mount(mount_prefix, 0)
+    result = router.resolve("GET", request_path)
+    assert result.kind == "found"
+    assert result.is_mount is expect_mount
+    if expect_mount:
+        assert result.mount_index == 0
     else:
-        assert resolution == expected
+        assert result.handler_id == 10
+        assert result.mount_index is None
 
 
-def test_resolve_drops_the_trailing_slash_from_a_catch_all_capture() -> None:
-    """A catch-all captures the path without its trailing slashes."""
-    matched = _route_match(RouteMatcher.from_app(_trailing_slash_app()).resolve("GET", "/files/a/b//"))
-    assert matched.raw_path_params == {"rest": "a/b"}
+def test_head_hits_mount_without_falling_back_to_get_route() -> None:
+    """``HEAD`` on a ``GET``-only path falls through to a matching mount rather than ``GET``."""
+    router = Router()
+    router.add_route("GET", "/sub/ping", 10)
+    router.add_mount("/sub", 2)
+    head_hit = router.resolve("HEAD", "/sub/ping")
+    assert head_hit.kind == "found"
+    assert head_hit.is_mount is True
+    assert head_hit.mount_index == 2
+    assert head_hit.matched_prefix_len == len("/sub")
 
 
-@pytest.mark.parametrize("path", ["/.well-known/service.json/", "/.well-known/service.json//"])
-def test_resolve_folds_trailing_slashes_onto_a_discovery_document(path: str) -> None:
-    """A discovery document path with trailing slashes serves the document."""
-    resolution = RouteMatcher.from_app(_trailing_slash_app()).resolve("GET", path)
-    assert isinstance(resolution, DiscoveryMatch)
-    assert resolution.document.path == "/.well-known/service.json"
+@pytest.mark.parametrize(
+    ("method", "path", "expected_kind", "expected_mount_index", "expected_prefix_len", "expected_params"),
+    [
+        ("GET", "/admin/dashboard", "found", 0, len("/admin"), []),
+        ("POST", "//tenants//9876/orders/1", "found", 3, len("/tenants/9876"), [("tenant_id", "9876")]),
+        ("GET", "/tenants/42", "found", 3, len("/tenants/42"), [("tenant_id", "42")]),
+        ("GET", "/tenants/abc/orders", "not_found", None, None, []),
+        ("GET", "/adminish/panel", "not_found", None, None, []),
+    ],
+)
+def test_parameterized_and_static_mounts_enforce_segment_boundaries_and_types(
+    method: str,
+    path: str,
+    expected_kind: str,
+    expected_mount_index: int | None,
+    expected_prefix_len: int | None,
+    expected_params: list[tuple[str, str]],
+) -> None:
+    """Static and typed parameterized mounts match whole segments, enforce types, and report prefix lengths."""
+    router = Router()
+    router.add_mount("/admin", 0)
+    router.add_mount("/tenants/{tenant_id:int}", 3)
+    assert router.mount_count == 2
+    result = router.resolve(method, path)
+    assert result.kind == expected_kind
+    assert result.is_mount is (expected_kind == "found")
+    assert result.mount_index == expected_mount_index
+    assert result.matched_prefix_len == expected_prefix_len
+    assert result.params == expected_params
+
+
+def _trailing_slash_router() -> Router:
+    """Create a router with plain, parameter, catch-all, method-specific, and exact-slash routes."""
+    router = Router()
+    router.add_route("GET", "/users", 1)
+    router.add_route("GET", "/p/{x:int}", 2)
+    router.add_route("GET", "/files/{rest:path}", 3)
+    router.add_route("GET", "/files/readme", 4)
+    router.add_route("POST", "/postonly", 5)
+    router.add_route("GET", "/strict/", 6)
+    router.add_route("GET", "/strict", 7)
+    router.add_route("GET", "/onlyslash/", 8)
+    router.add_route("GET", "/only", 9)
+    return router
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "expected_kind", "expected_handler_id", "expected_allowed"),
+    [
+        ("GET", "/users/", "found", 1, []),
+        ("GET", "/users//", "found", 1, []),
+        ("GET", "/users///", "found", 1, []),
+        ("GET", "/p/1/", "found", 2, []),
+        ("GET", "/files/a/b/", "found", 3, []),
+        ("GET", "/files/readme/", "found", 4, []),
+        ("POST", "/postonly/", "found", 5, []),
+        ("GET", "/strict", "found", 7, []),
+        ("GET", "/strict/", "found", 6, []),
+        ("GET", "/strict//", "found", 6, []),
+        ("GET", "/only/", "found", 9, []),
+        ("GET", "/onlyslash//", "found", 8, []),
+        ("GET", "/files/", "not_found", None, []),
+        ("GET", "/files//", "not_found", None, []),
+        ("GET", "/", "not_found", None, []),
+        ("GET", "//", "not_found", None, []),
+        ("GET", "/onlyslash", "not_found", None, []),
+        ("POST", "/users/", "method_not_allowed", None, ["GET"]),
+        ("GET", "/postonly/", "method_not_allowed", None, ["POST"]),
+    ],
+)
+def test_resolve_folds_trailing_and_repeated_slashes(
+    method: str,
+    path: str,
+    expected_kind: str,
+    expected_handler_id: int | None,
+    expected_allowed: list[str],
+) -> None:
+    """Trailing and repeated slashes fold onto canonical routes unless an explicit slash route exists."""
+    result = _trailing_slash_router().resolve(method, path)
+    assert result.kind == expected_kind
+    assert result.handler_id == expected_handler_id
+    assert result.allowed_methods == expected_allowed
+
+
+def test_resolve_drops_trailing_slashes_from_catch_all_capture() -> None:
+    """A catch-all route captures the trailing segment path without trailing slashes."""
+    result = _trailing_slash_router().resolve("GET", "/files/a/b//")
+    assert result.kind == "found"
+    assert result.handler_id == 3
+    assert result.params == [("rest", "a/b")]
+
+
+@pytest.mark.parametrize(
+    ("raw_path", "expected"),
+    [
+        ("", "/"),
+        ("/", "/"),
+        ("///", "/"),
+        ("/users//42/", "/users/42"),
+        ("/strict/", "/strict"),
+        ("//api///v1//items///", "/api/v1/items"),
+    ],
+)
+def test_normalize_request_path_edge_cases(raw_path: str, expected: str) -> None:
+    """``normalize_request_path`` collapses repeated slashes and strips non-root trailing slashes."""
+    assert normalize_request_path(raw_path) == expected
+
+
+@pytest.mark.parametrize(
+    ("action", "target"),
+    [
+        ("route", "/items/{id:bogus}"),
+        ("mount", "/tenants/{*rest}"),
+    ],
+)
+def test_router_rejects_invalid_route_and_mount_syntax(action: str, target: str) -> None:
+    """Malformed parameter types and catch-all mount prefixes raise ``ValueError``."""
+    router = Router()
+    with pytest.raises(ValueError):
+        if action == "route":
+            router.add_route("GET", target, 1)
+        else:
+            router.add_mount(target, 0)

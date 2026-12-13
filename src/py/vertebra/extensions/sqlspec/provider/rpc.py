@@ -1,8 +1,6 @@
 """RPC request and response wire frames for SQLSpec broker providers."""
 
-from __future__ import annotations
-
-from typing import Any
+from typing import Any, Literal
 
 import msgspec
 
@@ -28,17 +26,24 @@ class BrokerRPCRequest(msgspec.Struct, frozen=True):
     arrow_shm_name: str = ""
     stream_id: str = ""
     chunk_rows: int = 0
+    json_projection: Literal["raw", "decode"] | None = None
 
 
 class BrokerRPCResponse(msgspec.Struct, frozen=True):
-    """RPC response frame returned from SQLSpecSyncProvider or SQLSpecAsyncProvider to a worker proxy driver."""
+    """A provider response with positional rows ordered by ``columns``.
+
+    External transports may also supply mapping rows. When the driver supplies
+    JSON type information, ``json_positions`` lists the zero-based, row-major
+    positions of JSON text cells. An empty list means no JSON values were
+    returned. None means the provider lacks type information.
+    """
 
     request_id: int = 0
     ok: bool = True
     slot_idx: int = 0
     generation: int = 0
-    rows: list[dict[str, Any] | list[Any]] = msgspec.field(default_factory=list)
     columns: list[str] = msgspec.field(default_factory=list)
+    rows: list[list[Any] | dict[str, Any]] = msgspec.field(default_factory=list)
     rowcount: int = 0
     scalar: Any = None
     in_tx: bool = False
@@ -49,3 +54,4 @@ class BrokerRPCResponse(msgspec.Struct, frozen=True):
     error_message: str = ""
     stream_id: str = ""
     has_more: bool = False
+    json_positions: list[int] | None = None

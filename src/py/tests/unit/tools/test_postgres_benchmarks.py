@@ -1,7 +1,5 @@
 """Offline unit tests for PostgreSQL benchmark report schemas, statistics, and threshold comparator."""
 
-from __future__ import annotations
-
 import subprocess
 import sys
 from pathlib import Path

@@ -1,11 +1,10 @@
 """Shared SQLite PRAGMA setup, error detection, and option constants for ADK stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from vertebra.extensions.sqlspec._adk import adk_settings, resolve_json_codecs
+from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
 from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     SQLITE_TABLE_NOT_FOUND_TEXT,
     apply_pragmas_async,
@@ -15,10 +14,13 @@ from vertebra.extensions.sqlspec.adapters.sqlite.core import (
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
+    "SQLITE_ADK_DIALECT",
     "SQLITE_ADK_EXTENSION_OPTIONS",
     "_SQLiteADKCommonMixin",
     "is_missing_table_error",
 )
+
+SQLITE_ADK_DIALECT: Final = ADKSQLDialect("qmark")
 
 SQLITE_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(
     {

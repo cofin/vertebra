@@ -1,7 +1,5 @@
 """Unit tests for unified SQL database driver contracts, transaction rollbacks, and optional dependencies."""
 
-from __future__ import annotations
-
 import asyncio
 import datetime
 import decimal
@@ -222,7 +220,7 @@ class _ContractBigQueryClient:
         param_encoder: Any = None,
         lazy_begin: bool = False,
         **_kwargs: Any,
-    ) -> _ContractBigQueryCursor:
+    ) -> "_ContractBigQueryCursor":
         if lazy_begin:
             msg = "BigQuery cursors do not support lazy_begin"
             raise NotSupportedError(msg)
@@ -358,7 +356,7 @@ class _ContractSpannerRwTx:
 
     __slots__ = ("_async_mode", "_client", "_closed", "_tx_id")
 
-    def __init__(self, client: _ContractSpannerClient, tx_id: bytes, *, async_mode: bool = False) -> None:
+    def __init__(self, client: "_ContractSpannerClient", tx_id: bytes, *, async_mode: bool = False) -> None:
         self._client = client
         self._tx_id = tx_id
         self._async_mode = async_mode
@@ -415,7 +413,7 @@ class _ContractSpannerRwTx:
         param_encoder: Any = None,
         lazy_begin: bool = False,
         **_kwargs: Any,
-    ) -> _ContractSpannerCursor:
+    ) -> "_ContractSpannerCursor":
         if lazy_begin:
             msg = "Spanner cursors do not support lazy_begin"
             raise NotSupportedError(msg)
@@ -536,7 +534,7 @@ class _ContractSpannerClient:
         param_encoder: Any = None,
         lazy_begin: bool = False,
         **_kwargs: Any,
-    ) -> _ContractSpannerCursor:
+    ) -> "_ContractSpannerCursor":
         if lazy_begin:
             msg = "Spanner cursors do not support lazy_begin"
             raise NotSupportedError(msg)
@@ -1248,7 +1246,7 @@ async def test_dialect_tag_uniqueness_deterministic_file_urls_and_spanner_cdc_pr
 class _MockLeaseGrant:
     __slots__ = ("_broker", "generation", "slot_index")
 
-    def __init__(self, broker: _MockBroker | None = None, slot_index: int = 0, generation: int = 1) -> None:
+    def __init__(self, broker: "_MockBroker | None" = None, slot_index: int = 0, generation: int = 1) -> None:
         self._broker = broker
         self.slot_index = slot_index
         self.generation = generation

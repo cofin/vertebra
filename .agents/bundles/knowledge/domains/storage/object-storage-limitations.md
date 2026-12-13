@@ -28,7 +28,7 @@ verified:
   commit: 067fa901
 sources:
 - id: py-store
-  resource: repo:src/py/vertebra/storage/_store.py::SyncObjectStore
+  resource: repo:src/py/vertebra/storage/_store/sync.py::SyncObjectStore
   title: Python SyncObjectStore and AsyncObjectStore facades
 - id: py-signing
   resource: repo:src/py/vertebra/storage/_signing.py::SigningConfig
@@ -98,7 +98,7 @@ sources:
 
 Open limitations include non-Unix parent-directory `fsync` omission in `get_file`, cancellation cleanup pool windows, `300 s` total client request timeouts, OCI PAR lacking URL-embedded expiry/signatures, and `DjangoStorage` created/accessed timestamps. Non-atomic `copy` + `delete` fallback on S3/R2/GCS/Azure/HTTP when `atomic_only=False` and cloud/HTTP create-only multipart pre-checks under `object_store 0.13.2` (`PutMultipartOptions` carries no `PutMode`) also remain open. The R2 presigned-host rule, whole-segment `list(prefix)` matching, progressive `VerifyingStream` EOF checks, and trailing-`/` normalization follow provider and `object_store` semantics and are documented behavior rather than engine defects.
 
-[^py-store]: `src/py/vertebra/storage/_store.py::SyncObjectStore` — Python `SyncObjectStore` and `AsyncObjectStore` facades.
+[^py-store]: `src/py/vertebra/storage/_store/sync.py::SyncObjectStore` — Python `SyncObjectStore` and `AsyncObjectStore` facades.
 [^py-signing]: `src/py/vertebra/storage/_signing.py::SigningConfig` — Python `SigningConfig` and multicloud URL presigning/verification bridge.
 [^storage-lib-rs]: `src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes` — PyO3 buffer extraction for `vertebra._storage`.
 [^storage-store-rs]: `src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Rust `ObjectStoreEngine` file I/O, `fsync`, rename, and compose.

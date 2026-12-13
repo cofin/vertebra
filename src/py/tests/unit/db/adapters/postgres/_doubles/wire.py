@@ -1,7 +1,5 @@
 """Shared loopback PostgreSQL wire framing and client helpers for adapter unit tests."""
 
-from __future__ import annotations
-
 import logging
 import socket
 import struct
@@ -148,7 +146,7 @@ def extract_sql_from_frames(
 
 
 def run_loopback_pg(
-    handler: Callable[[socket.socket], None],
+    handler: "Callable[[socket.socket], None]",
     *,
     backlog: int = 2,
 ) -> tuple[int, threading.Thread, list[BaseException], socket.socket]:
@@ -198,7 +196,7 @@ def make_async_client(port: int) -> AsyncPostgresClient:
     )
 
 
-CLIENT_FACTORIES: dict[Literal["sync", "async"], Callable[[int], Any]] = {
+CLIENT_FACTORIES: 'dict[Literal["sync", "async"], Callable[[int], Any]]' = {
     "sync": make_sync_client,
     "async": make_async_client,
 }

@@ -1,6 +1,7 @@
 //! RSGI v1.6 protocol and scope module.
 
 pub mod http;
+pub(crate) mod mount;
 pub mod scope;
 
 pub use http::{

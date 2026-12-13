@@ -1,6 +1,6 @@
 # Shared-Memory Rings, Waiters, and Tiered Allocation
 
-## Producer / Consumer Ordering Protocol (`buffer.rs`, `channel.rs`)
+## Producer / Consumer Ordering Protocol (`buffer.rs`, `channel/`)
 
 ```rust
 // Producer publish sequence:

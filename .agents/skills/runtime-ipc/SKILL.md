@@ -4,8 +4,8 @@ description: Use when implementing or debugging Rust shared-memory rings, futex/
 ---
 
 <!-- truth: start -->
-- **Crates**: `src/rs/vertebra-core` (`shm.rs`, `buffer.rs`, `bridge.rs`, `channel.rs`, `tiered_ring.rs`, `notify.rs`, `broker/{mod,lease,statement_cache,cache}.rs`, `platform/{linux,macos,windows}.rs`), `src/rs/vertebra-storage`, `src/rs/vertebra-db`, `src/rs/vertebra-postgres`.
-- **Stream Frames**: Progressive responses travel as `ResponseStreamFrame` (`StreamSink` on `BatchBridge`) and ordered xlarge-tier `VRSF` SHM frames (`RingPair::{send_stream_frame,drain_frames_with}`), keeping `VRES`/`VROV` unary.
+- **Crates**: `src/rs/vertebra-core` (`shm.rs`, `buffer.rs`, `bridge/`, `channel/`, `tiered_ring.rs`, `notify.rs`, `broker/{mod,lease,statement_cache,cache}.rs`, `platform/{linux,macos,windows}.rs`), `src/rs/vertebra-storage`, `src/rs/vertebra-db`, `src/rs/vertebra-postgres`.
+- Embedded streams use `ResponseStreamFrame` through `StreamSink` on `BatchBridge`. SHM unary and streaming replies share a 24-byte `VRE2` header. Use `drain_frames_with` to retain flags and the xlarge tier to preserve stream order. `VROV` references an overflow frame.
 - **Memory Ordering**: Producer cursor publish uses `Ordering::Release` after payload and slot length writes; consumer cursor load uses `Ordering::Acquire` (`RT-03`).
 - **Waiters**: Wait-word RMW (`wait_read`, `wait_write`, `send_waiters`, `recv_waiters`, `consumer_sleeping`) and wake checks use `Ordering::SeqCst` (`RT-04`).
 - **Bounds & Safety**: Every `unsafe` block includes a `// SAFETY:` justification (`RT-01`) and validates `offset + len <= data_len` and `slot_len <= max_payload` before `std::slice::from_raw_parts` (`RT-02`).
@@ -39,7 +39,7 @@ Implementation guide for Rust lock-free shared-memory ring buffers (`SpscRing`, 
 
 2. **Slot Lifetimes & Capacity (`RT-05`, `RT-06`)**:
    - Ensure every borrowed ring or slab slot (`SlotView`, `ShmSlotHolder`) is released on all return paths, including early error returns.
-   - In `MpmcRing` (`channel.rs`), determine slot readiness via the signed sequence difference `(seq as i64 - tail as i64) >= 0` rather than SPSC bitmasking.
+   - In `MpmcRing` (`channel/`), determine slot readiness via the signed sequence difference `(seq as i64 - tail as i64) >= 0` rather than SPSC bitmasking.
 
 3. **Wait/Wake & Dekker Handshake (`RT-03`, `RT-04`, `RT-08`)**:
    - Set `consumer_sleeping` / increment waiter counters with `Ordering::SeqCst` *before* re-checking ring readiness so wakeups cannot slip between check and sleep.

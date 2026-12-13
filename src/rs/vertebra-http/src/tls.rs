@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use vertebra_core::util::sha256_hex;
 
 /// Client certificate verification mode for mTLS connections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ClientAuthMode {
     /// Do not request or verify client certificates.
     #[default]
@@ -20,7 +21,8 @@ pub enum ClientAuthMode {
 }
 
 /// Mutual TLS (mTLS) configuration.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MtlsConfig {
     /// Client authentication mode.
     pub mode: ClientAuthMode,
@@ -223,14 +225,16 @@ impl CompiledProxyHeaders {
         peer: SocketAddr,
         secure: bool,
     ) -> ProxyForwardingOutcome {
-        if !headers.is_empty() && !self.identity_trusted.is_trusted(peer) {
-            remove_proxy_identity_headers(headers);
+        let trusted = self.trusted.is_trusted(peer);
+        if !headers.is_empty() {
+            remove_proxy_headers(
+                headers,
+                !self.identity_trusted.is_trusted(peer),
+                !trusted && self.strip_untrusted,
+            );
         }
 
-        if !self.trusted.is_trusted(peer) {
-            if !headers.is_empty() && self.strip_untrusted {
-                remove_proxy_forwarding_headers(headers);
-            }
+        if !trusted {
             return ProxyForwardingOutcome {
                 effective_peer: peer,
                 effective_secure: secure,
@@ -367,12 +371,14 @@ const PROXY_HDR_XFCC: HeaderName = HeaderName::from_static("x-forwarded-client-c
 const PROXY_HDR_SUBJECT_DN: HeaderName = HeaderName::from_static("ssl-client-subject-dn");
 const PROXY_HDR_SAN_URI: HeaderName = HeaderName::from_static("x-client-ssl-san-uri");
 const PROXY_HDR_MTLS_SUBJECT: HeaderName = HeaderName::from_static("x-vertebra-mtls-subject");
-static PROXY_IDENTITY_HEADERS: [HeaderName; 5] = [
+const PROXY_HDR_MTLS_SHA256: HeaderName = HeaderName::from_static("x-vertebra-mtls-sha256");
+static PROXY_IDENTITY_HEADERS: [HeaderName; 6] = [
     PROXY_HDR_IAP_JWT,
     PROXY_HDR_XFCC,
     PROXY_HDR_SUBJECT_DN,
     PROXY_HDR_SAN_URI,
     PROXY_HDR_MTLS_SUBJECT,
+    PROXY_HDR_MTLS_SHA256,
 ];
 
 const PROXY_HDR_X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
@@ -385,14 +391,29 @@ static PROXY_FORWARDING_HEADERS: [HeaderName; 4] = [
     http::header::FORWARDED,
 ];
 
-fn remove_proxy_identity_headers(headers: &mut HeaderMap) {
-    for name in &PROXY_IDENTITY_HEADERS {
-        headers.remove(name);
+fn remove_proxy_headers(headers: &mut HeaderMap, identity: bool, forwarding: bool) {
+    if !identity && !forwarding {
+        return;
     }
-}
-
-fn remove_proxy_forwarding_headers(headers: &mut HeaderMap) {
-    for name in &PROXY_FORWARDING_HEADERS {
+    let mut mask = 0u16;
+    for name in headers.keys() {
+        if !matches!(name.as_str().as_bytes().first(), Some(b'x' | b's' | b'f')) {
+            continue;
+        }
+        if identity && let Some(i) = PROXY_IDENTITY_HEADERS.iter().position(|key| key == name) {
+            mask |= 1 << i;
+        } else if forwarding
+            && let Some(i) = PROXY_FORWARDING_HEADERS.iter().position(|key| key == name)
+        {
+            mask |= 1 << (PROXY_IDENTITY_HEADERS.len() + i);
+        }
+    }
+    while mask != 0 {
+        let i = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let name = PROXY_IDENTITY_HEADERS
+            .get(i)
+            .unwrap_or_else(|| &PROXY_FORWARDING_HEADERS[i - PROXY_IDENTITY_HEADERS.len()]);
         headers.remove(name);
     }
 }
@@ -549,15 +570,12 @@ pub fn strip_untrusted_proxy_headers(
     if proxy_config.is_trusted(peer) || headers.is_empty() {
         return;
     }
-    remove_proxy_identity_headers(headers);
-    if !proxy_config.trusted_cidrs.is_empty() {
-        remove_proxy_forwarding_headers(headers);
-    }
+    remove_proxy_headers(headers, true, !proxy_config.trusted_cidrs.is_empty());
 }
 
 /// Normalize proxy-injected identity headers (`x-goog-iap-jwt-assertion`,
 /// `x-forwarded-client-cert`, `ssl-client-subject-dn`, `x-client-ssl-san-uri`,
-/// `x-vertebra-mtls-subject`) and `authorization` bearer tokens.
+/// `x-vertebra-mtls-subject`, `x-vertebra-mtls-sha256`) and `authorization` bearer tokens.
 ///
 /// When `peer` does not match `proxy_config.trusted_cidrs`, all proxy-only identity headers
 /// are removed from `headers`.
@@ -576,7 +594,7 @@ pub fn normalize_trusted_proxy_headers(
         .map(|s| s.trim().to_string());
 
     if !proxy_config.is_trusted(peer) {
-        remove_proxy_identity_headers(headers);
+        remove_proxy_headers(headers, true, false);
         return ProxyAuthMetadata {
             bearer_token,
             ..Default::default()
@@ -605,6 +623,73 @@ pub fn normalize_trusted_proxy_headers(
         xfcc_uri,
         xfcc_hash,
         bearer_token,
+    }
+}
+
+/// Inject verified mTLS client certificate identity attributes into request headers.
+///
+/// Removes any pre-existing `x-vertebra-mtls-subject`, `x-client-ssl-san-uri`, and
+/// `x-vertebra-mtls-sha256` headers first so peer TLS identity always supersedes
+/// client-supplied values.
+pub fn inject_verified_client_identity_headers(headers: &mut HeaderMap, identity: &ClientIdentity) {
+    headers.remove(&PROXY_HDR_MTLS_SUBJECT);
+    headers.remove(&PROXY_HDR_SAN_URI);
+    headers.remove(&PROXY_HDR_MTLS_SHA256);
+
+    if let Some(cn) = identity.subject_cn.as_deref()
+        && !cn.is_empty()
+    {
+        let formatted = if cn.contains('=') {
+            cn.to_string()
+        } else {
+            format!("CN={cn}")
+        };
+        if let Ok(val) = HeaderValue::from_str(&formatted) {
+            headers.insert(PROXY_HDR_MTLS_SUBJECT, val);
+        }
+    }
+
+    let uri_sans: Vec<&str> = identity
+        .subject_alt_names
+        .iter()
+        .map(String::as_str)
+        .filter(|san| san.contains("://"))
+        .collect();
+    if !uri_sans.is_empty() {
+        let joined = uri_sans.join(",");
+        if let Ok(val) = HeaderValue::from_str(&joined) {
+            headers.insert(PROXY_HDR_SAN_URI, val);
+        }
+    }
+
+    if !identity.sha256_fingerprint.is_empty()
+        && let Ok(val) = HeaderValue::from_str(&identity.sha256_fingerprint)
+    {
+        headers.insert(PROXY_HDR_MTLS_SHA256, val);
+    }
+}
+
+/// Inject parsed XFCC client identity fields from trusted proxy metadata into canonical headers.
+pub fn inject_xfcc_identity_headers(headers: &mut HeaderMap, auth: &ProxyAuthMetadata) {
+    if let Some(subject) = auth.xfcc_subject.as_deref()
+        && !subject.is_empty()
+        && let Ok(val) = HeaderValue::from_str(subject)
+    {
+        headers.insert(PROXY_HDR_MTLS_SUBJECT, val);
+    }
+
+    if let Some(uri) = auth.xfcc_uri.as_deref()
+        && !uri.is_empty()
+        && let Ok(val) = HeaderValue::from_str(uri)
+    {
+        headers.insert(PROXY_HDR_SAN_URI, val);
+    }
+
+    if let Some(hash) = auth.xfcc_hash.as_deref()
+        && !hash.is_empty()
+        && let Ok(val) = HeaderValue::from_str(hash)
+    {
+        headers.insert(PROXY_HDR_MTLS_SHA256, val);
     }
 }
 
@@ -1190,6 +1275,31 @@ mod tests {
             "x-vertebra-mtls-subject",
         ] {
             assert!(!headers.contains_key(name), "expected {name} removed");
+        }
+    }
+
+    #[test]
+    fn unconfigured_proxy_strips_only_identity_headers() {
+        let mut headers = HeaderMap::new();
+        for name in PROXY_IDENTITY_HEADERS
+            .iter()
+            .chain(&PROXY_FORWARDING_HEADERS)
+        {
+            headers.append(name, http::HeaderValue::from_static("one"));
+            headers.append(name, http::HeaderValue::from_static("two"));
+        }
+        strip_untrusted_proxy_headers(
+            &mut headers,
+            "192.0.2.1:8080".parse().unwrap(),
+            &TrustedProxyConfig {
+                trusted_cidrs: Vec::new(),
+            },
+        );
+        for name in &PROXY_IDENTITY_HEADERS {
+            assert!(!headers.contains_key(name));
+        }
+        for name in &PROXY_FORWARDING_HEADERS {
+            assert_eq!(headers.get_all(name).iter().count(), 2);
         }
     }
 

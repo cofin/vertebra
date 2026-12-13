@@ -16,6 +16,11 @@
       summary: false
       show_bases: false
 
+::: vertebra.framework.email.base.EmailReceipt
+    options:
+      heading_level: 4
+      show_bases: false
+
 ::: vertebra.framework.stores.StoresPlugin
     options:
       heading_level: 4

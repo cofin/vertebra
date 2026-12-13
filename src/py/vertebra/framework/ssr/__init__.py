@@ -4,8 +4,6 @@ Provides native QuickJS isolate pools via vertebra-bundler with graceful
 Node/Bun sidecar subprocess fallbacks.
 """
 
-from __future__ import annotations
-
 import contextlib
 import html
 import inspect
@@ -97,7 +95,7 @@ class SSRFrame(msgspec.Struct, frozen=True, kw_only=True):
         return prefix + payload
 
     @classmethod
-    def decode(cls, data: bytes) -> SSRFrame:
+    def decode(cls, data: bytes) -> "SSRFrame":
         """Decode a length-prefixed binary frame into an SSRFrame."""
         payload = data[4:]
         parsed = decode_json(payload)
@@ -160,7 +158,7 @@ class SyncSSRClient(Protocol):
     def stop(self) -> None: ...
 
     @staticmethod
-    def from_config(config: SSRConfig) -> SyncSSRClient | None:
+    def from_config(config: SSRConfig) -> "SyncSSRClient | None":
         """Instantiate a SyncSSRClient from an SSRConfig."""
         return create_sync_ssr_client(
             mode=config.mode,
@@ -179,7 +177,7 @@ class AsyncSSRClient(Protocol):
     def stop(self) -> None: ...
 
     @staticmethod
-    def from_config(config: SSRConfig) -> AsyncSSRClient | None:
+    def from_config(config: SSRConfig) -> "AsyncSSRClient | None":
         """Instantiate an AsyncSSRClient from an SSRConfig."""
         return create_async_ssr_client(
             mode=config.mode,
@@ -204,7 +202,7 @@ class SyncEmbeddedSSRClient:
         self._pool = _bundler.SSRPool(bundle_path, pool_size, timeout_ms)
 
     @staticmethod
-    def from_config(config: SSRConfig) -> SyncEmbeddedSSRClient | None:
+    def from_config(config: SSRConfig) -> "SyncEmbeddedSSRClient | None":
         """Instantiate a SyncEmbeddedSSRClient from an SSRConfig."""
         entry = config.entry or config.bundle_path
         if not entry:
@@ -249,7 +247,7 @@ class AsyncEmbeddedSSRClient:
         self._sync_client = SyncEmbeddedSSRClient(bundle_path, pool_size=pool_size, timeout_ms=timeout_ms)
 
     @staticmethod
-    def from_config(config: SSRConfig) -> AsyncEmbeddedSSRClient | None:
+    def from_config(config: SSRConfig) -> "AsyncEmbeddedSSRClient | None":
         """Instantiate an AsyncEmbeddedSSRClient from an SSRConfig."""
         entry = config.entry or config.bundle_path
         if not entry:
@@ -312,7 +310,7 @@ class AsyncStdioSSRClient:
         return self._transport
 
     @staticmethod
-    def from_config(config: SSRConfig) -> AsyncStdioSSRClient | None:
+    def from_config(config: SSRConfig) -> "AsyncStdioSSRClient | None":
         """Instantiate an ``AsyncStdioSSRClient`` from an ``SSRConfig``."""
         entry = config.entry or config.bundle_path
         if not config.sidecar_command and not entry:
@@ -420,7 +418,7 @@ class SSRPlugin(InitPlugin):
         """Active ``SSRCircuitBreaker`` guarding SSR renders, or ``None`` when disabled."""
         return self._circuit_breaker
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register SSR configuration, circuit breaker, client DI providers, and shutdown hooks."""
         app_config.state["ssr_config"] = self._config
         app_config.state["ssr_plugin"] = self
@@ -797,7 +795,7 @@ class SyncSidecarSSRClient(_BaseSidecarSSRClient):
     """Inertia SSR server managed as an external Node.js or Bun subprocess (sync)."""
 
     @staticmethod
-    def from_config(config: SSRConfig) -> SyncSidecarSSRClient | None:
+    def from_config(config: SSRConfig) -> "SyncSidecarSSRClient | None":
         """Instantiate a SyncSidecarSSRClient from an SSRConfig."""
         entry = config.entry or config.bundle_path
         if not entry:
@@ -813,7 +811,7 @@ class AsyncSidecarSSRClient(_BaseSidecarSSRClient):
     """Inertia SSR server managed as an external Node.js or Bun subprocess (async)."""
 
     @staticmethod
-    def from_config(config: SSRConfig) -> AsyncSidecarSSRClient | None:
+    def from_config(config: SSRConfig) -> "AsyncSidecarSSRClient | None":
         """Instantiate an AsyncSidecarSSRClient from an SSRConfig."""
         entry = config.entry or config.bundle_path
         if not entry:

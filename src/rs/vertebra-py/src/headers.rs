@@ -74,7 +74,7 @@ pub(crate) fn wire_str<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Bound<'py
     if !bytes.is_ascii() {
         return Ok(PyString::new(py, &String::from_utf8_lossy(bytes)));
     }
-    // SAFETY: `py` proves the GIL is held. `PyUnicode_New(len, 127)` returns a new, uninitialized
+    // SAFETY: `py` proves this thread is attached. `PyUnicode_New(len, 127)` returns a new, uninitialized
     // compact ASCII string of exactly `len` one-byte code units, or NULL with an exception set.
     // Every byte copied in is ASCII, so the string satisfies its declared maximum character.
     unsafe {
@@ -147,25 +147,53 @@ pub(crate) fn compact_pairs_dict<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<B
     Ok(dict)
 }
 
-/// Strip a mount prefix from `path` only on a path segment boundary.
-///
-/// Matches when `path == normalized_root` (returning `"/"`) or when `path` begins with
-/// `normalized_root` followed immediately by `'/'`.
+pub(crate) fn is_parameterized_root(root: &str) -> bool {
+    root.contains('{')
+}
+
+/// Resolve an ingress-matched template without normalizing the unconsumed suffix.
+pub(crate) fn concrete_root_path<'a>(path: &'a str, template: &'a str) -> Cow<'a, str> {
+    if template.is_empty() || template == "/" {
+        return Cow::Borrowed("");
+    }
+    match match_root_segments(path, template) {
+        Some(rest) => {
+            vertebra_core::router::normalize_request_path(&path[..path.len() - rest.len()])
+        }
+        None => Cow::Borrowed(""),
+    }
+}
+
+/// Match the normalized mount segments, preserving every byte after the last one.
 #[inline]
 pub(crate) fn strip_root_path<'a>(path: &'a str, root_path: &str) -> &'a str {
-    let normalized = root_path.trim_end_matches('/');
-    if normalized.is_empty() {
+    if root_path.is_empty() || root_path == "/" {
         return path;
     }
-    if let Some(rem) = path.strip_prefix(normalized) {
-        if rem.is_empty() {
-            return "/";
-        }
-        if rem.starts_with('/') {
-            return rem;
+    match match_root_segments(path, root_path) {
+        Some("") => "/",
+        Some(rest) => rest,
+        None => path,
+    }
+}
+
+fn match_root_segments<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let mut rest = path;
+    for segment in root.split('/').filter(|s| !s.is_empty()) {
+        let current = rest.trim_start_matches('/');
+        if segment.starts_with('{') && segment.ends_with('}') {
+            if current.is_empty() {
+                return None;
+            }
+            rest = &current[current.find('/').unwrap_or(current.len())..];
+        } else {
+            rest = current.strip_prefix(segment)?;
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return None;
+            }
         }
     }
-    path
+    Some(rest)
 }
 
 #[inline]
@@ -243,7 +271,7 @@ pub(crate) fn wire_latin1_str<'py>(
     bytes: &[u8],
 ) -> PyResult<Bound<'py, PyString>> {
     let max_char = if bytes.is_ascii() { 127 } else { 255 };
-    // SAFETY: `py` proves the GIL is held. `PyUnicode_New(len, max_char)` returns a new compact
+    // SAFETY: `py` proves this thread is attached. `PyUnicode_New(len, max_char)` returns a new compact
     // 1-byte string (`kind = 1BYTE`) for `max_char <= 255`, or NULL with an exception set.
     // Every byte is `<= max_char` (ASCII `<= 127`, latin-1 `<= 255`).
     unsafe {
@@ -436,11 +464,9 @@ impl HeadersBacking {
 
 /// Lazy zero-copy HTTP headers view.
 ///
-/// Instances returned from [`crate::request::Request::headers`] borrow directly from the
-/// underlying [`BatchSnapshot`] without copying the compact header bytes. Retaining a `Headers`
-/// instance (or a [`HeadersIterator`] created from it) past the lifetime of the request keeps the
-/// entire batch snapshot alive, including any backing shared-memory slot. Materialize a detached
-/// copy with [`Headers::as_dict`] or [`Headers::items`] when header data must outlive the request.
+/// `Request.headers` borrows compact header bytes from the [`BatchSnapshot`]. Keeping the
+/// view or a [`HeadersIterator`] alive retains the entire batch, including its shared-memory
+/// slot. Use `headers.items()` or `headers.as_dict()` for a copy that can outlive the request.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
     pyclass(

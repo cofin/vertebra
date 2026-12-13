@@ -1,7 +1,5 @@
 """Live comparative PostgreSQL driver benchmark suite gated behind `postgres_benchmark`."""
 
-from __future__ import annotations
-
 import math
 import os
 

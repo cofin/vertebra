@@ -1,7 +1,5 @@
 """Apple associated domains and Android Digital Asset Links."""
 
-from __future__ import annotations
-
 import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -142,7 +140,7 @@ class AppAssociationsPlugin(InitPlugin):
         """Configured Apple and Android association manifest."""
         return self._associations
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register AppAssociations in state and DI and schedule well-known document publication."""
         app_config.state[self._state_key] = self._associations
         app_config.dependencies.setdefault(
@@ -156,7 +154,7 @@ class AppAssociationsPlugin(InitPlugin):
         app_config.on_app_ready.append(self._mount_on_app)
         return app_config
 
-    def _mount_on_app(self, app: Vertebra) -> None:
+    def _mount_on_app(self, app: "Vertebra") -> None:
         """Mount sync well-known GET routes and publish ETag-enabled discovery documents on app.
 
         Raises:

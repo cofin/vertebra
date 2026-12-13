@@ -1,7 +1,5 @@
 """Vertebra pub/sub channel backend adapter for FastAPI applications."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions._web.state import attach_state_channels
@@ -29,9 +27,9 @@ def attach_channels(
     *,
     url: str | None = None,
     history: int = 0,
-    notification_source: AsyncNotificationSource | None = None,
-    sync_notification_source: SyncNotificationSource | None = None,
-    change_source: AsyncChangeSource | None = None,
+    notification_source: "AsyncNotificationSource | None" = None,
+    sync_notification_source: "SyncNotificationSource | None" = None,
+    change_source: "AsyncChangeSource | None" = None,
     change_feed: Any = None,
     node_id: str | None = None,
     maxsize: int = 256,

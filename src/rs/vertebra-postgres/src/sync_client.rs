@@ -1488,8 +1488,8 @@ impl SyncPostgresClient {
 
     /// Run one statement and return its rows and column names.
     #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
+        signature = (sql, params = None, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None),
+        text_signature = "($self, sql, params=(), *, parameter_oids=None, json_decode_mode='decode', timeout=None)"
     )]
     pub fn fetch_rows(
         &self,
@@ -1497,6 +1497,7 @@ impl SyncPostgresClient {
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
         parameter_oids: Option<&Bound<'_, PyAny>>,
+        json_decode_mode: Option<&str>,
         timeout: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         crate::cursor::run_single_call(
@@ -1507,7 +1508,112 @@ impl SyncPostgresClient {
             params,
             parameter_oids,
             timeout,
-            crate::cursor::rows_and_names,
+            crate::cursor::rows_builder(json_decode_mode)?,
+        )
+    }
+
+    /// Encode all rows as a JSON response.
+    #[pyo3(
+        signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
+        text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
+    )]
+    pub fn fetch_json_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        parameter_oids: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        timeout: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        crate::cursor::run_single_call(
+            py,
+            crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
+            "",
+            sql,
+            params,
+            parameter_oids,
+            timeout,
+            crate::cursor::WireFetch::Json.with_status(status)?,
+        )
+    }
+
+    /// Encode all rows as a MessagePack response.
+    #[pyo3(
+        signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
+        text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
+    )]
+    pub fn fetch_msgpack_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        parameter_oids: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        timeout: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        crate::cursor::run_single_call(
+            py,
+            crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
+            "",
+            sql,
+            params,
+            parameter_oids,
+            timeout,
+            crate::cursor::WireFetch::MsgPack.with_status(status)?,
+        )
+    }
+
+    /// Return a single JSON value as a response, or None for no rows.
+    #[pyo3(
+        signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
+        text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
+    )]
+    pub fn fetch_raw_json_value(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        parameter_oids: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        timeout: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        crate::cursor::run_single_call(
+            py,
+            crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
+            "",
+            sql,
+            params,
+            parameter_oids,
+            timeout,
+            crate::cursor::WireFetch::RawJson.with_status(status)?,
+        )
+    }
+
+    /// Hydrate the result into instances of the requested msgspec struct.
+    #[pyo3(
+        signature = (sql, params, schema_type, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None),
+        text_signature = "($self, sql, params, schema_type, *, parameter_oids=None, json_decode_mode='decode', timeout=None)"
+    )]
+    pub fn fetch_structs(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        schema_type: &Bound<'_, PyAny>,
+        parameter_oids: Option<&Bound<'_, PyAny>>,
+        json_decode_mode: Option<&str>,
+        timeout: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        crate::cursor::run_single_call(
+            py,
+            crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
+            "",
+            sql,
+            params,
+            parameter_oids,
+            timeout,
+            crate::cursor::struct_builder(schema_type, json_decode_mode)?,
         )
     }
 

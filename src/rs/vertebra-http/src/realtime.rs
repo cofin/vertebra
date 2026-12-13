@@ -489,6 +489,7 @@ pub(crate) async fn dispatch_op(
         body,
         path_params: bytes::Bytes::new(),
         peer_addr: None,
+        custom_method: Bytes::new(),
         reply,
     };
     let mut guard = match state.dispatcher.backend() {

@@ -1,7 +1,5 @@
 """End-to-end tests for BackgroundResponse after-response execution and async on_direct_submit hooks."""
 
-from __future__ import annotations
-
 import asyncio
 import functools
 import inspect
@@ -19,23 +17,24 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.pool import StaticPool
 
 from vertebra import Provider, ProxyHeadersConfig, TypeDependency, Vertebra, get, post
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import GrpcResponseStream, Request, Response, TopicSubscription
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.extensions.alchemy import AlchemyPlugin, AsyncAlchemyConfig
 from vertebra.framework.middleware._types import NextHandler
 from vertebra.framework.queues import BackgroundResponse, QueueConfig, QueuePlugin, task
-from vertebra.server import _dispatch as dispatch_mod
 from vertebra.server._dispatch import (
     _compile_worker_middleware_pipeline,
     _run_worker_middleware_request,
-    _try_submit_native_special_return,
     dispatch_batch,
     partition_batch,
 )
 from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
 from vertebra.server._loops import EventLoopPool
-from vertebra.server._responses import (
+from vertebra.server.responses import (
+    _DIRECT_SUBMIT_TYPES,
     _await_async_item,
+    _dispatch_special_return,
     _notify_direct_submit,
     _submit_coerced,
     _submit_with_before_send,
@@ -269,7 +268,7 @@ async def test_background_response_multiple_tasks_and_exception_isolation(caplog
         tag="from-async",
     )
 
-    with caplog.at_level(logging.ERROR, logger="vertebra.server._responses"):
+    with caplog.at_level(logging.ERROR, logger="vertebra.server.responses"):
         async with AsyncTestClient(app) as client:
             res_async = await client.post("/multi")
             assert res_async.status_code == 202
@@ -292,7 +291,7 @@ def test_background_response_multiple_tasks_and_exception_isolation_sync(caplog:
         tag="from-sync",
     )
 
-    with caplog.at_level(logging.ERROR, logger="vertebra.server._responses"), SyncTestClient(app) as sync_client:
+    with caplog.at_level(logging.ERROR, logger="vertebra.server.responses"), SyncTestClient(app) as sync_client:
         res_sync = sync_client.post("/multi")
         assert res_sync.status_code == 202
         assert res_sync.headers.get("x-multi") == "from-sync"
@@ -307,7 +306,7 @@ def test_background_response_multiple_tasks_and_exception_isolation_sync(caplog:
 
 @pytest.mark.anyio
 async def test_live_responses_submits_before_executing_background_tasks() -> None:
-    """Verify _responses.py submits the HTTP response strictly before running BackgroundResponse tasks."""
+    """Verify the server submits the HTTP response strictly before running BackgroundResponse tasks."""
     async_order: list[str] = []
     submitted_async: list[Response] = []
 
@@ -408,7 +407,7 @@ async def test_live_responses_submits_before_executing_background_tasks() -> Non
 
 @pytest.mark.anyio
 async def test_async_on_direct_submit_hook_awaited_without_runtime_warnings() -> None:
-    """Verify _responses.py awaits async on_direct_submit hooks cleanly with zero RuntimeWarnings."""
+    """Verify the server awaits async on_direct_submit hooks cleanly with zero RuntimeWarnings."""
     events: list[tuple[str, int, int]] = []
     hook = _AsyncDirectSubmitHook(events)
     ctx = ExceptionDispatchContext(before_send=(hook,))
@@ -619,16 +618,14 @@ async def test_alchemy_plugin_direct_response_and_background_response_commit_wit
 
 
 @pytest.mark.anyio
-async def test_background_response_native_special_return_fastpath(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify _try_submit_native_special_return handles BackgroundResponse on the bare drive_native_batch path."""
+async def test_background_response_submits_before_running_tasks() -> None:
+    """Background tasks start only after native response submission."""
     events: list[str] = []
     submitted: list[Response] = []
 
     def fake_submit(response: Response) -> None:
         events.append(f"submit:{response.request_id}")
         submitted.append(response)
-
-    monkeypatch.setattr(dispatch_mod, "submit_response", fake_submit)
 
     def sync_task() -> None:
         events.append("sync_task")
@@ -637,7 +634,7 @@ async def test_background_response_native_special_return_fastpath(monkeypatch: p
         await asyncio.sleep(0)
         events.append("async_task")
 
-    sync_outcome = _try_submit_native_special_return(
+    sync_outcome = _dispatch_special_return(
         BackgroundResponse(
             content={"mode": "sync"},
             background=sync_task,
@@ -645,7 +642,7 @@ async def test_background_response_native_special_return_fastpath(monkeypatch: p
             headers={"X-Fastpath": "sync"},
         ),
         request_id=401,
-        default_status=200,
+        submit=fake_submit,
     )
     assert sync_outcome is True
     assert events == ["submit:401", "sync_task"]
@@ -653,7 +650,7 @@ async def test_background_response_native_special_return_fastpath(monkeypatch: p
     assert decode_json(submitted[0].body) == {"mode": "sync"}
     assert {k.lower(): v for k, v in submitted[0].headers}[b"x-fastpath"] == b"sync"
 
-    async_outcome = _try_submit_native_special_return(
+    async_outcome = _dispatch_special_return(
         BackgroundResponse(
             content={"mode": "async"},
             background=async_task,
@@ -661,7 +658,7 @@ async def test_background_response_native_special_return_fastpath(monkeypatch: p
             headers={"X-Fastpath": "async"},
         ),
         request_id=402,
-        default_status=200,
+        submit=fake_submit,
     )
     assert inspect.iscoroutine(async_outcome)
     assert events == ["submit:401", "sync_task", "submit:402"]
@@ -725,7 +722,7 @@ async def test_background_response_worker_app_and_route_middleware_runs_after_su
         events.append("submit")
         submitted.append(response)
 
-    with caplog.at_level(logging.ERROR, logger="vertebra.server._responses"):
+    with caplog.at_level(logging.ERROR, logger="vertebra.server.responses"):
         req = Request.from_parts("POST", "/stacked", request_id=501, handler_id=hid, app=app)
         await _run_worker_middleware_request(pipeline, req, worker._exception_context, record_submit)
 
@@ -749,11 +746,11 @@ async def test_background_response_worker_app_and_route_middleware_runs_after_su
     assert "worker middleware bg failure" in caplog.text
 
     batch_events: list[str] = []
-    batch_submitted: list[Response] = []
     batch_done = threading.Event()
 
     async def batch_bg() -> None:
         await asyncio.sleep(0)
+        assert len(sink.responses) == 1
         batch_events.append("batch_bg")
         batch_done.set()
 
@@ -768,28 +765,25 @@ async def test_background_response_worker_app_and_route_middleware_runs_after_su
     batch_mws = _resolve_app_middlewares(batch_app)
     batch_hid = next(iter(batch_compiled))
 
-    def batch_submit(response: Response) -> None:
-        batch_events.append("batch_submit")
-        batch_submitted.append(response)
-
     loop_pool = EventLoopPool(size=1, inline_single_loop=False)
     try:
         batch_req = Request.from_parts("POST", "/batch-bg", request_id=502, handler_id=batch_hid, app=batch_app)
         plan = partition_batch([batch_req], batch_compiled, ())
-        dispatch_batch(
-            plan,
-            (),
-            loop_pool,
-            submit=batch_submit,
-            exception_context=batch_worker._exception_context,
-            contexts_premerged=True,
-            app_middleware=batch_mws,
-        )
-        assert batch_done.wait(timeout=2.0)
+        with NativeSink() as sink:
+            dispatch_batch(
+                plan,
+                (),
+                loop_pool,
+                exception_context=batch_worker._exception_context,
+                contexts_premerged=True,
+                app_middleware=batch_mws,
+            )
+            assert batch_done.wait(timeout=2.0)
+            batch_submitted = sink.responses
     finally:
         loop_pool.stop()
 
-    assert batch_events == ["batch_handler", "batch_submit", "batch_bg"]
+    assert batch_events == ["batch_handler", "batch_bg"]
     assert len(batch_submitted) == 1
     assert batch_submitted[0].status == 202
 
@@ -905,3 +899,15 @@ async def test_background_response_preserved_when_proxy_headers_middleware_rebui
         "203.0.113.42:https:public.example.com",
         "203.0.113.42:https:public.example.com",
     ]
+
+
+@pytest.mark.parametrize(
+    "direct_type",
+    [
+        pytest.param(TopicSubscription, id="topic-subscription"),
+        pytest.param(GrpcResponseStream, id="grpc-response-stream"),
+    ],
+)
+def test_direct_submit_types_include_topic_and_grpc_streams(direct_type: type[Any]) -> None:
+    """Verify native direct-submit stream types are registered in ``_DIRECT_SUBMIT_TYPES``."""
+    assert direct_type in _DIRECT_SUBMIT_TYPES

@@ -1,7 +1,5 @@
 """Transactional email subsystem supporting memory, SMTP, Resend, SendGrid, Mailgun, and SES."""
 
-from __future__ import annotations
-
 from vertebra.framework.email.base import (
     EmailAttachment,
     EmailBackendType,

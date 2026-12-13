@@ -1,7 +1,5 @@
 """Unit tests for DI v3 core exceptions, markers, Provider, @provide, and callable inspection."""
 
-from __future__ import annotations
-
 import asyncio
 import functools
 import inspect
@@ -11,6 +9,14 @@ from typing import Annotated, Any
 import msgspec
 import pytest
 
+from vertebra.framework._plugins import FieldDefinition, MsgspecDIPlugin
+from vertebra.framework._router import Route
+from vertebra.framework.app.offload import _RouteLayers
+from vertebra.framework.auth.accounts import LocalAccountState, PasswordPolicy
+from vertebra.framework.auth.accounts.models import _LocalAccountStateBase
+from vertebra.framework.auth.api_keys import APIKeyConfig
+from vertebra.framework.auth.local import LocalAuthConfig
+from vertebra.framework.auth.oauth import OAuthCompletion, OAuthProvider
 from vertebra.framework.di import (
     DEFAULT_SCOPES,
     CaptiveDependencyError,
@@ -41,10 +47,21 @@ from vertebra.framework.di import (
     inspect_callable_bindings,
     provide,
 )
-from vertebra.framework.di._registry import coerce_dependencies
+from vertebra.framework.di._context import _TeardownEntry
+from vertebra.framework.di._registry import ProviderPlan, ValueGraphDivergence, coerce_dependencies
+from vertebra.framework.email.base import EmailMessage, EmailReceipt, WebhookEvent
+from vertebra.framework.email.providers import HttpResponseData
+from vertebra.framework.htmx import HTMXResponse
+from vertebra.framework.live import StateDeltaFrame
 from vertebra.framework.params import FromQuery, SkipValidation
 from vertebra.framework.params._markers import _SkipValidation
-from vertebra.framework.procedures import Procedure, ProcedureRouter
+from vertebra.framework.problem_details import ProblemDetailsConfig
+from vertebra.framework.procedures import Procedure, ProcedureRouter, _ProcGuardArg, _ProcGuardPlan
+from vertebra.framework.realtime_auth import RealtimeSession, RealtimeTicket, RoomSocket, _UpgradeHeaders
+from vertebra.framework.security._config import RateLimitConfig
+from vertebra.framework.security._policy import Authenticated, PresentedCredential
+from vertebra.framework.security.websocket import IssuedWebSocketConnectToken, WebSocketHandshakeResult
+from vertebra.framework.sessions import ServerSideSessionConfig
 from vertebra.typing import VertebraError
 
 
@@ -107,7 +124,7 @@ def _build_forward_ref_struct() -> type[msgspec.Struct]:
         """Struct with an unresolvable forward reference and a factory default."""
 
         label: str = "static"
-        items: list[LocalItem] = msgspec.field(default_factory=list)
+        items: "list[LocalItem]" = msgspec.field(default_factory=list)
 
     return ForwardRefStruct
 
@@ -615,6 +632,51 @@ def test_provider_value_rejects_unkeyed_scalars(scalar_value: Any) -> None:
         Provider.value(scalar_value)
 
 
+def test_di_resolves_type_checking_only_markers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """String annotations can use DI markers imported only for static analysis."""
+
+    def consume(named: "NamedDependency[SampleService]", typed: "TypeDependency[SampleService]") -> None:
+        pass
+
+    monkeypatch.delitem(globals(), "NamedDependency")
+    monkeypatch.delitem(globals(), "TypeDependency")
+    named, typed = inspect_callable_bindings(consume)
+    assert named.dependency_key == "named"
+    assert typed.dependency_key is SampleService
+
+
+def test_di_marker_fallback_preserves_application_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A user-defined marker in the function namespace takes precedence over DI defaults."""
+
+    def consume(custom: "NamedDependency[SampleService]", typed: "TypeDependency[SampleService]") -> None:
+        pass
+
+    monkeypatch.setitem(globals(), "NamedDependency", list)
+    monkeypatch.delitem(globals(), "TypeDependency")
+    custom, typed = inspect_callable_bindings(consume)
+    assert custom.annotation == list[SampleService]
+    assert custom.dependency_key is None
+    assert typed.dependency_key is SampleService
+
+
+def test_inspect_callable_bindings_uses_resolved_dependency_hints() -> None:
+    """A registered callable retains its dependency key after the defining namespace disappears."""
+
+    class Service:
+        pass
+
+    def handler(svc: Any) -> None:
+        pass
+
+    handler.__annotations__["svc"] = "TypeDependency[UnavailableService]"
+    signature = inspect.signature(handler)
+    (unresolved,) = inspect_callable_bindings(handler, signature=signature)
+    assert unresolved.dependency_key is None
+
+    (resolved,) = inspect_callable_bindings(handler, signature=signature, hints={"svc": TypeDependency[Service]})
+    assert resolved.dependency_key is Service
+
+
 def test_inspect_callable_bindings_di_plugin_and_fallbacks() -> None:
     """inspect_callable_bindings consults DIPlugin first, then msgspec.Struct, then __init__."""
     plugin = StubDIPlugin()
@@ -790,10 +852,10 @@ def test_provider_annotated_with_function_local_class_resolves() -> None:
         def __init__(self, value: str) -> None:
             self.value = value
 
-    def make_token() -> LocalToken:
+    def make_token() -> "LocalToken":
         return LocalToken("local-ok")
 
-    def read_token(token: TypeDependency[LocalToken]) -> str:
+    def read_token(token: "TypeDependency[LocalToken]") -> str:
         return f"seen:{token.value}"
 
     registry = DIRegistry(
@@ -985,3 +1047,69 @@ async def test_di_type_resolution_generators_inject_markers_and_scopes() -> None
     assert isinstance(read_dsn, Procedure)
     assert await rpc.call("read_dsn") == "postgres://rpc-primary"
     await rpc.aclose()
+
+
+@pytest.mark.parametrize(
+    "struct_cls",
+    [
+        _RouteLayers,
+        FieldDefinition,
+        Route,
+        PasswordPolicy,
+        _LocalAccountStateBase,
+        LocalAccountState,
+        APIKeyConfig,
+        LocalAuthConfig,
+        OAuthProvider,
+        OAuthCompletion,
+        _TeardownEntry,
+        Dependency,
+        InjectionParameter,
+        RequestParameter,
+        InjectionTarget,
+        DependencyBinding,
+        Provider,
+        ValueGraphDivergence,
+        ProviderPlan,
+        EmailMessage,
+        EmailReceipt,
+        WebhookEvent,
+        HttpResponseData,
+        HTMXResponse,
+        StateDeltaFrame,
+        ProblemDetailsConfig,
+        Procedure,
+        _ProcGuardArg,
+        _ProcGuardPlan,
+        RealtimeSession,
+        RealtimeTicket,
+        RoomSocket,
+        _UpgradeHeaders,
+        RateLimitConfig,
+        PresentedCredential,
+        Authenticated,
+        IssuedWebSocketConnectToken,
+        WebSocketHandshakeResult,
+        ServerSideSessionConfig,
+    ],
+    ids=lambda cls: cls.__name__,
+)
+def test_cyclic_capable_framework_structs_enable_gc(struct_cls: type[msgspec.Struct]) -> None:
+    """Audited cyclic-capable framework structs enable GC tracking."""
+    assert struct_cls.__struct_config__.gc is True
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expected"),
+    [
+        (SampleStruct, True),
+        (msgspec.Struct, False),
+        (SampleService, False),
+        (int, False),
+        ("not-a-type", False),
+    ],
+    ids=["concrete_struct", "base_struct", "plain_class", "builtin_type", "non_type"],
+)
+def test_msgspec_di_plugin_has_typed_init(candidate: Any, expected: bool) -> None:
+    """MsgspecDIPlugin recognizes concrete msgspec.Struct subclasses via is_struct_type."""
+    assert MsgspecDIPlugin().has_typed_init(candidate) is expected

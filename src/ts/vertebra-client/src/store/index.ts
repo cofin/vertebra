@@ -8,9 +8,7 @@ class SessionStore {
   private state: Map<string, unknown> = new Map();
   private listeners: Set<StoreListener> = new Set();
 
-  constructor() {
-    this.loadPersistence();
-  }
+  private readonly loadedKeys = new Set<string>();
 
   /**
    * Set a value in the store.
@@ -21,6 +19,7 @@ class SessionStore {
     this.state.set(key, value);
 
     if (key.startsWith("user:")) {
+      this.loadedKeys.add(key);
       this.saveToDisk(key, value);
     }
 
@@ -31,7 +30,19 @@ class SessionStore {
    * Get a value from the store.
    */
   get<T = unknown>(key: string): T | undefined {
-    return this.state.get(key) as T | undefined;
+    if (this.state.has(key)) return this.state.get(key) as T;
+    if (!key.startsWith("user:") || this.loadedKeys.has(key)) return undefined;
+    this.loadedKeys.add(key);
+    try {
+      if (typeof localStorage === "undefined") return undefined;
+      const raw = localStorage.getItem(`vtb:${key}`);
+      if (!raw) return undefined;
+      const parsed: unknown = JSON.parse(raw);
+      this.state.set(key, parsed);
+      return parsed as T;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -40,7 +51,12 @@ class SessionStore {
   delete(key: string): void {
     this.state.delete(key);
     if (key.startsWith("user:")) {
-      localStorage.removeItem(`vtb:${key}`);
+      this.loadedKeys.add(key);
+      try {
+        if (typeof localStorage !== "undefined") localStorage.removeItem(`vtb:${key}`);
+      } catch {
+        // A blocked storage origin must still notify in-memory subscribers.
+      }
     }
     this.notify(key, undefined);
   }
@@ -61,33 +77,13 @@ class SessionStore {
 
   private saveToDisk(key: string, value: unknown): void {
     try {
+      if (typeof localStorage === "undefined") return;
       localStorage.setItem(`vtb:${key}`, JSON.stringify(value));
     } catch (e) {
       console.warn("Failed to persist to localStorage:", e);
     }
   }
-
-  private loadPersistence(): void {
-    if (typeof localStorage === "undefined") return;
-
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key?.startsWith("vtb:user:")) {
-        try {
-          const rawValue = localStorage.getItem(key);
-          if (rawValue) {
-            const cleanKey = key.replace("vtb:", "");
-            this.state.set(cleanKey, JSON.parse(rawValue));
-          }
-        } catch {
-          // Ignore malformed JSON
-        }
-      }
-    }
-  }
 }
 
-// Global singleton instance
 export const store = new SessionStore();
-
 export { SessionStore };

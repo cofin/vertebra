@@ -1,7 +1,5 @@
 """Inertia.js page metadata extraction and TypeScript page-prop codegen."""
 
-from __future__ import annotations
-
 import types
 import typing
 from collections.abc import Mapping, Sequence

@@ -1,7 +1,5 @@
 """Asynchronous pure-Rust SAP ASE / Sybase (TDS 5.0) driver."""
 
-from __future__ import annotations
-
 import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -29,15 +27,15 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
 
     __slots__ = ("_client", "_in_transaction")
 
-    _client: AsyncSybaseClient | None
+    _client: "AsyncSybaseClient | None"
     _in_transaction: bool
 
     def __init__(
         self,
         config: SybaseConfig | str | None = None,
         *,
-        broker: DriverBroker | None = None,
-        client: AsyncSybaseClient | None = None,
+        broker: "DriverBroker | None" = None,
+        client: "AsyncSybaseClient | None" = None,
         **overrides: Any,
     ) -> None:
         """Initialize an asynchronous Sybase driver without performing network I/O."""
@@ -46,7 +44,7 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         self._client = client
         self._in_transaction = False
 
-    def cursor(self, *, lazy_begin: bool = False) -> AsyncSybaseCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "AsyncSybaseCursor":
         """Return a native ``AsyncSybaseCursor`` bound to this driver's client."""
         return self._ensure_open().cursor(lazy_begin=lazy_begin)
 
@@ -154,7 +152,7 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         await self._ensure_open().use_database(database)
         self.config = next_config
 
-    async def connect_database(self, database: str, *, connect: bool = True) -> AsyncSybaseDriver:
+    async def connect_database(self, database: str, *, connect: bool = True) -> "AsyncSybaseDriver":
         """Build a new ``AsyncSybaseDriver`` targeting ``database`` and sharing this driver's broker."""
         next_config = self._config_for_database(database)
         driver = AsyncSybaseDriver(next_config, broker=self._broker)

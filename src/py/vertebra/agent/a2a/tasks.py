@@ -1,7 +1,5 @@
 """Atomic A2A task and message reservation operations."""
 
-from __future__ import annotations
-
 import itertools
 import logging
 import secrets
@@ -40,7 +38,7 @@ type SettlementListener = Callable[[Task], None]
 type EvictionListener = Callable[[str], None]
 
 
-class TaskReservation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class TaskReservation(msgspec.Struct, frozen=True, kw_only=True):
     """A message's assigned task and immutable outcome once work settles."""
 
     key: MessageKey
@@ -402,7 +400,7 @@ class A2ATaskStore:
             self._evictable[task_id] = None
             self._evictable.move_to_end(task_id)
 
-    def _unindex(self, record: _TaskRecord) -> None:
+    def _unindex(self, record: "_TaskRecord") -> None:
         owner_id = record.owner_id
         owned = self._by_owner[owner_id]
         del owned[record.order[1]]
@@ -486,7 +484,7 @@ _LOGGER = logging.getLogger(__name__)
 _EARLIEST = datetime.min.replace(tzinfo=UTC)
 
 
-class _TaskRecord(msgspec.Struct, gc=False):
+class _TaskRecord(msgspec.Struct):
     """A stored task with its owner, last write time, and listing position."""
 
     task: Task

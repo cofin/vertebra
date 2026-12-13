@@ -9,12 +9,13 @@ function canonicalize(value: unknown): unknown {
   if (value === null || typeof value !== "object") {
     return value;
   }
+  if (value instanceof Date) return value.toJSON();
   if (Array.isArray(value)) {
     return value.map(canonicalize);
   }
   const obj = value as Record<string, unknown>;
   const sortedKeys = Object.keys(obj).sort();
-  const result: Record<string, unknown> = {};
+  const result: Record<string, unknown> = Object.create(null);
   for (const key of sortedKeys) {
     result[key] = canonicalize(obj[key]);
   }
@@ -35,6 +36,26 @@ export class QueryCache {
   private baseEpoch = 0;
   private listeners = new Set<() => void>();
   private _version = 0;
+  private _globalInvalidateVersion = 0;
+  private readonly keyVersions = new Map<string, number>();
+  private readonly keyListeners = new Map<string, Set<() => void>>();
+
+  /** Snapshot for consumers subscribed to one canonical request key. */
+  versionOf(key: string): number {
+    return Math.max(this._globalInvalidateVersion, this.keyVersions.get(key) ?? 0);
+  }
+
+  onKeyChange(key: string, listener: () => void): () => void {
+    let listeners = this.keyListeners.get(key);
+    if (!listeners) {
+      listeners = new Set();
+      this.keyListeners.set(key, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      if (listeners.delete(listener) && listeners.size === 0) this.keyListeners.delete(key);
+    };
+  }
 
   get version(): number {
     return this._version;
@@ -68,9 +89,9 @@ export class QueryCache {
     const activeEpoch = this.getEpoch(key);
     const entry = this.entries.get(key);
 
-    if (entry && entry.timestamp > 0 && entry.epoch === activeEpoch) {
+    if (entry?.settledPromise && entry.epoch === activeEpoch) {
       if (staleTime === 0 || Date.now() - entry.timestamp < staleTime) {
-        return (entry.settledPromise ?? Promise.resolve(entry.data)) as Promise<TData>;
+        return entry.settledPromise as Promise<TData>;
       }
     }
 
@@ -81,7 +102,7 @@ export class QueryCache {
     const promise = fetcher()
       .then((data) => {
         const current = this.entries.get(key);
-        if (!current || current.promise === promise) {
+        if (current?.promise === promise) {
           this.entries.set(key, {
             data,
             timestamp: Date.now(),
@@ -89,7 +110,7 @@ export class QueryCache {
             settledPromise: promise,
             epoch: activeEpoch,
           });
-          this.notify();
+          this.notifyKey(key);
         }
         return data;
       })
@@ -97,7 +118,7 @@ export class QueryCache {
         const current = this.entries.get(key);
         if (current?.promise === promise) {
           current.promise = undefined;
-          if (current.timestamp === 0) {
+          if (!current.settledPromise) {
             this.entries.delete(key);
           }
         }
@@ -120,33 +141,36 @@ export class QueryCache {
       timestamp: Date.now(),
       promise: undefined,
       epoch: this.getEpoch(key),
+      settledPromise: Promise.resolve(data),
     });
-    this.notify();
+    this.notifyKey(key);
   }
 
   /** Invalidate cache entries. If pattern is provided, only matching keys (prefix). */
   invalidate(pattern?: string): void {
+    this._version += 1;
     if (!pattern) {
       this.entries.clear();
+      this.epochs.clear();
+      this.keyVersions.clear();
       this.baseEpoch += 1;
-    } else {
-      const matchingKeys = new Set<string>();
-      for (const key of this.entries.keys()) {
-        if (key.startsWith(pattern)) {
-          matchingKeys.add(key);
-        }
-      }
-      for (const key of this.epochs.keys()) {
-        if (key.startsWith(pattern)) {
-          matchingKeys.add(key);
-        }
-      }
-      for (const key of matchingKeys) {
-        this.entries.delete(key);
-        this.epochs.set(key, (this.epochs.get(key) ?? 0) + 1);
+      this._globalInvalidateVersion = this._version;
+      this.notify([...this.keyListeners.keys()]);
+      return;
+    }
+
+    const matching = new Set<string>();
+    for (const keys of [this.entries.keys(), this.epochs.keys(), this.keyListeners.keys()]) {
+      for (const key of keys) {
+        if (key.startsWith(pattern)) matching.add(key);
       }
     }
-    this.notify();
+    for (const key of matching) {
+      this.entries.delete(key);
+      this.epochs.set(key, (this.epochs.get(key) ?? 0) + 1);
+      this.keyVersions.set(key, this._version);
+    }
+    this.notify(matching);
   }
 
   /** Subscribe to cache changes. Returns unsubscribe function. */
@@ -155,11 +179,26 @@ export class QueryCache {
     return () => this.listeners.delete(listener);
   }
 
-  private notify(): void {
-    this._version++;
-    for (const listener of this.listeners) {
-      listener();
-    }
+  private notifyKey(key: string): void {
+    this._version += 1;
+    this.keyVersions.set(key, this._version);
+    this.notifyListeners(this.listeners);
+    this.notifySubscribers(key);
+  }
+
+  private notify(keys: Iterable<string>): void {
+    this.notifyListeners(this.listeners);
+    for (const key of keys) this.notifySubscribers(key);
+  }
+
+  private notifySubscribers(key: string): void {
+    const listeners = this.keyListeners.get(key);
+    if (listeners) this.notifyListeners(listeners);
+  }
+
+  private notifyListeners(listeners: Set<() => void>): void {
+    if (!listeners.size) return;
+    for (const listener of [...listeners]) listener();
   }
 }
 

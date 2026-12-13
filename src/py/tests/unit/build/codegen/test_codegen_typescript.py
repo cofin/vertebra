@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import runpy
 import shutil
 import subprocess
 import textwrap
@@ -24,10 +25,10 @@ from vertebra.build.codegen.openapi import OpenAPIGenerator
 from vertebra.build.codegen.protobuf import ProtobufGenerator, ProtobufParser
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
-from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import RouteNameCollisionError
 from vertebra.framework._router import Route
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.procedures import ProcedureRouter
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
@@ -79,6 +80,33 @@ def test_generate_typescript_with_dataclass_body() -> None:
     assert "interface Payload" in output
     assert "value: number" in output
     assert "export type payload" in output
+
+
+def test_protobuf_stubs_defer_only_forward_references(tmp_path: Path) -> None:
+    source = ProtobufGenerator.generate_python_stubs(
+        """
+        syntax = "proto3";
+        package graph;
+        message Node {
+          string name = 1;
+          repeated Node children = 2;
+          optional Label label = 3;
+          map<string, Label> labels = 4;
+        }
+        message Label { string value = 1; }
+        message Root { Node node = 1; }
+        """
+    )
+    path = tmp_path / "graph.py"
+    path.write_text(source)
+    module = runpy.run_path(str(path))
+    assert module["Node"].__annotations__ == {
+        "name": str,
+        "children": "list[Node]",
+        "label": "Label | None",
+        "labels": "dict[str, Label]",
+    }
+    assert module["Root"].__annotations__["node"] is module["Node"]
 
 
 def test_bidirectional_protobuf_routes_and_procedures() -> None:
@@ -202,7 +230,7 @@ def test_websocket_route_extraction_and_ws_url_codegen(tmp_path: Path, monkeypat
         textwrap.dedent(
             """
             import msgspec
-            from vertebra.framework._app import Vertebra
+            from vertebra.framework.app import Vertebra
             from vertebra.framework._router import Route
 
             class User(msgspec.Struct):
@@ -612,7 +640,7 @@ def test_explicit_route_name_collision_raises_before_codegen(tmp_path: Path, mon
     app_module.write_text(
         textwrap.dedent(
             """
-            from vertebra.framework._app import Vertebra
+            from vertebra.framework.app import Vertebra
 
             app = Vertebra()
 

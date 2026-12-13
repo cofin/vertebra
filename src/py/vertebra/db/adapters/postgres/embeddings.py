@@ -1,7 +1,5 @@
 """PostgreSQL and AlloyDB SQL embedding generation and pgvector search."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
@@ -30,7 +28,7 @@ class PostgresEmbeddingPushdown:
 
     def __init__(
         self,
-        driver: AsyncPostgreSQLDriver | SyncPostgreSQLDriver | PostgresSelectPort,
+        driver: "AsyncPostgreSQLDriver | SyncPostgreSQLDriver | PostgresSelectPort",
         model: str = "gemini-embedding-001",
         *,
         dimensions: int = 768,
@@ -46,7 +44,7 @@ class PostgresEmbeddingPushdown:
         self._normalize = normalize
 
     @property
-    def driver(self) -> AsyncPostgreSQLDriver | SyncPostgreSQLDriver | PostgresSelectPort:
+    def driver(self) -> "AsyncPostgreSQLDriver | SyncPostgreSQLDriver | PostgresSelectPort":
         """Return the database driver."""
         return self._driver
 

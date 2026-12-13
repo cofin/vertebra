@@ -1,11 +1,10 @@
 """Protobuf v3 schema generator for msgspec.Struct types and GrpcServiceRegistry definitions."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import msgspec
 import msgspec.inspect
+from msgspec.inspect import is_struct_type
 
 from vertebra.extensions.grpc.status import GrpcMethodKind
 
@@ -25,7 +24,7 @@ class ProtobufSchemaGenerator:
         self._package = package
         self._sort_fields = sort_fields
 
-    def generate_from_registry(self, registry: GrpcServiceRegistry) -> str:
+    def generate_from_registry(self, registry: "GrpcServiceRegistry") -> str:
         """Render a complete .proto v3 file from all methods registered in GrpcServiceRegistry."""
         lines: list[str] = ['syntax = "proto3";', "", f"package {self._package};", ""]
         seen_structs: dict[str, str] = {}
@@ -70,7 +69,7 @@ class ProtobufSchemaGenerator:
         seen: dict[str, str],
     ) -> None:
         """Recursively collect proto3 message definitions for struct_cls and any nested Struct fields."""
-        if not (isinstance(struct_cls, type) and issubclass(struct_cls, msgspec.Struct)):
+        if not is_struct_type(struct_cls):
             return
         if struct_cls.__name__ in seen:
             return

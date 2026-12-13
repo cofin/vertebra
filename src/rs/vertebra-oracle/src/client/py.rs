@@ -7,7 +7,8 @@ use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
 use vertebra_db::lease_guard::LeaseGuard;
 use vertebra_db::oracle::OracleSessionAttrs;
 use vertebra_db::py_async::{
-    TaskAwaitable, construct_py_arrow_cursor, spawn_rust_db_task_with_attr,
+    TaskAwaitable, construct_py_arrow_cursor, spawn_blocking_completion,
+    spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_broker::next_shm_name;
 
@@ -1169,20 +1170,16 @@ impl_oracle_client_pymethods!(
                 validate_aq_identifier(c, "consumer_name").map_err(|e| e.to_py_err(py))?;
             }
             let worker = Arc::clone(&self.worker);
-            spawn_rust_db_task_with_attr(
+            spawn_blocking_completion(
                 py,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        enqueue_notification_sync(
-                            &worker,
-                            &queue_name,
-                            &payload,
-                            consumer_name.as_deref(),
-                            correlation_id.as_deref(),
-                        )
-                    })
-                    .await
-                    .map_err(|e| OracleError::Interface(format!("enqueue task join error: {e}")))?
+                move || {
+                    enqueue_notification_sync(
+                        &worker,
+                        &queue_name,
+                        &payload,
+                        consumer_name.as_deref(),
+                        correlation_id.as_deref(),
+                    )
                 },
                 |py, msg_id| Ok(PyBytes::new(py, &msg_id).into_any().unbind()),
                 |py, err| err.to_py_err(py),

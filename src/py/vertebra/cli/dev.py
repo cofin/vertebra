@@ -112,6 +112,7 @@ def dev(
         worker_lane_concurrency=effective_lanes,
     )
     env = launch_env.to_environ()
+    env["VERTEBRA_DEV_CLIENT_DIR"] = str(Path(__file__).resolve().parents[1] / "server" / "_js" / "bundle")
     resolved_interface = "asgi" if asgi and interface.lower() == "auto" else interface.lower()
     env["VERTEBRA_INTERFACE"] = resolved_interface
 
@@ -158,14 +159,17 @@ def dev(
                     log_level=effective_log_level,
                 )
             scope = _isolated_frontend_prefix(offload_json)
-            notify_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else (f"[{host}]" if ":" in host else host)
+            notify_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+            if ":" in notify_host:
+                notify_host = f"[{notify_host}]"
             frontend_orch, _ = _start_frontend_dev(
                 Path.cwd(),
                 resolved_app,
                 frontend_prefix=scope,
-                hmr_base_url=f"http://{notify_host}:{port}" if scope is not None else None,
+                hmr_base_url=f"http://{notify_host}:{port}",
+                watch_codegen=not no_reload,
             )
-            if scope is not None and frontend_orch is not None:
+            if scope is not None and frontend_orch is not None and frontend_orch.config.has_frontend:
                 if upstream := frontend_orch.dev_proxy_url:
                     env["VERTEBRA_VITE_PROXY"] = upstream
                 else:
@@ -218,25 +222,31 @@ def _start_frontend_dev(
     *,
     frontend_prefix: str | None = None,
     hmr_base_url: str | None = None,
+    watch_codegen: bool = True,
 ) -> tuple[BuildOrchestrator | None, threading.Thread | None]:
     """Start the frontend build orchestrator in dev mode if configured."""
     config = BuildConfig.load(project_dir)
-    if not config.has_frontend:
+    if not config.has_frontend and not (config.codegen and watch_codegen):
         return None, None
 
     logger.info("Starting frontend dev server…")
     orchestrator = BuildOrchestrator(
-        project_dir, config, app_path=app_path, hmr_base_url=hmr_base_url, frontend_prefix=frontend_prefix
+        project_dir,
+        config,
+        app_path=app_path,
+        hmr_base_url=hmr_base_url,
+        frontend_prefix=frontend_prefix if config.has_frontend else None,
     )
-    if frontend_prefix is not None:
+    if frontend_prefix is not None and config.has_frontend:
         try:
-            orchestrator.dev()
+            orchestrator.dev(watch_codegen=watch_codegen)
         except (OSError, RuntimeError, ValueError) as exc:
             orchestrator.stop()
             raise CLIError(f"Unable to start the isolated frontend: {exc}", exit_code=EXIT_CONFIG_ERROR) from exc
         return orchestrator, None
     thread = threading.Thread(
         target=orchestrator.dev,
+        kwargs={"watch_codegen": watch_codegen},
         name="vertebra-frontend-dev",
         daemon=True,
     )

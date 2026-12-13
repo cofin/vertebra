@@ -1,7 +1,5 @@
 """Shared RESP3 Streams and Lua script queue backend and durable queue store primitives."""
 
-from __future__ import annotations
-
 import logging
 import time
 import urllib.parse
@@ -113,7 +111,7 @@ class AsyncRESPStreamClient(Protocol):
     async def xadd(
         self,
         stream: str,
-        fields: Mapping[str, Any],
+        fields: "Mapping[str, Any]",
         id: str = "*",
         maxlen: int | None = None,
         approximate: bool = True,
@@ -125,7 +123,7 @@ class AsyncRESPStreamClient(Protocol):
         self,
         group: str,
         consumer: str,
-        streams: Mapping[str, str],
+        streams: "Mapping[str, str]",
         count: int | None = None,
         block: int | None = None,
     ) -> list[Any]:
@@ -162,7 +160,7 @@ class AsyncRESPStreamClient(Protocol):
         """Delete stream entries by ID."""
         ...
 
-    async def zadd(self, key: str, mapping: Mapping[str, float]) -> int:
+    async def zadd(self, key: str, mapping: "Mapping[str, float]") -> int:
         """Add members to sorted set."""
         ...
 
@@ -196,7 +194,7 @@ class SyncRESPStreamClient(Protocol):
     def xadd(
         self,
         stream: str,
-        fields: Mapping[str, Any],
+        fields: "Mapping[str, Any]",
         id: str = "*",
         maxlen: int | None = None,
         approximate: bool = True,
@@ -204,7 +202,7 @@ class SyncRESPStreamClient(Protocol):
         """Append entry to stream."""
         ...
 
-    def zadd(self, key: str, mapping: Mapping[str, float]) -> int:
+    def zadd(self, key: str, mapping: "Mapping[str, float]") -> int:
         """Add members to sorted set."""
         ...
 
@@ -378,8 +376,7 @@ class RESPStreamQueueBackend:
         raw = self._get_sync_client().get(key)
         if raw is None:
             return None
-        raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else raw
-        return msgspec.convert(decode_json(raw_bytes), type=TaskResultRecord)
+        return decode_json(raw, type=TaskResultRecord)
 
     async def aget_result(self, task_id: str) -> TaskResultRecord | None:
         """Asynchronously retrieve task execution result."""
@@ -387,12 +384,11 @@ class RESPStreamQueueBackend:
         raw = await self._client.get(key)
         if raw is None:
             return None
-        raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else raw
-        return msgspec.convert(decode_json(raw_bytes), type=TaskResultRecord)
+        return decode_json(raw, type=TaskResultRecord)
 
     async def dequeue(
         self,
-        lanes: Sequence[TaskLane],
+        lanes: "Sequence[TaskLane]",
         *,
         batch_size: int = 1,
         timeout_seconds: float = 0.0,
@@ -558,8 +554,7 @@ class RESPStreamQueueBackend:
             norm_fields = _normalize_stream_fields(fields)
             payload = norm_fields.get("payload")
             if payload:
-                raw_bytes = payload.encode("utf-8") if isinstance(payload, str) else payload
-                entry = msgspec.convert(decode_json(raw_bytes), type=DeadLetterEntry)
+                entry = decode_json(payload, type=DeadLetterEntry)
                 results.append(entry)
         return results
 
@@ -572,8 +567,7 @@ class RESPStreamQueueBackend:
             if norm_fields.get("dlq_id") == dlq_id:
                 payload = norm_fields.get("payload")
                 if payload:
-                    raw_bytes = payload.encode("utf-8") if isinstance(payload, str) else payload
-                    entry = msgspec.convert(decode_json(raw_bytes), type=DeadLetterEntry)
+                    entry = decode_json(payload, type=DeadLetterEntry)
                     replayed_env = msgspec.structs.replace(
                         entry.envelope,
                         attempt=1,
@@ -823,8 +817,7 @@ class RESPStreamQueueBackend:
             payload = norm_fields.get("payload")
             if not payload:
                 continue
-            raw_bytes = payload.encode("utf-8") if isinstance(payload, str) else payload
-            dlq_entry = msgspec.convert(decode_json(raw_bytes), type=DeadLetterEntry)
+            dlq_entry = decode_json(payload, type=DeadLetterEntry)
             if dlq_entry.failed_at <= cutoff:
                 await self._client.xdel(dlq_key, entry_id)
                 purged += 1
@@ -887,12 +880,10 @@ class RESPStreamQueueBackend:
     def _decode_envelope(self, fields: Any, receipt_handle: str) -> TaskEnvelope:
         norm_fields = _normalize_stream_fields(fields)
         payload_data = norm_fields.get("payload")
-        if isinstance(payload_data, str):
-            payload_data = payload_data.encode("utf-8")
         if not payload_data:
             msg = "Missing payload in stream entry"
             raise ValueError(msg)
-        env = msgspec.convert(decode_json(payload_data), type=TaskEnvelope)
+        env = decode_json(payload_data, type=TaskEnvelope)
         if receipt_handle:
             env = msgspec.structs.replace(env, receipt_handle=receipt_handle)
         return env

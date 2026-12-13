@@ -1,7 +1,5 @@
 """Unit tests for native RESP3 wire parser, pooled Redis/Valkey drivers, stores, auth, TLS, and Sentinel."""
 
-from __future__ import annotations
-
 import asyncio
 import collections
 import functools
@@ -78,7 +76,7 @@ class _FakeValkeyClientConfig:
 class _FakeRedisClient:
     """Fake native ``SyncRedisClient`` recording construction, command execution, and close state."""
 
-    def __init__(self, *, _module: _FakeRedisModule | None = None, **kwargs: Any) -> None:
+    def __init__(self, *, _module: "_FakeRedisModule | None" = None, **kwargs: Any) -> None:
         self._module = _module
         self.kwargs = kwargs
         self.url: str = kwargs.get("url", "")
@@ -105,7 +103,7 @@ class _FakeAsyncRedisClient(_FakeRedisClient):
     def __init__(
         self,
         *,
-        _module: _FakeRedisModule | None = None,
+        _module: "_FakeRedisModule | None" = None,
         reconnected_passwords: list[str | None] | None = None,
         **kwargs: Any,
     ) -> None:
@@ -140,7 +138,7 @@ class _FakeRedisModule:
 class _FakeValkeyClient:
     """Fake native ``SyncValkeyClient`` validating ``ValkeyClientConfig`` and recording commands."""
 
-    def __init__(self, cfg: Any, *, _module: _FakeValkeyModule | None = None) -> None:
+    def __init__(self, cfg: Any, *, _module: "_FakeValkeyModule | None" = None) -> None:
         if not isinstance(cfg, _FakeValkeyClientConfig):
             msg = f"Expected ValkeyClientConfig, got {type(cfg).__name__}"
             raise TypeError(msg)
@@ -167,7 +165,7 @@ class _FakeValkeyClient:
 class _FakeAsyncValkeyClient:
     """Fake native ``AsyncValkeyClient`` validating ``ValkeyClientConfig`` and recording async commands."""
 
-    def __init__(self, cfg: Any, *, _module: _FakeValkeyModule | None = None) -> None:
+    def __init__(self, cfg: Any, *, _module: "_FakeValkeyModule | None" = None) -> None:
         if not isinstance(cfg, _FakeValkeyClientConfig):
             msg = f"Expected ValkeyClientConfig, got {type(cfg).__name__}"
             raise TypeError(msg)
@@ -330,7 +328,7 @@ def test_encode_hello3_handshake_parameters() -> None:
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_redis_driver_store_operations(
     mode: Literal["sync", "async"],
-    resp3_server: Resp3FakeServer,
+    resp3_server: "Resp3FakeServer",
 ) -> None:
     """Sync and Async Redis drivers over RESP3 support get, set, delete, pttl, publish, eval_script, pipeline, and flushdb."""
     driver = _REDIS_DRIVER_CLASSES[mode](RedisConfig(url=resp3_server.redis_url))
@@ -459,7 +457,7 @@ async def test_resp3_wire_loopback_server_execution_and_invalidation() -> None:
     await server.wait_closed()
 
 
-def test_valkey_subclasses_redis_and_handles_invalidation_push(resp3_server: Resp3FakeServer) -> None:
+def test_valkey_subclasses_redis_and_handles_invalidation_push(resp3_server: "Resp3FakeServer") -> None:
     """SyncValkeyDriver must evict keys on invalidation push frames."""
     driver = SyncValkeyDriver(ValkeyConfig(url=resp3_server.valkey_url, enable_client_side_caching=True))
     driver.set("user:1", "alice")
@@ -477,7 +475,7 @@ def test_valkey_subclasses_redis_and_handles_invalidation_push(resp3_server: Res
 
 
 @pytest.mark.anyio
-async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_server: Resp3FakeServer) -> None:
+async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_server: "Resp3FakeServer") -> None:
     """MemoryStore must propagate delete_all, expires_in, and Valkey push invalidations."""
     store = MemoryStore.from_valkey(resp3_server.valkey_url)
     await store.set("k1", "val1", expires_in=30)
@@ -498,7 +496,7 @@ async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_serve
 
 
 @pytest.mark.anyio
-async def test_key_value_store_batch_and_namespace(resp3_server: Resp3FakeServer) -> None:
+async def test_key_value_store_batch_and_namespace(resp3_server: "Resp3FakeServer") -> None:
     """Key/value caching preserves batch operations and namespaced key isolation over Valkey."""
     kv = KeyValueStore.from_valkey(resp3_server.valkey_url)
     await kv.set("a", "1")
@@ -651,7 +649,7 @@ _STORE_IDS = ["framework", "litestar"]
 
 
 @pytest.mark.anyio
-async def test_redis_driver_scan_unlink_and_px(resp3_server: Resp3FakeServer) -> None:
+async def test_redis_driver_scan_unlink_and_px(resp3_server: "Resp3FakeServer") -> None:
     """The RESP3 driver supports PX TTLs, prefix SCAN, and UNLINK."""
     driver = AsyncRedisDriver(RedisConfig(url=resp3_server.redis_url))
     await driver.set("cache:a", b"1", px=250)
@@ -673,7 +671,7 @@ async def test_redis_driver_scan_unlink_and_px(resp3_server: Resp3FakeServer) ->
 @pytest.mark.parametrize("store_cls", _STORE_CLASSES, ids=_STORE_IDS)
 async def test_store_delete_all_removes_only_its_prefix(
     store_cls: type[Any],
-    resp3_server: Resp3FakeServer,
+    resp3_server: "Resp3FakeServer",
 ) -> None:
     """delete_all removes the store's prefixed keys and leaves other keys in the database."""
     driver = AsyncRedisDriver(RedisConfig(url=resp3_server.redis_url))
@@ -693,7 +691,7 @@ async def test_store_delete_all_removes_only_its_prefix(
 @pytest.mark.parametrize("store_cls", _STORE_CLASSES, ids=_STORE_IDS)
 async def test_store_sends_sub_second_ttl_as_milliseconds(
     store_cls: type[Any],
-    resp3_server: Resp3FakeServer,
+    resp3_server: "Resp3FakeServer",
 ) -> None:
     """A 250 ms expiry reaches the driver as a PX TTL instead of EX 0."""
     driver = AsyncRedisDriver(RedisConfig(url=resp3_server.redis_url))
@@ -710,7 +708,7 @@ async def test_store_sends_sub_second_ttl_as_milliseconds(
 async def test_store_expires_in_returns_none_without_expiry(
     store_cls: type[Any],
     backed: bool,
-    resp3_server: Resp3FakeServer,
+    resp3_server: "Resp3FakeServer",
 ) -> None:
     """expires_in returns None for keys without expiry and for missing keys."""
     driver = AsyncRedisDriver(RedisConfig(url=resp3_server.redis_url)) if backed else None
@@ -892,7 +890,7 @@ def test_redis_drivers_and_store_factories_reject_memory_url(factory: Callable[[
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_valkey_9_hash_field_expiration(
     mode: Literal["sync", "async"],
-    resp3_server: Resp3FakeServer,
+    resp3_server: "Resp3FakeServer",
 ) -> None:
     """Sync and Async Valkey drivers execute Valkey 9.0 hash-field expiration commands."""
     key = f"myhash_{mode}"
@@ -923,7 +921,7 @@ async def test_valkey_9_hash_field_expiration(
         await settle(mode, driver.close())
 
 
-def test_valkey_client_capa_negotiation(resp3_server: Resp3FakeServer) -> None:
+def test_valkey_client_capa_negotiation(resp3_server: "Resp3FakeServer") -> None:
     """Valkey driver negotiates CLIENT CAPA redirect during connection establishment."""
     cfg = ValkeyConfig(url=resp3_server.valkey_url)
     driver = SyncValkeyDriver(cfg)

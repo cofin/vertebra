@@ -1,7 +1,5 @@
 """Runtime DI v3 context with fast sync resolution, lazy atomic seeding, free-threaded safety, and LIFO teardown."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import contextvars
@@ -10,9 +8,9 @@ import inspect
 import logging
 import threading
 import weakref
-from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Generator, Mapping
+from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Generator, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import msgspec
 
@@ -48,7 +46,7 @@ class PreparedDIContext:
         self,
         registry: DIRegistry,
         scope: str | None = None,
-        parent: DIContext | None = None,
+        parent: "DIContext | None" = None,
     ) -> None:
         """Freeze ``registry`` if needed and precompute the validated scope index."""
         if not registry.is_frozen:
@@ -80,12 +78,12 @@ class PreparedDIContext:
 
     def create(
         self,
-        parent: DIContext | None = None,
+        parent: "DIContext | None" = None,
         seeds: Mapping[DependencyKey, Any] | None = None,
         *,
-        request_params: Mapping[ParamKey, Any] | None = None,
+        request_params: "Mapping[ParamKey, Any] | None" = None,
         allow_lazy_seeds: bool = False,
-    ) -> DIContext:
+    ) -> "DIContext":
         """Instantiate a fresh ``DIContext`` bound to this factory's registry and scope."""
         effective_parent = parent if parent is not None else self._default_parent
         use_prevalidated = effective_parent is self._default_parent and not seeds
@@ -102,11 +100,16 @@ class PreparedDIContext:
 
 _MISSING: Final[object] = object()
 
+type _TeardownCallback = Callable[[DIContext, BaseException | None], Any]
+
 
 class DIContext:
-    """Scoped runtime container resolving compiled ``DIRegistry`` plans with LIFO generator teardown."""
+    """Resolve compiled providers and unwind callbacks before generator teardowns."""
+
+    __vertebra_di_context__: ClassVar[bool] = True
 
     __slots__ = (
+        "_attachments",
         "_cells",
         "_closed",
         "_declared_seeds",
@@ -115,21 +118,23 @@ class DIContext:
         "_parent",
         "_registry",
         "_request_params",
+        "_response_status",
         "_scope",
         "_scope_index",
         "_seeds",
         "_seeds_view",
         "_teardown",
+        "_teardown_callbacks",
     )
 
     def __init__(
         self,
         registry: DIRegistry,
         scope: str | None = None,
-        parent: DIContext | None = None,
+        parent: "DIContext | None" = None,
         seeds: Mapping[DependencyKey, Any] | None = None,
         *,
-        request_params: Mapping[ParamKey, Any] | None = None,
+        request_params: "Mapping[ParamKey, Any] | None" = None,
         scope_index: int | None = None,
         allow_lazy_seeds: bool = False,
     ) -> None:
@@ -154,6 +159,35 @@ class DIContext:
         else:
             resolved_index = scope_index
 
+        self._initialize(registry, resolved_scope, resolved_index, parent, seed_dict, request_params, allow_lazy_seeds)
+
+    @classmethod
+    def _create_fast(
+        cls,
+        registry: DIRegistry,
+        scope: str,
+        scope_index: int,
+        *,
+        parent: "DIContext | None" = None,
+        seeds: dict[DependencyKey, Any] | None = None,
+        request_params: "Mapping[ParamKey, Any] | None" = None,
+    ) -> "DIContext":
+        """Open a compiled scope, taking ownership of fresh request seeds."""
+        ctx = cls.__new__(cls)
+        ctx._initialize(registry, scope, scope_index, parent, seeds or _EMPTY_SEEDS_MAP, request_params, True)
+        return ctx
+
+    def _initialize(
+        self,
+        registry: DIRegistry,
+        resolved_scope: str,
+        resolved_index: int,
+        parent: "DIContext | None",
+        seed_dict: dict[DependencyKey, Any],
+        request_params: "Mapping[ParamKey, Any] | None",
+        allow_lazy_seeds: bool,
+    ) -> None:
+        """Set up scope state shared by public and compiled construction."""
         declared_seeds = registry.scope_seeds(resolved_index)
         missing_seeds: set[DependencyKey] | None = None
         if declared_seeds:
@@ -170,13 +204,16 @@ class DIContext:
         self._declared_seeds: frozenset[DependencyKey] = declared_seeds
         self._missing_seeds: set[DependencyKey] | None = missing_seeds
         self._seeds: dict[DependencyKey, Any] = seed_dict
-        self._seeds_view: MappingProxyType[DependencyKey, Any] = (
-            MappingProxyType(seed_dict) if seed_dict is not _EMPTY_SEEDS_MAP else _EMPTY_SEEDS_VIEW
+        self._seeds_view: MappingProxyType[DependencyKey, Any] | None = (
+            _EMPTY_SEEDS_VIEW if seed_dict is _EMPTY_SEEDS_MAP else None
         )
         self._request_params: Mapping[ParamKey, Any] = request_params if request_params is not None else _EMPTY_PARAMS
         self._lock: threading.Lock | None = threading.Lock() if parent is None else None
         self._cells: dict[DependencyKey, _ProviderCell] | None = None
         self._teardown: list[_TeardownEntry] | None = None
+        self._attachments: dict[Any, Any] | None = None
+        self._response_status: int | None = None
+        self._teardown_callbacks: list[tuple[_TeardownCallback, bool]] | None = None
         self._closed: bool = False
 
     def _ensure_lock(self) -> threading.Lock:
@@ -207,13 +244,15 @@ class DIContext:
         return self._registry
 
     @property
-    def parent(self) -> DIContext | None:
+    def parent(self) -> "DIContext | None":
         """Enclosing parent context, or ``None`` for root scopes."""
         return self._parent
 
     @property
     def seeds(self) -> MappingProxyType[DependencyKey, Any]:
         """Read-only view of seed values supplied directly to this context."""
+        if self._seeds_view is None:
+            self._seeds_view = MappingProxyType(self._seeds)
         return self._seeds_view
 
     @property
@@ -222,9 +261,52 @@ class DIContext:
         return self._closed
 
     @property
+    def response_status(self) -> int | None:
+        """HTTP status recorded for this scope, if available."""
+        return self._response_status
+
+    @response_status.setter
+    def response_status(self, value: int | None) -> None:
+        self._response_status = value
+
+    @property
     def missing_seeds(self) -> frozenset[DependencyKey]:
         """Declared seed keys for this scope not yet supplied."""
         return frozenset(self._missing_seeds) if self._missing_seeds else _EMPTY_FROZEN_SEEDS
+
+    def get_attachment(self, key: Any, default: Any = None) -> Any:
+        """Return the value attached to this scope or the supplied default."""
+        attachments = self._attachments
+        return default if attachments is None else attachments.get(key, default)
+
+    def set_attachment(self, key: Any, value: Any) -> None:
+        """Store a value for this scope's lifetime."""
+        attachments = self._attachments
+        if attachments is None:
+            with _LOCK_INIT_GUARDS[(id(self) >> 4) & 63]:
+                attachments = self._attachments
+                if attachments is None:
+                    attachments = self._attachments = {}
+        attachments[key] = value
+
+    def pop_attachment(self, key: Any, default: Any = None) -> Any:
+        """Remove and return an attachment from this scope or return the default."""
+        attachments = self._attachments
+        return default if attachments is None else attachments.pop(key, default)
+
+    def add_teardown(self, callback: _TeardownCallback, *, is_async: bool = False) -> None:
+        """Run a callback with this scope and the body exception when the scope closes.
+
+        Callbacks run in reverse registration order before generator cleanup. Set
+        ``is_async`` for callbacks that require asynchronous close.
+        """
+        with self._ensure_lock():
+            if self._closed:
+                msg = f"Cannot register teardown on closed DIContext for scope {self._scope!r}"
+                raise DIContextClosedError(msg)
+            if self._teardown_callbacks is None:
+                self._teardown_callbacks = []
+            self._teardown_callbacks.append((callback, is_async))
 
     def seed(self, seeds: Mapping[DependencyKey, Any]) -> None:
         """Atomically supply lazy seed values declared for this context's scope.
@@ -246,7 +328,7 @@ class DIContext:
                 return
             if self._seeds is _EMPTY_SEEDS_MAP:
                 self._seeds = dict(seeds)
-                self._seeds_view = MappingProxyType(self._seeds)
+                self._seeds_view = None
             else:
                 self._seeds.update(seeds)
             if self._missing_seeds is not None:
@@ -254,7 +336,7 @@ class DIContext:
                 if not self._missing_seeds:
                     self._missing_seeds = None
 
-    def update_request_params(self, params: Mapping[ParamKey, Any]) -> None:
+    def update_request_params(self, params: "Mapping[ParamKey, Any]") -> None:
         """Merge additional validated request parameters into this context after deferred extraction."""
         if not params:
             return
@@ -277,9 +359,9 @@ class DIContext:
         scope: str | None = None,
         seeds: Mapping[DependencyKey, Any] | None = None,
         *,
-        request_params: Mapping[ParamKey, Any] | None = None,
+        request_params: "Mapping[ParamKey, Any] | None" = None,
         allow_lazy_seeds: bool = False,
-    ) -> DIContext:
+    ) -> "DIContext":
         """Create a child ``DIContext`` nested under this context."""
         if self._closed:
             msg = f"Cannot enter nested scope from closed DIContext for scope {self._scope!r}"
@@ -302,9 +384,9 @@ class DIContext:
         scope_index: int,
         key: DependencyKey,
         *,
-        parent: DIContext | None = None,
+        parent: "DIContext | None" = None,
         seeds: Mapping[DependencyKey, Any] | None = None,
-        request_params: Mapping[ParamKey, Any] | None = None,
+        request_params: "Mapping[ParamKey, Any] | None" = None,
         local_cache: dict[DependencyKey, Any] | None = None,
     ) -> Any:
         """Resolve a pure-sync, generator-free dependency subgraph without allocating a ``DIContext``."""
@@ -333,6 +415,9 @@ class DIContext:
 
         if plan.is_subgraph_async:
             msg = f"Cannot resolve async dependency {format_dependency_key(key)} synchronously"
+            raise DIScopeError(msg)
+        if plan.is_subgraph_context_aware:
+            msg = f"Cannot resolve DIContext-aware dependency {format_dependency_key(key)} via solve_sync_fast"
             raise DIScopeError(msg)
         if provider.is_generator or provider.is_async_generator:
             msg = f"Cannot resolve generator dependency {format_dependency_key(key)} via solve_sync_fast"
@@ -647,30 +732,30 @@ class DIContext:
             self._closed = False
 
     def close(self, exc: BaseException | None = None) -> None:
-        """Close this context synchronously and unwind entered sync generators in LIFO order."""
+        """Run synchronous callbacks and then close synchronous generators in LIFO order."""
         self._close_sync(exc)
 
     async def aclose(self, exc: BaseException | None = None) -> None:
-        """Close this context asynchronously and unwind all entered generators in LIFO order."""
+        """Run callbacks and then close generators in LIFO order, awaiting async cleanup."""
         await self._close_async(exc)
 
-    def __enter__(self) -> DIContext:
+    def __enter__(self) -> "DIContext":
         """Enter this context as a synchronous context manager."""
         return self
 
     def __exit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> None:
-        """Exit this context synchronously and unwind entered generators independently in LIFO order."""
+        """Close the scope with the exception raised in the body, if any."""
         self._close_sync(exc)
 
-    async def __aenter__(self) -> DIContext:
+    async def __aenter__(self) -> "DIContext":
         """Enter this context as an asynchronous context manager."""
         return self
 
     async def __aexit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> None:
-        """Exit this context asynchronously and unwind entered generators independently in LIFO order."""
+        """Await scope cleanup with the exception raised in the body, if any."""
         await self._close_async(exc)
 
-    def _find_scope_owner(self, target_scope_index: int, key: DependencyKey) -> DIContext:
+    def _find_scope_owner(self, target_scope_index: int, key: DependencyKey) -> "DIContext":
         """Locate the active context owning ``target_scope_index`` or raise a resolution error."""
         ctx: DIContext | None = self
         while ctx is not None:
@@ -689,7 +774,7 @@ class DIContext:
         )
         raise ScopeMismatchError(msg)
 
-    def _lookup_request_param(self, param_key: ParamKey) -> Any:
+    def _lookup_request_param(self, param_key: "ParamKey") -> Any:
         """Search this context and its ancestors for a validated request parameter value."""
         ctx: DIContext | None = self
         while ctx is not None:
@@ -698,7 +783,7 @@ class DIContext:
             ctx = ctx._parent
         return _MISSING
 
-    def _get_or_create_cell(self, key: DependencyKey) -> _ProviderCell:
+    def _get_or_create_cell(self, key: DependencyKey) -> "_ProviderCell":
         """Return or atomically allocate the synchronization cell for ``key`` on this context."""
         with self._ensure_lock():
             if self._closed:
@@ -717,7 +802,7 @@ class DIContext:
                 cells[key] = cell
             return cell
 
-    def _append_teardown(self, entry: _TeardownEntry) -> None:
+    def _append_teardown(self, entry: "_TeardownEntry") -> None:
         """Append an entered generator teardown entry to this context under its lock."""
         with self._ensure_lock():
             if self._closed:
@@ -780,6 +865,8 @@ class DIContext:
         kwargs: dict[str, Any] = {}
         for param_name, default_val in plan.default_params:
             kwargs[param_name] = default_val
+        if plan.context_param is not None:
+            kwargs[plan.context_param] = self
         for param_name, seed_key, mode, fallback in plan.seed_specs:
             include_seed, resolved_seed = _resolve_seed_fast(
                 registry,
@@ -910,32 +997,46 @@ class DIContext:
 
         return dep(**kwargs) if kwargs else dep()
 
-    def _close_sync(self, exc: BaseException | None) -> None:
-        """Unwind all entered sync generators independently in LIFO order, grouping multiple errors."""
+    def _begin_teardown(self) -> "tuple[Sequence[tuple[_TeardownCallback, bool]], Sequence[_TeardownEntry]] | None":
+        """Claim both teardown stacks once and release user objects outside the scope locks."""
         lock = self._lock
         if lock is None:
             with _LOCK_INIT_GUARDS[(id(self) >> 4) & 63]:
                 lock = self._lock
                 if lock is None:
                     self._closed = True
-                    return
+            if lock is None:
+                self._clear_scope_data()
+                return None
         with lock:
             if self._closed:
-                return
+                return None
             self._closed = True
-            teardown = self._teardown
-            if teardown is not None:
-                entries = teardown[:]
-                teardown.clear()
-            else:
-                entries = []
-            cells = self._cells
-            if cells is not None:
-                cells.clear()
-        if not entries:
-            return
+            entries, self._teardown = self._teardown, None
+            callbacks, self._teardown_callbacks = self._teardown_callbacks, None
+            cells, self._cells = self._cells, None
+        del cells
+        if not entries and not callbacks:
+            self._clear_scope_data()
+            return None
+        return callbacks or (), entries or ()
 
+    def _clear_scope_data(self) -> None:
+        """Release the scope data once all callbacks and generators have had access to it."""
+        self._attachments = None
+        self._response_status = None
+
+    def _close_sync(self, exc: BaseException | None) -> None:
+        """Run synchronous teardown, collecting failures across both stacks."""
+        stacks = self._begin_teardown()
+        if stacks is None:
+            return
+        callbacks, entries = stacks
         errors: list[BaseException] = []
+        for callback, is_async in reversed(callbacks):
+            step_err = _step_sync_callback(callback, is_async, self, exc)
+            if step_err is not None and step_err is not exc:
+                errors.append(step_err)
         for entry in reversed(entries):
             if entry.is_async:
                 errors.append(
@@ -949,35 +1050,24 @@ class DIContext:
             if step_err is not None and step_err is not exc:
                 errors.append(step_err)
 
+        self._clear_scope_data()
         _raise_teardown_errors(errors)
 
     async def _close_async(self, exc: BaseException | None) -> None:
-        """Unwind all entered generators independently in LIFO order, shielded from mid-teardown cancellation."""
-        lock = self._lock
-        if lock is None:
-            with _LOCK_INIT_GUARDS[(id(self) >> 4) & 63]:
-                lock = self._lock
-                if lock is None:
-                    self._closed = True
-                    return
-        with lock:
-            if self._closed:
-                return
-            self._closed = True
-            teardown = self._teardown
-            if teardown is not None:
-                entries = teardown[:]
-                teardown.clear()
-            else:
-                entries = []
-            cells = self._cells
-            if cells is not None:
-                cells.clear()
-        if not entries:
+        """Finish both teardown stacks before propagating cancellation and errors."""
+        stacks = self._begin_teardown()
+        if stacks is None:
             return
-
+        callbacks, entries = stacks
         errors: list[BaseException] = []
         deferred_cancel: asyncio.CancelledError | None = None
+        for callback, _ in reversed(callbacks):
+            step_err, cancel_err = await _await_shielded(_step_async_callback(callback, self, exc))
+            if cancel_err is not None and deferred_cancel is None:
+                deferred_cancel = cancel_err
+            if step_err is not None and step_err is not exc:
+                errors.append(step_err)
+
         for entry in reversed(entries):
             if entry.is_async:
                 step_err, cancel_err = await _await_shielded(_step_async_teardown(entry.generator, exc))
@@ -1005,6 +1095,7 @@ class DIContext:
         if deferred_cancel is not None and not isinstance(exc, asyncio.CancelledError):
             errors.append(deferred_cancel)
 
+        self._clear_scope_data()
         _raise_teardown_errors(errors)
 
 
@@ -1015,10 +1106,10 @@ _CELL_RESOLVING: Final[int] = 1
 _CELL_READY: Final[int] = 2
 _EMPTY_SEEDS_MAP: Final[dict[DependencyKey, Any]] = {}
 _EMPTY_SEEDS_VIEW: Final[MappingProxyType[DependencyKey, Any]] = MappingProxyType(_EMPTY_SEEDS_MAP)
-_EMPTY_PARAMS: Final[Mapping[ParamKey, Any]] = MappingProxyType({})
+_EMPTY_PARAMS: "Final[Mapping[ParamKey, Any]]" = MappingProxyType({})
 
 
-class _TeardownEntry(msgspec.Struct, frozen=True, gc=False):
+class _TeardownEntry(msgspec.Struct, frozen=True):
     """Immutable descriptor for one entered sync or async generator in a LIFO teardown stack."""
 
     generator: Any
@@ -1183,7 +1274,7 @@ async def _await_shielded[T](coro: Coroutine[Any, Any, T]) -> tuple[T, asyncio.C
         try:
             return await asyncio.shield(task), deferred_cancel
         except asyncio.CancelledError as err:
-            if task.done():
+            if task.cancelled():
                 raise
             if deferred_cancel is None:
                 deferred_cancel = err
@@ -1243,6 +1334,37 @@ def _enter_sync_generator(
         msg = f"Generator provider {format_dependency_key(key)} did not yield a value"
         raise DIException(msg) from exc
     return gen, value
+
+
+def _step_sync_callback(
+    callback: _TeardownCallback, is_async: bool, ctx: DIContext, active_exc: BaseException | None
+) -> BaseException | None:
+    """Collect a synchronous cleanup failure without interrupting remaining callbacks."""
+    if not is_async:
+        try:
+            result = callback(ctx, active_exc)
+            if not inspect.isawaitable(result):
+                return None
+            if inspect.iscoroutine(result):
+                result.close()
+        except BaseException as err:
+            _logger.debug("DI teardown callback failed", exc_info=True)
+            return err
+    return DIScopeError("Cannot run async DIContext teardown callback synchronously; use aclose() or async with")
+
+
+async def _step_async_callback(
+    callback: _TeardownCallback, ctx: DIContext, active_exc: BaseException | None
+) -> BaseException | None:
+    """Run one callback, awaiting its result when needed and returning any failure."""
+    try:
+        result = callback(ctx, active_exc)
+        if inspect.isawaitable(result):
+            await result
+    except BaseException as err:
+        _logger.debug("DI teardown callback failed", exc_info=True)
+        return err
+    return None
 
 
 def _step_sync_teardown(

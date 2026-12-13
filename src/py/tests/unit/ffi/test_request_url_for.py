@@ -190,8 +190,8 @@ def test_worker_process_batch_binds_app_once_per_request_batch(monkeypatch: pyte
     def _capture_batch_raw(items: list[tuple[int, int, Any]]) -> None:
         submitted.extend((item[0], item[1], bytes(item[2])) for item in items)
 
-    monkeypatch.setattr(worker_mod, "RequestBatch", _SpyBatch)
-    monkeypatch.setattr(worker_mod, "submit_batch_raw", _capture_batch_raw)
+    monkeypatch.setattr(worker_mod.runner, "RequestBatch", _SpyBatch)
+    monkeypatch.setattr(worker_mod.runner, "submit_batch_raw", _capture_batch_raw)
 
     app = _NativeApp()
     worker = Worker(app)

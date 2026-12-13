@@ -1,7 +1,5 @@
 """Sync and async cache store integration for Starlette and FastAPI applications."""
 
-from __future__ import annotations
-
 import math
 import time
 from collections import OrderedDict
@@ -255,13 +253,13 @@ class CacheStore:
             if cursor == 0:
                 break
 
-    async def get_many(self, keys: Sequence[str]) -> dict[str, bytes | None]:
+    async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes | None]:
         """Retrieve multiple keys in a single batch dictionary."""
         return {k: await self.get(k) for k in keys}
 
     async def set_many(
         self,
-        mapping: Mapping[str, str | bytes],
+        mapping: "Mapping[str, str | bytes]",
         expires_in: int | timedelta | None = None,
     ) -> None:
         """Store multiple key-value pairs with an optional shared expiration."""

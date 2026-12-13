@@ -1,12 +1,10 @@
 """Asynchronous SQLite WAL driver backed by `vertebra._sqlite`."""
 
-from __future__ import annotations
-
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
-from vertebra._vertebra import NotFoundError
+from vertebra._vertebra import NotFoundError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.sqlite._base import _raise_closed, _SQLiteDriverBase
 from vertebra.db.adapters.sqlite._sync import SyncSQLiteDriver
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
@@ -32,7 +30,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
 
     __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml")
 
-    _client: AsyncSQLiteClient | None
+    _client: "AsyncSQLiteClient | None"
     _fetch_dicts: Callable[..., Awaitable[list[dict[str, Any]]]]
     _fetch_rows: Callable[..., Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]]
     _fetch_value: Callable[..., Awaitable[Any]]
@@ -45,7 +43,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
             self._closed = False
         return self
 
-    def cursor(self, *, lazy_begin: bool = False) -> AsyncSQLiteCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "AsyncSQLiteCursor":
         """Return a new native async cursor on this driver's client."""
         return self._require_client().cursor(lazy_begin=lazy_begin)
 
@@ -143,19 +141,70 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute a query and return `(tuple_rows, column_names)`."""
-        return await self._fetch_rows(sql, parameters)
+        if json_decode_mode == "decode":
+            return await self._fetch_rows(sql, parameters)
+        return await self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode)
 
     async def execute_tuples(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         **kwargs: Any,
     ) -> list[tuple[Any, ...]]:
         """Execute a query and return unboxed tuple rows."""
-        return (await self._fetch_rows(sql, parameters))[0]
+        if json_decode_mode == "decode":
+            return (await self._fetch_rows(sql, parameters))[0]
+        return (await self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode))[0]
+
+    async def fetch_json_bytes(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse:
+        """Return rows as a JSON array of objects."""
+        return await self._require_client().fetch_json_bytes(sql, parameters, status=status)
+
+    async def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawMsgPackResponse:
+        """Return rows as a MessagePack array of maps."""
+        return await self._require_client().fetch_msgpack_bytes(sql, parameters, status=status)
+
+    async def fetch_raw_json_value(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse | None:
+        """Return one validated JSON value, or None when the query returns no rows."""
+        return await self._require_client().fetch_raw_json_value(sql, parameters, status=status)
+
+    async def fetch_structs[T](
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+    ) -> list[T]:
+        """Construct schema instances directly from SQLite rows."""
+        return await self._require_client().fetch_structs(
+            sql, parameters, schema_type, json_decode_mode=json_decode_mode
+        )
 
     async def execute_dml(
         self,
@@ -312,7 +361,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         """Return a synchronous driver sharing the underlying worker pool."""
         return SyncSQLiteDriver(self.config, _client=self._require_client().to_sync())
 
-    def _bind_client(self, client: AsyncSQLiteClient | None) -> None:
+    def _bind_client(self, client: "AsyncSQLiteClient | None") -> None:
         """Set the client and bind its single-call methods, or the closed-driver error when there is none."""
         self._client = client
         if client is None:
@@ -323,7 +372,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         self._fetch_value = client.fetch_value
         self._run_dml = client.execute_dml
 
-    def _create_client(self) -> AsyncSQLiteClient:
+    def _create_client(self) -> "AsyncSQLiteClient":
         """Create a new native AsyncSQLiteClient handle."""
         native_mod = self._load_native_module()
         return cast("AsyncSQLiteClient", native_mod.AsyncSQLiteClient(**self._client_kwargs()))

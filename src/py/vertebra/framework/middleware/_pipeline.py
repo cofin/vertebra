@@ -1,7 +1,5 @@
 """Outer-to-inner middleware chain compiler with zero overhead when empty."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -32,19 +30,19 @@ def _wrap_middleware(middleware: MiddlewareCallable, call_next: NextHandler) -> 
     if is_coroutine_callable(middleware):
 
         async def _invoke_async(
-            request: Request,
+            request: "Request",
             _mw: Any = middleware,
             _next: NextHandler = call_next,
-        ) -> Response:
+        ) -> "Response":
             return cast("Response", await _mw(request, _next))
 
         return _invoke_async
 
     async def _invoke_sync_or_async(
-        request: Request,
+        request: "Request",
         _mw: Any = middleware,
         _next: NextHandler = call_next,
-    ) -> Response:
+    ) -> "Response":
         result = _mw(request, _next)
         if inspect.isawaitable(result):
             return cast("Response", await result)

@@ -56,7 +56,7 @@ from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.services import AgentServices
 from vertebra.cli import cli
 from vertebra.cli.ai import ai, mcp
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -845,7 +845,7 @@ async def test_bridge_decodes_each_input_line_once(monkeypatch: pytest.MonkeyPat
             return BridgeResponse(status=200, headers={}, body=b'{"jsonrpc":"2.0","id":0,"result":{}}')
 
     monkeypatch.setattr("vertebra.agent.mcp.stdio_bridge.decode_json", bridge_decode)
-    monkeypatch.setattr("vertebra.agent.mcp.client.decode_json", header_decode)
+    monkeypatch.setattr("vertebra.agent.mcp.client.models.decode_json", header_decode)
     frames = await _drive_bridge(lines, transport=Recorder())
 
     assert len(frames) == len(lines)

@@ -1,7 +1,5 @@
 """Bridges between Vertebra agents, external ACP agents, Vertebra tools, and A2A 1.0 services."""
 
-from __future__ import annotations
-
 import logging
 from collections import OrderedDict
 from typing import Literal

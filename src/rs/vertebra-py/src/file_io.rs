@@ -1,21 +1,6 @@
-//! File I/O helpers for streaming file chunks and range responses.
+//! File range reads shared by HTTP response adapters.
 
 use std::io::{Read, Seek, SeekFrom};
-
-use pyo3::exceptions::{PyIOError, PyValueError};
-use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList};
-
-pub enum FileRangeError {
-    InvalidRange(&'static str),
-    Io(std::io::Error),
-}
-
-impl From<std::io::Error> for FileRangeError {
-    fn from(err: std::io::Error) -> Self {
-        Self::Io(err)
-    }
-}
 
 pub fn read_file_range_sync(
     path: &str,
@@ -35,55 +20,22 @@ pub fn read_file_range_sync(
     Ok(bytes::Bytes::from(buf))
 }
 
-/// PyO3 helper that reads a file or byte range in `chunk_size` chunks while releasing the GIL.
-#[pyfunction]
-#[pyo3(name = "stream_file_chunks", signature = (path, start=None, end=None, chunk_size=65536))]
-pub fn stream_file_chunks<'py>(
-    py: Python<'py>,
-    path: &str,
-    start: Option<u64>,
-    end: Option<u64>,
-    chunk_size: usize,
-) -> PyResult<Bound<'py, PyList>> {
-    if let (Some(s), Some(e)) = (start, end)
-        && s >= e
-    {
-        return Err(PyValueError::new_err(
-            "Invalid file range: start must be less than end",
-        ));
-    }
-    if chunk_size == 0 {
-        return Err(PyValueError::new_err("chunk_size must be > 0"));
-    }
-    let path_owned = path.to_string();
-    let chunks = py
-        .detach(|| -> std::io::Result<Vec<Vec<u8>>> {
-            let mut file = std::fs::File::open(&path_owned)?;
-            let total_len = file.metadata()?.len();
-            let s = start.unwrap_or(0);
-            let e = end.unwrap_or(total_len).min(total_len);
-            if s > 0 {
-                file.seek(SeekFrom::Start(s))?;
-            }
-            let mut remaining = e.saturating_sub(s) as usize;
-            let mut out = Vec::new();
-            let mut buf = vec![0u8; chunk_size];
-            while remaining > 0 {
-                let to_read = remaining.min(chunk_size);
-                let n = file.read(&mut buf[..to_read])?;
-                if n == 0 {
-                    break;
-                }
-                out.push(buf[..n].to_vec());
-                remaining -= n;
-            }
-            Ok(out)
-        })
-        .map_err(|e| PyIOError::new_err(format!("failed to stream file {path}: {e}")))?;
+#[cfg(test)]
+mod tests {
+    use super::read_file_range_sync;
 
-    let py_chunks: Vec<Bound<'py, PyAny>> = chunks
-        .into_iter()
-        .map(|c| PyBytes::new(py, &c).into_any())
-        .collect();
-    PyList::new(py, &py_chunks)
+    #[test]
+    fn file_reads_respect_exclusive_end_and_clamp_to_eof() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let data = include_bytes!("../Cargo.toml");
+        assert_eq!(read_file_range_sync(path, None, None).unwrap(), &data[..]);
+        assert_eq!(
+            read_file_range_sync(path, Some(3), Some(7)).unwrap(),
+            &data[3..7]
+        );
+        assert_eq!(
+            read_file_range_sync(path, Some(12), Some(u64::MAX)).unwrap(),
+            &data[12..]
+        );
+    }
 }

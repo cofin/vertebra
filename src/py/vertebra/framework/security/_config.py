@@ -1,7 +1,5 @@
 """Security configuration structs and request-path audience resolvers."""
 
-from __future__ import annotations
-
 import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -107,7 +105,7 @@ class CsrfConfig(msgspec.Struct, frozen=True, kw_only=True):
         )
 
 
-class RateLimitConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class RateLimitConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Rate limit configuration supporting process-local Rust token buckets and shared async stores.
 
     When ``store`` is ``None``, requests are checked synchronously against a process-local
@@ -130,8 +128,8 @@ class RateLimitConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     trusted_proxy_hops: int = 1
     max_keys: int = 65536
     exclude_paths: tuple[str, ...] = ()
-    store: RateLimitStore | None = None
-    key_extractor: Callable[[Request], str | None] | None = None
+    store: "RateLimitStore | None" = None
+    key_extractor: "Callable[[Request], str | None] | None" = None
     fail_closed: bool = True
     limit: int | None = None
 
@@ -303,11 +301,11 @@ class SecurityConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Optional sync or async callable enriching a verified ``Principal`` with a domain user."""
     authorization_resolver: Any = None
     """Optional sync or async callable resolving a request ``AuthorizationSnapshot``."""
-    revocation_store: AccessTokenRevocationStore | None = None
+    revocation_store: "AccessTokenRevocationStore | None" = None
     """Optional async access-token JTI revocation store wired into JWT/JWKS verification and DI."""
-    epoch_store: SecurityEpochStore | None = None
+    epoch_store: "SecurityEpochStore | None" = None
     """Optional async security-epoch store enforcing per-subject ``se`` claims on built-in JWT authentication."""
-    token_cookies: TokenCookieConfig | None = None
+    token_cookies: "TokenCookieConfig | None" = None
     """Optional RFC 6265bis HttpOnly cookie configuration for access and refresh JWTs."""
 
     def __post_init__(self) -> None:

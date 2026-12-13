@@ -1,7 +1,5 @@
 """Redis 7.2+/8.0+ configuration, cluster redirect directives, and Pub/Sub messages."""
 
-from __future__ import annotations
-
 from typing import ClassVar
 
 from vertebra.db.adapters.redis.core import ClusterRedirect, PubSubMessage
@@ -15,7 +13,7 @@ __all__ = (
 )
 
 
-class RedisConfig(BaseRESPConfig, frozen=True, gc=False, kw_only=True):
+class RedisConfig(BaseRESPConfig, frozen=True, kw_only=True):
     """Configuration for Redis 7.2+ / 8.0+ standalone, Sentinel, and Cluster connections."""
 
     dialect: ClassVar[str] = "redis"

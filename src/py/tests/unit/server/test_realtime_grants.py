@@ -1,7 +1,5 @@
 """Unit tests for ticket grant insertion from Python into the ingress grant store."""
 
-from __future__ import annotations
-
 import os
 import subprocess
 import sys

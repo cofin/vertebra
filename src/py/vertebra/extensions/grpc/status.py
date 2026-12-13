@@ -1,7 +1,5 @@
 """gRPC status codes, exceptions, invocation context, and method metadata."""
 
-from __future__ import annotations
-
 import enum
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -62,14 +60,14 @@ class GrpcError(Exception):
         self.status_details = status_details
 
 
-class GrpcContext(msgspec.Struct, frozen=True, gc=False):
+class GrpcContext(msgspec.Struct, frozen=True):
     """Invocation context carrying peer address, request metadata, optional deadline, and verified identity."""
 
     peer: str = ""
     metadata: dict[str, str] = msgspec.field(default_factory=dict)
     timeout_seconds: float | None = None
-    agent_context: AgentContext | None = None
-    principal: AuthenticatedPrincipal | None = None
+    agent_context: "AgentContext | None" = None
+    principal: "AuthenticatedPrincipal | None" = None
 
 
 class GrpcMethodKind(enum.Enum):
@@ -81,7 +79,7 @@ class GrpcMethodKind(enum.Enum):
     BIDI_STREAMING = "bidi_streaming"
 
 
-class GrpcMethodSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class GrpcMethodSpec(msgspec.Struct, frozen=True, kw_only=True):
     """Introspected metadata for a decorated @grpc_method handler."""
 
     service: str
@@ -91,7 +89,7 @@ class GrpcMethodSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     kind: GrpcMethodKind
     input_type: type[Any]
     output_type: type[Any]
-    handler: Callable[..., Any]
+    handler: "Callable[..., Any]"
     accepts_context: bool = False
 
 

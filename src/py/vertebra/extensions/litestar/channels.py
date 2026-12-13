@@ -1,7 +1,5 @@
 """Vertebra pub/sub backend adapter for Litestar channels plugin."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
@@ -29,14 +27,14 @@ __all__ = (
 
 
 def create_channels_plugin(
-    backend: str | ChannelsBackend | ChannelBus | None = "memory",
+    backend: "str | ChannelsBackend | ChannelBus | None" = "memory",
     *,
-    channels: Iterable[str] | None = None,
+    channels: "Iterable[str] | None" = None,
     arbitrary_channels_allowed: bool = True,
     history: int = 0,
-    notification_source: AsyncNotificationSource | None = None,
-    sync_notification_source: SyncNotificationSource | None = None,
-    change_source: AsyncChangeSource | None = None,
+    notification_source: "AsyncNotificationSource | None" = None,
+    sync_notification_source: "SyncNotificationSource | None" = None,
+    change_source: "AsyncChangeSource | None" = None,
     change_feed: Any = None,
     node_id: str | None = None,
     url: str | None = None,
@@ -101,7 +99,7 @@ class _ChannelsBackendImpl(ChannelBus):
 
     __slots__ = ()
 
-    async def unsubscribe(self, channels: Iterable[str]) -> None:
+    async def unsubscribe(self, channels: "Iterable[str]") -> None:
         """Remove subscription topic slots with shielded cancellation cleanup."""
         with anyio.CancelScope(shield=True):
             await super().unsubscribe(channels)
@@ -111,7 +109,7 @@ class _ChannelsBackendImpl(ChannelBus):
         with anyio.CancelScope(shield=True):
             await super().on_shutdown()
 
-    async def stream_events(self) -> AsyncGenerator[tuple[str, bytes], None]:
+    async def stream_events(self) -> "AsyncGenerator[tuple[str, bytes], None]":
         """Yield (channel, data) events with shielded cleanup on SSE disconnect."""
         queue = self._register_stream_queue()
         try:

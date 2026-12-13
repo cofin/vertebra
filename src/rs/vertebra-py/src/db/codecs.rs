@@ -7,8 +7,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use vertebra_db::dialer::{
-    AuthType, decode_alloydb_metadata_response as rs_decode_alloydb_metadata_response,
-    encode_alloydb_metadata_exchange as rs_encode_alloydb_metadata_exchange,
+    AuthType, encode_alloydb_metadata_exchange as rs_encode_alloydb_metadata_exchange,
 };
 use vertebra_db::duckdb::DuckdbConfig;
 use vertebra_db::mssql::rewrite_mssql_placeholders as rs_rewrite_mssql_placeholders;
@@ -32,7 +31,6 @@ use vertebra_db::postgres::{
     decode_pgvector_f16 as rs_decode_pgvector_f16, decode_pgvector_f32 as rs_decode_pgvector_f32,
     encode_pgcopy_binary_rows, encode_pgvector_bit as rs_encode_pgvector_bit,
     encode_pgvector_f16 as rs_encode_pgvector_f16, encode_pgvector_f32 as rs_encode_pgvector_f32,
-    strip_pg_jsonb_header as rs_strip_pg_jsonb_header,
 };
 
 use crate::vector::VectorView;
@@ -54,22 +52,6 @@ pub fn encode_alloydb_metadata_exchange<'py>(
     let bytes = rs_encode_alloydb_metadata_exchange(user_agent, oauth2_token, auth);
     PyBytes::new_with(py, bytes.len(), |buf| {
         buf.copy_from_slice(&bytes);
-        Ok(())
-    })
-}
-
-/// Decode a 4-byte length-prefixed AlloyDB `MetadataExchangeResponse` protobuf wire frame.
-#[pyfunction]
-pub fn decode_alloydb_metadata_response(data: &[u8]) -> PyResult<(u32, String)> {
-    rs_decode_alloydb_metadata_response(data).map_err(PyValueError::new_err)
-}
-
-/// Strip the 1-byte PostgreSQL binary `JSONB` version header (`0x01`).
-#[pyfunction]
-pub fn strip_pg_jsonb_header<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
-    let stripped = rs_strip_pg_jsonb_header(data).map_err(PyValueError::new_err)?;
-    PyBytes::new_with(py, stripped.len(), |buf| {
-        buf.copy_from_slice(stripped);
         Ok(())
     })
 }
@@ -344,9 +326,9 @@ pub fn rewrite_mssql_placeholders(py: Python<'_>, sql: &str) -> (String, usize) 
     path=":memory:",
     memory_limit_mb=2048,
     threads=4,
-    parquet_metadata_cache=true,
-    httpfs_connection_caching=true,
-    enable_http_metadata_cache=true
+    parquet_metadata_cache=false,
+    httpfs_connection_caching=false,
+    enable_http_metadata_cache=false
 ))]
 pub fn duckdb_bootstrap_statements(
     path: &str,

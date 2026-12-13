@@ -1,7 +1,5 @@
 """Unit tests for OpenAPIPlugin, AsyncAPIPlugin, and DI-aware OpenAPISpecBuilder.add_route."""
 
-from __future__ import annotations
-
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -15,10 +13,11 @@ from vertebra import (
     Vertebra,
 )
 from vertebra._vertebra import Response
-from vertebra.framework._app import _make_handler_id
+from vertebra.framework import openapi as openapi_module
 from vertebra.framework._plugins import FieldDefinition
 from vertebra.framework._router import Controller, Route, Router, get, post, websocket
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.asyncapi import (
     AsyncAPIConfig,
     AsyncAPIPlugin,
@@ -41,6 +40,7 @@ from vertebra.framework.openapi import (
 )
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 from vertebra.framework.ssr import SSRFrame
+from vertebra.utils.serializers import schema_components
 
 
 class RequestContext(msgspec.Struct):
@@ -803,3 +803,103 @@ def test_openapi_omits_websocket_routes() -> None:
 
     assert "/ping" in spec["paths"]
     assert "/rooms" not in spec["paths"]
+
+
+class _NestedAddress(msgspec.Struct, frozen=True, gc=False):
+    """Nested struct shared across batched OpenAPI routes."""
+
+    city: str
+    postal_code: str
+
+
+class _OrderCreate(msgspec.Struct, frozen=True, gc=False):
+    """Request payload embedding a nested address struct."""
+
+    item: ItemPayload
+    shipping: _NestedAddress
+
+
+class _OrderSummary(msgspec.Struct, frozen=True, gc=False):
+    """Response payload embedding nested structs."""
+
+    order_id: int
+    item: ItemResponse
+    shipping: _NestedAddress
+
+
+def test_openapi_from_app_batches_schema_components_with_custom_plugin_priority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenAPISpecBuilder.from_app batches non-plugin schemas in one call while honoring OpenAPISchemaPlugin."""
+
+    @get("/plugin-opaque")
+    def get_opaque() -> CustomOpaqueId:
+        return CustomOpaqueId()
+
+    @post("/plugin-opaque")
+    def create_opaque(payload: CustomOpaqueId) -> _OrderSummary:
+        _ = payload
+        return _OrderSummary(
+            order_id=1,
+            item=ItemResponse(id=1, name="a"),
+            shipping=_NestedAddress(city="NYC", postal_code="10001"),
+        )
+
+    @post("/orders")
+    def create_order(payload: _OrderCreate) -> _OrderSummary:
+        return _OrderSummary(
+            order_id=1,
+            item=ItemResponse(id=1, name=payload.item.name),
+            shipping=payload.shipping,
+        )
+
+    @get("/orders/{order_id:int}")
+    def get_order(order_id: int) -> _OrderSummary:
+        return _OrderSummary(
+            order_id=order_id,
+            item=ItemResponse(id=order_id, name="a"),
+            shipping=_NestedAddress(city="NYC", postal_code="10001"),
+        )
+
+    cfg = OpenAPIConfig(title="Plugin Batch API")
+    app = Vertebra(
+        route_handlers=[get_opaque, create_opaque, create_order, get_order],
+        plugins=[CustomSchemaPlugin()],
+        openapi_config=cfg,
+    )
+
+    recorded_batches: list[tuple[Any, ...]] = []
+
+    def spy_schema_components(
+        types: Any,
+        *,
+        schema_hook: Any = None,
+        ref_template: str = "#/$defs/{name}",
+    ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
+        batch = tuple(types)
+        recorded_batches.append(batch)
+        return schema_components(batch, schema_hook=schema_hook, ref_template=ref_template)
+
+    monkeypatch.setattr(openapi_module, "schema_components", spy_schema_components)
+
+    from_app_spec = OpenAPISpecBuilder.from_app(app, config=cfg).build()
+    plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
+
+    assert len(recorded_batches) == 1
+    assert CustomOpaqueId not in recorded_batches[0]
+    assert _OrderCreate in recorded_batches[0]
+    assert _OrderSummary in recorded_batches[0]
+    assert from_app_spec == plugin_spec
+
+    expected_custom = {"type": "string", "format": "custom-opaque-id", "x-custom": True}
+    assert (
+        from_app_spec["paths"]["/plugin-opaque"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        == expected_custom
+    )
+    assert (
+        from_app_spec["paths"]["/plugin-opaque"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        == expected_custom
+    )
+    assert "_NestedAddress" in from_app_spec["components"]["schemas"]
+    assert "_OrderCreate" in from_app_spec["components"]["schemas"]
+    assert "_OrderSummary" in from_app_spec["components"]["schemas"]

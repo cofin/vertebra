@@ -1,5 +1,17 @@
 # Bundle Activity Log
 
+## 2026-12-13
+
+- **archive**: `clean-break-overhaul` — Vertebra Clean-Break Overhaul (`ac9f8e66..3b64cbd4`). Eight chapters cover 257 completed tasks and 13 duplicate worksheets consolidated into sibling tasks. [ADRs 008–011](knowledge/decisions/index.md) record response framing, routing, direct query responses and request-scoped transactions. [Testing](knowledge/testing/index.md) covers free-threaded builds and release comparisons. The compiled SQLSpec fixes pass the Python suite with zero warnings.
+- 2026-12-13 `plan`: Planned and approved `external-benchmarks-suite` at revision 3 (4 chapters, 13 tasks, public `docs/` omitted); stamped `status: stable` and `plan_commit: 78303f46` across root spec, chapters, and task worksheets. Implementation deferred.
+
+## 2026-12-12
+
+- 2026-12-12 `setup`: Aligned the bundle. `workflow.md` comments now sit above their commands and the Fast Chapter Gate no longer names release-gate targets; `mounted-vertebra-apps.md` is indexed; ch02 planner notes carry the required sections; four knowledge chapters now cite the native PyO3 `Router` in place of the deleted `_route_matcher.py`.
+- 2026-12-12 `sync`: Closed 0 task(s), recorded 31 commit(s), freed 0 claim(s), updated 2 file(s).
+- 2026-12-12 `sync`: Closed 0 task(s), recorded 39 commit(s), freed 0 claim(s), updated 2 file(s).
+- 2026-12-12 `archive`: perf-headroom (Non-Breaking Performance and Cleanup Headroom) — superseded by clean-break-overhaul; research preserved under specs/clean-break-overhaul/research/ and removed from specs/
+
 ## 2026-12-11
 
 - 2026-12-11 `plan`: Planned 10 specs at revision 2, all `planned` and awaiting approval. The 0.12.0 release already shipped GitHub issues #305–#315, so nine specs close only the verified gaps; `aistudio-acp-relay` fixes the AI Studio web export's missing ACP WebSocket relay. Specs: `aistudio-acp-relay`, `passkey-signup`, `refresh-token-rotation`, `sqlspec-native-plugin`, `static-files-plugin`, `live-state-viewer-projection`, `webmcp-server-confirmation`, `wasm-exports-policy-parity`, `spa-build-config` (3 chapters), and `testclient-mounts-websockets`. Each passed independent review, with a second round on every spec that had a Critical or Important finding.

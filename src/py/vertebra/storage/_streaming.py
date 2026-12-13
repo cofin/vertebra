@@ -1,7 +1,5 @@
 """Zero-copy chunked HTTP response descriptor backed by ObjectStore."""
 
-from __future__ import annotations
-
 import re
 from typing import TYPE_CHECKING, Final
 
@@ -80,7 +78,7 @@ def parse_byte_range(range_header: str | None, total_size: int) -> ByteRange | N
     return ByteRange(start, end, total_size)
 
 
-class StreamingStorageResponse(msgspec.Struct, frozen=True, gc=False):
+class StreamingStorageResponse(msgspec.Struct, frozen=True):
     """Zero-copy chunked HTTP response descriptor backed by ObjectStore."""
 
     store: SyncObjectStore | AsyncObjectStore | None = None
@@ -112,6 +110,30 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True, gc=False):
     data: bytes | None = None
     """Optional pre-loaded object bytes when streaming without a backing store."""
 
+    @property
+    def effective_status(self) -> int:
+        """Resolve the status available before any store I/O."""
+        if (
+            self.data is None
+            and self.store is not None
+            and self.key
+            and self.total_size
+            and (self.range_start is not None or self.range_end is not None)
+        ):
+            try:
+                self._select_range(self.total_size)
+            except RangeNotSatisfiableError:
+                return 416
+            return self._response_status(has_range=True)
+        return self._response_status(has_range=self.content_range is not None)
+
+    def _response_status(self, *, has_range: bool) -> int:
+        if self.status_code != 200:
+            return self.status_code
+        if self.signed_url is not None and self.data is None and not self.key:
+            return 307
+        return 206 if has_range else 200
+
     @classmethod
     async def from_async_store(
         cls,
@@ -120,9 +142,9 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True, gc=False):
         *,
         range_header: str | None = None,
         content_type: str | None = None,
-        headers: Mapping[str, str] | None = None,
+        headers: "Mapping[str, str] | None" = None,
         chunk_size: int = 65536,
-    ) -> StreamingStorageResponse:
+    ) -> "StreamingStorageResponse":
         """Resolve response metadata with one asynchronous object HEAD."""
         if chunk_size < 1:
             raise ValueError("chunk_size must be >= 1")
@@ -137,15 +159,15 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True, gc=False):
         *,
         range_header: str | None = None,
         content_type: str | None = None,
-        headers: Mapping[str, str] | None = None,
+        headers: "Mapping[str, str] | None" = None,
         chunk_size: int = 65536,
-    ) -> StreamingStorageResponse:
+    ) -> "StreamingStorageResponse":
         """Resolve response metadata with one synchronous object HEAD."""
         if chunk_size < 1:
             raise ValueError("chunk_size must be >= 1")
         return cls._from_meta(store, key, store.head(key), range_header, content_type, headers, chunk_size)
 
-    def iter_chunks(self, chunk_size: int | None = None) -> Iterator[memoryview]:
+    def iter_chunks(self, chunk_size: int | None = None) -> "Iterator[memoryview]":
         """Yield memoryview chunks of at most `chunk_size` bytes.
 
         Full responses stream through `SyncObjectStore.get_stream`; byte-range responses read
@@ -189,7 +211,7 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True, gc=False):
         for buffer in self.store.get_stream(self.key, chunk_size=step):
             yield from self._slice_view(memoryview(buffer), step)
 
-    async def aiter_chunks(self) -> AsyncIterator[StorageBuffer | bytes | memoryview]:
+    async def aiter_chunks(self) -> "AsyncIterator[StorageBuffer | bytes | memoryview]":
         """Yield native async chunks or bounded async range reads.
 
         Byte-range responses await `AsyncObjectStore.get_range` windows of
@@ -305,11 +327,8 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True, gc=False):
         if not any(k == b"content-length" for k, _ in encoded_headers):
             encoded_headers.append((b"content-length", str(len(payload)).encode("ascii")))
 
-        if resolved_status == 200:
-            if self.signed_url is not None and self.data is None and not self.key:
-                resolved_status = 307
-            elif resolved_range is not None:
-                resolved_status = 206
+        if resolved_status != 416:
+            resolved_status = self._response_status(has_range=resolved_range is not None)
         return resolved_status, encoded_headers, payload
 
     @classmethod
@@ -320,9 +339,9 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True, gc=False):
         meta: ObjectMeta,
         range_header: str | None,
         content_type: str | None,
-        headers: Mapping[str, str] | None,
+        headers: "Mapping[str, str] | None",
         chunk_size: int,
-    ) -> StreamingStorageResponse:
+    ) -> "StreamingStorageResponse":
         """Build authoritative range headers from object metadata."""
         status = 200
         selected = None
@@ -370,7 +389,7 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True, gc=False):
         return value if quoted else f'"{value}"'
 
     @staticmethod
-    def _slice_view(view: memoryview, step: int) -> Iterator[memoryview]:
+    def _slice_view(view: memoryview, step: int) -> "Iterator[memoryview]":
         """Yield zero-copy slices of at most `step` bytes over `view`."""
         for offset in range(0, len(view), step):
             yield view[offset : offset + step]

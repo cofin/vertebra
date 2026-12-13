@@ -1,7 +1,5 @@
 """Dual sync and async CacheBackend and Flask-Caching BaseCache adapter for Flask applications."""
 
-from __future__ import annotations
-
 import asyncio
 import concurrent.futures
 import functools
@@ -182,7 +180,7 @@ class CacheBackend:
             return [await self.aget(k) for k in keys]
         return self.get_many(*keys)
 
-    def set_many(self, mapping: Mapping[str, Any], timeout: int | None = None) -> bool:
+    def set_many(self, mapping: "Mapping[str, Any]", timeout: int | None = None) -> bool:
         """Synchronously store multiple key-value pairs using batch calls when supported."""
         if not mapping:
             return True
@@ -207,7 +205,7 @@ class CacheBackend:
                 self._store[fk] = (raw, expires_at)
         return True
 
-    async def aset_many(self, mapping: Mapping[str, Any], timeout: int | None = None) -> bool:
+    async def aset_many(self, mapping: "Mapping[str, Any]", timeout: int | None = None) -> bool:
         """Asynchronously store multiple key-value pairs using batch calls when supported."""
         if not mapping:
             return True
@@ -232,7 +230,7 @@ class CacheBackend:
                 self._store[fk] = (raw, expires_at)
         return True
 
-    def delete_many(self, *keys: Iterable[str] | str) -> bool:
+    def delete_many(self, *keys: "Iterable[str] | str") -> bool:
         """Synchronously delete multiple keys using batch calls when supported."""
         flat = _flatten_keys(keys)
         if not flat:
@@ -255,7 +253,7 @@ class CacheBackend:
                 self._store.pop(fk, None)
         return True
 
-    async def adelete_many(self, *keys: Iterable[str] | str) -> bool:
+    async def adelete_many(self, *keys: "Iterable[str] | str") -> bool:
         """Asynchronously delete multiple keys using batch calls when supported."""
         flat = _flatten_keys(keys)
         if not flat:
@@ -301,10 +299,10 @@ class CacheBackend:
         *,
         timeout: int | None = None,
         key_prefix: str = "view:",
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    ) -> "Callable[[Callable[..., Any]], Callable[..., Any]]":
         """Decorator caching synchronous or asynchronous function return values."""
 
-        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def _decorator(fn: "Callable[..., Any]") -> "Callable[..., Any]":
             if inspect.iscoroutinefunction(fn):
 
                 @functools.wraps(fn)
@@ -343,7 +341,7 @@ class CacheBackend:
         return time.monotonic() + effective
 
     @staticmethod
-    def _call_remote_sync(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    def _call_remote_sync(fn: "Callable[..., Any]", *args: Any, **kwargs: Any) -> Any:
         """Invoke a sync or async remote client method synchronously."""
         res = fn(*args, **kwargs)
         if not inspect.isawaitable(res):
@@ -360,7 +358,7 @@ class CacheBackend:
             return pool.submit(asyncio.run, _await_res()).result()
 
     @staticmethod
-    async def _call_remote_async(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    async def _call_remote_async(fn: "Callable[..., Any]", *args: Any, **kwargs: Any) -> Any:
         """Invoke a sync or async remote client method asynchronously."""
         res = fn(*args, **kwargs)
         if inspect.isawaitable(res):
@@ -478,7 +476,7 @@ class _FlaskCachingBackendImpl:
         config: dict[str, Any],
         args: list[Any],
         kwargs: dict[str, Any],
-    ) -> FlaskCachingBackend:
+    ) -> "FlaskCachingBackend":
         """Construct a ``FlaskCachingBackend`` from Flask-Caching configuration."""
         _ = app
         opts = dict(kwargs)
@@ -582,7 +580,7 @@ class _FlaskCachingBackendImpl:
         raw_map = await self._async_store.get_many(full_keys)
         return [_decode_cached_value(raw_map[fk], self._serializer) if fk in raw_map else None for fk in full_keys]
 
-    def set_many(self, mapping: Mapping[str, Any], timeout: int | timedelta | None = None) -> list[str]:
+    def set_many(self, mapping: "Mapping[str, Any]", timeout: int | timedelta | None = None) -> list[str]:
         """Synchronously store multiple key-value pairs in batch and return the keys set."""
         if not mapping:
             return []
@@ -595,7 +593,7 @@ class _FlaskCachingBackendImpl:
         self._store.set_many(encoded, ttl=ttl_sec)
         return keys_list
 
-    async def aset_many(self, mapping: Mapping[str, Any], timeout: int | timedelta | None = None) -> list[str]:
+    async def aset_many(self, mapping: "Mapping[str, Any]", timeout: int | timedelta | None = None) -> list[str]:
         """Asynchronously store multiple key-value pairs in batch and return the keys set."""
         if not mapping:
             return []
@@ -657,10 +655,10 @@ class _FlaskCachingBackendImpl:
         *,
         timeout: int | None = None,
         key_prefix: str = "view:",
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    ) -> "Callable[[Callable[..., Any]], Callable[..., Any]]":
         """Decorator caching synchronous or asynchronous function return values."""
 
-        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def _decorator(fn: "Callable[..., Any]") -> "Callable[..., Any]":
             if inspect.iscoroutinefunction(fn):
 
                 @functools.wraps(fn)
@@ -805,7 +803,7 @@ def _decode_simple_value(raw: Any, serializer: CacheSerializer) -> Any:
     return pickle.loads(payload)
 
 
-def _flatten_keys(keys: tuple[Iterable[str] | str, ...]) -> list[str]:
+def _flatten_keys(keys: "tuple[Iterable[str] | str, ...]") -> list[str]:
     flattened: list[str] = []
     for k in keys:
         if isinstance(k, str):

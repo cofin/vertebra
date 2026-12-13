@@ -1,7 +1,5 @@
 """CLI commands for queue inspection, control, DLQ replay, and purging (vtb queues)."""
 
-from __future__ import annotations
-
 import asyncio
 from typing import TYPE_CHECKING, Any
 
@@ -115,7 +113,7 @@ def queues_inspect(
 ) -> None:
     """Inspect a single task record, its result, and optional lifecycle events."""
 
-    async def _fetch(service: QueueService) -> tuple[Any, Any, list[Any]]:
+    async def _fetch(service: "QueueService") -> tuple[Any, Any, list[Any]]:
         rec = await service.get_task(task_id)
         res = await service.get_result(task_id)
         evts = await service.list_events(task_id) if include_events else []
@@ -276,7 +274,7 @@ def queues_purge(
 
 def _run_queue_action[T](
     app: Any,
-    action: Callable[[QueueService], Awaitable[T]],
+    action: "Callable[[QueueService], Awaitable[T]]",
 ) -> T:
     service = WorkerRunner.resolve_queue_service(app)
 

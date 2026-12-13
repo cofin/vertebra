@@ -9,8 +9,6 @@ Exposes both gRPC benchmark surfaces backed by the shared ``DataBackend``:
   benchmarking.
 """
 
-from __future__ import annotations
-
 from typing import Final
 
 import msgspec
@@ -23,7 +21,7 @@ from tools.benchmarks.apps._data_backend import (
     get_default_backend,
 )
 from vertebra.extensions.grpc import GrpcServiceRegistry, grpc_method
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.procedures import Procedure
 
 __all__ = (

@@ -24,7 +24,7 @@ from vertebra._vertebra import (
     Response,
 )
 from vertebra.framework.middleware import NextHandler
-from vertebra.server import _mount_pipeline, _responses
+from vertebra.server import _mount_pipeline, responses
 from vertebra.server._asgi._queues import DEFAULT_STREAM_HIGH_WATERMARK
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._exception_policy import ExceptionDispatchContext
@@ -85,7 +85,7 @@ class _Client:
 def client(monkeypatch: pytest.MonkeyPatch) -> _Client:
     """Capture what a spawned wrapped mount sends to the client."""
     recorder = _Client()
-    monkeypatch.setattr(_responses, "submit_stream_frame", recorder.stream)
+    monkeypatch.setattr(responses.streaming, "submit_stream_frame", recorder.stream)
     monkeypatch.setattr(_mount_pipeline, "submit_response", recorder.submit)
     return recorder
 
@@ -484,7 +484,7 @@ def _lingering_app(outcome: list[str], finished: asyncio.Event) -> AsgiApp:
 async def test_client_disconnect_stops_app(pool: EventLoopPool, monkeypatch: pytest.MonkeyPatch) -> None:
     """A client gone mid-stream ends the app with ``http.disconnect`` or cancellation."""
     recorder = _Client(reset_at_frame=1)
-    monkeypatch.setattr(_responses, "submit_stream_frame", recorder.stream)
+    monkeypatch.setattr(responses.streaming, "submit_stream_frame", recorder.stream)
     outcome: list[str] = []
     finished = asyncio.Event()
     wrapped = _wrap(_inner("runner", _lingering_app(outcome, finished), pool), pool, add_root_header)
@@ -889,7 +889,7 @@ async def test_wsgi_generator_blocks_at_bound_until_drained(pool: EventLoopPool,
 async def test_wsgi_early_close_calls_iterable_close_once(pool: EventLoopPool, monkeypatch: pytest.MonkeyPatch) -> None:
     """A client gone after the first chunk closes the iterable once, on the WSGI thread."""
     recorder = _Client(reset_at_frame=1)
-    monkeypatch.setattr(_responses, "submit_stream_frame", recorder.stream)
+    monkeypatch.setattr(responses.streaming, "submit_stream_frame", recorder.stream)
     gate = threading.Event()
     body = _Body(gate=gate)
 
@@ -911,7 +911,7 @@ async def test_wsgi_early_close_with_full_queue_stops_thread(
 ) -> None:
     """Closing the stream while the thread waits on a full queue unblocks it and stops it before another put."""
     recorder = _Client(reset_at_frame=1)
-    monkeypatch.setattr(_responses, "submit_stream_frame", recorder.stream)
+    monkeypatch.setattr(responses.streaming, "submit_stream_frame", recorder.stream)
     body = _Body(bound=_FULL)
     release = asyncio.Event()
 
@@ -1108,3 +1108,18 @@ async def test_wsgi_file_wrapper_returns_file_response(
     assert _header(response, "x-root") == "1"
     assert opened[0].closed
     assert opened[0].close_thread.startswith("vertebra-worker")
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_cancelled_asgi_app_notifies_mount_consumer(started: bool, pool: EventLoopPool, client: _Client) -> None:
+    """A child task cancelled before or after the response head must wake the waiting middleware."""
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        if started:
+            await send({"type": "http.response.start", "status": 200})
+        raise asyncio.CancelledError
+
+    wrapped = _wrap(_inner("runner", app, pool), pool, add_root_header)
+    await _spawn(wrapped, client)
+    assert [response.status for response in client.responses] == [500]
+    assert client.frames == []

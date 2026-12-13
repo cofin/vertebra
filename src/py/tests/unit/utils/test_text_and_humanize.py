@@ -1,7 +1,5 @@
 """Unit tests for Rust-accelerated vertebra.utils.text and vertebra.utils.humanize."""
 
-from __future__ import annotations
-
 import pytest
 
 from vertebra.utils.humanize import (

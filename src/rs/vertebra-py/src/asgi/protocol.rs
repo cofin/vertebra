@@ -320,10 +320,10 @@ pub struct AsgiProtocol {
 
 impl AsgiProtocol {
     /// Borrow method, path, and request id for error logging without allocating.
-    pub(crate) fn error_context(&self) -> (Option<&'static str>, Option<&str>, u64) {
+    pub(crate) fn error_context(&self) -> (Option<&str>, Option<&str>, u64) {
         match &self.body_source {
             AsgiBodySource::Snapshot { batch, index } => (
-                Some(batch.node(*index).method_name()),
+                Some(batch.method(*index)),
                 Some(batch.path(*index)),
                 self.request_id,
             ),
@@ -375,7 +375,7 @@ impl AsgiProtocol {
         FlushedProtocolResponse {
             request_id,
             status: st.status,
-            headers_raw: std::mem::take(&mut st.headers_raw),
+            headers_raw: Bytes::from(std::mem::take(&mut st.headers_raw)),
             body,
         }
     }
@@ -504,7 +504,7 @@ impl AsgiProtocol {
                     Some(FlushedProtocolResponse {
                         request_id: self.request_id,
                         status: 500,
-                        headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+                        headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
                         body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
                     })
                 } else {
@@ -563,7 +563,7 @@ impl AsgiProtocol {
                     Some(FlushedProtocolResponse {
                         request_id: self.request_id,
                         status: 413,
-                        headers_raw: ERROR_413_HEADERS_RAW.to_vec(),
+                        headers_raw: Bytes::from_static(ERROR_413_HEADERS_RAW),
                         body: PreparedRawBody::Owned(ERROR_413_BODY.to_vec()),
                     })
                 }
@@ -572,7 +572,7 @@ impl AsgiProtocol {
                 Some(FlushedProtocolResponse {
                     request_id: self.request_id,
                     status: 500,
-                    headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+                    headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
                     body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
                 })
             }
@@ -613,7 +613,7 @@ impl AsgiProtocol {
                 Some(FlushedProtocolResponse {
                     request_id: self.request_id,
                     status: 500,
-                    headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+                    headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
                     body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
                 })
             } else {
@@ -682,7 +682,7 @@ impl AsgiProtocol {
                     Some(FlushedProtocolResponse {
                         request_id: self.request_id,
                         status: 413,
-                        headers_raw: ERROR_413_HEADERS_RAW.to_vec(),
+                        headers_raw: Bytes::from_static(ERROR_413_HEADERS_RAW),
                         body: PreparedRawBody::Owned(ERROR_413_BODY.to_vec()),
                     })
                 }
@@ -691,7 +691,7 @@ impl AsgiProtocol {
                 Some(FlushedProtocolResponse {
                     request_id: self.request_id,
                     status: 500,
-                    headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+                    headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
                     body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
                 })
             }

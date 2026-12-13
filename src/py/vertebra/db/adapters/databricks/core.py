@@ -1,7 +1,5 @@
 """Native extension bridge, token provider wiring, and parameter JSON encoding for Databricks."""
 
-from __future__ import annotations
-
 import base64
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
@@ -33,7 +31,7 @@ class DatabricksCore:
     """Stateless native client bridge and parameter encoding helpers for Databricks SQL drivers."""
 
     @staticmethod
-    def load_native_module() -> ModuleType:
+    def load_native_module() -> "ModuleType":
         """Lazily import ``vertebra._databricks`` or raise ``MissingDependencyError``."""
         return cast(
             "ModuleType",
@@ -75,7 +73,7 @@ class DatabricksCore:
         )
 
     @classmethod
-    def create_sync_rust_client(cls, config: DatabricksConfig) -> SyncDatabricksClient:
+    def create_sync_rust_client(cls, config: DatabricksConfig) -> "SyncDatabricksClient":
         """Instantiate the native ``SyncDatabricksClient`` from ``config``."""
         native_mod = cast("_DatabricksModule", cls.load_native_module())
         host, http_path = config.effective_host_and_path()
@@ -111,7 +109,7 @@ class DatabricksCore:
         )
 
     @classmethod
-    def create_async_rust_client(cls, config: DatabricksConfig) -> AsyncDatabricksClient:
+    def create_async_rust_client(cls, config: DatabricksConfig) -> "AsyncDatabricksClient":
         """Instantiate the native ``AsyncDatabricksClient`` from ``config``."""
         native_mod = cast("_DatabricksModule", cls.load_native_module())
         host, http_path = config.effective_host_and_path()

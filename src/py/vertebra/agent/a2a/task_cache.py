@@ -1,7 +1,5 @@
 """Cache-backed A2A task store and task pagination cursor helpers."""
 
-from __future__ import annotations
-
 import base64
 from datetime import UTC, datetime
 

@@ -1,7 +1,5 @@
 """Unit tests for SyncSQLiteQueueStore, AsyncSQLiteQueueStore, and SQLiteQueueBackend."""
 
-from __future__ import annotations
-
 import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -91,7 +89,7 @@ def _make_envelope(
 async def test_sqlite_queue_store_schema_pragmas_and_protocols(
     mode: Literal["sync", "async"],
     use_file: bool,
-    tmp_path: Path,
+    tmp_path: "Path",
 ) -> None:
     """Verify protocol conformance, WAL and busy_timeout pragmas, idempotent schema creation, and table validation."""
     cfg = SQLiteConfig(path=str(tmp_path / f"queue_{mode}.db")) if use_file else SQLiteConfig(path=":memory:")
@@ -203,7 +201,7 @@ async def test_sqlite_queue_store_priority_scheduling_expiration_and_ack_result(
 
 
 @pytest.mark.anyio
-async def test_sqlite_queue_store_concurrent_async_workers_never_double_claim(tmp_path: Path) -> None:
+async def test_sqlite_queue_store_concurrent_async_workers_never_double_claim(tmp_path: "Path") -> None:
     """Concurrent async workers against a shared WAL file database claim every job exactly once."""
     db_path = tmp_path / "concurrent_async.db"
     cfg = SQLiteConfig(path=str(db_path), busy_timeout_ms=5000)
@@ -240,7 +238,7 @@ async def test_sqlite_queue_store_concurrent_async_workers_never_double_claim(tm
         await seed_store.aclose()
 
 
-def test_sqlite_queue_store_concurrent_sync_threads_never_double_claim(tmp_path: Path) -> None:
+def test_sqlite_queue_store_concurrent_sync_threads_never_double_claim(tmp_path: "Path") -> None:
     """Concurrent threads against a shared WAL file database claim every job exactly once."""
     db_path = tmp_path / "concurrent_sync.db"
     cfg = SQLiteConfig(path=str(db_path), busy_timeout_ms=5000)
@@ -495,7 +493,7 @@ async def test_sqlite_queue_store_leases_idempotency_introspection_purge_and_eve
 
 
 @pytest.mark.anyio
-async def test_sqlite_queue_backend_full_lifecycle_and_lazy_schema(tmp_path: Path) -> None:
+async def test_sqlite_queue_backend_full_lifecycle_and_lazy_schema(tmp_path: "Path") -> None:
     """Verify SQLiteQueueBackend QueueBackend contract, lazy schema init, introspection, DLQ, and events."""
     db_file = tmp_path / "backend.db"
     backend = SQLiteQueueBackend(dsn=f"sqlite:///{db_file}", auto_create_schema=True)
@@ -581,7 +579,7 @@ async def test_sqlite_queue_backend_full_lifecycle_and_lazy_schema(tmp_path: Pat
 
 
 @pytest.mark.anyio
-async def test_sqlite_queue_backend_memory_sync_and_ownership_close(tmp_path: Path) -> None:
+async def test_sqlite_queue_backend_memory_sync_and_ownership_close(tmp_path: "Path") -> None:
     """Verify enqueue_sync shares in-memory DB, from_settings works, and close leaves caller resources open."""
     mem_backend = SQLiteQueueBackend()
     try:

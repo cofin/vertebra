@@ -26,6 +26,7 @@ from vertebra import (
     post,
 )
 from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.cli.plugin_registry import _extract_offload_config_json
 from vertebra.framework.middleware import (
     CORSMiddleware,
@@ -33,7 +34,7 @@ from vertebra.framework.middleware import (
     build_builtin_middlewares,
 )
 from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
-from vertebra.server import _responses
+from vertebra.server import responses
 from vertebra.server._dispatch import (
     _compile_worker_middleware_pipeline,
     dispatch_batch,
@@ -835,27 +836,19 @@ async def test_worker_middleware_pipeline_and_dispatch_batch() -> None:
     assert missing_resp.status == 404
     assert missing_headers["x-worker-app"] == "yes"
 
-    submitted: list[Response] = []
-    done = threading.Event()
-
-    def _capture_submit(response: Response) -> None:
-        submitted.append(response)
-        if len(submitted) >= 2:
-            done.set()
-
     loop_pool = EventLoopPool(size=1, inline_single_loop=False)
     try:
         batch_plan = partition_batch([req, missing_req], compiled, ())
-        dispatch_batch(
-            batch_plan,
-            (),
-            loop_pool,
-            submit=_capture_submit,
-            exception_context=worker._exception_context,
-            contexts_premerged=True,
-            app_middleware=app_mws,
-        )
-        assert done.wait(timeout=2.0)
+        with NativeSink() as sink:
+            dispatch_batch(
+                batch_plan,
+                (),
+                loop_pool,
+                exception_context=worker._exception_context,
+                contexts_premerged=True,
+                app_middleware=app_mws,
+            )
+            submitted = sink.wait_for(2)
     finally:
         loop_pool.stop()
 
@@ -1051,7 +1044,7 @@ def test_worker_builtin_middleware_keeps_streamed_route_streaming(
         if flags & STREAM_FLAG_FINAL:
             finished.set()
 
-    monkeypatch.setattr(_responses, "submit_stream_frame", _capture_frame)
+    monkeypatch.setattr(responses.streaming, "submit_stream_frame", _capture_frame)
 
     @get("/stream")
     async def stream() -> tuple[int, list[tuple[str, str]], AsyncIterator[bytes]]:
@@ -1068,24 +1061,20 @@ def test_worker_builtin_middleware_keeps_streamed_route_streaming(
         headers=list(request_headers.items()),
         app=app,
     )
-    submitted: list[tuple[int, bytes]] = []
-
-    def _capture_submit(response: Response) -> None:
-        submitted.append((response.status, bytes(response.body)))
-        finished.set()
 
     loop_pool = EventLoopPool(size=1, inline_single_loop=False)
     try:
-        dispatch_batch(
-            partition_batch([request], compiled, ()),
-            (),
-            loop_pool,
-            submit=_capture_submit,
-            exception_context=worker._exception_context,
-            contexts_premerged=True,
-            app_middleware=_resolve_app_middlewares(app, rust_offload_active=False),
-        )
-        assert finished.wait(timeout=2.0)
+        with NativeSink() as sink:
+            dispatch_batch(
+                partition_batch([request], compiled, ()),
+                (),
+                loop_pool,
+                exception_context=worker._exception_context,
+                contexts_premerged=True,
+                app_middleware=_resolve_app_middlewares(app, rust_offload_active=False),
+            )
+            assert finished.wait(timeout=2.0)
+            submitted = sink.responses
     finally:
         loop_pool.stop()
 

@@ -1,7 +1,5 @@
 """BigQuery extension schema reconciler for Litestar, Events, and ADK stores."""
 
-from __future__ import annotations
-
 from typing import Any, cast
 
 from sqlspec.migrations.schema import DropStatement, SchemaTarget

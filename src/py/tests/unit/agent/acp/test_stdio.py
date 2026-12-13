@@ -1,7 +1,5 @@
 """Unit tests for ACP stdio server, vtb run --stdio protocol detection, and vtb ai bridge."""
 
-from __future__ import annotations
-
 import io
 import os
 import subprocess

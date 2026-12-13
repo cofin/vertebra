@@ -1,10 +1,9 @@
 """Unit tests for Vertebra SQLSpec adapter data dictionaries."""
 
-from __future__ import annotations
-
 import importlib
 from collections.abc import Mapping
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlspec.builder import QueryBuilder
@@ -67,6 +66,28 @@ from sqlspec.typing import StatementParameters
 from vertebra.typing import (
     ImproperConfigurationError,
 )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("adapter", ["oracle", "postgres"])
+async def test_catalog_index_columns_decode_text_and_buffers(adapter: str) -> None:
+    """Drivers may supply JSON-encoded columns, native arrays, or an unparsed catalog value."""
+    module = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter}.data_dictionary")
+    sync = getattr(module, f"{adapter.title()}SyncDataDictionary")()
+    asynchronous = getattr(module, f"{adapter.title()}AsyncDataDictionary")()
+    key = "COLUMNS" if adapter == "oracle" else "columns"
+    payload = b'["id","name"]'
+    rows = [
+        {key: value} for value in (payload.decode(), payload, bytearray(payload), memoryview(payload), ["price"], "bad")
+    ]
+    expected = [["id", "name"]] * 4 + [["price"], "bad"]
+    driver = Mock(spec=["select"])
+    driver.select.side_effect = [rows, []]
+    assert [row["columns"] for row in sync.get_indexes(driver, table="orders")] == expected
+    driver.select = AsyncMock(side_effect=[rows, []])
+    result = await asynchronous.get_indexes(driver, table="orders")
+    assert [row["columns"] for row in result] == expected
+    assert rows[0][key] == payload.decode()
 
 
 @pytest.mark.parametrize(
@@ -221,7 +242,7 @@ async def test_postgres_and_oracle_data_dictionary_version_cache_and_bindings() 
             self,
             statement: Statement | QueryBuilder,
             /,
-            *parameters: StatementParameters | StatementFilter,
+            *parameters: "StatementParameters | StatementFilter",
             schema_type: type[object] | None = None,
             statement_config: StatementConfig | None = None,
             **kwargs: object,
@@ -234,7 +255,7 @@ async def test_postgres_and_oracle_data_dictionary_version_cache_and_bindings() 
             self,
             statement: Statement | QueryBuilder,
             /,
-            *parameters: StatementParameters | StatementFilter,
+            *parameters: "StatementParameters | StatementFilter",
             value_type: type[object] | None = None,
             statement_config: StatementConfig | None = None,
             **kwargs: object,
@@ -250,7 +271,7 @@ async def test_postgres_and_oracle_data_dictionary_version_cache_and_bindings() 
             self,
             statement: Statement | QueryBuilder,
             /,
-            *parameters: StatementParameters | StatementFilter,
+            *parameters: "StatementParameters | StatementFilter",
             value_type: type[object] | None = None,
             statement_config: StatementConfig | None = None,
             **kwargs: object,
@@ -262,7 +283,7 @@ async def test_postgres_and_oracle_data_dictionary_version_cache_and_bindings() 
             self,
             statement: Statement | QueryBuilder,
             /,
-            *parameters: StatementParameters | StatementFilter,
+            *parameters: "StatementParameters | StatementFilter",
             statement_config: StatementConfig | None = None,
             **kwargs: object,
         ) -> list[dict[str, object]]:
@@ -280,7 +301,7 @@ async def test_postgres_and_oracle_data_dictionary_version_cache_and_bindings() 
             self,
             statement: Statement | QueryBuilder,
             /,
-            *parameters: StatementParameters | StatementFilter,
+            *parameters: "StatementParameters | StatementFilter",
             schema_type: type[object] | None = None,
             statement_config: StatementConfig | None = None,
             **kwargs: object,
@@ -293,7 +314,7 @@ async def test_postgres_and_oracle_data_dictionary_version_cache_and_bindings() 
             self,
             statement: Statement | QueryBuilder,
             /,
-            *parameters: StatementParameters | StatementFilter,
+            *parameters: "StatementParameters | StatementFilter",
             value_type: type[object] | None = None,
             statement_config: StatementConfig | None = None,
             **kwargs: object,
@@ -309,7 +330,7 @@ async def test_postgres_and_oracle_data_dictionary_version_cache_and_bindings() 
             self,
             statement: Statement | QueryBuilder,
             /,
-            *parameters: StatementParameters | StatementFilter,
+            *parameters: "StatementParameters | StatementFilter",
             value_type: type[object] | None = None,
             statement_config: StatementConfig | None = None,
             **kwargs: object,
@@ -321,7 +342,7 @@ async def test_postgres_and_oracle_data_dictionary_version_cache_and_bindings() 
             self,
             statement: Statement | QueryBuilder,
             /,
-            *parameters: StatementParameters | StatementFilter,
+            *parameters: "StatementParameters | StatementFilter",
             statement_config: StatementConfig | None = None,
             **kwargs: object,
         ) -> list[dict[str, object]]:
@@ -425,7 +446,7 @@ async def test_extended_data_dictionary_capabilities_and_optimal_types(
             self,
             statement: Statement | QueryBuilder,
             /,
-            *parameters: StatementParameters | StatementFilter,
+            *parameters: "StatementParameters | StatementFilter",
             schema_type: type[object] | None = None,
             statement_config: StatementConfig | None = None,
             **kwargs: object,
@@ -437,7 +458,7 @@ async def test_extended_data_dictionary_capabilities_and_optimal_types(
             self,
             statement: Statement | QueryBuilder,
             /,
-            *parameters: StatementParameters | StatementFilter,
+            *parameters: "StatementParameters | StatementFilter",
             value_type: type[object] | None = None,
             statement_config: StatementConfig | None = None,
             **kwargs: object,
@@ -450,7 +471,7 @@ async def test_extended_data_dictionary_capabilities_and_optimal_types(
             self,
             statement: Statement | QueryBuilder,
             /,
-            *parameters: StatementParameters | StatementFilter,
+            *parameters: "StatementParameters | StatementFilter",
             schema_type: type[object] | None = None,
             statement_config: StatementConfig | None = None,
             **kwargs: object,
@@ -462,7 +483,7 @@ async def test_extended_data_dictionary_capabilities_and_optimal_types(
             self,
             statement: Statement | QueryBuilder,
             /,
-            *parameters: StatementParameters | StatementFilter,
+            *parameters: "StatementParameters | StatementFilter",
             value_type: type[object] | None = None,
             statement_config: StatementConfig | None = None,
             **kwargs: object,

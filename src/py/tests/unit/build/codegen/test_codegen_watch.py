@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from vertebra.build.codegen._watch import CodegenWatcher, HmrNotifier
+from vertebra.utils.serializers import decode_json
 
 
 class _DummyResponse:
@@ -32,7 +33,26 @@ def test_hmr_notifier_posts_to_signal_endpoint(monkeypatch: pytest.MonkeyPatch) 
     notifier = HmrNotifier("http://127.0.0.1:9000")
     notifier.notify()
 
-    assert len(calls) == 1
+    notifier.notify_types_update("v1")
+    notifier.notify_reload("page.html")
+    notifier.notify_reload()
+    notifier.notify_update([])
+    notifier.notify_update(["a.css", "b.CSS"])
+    notifier.notify_update(["x.js", "a.css"])
+    assert all(request.get_header("Content-type") == "application/json" for request in calls)
+    events = []
+    for request in calls:
+        assert isinstance(request.data, bytes)
+        events.append(decode_json(request.data))
+    assert events == [
+        {"type": "types-update"},
+        {"type": "types-update", "version": "v1"},
+        {"type": "full-reload", "reason": "page.html", "path": "page.html"},
+        {"type": "full-reload"},
+        {"type": "css-update", "path": "a.css"},
+        {"type": "css-update", "path": "b.CSS"},
+        {"type": "update", "path": "x.js", "updates": ["x.js", "a.css"]},
+    ]
     assert calls[0].full_url == "http://127.0.0.1:9000/__vertebra/hmr/signal"
     assert calls[0].get_method() == "POST"
 

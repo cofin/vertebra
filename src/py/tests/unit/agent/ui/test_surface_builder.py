@@ -1,7 +1,5 @@
 """Unit tests for native msgspec dual Surface builder, UAX #31 ID validation, and SEP-1865 HTML fallback."""
 
-from __future__ import annotations
-
 import os
 import subprocess
 import sys

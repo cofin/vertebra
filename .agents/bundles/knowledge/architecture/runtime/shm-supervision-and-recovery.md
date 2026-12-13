@@ -44,8 +44,8 @@ sources:
     resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs)"
   - id: src-vertebra-core-src-channel-rs
-    resource: repo:src/rs/vertebra-core/src/channel.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/channel.rs)"
+    resource: repo:src/rs/vertebra-core/src/channel/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs)"
 ---
 
 # SHM Worker Spawn, Shutdown & Recovery Hooks
@@ -107,4 +107,4 @@ Provenance sources: [^src-vertebra-http-src-main-rs], [^src-vertebra-core-src-ch
 [^src-vertebra-core-src-process-rs]: `src/rs/vertebra-core/src/process.rs` — Rust implementation module (src/rs/vertebra-core/src/process.rs).
 [^src-vertebra-core-src-cleanup-rs]: `src/rs/vertebra-core/src/cleanup.rs` — Rust implementation module (src/rs/vertebra-core/src/cleanup.rs).
 [^src-vertebra-core-src-transport-ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs` — Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs).
-[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel.rs` — Rust implementation module (src/rs/vertebra-core/src/channel.rs).
+[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs).

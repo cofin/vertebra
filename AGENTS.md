@@ -72,8 +72,8 @@ make bench-ft    # Build .venv-ft + src/rs/target-ft and benchmark free-threaded
 make bench-report # Show latest benchmark report (make bench-diff compares latest run vs previous)
 make rs-bench    # Run Rust Criterion microbenchmarks across vertebra-core, vertebra-http, and vertebra-postgres
 make bench-micro # Run Python microbenchmarks across hot-path primitives and warm import times
-make bench-baseline # Run rs-bench and record baseline performance metrics (NAME=pre-cleanup by default)
-make bench-check # Run rs-bench, compare current benchmarks against baseline (BASELINE=pre-cleanup by default), and enforce regression thresholds
+make bench-baseline # Run rs-bench and record baseline performance metrics (NAME=pre-refactor by default)
+make bench-check # Run rs-bench, compare current benchmarks against baseline (BASELINE=pre-refactor by default), and enforce regression thresholds
 make release     # On a non-main branch: check package metadata, bump versions (bump=patch|minor|major, or no bump to finalize a pre-release), relock uv/cargo, build docs, print next steps (make pre-release version=X.Y.Z-alpha.N for pre-releases; release.yaml blocks git pins and tag/version mismatches)
 make upgrade     # Upgrade uv, cargo, and bun dependencies
 ```

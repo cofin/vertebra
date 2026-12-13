@@ -1,7 +1,5 @@
 """Asynchronous native Redis driver powered by vertebra._redis."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from vertebra.db.adapters.redis.config import RedisConfig
@@ -41,8 +39,8 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
     _plain_scheme: ClassVar[str] = "redis"
     _tls_scheme: ClassVar[str] = "rediss"
 
-    _active_listener: AsyncRedisListener | None
-    _client: AsyncRedisClient
+    _active_listener: "AsyncRedisListener | None"
+    _client: "AsyncRedisClient"
 
     @property
     def cached_keys(self) -> tuple[str, ...]:
@@ -60,7 +58,7 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
         """Compute the CRC16-XMODEM hash slot (0..16383) for a key."""
         return hash_slot(key)
 
-    def handle_invalidation_push(self, keys: Sequence[str | bytes] | None) -> int:
+    def handle_invalidation_push(self, keys: "Sequence[str | bytes] | None") -> int:
         """Process an invalidation push frame."""
         invalidations = list(self._client.drain_invalidations())
         if keys is not None:
@@ -73,7 +71,7 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
                 listener(invalidations)
         return len(invalidations)
 
-    async def delete(self, key: str | Sequence[str]) -> bool:
+    async def delete(self, key: "str | Sequence[str]") -> bool:
         """Delete key from Redis, returning True if key was removed."""
         keys_arg = [key] if isinstance(key, str) else list(key)
         return bool(await self._run_with_client(lambda client: client.delete(keys_arg)))
@@ -86,8 +84,8 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
     async def eval_script(
         self,
         script: str,
-        keys: Sequence[str] = (),
-        args: Sequence[bytes | str | int | float] = (),
+        keys: "Sequence[str]" = (),
+        args: "Sequence[bytes | str | int | float]" = (),
     ) -> Any:
         """Execute a Lua script via EVALSHA with automatic EVAL fallback."""
         keys_list = list(keys)
@@ -99,14 +97,14 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
         parts_list = list(parts)
         return await self._run_with_client(lambda client: client.execute_command(parts_list))
 
-    def pipeline(self, atomic: bool = False) -> AsyncRedisPipeline:
+    def pipeline(self, atomic: bool = False) -> "AsyncRedisPipeline":
         """Create a new asynchronous command pipeline."""
         return self._client.pipeline(atomic=atomic)
 
-    async def execute_pipeline(self, commands: Sequence[Sequence[bytes | str | int]]) -> list[Any]:
+    async def execute_pipeline(self, commands: "Sequence[Sequence[bytes | str | int]]") -> list[Any]:
         """Execute a batch of commands in a single asynchronous pipeline."""
 
-        async def _op(client: AsyncRedisClient) -> list[Any]:
+        async def _op(client: "AsyncRedisClient") -> list[Any]:
             pipe = client.pipeline(atomic=False)
             for cmd in commands:
                 pipe.execute_command(list(cmd))
@@ -169,18 +167,18 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
         config: RedisConfig,
         *,
         resolved_password: str | None = None,
-    ) -> AsyncRedisClient:
+    ) -> "AsyncRedisClient":
         """Create a native AsyncRedisClient from RedisConfig."""
         mod = ensure_module("vertebra._redis", package="vertebra-core[redis]", extra="redis")
         kwargs = build_redis_client_kwargs(config, resolved_password=resolved_password)
         return cast("AsyncRedisClient", mod.AsyncRedisClient(**kwargs))
 
     @classmethod
-    async def _query_sentinel_master(cls, client: AsyncRedisClient, name: str) -> Any:
+    async def _query_sentinel_master(cls, client: "AsyncRedisClient", name: str) -> Any:
         """Query a Sentinel probe client asynchronously for the primary address of `name`."""
         return await client.execute_command(["SENTINEL", "get-master-addr-by-name", name])
 
     @classmethod
-    async def _close_client(cls, client: AsyncRedisClient) -> None:
+    async def _close_client(cls, client: "AsyncRedisClient") -> None:
         """Close an asynchronous Redis client handle."""
         client.close()

@@ -1,7 +1,5 @@
 """Unit tests for PostgreSQL integration conformance zero-skip terminal gating."""
 
-from __future__ import annotations
-
 import os
 import subprocess
 import sys

@@ -1,0 +1,948 @@
+use super::SharedCache;
+use super::layout::{
+    ArenaEntry, CacheSlotSnapshot, SHM_CACHE_MAX_BUSY_RETRIES, SHM_CACHE_MAX_KEY_BYTES,
+    SHM_CACHE_MAX_VALUE_BYTES, SHM_CACHE_PROBE_STEPS, SharedCacheStats, VAL_FLAG_ARENA,
+};
+use crate::broker::{BrokerError, CLOCK_REF_BIT, ShmLeaseTable, monotonic_now_ns};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+impl SharedCache {
+    pub fn attach_lease_table(&self, table: Arc<ShmLeaseTable>) {
+        if let Ok(mut guard) = self.lease_table.write() {
+            *guard = Some(table);
+        }
+    }
+
+    fn publish_invalidation(&self, payload: &[u8]) {
+        if let Ok(guard) = self.lease_table.read()
+            && let Some(table) = guard.as_ref()
+        {
+            let _ = table.publish_channel(b"vtb:cache:inv", payload, 0, None);
+        }
+    }
+
+    pub fn drain_invalidations(&self, max_frames: usize) -> Vec<Vec<u8>> {
+        if let Ok(guard) = self.lease_table.read()
+            && let Some(table) = guard.as_ref()
+        {
+            let frames = table.drain_channel(b"vtb:cache:inv");
+            return frames
+                .into_iter()
+                .take(max_frames)
+                .map(|f| f.payload)
+                .collect();
+        }
+        Vec::new()
+    }
+
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
+            self.header().misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let hash = Self::compute_key_hash(key);
+        let hdr = self.header();
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let now = monotonic_now_ns();
+
+        for step in 0..SHM_CACHE_PROBE_STEPS.min(cap) {
+            let idx = (start_idx + step) & mask;
+            let slot = self.slot(idx);
+            let mut last_odd_seq = 0u64;
+            let mut stuck_spins = 0u32;
+
+            loop {
+                let seq1 = slot.seq.load(Ordering::Acquire);
+                if seq1 == 0 {
+                    hdr.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                if (seq1 & 1) != 0 {
+                    if seq1 == last_odd_seq {
+                        stuck_spins += 1;
+                        if stuck_spins > 2048 {
+                            break;
+                        }
+                        if stuck_spins > 64 {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        last_odd_seq = seq1;
+                        stuck_spins = 1;
+                        std::hint::spin_loop();
+                    }
+                    continue;
+                }
+                let klen = slot.key_len.load(Ordering::Relaxed) as usize;
+                if klen == 0 {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    if slot.seq.load(Ordering::Relaxed) == seq1 {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+                if klen > SHM_CACHE_MAX_KEY_BYTES {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    if slot.seq.load(Ordering::Relaxed) == seq1 {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let slot_hash = slot.key_hash.load(Ordering::Relaxed);
+                if slot_hash != hash || klen != key.len() {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    if slot.seq.load(Ordering::Relaxed) == seq1 {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let exp = slot.expiry_ns.load(Ordering::Relaxed);
+                let vlen = slot.val_len.load(Ordering::Relaxed) as usize;
+                let flags = slot.clock_and_flags.load(Ordering::Relaxed);
+                let is_arena = (flags & VAL_FLAG_ARENA) != 0;
+                let max_allowed_vlen = if is_arena {
+                    self.max_value_bytes
+                } else {
+                    SHM_CACHE_MAX_VALUE_BYTES.min(self.max_value_bytes)
+                };
+                if vlen > max_allowed_vlen || (is_arena && vlen <= SHM_CACHE_MAX_VALUE_BYTES) {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    if slot.seq.load(Ordering::Relaxed) == seq1 {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+
+                let mut key_words = [0u64; 16];
+                let num_kwords = klen.div_ceil(8);
+                for (i, w) in key_words.iter_mut().enumerate().take(num_kwords) {
+                    *w = slot.key[i].load(Ordering::Relaxed);
+                }
+
+                let expired = exp > 0 && now >= exp;
+
+                if !is_arena {
+                    let mut val_words = [0u64; 107];
+                    if !expired {
+                        let num_vwords = vlen.div_ceil(8);
+                        for (i, w) in val_words.iter_mut().enumerate().take(num_vwords) {
+                            *w = slot.value[i].load(Ordering::Relaxed);
+                        }
+                    }
+
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    let seq2 = slot.seq.load(Ordering::Relaxed);
+                    if seq1 != seq2 {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+
+                    if !Self::key_words_eq(&key_words, klen, key) {
+                        break;
+                    }
+                    if expired {
+                        hdr.expirations.fetch_add(1, Ordering::Relaxed);
+                        hdr.misses.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    slot.clock_and_flags
+                        .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                    hdr.hits.fetch_add(1, Ordering::Relaxed);
+                    // SAFETY: `vlen <= SHM_CACHE_MAX_VALUE_BYTES` (856) == `size_of_val(&val_words)`.
+                    let val_bytes = unsafe {
+                        std::slice::from_raw_parts(val_words.as_ptr().cast::<u8>(), vlen)
+                    };
+                    return Some(val_bytes.to_vec());
+                }
+
+                let ticket = slot.value[0].load(Ordering::Relaxed);
+                let digest = slot.value[1].load(Ordering::Relaxed);
+                std::sync::atomic::fence(Ordering::Acquire);
+                if slot.seq.load(Ordering::Relaxed) != seq1 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                if !Self::key_words_eq(&key_words, klen, key) {
+                    break;
+                }
+                if expired {
+                    hdr.expirations.fetch_add(1, Ordering::Relaxed);
+                    hdr.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                if !self.is_arena_entry_live(ticket, vlen) {
+                    hdr.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+
+                let num_vwords = vlen.div_ceil(8);
+                let mut out = Vec::with_capacity(num_vwords * 8);
+                let arena_mask = (self.arena_size as u64) - 1;
+                let word_off = ((ticket & arena_mask) as usize) / 8;
+                for i in 0..num_vwords {
+                    // SAFETY: `is_arena_entry_live` verified `(ticket & arena_mask) + num_vwords * 8 <= self.arena_size`
+                    // and `self.arena` points to `self.arena_size / 8` atomic words inside the validated region.
+                    let word = unsafe { (*self.arena.add(word_off + i)).load(Ordering::Relaxed) };
+                    out.extend_from_slice(&word.to_ne_bytes());
+                }
+                out.truncate(vlen);
+
+                std::sync::atomic::fence(Ordering::Acquire);
+                let seq2 = slot.seq.load(Ordering::Acquire);
+                if seq1 != seq2 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let cursor_after = hdr.arena_write_cursor.load(Ordering::Acquire);
+                if cursor_after.saturating_sub(ticket) >= (self.arena_size as u64)
+                    || Self::arena_payload_digest(ticket, &out) != digest
+                {
+                    hdr.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+
+                slot.clock_and_flags
+                    .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                hdr.hits.fetch_add(1, Ordering::Relaxed);
+                return Some(out);
+            }
+        }
+
+        hdr.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    pub fn set(&self, key: &[u8], value: &[u8], ttl_ns: Option<u64>) -> bool {
+        if key.is_empty()
+            || key.len() > SHM_CACHE_MAX_KEY_BYTES
+            || value.len() > self.max_value_bytes
+        {
+            return false;
+        }
+        let use_arena = value.len() > SHM_CACHE_MAX_VALUE_BYTES;
+        let mut prepared = if use_arena {
+            let Some(entry) = self.reserve_and_write_arena(value) else {
+                return false;
+            };
+            Some(entry)
+        } else {
+            None
+        };
+        let hash = Self::compute_key_hash(key);
+        let hdr = self.header();
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
+
+        let mut busy_retries = 0u32;
+
+        for _attempt in 0..65_536 {
+            if let Some(entry) = prepared
+                && !self.is_arena_entry_live(entry.ticket, value.len())
+            {
+                let Some(next_entry) = self.reserve_and_write_arena(value) else {
+                    return false;
+                };
+                prepared = Some(next_entry);
+            }
+            let now = monotonic_now_ns();
+            let expiry = ttl_ns.map(|ns| now.saturating_add(ns)).unwrap_or(0);
+            let mut existing_match: Option<(usize, u64)> = None;
+            let mut first_reusable: Option<(usize, u64)> = None;
+            let mut saw_busy = false;
+
+            for step in 0..max_probes {
+                let idx = (start_idx + step) & mask;
+                let slot = self.slot(idx);
+                match self.read_slot_snapshot(slot) {
+                    CacheSlotSnapshot::Empty => {
+                        first_reusable.get_or_insert((idx, 0));
+                        break;
+                    }
+                    CacheSlotSnapshot::Tombstone { seq } => {
+                        first_reusable.get_or_insert((idx, seq));
+                    }
+                    CacheSlotSnapshot::Busy => {
+                        saw_busy = true;
+                    }
+                    CacheSlotSnapshot::Unreadable => {}
+                    CacheSlotSnapshot::Occupied {
+                        seq,
+                        key_hash,
+                        expiry_ns,
+                        key_len,
+                        key_words,
+                        val_len,
+                        arena_ticket,
+                    } => {
+                        if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
+                            existing_match = Some((idx, seq));
+                            break;
+                        }
+                        if !self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket)
+                            && first_reusable.is_none()
+                        {
+                            first_reusable = Some((idx, seq));
+                        }
+                    }
+                }
+            }
+
+            if existing_match.is_none() && saw_busy {
+                if busy_retries < SHM_CACHE_MAX_BUSY_RETRIES {
+                    busy_retries += 1;
+                    Self::backoff_busy_writer(busy_retries);
+                    continue;
+                }
+                // Treat persistently busy slots (for example, from a killed writer) as
+                // unreadable so `set` can still land in another slot in the probe window.
+            } else {
+                busy_retries = 0;
+            }
+
+            let (target_idx, expected_seq, is_eviction) =
+                if let Some((idx, seq)) = existing_match.or(first_reusable) {
+                    (idx, seq, false)
+                } else {
+                    let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
+                        if saw_busy && busy_retries >= SHM_CACHE_MAX_BUSY_RETRIES {
+                            return false;
+                        }
+                        std::hint::spin_loop();
+                        continue;
+                    };
+                    let seq = self.slot(chosen).seq.load(Ordering::Acquire);
+                    if (seq & 1) != 0 {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    (chosen, seq, true)
+                };
+
+            let slot = self.slot(target_idx);
+            let odd_seq = expected_seq.wrapping_add(1);
+            if slot
+                .seq
+                .compare_exchange(expected_seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if let Some(entry) = prepared {
+                    Self::write_arena_entry_locked(
+                        slot,
+                        odd_seq,
+                        hash,
+                        key,
+                        value.len(),
+                        entry,
+                        expiry,
+                    );
+                } else {
+                    Self::write_entry_locked(slot, odd_seq, hash, key, value, expiry);
+                }
+                if is_eviction {
+                    hdr.evictions.fetch_add(1, Ordering::Relaxed);
+                }
+                hdr.sets.fetch_add(1, Ordering::Relaxed);
+                self.publish_invalidation(key);
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        false
+    }
+
+    pub fn delete(&self, key: &[u8]) -> bool {
+        if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
+            return false;
+        }
+        let hash = Self::compute_key_hash(key);
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
+
+        for _attempt in 0..65_536 {
+            let now = monotonic_now_ns();
+            let mut contended = false;
+
+            for step in 0..max_probes {
+                let idx = (start_idx + step) & mask;
+                let slot = self.slot(idx);
+                match self.read_slot_snapshot(slot) {
+                    CacheSlotSnapshot::Empty => return false,
+                    CacheSlotSnapshot::Tombstone { .. }
+                    | CacheSlotSnapshot::Busy
+                    | CacheSlotSnapshot::Unreadable => {}
+                    CacheSlotSnapshot::Occupied {
+                        seq,
+                        key_hash,
+                        expiry_ns,
+                        key_len,
+                        key_words,
+                        val_len,
+                        arena_ticket,
+                    } => {
+                        if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
+                            let was_live =
+                                self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket);
+                            let odd_seq = seq.wrapping_add(1);
+                            if slot
+                                .seq
+                                .compare_exchange(seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                Self::write_tombstone_locked(slot, odd_seq);
+                                if was_live {
+                                    self.publish_invalidation(key);
+                                }
+                                return was_live;
+                            }
+                            contended = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !contended {
+                return false;
+            }
+            std::hint::spin_loop();
+        }
+        false
+    }
+
+    /// Insert `key` only when it is absent.
+    ///
+    /// When `evict` is `false`, returns `false` rather than evicting a live entry.
+    pub fn add(&self, key: &[u8], value: &[u8], ttl_ns: Option<u64>, evict: bool) -> bool {
+        if key.is_empty()
+            || key.len() > SHM_CACHE_MAX_KEY_BYTES
+            || value.len() > self.max_value_bytes
+        {
+            return false;
+        }
+        let use_arena = value.len() > SHM_CACHE_MAX_VALUE_BYTES;
+        let mut prepared: Option<ArenaEntry> = None;
+        let hash = Self::compute_key_hash(key);
+        let hdr = self.header();
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
+
+        let mut busy_retries = 0u32;
+
+        for _attempt in 0..65_536 {
+            let now = monotonic_now_ns();
+            let expiry = ttl_ns.map(|ns| now.saturating_add(ns)).unwrap_or(0);
+            let mut existing_expired: Option<(usize, u64)> = None;
+            let mut first_reusable: Option<(usize, u64)> = None;
+            let mut saw_busy = false;
+
+            for step in 0..max_probes {
+                let idx = (start_idx + step) & mask;
+                let slot = self.slot(idx);
+                match self.read_slot_snapshot(slot) {
+                    CacheSlotSnapshot::Empty => {
+                        first_reusable.get_or_insert((idx, 0));
+                        break;
+                    }
+                    CacheSlotSnapshot::Tombstone { seq } => {
+                        first_reusable.get_or_insert((idx, seq));
+                    }
+                    CacheSlotSnapshot::Busy => {
+                        saw_busy = true;
+                    }
+                    CacheSlotSnapshot::Unreadable => {}
+                    CacheSlotSnapshot::Occupied {
+                        seq,
+                        key_hash,
+                        expiry_ns,
+                        key_len,
+                        key_words,
+                        val_len,
+                        arena_ticket,
+                    } => {
+                        let live = self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket);
+                        if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
+                            if live {
+                                return false;
+                            }
+                            existing_expired = Some((idx, seq));
+                            break;
+                        }
+                        if !live && first_reusable.is_none() {
+                            first_reusable = Some((idx, seq));
+                        }
+                    }
+                }
+            }
+
+            if existing_expired.is_none() && saw_busy {
+                busy_retries += 1;
+                if busy_retries > SHM_CACHE_MAX_BUSY_RETRIES {
+                    return false;
+                }
+                Self::backoff_busy_writer(busy_retries);
+                continue;
+            }
+            busy_retries = 0;
+
+            let (target_idx, expected_seq, is_eviction) =
+                if let Some((idx, seq)) = existing_expired.or(first_reusable) {
+                    (idx, seq, false)
+                } else if !evict {
+                    return false;
+                } else {
+                    let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
+                        std::hint::spin_loop();
+                        continue;
+                    };
+                    let seq = self.slot(chosen).seq.load(Ordering::Acquire);
+                    if (seq & 1) != 0 {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    (chosen, seq, true)
+                };
+
+            if use_arena
+                && prepared.is_none_or(|entry| !self.is_arena_entry_live(entry.ticket, value.len()))
+            {
+                let Some(next_entry) = self.reserve_and_write_arena(value) else {
+                    return false;
+                };
+                prepared = Some(next_entry);
+            }
+
+            let slot = self.slot(target_idx);
+            let odd_seq = expected_seq.wrapping_add(1);
+            if slot
+                .seq
+                .compare_exchange(expected_seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if let Some(entry) = prepared {
+                    Self::write_arena_entry_locked(
+                        slot,
+                        odd_seq,
+                        hash,
+                        key,
+                        value.len(),
+                        entry,
+                        expiry,
+                    );
+                } else {
+                    Self::write_entry_locked(slot, odd_seq, hash, key, value, expiry);
+                }
+                if is_eviction {
+                    hdr.evictions.fetch_add(1, Ordering::Relaxed);
+                }
+                hdr.sets.fetch_add(1, Ordering::Relaxed);
+                self.publish_invalidation(key);
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        false
+    }
+
+    /// Report whether `key` holds a live entry without copying its value.
+    ///
+    /// Counts toward `hits` and `misses` like [`SharedCache::get`]. An overflow arena entry is
+    /// checked against the arena cursor only; its payload digest is verified on `get`.
+    pub fn has_key(&self, key: &[u8]) -> bool {
+        let hdr = self.header();
+        if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
+            hdr.misses.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let hash = Self::compute_key_hash(key);
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let now = monotonic_now_ns();
+
+        for step in 0..SHM_CACHE_PROBE_STEPS.min(cap) {
+            let slot = self.slot((start_idx + step) & mask);
+            match self.read_slot_snapshot(slot) {
+                CacheSlotSnapshot::Empty => break,
+                CacheSlotSnapshot::Tombstone { .. }
+                | CacheSlotSnapshot::Busy
+                | CacheSlotSnapshot::Unreadable => {}
+                CacheSlotSnapshot::Occupied {
+                    key_hash,
+                    expiry_ns,
+                    key_len,
+                    key_words,
+                    val_len,
+                    arena_ticket,
+                    ..
+                } => {
+                    if key_hash != hash || !Self::key_words_eq(&key_words, key_len, key) {
+                        continue;
+                    }
+                    if expiry_ns > 0 && now >= expiry_ns {
+                        hdr.expirations.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    if let Some(ticket) = arena_ticket
+                        && !self.is_arena_entry_live(ticket, val_len)
+                    {
+                        break;
+                    }
+                    slot.clock_and_flags
+                        .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                    hdr.hits.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
+
+        hdr.misses.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
+    pub fn touch(&self, key: &[u8], ttl_ns: Option<u64>) -> bool {
+        if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
+            return false;
+        }
+        let hash = Self::compute_key_hash(key);
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
+
+        for _attempt in 0..65_536 {
+            let now = monotonic_now_ns();
+            let new_expiry = ttl_ns.map(|ns| now.saturating_add(ns)).unwrap_or(0);
+            let mut contended = false;
+
+            for step in 0..max_probes {
+                let idx = (start_idx + step) & mask;
+                let slot = self.slot(idx);
+                match self.read_slot_snapshot(slot) {
+                    CacheSlotSnapshot::Empty => return false,
+                    CacheSlotSnapshot::Tombstone { .. }
+                    | CacheSlotSnapshot::Busy
+                    | CacheSlotSnapshot::Unreadable => {}
+                    CacheSlotSnapshot::Occupied {
+                        seq,
+                        key_hash,
+                        expiry_ns,
+                        key_len,
+                        key_words,
+                        val_len,
+                        arena_ticket,
+                    } => {
+                        if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
+                            if !self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket) {
+                                return false;
+                            }
+                            let odd_seq = seq.wrapping_add(1);
+                            if slot
+                                .seq
+                                .compare_exchange(seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                slot.expiry_ns.store(new_expiry, Ordering::Relaxed);
+                                slot.clock_and_flags
+                                    .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                                Self::unlock_slot(slot, odd_seq);
+                                return true;
+                            }
+                            contended = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !contended {
+                return false;
+            }
+            std::hint::spin_loop();
+        }
+        false
+    }
+
+    pub fn incr(&self, key: &[u8], delta: i64) -> Result<i64, BrokerError> {
+        if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
+            return Err(BrokerError::InvalidCapacity);
+        }
+        let hash = Self::compute_key_hash(key);
+        let hdr = self.header();
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
+
+        let mut busy_retries = 0u32;
+
+        for _attempt in 0..65_536 {
+            let now = monotonic_now_ns();
+            let mut existing_match: Option<(usize, u64)> = None;
+            let mut first_reusable: Option<(usize, u64)> = None;
+            let mut saw_busy = false;
+
+            for step in 0..max_probes {
+                let idx = (start_idx + step) & mask;
+                let slot = self.slot(idx);
+                match self.read_slot_snapshot(slot) {
+                    CacheSlotSnapshot::Empty => {
+                        first_reusable.get_or_insert((idx, 0));
+                        break;
+                    }
+                    CacheSlotSnapshot::Tombstone { seq } => {
+                        first_reusable.get_or_insert((idx, seq));
+                    }
+                    CacheSlotSnapshot::Busy => {
+                        saw_busy = true;
+                    }
+                    CacheSlotSnapshot::Unreadable => {}
+                    CacheSlotSnapshot::Occupied {
+                        seq,
+                        key_hash,
+                        expiry_ns,
+                        key_len,
+                        key_words,
+                        val_len,
+                        arena_ticket,
+                    } => {
+                        if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
+                            existing_match = Some((idx, seq));
+                            break;
+                        }
+                        if !self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket)
+                            && first_reusable.is_none()
+                        {
+                            first_reusable = Some((idx, seq));
+                        }
+                    }
+                }
+            }
+
+            if existing_match.is_none() && saw_busy {
+                busy_retries += 1;
+                if busy_retries > SHM_CACHE_MAX_BUSY_RETRIES {
+                    return Err(BrokerError::PoolExhausted);
+                }
+                Self::backoff_busy_writer(busy_retries);
+                continue;
+            }
+            busy_retries = 0;
+
+            if let Some((idx, expected_seq)) = existing_match {
+                let slot = self.slot(idx);
+                let odd_seq = expected_seq.wrapping_add(1);
+                if slot
+                    .seq
+                    .compare_exchange(expected_seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let exp = slot.expiry_ns.load(Ordering::Relaxed);
+                    let flags = slot.clock_and_flags.load(Ordering::Relaxed);
+                    let is_arena = (flags & VAL_FLAG_ARENA) != 0;
+                    let vlen = slot.val_len.load(Ordering::Relaxed) as usize;
+                    let arena_ticket = if is_arena {
+                        Some(slot.value[0].load(Ordering::Relaxed))
+                    } else {
+                        None
+                    };
+                    let live = self.is_snapshot_live(exp, now, vlen, arena_ticket);
+                    let (new_val, preserved_expiry) = if live {
+                        let cur = if !is_arena && vlen <= SHM_CACHE_MAX_VALUE_BYTES {
+                            let mut val_words = [0u64; 107];
+                            let num_vwords = vlen.div_ceil(8);
+                            for (i, w) in val_words.iter_mut().enumerate().take(num_vwords) {
+                                *w = slot.value[i].load(Ordering::Relaxed);
+                            }
+                            // SAFETY: `vlen <= SHM_CACHE_MAX_VALUE_BYTES` (856) == `size_of_val(&val_words)`.
+                            let val_bytes = unsafe {
+                                std::slice::from_raw_parts(val_words.as_ptr().cast::<u8>(), vlen)
+                            };
+                            if let Ok(s) = std::str::from_utf8(val_bytes) {
+                                s.trim().parse::<i64>().unwrap_or(0)
+                            } else if val_bytes.len() == 8 {
+                                i64::from_le_bytes(val_bytes.try_into().unwrap_or([0; 8]))
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        (cur.wrapping_add(delta), exp)
+                    } else {
+                        (delta, 0)
+                    };
+                    let encoded = new_val.to_string();
+                    Self::write_entry_locked(
+                        slot,
+                        odd_seq,
+                        hash,
+                        key,
+                        encoded.as_bytes(),
+                        preserved_expiry,
+                    );
+                    hdr.sets.fetch_add(1, Ordering::Relaxed);
+                    self.publish_invalidation(key);
+                    return Ok(new_val);
+                }
+                std::hint::spin_loop();
+                continue;
+            }
+
+            let (target_idx, expected_seq, is_eviction) = if let Some((idx, seq)) = first_reusable {
+                (idx, seq, false)
+            } else {
+                let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
+                    std::hint::spin_loop();
+                    continue;
+                };
+                let seq = self.slot(chosen).seq.load(Ordering::Acquire);
+                if (seq & 1) != 0 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                (chosen, seq, true)
+            };
+
+            let slot = self.slot(target_idx);
+            let odd_seq = expected_seq.wrapping_add(1);
+            if slot
+                .seq
+                .compare_exchange(expected_seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let encoded = delta.to_string();
+                Self::write_entry_locked(slot, odd_seq, hash, key, encoded.as_bytes(), 0);
+                if is_eviction {
+                    hdr.evictions.fetch_add(1, Ordering::Relaxed);
+                }
+                hdr.sets.fetch_add(1, Ordering::Relaxed);
+                self.publish_invalidation(key);
+                return Ok(delta);
+            }
+            std::hint::spin_loop();
+        }
+        Err(BrokerError::PoolExhausted)
+    }
+
+    pub fn decr(&self, key: &[u8], delta: i64) -> Result<i64, BrokerError> {
+        self.incr(key, delta.wrapping_neg())
+    }
+
+    pub fn invalidate_prefix(&self, prefix: &[u8]) -> u32 {
+        if prefix.len() > SHM_CACHE_MAX_KEY_BYTES {
+            return 0;
+        }
+        let cap = self.capacity;
+        let now = monotonic_now_ns();
+        let mut count = 0u32;
+
+        for idx in 0..cap {
+            let slot = self.slot(idx);
+            for _attempt in 0..64 {
+                match self.read_slot_snapshot(slot) {
+                    CacheSlotSnapshot::Empty
+                    | CacheSlotSnapshot::Tombstone { .. }
+                    | CacheSlotSnapshot::Busy
+                    | CacheSlotSnapshot::Unreadable => break,
+                    CacheSlotSnapshot::Occupied {
+                        seq,
+                        expiry_ns,
+                        key_len,
+                        key_words,
+                        val_len,
+                        arena_ticket,
+                        ..
+                    } => {
+                        if key_len < prefix.len() || key_len > SHM_CACHE_MAX_KEY_BYTES {
+                            break;
+                        }
+                        // SAFETY: `key_len <= SHM_CACHE_MAX_KEY_BYTES` (128) == `size_of_val(&key_words)`.
+                        let key_bytes = unsafe {
+                            std::slice::from_raw_parts(key_words.as_ptr().cast::<u8>(), key_len)
+                        };
+                        if !key_bytes.starts_with(prefix) {
+                            break;
+                        }
+                        let was_live = self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket);
+                        let odd_seq = seq.wrapping_add(1);
+                        if slot
+                            .seq
+                            .compare_exchange(seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            Self::write_tombstone_locked(slot, odd_seq);
+                            if was_live {
+                                count += 1;
+                            }
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+        if count > 0 {
+            self.publish_invalidation(prefix);
+        }
+        count
+    }
+
+    pub fn clear(&self) {
+        let cap = self.capacity;
+        for idx in 0..cap {
+            let slot = self.slot(idx);
+            for _spin in 0..64 {
+                let seq1 = slot.seq.load(Ordering::Acquire);
+                if seq1 == 0 {
+                    break;
+                }
+                if (seq1 & 1) != 0 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let odd_seq = seq1.wrapping_add(1);
+                if slot
+                    .seq
+                    .compare_exchange_weak(seq1, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    Self::write_tombstone_locked(slot, odd_seq);
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        self.publish_invalidation(b"");
+    }
+
+    pub fn stats(&self) -> SharedCacheStats {
+        let hdr = self.header();
+        SharedCacheStats {
+            capacity: self.capacity as u32,
+            max_entries: hdr.max_entries,
+            capacity_bytes: hdr.capacity_bytes,
+            hits: hdr.hits.load(Ordering::Relaxed),
+            misses: hdr.misses.load(Ordering::Relaxed),
+            sets: hdr.sets.load(Ordering::Relaxed),
+            evictions: hdr.evictions.load(Ordering::Relaxed),
+            expirations: hdr.expirations.load(Ordering::Relaxed),
+            max_value_bytes: self.max_value_bytes as u32,
+            arena_bytes: self.arena_size as u64,
+        }
+    }
+}

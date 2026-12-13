@@ -1,7 +1,5 @@
 """Synchronous pure-Rust Google Cloud Spanner v1 driver."""
 
-from __future__ import annotations
-
 import contextlib
 import time as _time
 from collections.abc import Callable, Generator, Mapping, Sequence

@@ -1,7 +1,5 @@
 """Live Oracle 26ai native driver integration suite."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import os

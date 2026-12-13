@@ -1,7 +1,5 @@
 """Synchronous framework-neutral cache store across memory, SHM, Valkey, Redis, and object storage."""
 
-from __future__ import annotations
-
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -73,14 +71,15 @@ class _BaseCacheStore:
         capacity: int,
         default_ttl: float | None,
         key_prefix: str,
-        clock: Callable[[], float] | None,
+        clock: "Callable[[], float] | None",
         max_value_bytes: int | None = None,
         arena_bytes: int | None = None,
         shared_state: _MemoryState | None = None,
         l1_store: Any = None,
+        min_capacity: int = 1,
     ) -> tuple[str, str]:
-        if isinstance(capacity, bool) or capacity < 1:
-            raise ValueError("capacity must be >= 1")
+        if type(capacity) is not int or capacity < min_capacity:
+            raise ValueError(f"capacity must be >= {min_capacity}, got {capacity}")
         scheme = _keys.parse_url_scheme(url)
         if l1_url is not None and _keys.parse_url_scheme(l1_url) == "shm":
             _, l1_params = _keys._parse_shm_url(l1_url)
@@ -173,9 +172,9 @@ class SyncCacheStore(_BaseCacheStore):
     __slots__ = ("_backend", "_get", "_set")
 
     _backend: _SyncCacheBackend
-    _get: Callable[[str], bytes | None]
-    _set: Callable[[str, bytes, float | None], None]
-    _l1: SyncCacheStore | None
+    _get: "Callable[[str], bytes | None]"
+    _set: "Callable[[str, bytes, float | None], None]"
+    _l1: "SyncCacheStore | None"
 
     def __init__(
         self,
@@ -187,7 +186,7 @@ class SyncCacheStore(_BaseCacheStore):
         key_prefix: str = "vtb:cache:",
         max_value_bytes: int | None = None,
         arena_bytes: int | None = None,
-        _clock: Callable[[], float] | None = None,
+        _clock: "Callable[[], float] | None" = None,
     ) -> None:
         """Initialize a synchronous cache store for the configured backend URL and optional L1 tier.
 
@@ -324,7 +323,7 @@ class SyncCacheStore(_BaseCacheStore):
                 self._l1.set(key, encoded, ttl=remaining_ttl)
         return new_val
 
-    def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
+    def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         """Retrieve all live entries among ``keys`` as a key-to-bytes dictionary.
 
         A Valkey or Redis store without an L1 tier sends every ``GET`` in one
@@ -342,12 +341,12 @@ class SyncCacheStore(_BaseCacheStore):
                 result[key] = val
         return result
 
-    def set_many(self, entries: Mapping[str, bytes], *, ttl: float | None = None) -> None:
+    def set_many(self, entries: "Mapping[str, bytes]", *, ttl: float | None = None) -> None:
         """Store multiple ``key -> value`` pairs with an optional shared TTL."""
         for key, value in entries.items():
             self.set(key, value, ttl=ttl)
 
-    def delete_many(self, keys: Sequence[str]) -> int:
+    def delete_many(self, keys: "Sequence[str]") -> int:
         """Delete all ``keys`` from the cache and return the count of live keys removed."""
         unique_keys = list(dict.fromkeys(keys))
         if not unique_keys:
@@ -420,7 +419,7 @@ class SyncCacheStore(_BaseCacheStore):
         """
         return self._backend.delete_capped(key)
 
-    def stats(self) -> CacheStats:
+    def stats(self) -> "CacheStats":
         """Return a snapshot of hit, miss, eviction, expiration, size, and capacity metrics."""
         return self._backend.stats()
 
@@ -431,11 +430,11 @@ class SyncCacheStore(_BaseCacheStore):
         self._backend.close()
 
     @property
-    def _driver(self) -> SyncValkeyDriver | SyncRedisDriver | None:
+    def _driver(self) -> "SyncValkeyDriver | SyncRedisDriver | None":
         return self._backend.driver if isinstance(self._backend, _SyncRespBackend) else None
 
     @_driver.setter
-    def _driver(self, value: SyncValkeyDriver | SyncRedisDriver | None) -> None:
+    def _driver(self, value: "SyncValkeyDriver | SyncRedisDriver | None") -> None:
         if value is not None:
             self._bind_backend(
                 _SyncRespBackend(
@@ -447,11 +446,11 @@ class SyncCacheStore(_BaseCacheStore):
             )
 
     @property
-    def _store(self) -> SyncObjectStore | None:
+    def _store(self) -> "SyncObjectStore | None":
         return self._backend.store if isinstance(self._backend, _SyncObjectBackend) else None
 
     @_store.setter
-    def _store(self, value: SyncObjectStore | None) -> None:
+    def _store(self, value: "SyncObjectStore | None") -> None:
         if value is None:
             return
         if isinstance(self._backend, _SyncObjectBackend):

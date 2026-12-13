@@ -1,7 +1,5 @@
 """Shared zero-copy Arrow IPC and POSIX SHM (`VTBARROW`) cursor and helpers across database drivers."""
 
-from __future__ import annotations
-
 import contextlib
 import mmap
 import os
@@ -10,10 +8,12 @@ from collections.abc import Buffer, Callable, Mapping, Sequence
 from typing import Any, Final, Self
 
 from vertebra._vertebra import ArrowCursor as NativeArrowCursor
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db._rows import _hydrate_rows_with_schema as _hydrate_rows_with_schema
 from vertebra.db.driver import DataError
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.serializers import encode_json_bytes, encode_msgpack_bytes
 
 __all__ = (
     "ARROW_SHM_THRESHOLD_ROWS",
@@ -339,8 +339,45 @@ class ArrowCursor:
                 else:
                     raw_res: list[dict[str, Any]] = self._ensure_native_ipc_cursor().to_pylist()
                     return raw_res
+        return self._row_dicts()
+
+    def _row_dicts(self) -> list[dict[str, Any]]:
         cols = self._columns or tuple(f"col_{i}" for i in range(len(self._rows[0]) if self._rows else 0))
         return [{col: (r[idx] if idx < len(r) else None) for idx, col in enumerate(cols)} for r in self._rows]
+
+    def _result_cursor(self) -> NativeArrowCursor | None:
+        """Keep IPC results native, including when a Python row cache is present."""
+        self._check_not_released()
+        if isinstance(self._shm_cursor, NativeArrowCursor):
+            return self._shm_cursor
+        if self._native_ipc_cursor is not None:
+            return self._native_ipc_cursor
+        if not self._validated_buffer_view():
+            return None
+        return self._ensure_native_ipc_cursor()
+
+    def to_json_buffer(self, *, status: int = 200) -> RawJsonResponse:
+        """Encode rows as a JSON array of objects for an HTTP response."""
+        cursor = self._result_cursor()
+        if cursor is not None:
+            return cursor.to_json_buffer(status)
+        return RawJsonResponse(encode_json_bytes(self._row_dicts()), status)
+
+    def to_msgpack_buffer(self, *, status: int = 200) -> RawMsgPackResponse:
+        """Encode rows as a MessagePack array of maps for an HTTP response."""
+        cursor = self._result_cursor()
+        if cursor is not None:
+            return cursor.to_msgpack_buffer(status)
+        return RawMsgPackResponse(encode_msgpack_bytes(self._row_dicts()), status)
+
+    def to_structs[T](self, schema_type: type[T]) -> list[T]:
+        """Construct one model per record using column names to bind fields."""
+        cursor = self._result_cursor()
+        if cursor is not None:
+            return cursor.to_structs(schema_type)
+        if not self._rows:
+            return []
+        return _hydrate_rows_with_schema(self._rows, self.columns, schema_type)
 
     def release(self) -> bool:
         """Release any underlying native shared-memory region or anonymous mmap.
@@ -384,7 +421,7 @@ class ArrowCursor:
         columns: Sequence[str] | None = None,
         *,
         threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
-    ) -> ArrowCursor:
+    ) -> "ArrowCursor":
         """Build an `ArrowCursor` from tabular rows, using SHM Arrow IPC when threshold is met."""
         if rows and isinstance(rows[0], Mapping):
             dict_rows = [dict(r) for r in rows]

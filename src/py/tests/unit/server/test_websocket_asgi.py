@@ -15,15 +15,17 @@ from vertebra._vertebra import (
     init_transport,
     submit_stream_frame,
 )
-from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import WebSocketDisconnect as RouteWebSocketDisconnect
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import Vertebra
 from vertebra.server._asgi._websocket import (
     WebSocketDisconnect,
     WebSocketHandshakeResult,
     run_asgi_websocket,
 )
 from vertebra.server._asgi._ws_bridge import (
+    _SESSION_OWNERS,
+    _SESSION_OWNERS_LOCK,
     CHUNK_FLAG_FINAL,
     FLAG_FINAL,
     FLAG_HEADERS_SENT,
@@ -790,3 +792,194 @@ async def test_frame_polled_by_another_registry_reaches_the_session_owner() -> N
     assert owner_recorder.records() == [(OUT_TEXT, b"echo:hi"), (OUT_CLOSE, (1000, ""))]
     assert owner_recorder.replies == [(2, 204)]
     assert receiver_recorder.replies == []
+
+
+def _make_echo_registry(replies: list[tuple[int, int, bytes]] | None = None) -> AsgiWebSocketRegistry:
+    return AsgiWebSocketRegistry(
+        root_target=AsgiWebSocketTarget(app=_echo_until_disconnect),
+        submit_raw=(
+            (lambda req_id, status, body: replies.append((req_id, status, body)))
+            if replies is not None
+            else (lambda _req_id, _status, _body: None)
+        ),
+        submit_rejection=lambda _req_id, _status, _hdrs, _body: None,
+        submit_stream=lambda _req_id, _status, _flags, _hdrs, _body: None,
+    )
+
+
+class _ForwardBehaviorRegistry(AsgiWebSocketRegistry):
+    def __init__(self, mode: str, started: threading.Event | None = None) -> None:
+        super().__init__(
+            root_target=AsgiWebSocketTarget(app=_echo_until_disconnect),
+            submit_raw=lambda _req_id, _status, _body: None,
+            submit_rejection=lambda _req_id, _status, _hdrs, _body: None,
+            submit_stream=lambda _req_id, _status, _flags, _hdrs, _body: None,
+        )
+        self._mode = mode
+        self._started = started
+
+    async def handle(self, req: AsgiWebSocketRequest) -> None:
+        del req
+        if self._mode == "cancel_remote":
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.sleep(0)
+            return
+        if self._mode == "runtime_error":
+            await asyncio.sleep(0)
+            msg = "Event loop is closed"
+            raise RuntimeError(msg)
+        if self._mode == "block":
+            if self._started is not None:
+                self._started.set()
+            await asyncio.Event().wait()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("conn_id", "teardown"), [(7, "drop"), (8, "close_all")])
+async def test_stale_session_teardown_preserves_reused_conn_id_owner(conn_id: int, teardown: str) -> None:
+    """Verify stale `_drop_session` and `close_all` calls do not evict a new owner reusing `conn_id`."""
+    registry_a = _make_echo_registry()
+    registry_b = _make_echo_registry()
+    loop = asyncio.get_running_loop()
+    dropped = None
+    try:
+        await _open(registry_a, conn_id, b"/ws")
+        await _open(registry_b, conn_id, b"/ws")
+        if teardown == "drop":
+            dropped = registry_a._drop_session(conn_id)
+        else:
+            await registry_a.close_all()
+        with _SESSION_OWNERS_LOCK:
+            owner = _SESSION_OWNERS.get(conn_id)
+        assert owner is not None
+        assert owner[0] is registry_b
+        assert owner[1] is loop
+    finally:
+        if dropped is not None:
+            dropped.incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+        await registry_a.close_all()
+        await registry_b.close_all()
+    with _SESSION_OWNERS_LOCK:
+        assert conn_id not in _SESSION_OWNERS
+
+
+@pytest.mark.anyio
+async def test_stale_session_teardown_preserves_same_registry_on_different_loop() -> None:
+    """Verify teardown checks both registry and loop identity before removing `_SESSION_OWNERS`."""
+    registry = _make_echo_registry()
+    conn_id = 15
+    other_loop = asyncio.new_event_loop()
+    dropped = None
+    try:
+        await _open(registry, conn_id, b"/ws")
+        with _SESSION_OWNERS_LOCK:
+            _SESSION_OWNERS[conn_id] = (registry, other_loop)
+        dropped = registry._drop_session(conn_id)
+        with _SESSION_OWNERS_LOCK:
+            assert _SESSION_OWNERS.get(conn_id) == (registry, other_loop)
+    finally:
+        with _SESSION_OWNERS_LOCK:
+            if _SESSION_OWNERS.get(conn_id) == (registry, other_loop):
+                _SESSION_OWNERS.pop(conn_id, None)
+        if dropped is not None:
+            dropped.incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+        await registry.close_all()
+        other_loop.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("conn_id", "teardown"), [(9, "drop"), (10, "close_all")])
+async def test_matching_owner_teardown_releases_session_owner(conn_id: int, teardown: str) -> None:
+    """Verify matching `_drop_session` and `close_all` calls remove `conn_id` from `_SESSION_OWNERS`."""
+    registry = _make_echo_registry()
+    loop = asyncio.get_running_loop()
+    dropped = None
+    try:
+        await _open(registry, conn_id, b"/ws")
+        with _SESSION_OWNERS_LOCK:
+            assert _SESSION_OWNERS.get(conn_id) == (registry, loop)
+        if teardown == "drop":
+            dropped = registry._drop_session(conn_id)
+        else:
+            await registry.close_all()
+        with _SESSION_OWNERS_LOCK:
+            assert conn_id not in _SESSION_OWNERS
+    finally:
+        if dropped is not None:
+            dropped.incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+        await registry.close_all()
+
+
+async def _drain_loop_tasks() -> None:
+    current = asyncio.current_task()
+    pending = [task for task in asyncio.all_tasks() if task is not current]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "conn_id"), [("cancel_remote", 11), ("runtime_error", 12), ("closed_loop", 13)])
+async def test_forward_submits_410_on_remote_cancellation_or_runtime_error(mode: str, conn_id: int) -> None:
+    """Verify `_forward` answers 410 cleanly when the remote loop cancels or raises `RuntimeError`."""
+    replies: list[tuple[int, int, bytes]] = []
+    receiver = _make_echo_registry(replies)
+    remote_registry = _ForwardBehaviorRegistry(mode)
+    remote_loop = asyncio.new_event_loop()
+    remote_thread: threading.Thread | None = None
+    if mode == "closed_loop":
+        remote_loop.close()
+    else:
+        remote_thread = threading.Thread(target=remote_loop.run_forever, daemon=True)
+        remote_thread.start()
+    req = _ws_request(100 + conn_id, b"/ws", struct.pack("<BQB", OP_TEXT, conn_id, CHUNK_FLAG_FINAL) + b"ping")
+    with _SESSION_OWNERS_LOCK:
+        _SESSION_OWNERS[conn_id] = (remote_registry, remote_loop)
+    try:
+        await receiver.handle(req)
+    finally:
+        with _SESSION_OWNERS_LOCK:
+            if _SESSION_OWNERS.get(conn_id) == (remote_registry, remote_loop):
+                _SESSION_OWNERS.pop(conn_id, None)
+        if remote_thread is not None:
+            asyncio.run_coroutine_threadsafe(_drain_loop_tasks(), remote_loop).result(timeout=5.0)
+            remote_loop.call_soon_threadsafe(remote_loop.stop)
+            remote_thread.join(timeout=5.0)
+            remote_loop.close()
+
+    assert replies == [(100 + conn_id, 410, b"")]
+
+
+@pytest.mark.anyio
+async def test_forward_propagates_local_task_cancellation() -> None:
+    """Verify cancelling the local task awaiting `_forward` propagates `asyncio.CancelledError`."""
+    replies: list[tuple[int, int, bytes]] = []
+    receiver = _make_echo_registry(replies)
+    started = threading.Event()
+    remote_registry = _ForwardBehaviorRegistry("block", started=started)
+    remote_loop = asyncio.new_event_loop()
+    remote_thread = threading.Thread(target=remote_loop.run_forever, daemon=True)
+    remote_thread.start()
+    conn_id = 14
+    req = _ws_request(114, b"/ws", struct.pack("<BQB", OP_TEXT, conn_id, CHUNK_FLAG_FINAL) + b"ping")
+    with _SESSION_OWNERS_LOCK:
+        _SESSION_OWNERS[conn_id] = (remote_registry, remote_loop)
+    try:
+        task = asyncio.create_task(receiver.handle(req))
+        assert await asyncio.to_thread(started.wait, 5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        with _SESSION_OWNERS_LOCK:
+            if _SESSION_OWNERS.get(conn_id) == (remote_registry, remote_loop):
+                _SESSION_OWNERS.pop(conn_id, None)
+        asyncio.run_coroutine_threadsafe(_drain_loop_tasks(), remote_loop).result(timeout=5.0)
+        remote_loop.call_soon_threadsafe(remote_loop.stop)
+        remote_thread.join(timeout=5.0)
+        remote_loop.close()
+
+    assert replies == []

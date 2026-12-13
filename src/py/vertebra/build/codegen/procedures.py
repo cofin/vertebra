@@ -1,7 +1,5 @@
 """Litestar v2/v3 parameter markers, @procedure RPC registry, and TypeScript client generator."""
 
-from __future__ import annotations
-
 import functools
 import hashlib
 import inspect
@@ -87,7 +85,7 @@ __all__ = (
 )
 
 
-class ProcedureParam(msgspec.Struct, frozen=True, gc=False):
+class ProcedureParam(msgspec.Struct, frozen=True):
     """Metadata for a single schema-visible parameter on a @procedure function."""
 
     name: str
@@ -96,7 +94,7 @@ class ProcedureParam(msgspec.Struct, frozen=True, gc=False):
     optional: bool = False
 
 
-class ProcedureInfo(msgspec.Struct, frozen=True, gc=False):
+class ProcedureInfo(msgspec.Struct, frozen=True):
     """Metadata record for a registered @procedure RPC callable."""
 
     name: str
@@ -113,7 +111,7 @@ class ProcedureInfo(msgspec.Struct, frozen=True, gc=False):
 class ProcedureRegistry:
     """Thread-safe registry of @procedure RPC functions."""
 
-    _instance: ClassVar[ProcedureRegistry | None] = None
+    _instance: "ClassVar[ProcedureRegistry | None]" = None
     _lock: ClassVar[threading.Lock] = threading.Lock()
     _procedures: dict[str, ProcedureInfo]
     _version: int

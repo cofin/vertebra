@@ -1,7 +1,5 @@
 """Asynchronous pure-Rust Google Cloud BigQuery driver."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
@@ -261,6 +259,29 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         finally:
             await cur.close()
 
+    async def execute_dml(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        job_labels: Mapping[str, str] | None = None,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        **kwargs: Any,
+    ) -> tuple[int, None]:
+        """Submit one BigQuery job and return the affected row count without an insert ID."""
+        raw = await self._run_query(
+            sql,
+            parameters,
+            job_labels=job_labels,
+            destination_table=destination_table,
+            write_disposition=write_disposition,
+            maximum_bytes_billed=maximum_bytes_billed,
+        )
+        count = raw.get("num_dml_affected_rows")
+        return (max(0, count) if type(count) is int else 0), None
+
     async def execute_with_description(
         self,
         sql: str,
@@ -273,7 +294,7 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute a query and return `(tuple_rows, column_names)`."""
-        cur = await self._execute_cursor(
+        raw = await self._run_query(
             sql,
             parameters,
             job_labels=job_labels,
@@ -281,14 +302,7 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
             write_disposition=write_disposition,
             maximum_bytes_billed=maximum_bytes_billed,
         )
-        try:
-            description = cur.description
-            if not description:
-                return [], ()
-            names = tuple(str(col[0]) for col in description)
-            return await cur.fetchall(), names
-        finally:
-            await cur.close()
+        return [tuple(row) for row in raw.get("rows", ())], tuple(raw.get("columns", ()))
 
     async def execute_script(
         self,
@@ -635,7 +649,7 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         self,
         config: ObjectTableConfig,
         *,
-        store: SyncObjectStore | AsyncObjectStore | None = None,
+        store: "SyncObjectStore | AsyncObjectStore | None" = None,
         where: str | None = None,
         limit: int | None = None,
         presign: bool = True,
@@ -700,7 +714,7 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         destination_table: str | None = None,
         write_disposition: str | None = None,
         maximum_bytes_billed: int | None = None,
-    ) -> dict[str, Any]:
+    ) -> Mapping[str, Any]:
         client = self._ensure_client()
         rewritten_sql, params_json = self._prepare_sql_and_params(sql, parameters)
         annotated_sql = BigQueryCore.annotate_sql_with_trace(rewritten_sql, self._propagator)
@@ -718,7 +732,7 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
             merged_labels or None,
         )
         self._after_query(raw)
-        return dict(raw)
+        return raw
 
     async def _fallback_insert_arrow_via_rest(
         self,

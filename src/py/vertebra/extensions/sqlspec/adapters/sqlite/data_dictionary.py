@@ -1,7 +1,5 @@
 """SQLite synchronous and asynchronous SQLSpec data dictionaries."""
 
-from __future__ import annotations
-
 from typing import ClassVar
 
 from sqlspec.data_dictionary.dialects.sqlite.dictionary import (

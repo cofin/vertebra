@@ -7,8 +7,6 @@ enforcement, page object construction, circuit-broken SSR integration with CSR
 fallback, and struct alias preservation.
 """
 
-from __future__ import annotations
-
 import hashlib
 import inspect
 import logging
@@ -17,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import msgspec
+from msgspec.inspect import is_struct
 
 from vertebra.build._assets import AssetManifest, EarlyHintsSpec, ResolvedAssetTags
 from vertebra.framework._plugins import InitPlugin
@@ -53,8 +52,8 @@ from vertebra.framework.ssr import (
 from vertebra.utils.serializers import encode_json
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.app import Vertebra
 
 __all__ = (
     "MAX_SESSION_FLASH_MESSAGES",
@@ -273,7 +272,7 @@ class InertiaResponse(msgspec.Struct, frozen=True):
 
     def __post_init__(self) -> None:
         """Convert top-level ``msgspec.Struct`` props preserving ``rename=`` aliases or copy mappings into a dict."""
-        if isinstance(self.props, msgspec.Struct):
+        if is_struct(self.props):
             converted = msgspec.to_builtins(self.props)
             if not isinstance(converted, dict):
                 msg = f"InertiaResponse.props struct must serialize to a mapping, got {type(converted).__name__}"
@@ -394,12 +393,12 @@ class InertiaPlugin(InitPlugin):
         return self._config
 
     @property
-    def async_middleware(self) -> AsyncInertiaMiddleware:
+    def async_middleware(self) -> "AsyncInertiaMiddleware":
         """Asynchronous Inertia middleware bound to the application."""
         return self._async_middleware
 
     @property
-    def sync_middleware(self) -> SyncInertiaMiddleware:
+    def sync_middleware(self) -> "SyncInertiaMiddleware":
         """Synchronous Inertia middleware bound to the application."""
         return self._sync_middleware
 
@@ -414,7 +413,7 @@ class InertiaPlugin(InitPlugin):
         client = self._async_middleware.ssr_client
         return client is not None and inspect.iscoroutinefunction(client.render)
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register Inertia middleware, redirect middleware, DI providers, SSR adoption, and shutdown hooks."""
         app_config.state["inertia_plugin"] = self
         app_config.state["inertia_config"] = self._config
@@ -455,13 +454,13 @@ class InertiaPlugin(InitPlugin):
                 app_config.on_shutdown.append(self._stop_ssr)
         return app_config
 
-    def _configure_csp_nonce(self, app: Vertebra) -> None:
+    def _configure_csp_nonce(self, app: "Vertebra") -> None:
         """Disable untrusted X-CSP-Nonce header fallback when SecurityPlugin manages CSP nonces."""
         managed = bool(app.state.get("csp_nonce_managed"))
         self._async_middleware.bind_csp_nonce_managed(managed)
         self._sync_middleware.bind_csp_nonce_managed(managed)
 
-    def _adopt_ssr_client(self, app: Vertebra) -> None:
+    def _adopt_ssr_client(self, app: "Vertebra") -> None:
         """Bind the application's SSRPlugin client and circuit breaker when the plugin has no client of its own.
 
         Runs after every plugin has initialised, so the registration order of InertiaPlugin and SSRPlugin does

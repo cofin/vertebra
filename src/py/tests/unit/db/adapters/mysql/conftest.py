@@ -1,7 +1,5 @@
 """Shared pytest fixtures for MySQL adapter unit tests."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest
@@ -14,7 +12,7 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture
-def mysql_server() -> Iterator[MySQLWireTestServer]:
+def mysql_server() -> "Iterator[MySQLWireTestServer]":
     """Start an ephemeral MySQL binary wire protocol server for deterministic unit testing."""
     srv = MySQLWireTestServer()
     yield srv

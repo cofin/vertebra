@@ -1,7 +1,5 @@
 """Synchronous and asynchronous DBRPC streaming cursors for the SHM broker."""
 
-from __future__ import annotations
-
 import contextlib
 from typing import TYPE_CHECKING, Any, cast
 
@@ -37,18 +35,16 @@ class _BaseBrokerStream:
 
     def __init__(
         self,
-        transport: _BaseBrokerTransport,
+        transport: "_BaseBrokerTransport",
         dialect_tag: int,
         engine_pool_id: int | None,
         sql: str = "",
         *,
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
-        lease: _BaseConnectionLease | None = None,
+        lease: "_BaseConnectionLease | None" = None,
         chunk_size: int = 1024,
-        chunk_source: Iterable[DBRPCResponse | bytes | str]
-        | Callable[[], Iterator[DBRPCResponse | bytes | str]]
-        | None = None,
-        on_cancel: Callable[[], None] | None = None,
+        chunk_source: "Iterable[DBRPCResponse | bytes | str] | Callable[[], Iterator[DBRPCResponse | bytes | str]] | None" = None,
+        on_cancel: "Callable[[], None] | None" = None,
     ) -> None:
         self._transport = transport
         self._dialect_tag = dialect_tag
@@ -73,7 +69,7 @@ class _BaseBrokerStream:
         return self._cancelled
 
     @property
-    def lease(self) -> _BaseConnectionLease | None:
+    def lease(self) -> "_BaseConnectionLease | None":
         """Return the broker lease bound to this stream, if any."""
         return self._lease
 
@@ -147,7 +143,7 @@ class _BaseBrokerStream:
         if self._lease is not None and not self._lease.quarantined:
             self._transport._quarantine_impl(self._lease)
 
-    def _detach_chunk_iter(self) -> Iterator[DBRPCResponse | bytes | str] | None:
+    def _detach_chunk_iter(self) -> "Iterator[DBRPCResponse | bytes | str] | None":
         self._exhausted = True
         chunk_iter = self._chunk_iter
         self._chunk_iter = None
@@ -157,7 +153,7 @@ class _BaseBrokerStream:
 class SyncBrokerStream(_BaseBrokerStream):
     """Streaming cursor over DBRPC query execution or chunk sources with cancellation quarantine."""
 
-    def __iter__(self) -> SyncBrokerStream:
+    def __iter__(self) -> "SyncBrokerStream":
         return self
 
     def __next__(self) -> DBRPCResponse:
@@ -205,14 +201,14 @@ class SyncBrokerStream(_BaseBrokerStream):
             with contextlib.suppress(Exception):
                 close_fn()
 
-    def __enter__(self) -> SyncBrokerStream:
+    def __enter__(self) -> "SyncBrokerStream":
         return self
 
     def __exit__(
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> None:
         if exc_type is not None and not self._exhausted and self._lease is not None and not self._cancelled:
             self.cancel()
@@ -223,7 +219,7 @@ class SyncBrokerStream(_BaseBrokerStream):
 class AsyncBrokerStream(_BaseBrokerStream):
     """Asynchronous streaming cursor over DBRPC query execution or chunk sources."""
 
-    def __aiter__(self) -> AsyncBrokerStream:
+    def __aiter__(self) -> "AsyncBrokerStream":
         return self
 
     async def __anext__(self) -> DBRPCResponse:
@@ -264,14 +260,14 @@ class AsyncBrokerStream(_BaseBrokerStream):
         """Mark the stream exhausted and release chunk resources idempotently."""
         await self._close_chunk_iter_async()
 
-    async def __aenter__(self) -> AsyncBrokerStream:
+    async def __aenter__(self) -> "AsyncBrokerStream":
         return self
 
     async def __aexit__(
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> None:
         if exc_type is not None and not self._exhausted and self._lease is not None and not self._cancelled:
             await self.cancel()

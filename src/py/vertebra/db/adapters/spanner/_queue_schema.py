@@ -1,7 +1,5 @@
 """Cloud Spanner queue DDL statements for GoogleSQL and Spangres dialects."""
 
-from __future__ import annotations
-
 from typing import Final
 
 __all__ = (

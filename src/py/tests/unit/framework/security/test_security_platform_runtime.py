@@ -1,7 +1,5 @@
 """Unit tests for SecurityPlugin wiring, auth sessions, shared rate limits, headers, CSRF, JWT revocation, and CLI."""
 
-from __future__ import annotations
-
 import json
 import sys
 import time
@@ -29,7 +27,7 @@ from vertebra.framework import (
     get,
     post,
 )
-from vertebra.framework._app import _make_handler_id
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.inertia import InertiaConfig, SyncInertiaMiddleware, inertia
 from vertebra.framework.security import (

@@ -1,7 +1,5 @@
 """SQLite 3.45+ WAL configuration with memory-mapped I/O and SHM broker leasing."""
 
-from __future__ import annotations
-
 import os
 from pathlib import Path
 from typing import Any, ClassVar, Self
@@ -15,7 +13,7 @@ from vertebra.db.driver._common import SQLITE_DIALECT_TAG, BaseDatabaseConfig
 __all__ = ("SQLiteConfig",)
 
 
-class SQLiteConfig(BaseDatabaseConfig, frozen=True, gc=False):
+class SQLiteConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for SQLite 3.45+ with WAL mode, memory-mapped I/O, and SHM broker leasing."""
 
     dialect: ClassVar[str] = "sqlite"

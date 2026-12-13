@@ -1,12 +1,8 @@
 """MySQL and MariaDB ADK memory stores with FULLTEXT and native VECTOR search."""
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
-
-from sqlspec.utils.serializers import from_json
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKMemoryStore,
@@ -19,7 +15,9 @@ from vertebra.extensions.sqlspec._adk import (
     returns_when_table_missing,
     returns_when_table_missing_async,
 )
+from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.mysql.adk._common import (
+    MYSQL_ADK_DIALECT,
     MYSQL_ADK_EXTENSION_OPTIONS,
     index_name,
     naive_utc,
@@ -37,6 +35,7 @@ from vertebra.extensions.sqlspec.adapters.mysql.core import (
     parse_mysql_vector,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.mysql.config import MySQLAsyncConfig, MySQLSyncConfig
@@ -51,30 +50,29 @@ __all__ = (
 _logger = logging.getLogger(__name__)
 
 
-class _MySQLADKMemorySQLMixin:
+class _MySQLADKMemorySQLMixin(_ADKMemoryStoreCore):
     """Shared MySQL/MariaDB DDL, vector/FTS query builders, and pruning SQL for ADK memory stores."""
 
     if not TYPE_CHECKING:
         __slots__ = ()
 
+    _adk_dialect = MYSQL_ADK_DIALECT
     adapter_name: ClassVar[str | None] = "vertebra_mysql"
     extension_config_options: ClassVar[frozenset[str]] = MYSQL_ADK_EXTENSION_OPTIONS
     _max_table_name_parts: ClassVar[int] = 2
 
-    _config: Any
-    _enabled: bool
-    _memory_table: str
     _use_fts: bool
     _max_results: int
     _vector_dimensions: int
     _owner_id_column_ddl: str | None
     _owner_id_column_name: str | None
-    _json_serializer: Any
-    _json_deserializer: Any
     _vector_requested: bool
     _vector_resolved: bool
     _native_vector: bool
     _is_mariadb: bool
+
+    def _memory_cutoff(self, days: int) -> tuple[str, int]:
+        return "(UTC_TIMESTAMP(6) - INTERVAL ? DAY)", int(days)
 
     def _init_common(self, config: Any) -> None:
         self._json_serializer, self._json_deserializer = resolve_mysql_json_codecs(config)
@@ -153,9 +151,6 @@ class _MySQLADKMemorySQLMixin:
             f"    INDEX {index_name(self._memory_table, 'session')} (session_id){fts_clause}{fk_clause}\n"
             f") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci{table_options};"
         )
-
-    def _drop_memory_table_sql(self) -> list[str]:
-        return [f"DROP TABLE IF EXISTS {self._memory_table}"]
 
     def _build_memory_insert_statement(
         self,
@@ -310,37 +305,11 @@ class _MySQLADKMemorySQLMixin:
             return records[:limit_value]
         return records
 
-    def _delete_by_session_sql_and_params(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-    ) -> tuple[str, tuple[str, str, str]]:
-        sql = f"DELETE FROM {self._memory_table} WHERE session_id = ? AND app_name = ? AND user_id = ?"
-        return sql, (session_id, app_name, user_id)
-
-    def _delete_older_than_sql_and_params(
-        self,
-        days: int,
-        app_name: str | None,
-        scope: str | None,
-    ) -> tuple[str, tuple[Any, ...]]:
-        clauses = ["inserted_at < (UTC_TIMESTAMP(6) - INTERVAL ? DAY)"]
-        params: list[Any] = [int(days)]
-        if app_name is not None:
-            clauses.append("app_name = ?")
-            params.append(app_name)
-        if scope is not None:
-            clauses.append("scope = ?")
-            params.append(scope)
-        sql = f"DELETE FROM {self._memory_table} WHERE {' AND '.join(clauses)}"
-        return sql, tuple(params)
-
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_mysql_table_missing(exc)
 
     @staticmethod
-    def _memory_row_to_record(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredMemory:
+    def _memory_row_to_record(row: Mapping[str, Any], *, deserializer: Any = decode_json) -> StoredMemory:
         """Decode a MySQL memory row mapping into a ``StoredMemory``."""
         metadata_val = row.get("metadata_json")
         return cast(
@@ -403,7 +372,7 @@ class MySQLSyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
         "_vector_resolved",
     )
 
-    def __init__(self, config: MySQLSyncConfig, *, read_config: MySQLSyncConfig | None = None) -> None:
+    def __init__(self, config: "MySQLSyncConfig", *, read_config: "MySQLSyncConfig | None" = None) -> None:
         """Initialize the synchronous MySQL ADK memory store."""
         super().__init__(config, read_config=read_config)
 
@@ -477,7 +446,7 @@ class MySQLAsyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
         "_vector_resolved",
     )
 
-    def __init__(self, config: MySQLAsyncConfig, *, read_config: MySQLAsyncConfig | None = None) -> None:
+    def __init__(self, config: "MySQLAsyncConfig", *, read_config: "MySQLAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous MySQL ADK memory store."""
         super().__init__(config, read_config=read_config)
 

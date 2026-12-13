@@ -1,7 +1,5 @@
 """Template-method SQLSpec dispatch bases and shared configuration wrappers over Vertebra drivers."""
 
-from __future__ import annotations
-
 from vertebra.extensions.sqlspec._driver.base import (
     BaseAsyncDriver,
     BaseSyncDriver,
@@ -74,6 +72,7 @@ from vertebra.extensions.sqlspec._driver.contexts import (
 from vertebra.extensions.sqlspec._driver.contexts import (
     _rollback_connection_sync as _rollback_connection_sync,
 )
+from vertebra.extensions.sqlspec._statement import build_cached_statement_config, native_statement_config
 
 __all__ = (
     "AsyncAdapterConfig",
@@ -82,4 +81,6 @@ __all__ = (
     "InitializedConnections",
     "LazyStoreAttr",
     "SyncAdapterConfig",
+    "build_cached_statement_config",
+    "native_statement_config",
 )

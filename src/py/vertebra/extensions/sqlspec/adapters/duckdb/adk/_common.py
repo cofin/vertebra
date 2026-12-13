@@ -1,17 +1,21 @@
 """Shared constants and identifier helpers for DuckDB ADK stores."""
 
-from __future__ import annotations
-
 from typing import Final
 
+from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
 from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     format_duckdb_identifier,
     split_schema_and_table,
 )
 
 __all__ = (
+    "DUCKDB_ADK_DIALECT",
     "DUCKDB_ADK_EXTENSION_OPTIONS",
     "duckdb_index_name",
+)
+
+DUCKDB_ADK_DIALECT: Final = ADKSQLDialect(
+    "qmark", include_zero_offset=True, delete_events_explicitly=True, delete_returning_clause=" RETURNING 1 AS deleted"
 )
 
 DUCKDB_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(

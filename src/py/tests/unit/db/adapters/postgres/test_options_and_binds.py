@@ -1,7 +1,5 @@
 """Unit tests for PostgreSQL libpq option resolution and lexical bind compiler."""
 
-from __future__ import annotations
-
 from pathlib import Path
 from typing import Any
 

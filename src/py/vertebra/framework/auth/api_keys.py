@@ -1,7 +1,5 @@
 """Opaque API-key codec, digest-only store, coalesced usage buffering, lifecycle service, and mechanism."""
 
-from __future__ import annotations
-
 import base64
 import binascii
 import hashlib
@@ -465,7 +463,7 @@ class BufferedAPIKeyUsage:
         await self.flush(force=True)
 
 
-class APIKeyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class APIKeyConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration for API-key storage, pepper, header extraction, and usage buffering."""
 
     store: APIKeyStore

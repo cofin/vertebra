@@ -1,7 +1,5 @@
 """Well-known agent card offload metadata and response handler."""
 
-from __future__ import annotations
-
 import hashlib
 from typing import TYPE_CHECKING, Any, cast
 
@@ -35,7 +33,7 @@ class WellKnownAgentCardOffload(msgspec.Struct, frozen=True, gc=False, kw_only=T
         *,
         path: str = "/.well-known/agent-card.json",
         max_age: int = 300,
-    ) -> WellKnownAgentCardOffload:
+    ) -> "WellKnownAgentCardOffload":
         """Construct an offload descriptor from an AgentCard object or dictionary."""
         ensure_module("litestar_mcp", package="litestar-mcp")
         if hasattr(card, "model_dump_json"):
@@ -58,11 +56,11 @@ class WellKnownAgentCardOffload(msgspec.Struct, frozen=True, gc=False, kw_only=T
         config: Any,
         registry: Any = None,
         *,
-        tool_names: Iterable[str] | None = None,
-        skill_names: Iterable[str] | None = None,
+        tool_names: "Iterable[str] | None" = None,
+        skill_names: "Iterable[str] | None" = None,
         path: str = "/.well-known/mcp.json",
         max_age: int = 300,
-    ) -> WellKnownAgentCardOffload:
+    ) -> "WellKnownAgentCardOffload":
         """Construct an offload descriptor for canonical `/.well-known/mcp.json` discovery."""
         ensure_module("litestar_mcp", package="litestar-mcp")
         payload = render_well_known_mcp_json(config, registry, tool_names=tool_names, skill_names=skill_names)
@@ -70,14 +68,14 @@ class WellKnownAgentCardOffload(msgspec.Struct, frozen=True, gc=False, kw_only=T
         etag = f'"{digest}"'
         return cls(path=path, body_bytes=payload, etag=etag, max_age=max_age)
 
-    def matches_if_none_match(self, connection: ASGIConnection[Any, Any, Any, Any]) -> bool:
+    def matches_if_none_match(self, connection: "ASGIConnection[Any, Any, Any, Any]") -> bool:
         """Return True if the incoming request If-None-Match header matches this card's ETag."""
         header_val = connection.headers.get("if-none-match")
         if not header_val:
             return False
         return header_val.strip() in {self.etag, f"W/{self.etag}", "*"}
 
-    def create_response(self, connection: ASGIConnection[Any, Any, Any, Any]) -> Response[bytes]:
+    def create_response(self, connection: "ASGIConnection[Any, Any, Any, Any]") -> "Response[bytes]":
         """Create an HTTP 200 or 304 response with ETag and Cache-Control headers."""
         ensure_module("litestar_mcp", package="litestar-mcp")
         response_mod = ensure_module("litestar.response", package="litestar")

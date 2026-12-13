@@ -5,11 +5,11 @@ from typing import Any
 
 import pytest
 
-from tests.unit.server._server_doubles import _SubmitCollector
 from vertebra import FromQuery, NotAuthorizedException, Route, Vertebra, get, post
 from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework.middleware import NextHandler
-from vertebra.server import _responses
+from vertebra.server import responses
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, dispatch_batch, partition_batch
@@ -161,6 +161,20 @@ async def test_handle_dispatches_bare_prefix_as_root(path: str) -> None:
 
     status, body = await _status_and_body(_runner(Vertebra(route_handlers=[index])), Request.from_parts("GET", path))
     assert (status, body) == (200, b"/")
+
+
+@pytest.mark.parametrize("suffix", ["/items/", "//items/"])
+async def test_mounted_handler_preserves_raw_path(suffix: str) -> None:
+    """Native handlers see the normalized route and the original suffix bytes."""
+
+    @get("/items")
+    def items(request: Request) -> dict[str, str]:
+        return {"path": request.path, "raw": request.raw_path.decode("ascii")}
+
+    runner = _runner(Vertebra(route_handlers=[items]))
+    status, body = await _status_and_body(runner, Request.from_parts("GET", f"/sub{suffix}"))
+    assert status == 200
+    assert decode_json(body) == {"path": "/items", "raw": suffix}
 
 
 async def test_handle_reports_mounted_method_not_allowed() -> None:
@@ -358,6 +372,10 @@ def _build_children_root() -> Vertebra:
         ("/sub/deep/deeper/ping", {"app": "deeper", "path": "/ping"}),
         ("/sub/asgi/x", {"kind": "asgi", "root_path": "/sub/asgi", "path": "/x"}),
         ("/sub/wsgi/x", {"kind": "wsgi", "script_name": "/sub/wsgi", "path_info": "/x"}),
+        ("/sub/asgi/items/", {"kind": "asgi", "root_path": "/sub/asgi", "path": "/items/"}),
+        ("/sub//asgi//items/", {"kind": "asgi", "root_path": "/sub/asgi", "path": "//items/"}),
+        ("/sub/wsgi/items/", {"kind": "wsgi", "script_name": "/sub/wsgi", "path_info": "/items/"}),
+        ("/sub//wsgi//items/", {"kind": "wsgi", "script_name": "/sub/wsgi", "path_info": "//items/"}),
         ("/sub/rsgi/x", None),
         ("/sub/other", {"app": "sub", "rest": "other"}),
     ],
@@ -615,7 +633,7 @@ async def test_run_streams_mounted_handler_frames(monkeypatch: pytest.MonkeyPatc
     """A streamed mounted response reaches the stream sink in order and ends with the final flag."""
     frames: list[tuple[int, int, int, bytes]] = []
     monkeypatch.setattr(
-        _responses,
+        responses.streaming,
         "submit_stream_frame",
         lambda req_id, status, flags, _headers, chunk: frames.append((req_id, status, flags, bytes(chunk))),
     )
@@ -641,12 +659,12 @@ def test_dispatch_batch_schedules_vertebra_mount() -> None:
     """``dispatch_batch`` runs a ``"vertebra"`` mount entry through the runner on the event loop pool."""
     root = _build_wrapped_root(root_middleware=(_path_recorder("x-root-path"),))
     mounts: list[tuple[str, Any, str]] = [("/sub", _root_runner(root), "vertebra")]
-    collector = _SubmitCollector()
     pool = EventLoopPool(size=1)
     try:
         batch = [Request.from_parts("GET", "/sub/ping", request_id=5, handler_id=_MOUNT_HANDLER_MASK | 0)]
-        dispatch_batch(partition_batch(batch, {}, mounts), mounts, pool, submit=collector.append)
-        submitted = collector.wait_for(1)
+        with NativeSink() as collector:
+            dispatch_batch(partition_batch(batch, {}, mounts), mounts, pool)
+            submitted = collector.wait_for(1)
     finally:
         pool.stop()
     assert (submitted[0].request_id, submitted[0].status, bytes(submitted[0].body)) == (5, 200, b"pong")
@@ -658,7 +676,7 @@ def test_dispatch_batch_vertebra_mount_requires_scheduler() -> None:
     mounts: list[tuple[str, Any, str]] = [("/sub", _root_runner(_build_wrapped_root()), "vertebra")]
     batch = [Request.from_parts("GET", "/sub/ping", handler_id=_MOUNT_HANDLER_MASK | 0)]
     with pytest.raises(RuntimeError, match="EventLoopPool"):
-        dispatch_batch(partition_batch(batch, {}, mounts), mounts, None, submit=lambda _r: None)
+        dispatch_batch(partition_batch(batch, {}, mounts), mounts, None)
 
 
 _ROOT_LATE_DOCUMENT = DiscoveryDocument(path="/.well-known/late", body=b'{"doc":"root"}')
@@ -701,17 +719,16 @@ def test_dispatch_batch_serves_root_discovery_document_over_root_mount(
             method, "/.well-known/late", request_id=9, handler_id=_MOUNT_HANDLER_MASK | 0, headers=headers
         )
     ]
-    collector = _SubmitCollector()
     pool = EventLoopPool(size=1)
     try:
-        dispatch_batch(
-            partition_batch(batch, {}, mounts, discovery_documents=root._discovery_documents),
-            mounts,
-            pool,
-            submit=collector.append,
-            exception_context=_build_exception_context(root, None),
-        )
-        submitted = collector.wait_for(1)
+        with NativeSink() as collector:
+            dispatch_batch(
+                partition_batch(batch, {}, mounts, discovery_documents=root._discovery_documents),
+                mounts,
+                pool,
+                exception_context=_build_exception_context(root, None),
+            )
+            submitted = collector.wait_for(1)
     finally:
         pool.stop()
     response = submitted[0]
@@ -747,3 +764,86 @@ def test_partition_batch_sends_options_to_a_document_only_with_preflight_headers
         "mount": [idx for idx, _req in plan.mounts.get("", [])],
     }
     assert groups == {"discovery": [], "mount": []} | {expected_group: [0]}
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/tenants/42/items/7", {"item_id": 7, "path": "/items/7"}),
+        ("/tenants/42", {"item_id": 0, "path": "/"}),
+    ],
+)
+async def test_handle_strips_parameterized_prefix_and_binds_child_params(
+    path: str,
+    expected: dict[str, int | str],
+) -> None:
+    """A parameterized mount prefix strips by segment count and passes dict path params to ``Request.from_parts``."""
+
+    @get("/")
+    def index(request: Request) -> dict[str, int | str]:
+        return {"item_id": 0, "path": request.path}
+
+    @get("/items/{item_id:int}")
+    def read_item(request: Request, item_id: int) -> dict[str, int | str]:
+        return {"item_id": item_id, "path": request.path}
+
+    sub = Vertebra(route_handlers=[index, read_item])
+    runner = _runner(sub, prefix="/tenants/{tenant_id:int}")
+    response = await runner.handle(Request.from_parts("GET", path))
+    assert response.status == 200
+    assert decode_json(bytes(response.body)) == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "preflight", "expected_status", "expected_body"),
+    [
+        ("GET", (), 200, b'{"doc":"mounted"}'),
+        ("OPTIONS", (("access-control-allow-origin", "*"),), 204, b""),
+        ("OPTIONS", (), 200, b"child-options"),
+    ],
+    ids=["get-doc-wins", "options-preflight-wins", "options-without-preflight-falls-through"],
+)
+async def test_mounted_discovery_document_precedence_over_root_child(
+    method: str,
+    preflight: tuple[tuple[str, str], ...],
+    expected_status: int,
+    expected_body: bytes,
+) -> None:
+    """Mounted discovery documents beat child mounts for ``GET`` and preflight ``OPTIONS`` only."""
+    child = Vertebra(
+        route_handlers=[Route(method="OPTIONS", path="/.well-known/x.json", handler=lambda: "child-options")]
+    )
+    sub = Vertebra()
+    sub.mount("/", child)
+    sub.publish_discovery_document(
+        DiscoveryDocument(path="/.well-known/x.json", body=b'{"doc":"mounted"}', preflight_headers=preflight)
+    )
+    root = _mounted(sub)
+    response = await _root_runner(root).handle(Request.from_parts(method, "/sub/.well-known/x.json"))
+    assert (response.status, bytes(response.body)) == (expected_status, expected_body)
+
+
+@pytest.mark.parametrize("protocol", ["asgi", "wsgi"])
+async def test_nested_mount_forwards_concrete_prefix_and_path_params(protocol: str) -> None:
+    """A protocol child sees the concrete root and any captures from both mount levels."""
+
+    async def capture(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        await receive()
+        body = encode_json_bytes([scope["root_path"], scope["path"], scope["path_params"]])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": body})
+
+    sub = Vertebra()
+    if protocol == "asgi":
+        sub.mount("/projects/{project_id:int}", capture, protocol="asgi")
+    else:
+        sub.mount("/projects/{project_id:int}", _wsgi_echo, protocol="wsgi")
+    runner = _root_runner(_mounted(sub, "/tenants/{tenant_id:int}"))
+    req = Request.from_parts("GET", "/tenants//42//projects/9//tasks/", path_params={"tenant_id": "42"})
+    response = await runner.handle(req)
+    assert response.status == 200
+    payload = decode_json(bytes(response.body))
+    if protocol == "asgi":
+        assert payload == ["/tenants/42/projects/9", "//tasks/", {"tenant_id": "42", "project_id": "9"}]
+    else:
+        assert payload == {"kind": "wsgi", "script_name": "/tenants/42/projects/9", "path_info": "//tasks/"}

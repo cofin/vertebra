@@ -1,14 +1,12 @@
 """Unit tests for CsrfMiddleware token signing, header/cookie verification, and path exclusions."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import pytest
 
 from tests.unit.framework.security._security_doubles import _CSRF_SECRET, _status_route
 from vertebra._vertebra import Request
-from vertebra.framework._app import Vertebra, _make_handler_id
+from vertebra.framework.app import Vertebra, _make_handler_id
 from vertebra.framework.security import (
     CsrfConfig,
     CsrfMiddleware,

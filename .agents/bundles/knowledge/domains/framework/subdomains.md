@@ -49,8 +49,8 @@ sources:
     resource: repo:src/py/vertebra/framework/security/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/security/__init__.py)"
   - id: src-framework-security-plugin-py
-    resource: repo:src/py/vertebra/framework/security/plugin.py
-    title: "Python implementation module (src/py/vertebra/framework/security/plugin.py)"
+    resource: repo:src/py/vertebra/framework/security/_plugin/core.py
+    title: "Python implementation module (src/py/vertebra/framework/security/_plugin/core.py)"
   - id: src-framework-autowire-py
     resource: repo:src/py/vertebra/framework/autowire.py
     title: "Python implementation module (src/py/vertebra/framework/autowire.py)"
@@ -166,7 +166,7 @@ sources:
     resource: repo:src/py/vertebra/framework/security/_config.py::TokenCookieConfig
     title: "HttpOnly access and refresh token cookie configuration"
   - id: token-endpoints
-    resource: repo:src/py/vertebra/framework/security/_token_endpoints.py
+    resource: repo:src/py/vertebra/framework/security/_plugin/token_routes.py
     title: "Built-in refresh and logout endpoints and token-pair DI providers"
   - id: test-builtin-token-endpoints
     resource: repo:src/py/tests/unit/framework/security/test_security_platform_e2e.py::test_e2e_builtin_token_endpoints_browser_native_logout_and_cli
@@ -226,7 +226,7 @@ sources:
 | `AutowirePlugin` | [`framework/autowire.py`](../../../../../src/py/vertebra/framework/autowire.py) | `InitPlugin` | Scans `AutowireConfig.domain_packages`, registers discovered services as `Provider(svc_cls, key=svc_cls, kind="type", scope=service_scope)` dependencies, stores `autowire_loader`, and registers discovered controllers. |
 | `QueuePlugin` | [`framework/queues/plugin.py`](../../../../../src/py/vertebra/framework/queues/plugin.py)[^src-framework-queues-plugin-py] | `InitPlugin` | Wires `QueueService` into `app_config.state`, registers `tasks=[...]`, binds `QueueService` to the app DI container (`on_app_ready`), registers `TypeDependency[QueueService]` + `queue_service`, and appends `service.close` to `on_shutdown`. One plugin instance serves one application; binding it to a second raises `ImproperConfigurationError`. |
 | `ChannelsPlugin` | [`framework/channels.py`](../../../../../src/py/vertebra/framework/channels.py) | `InitPlugin` | Constructs `ChannelsBackend`, stores it in `app_config.state`, registers `TypeDependency[ChannelsBackend]` / `TypeDependency[ChannelBus]` + `channels`, and wires `aclose`/`close` on shutdown. |
-| `SecurityPlugin` | [`framework/security/plugin.py`](../../../../../src/py/vertebra/framework/security/plugin.py)[^src-framework-security-plugin-py] | `InitPlugin` | Registers `SecurityConfig`, `JWTAuthGuard`, `JWKSConfig`/`JWKSVerifier`, Cloud Run IAP (`iap=IapConfig(...)`), `exclude_paths`-aware CSRF and rate-limit guards (`TooManyRequestsException` + `Retry-After`), and `SecurityContext` / `Principal` DI providers. `token_pairs=TokenPairService(...)` adds `TokenPairService`, `RefreshTokenService`, and `RefreshTokenStore` providers; `token_routes=TokenRouteConfig()` adds the built-in `POST /auth/refresh` and `POST /auth/logout` endpoints. [^token-endpoints] |
+| `SecurityPlugin` | [`framework/security/_plugin/core.py`](../../../../../src/py/vertebra/framework/security/_plugin/core.py)[^src-framework-security-plugin-py] | `InitPlugin` | Registers `SecurityConfig`, `JWTAuthGuard`, `JWKSConfig`/`JWKSVerifier`, Cloud Run IAP (`iap=IapConfig(...)`), `exclude_paths`-aware CSRF and rate-limit guards (`TooManyRequestsException` + `Retry-After`), and `SecurityContext` / `Principal` DI providers. `token_pairs=TokenPairService(...)` adds `TokenPairService`, `RefreshTokenService`, and `RefreshTokenStore` providers; `token_routes=TokenRouteConfig()` adds the built-in `POST /auth/refresh` and `POST /auth/logout` endpoints. [^token-endpoints] |
 | `PasskeyPlugin` / `OAuthPlugin` / `AppAssociationsPlugin` | [`framework/auth/`](../../../../../src/py/vertebra/framework/auth/oauth.py)[^src-framework-auth-oauth-py] | `InitPlugin` | Registers `PasskeyService`, `OAuthClient`, and `AppAssociations` in `state` and DI and publishes Apple/Android well-known discovery manifests with ETags. `OAuthPlugin` appends `OAuthClient.aclose` to `on_shutdown`; `PasskeyPlugin` never closes its store. |
 | `StoragePlugin` / `StoresPlugin` | [`framework/storage.py`](../../../../../src/py/vertebra/framework/storage.py)[^src-framework-storage-py] / [`framework/stores.py`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py] | `InitPlugin` | Registers named sync/async object stores (`SyncStorageRegistry`, `AsyncStorageRegistry`) and key-value stores (`BaseKeyValueStore`, `app.stores`) in DI and shutdown cleanup. `StoragePlugin` keys are `storage` / `sync_storage` for the default alias and `<alias>_storage` / `<alias>_sync_storage` for the others; `StoresPlugin` keys are `<name>_store`. |
 | `InertiaPlugin` / `SSRPlugin` / `HTMXPlugin` / `VitePlugin` | [`framework/htmx.py`](../../../../../src/py/vertebra/framework/htmx.py)[^src-framework-htmx-py] / [`framework/ssr/`](../../../../../src/py/vertebra/framework/ssr/__init__.py)[^src-framework-ssr-init-py] / [`framework/vite.py`](../../../../../src/py/vertebra/framework/vite.py)[^src-framework-vite-py] | `InitPlugin` | Registers Inertia v3 native route negotiation, QuickJS/sidecar SSR pools, request-scoped `HTMXRequest` + native `HTMXResponse` dispatch, and `ViteBridge` helpers. |
@@ -293,7 +293,7 @@ The browser passkey integration fixture uses a Chromium virtual authenticator fo
 [^associations]: `src/py/vertebra/framework/auth/associations.py` and `docs/usage/native-webview-identity/native-apps.md`.
 [^refresh-tokens]: `src/py/vertebra/framework/security/refresh_tokens.py` — `RefreshTokenService`, `TokenPairService`, and the refresh-token stores in `_refresh_stores.py`.
 [^token-cookies]: `src/py/vertebra/framework/security/_config.py::TokenCookieConfig` — HttpOnly access and refresh token cookies; `jwt_cookie` mechanism in `security/plugin.py`.
-[^token-endpoints]: `src/py/vertebra/framework/security/_token_endpoints.py` — `register_token_endpoints`, the refresh and logout handlers built from client-key and access-verification callables, and the outcome-to-status mapping; startup checks in `SecurityPlugin._validate_token_pairs`.
+[^token-endpoints]: `src/py/vertebra/framework/security/_plugin/token_routes.py` — `register_token_endpoints`, the refresh and logout handlers built from client-key and access-verification callables, and the outcome-to-status mapping; startup checks in `SecurityPlugin._validate_token_pairs`.
 [^test-builtin-token-endpoints]: `src/py/tests/unit/framework/security/test_security_platform_e2e.py::test_e2e_builtin_token_endpoints_browser_native_logout_and_cli` — browser cookie and native Bearer refresh, CSRF enforcement, device-scoped logout, and the CLI route report for the built-in endpoints.
 [^test-token-endpoints]: `src/py/tests/unit/framework/security/test_token_endpoints.py` — every refresh failure in cookie and Bearer mode, body-token versus cookie clearing, logout store failure, cross-subject logout, route metadata, and late route collisions.
 [^identity-verification]: `src/py/tests/integration/framework/test_passkey_browser.py`, `src/py/tests/unit/framework/test_oauth_pkce.py`, `docs/usage/native-webview-identity/passkeys.md`, and `docs/usage/native-webview-identity/oauth.md`.
@@ -303,7 +303,7 @@ The browser passkey integration fixture uses a Chromium virtual authenticator fo
 [^src-framework-di-init-py]: `src/py/vertebra/framework/di/__init__.py` — Python implementation module (src/py/vertebra/framework/di/__init__.py).
 [^src-framework-params-init-py]: `src/py/vertebra/framework/params/__init__.py` — Python implementation module (src/py/vertebra/framework/params/__init__.py).
 [^src-framework-security-init-py]: `src/py/vertebra/framework/security/__init__.py` — Python implementation module (src/py/vertebra/framework/security/__init__.py).
-[^src-framework-security-plugin-py]: `src/py/vertebra/framework/security/plugin.py` — Python implementation module (src/py/vertebra/framework/security/plugin.py).
+[^src-framework-security-plugin-py]: `src/py/vertebra/framework/security/_plugin/core.py` — Python implementation module (src/py/vertebra/framework/security/_plugin/core.py).
 [^src-framework-autowire-py]: `src/py/vertebra/framework/autowire.py` — Python implementation module (src/py/vertebra/framework/autowire.py).
 [^src-framework-htmx-py]: `src/py/vertebra/framework/htmx.py` — Python implementation module (src/py/vertebra/framework/htmx.py).
 [^src-framework-ssr-init-py]: `src/py/vertebra/framework/ssr/__init__.py` — Python implementation module (src/py/vertebra/framework/ssr/__init__.py).

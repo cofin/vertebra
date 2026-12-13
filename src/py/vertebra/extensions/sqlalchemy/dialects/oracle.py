@@ -1,7 +1,5 @@
 """SQLAlchemy 2.1 synchronous and asynchronous dialects for Oracle (+vtb / +vertebra)."""
 
-from __future__ import annotations
-
 import re
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast

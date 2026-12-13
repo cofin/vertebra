@@ -1,9 +1,11 @@
 """Unit tests for pre-seeded ScopeState.body, dual v2/v3 direct HTTPRouteHandler dispatch, and Channels/Store swaps."""
 
 import asyncio
+import gc
 import inspect
 import uuid
 import warnings
+import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,9 +28,10 @@ from vertebra.extensions.litestar.fastpath import (
     dispatch_handler_direct,
     preseed_scope_body,
 )
+from vertebra.extensions.litestar.mcp.a2a import LitestarA2AMount
 from vertebra.extensions.litestar.offload import _is_empty_sentinel
 from vertebra.extensions.litestar.plugin import VertebraPlugin
-from vertebra.extensions.litestar.router import extract_routes
+from vertebra.extensions.litestar.router import ExtractedRoute, extract_routes
 from vertebra.extensions.litestar.store import (
     MemoryStore,
     swap_response_cache_store,
@@ -1464,3 +1467,50 @@ async def test_litestar_fastpath_v3_jsonbody_head_sync_to_thread_and_store_expor
     assert await ns_b.get("k") == b"9"
 
     _ = v3_body
+
+
+class _LitestarCycleAnchor:
+    """Weak-referenceable helper holding a back-reference to a Litestar struct instance."""
+
+    owner: Any = None
+
+
+@pytest.mark.parametrize(
+    "struct_cls",
+    [
+        pytest.param(CompiledRoute, id="compiled-route"),
+        pytest.param(VertebraConfig, id="vertebra-config"),
+        pytest.param(ExtractedRoute, id="extracted-route"),
+        pytest.param(LitestarA2AMount, id="a2a-mount"),
+    ],
+)
+def test_litestar_extension_structs_enable_gc(struct_cls: type[msgspec.Struct]) -> None:
+    """Audited Litestar extension structs run with cyclic GC enabled."""
+    assert struct_cls.__struct_config__.gc is True
+
+
+def test_litestar_compiled_route_collects_cyclic_metadata_references() -> None:
+    """Litestar CompiledRoute participates in cyclic GC and reclaims reference cycles."""
+    anchor = _LitestarCycleAnchor()
+    anchor_ref = weakref.ref(anchor)
+    compiled = CompiledRoute(
+        handler_id=42,
+        method="GET",
+        path_template="/cycle",
+        route=anchor,
+        route_handler=None,
+        kwargs_model=None,
+        request_class=None,
+        has_guards=False,
+        has_middleware=False,
+        has_before_send=False,
+        after_response=None,
+        handler_owns_get_response=False,
+    )
+    anchor.owner = compiled
+
+    del compiled
+    del anchor
+    gc.collect()
+
+    assert anchor_ref() is None

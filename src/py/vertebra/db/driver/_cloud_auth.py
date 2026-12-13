@@ -1,7 +1,5 @@
 """Shared cloud database token snapshot, provider protocol, and cache helpers."""
 
-from __future__ import annotations
-
 import inspect
 import threading
 import time
@@ -129,9 +127,9 @@ def _reject_awaitable(raw: object, msg: str) -> None:
 
 def _resolve_snapshot_sync(
     slot: _TokenCacheSlot,
-    clock: Callable[[], float] | None,
+    clock: "Callable[[], float] | None",
     refresh_margin_seconds: float,
-    fetch_fn: Callable[[float], TokenSnapshot],
+    fetch_fn: "Callable[[float], TokenSnapshot]",
     *,
     force_refresh: bool,
 ) -> str:
@@ -156,9 +154,9 @@ def _resolve_snapshot_sync(
 
 async def _resolve_snapshot_async(
     slot: _TokenCacheSlot,
-    clock: Callable[[], float] | None,
+    clock: "Callable[[], float] | None",
     refresh_margin_seconds: float,
-    fetch_fn: Callable[[float], Awaitable[TokenSnapshot]],
+    fetch_fn: "Callable[[float], Awaitable[TokenSnapshot]]",
     *,
     force_refresh: bool,
 ) -> str:

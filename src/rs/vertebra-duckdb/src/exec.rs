@@ -7,7 +7,7 @@ use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use duckdb::types::Value as DuckValue;
-use duckdb::{Connection, params_from_iter};
+use duckdb::{CachedStatement, Connection, Statement, params_from_iter};
 use vertebra_db::arrow_ffi::{ArrowFfiInput, project_record_batch, resolve_column_indices};
 use vertebra_db::arrow_shm::{ShmArrowFrameHeader, ShmArrowStreamWriter};
 use vertebra_db::py_broker::next_shm_name;
@@ -17,7 +17,7 @@ use crate::inner::{
     ArrowResultPayload, BoundParams, BulkLoadSource, QueryResultSet, ShmArrowPayload,
     TxBulkLoadSource,
 };
-use crate::sql::{is_read_only_sql, normalize_named_sql, validate_sql_identifier};
+use crate::sql::validate_sql_identifier;
 
 fn resolve_ordered_params<'a>(
     stmt: &duckdb::Statement<'_>,
@@ -88,26 +88,61 @@ fn resolve_ordered_params<'a>(
     }
 }
 
+enum PreparedStatement<'conn> {
+    Cached(CachedStatement<'conn>),
+    Fresh(Statement<'conn>),
+}
+
+impl PreparedStatement<'_> {
+    fn run<T>(
+        mut self,
+        f: impl FnOnce(&mut Statement<'_>) -> Result<T, DuckDBClientError>,
+    ) -> Result<T, DuckDBClientError> {
+        let result = match &mut self {
+            Self::Cached(stmt) => f(stmt),
+            Self::Fresh(stmt) => f(stmt),
+        };
+        if result.is_err()
+            && let Self::Cached(stmt) = self
+        {
+            stmt.discard();
+        }
+        result
+    }
+}
+
+fn prepare_statement<'conn>(
+    conn: &'conn Connection,
+    sql: &str,
+    use_statement_cache: bool,
+) -> duckdb::Result<PreparedStatement<'conn>> {
+    if use_statement_cache {
+        conn.prepare_cached(sql).map(PreparedStatement::Cached)
+    } else {
+        conn.prepare(sql).map(PreparedStatement::Fresh)
+    }
+}
+
 pub(crate) fn execute_statement_on_conn(
     conn: &mut Connection,
     sql: &str,
-    named_sql: &str,
     params: &BoundParams,
+    use_statement_cache: bool,
 ) -> Result<i64, DuckDBClientError> {
-    let effective_sql = match params {
-        BoundParams::Named(_) => named_sql,
-        _ => sql,
-    };
-    let mut stmt = match conn.prepare(effective_sql) {
+    let prepared = match prepare_statement(conn, sql, use_statement_cache) {
         Ok(s) => s,
         Err(duckdb::Error::MultipleStatement) if params.is_empty() => {
-            conn.execute_batch(effective_sql)
+            conn.execute_batch(sql)
                 .map_err(DuckDBClientError::from_duckdb)?;
             return Ok(0);
         }
         Err(e) => return Err(DuckDBClientError::from_duckdb(e)),
     };
-    let ordered = resolve_ordered_params(&stmt, params)?;
+    prepared.run(|stmt| run_execute(stmt, params))
+}
+
+fn run_execute(stmt: &mut Statement<'_>, params: &BoundParams) -> Result<i64, DuckDBClientError> {
+    let ordered = resolve_ordered_params(stmt, params)?;
     let changed = stmt
         .execute(params_from_iter(ordered))
         .map_err(DuckDBClientError::from_duckdb)?;
@@ -117,42 +152,57 @@ pub(crate) fn execute_statement_on_conn(
 pub(crate) fn query_rows_on_conn(
     conn: &mut Connection,
     sql: &str,
-    named_sql: &str,
+    params: &BoundParams,
+    cancel_flag: &Arc<AtomicBool>,
+    use_statement_cache: bool,
+) -> Result<QueryResultSet, DuckDBClientError> {
+    let prepared = prepare_statement(conn, sql, use_statement_cache)
+        .map_err(DuckDBClientError::from_duckdb)?;
+    prepared.run(|stmt| collect_rows(stmt, params, cancel_flag))
+}
+
+fn collect_rows(
+    stmt: &mut Statement<'_>,
     params: &BoundParams,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<QueryResultSet, DuckDBClientError> {
-    let effective_sql = match params {
-        BoundParams::Named(_) => named_sql,
-        _ => sql,
-    };
-    let mut stmt = conn
-        .prepare(effective_sql)
-        .map_err(DuckDBClientError::from_duckdb)?;
-    let ordered = resolve_ordered_params(&stmt, params)?;
-    let mut rows = stmt
-        .query(params_from_iter(ordered))
+    let ordered = resolve_ordered_params(stmt, params)?;
+    stmt.execute(params_from_iter(ordered))
         .map_err(DuckDBClientError::from_duckdb)?;
 
+    // The executed schema is available even when no rows match.
+    let schema = stmt.schema();
+    let col_count = schema.fields().len();
+    let mut columns = Vec::with_capacity(col_count);
+    let mut null_columns = Vec::with_capacity(col_count);
+    let mut json_col_flags = Vec::new();
+    for (idx, field) in schema.fields().iter().enumerate() {
+        columns.push(field.name().clone());
+        null_columns.push(matches!(field.data_type(), DataType::Null));
+        if matches!(
+            field.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) && stmt
+            .column_logical_type(idx)
+            .get_alias()
+            .is_some_and(|alias| alias.eq_ignore_ascii_case("JSON"))
+        {
+            json_col_flags.resize(col_count, false);
+            json_col_flags[idx] = true;
+        }
+    }
+
+    let mut rows = stmt.raw_query();
     let mut out_rows = Vec::new();
-    let mut null_columns: Option<Vec<bool>> = None;
     while let Some(row) = rows.next().map_err(DuckDBClientError::from_duckdb)? {
         if cancel_flag.load(Ordering::Acquire) {
             return Err(DuckDBClientError::QueryTimeout(
                 "DuckDB query interrupted while fetching rows".to_string(),
             ));
         }
-        let is_null_col = null_columns.get_or_insert_with(|| {
-            row.as_ref()
-                .schema()
-                .fields()
-                .iter()
-                .map(|field| matches!(field.data_type(), DataType::Null))
-                .collect()
-        });
-        let row_col_count = row.as_ref().column_count();
-        let mut row_vals = Vec::with_capacity(row_col_count);
-        for idx in 0..row_col_count {
-            let val: DuckValue = if is_null_col.get(idx).copied().unwrap_or(false) {
+        let mut row_vals = Vec::with_capacity(col_count);
+        for (idx, &is_null) in null_columns.iter().enumerate() {
+            let val: DuckValue = if is_null {
                 DuckValue::Null
             } else {
                 row.get(idx).map_err(DuckDBClientError::from_duckdb)?
@@ -162,31 +212,9 @@ pub(crate) fn query_rows_on_conn(
         out_rows.push(row_vals);
     }
 
-    let col_count = rows.as_ref().map_or(0, duckdb::Statement::column_count);
-    let mut columns = Vec::with_capacity(col_count);
-    if let Some(stmt_ref) = rows.as_ref() {
-        for idx in 0..col_count {
-            let col_name = stmt_ref
-                .column_name(idx)
-                .map_or_else(|_| format!("col_{idx}"), ToString::to_string);
-            columns.push(col_name);
-        }
-    }
-    drop(rows);
-
-    if columns.is_empty()
-        && is_read_only_sql(sql)
-        && let Ok(ordered_arrow) = resolve_ordered_params(&stmt, params)
-        && let Ok(arrow_iter) = stmt.query_arrow(params_from_iter(ordered_arrow))
-    {
-        let schema = arrow_iter.get_schema();
-        for field in schema.fields() {
-            columns.push(field.name().clone());
-        }
-    }
-
     Ok(QueryResultSet {
         columns,
+        json_col_flags,
         rows: out_rows,
     })
 }
@@ -262,15 +290,22 @@ pub(crate) fn query_arrow_payload_on_conn(
     batch_size: usize,
     threshold_rows: usize,
     cancel_flag: &Arc<AtomicBool>,
+    use_statement_cache: bool,
 ) -> Result<ArrowResultPayload, DuckDBClientError> {
-    let effective_sql = match params {
-        BoundParams::Named(_) => normalize_named_sql(sql),
-        _ => sql.to_string(),
-    };
-    let mut stmt = conn
-        .prepare(&effective_sql)
+    let prepared = prepare_statement(conn, sql, use_statement_cache)
         .map_err(DuckDBClientError::from_duckdb)?;
-    let ordered = resolve_ordered_params(&stmt, params)?;
+    prepared
+        .run(|stmt| collect_arrow_payload(stmt, params, batch_size, threshold_rows, cancel_flag))
+}
+
+fn collect_arrow_payload(
+    stmt: &mut Statement<'_>,
+    params: &BoundParams,
+    batch_size: usize,
+    threshold_rows: usize,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<ArrowResultPayload, DuckDBClientError> {
+    let ordered = resolve_ordered_params(stmt, params)?;
     let arrow_iter = stmt
         .query_arrow(params_from_iter(ordered))
         .map_err(DuckDBClientError::from_duckdb)?;
@@ -317,15 +352,20 @@ pub(crate) fn stream_arrow_shm_batches_on_conn(
     params: &BoundParams,
     batch_size: usize,
     cancel_flag: &Arc<AtomicBool>,
+    use_statement_cache: bool,
 ) -> Result<Vec<ShmArrowPayload>, DuckDBClientError> {
-    let effective_sql = match params {
-        BoundParams::Named(_) => normalize_named_sql(sql),
-        _ => sql.to_string(),
-    };
-    let mut stmt = conn
-        .prepare(&effective_sql)
+    let prepared = prepare_statement(conn, sql, use_statement_cache)
         .map_err(DuckDBClientError::from_duckdb)?;
-    let ordered = resolve_ordered_params(&stmt, params)?;
+    prepared.run(|stmt| collect_arrow_shm_batches(stmt, params, batch_size, cancel_flag))
+}
+
+fn collect_arrow_shm_batches(
+    stmt: &mut Statement<'_>,
+    params: &BoundParams,
+    batch_size: usize,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<Vec<ShmArrowPayload>, DuckDBClientError> {
+    let ordered = resolve_ordered_params(stmt, params)?;
     let arrow_iter = stmt
         .query_arrow(params_from_iter(ordered))
         .map_err(DuckDBClientError::from_duckdb)?;

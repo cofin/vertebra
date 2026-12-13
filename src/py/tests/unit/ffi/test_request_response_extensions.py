@@ -1,7 +1,5 @@
 """Tests for PyO3 `Request` (`client`, `scheme`, `host`), `Headers`, `RsgiScope`, and `Response` extensions."""
 
-from __future__ import annotations
-
 import gc
 import weakref
 

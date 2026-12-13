@@ -1,7 +1,5 @@
 """Asynchronous native MySQL 8.4/9 and MariaDB driver backed by `vertebra._mysql`."""
 
-from __future__ import annotations
-
 import contextlib
 import inspect
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -39,14 +37,14 @@ __all__ = (
 class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver[MySQLConfig]):
     """Asynchronous MySQL 8.4/9 and MariaDB driver backed by `vertebra._mysql.AsyncMySQLClient`."""
 
-    _client: AsyncMySQLClient | None
+    _client: "AsyncMySQLClient | None"
 
     @property
-    def raw_client(self) -> AsyncMySQLClient:
+    def raw_client(self) -> "AsyncMySQLClient":
         """Return the underlying native MySQL client instance."""
         return self._get_client_sync()
 
-    def cursor(self, *, lazy_begin: bool = False) -> AsyncMySQLCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "AsyncMySQLCursor":
         """Return a native `AsyncMySQLCursor` bound to this driver's client."""
         self._ensure_open()
         return self._get_client_sync().cursor(lazy_begin=lazy_begin)
@@ -79,7 +77,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
     ) -> None:
         """Start an explicit transaction on a pinned connection."""
 
-        async def _op(client: AsyncMySQLClient) -> None:
+        async def _op(client: "AsyncMySQLClient") -> None:
             try:
                 await client.begin(isolation_level, readonly)
             except TypeError:
@@ -182,6 +180,17 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         """Execute a DML or DDL statement and return the affected row count."""
         cur = await self._execute_cursor(sql, parameters)
         return max(int(cur.rowcount), 0)
+
+    async def execute_dml(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[int, int | None]:
+        """Return the affected row count and this statement's generated ID, if any."""
+        result = await self._run_with_client(lambda client: client.execute_dml(sql, parameters or ()), map_errors=False)
+        self._lastrowid = result[1]
+        return result
 
     async def execute_many(
         self,
@@ -433,7 +442,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> AsyncMySQLCursor:
+    ) -> "AsyncMySQLCursor":
         self._ensure_open()
         bound = parameters or ()
         cur = await self._run_with_client(
@@ -443,13 +452,13 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         self._lastrowid = cur.lastrowid
         return cur
 
-    def _discard_unleased_client(self, client: AsyncMySQLClient) -> None:
+    def _discard_unleased_client(self, client: "AsyncMySQLClient") -> None:
         """Forget a client whose checkout lease was refused so the next ``connect`` opens a fresh one."""
         if self._client is client:
             self._client = None
             self._client_token = None
 
-    def _create_native_client(self, token: str | None, *, skip_iam_sync: bool = False) -> AsyncMySQLClient:
+    def _create_native_client(self, token: str | None, *, skip_iam_sync: bool = False) -> "AsyncMySQLClient":
         mod = MySQLCore.require_native_module()
         connect_kwargs = build_mysql_client_kwargs(self.config, token, skip_iam_sync=skip_iam_sync)
         client: AsyncMySQLClient = mod.AsyncMySQLClient(**connect_kwargs)
@@ -458,7 +467,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         self._owns_client = True
         return client
 
-    def _get_client_sync(self, *, force_refresh: bool = False) -> AsyncMySQLClient:
+    def _get_client_sync(self, *, force_refresh: bool = False) -> "AsyncMySQLClient":
         self._ensure_open()
         token: str | None = None
         if self._client is not None:
@@ -500,7 +509,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
             with CancelScope(shield=True):
                 await client.close()
 
-    async def _get_client_async(self, *, force_refresh: bool = False) -> AsyncMySQLClient:
+    async def _get_client_async(self, *, force_refresh: bool = False) -> "AsyncMySQLClient":
         self._ensure_open()
         token: str | None = None
         if self._client is not None:
@@ -538,7 +547,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
 
     async def _run_with_client[T](
         self,
-        op: Callable[[AsyncMySQLClient], Awaitable[T]],
+        op: "Callable[[AsyncMySQLClient], Awaitable[T]]",
         *,
         map_errors: bool = True,
     ) -> T:

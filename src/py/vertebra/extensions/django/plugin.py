@@ -1,8 +1,7 @@
 """VertebraPlugin: unifies Rust route compilation, WSGI/ASGI C-API fastpath, and ecosystem bridges."""
 
-from __future__ import annotations
-
 import contextlib
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, run_wsgi_callable
@@ -19,8 +18,6 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
-
     from vertebra.extensions.django.offload import OffloadPlan
     from vertebra.extensions.django.router import CompiledRouter
 
@@ -81,7 +78,7 @@ class VertebraPlugin:
         return self._compiler
 
     @property
-    def compiled_router(self) -> CompiledRouter | None:
+    def compiled_router(self) -> "CompiledRouter | None":
         """Compiled ``CompiledRouter``."""
         return self._compiler.router if self._compiler is not None else None
 
@@ -96,7 +93,7 @@ class VertebraPlugin:
         return self._fastpath
 
     @property
-    def offload_bundle(self) -> OffloadPlan | None:
+    def offload_bundle(self) -> "OffloadPlan | None":
         """Active ``OffloadPlan``."""
         return self._offload_bundle
 
@@ -121,7 +118,7 @@ class VertebraPlugin:
         *,
         settings: Any = None,
         wsgi_app: Callable[..., Iterable[bytes]] | None = None,
-    ) -> VertebraPlugin:
+    ) -> "VertebraPlugin":
         """Compile Django ``urlpatterns``, configure OpenAPI/MCP/Vite, and extract middleware offloads."""
         if urlpatterns is not None:
             self._urlpatterns = urlpatterns
@@ -279,7 +276,7 @@ class VertebraPlugin:
                 )
             return cast("Response", mcp_resp)
         if self._fastpath is not None:
-            matched = self._fastpath.match(method, path)
+            matched = self._fastpath.match(method, request.raw_path.decode("latin-1"))
             if matched is not None:
                 compiled, params = matched
                 if compiled.is_fastpath_eligible and getattr(compiled.callback, "__vertebra_fastpath__", False):

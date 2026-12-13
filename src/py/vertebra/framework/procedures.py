@@ -1,7 +1,5 @@
 """Typed RPC procedures (@query, @mutation, @subscription) with DI, guards, and client codegen metadata."""
 
-from __future__ import annotations
-
 import dataclasses
 import functools
 import inspect
@@ -10,6 +8,7 @@ import typing
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import msgspec
+from msgspec.inspect import is_struct_type
 
 from vertebra._vertebra import Request
 from vertebra.framework.di import (
@@ -67,14 +66,14 @@ type ProcedureKind = Literal["query", "mutation", "subscription"]
 type DependencyInput = Mapping[DependencyKey, Provider | Callable[..., Any]] | Sequence[Provider] | None
 
 
-class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class Procedure(msgspec.Struct, frozen=True, kw_only=True):
     """Typed RPC procedure definition (query, mutation, or subscription)."""
 
     name: str
     """Public RPC procedure name."""
     kind: ProcedureKind
     """Procedure category (``'query'``, ``'mutation'``, or ``'subscription'``)."""
-    fn: Callable[..., Any]
+    fn: "Callable[..., Any]"
     """Underlying Python callable invoked for this procedure."""
     input_type: type[Any] | None = None
     """Optional input payload type used for decoding and schema generation."""
@@ -82,7 +81,7 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional output payload type used for schema generation."""
     dependencies: dict[DependencyKey, Provider] = msgspec.field(default_factory=dict)
     """Merged dependency providers scoped to this procedure."""
-    guards: tuple[Callable[..., Any], ...] = ()
+    guards: "tuple[Callable[..., Any], ...]" = ()
     """Ordered outer-to-inner guard callables and ``Guard`` instances."""
     opt: dict[str, Any] = msgspec.field(default_factory=dict)
     """Merged outer-to-inner arbitrary procedure metadata dictionary."""
@@ -107,11 +106,11 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     def with_context(
         self,
         *,
-        fn: Callable[..., Any] | None = None,
+        fn: "Callable[..., Any] | None" = None,
         dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        opt: Mapping[str, Any] | None = None,
-    ) -> Procedure:
+        guards: "Sequence[Callable[..., Any]] | None" = None,
+        opt: "Mapping[str, Any] | None" = None,
+    ) -> "Procedure":
         """Return a copy of this Procedure with merged parent dependencies, guards, opt, or bound callable."""
         merged_deps = coerce_dependencies(dependencies)
         merged_deps.update(self.dependencies)
@@ -137,14 +136,14 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         input_type: type[Any] | None = None,
         output_type: type[Any] | None = None,
         dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        opt: Mapping[str, Any] | None = None,
-    ) -> Callable[[Callable[..., Any]], Procedure]:
+        guards: "Sequence[Callable[..., Any]] | None" = None,
+        opt: "Mapping[str, Any] | None" = None,
+    ) -> "Callable[[Callable[..., Any]], Procedure]":
         """Construct a decorator returning a typed Procedure."""
         coerced_deps = coerce_dependencies(dependencies)
         coerced_opt = dict(opt) if opt else {}
 
-        def _dec(fn: Callable[..., Any]) -> Procedure:
+        def _dec(fn: "Callable[..., Any]") -> "Procedure":
             inferred_in, inferred_out = cls._infer_procedure_types(fn, input_type, output_type)
             return cls(
                 name=name or fn.__name__,
@@ -161,7 +160,7 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     @staticmethod
     def _infer_procedure_types(
-        fn: Callable[..., Any],
+        fn: "Callable[..., Any]",
         explicit_input: type[Any] | None,
         explicit_output: type[Any] | None,
     ) -> tuple[type[Any] | None, type[Any] | None]:
@@ -175,7 +174,7 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 if binding.marker is not None or unwrapped in (Request, DIContext, Procedure):
                     continue
                 if inspect.isclass(binding.annotation) and (
-                    issubclass(binding.annotation, msgspec.Struct)
+                    is_struct_type(binding.annotation)
                     or dataclasses.is_dataclass(binding.annotation)
                     or hasattr(binding.annotation, "__pydantic_validator__")
                     or hasattr(binding.annotation, "__attrs_attrs__")
@@ -218,8 +217,8 @@ class ProcedureRouter:
         *,
         prefix: str = "/_rpc",
         dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        opt: Mapping[str, Any] | None = None,
+        guards: "Sequence[Callable[..., Any]] | None" = None,
+        opt: "Mapping[str, Any] | None" = None,
         di_registry: DIRegistry | None = None,
         app_di_context: DIContext | None = None,
     ) -> None:
@@ -249,7 +248,7 @@ class ProcedureRouter:
         return dict(self._dependencies)
 
     @property
-    def guards(self) -> tuple[Callable[..., Any], ...]:
+    def guards(self) -> "tuple[Callable[..., Any], ...]":
         """Router-level guard callables in execution order."""
         return self._guards
 
@@ -297,7 +296,7 @@ class ProcedureRouter:
         msg = f"ProcedureRouter.register expects a Procedure, ProcedureRouter, or Controller, got {type(target)!r}"
         raise TypeError(msg)
 
-    def rebind_guards(self, guards: Sequence[Callable[..., Any]]) -> None:
+    def rebind_guards(self, guards: "Sequence[Callable[..., Any]]") -> None:
         """Replace router-level guards and rebind every registered Procedure under the new guards.
 
         Each bound Procedure carries the router guards as a leading prefix ahead of its own guards, so the
@@ -321,12 +320,12 @@ class ProcedureRouter:
         input_type: type[Any] | None = None,
         output_type: type[Any] | None = None,
         dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        opt: Mapping[str, Any] | None = None,
-    ) -> Callable[[Callable[..., Any]], Procedure]:
+        guards: "Sequence[Callable[..., Any]] | None" = None,
+        opt: "Mapping[str, Any] | None" = None,
+    ) -> "Callable[[Callable[..., Any]], Procedure]":
         """Decorator defining and registering a query procedure on this router."""
 
-        def _decorator(fn: Callable[..., Any]) -> Procedure:
+        def _decorator(fn: "Callable[..., Any]") -> Procedure:
             proc = Procedure.decorator(
                 "query",
                 name=name,
@@ -347,12 +346,12 @@ class ProcedureRouter:
         input_type: type[Any] | None = None,
         output_type: type[Any] | None = None,
         dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        opt: Mapping[str, Any] | None = None,
-    ) -> Callable[[Callable[..., Any]], Procedure]:
+        guards: "Sequence[Callable[..., Any]] | None" = None,
+        opt: "Mapping[str, Any] | None" = None,
+    ) -> "Callable[[Callable[..., Any]], Procedure]":
         """Decorator defining and registering a mutation procedure on this router."""
 
-        def _decorator(fn: Callable[..., Any]) -> Procedure:
+        def _decorator(fn: "Callable[..., Any]") -> Procedure:
             proc = Procedure.decorator(
                 "mutation",
                 name=name,
@@ -373,12 +372,12 @@ class ProcedureRouter:
         input_type: type[Any] | None = None,
         output_type: type[Any] | None = None,
         dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        opt: Mapping[str, Any] | None = None,
-    ) -> Callable[[Callable[..., Any]], Procedure]:
+        guards: "Sequence[Callable[..., Any]] | None" = None,
+        opt: "Mapping[str, Any] | None" = None,
+    ) -> "Callable[[Callable[..., Any]], Procedure]":
         """Decorator defining and registering a subscription procedure on this router."""
 
-        def _decorator(fn: Callable[..., Any]) -> Procedure:
+        def _decorator(fn: "Callable[..., Any]") -> Procedure:
             proc = Procedure.decorator(
                 "subscription",
                 name=name,
@@ -516,18 +515,18 @@ class ProcedureRouter:
     @classmethod
     def from_proto(
         cls,
-        proto_source: str | Path,
-        handlers: Mapping[str, Callable[..., Any]] | None = None,
+        proto_source: "str | Path",
+        handlers: "Mapping[str, Callable[..., Any]] | None" = None,
         *,
-        runtime_types: Mapping[str, type[msgspec.Struct]] | None = None,
+        runtime_types: "Mapping[str, type[msgspec.Struct]] | None" = None,
         prefix: str | None = None,
         service_name: str | None = None,
         dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        opt: Mapping[str, Any] | None = None,
+        guards: "Sequence[Callable[..., Any]] | None" = None,
+        opt: "Mapping[str, Any] | None" = None,
         di_registry: DIRegistry | None = None,
         app_di_context: DIContext | None = None,
-    ) -> ProcedureRouter:
+    ) -> "ProcedureRouter":
         """Create a ProcedureRouter populated from a .proto v3 schema and optional handler mapping."""
         protobuf_mod = ensure_module("vertebra.build.codegen.protobuf")
         spec = protobuf_mod.ProtobufParser.parse(proto_source)
@@ -562,7 +561,7 @@ class ProcedureRouter:
                 fn = handler_map.get(method.name) or handler_map.get(snake_name)
                 if fn is None:
 
-                    def _make_unimplemented(m_name: str) -> Callable[..., Any]:
+                    def _make_unimplemented(m_name: str) -> "Callable[..., Any]":
                         async def _unimplemented(_payload: Any = None) -> Any:
                             msg = f"Unimplemented gRPC method: {m_name}"
                             raise NotImplementedError(msg)
@@ -602,7 +601,7 @@ class ProcedureRouter:
         self,
         proc: Procedure,
         base_registry: DIRegistry | None,
-    ) -> tuple[DIRegistry, tuple[_ProcGuardPlan, ...], RequestParams | None]:
+    ) -> "tuple[DIRegistry, tuple[_ProcGuardPlan, ...], RequestParams | None]":
         """Build or retrieve the cached frozen DIRegistry and compiled guard plans for ``proc``."""
         cacheable = base_registry is None or base_registry.is_frozen
         if cacheable:
@@ -650,7 +649,7 @@ class ProcedureRouter:
     def _compile_proc_guard_plans(
         proc: Procedure,
         registry: DIRegistry,
-    ) -> tuple[tuple[_ProcGuardPlan, ...], list[ParamDeclaration], list[DependencyKey]]:
+    ) -> "tuple[tuple[_ProcGuardPlan, ...], list[ParamDeclaration], list[DependencyKey]]":
         """Compile all guards declared on ``proc`` against ``registry``."""
         if not proc.guards:
             return (), [], []
@@ -833,9 +832,9 @@ def query(
     input_type: type[Any] | None = None,
     output_type: type[Any] | None = None,
     dependencies: DependencyInput = None,
-    guards: Sequence[Callable[..., Any]] | None = None,
-    opt: Mapping[str, Any] | None = None,
-) -> Callable[[Callable[..., Any]], Procedure]:
+    guards: "Sequence[Callable[..., Any]] | None" = None,
+    opt: "Mapping[str, Any] | None" = None,
+) -> "Callable[[Callable[..., Any]], Procedure]":
     """Decorator registering a read-only query RPC procedure."""
     return Procedure.decorator(
         "query",
@@ -854,9 +853,9 @@ def mutation(
     input_type: type[Any] | None = None,
     output_type: type[Any] | None = None,
     dependencies: DependencyInput = None,
-    guards: Sequence[Callable[..., Any]] | None = None,
-    opt: Mapping[str, Any] | None = None,
-) -> Callable[[Callable[..., Any]], Procedure]:
+    guards: "Sequence[Callable[..., Any]] | None" = None,
+    opt: "Mapping[str, Any] | None" = None,
+) -> "Callable[[Callable[..., Any]], Procedure]":
     """Decorator registering a state-mutating mutation RPC procedure."""
     return Procedure.decorator(
         "mutation",
@@ -875,9 +874,9 @@ def subscription(
     input_type: type[Any] | None = None,
     output_type: type[Any] | None = None,
     dependencies: DependencyInput = None,
-    guards: Sequence[Callable[..., Any]] | None = None,
-    opt: Mapping[str, Any] | None = None,
-) -> Callable[[Callable[..., Any]], Procedure]:
+    guards: "Sequence[Callable[..., Any]] | None" = None,
+    opt: "Mapping[str, Any] | None" = None,
+) -> "Callable[[Callable[..., Any]], Procedure]":
     """Decorator registering a streaming subscription RPC procedure."""
     return Procedure.decorator(
         "subscription",
@@ -905,7 +904,7 @@ type _ProcGuardArgKind = Literal[
 _GUARD_DI_SCOPES: Final[frozenset[str]] = frozenset({"app", "request"})
 
 
-class _ProcGuardArg(msgspec.Struct, frozen=True, gc=False):
+class _ProcGuardArg(msgspec.Struct, frozen=True):
     """Pre-compiled positional argument descriptor for one procedure guard parameter."""
 
     kind: _ProcGuardArgKind
@@ -922,10 +921,10 @@ class _ProcGuardArg(msgspec.Struct, frozen=True, gc=False):
     """Whether the resolved DI key corresponds to a seed provider."""
 
 
-class _ProcGuardPlan(msgspec.Struct, frozen=True, gc=False):
+class _ProcGuardPlan(msgspec.Struct, frozen=True):
     """Pre-compiled execution plan for a single procedure guard."""
 
-    guard: Callable[..., Any]
+    guard: "Callable[..., Any]"
     """Underlying guard callable or ``Guard`` RBAC evaluator instance."""
     is_security_guard: bool = False
     """True when ``guard`` is a ``Guard`` RBAC evaluator."""
@@ -936,7 +935,7 @@ class _ProcGuardPlan(msgspec.Struct, frozen=True, gc=False):
 @functools.cache
 def _app_seed_types() -> tuple[type[Any], type[Any]]:
     """Return ``(Vertebra, State)`` lazily to avoid a module-load cycle with ``_app``."""
-    app_mod = ensure_module("vertebra.framework._app")
+    app_mod = ensure_module("vertebra.framework.app")
     return app_mod.Vertebra, app_mod.State
 
 
@@ -979,7 +978,7 @@ async def _enforce_proc_guards(
     proc: Procedure,
     request: Request | None,
     req_ctx: DIContext,
-    validated: Mapping[ParamKey, Any],
+    validated: "Mapping[ParamKey, Any]",
 ) -> None:
     """Evaluate compiled procedure guard plans inside ``req_ctx``."""
     sec_ctx: SecurityContext | None = None

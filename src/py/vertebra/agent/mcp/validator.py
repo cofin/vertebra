@@ -1,7 +1,5 @@
 """MCP deployment readiness validator for OAuth metadata, schemas, annotations, and UI links."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import unquote, urlsplit
@@ -133,9 +131,9 @@ class MCPValidationReport(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def validate_mcp_readiness(
-    service: MCPCore | MCPServer,
+    service: "MCPCore | MCPServer",
     *,
-    bindings: MCPBindingsConfig | None = None,
+    bindings: "MCPBindingsConfig | None" = None,
 ) -> MCPValidationReport:
     """Audit an ``MCPCore`` or ``MCPServer`` for deployment readiness.
 
@@ -170,9 +168,9 @@ def validate_mcp_readiness(
 
 
 def _unwrap_service_and_bindings(
-    service: MCPCore | MCPServer,
-    bindings: MCPBindingsConfig | None,
-) -> tuple[MCPCore, MCPBindingsConfig | None]:
+    service: "MCPCore | MCPServer",
+    bindings: "MCPBindingsConfig | None",
+) -> "tuple[MCPCore, MCPBindingsConfig | None]":
     if isinstance(service, MCPCore):
         return service, bindings
     resolved_bindings = bindings if bindings is not None else service.bindings
@@ -185,7 +183,7 @@ def _normalize_mime_type(value: str) -> str:
 
 def _validate_server_identity(
     core: MCPCore,
-    bindings: MCPBindingsConfig | None,
+    bindings: "MCPBindingsConfig | None",
     findings: list[MCPValidationFinding],
 ) -> None:
     name = core.config.server_name
@@ -241,7 +239,7 @@ def _validate_server_identity(
 
 def _validate_oauth_metadata(
     core: MCPCore,
-    bindings: MCPBindingsConfig | None,
+    bindings: "MCPBindingsConfig | None",
     tool_names: set[str],
     findings: list[MCPValidationFinding],
 ) -> None:

@@ -1,7 +1,5 @@
 """Shared async helper utilities for awaitables and stream cleanup."""
 
-from __future__ import annotations
-
 import contextlib
 import inspect
 from collections.abc import Awaitable

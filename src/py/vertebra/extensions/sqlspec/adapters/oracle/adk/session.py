@@ -1,14 +1,12 @@
 """Oracle ADK session and event stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from sqlspec.exceptions import SerializationConflictError
 from sqlspec.extensions.adk import StoredEvent, StoredSession
-from sqlspec.extensions.adk.store import adk_primary_read_scope, normalize_session_list_options
+from sqlspec.extensions.adk.store import adk_primary_read_scope
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKStore,
@@ -19,7 +17,9 @@ from vertebra.extensions.sqlspec._adk import (
     merge_scoped_state,
     resolve_json_codecs,
 )
+from vertebra.extensions.sqlspec._adk.session import _ADKSessionStoreCore
 from vertebra.extensions.sqlspec.adapters.oracle.adk._common import (
+    ORACLE_ADK_DIALECT,
     ORACLE_ADK_EXTENSION_OPTIONS,
     detect_storage_mode_async,
     detect_storage_mode_sync,
@@ -43,8 +43,6 @@ from vertebra.utils.module_loader import ensure_module
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
 
-    from sqlspec.extensions.adk import SessionOrderBy
-
     from vertebra.extensions.sqlspec.adapters.oracle.config import OracleAsyncConfig, OracleSyncConfig
 else:
     ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
@@ -55,11 +53,12 @@ __all__ = (
 )
 
 
-class _OracleADKSessionSQLMixin:
+class _OracleADKSessionSQLMixin(_ADKSessionStoreCore):
     """Shared Oracle DDL and named-bind SQL builders for sync/async ADK session stores."""
 
     __slots__ = ()
 
+    _adk_dialect = ORACLE_ADK_DIALECT
     extension_config_options: ClassVar[frozenset[str]] = ORACLE_ADK_EXTENSION_OPTIONS
     _unpack_params: ClassVar[bool] = False
     _session_not_found_template: ClassVar[str] = (
@@ -67,17 +66,18 @@ class _OracleADKSessionSQLMixin:
     )
 
     if TYPE_CHECKING:
-        _app_state_table: str
-        _config: Any
-        _events_table: str
-        _json_deserializer: Any
-        _json_serializer: Any
         _json_storage_override: str | None
-        _metadata_table: str
         _owner_id_column_ddl: str | None
         _owner_id_column_name: str | None
-        _session_table: str
-        _user_state_table: str
+
+    def _quote_table(self, name: str) -> str:
+        return oracle_table_ref(name)
+
+    def _render_drop_table_sql(self, table_name: str) -> str:
+        return plsql_ignore_missing(f"DROP TABLE {oracle_table_ref(table_name)}")
+
+    def _encode_session_timestamp(self, dt: datetime) -> datetime:
+        return oracle_ensure_utc(dt)
 
     def _init_common(self: Any, config: Any) -> None:
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
@@ -108,24 +108,6 @@ class _OracleADKSessionSQLMixin:
 
     def _build_metadata_ddl(self) -> str:
         return self._metadata_ddl(self._metadata_table)
-
-    def _drop_app_states_table_sql(self) -> str:
-        return plsql_ignore_missing(f"DROP TABLE {oracle_table_ref(self._app_state_table)}")
-
-    def _drop_user_states_table_sql(self) -> str:
-        return plsql_ignore_missing(f"DROP TABLE {oracle_table_ref(self._user_state_table)}")
-
-    def _drop_metadata_table_sql(self) -> str:
-        return plsql_ignore_missing(f"DROP TABLE {oracle_table_ref(self._metadata_table)}")
-
-    def _drop_tables_sql(self) -> list[str]:
-        return [
-            self._drop_metadata_table_sql(),
-            self._drop_user_states_table_sql(),
-            self._drop_app_states_table_sql(),
-            plsql_ignore_missing(f"DROP TABLE {oracle_table_ref(self._events_table)}"),
-            plsql_ignore_missing(f"DROP TABLE {oracle_table_ref(self._session_table)}"),
-        ]
 
     def _create_session_sql_and_params(
         self,
@@ -164,13 +146,6 @@ class _OracleADKSessionSQLMixin:
             "WHERE app_name = :app_name AND user_id = :user_id AND id = :id"
         )
 
-    def _get_session_sql(self) -> str:
-        table_ref = oracle_table_ref(self._session_table)
-        return (
-            f"SELECT id, app_name, user_id, state, create_time, update_time FROM {table_ref} "
-            "WHERE app_name = :app_name AND user_id = :user_id AND id = :id"
-        )
-
     def _update_session_state_sql_and_params(
         self,
         app_name: str,
@@ -185,41 +160,6 @@ class _OracleADKSessionSQLMixin:
             "WHERE app_name = :app_name AND user_id = :user_id AND id = :id"
         )
         return sql, {"state": state_json, "app_name": app_name, "user_id": user_id, "id": session_id}
-
-    def _list_sessions_sql_and_params(
-        self,
-        app_name: str,
-        user_id: str | None,
-        *,
-        order_by: SessionOrderBy,
-        descending: bool,
-        limit: int | None,
-        offset: int | None,
-    ) -> tuple[str, dict[str, Any]] | None:
-        col, direction, norm_limit, norm_offset = normalize_session_list_options(order_by, descending, limit, offset)
-        if norm_limit == 0:
-            return None
-        table_ref = oracle_table_ref(self._session_table)
-        params: dict[str, Any] = {"app_name": app_name}
-        where_sql = "app_name = :app_name"
-        if user_id is not None:
-            where_sql += " AND user_id = :user_id"
-            params["user_id"] = user_id
-        sql = (
-            f"SELECT id, app_name, user_id, state, create_time, update_time FROM {table_ref} "
-            f"WHERE {where_sql} ORDER BY {col} {direction}, id {direction}"
-        )
-        if norm_offset > 0:
-            params["offset_val"] = norm_offset
-            sql += " OFFSET :offset_val ROWS"
-        if norm_limit is not None:
-            params["limit_val"] = norm_limit
-            sql += " FETCH NEXT :limit_val ROWS ONLY"
-        return sql, params
-
-    def _delete_session_sql(self) -> str:
-        table_ref = oracle_table_ref(self._session_table)
-        return f"DELETE FROM {table_ref} WHERE app_name = :app_name AND user_id = :user_id AND id = :id"
 
     def _insert_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, dict[str, Any]]:
         events_ref = oracle_table_ref(self._events_table)
@@ -267,27 +207,6 @@ class _OracleADKSessionSQLMixin:
         )
         return sql, params
 
-    def _delete_before_sql_and_params(
-        self,
-        table_name: str,
-        time_column: str,
-        before: datetime,
-        app_name: str | None,
-    ) -> tuple[str, dict[str, Any]]:
-        table_ref = oracle_table_ref(table_name)
-        cutoff = oracle_ensure_utc(before)
-        if app_name is not None:
-            return (
-                f"DELETE FROM {table_ref} WHERE {time_column} < :cutoff AND app_name = :app_name",
-                {"cutoff": cutoff, "app_name": app_name},
-            )
-        return f"DELETE FROM {table_ref} WHERE {time_column} < :cutoff", {"cutoff": cutoff}
-
-    def _select_state_sql(self, table_name: str, key_columns: tuple[str, ...]) -> str:
-        table_ref = oracle_table_ref(table_name)
-        where_sql = " AND ".join(f"{col} = :{col}" for col in key_columns)
-        return f"SELECT state FROM {table_ref} WHERE {where_sql}"
-
     def _delta_state_sqls(self, table_name: str, key_columns: tuple[str, ...]) -> tuple[str, str, str]:
         table_ref = oracle_table_ref(table_name)
         where_sql = " AND ".join(f"{col} = :{col}" for col in key_columns)
@@ -298,7 +217,9 @@ class _OracleADKSessionSQLMixin:
         update_sql = f"UPDATE {table_ref} SET state = :state, update_time = SYSTIMESTAMP WHERE {where_sql}"
         return select_for_update_sql, insert_sql, update_sql
 
-    def _upsert_app_state_sql_and_params(self, app_name: str, state: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    def _upsert_app_state_sql_and_params(
+        self, app_name: str, state: Mapping[str, Any], *, now: Any = None
+    ) -> tuple[str, dict[str, Any]]:
         table_ref = oracle_table_ref(self._app_state_table)
         state_json = oracle_json_dumps(dict(state), serializer=self._json_serializer)
         sql = (
@@ -314,6 +235,8 @@ class _OracleADKSessionSQLMixin:
         app_name: str,
         user_id: str,
         state: Mapping[str, Any],
+        *,
+        now: Any = None,
     ) -> tuple[str, dict[str, Any]]:
         table_ref = oracle_table_ref(self._user_state_table)
         state_json = oracle_json_dumps(dict(state), serializer=self._json_serializer)
@@ -326,9 +249,6 @@ class _OracleADKSessionSQLMixin:
             "VALUES (src.app_name, src.user_id, src.state, SYSTIMESTAMP)"
         )
         return sql, {"app_name": app_name, "user_id": user_id, "state": state_json}
-
-    def _get_metadata_sql(self) -> str:
-        return f"SELECT value FROM {oracle_table_ref(self._metadata_table)} WHERE key = :key"
 
     def _set_metadata_sql(self) -> str:
         table_ref = oracle_table_ref(self._metadata_table)
@@ -379,19 +299,11 @@ class _OracleADKSessionSQLMixin:
         sql, params = self._create_session_sql_and_params(session_id, app_name, user_id, state, owner_id)
         return WriteStatement(sql=sql, params=params)
 
-    def _get_session_sql_and_params(self, app_name: str, user_id: str, session_id: str) -> tuple[str, dict[str, Any]]:
-        return self._get_session_sql(), {"app_name": app_name, "user_id": user_id, "id": session_id}
-
     def _get_session_renew_plan(
         self, app_name: str, user_id: str, session_id: str, now: Any
     ) -> WriteThenSelectStatements:
         params = {"app_name": app_name, "user_id": user_id, "id": session_id}
-        return WriteThenSelectStatements(
-            write_sql=self._touch_session_sql(),
-            write_params=params,
-            select_sql=self._get_session_sql(),
-            select_params=params,
-        )
+        return self._write_then_get_session(app_name, user_id, session_id, self._touch_session_sql(), params)
 
     def _append_event_update_plan(
         self,
@@ -402,29 +314,7 @@ class _OracleADKSessionSQLMixin:
         now: Any,
     ) -> WriteThenSelectStatements:
         update_sql, update_params = self._update_session_state_sql_and_params(app_name, user_id, session_id, state)
-        return WriteThenSelectStatements(
-            write_sql=update_sql,
-            write_params=update_params,
-            select_sql=self._get_session_sql(),
-            select_params={"app_name": app_name, "user_id": user_id, "id": session_id},
-        )
-
-    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, dict[str, Any]]:
-        return self._select_state_sql(self._app_state_table, ("app_name",)), {"app_name": app_name}
-
-    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, dict[str, Any]]:
-        return self._select_state_sql(self._user_state_table, ("app_name", "user_id")), {
-            "app_name": app_name,
-            "user_id": user_id,
-        }
-
-    def _delete_session_sqls_and_params(
-        self, app_name: str, user_id: str, session_id: str
-    ) -> tuple[tuple[str, dict[str, Any]]]:
-        return ((self._delete_session_sql(), {"app_name": app_name, "user_id": user_id, "id": session_id}),)
-
-    def _get_metadata_sql_and_params(self, key: str) -> tuple[str, dict[str, Any]]:
-        return self._get_metadata_sql(), {"key": key}
+        return self._write_then_get_session(app_name, user_id, session_id, update_sql, update_params)
 
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, dict[str, Any]]:
         return self._set_metadata_sql(), {"key": key, "value": value}
@@ -603,7 +493,7 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
 
     __slots__ = ("_json_storage_override",)
 
-    def __init__(self, config: OracleSyncConfig, *, read_config: OracleSyncConfig | None = None) -> None:
+    def __init__(self, config: "OracleSyncConfig", *, read_config: "OracleSyncConfig | None" = None) -> None:
         """Initialize the synchronous Oracle ADK session store."""
         super().__init__(config, read_config=read_config)
 
@@ -633,7 +523,7 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
     def _user_states_table_ddl(self) -> str:
         return self._build_user_states_ddl(self._storage_mode())
 
-    def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
+    def _provide_state_read_session_sync(self) -> "AbstractContextManager[Any]":
         return self._provide_replica_session(primary=False)
 
     def _reload_created_session_sync(self, app_name: str, user_id: str, session_id: str) -> StoredSession | None:
@@ -698,7 +588,7 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
 
     __slots__ = ("_json_storage_override",)
 
-    def __init__(self, config: OracleAsyncConfig, *, read_config: OracleAsyncConfig | None = None) -> None:
+    def __init__(self, config: "OracleAsyncConfig", *, read_config: "OracleAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous Oracle ADK session store."""
         super().__init__(config, read_config=read_config)
 
@@ -728,7 +618,7 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
     async def _user_states_table_ddl(self) -> str:
         return self._build_user_states_ddl(await self._storage_mode())
 
-    def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
+    def _provide_state_read_session_async(self) -> "AbstractAsyncContextManager[Any]":
         return self._provide_replica_session(primary=False)
 
     async def _reload_created_session_async(self, app_name: str, user_id: str, session_id: str) -> StoredSession | None:

@@ -1,7 +1,5 @@
 """SQLAlchemy 2.1 synchronous and asynchronous dialects for MySQL (+vtb / +vertebra)."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from sqlalchemy import exc

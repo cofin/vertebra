@@ -45,6 +45,31 @@ impl Default for WsConfig {
 }
 
 impl WsConfig {
+    /// Clone this configuration with optional per-mount overrides applied.
+    pub fn with_overrides(
+        &self,
+        max_frame_size: Option<usize>,
+        max_message_size: Option<usize>,
+        ping_interval_secs: Option<u64>,
+        idle_timeout_secs: Option<u64>,
+        enable_permessage_deflate: Option<bool>,
+        fast_connect: Option<bool>,
+    ) -> Self {
+        Self {
+            max_frame_size: max_frame_size.unwrap_or(self.max_frame_size),
+            max_message_size: max_message_size.unwrap_or(self.max_message_size),
+            ping_interval: ping_interval_secs
+                .map(Duration::from_secs)
+                .unwrap_or(self.ping_interval),
+            idle_timeout: idle_timeout_secs
+                .map(Duration::from_secs)
+                .unwrap_or(self.idle_timeout),
+            enable_permessage_deflate: enable_permessage_deflate
+                .unwrap_or(self.enable_permessage_deflate),
+            fast_connect: fast_connect.unwrap_or(self.fast_connect),
+        }
+    }
+
     /// Convert limits into a `tungstenite::protocol::WebSocketConfig`.
     pub fn to_tungstenite_config(&self) -> WebSocketConfig {
         let mut cfg = WebSocketConfig::default();

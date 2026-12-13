@@ -1,12 +1,8 @@
 """MySQL and MariaDB ADK artifact metadata stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
-
-from sqlspec.utils.serializers import from_json
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKArtifactStore,
@@ -27,6 +23,7 @@ from vertebra.extensions.sqlspec.adapters.mysql.core import (
 )
 from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.mysql.config import MySQLAsyncConfig, MySQLSyncConfig
@@ -253,7 +250,7 @@ class _MySQLADKArtifactSQLMixin:
         return self._row_to_artifact_reference(row)
 
     @staticmethod
-    def _row_to_stored_artifact(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredArtifact:
+    def _row_to_stored_artifact(row: Mapping[str, Any], *, deserializer: Any = decode_json) -> StoredArtifact:
         """Decode a MySQL artifact row mapping into a ``StoredArtifact``."""
         session_raw = row.get("session_id")
         custom_raw = row.get("custom_metadata")
@@ -293,7 +290,7 @@ class MySQLSyncADKArtifactStore(_MySQLADKArtifactSQLMixin, AdapterSyncADKArtifac
 
     __slots__ = ()
 
-    def __init__(self, config: MySQLSyncConfig, *, read_config: MySQLSyncConfig | None = None) -> None:
+    def __init__(self, config: "MySQLSyncConfig", *, read_config: "MySQLSyncConfig | None" = None) -> None:
         """Initialize the synchronous MySQL ADK artifact store."""
         super().__init__(config, read_config=read_config)
 
@@ -303,6 +300,6 @@ class MySQLAsyncADKArtifactStore(_MySQLADKArtifactSQLMixin, AdapterAsyncADKArtif
 
     __slots__ = ()
 
-    def __init__(self, config: MySQLAsyncConfig, *, read_config: MySQLAsyncConfig | None = None) -> None:
+    def __init__(self, config: "MySQLAsyncConfig", *, read_config: "MySQLAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous MySQL ADK artifact store."""
         super().__init__(config, read_config=read_config)

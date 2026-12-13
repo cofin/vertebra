@@ -1,7 +1,5 @@
 """Unit tests for BigQuery Object Tables hydration, presigning, and Arrow ObjectStore integration."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import msgspec

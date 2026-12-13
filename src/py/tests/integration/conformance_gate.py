@@ -1,7 +1,5 @@
 """Zero-skip conformance lane gate and versioned pytest-databases fixture matrix."""
 
-from __future__ import annotations
-
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -75,7 +73,7 @@ class ConformanceGate:
         return bool(self._engines)
 
     @classmethod
-    def item_engines(cls, item: Item) -> frozenset[str]:
+    def item_engines(cls, item: "Item") -> frozenset[str]:
         """Extract normalized engine names declared on ``item`` via markers or parameter specs."""
         discovered: set[str] = set()
         for marker_name in (cls.ENGINE_MARKER, cls.LEGACY_MARKER):
@@ -94,7 +92,7 @@ class ConformanceGate:
                         discovered.add(engine_attr.strip().lower())
         return frozenset(discovered)
 
-    def selects(self, item: Item, integration_root: Path) -> bool:
+    def selects(self, item: "Item", integration_root: Path) -> bool:
         """Return ``True`` when ``item`` should remain selected in the current pytest session."""
         if not self.active:
             return True
@@ -106,7 +104,7 @@ class ConformanceGate:
             return True
         return bool(self.item_engines(item) & self._engines)
 
-    def record(self, nodeid: str, engines: frozenset[str], report: TestReport) -> None:
+    def record(self, nodeid: str, engines: frozenset[str], report: "TestReport") -> None:
         """Record a test report phase for a selected conformance item."""
         if not self.active:
             return

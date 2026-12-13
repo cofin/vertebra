@@ -1,9 +1,6 @@
 """AWS SES v2 transactional email transport with SigV4 signing."""
 
-from __future__ import annotations
-
 import base64
-import contextlib
 import datetime
 import hashlib
 import hmac
@@ -19,6 +16,7 @@ from vertebra.framework.email.providers import (
     _RetryableRestTransport,
 )
 from vertebra.framework.email.smtp import SMTPEmailTransport
+from vertebra.utils.module_loader import import_optional_attr
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -34,7 +32,7 @@ class SESEmailTransport(_RetryableRestTransport):
 
     def __init__(
         self,
-        config: EmailConfig,
+        config: "EmailConfig",
         *,
         client: HttpTransportClient | None = None,
     ) -> None:
@@ -49,7 +47,7 @@ class SESEmailTransport(_RetryableRestTransport):
 
     async def send(
         self,
-        message: EmailMessage,
+        message: "EmailMessage",
         *,
         timestamp: int | None = None,
     ) -> EmailReceipt:
@@ -74,7 +72,7 @@ class SESEmailTransport(_RetryableRestTransport):
             raw_response=raw_dict,
         )
 
-    async def send_batch(self, messages: Sequence[EmailMessage]) -> list[EmailReceipt]:
+    async def send_batch(self, messages: "Sequence[EmailMessage]") -> list[EmailReceipt]:
         """Dispatch multiple messages sequentially."""
         receipts: list[EmailReceipt] = []
         for msg in messages:
@@ -82,7 +80,7 @@ class SESEmailTransport(_RetryableRestTransport):
             receipts.append(receipt)
         return receipts
 
-    def _build_payload(self, message: EmailMessage) -> dict[str, Any]:
+    def _build_payload(self, message: "EmailMessage") -> dict[str, Any]:
         """Convert EmailMessage into SES v2 outbound email request payload."""
         dest: dict[str, list[str]] = {
             "ToAddresses": list(message.to),
@@ -237,6 +235,4 @@ class SESEmailTransport(_RetryableRestTransport):
         return headers
 
 
-_py_sign_headers: Any = None
-with contextlib.suppress(ImportError, AttributeError):
-    from vertebra._storage import sign_aws_sigv4_headers as _py_sign_headers
+_py_sign_headers: Any = import_optional_attr("vertebra._storage", "sign_aws_sigv4_headers")

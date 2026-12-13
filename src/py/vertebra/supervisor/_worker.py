@@ -29,10 +29,10 @@ from typing import Any
 from vertebra.cli._logging import configure_logging_from_env
 from vertebra.cli.errors import EXIT_STARTUP_FAILURE
 from vertebra.cli.plugin_registry import ensure_vertebra_integration
-from vertebra.framework._app import Vertebra, _make_handler_id
+from vertebra.framework.app import Vertebra, _make_handler_id
 from vertebra.server._gil_audit import GilAuditReport
 from vertebra.server._protocol import InterfaceMode, detect_interface
-from vertebra.server._responses import _coerce_response
+from vertebra.server.responses import _coerce_response
 from vertebra.server.worker import WorkerStartupError, run_worker
 from vertebra.utils.module_loader import import_app
 

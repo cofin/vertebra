@@ -1,7 +1,5 @@
 """Cloud Spanner synchronous and asynchronous ADK session, memory, and artifact stores."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from sqlspec.config import ADKConfig

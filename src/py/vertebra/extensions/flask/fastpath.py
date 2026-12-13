@@ -1,7 +1,5 @@
 """Zero-copy C-API fastpath dispatcher for opt-in Flask view functions."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any, Self, cast, get_type_hints
@@ -27,7 +25,7 @@ __all__ = (
 )
 
 
-class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
+class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     """Pre-compiled Flask fastpath execution plan for a single view function."""
 
     endpoint: str

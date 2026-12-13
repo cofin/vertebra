@@ -14,6 +14,12 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-archive
+    at: "2026-12-13T16:44:29Z"
+    commit: 4e918cc9
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 30416beb
   - by: agent:flow-executor
     at: "2026-12-06T11:40:00Z"
     commit: 07a8a2fc
@@ -39,6 +45,21 @@ verified:
     at: "2026-11-05T06:09:26Z"
     commit: 80ff8a65e43a2bcef9e48a7763e89a7352118232
 sources:
+  - id: extension-builds
+    resource: repo:Makefile
+    title: Companion extension inventory, build commands and wheel checks
+  - id: cache-dto
+    resource: repo:src/rs/vertebra-py/src/msgspec_bridge.rs::ColumnPermutationPlan
+    title: Decoder lookup and DTO projection
+  - id: raw-types
+    resource: repo:src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES
+    title: Directly submitted response classes
+  - id: raw-response
+    resource: repo:src/rs/vertebra-py/src/response.rs::RawJsonResponse
+    title: Immutable JSON and MessagePack response buffers
+  - id: wire-submit
+    resource: repo:src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw
+    title: Batch response handoff
   - id: src-vertebra-http-src-main-rs
     resource: repo:src/rs/vertebra-http/src/main.rs
     title: "Embedded interpreter init and inittab registration"
@@ -49,7 +70,7 @@ sources:
     resource: repo:src/rs/vertebra-py/src/request.rs
     title: "Zero-copy Request buffer protocol and PyBuffer_FillInfo refcounting"
   - id: src-vertebra-py-src-transport-rs
-    resource: repo:src/rs/vertebra-py/src/transport.rs
+    resource: repo:src/rs/vertebra-py/src/transport/mod.rs
     title: "Writable and non-contiguous PyBuffer copying before py.detach and ShmResponseLock"
   - id: src-vertebra-py-src-asgi-rs
     resource: repo:src/rs/vertebra-py/src/asgi/stepped.rs
@@ -73,10 +94,10 @@ sources:
     resource: repo:src/py/vertebra/server/_asgi/_runner.py
     title: "Task-free ASGI batch stepping and task promotion"
   - id: src-server-responses-py
-    resource: repo:src/py/vertebra/server/_responses.py
+    resource: repo:src/py/vertebra/server/responses/coercion.py
     title: "Worker-scoped ThreadPoolExecutor lifecycle and shutdown"
   - id: src-server-worker-py
-    resource: repo:src/py/vertebra/server/worker.py
+    resource: repo:src/py/vertebra/server/worker/runner.py
     title: "Single-root ASGI, RSGI, and WSGI batch routing and executor teardown in Worker"
   - id: src-vertebra-pyi
     resource: repo:src/py/vertebra/_vertebra.pyi
@@ -152,25 +173,29 @@ sources:
 # PyO3 FFI, Embedded Globals & Python Runtime Gotchas
 
 <!-- truth: start -->
-- Declare `#[pymodule(gil_used = false)]` on all 13 PyO3 extensions (`vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-bigquery`, `vertebra-duckdb`, `vertebra-mssql`, `vertebra-mysql`, `vertebra-oracle`, `vertebra-postgres`, `vertebra-redis`, `vertebra-sqlite`, `vertebra-spanner`, `vertebra-valkey`), omit `#[pyclass(freelist = N)]` under `Py_GIL_DISABLED` (`3.14t`/`3.15t`) and on cyclic-GC (`PyGC_Head`) classes (`_SteppedCoroutine`, `CachedCallableBox`) that implement `__traverse__`/`__clear__`, and register embedded `_vertebra` via `append_to_inittab!` plus `sys.modules` aliasing.
+- All 17 PyO3 extensions declare `#[pymodule(gil_used = false)]`. Test the exact binary that imports the extension, since embedded Python shares the executable’s statically linked globals.
 - Pass borrowed `slf.as_ptr()` (never `into_ptr()`) to `PyBuffer_FillInfo`, copy writable (`!readonly()`) or non-contiguous `PyBuffer<u8>` views via `to_vec(py)` before `py.detach`, run `ArrowCursor::read_ipc_from_shm` inside `py.detach`, serialize multi-thread SHM response writes via `ShmResponseLock`, wrap background-thread `Py<PyAny>` handles in `GilSafePyObject`, shut down the worker-scoped `ThreadPoolExecutor` and Rust `WsgiExecutor` (detaching the GIL across joins) on worker exit, keep `_vertebra.pyi` constructors/`Buffer` types synchronized (`stubtest` + `pyright`), run `maturin develop` for `vertebra-py` from repository root without `-m`, and keep `tools/docs/generate_cli_docs.py` `fallback_none_attrs` synchronized with `--only-group doc` builds.
 - Transfer cross-extension Arrow buffers through unregistered `ShmRegion` writers, `vertebra.ShmCapsule` single-claim adoption, and per-extension `vertebra-core::py_async` drainer attributes; gate ordered stream commits with `spawn_rust_db_task_with_attr_and_future` (`ReplicationInFlightGuard` / `ReplicationEventDelivery`) and listener delivery with `spawn_rust_db_task_with_attr_and_cancel` (`PendingDeliveryGuard`) so cancelled futures retire without advancing stream state.
+- `msgspec_bridge.rs` probes a 128-slot thread-local L1 and a shared L2 with 16 `RwLock` shards. Non-weak-referenceable targets use a bounded 256-entry LRU [^cache-dto].
+- `_DIRECT_SUBMIT_TYPES` includes `RawJsonResponse` and `RawMsgPackResponse`. These immutable buffers already carry the encoded payload and media type. Submit them directly to avoid double encoding [^raw-types][^raw-response].
 <!-- truth: end -->
 
 ## 1. Embedded Split-Globals & Free-Threaded `3.14t`/`3.15t` Discipline
 
 - **Dual `.so` Split-Globals in `Topology::Embedded`**: `vertebra-server` statically links `vertebra-py` (`_vertebra`), whereas `.venv` holds a separate `_vertebra.cpython-*.so` with its own uninitialized `static BRIDGE: OnceLock<BatchBridge>`. [`main.rs`](../../../../src/rs/vertebra-http/src/main.rs)[^src-vertebra-http-src-main-rs] must call `pyo3::append_to_inittab!(pymodule_init)` before the first `Python::attach` and alias `sys.modules["vertebra._vertebra"] = sys.modules["_vertebra"]` before importing Vertebra Python modules.
-- **`#[pymodule(gil_used = false)]`, Conditional `freelist` & Cyclic GC (`PyGC_Head`)**: All 13 PyO3 extensions (`vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-bigquery`, `vertebra-duckdb`, `vertebra-mssql`, `vertebra-mysql`, `vertebra-oracle`, `vertebra-postgres`[^src-vertebra-postgres-src-lib-rs], `vertebra-redis`, `vertebra-sqlite`, `vertebra-spanner`, `vertebra-valkey`) must declare `#[pymodule(gil_used = false)]` ([`vertebra-py/src/lib.rs`](../../../../src/rs/vertebra-py/src/lib.rs)[^src-vertebra-py-src-lib-rs]); [`GilAuditReport.audit()`](../../../../src/py/vertebra/server/_gil_audit.py)[^src-server-gil-audit-py] raises `RuntimeError` when `VERTEBRA_STRICT_FREE_THREADING=1`. Because PyO3 `0.30.1` guards `freelist` with a global `Mutex` under `Py_GIL_DISABLED`, gate `freelist = 128` behind `#[cfg_attr(not(Py_GIL_DISABLED), ...)]`. Never add `freelist = N` to cyclic-GC (`PyGC_Head`) classes that implement `__traverse__` and `__clear__`: [`SteppedCoroutine`](../../../../src/rs/vertebra-py/src/asgi/stepped.rs)[^src-vertebra-py-src-asgi-rs] (`_SteppedCoroutine`, holding `coro`, `first_yielded`, `finalizer`, and `self_task`) and [`CachedCallableBox`](../../../../src/rs/vertebra-py/src/msgspec_bridge.rs)[^src-vertebra-py-src-msgspec-bridge-rs] omit `freelist = 128` because PyO3 rejects `freelist` on GC-tracked types, and [`msgspec_bridge.rs`](../../../../src/rs/vertebra-py/src/msgspec_bridge.rs)[^src-vertebra-py-src-msgspec-bridge-rs] pairs `target_ref`/`box_ref` `PyWeakrefReference` entries rather than raw pointer keys so dynamic Python types cannot alias freed memory or leak across GC cycles.
+- Disable PyO3 freelists under `Py_GIL_DISABLED`. For objects that retain Python cycles, implement `__traverse__` and `__clear__` and keep the type off the freelist.
 - **`RsgiReadyAwaitable` Must Be `frozen`**: In [`rsgi/http.rs`](../../../../src/rs/vertebra-py/src/rsgi/http.rs)[^src-vertebra-py-src-rsgi-http-rs], `_RsgiReadyAwaitable` is shared across concurrent coroutines on `3.14t`/`3.15t`; `__await__` and `__next__` must take `&self` (`frozen`) to avoid `PyBorrowMutError`.
 
 ## 2. Coroutine Stepping, PEP 3333 State, Buffer Refcounts, Executor Lifecycle & Stubs
 
-- **Task-Free `drive_asgi_batch` vs `asyncio.current_task()`**: `drive_asgi_batch` steps each coroutine's synchronous prefix via `PyIter_Send` before allocating an `asyncio.Task` ([`_asgi/_runner.py`](../../../../src/py/vertebra/server/_asgi/_runner.py)[^src-server-asgi-runner-py]), so middleware observes `asyncio.current_task() is None` until the first suspension point. [`Worker._process_batch`](../../../../src/py/vertebra/server/worker.py)[^src-server-worker-py] routes single-root `"/"` ASGI, RSGI, and WSGI mounts directly through `drive_asgi_batch`, `drive_rsgi_batch`, and `drive_wsgi_batch(single_root_wsgi.app, batch, root_path="")` rather than `partition_batch`.
-- **Worker-Scoped `ThreadPoolExecutor` & Rust `WsgiExecutor` Lifecycle**: Never allocate a fresh `ThreadPoolExecutor` per batch; [`_responses.py`](../../../../src/py/vertebra/server/_responses.py)[^src-server-responses-py] caches one lazily initialized worker-scoped pool (`get_worker_executor(min_workers=32)`, `"vertebra-worker"` threads) under `_EXECUTOR_LOCK`. On worker exit, [`Worker.run()`](../../../../src/py/vertebra/server/worker.py)[^src-server-worker-py] shuts down any per-worker sync `executor`, calls `shutdown_worker_executor(wait=True)`, and calls `shutdown_wsgi_executor()` before `loop_pool.stop()`. In [`wsgi/pool.rs`](../../../../src/rs/vertebra-py/src/wsgi/pool.rs)[^src-vertebra-py-src-wsgi-pool-rs], `shutdown_wsgi_executor()` detaches the GIL (`py.detach(|| exec.shutdown())`) before joining watchdog/worker threads to avoid GIL deadlock, `GilSafePyObject` ensures background threads never decref `Py<PyAny>` without `Python::attach`, and `ShmResponseLock` in [`transport.rs`](../../../../src/rs/vertebra-py/src/transport.rs)[^src-vertebra-py-src-transport-rs] serializes concurrent SHM response ring writes (detaching the GIL on lock contention).
+- **Task-Free `drive_asgi_batch` vs `asyncio.current_task()`**: `drive_asgi_batch` steps each coroutine's synchronous prefix via `PyIter_Send` before allocating an `asyncio.Task` ([`_asgi/_runner.py`](../../../../src/py/vertebra/server/_asgi/_runner.py)[^src-server-asgi-runner-py]), so middleware observes `asyncio.current_task() is None` until the first suspension point. [`Worker._process_batch`](../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py] routes single-root `"/"` ASGI, RSGI, and WSGI mounts directly through `drive_asgi_batch`, `drive_rsgi_batch`, and `drive_wsgi_batch(single_root_wsgi.app, batch, root_path="")` rather than `partition_batch`.
+- **Worker-Scoped `ThreadPoolExecutor` & Rust `WsgiExecutor` Lifecycle**: Never allocate a fresh `ThreadPoolExecutor` per batch; [`responses/coercion.py`](../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py] caches one lazily initialized worker-scoped pool (`get_worker_executor(min_workers=32)`, `"vertebra-worker"` threads) under `_EXECUTOR_LOCK`. On worker exit, [`Worker.run()`](../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py] shuts down any per-worker sync `executor`, calls `shutdown_worker_executor(wait=True)`, and calls `shutdown_wsgi_executor()` before `loop_pool.stop()`. In [`wsgi/pool.rs`](../../../../src/rs/vertebra-py/src/wsgi/pool.rs)[^src-vertebra-py-src-wsgi-pool-rs], `shutdown_wsgi_executor()` detaches the GIL (`py.detach(|| exec.shutdown())`) before joining watchdog/worker threads to avoid GIL deadlock, `GilSafePyObject` ensures background threads never decref `Py<PyAny>` without `Python::attach`, and `ShmResponseLock` in [`transport/mod.rs`](../../../../src/rs/vertebra-py/src/transport/mod.rs)[^src-vertebra-py-src-transport-rs] serializes concurrent SHM response ring writes (detaching the GIL on lock contention).
 - **PEP 3333 `_WsgiStartResponse` `called` vs `headers_sent`**: [`_WsgiStartResponse`](../../../../src/rs/vertebra-py/src/wsgi/runner.rs)[^src-vertebra-py-src-wsgi-runner-rs] tracks `called` and `headers_sent` separately (setting `headers_sent = true` only on non-empty `write()` or body yield) so error middleware can replace headers before body output and re-raise `exc_info[1]` once `headers_sent` is `true`.
-- **`PyBuffer_FillInfo` Ownership & Writable `PyBuffer` Detach Hazard**: In [`Request::__getbuffer__`](../../../../src/rs/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs], pass borrowed `slf.as_ptr()` to `PyBuffer_FillInfo` — never `slf.into_ptr()` — because `PyBuffer_FillInfo` calls `Py_XNewRef` internally. `Request.body_view` delegates to `PyMemoryView_FromObject(slf)` to keep `Arc<BatchSnapshot>` anchored, paired with PEP 688 `__buffer__` in [`_vertebra.pyi`](../../../../src/py/vertebra/_vertebra.pyi)[^src-vertebra-pyi]. Never hold a borrowed slice into a writable (`!py_buf.readonly()`) or non-contiguous `PyBuffer<u8>` (`bytearray`, strided `memoryview`) across `py.detach`: [`transport.rs`](../../../../src/rs/vertebra-py/src/transport.rs)[^src-vertebra-py-src-transport-rs] (`with_buffer_slice`, `submit_raw_response`) and `webtransport.rs` (`extract_buffer_bytes`) copy non-readonly or non-contiguous buffers via `py_buf.to_vec(py)?` and drop `PyBuffer` before releasing the GIL.
+- Pass a borrowed `slf.as_ptr()` to `PyBuffer_FillInfo`. It increments the exporter reference itself. Copy mutable and strided inputs before releasing the GIL [^wire-submit].
 - **Non-Instantiable `.pyi` Constructors & `Buffer` Typing**: Classes with no native Python constructor (`Request`, `Headers`, `HeadersIterator`, `RequestBatch`, `RequestBatchIterator`, `AsgiScopeIterator`, `WsgiEnviron`, `WsgiEnvironIterator`, `_WsgiStartResponse`, `RsgiTransport`) must omit `__new__` in [`_vertebra.pyi`](../../../../src/py/vertebra/_vertebra.pyi)[^src-vertebra-pyi], and buffer-protocol parameters (such as `RsgiHttpProtocol.response_bytes`) must be typed as `collections.abc.Buffer` without `Any` leakage so `mypy.stubtest vertebra._vertebra` and `pyright` pass.
-- **`PYO3_PYTHON`, Root `maturin develop` & Binary Freshness**: Build `vertebra-http` with `PYO3_PYTHON="$(CURDIR)/.venv/bin/python"` while `prepare_embedded_python_env` and `ensure_embedded_python_path` in [`main.rs`](../../../../src/rs/vertebra-http/src/main.rs) anchor `.venv` resolution. Crate-local `pyproject.toml` files in `vertebra-{bundler,storage,bigquery,duckdb,mssql,mysql,oracle,postgres,redis,sqlite,spanner,valkey}` require `-m <Cargo.toml>`, whereas `vertebra-py` uses root [`pyproject.toml`](../../../../pyproject.toml)[^src-pyproject-toml] and must run `maturin develop` from repository root without `-m`. [`find_server_binary()`](../../../../src/py/vertebra/supervisor/_supervisor.py)[^src-supervisor-supervisor-py] checks `VERTEBRA_SERVER_BINARY`, `CARGO_TARGET_DIR`, packaged `vertebra/bin`, and then workspace target directories (`release` before `debug`, newest by `st_mtime_ns`); keep `duckdb`, `spikard`, and `granian` isolated in `[dependency-groups].bench`.
+- Build `vertebra-http` with `PYO3_PYTHON="$(CURDIR)/.venv/bin/python"`. `prepare_embedded_python_env` and `ensure_embedded_python_path` anchor `.venv` resolution [^src-vertebra-http-src-main-rs].
+- Run `uv run --no-sync maturin develop --uv` at the repository root for `vertebra-py` so maturin uses the root `pyproject.toml` [^src-pyproject-toml]. For any of the 16 companions in `EXTENSIONS`, `make dev-ext EXT=<name>` supplies `-m src/rs/vertebra-<name>/Cargo.toml` and the required feature flags [^extension-builds].
+- `find_server_binary()` checks `VERTEBRA_SERVER_BINARY`, `CARGO_TARGET_DIR`, packaged `vertebra/bin` and workspace targets. It prefers release builds and picks the newest workspace binary within a profile [^src-supervisor-supervisor-py]. The `bench` group includes `duckdb` on Python below 3.14, plus `spikard` and `granian` [^src-pyproject-toml].
 
 Each registered route freezes its own route-local `DIRegistry` (`self._di_registry.merge(effective_route.dependencies).freeze()`), checks divergence against the app and sibling registries on shared `"app"` scope providers (`check_divergence(..., shared_scopes=("app",))`), and shares the single root `"app"` `DIContext` (`__vertebra_app_di_context__`, closed in `app.shutdown()`). Route-local providers never mutate `app.di_registry` or leak into sibling routes, while missing required `Dependency`/`TypeDependency` providers fail fast with `MissingProviderError` at compile time unless a parameter default is provided. [Regression coverage](../../../../src/py/tests/unit/server/test_dispatch_handler_spec.py).
 
@@ -203,7 +228,7 @@ A target-built executable embeds a digest-verified Python runtime and wheel set.
 [^src-vertebra-http-src-main-rs]: `src/rs/vertebra-http/src/main.rs` — Embedded interpreter init and inittab registration.
 [^src-vertebra-py-src-lib-rs]: `src/rs/vertebra-py/src/lib.rs` — Core PyO3 extension module exports and gil_used = false.
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Zero-copy Request buffer protocol and PyBuffer_FillInfo refcounting.
-[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport.rs` — Writable and non-contiguous PyBuffer copying before py.detach and ShmResponseLock.
+[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport/mod.rs` — Writable and non-contiguous PyBuffer copying before py.detach and ShmResponseLock.
 [^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi/stepped.rs` — SteppedCoroutine cyclic GC slots without freelist.
 [^src-vertebra-py-src-msgspec-bridge-rs]: `src/rs/vertebra-py/src/msgspec_bridge.rs` — Weakref-keyed decoder caches and CachedCallableBox GC traversal.
 [^src-vertebra-py-src-rsgi-http-rs]: `src/rs/vertebra-py/src/rsgi/http.rs` — Frozen RsgiReadyAwaitable singleton and PyIter_Send stepping.
@@ -211,8 +236,8 @@ A target-built executable embeds a digest-verified Python runtime and wheel set.
 [^src-vertebra-py-src-wsgi-pool-rs]: `src/rs/vertebra-py/src/wsgi/pool.rs` — WsgiExecutor GilSafePyObject drop safety and GIL-detached shutdown.
 [^src-server-gil-audit-py]: `src/py/vertebra/server/_gil_audit.py` — Free-threaded extension GIL audit enforcement.
 [^src-server-asgi-runner-py]: `src/py/vertebra/server/_asgi/_runner.py` — Task-free ASGI batch stepping and task promotion.
-[^src-server-responses-py]: `src/py/vertebra/server/_responses.py` — Worker-scoped ThreadPoolExecutor lifecycle and shutdown.
-[^src-server-worker-py]: `src/py/vertebra/server/worker.py` — Single-root ASGI, RSGI, and WSGI batch routing and executor teardown in Worker.
+[^src-server-responses-py]: `src/py/vertebra/server/responses/coercion.py` — Worker-scoped ThreadPoolExecutor lifecycle and shutdown.
+[^src-server-worker-py]: `src/py/vertebra/server/worker/runner.py` — Single-root ASGI, RSGI, and WSGI batch routing and executor teardown in Worker.
 [^src-vertebra-pyi]: `src/py/vertebra/_vertebra.pyi` — Native _vertebra type stub rules for Buffer and non-instantiable classes.
 [^src-supervisor-supervisor-py]: `src/py/vertebra/supervisor/_supervisor.py` — Server binary mtime resolution across target directories.
 [^src-extensions-litestar-plugin-py]: `src/py/vertebra/extensions/litestar/plugin.py` — Guarded Litestar compression offload activation.
@@ -236,3 +261,8 @@ A target-built executable embeds a digest-verified Python runtime and wheel set.
 [^src-vertebra-postgres-src-replication-mod-rs]: `src/rs/vertebra-postgres/src/replication/mod.rs` — Replication future cancellation and RAII delivery drop ordering.
 [^src-vertebra-postgres-src-replication-supervisor-rs]: `src/rs/vertebra-postgres/src/replication/supervisor.rs` — PostgreSQL replication supervisor and ReplicationEventDelivery leases.
 [^src-vertebra-postgres-src-async-client-rs]: `src/rs/vertebra-postgres/src/async_client.rs` — PostgreSQL async listener PendingDeliveryGuard cancellation bridge.
+[^cache-dto]: `src/rs/vertebra-py/src/msgspec_bridge.rs::ColumnPermutationPlan` — Decoder lookup and DTO projection.
+[^raw-types]: `src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES` — Directly submitted response classes.
+[^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
+[^wire-submit]: `src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
+[^extension-builds]: `Makefile` — Companion extension inventory, build commands and wheel checks.

@@ -1,7 +1,5 @@
 """Shared sync and async readable/writable object storage file handles."""
 
-from __future__ import annotations
-
 import contextlib
 import io
 import warnings
@@ -186,7 +184,7 @@ class SyncReadableFile(_ReadableFileMixin["SyncObjectStore", "SyncStreamReader"]
 
     def __init__(
         self,
-        store: SyncObjectStore,
+        store: "SyncObjectStore",
         key: str,
         *,
         size: int | None = None,
@@ -284,7 +282,7 @@ class SyncReadableFile(_ReadableFileMixin["SyncObjectStore", "SyncStreamReader"]
             reader.close()
         super().close()
 
-    def _open_stream_reader(self) -> SyncStreamReader:
+    def _open_stream_reader(self) -> "SyncStreamReader":
         if self._stream_reader is None:
             self._stream_reader = self._store._require_native().get_stream(
                 self._store._key(self._key),
@@ -348,7 +346,7 @@ class AsyncReadableFile(_ReadableFileMixin["AsyncObjectStore", "AsyncStreamReade
 
     def __init__(
         self,
-        store: AsyncObjectStore,
+        store: "AsyncObjectStore",
         key: str,
         *,
         size: int | None = None,
@@ -454,7 +452,7 @@ class AsyncReadableFile(_ReadableFileMixin["AsyncObjectStore", "AsyncStreamReade
             self._size = (await self._store.head(self._key)).size
         return self._size
 
-    def _open_stream_reader(self) -> AsyncStreamReader:
+    def _open_stream_reader(self) -> "AsyncStreamReader":
         if self._stream_reader is None:
             self._stream_reader = self._store._require_native().get_stream(
                 self._store._key(self._key),
@@ -524,7 +522,7 @@ class _WritableFileMixin[
     _key: str
     _kms_key_name: str | None
     _part_size: int
-    _result: PutResult | None
+    _result: "PutResult | None"
     _store: StoreT
     _upload: UploadT | None
     _written: int
@@ -535,7 +533,7 @@ class _WritableFileMixin[
         return self._closed
 
     @property
-    def result(self) -> PutResult | None:
+    def result(self) -> "PutResult | None":
         """Return the completed upload metadata, or None until a successful close."""
         return self._result
 
@@ -612,7 +610,7 @@ class _WritableFileMixin[
         self._written += count
         return count
 
-    def _multipart_kwargs(self) -> _MultipartKwargs:
+    def _multipart_kwargs(self) -> "_MultipartKwargs":
         return {
             "content_type": self._content_type,
             "attributes": self._attributes,
@@ -626,7 +624,7 @@ class _WritableFileMixin[
             "kms_key_name": self._kms_key_name,
         }
 
-    def _finalize_result(self, native_meta: NativeObjectMeta) -> None:
+    def _finalize_result(self, native_meta: "NativeObjectMeta") -> None:
         self._upload = None
         self._closed = True
         self._result = self._store._native_to_put_result(native_meta)
@@ -658,7 +656,7 @@ class SyncWritableFile(_WritableFileMixin["SyncObjectStore", "SyncMultipartUploa
 
     def __init__(
         self,
-        store: SyncObjectStore,
+        store: "SyncObjectStore",
         key: str,
         *,
         content_type: str | None = None,
@@ -746,7 +744,7 @@ class SyncWritableFile(_WritableFileMixin["SyncObjectStore", "SyncMultipartUploa
                 upload.abort()
         super().close()
 
-    def _ensure_upload(self) -> SyncMultipartUpload:
+    def _ensure_upload(self) -> "SyncMultipartUpload":
         if self._upload is None:
             self._upload = self._store._require_native().create_multipart(self._key, **self._multipart_kwargs())
         return self._upload
@@ -778,7 +776,7 @@ class AsyncWritableFile(_WritableFileMixin["AsyncObjectStore", "AsyncMultipartUp
 
     def __init__(
         self,
-        store: AsyncObjectStore,
+        store: "AsyncObjectStore",
         key: str,
         *,
         content_type: str | None = None,
@@ -848,7 +846,7 @@ class AsyncWritableFile(_WritableFileMixin["AsyncObjectStore", "AsyncMultipartUp
             raise
         return count
 
-    async def aclose(self) -> PutResult | None:
+    async def aclose(self) -> "PutResult | None":
         """Upload the buffered tail, complete the multipart upload, and return its metadata."""
         if self._closed:
             return self._result
@@ -874,7 +872,7 @@ class AsyncWritableFile(_WritableFileMixin["AsyncObjectStore", "AsyncMultipartUp
             with contextlib.suppress(Exception):
                 await upload.abort()
 
-    async def _ensure_upload(self) -> AsyncMultipartUpload:
+    async def _ensure_upload(self) -> "AsyncMultipartUpload":
         if self._upload is None:
             upload: AsyncMultipartUpload = await self._store._require_native().create_multipart(
                 self._key, **self._multipart_kwargs()

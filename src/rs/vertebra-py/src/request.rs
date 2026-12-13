@@ -10,9 +10,10 @@ use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::OnceLockExt;
 use pyo3::types::{PyBytes, PyDict, PyString};
 
+use vertebra_core::router::normalize_request_path;
 use vertebra_core::transport::{
-    BatchSnapshot, TransportNode, encode_headers_compact, encode_path_params, encode_peer_addr,
-    iter_raw_headers,
+    BatchSnapshot, MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, TransportNode, encode_headers_compact,
+    encode_path_params, encode_peer_addr, iter_raw_headers, method_tag_from_str,
 };
 
 use crate::asgi::AsgiScope;
@@ -99,7 +100,6 @@ fn next_synthetic_request_id() -> u64 {
 pub struct Request {
     pub(crate) batch: Arc<BatchSnapshot>,
     pub(crate) index: usize,
-    cached_headers: OnceLock<Headers>,
     state: OnceLock<Py<PyDict>>,
     app: OnceLock<Py<PyAny>>,
 }
@@ -110,7 +110,6 @@ impl Request {
         Self {
             batch,
             index,
-            cached_headers: OnceLock::new(),
             state: OnceLock::new(),
             app: OnceLock::new(),
         }
@@ -137,9 +136,7 @@ impl Request {
     }
 
     pub fn get_headers(&self) -> Headers {
-        self.cached_headers
-            .get_or_init(|| Headers::from_snapshot(Arc::clone(&self.batch), self.index))
-            .clone()
+        Headers::from_snapshot(Arc::clone(&self.batch), self.index)
     }
 }
 
@@ -177,13 +174,21 @@ fn build_synthetic_snapshot_with_peer(
     let path_bytes = clean_path.as_bytes();
     let query_bytes = clean_query.as_bytes();
     let (peer_buf, peer_len) = encode_peer_addr(Some(addr));
+    let method_tag = method_tag_from_str(method);
+    let custom_method_bytes: &[u8] = if method_tag == METHOD_TAG_CUSTOM {
+        let raw = method.as_bytes();
+        &raw[..raw.len().min(MAX_CUSTOM_METHOD_LEN)]
+    } else {
+        b""
+    };
     let mut slab = Vec::with_capacity(
         path_bytes.len()
             + query_bytes.len()
             + headers_raw.len()
             + body.len()
             + path_params_raw.len()
-            + peer_len as usize,
+            + peer_len as usize
+            + custom_method_bytes.len(),
     );
 
     let path_offset = 0u32;
@@ -203,9 +208,10 @@ fn build_synthetic_snapshot_with_peer(
     slab.extend_from_slice(body);
     slab.extend_from_slice(path_params_raw);
     slab.extend_from_slice(&peer_buf[..peer_len as usize]);
+    slab.extend_from_slice(custom_method_bytes);
 
     let node = TransportNode {
-        method_tag: SyntheticRequest::method_tag(method),
+        method_tag,
         http_version_tag: SyntheticRequest::http_version_tag(http_version),
         request_flags,
         peer_addr_len: peer_len,
@@ -220,6 +226,8 @@ fn build_synthetic_snapshot_with_peer(
         headers_len,
         body_offset,
         body_len,
+        custom_method_len: custom_method_bytes.len() as u8,
+        _reserved: [0; 7],
     };
 
     Arc::new(BatchSnapshot::new(slab, vec![node]))
@@ -261,6 +269,13 @@ impl Request {
         if !matches!(http_version, "1.0" | "1.1" | "2" | "3") {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "unsupported http_version {http_version:?}; expected \"1.0\", \"1.1\", \"2\", or \"3\""
+            )));
+        }
+        if method_tag_from_str(method) == METHOD_TAG_CUSTOM && method.len() > MAX_CUSTOM_METHOD_LEN
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "custom HTTP method length {} exceeds maximum of {MAX_CUSTOM_METHOD_LEN} bytes",
+                method.len()
             )));
         }
         let request_id = request_id.unwrap_or_else(next_synthetic_request_id);
@@ -326,14 +341,14 @@ impl Request {
 
     #[getter]
     fn method<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
-        let name = self.batch.node(self.index).method_name();
+        let name = self.batch.method(self.index);
         intern_http_method(py, name)
     }
 
     #[getter]
-    fn path<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
-        let path = self.batch.path(self.index);
-        PyString::new(py, path)
+    fn path<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        let path = normalize_request_path(self.batch.path(self.index));
+        crate::headers::wire_str(py, path.as_bytes())
     }
 
     #[getter]
@@ -343,8 +358,11 @@ impl Request {
     }
 
     #[getter]
-    fn query<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyString>> {
-        self.batch.query(self.index).map(|q| PyString::new(py, q))
+    fn query<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyString>>> {
+        self.batch
+            .query(self.index)
+            .map(|q| crate::headers::wire_str(py, q.as_bytes()))
+            .transpose()
     }
 
     #[getter]
@@ -386,8 +404,15 @@ impl Request {
         target_type: Option<&Bound<'py, PyAny>>,
         format: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let py = slf.py();
-        crate::msgspec_bridge::decode_msgspec_from_buffer(py, slf.as_ptr(), target_type, format)
+        crate::msgspec_bridge::decode_msgspec_from_buffer(slf.as_any(), target_type, format)
+    }
+
+    /// Decode this request's body directly from its SHM PEP 3118 buffer via a pre-compiled decoder callable without a `PyBytes` copy.
+    pub fn decode_with<'py>(
+        slf: Bound<'py, Self>,
+        decoder: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::msgspec_bridge::decode_with_from_buffer(slf.as_any(), decoder)
     }
 
     /// Decode this request's body directly from its SHM PEP 3118 buffer via `pydantic-core` `validate_json`.
@@ -395,15 +420,9 @@ impl Request {
         slf: Bound<'py, Self>,
         validator_or_type: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let py = slf.py();
         let req = slf.get();
         let slice = req.batch.body(req.index);
-        crate::msgspec_bridge::decode_pydantic_from_buffer(
-            py,
-            slf.as_ptr(),
-            validator_or_type,
-            slice,
-        )
+        crate::msgspec_bridge::decode_pydantic_from_buffer(slf.as_any(), validator_or_type, slice)
     }
 
     /// Decode a unary 5-byte LPM gRPC request body directly from the SHM slice in zero copy (`msgspec`, `pydantic`, or Protobuf).
@@ -413,10 +432,14 @@ impl Request {
         target_type: Option<&Bound<'py, PyAny>>,
         format: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let py = slf.py();
         let req = slf.get();
         let slice = req.batch.body(req.index);
-        crate::msgspec_bridge::decode_grpc_unary_from_slice(py, slice, target_type, format)
+        crate::msgspec_bridge::decode_grpc_unary_from_buffer(
+            slf.as_any(),
+            slice,
+            target_type,
+            format,
+        )
     }
 
     /// Decode all concatenated 5-byte LPM gRPC frames in this request's SHM body into a Python `list` in zero copy.
@@ -426,10 +449,14 @@ impl Request {
         target_type: Option<&Bound<'py, PyAny>>,
         format: &str,
     ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
-        let py = slf.py();
         let req = slf.get();
         let slice = req.batch.body(req.index);
-        crate::msgspec_bridge::decode_grpc_frames_from_slice(py, slice, target_type, format)
+        crate::msgspec_bridge::decode_grpc_frames_from_buffer(
+            slf.as_any(),
+            slice,
+            target_type,
+            format,
+        )
     }
 
     // SAFETY: Invoked by CPython's buffer protocol with the GIL attached (`slf` is a live
@@ -587,16 +614,19 @@ impl Request {
     }
 
     /// Return a lazy WSGI environ backed by this request's snapshot slot.
-    #[pyo3(signature = (server_name=None, server_port=None, url_scheme=None))]
+    #[pyo3(signature = (server_name=None, server_port=None, url_scheme=None, *, root_path=""))]
     fn wsgi_environ(
         &self,
         server_name: Option<String>,
         server_port: Option<u16>,
         url_scheme: Option<String>,
+        root_path: &str,
     ) -> WsgiEnviron {
-        WsgiEnviron::new(
+        let root = crate::headers::concrete_root_path(self.batch.path(self.index), root_path);
+        WsgiEnviron::with_root_path(
             Arc::clone(&self.batch),
             self.index,
+            root.into_owned(),
             server_name.unwrap_or_else(|| "localhost".to_string()),
             server_port.unwrap_or(8000),
             url_scheme.unwrap_or_else(|| "http".to_string()),
@@ -655,8 +685,8 @@ impl Request {
     fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("method", self.method(py))?;
-        d.set_item("path", self.path(py))?;
-        d.set_item("query", self.query(py))?;
+        d.set_item("path", self.path(py)?)?;
+        d.set_item("query", self.query(py)?)?;
         d.set_item("body", self.body(py))?;
         d.set_item("handler_id", self.handler_id())?;
         d.set_item("request_id", self.request_id())?;
@@ -667,7 +697,7 @@ impl Request {
         let n = self.batch.node(self.index);
         format!(
             "Request(method={:?}, path={:?}, handler_id={}, request_id={})",
-            n.method_name(),
+            self.batch.method(self.index),
             self.batch.path(self.index),
             n.handler_id,
             n.correlation_id,
@@ -925,5 +955,116 @@ except ValueError:
 
             py.run(script.as_c_str(), None, Some(&locals)).unwrap();
         });
+    }
+
+    #[test]
+    fn request_from_parts_custom_methods_and_path_normalization() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("Request", py.get_type::<Request>())
+                .unwrap();
+
+            let script = CString::new(
+                r#"
+req_custom = Request.from_parts("PROPFIND", "/dav/doc")
+assert req_custom.method == "PROPFIND"
+assert "PROPFIND" in repr(req_custom)
+
+req_custom_peer = Request.from_parts(
+    "PROPFIND",
+    "/dav/doc",
+    path_params={"item": "doc"},
+    client=("203.0.113.5", 54321),
+)
+assert req_custom_peer.method == "PROPFIND"
+assert req_custom_peer.client == ("203.0.113.5", 54321)
+assert req_custom_peer.path_params == {"item": "doc"}
+
+req_trace = Request.from_parts("TRACE", "/diag")
+assert req_trace.method == "TRACE"
+
+req_connect = Request.from_parts("CONNECT", "/tunnel")
+assert req_connect.method == "CONNECT"
+
+try:
+    Request.from_parts("X" * 65, "/dav")
+    raise AssertionError("expected ValueError for overlong custom method")
+except ValueError:
+    pass
+
+req_norm = Request.from_parts("GET", "/users//42/")
+assert req_norm.path == "/users/42"
+assert req_norm.raw_path == b"/users//42/"
+
+req_root = Request.from_parts("GET", "///")
+assert req_root.path == "/"
+assert req_root.raw_path == b"///"
+
+req_clean = Request.from_parts("GET", "/users/42")
+assert req_clean.path == "/users/42"
+assert req_clean.raw_path == b"/users/42"
+"#,
+            )
+            .unwrap();
+
+            py.run(script.as_c_str(), None, Some(&locals)).unwrap();
+        });
+    }
+
+    #[test]
+    fn build_synthetic_snapshot_with_peer_encodes_custom_method_and_standard_tags() {
+        let addr: std::net::SocketAddr = "203.0.113.5:54321".parse().unwrap();
+        let params = encode_path_params([("id", "42")]);
+        let custom = build_synthetic_snapshot_with_peer(
+            "PROPFIND",
+            "/dav/doc",
+            b"",
+            b"body",
+            1,
+            2,
+            "1.1",
+            0,
+            &params,
+            Some(addr),
+        );
+        let node = custom.node(0);
+        assert_eq!(node.method_tag, METHOD_TAG_CUSTOM);
+        assert_eq!(node.custom_method_len, 8);
+        assert_eq!(node._reserved, [0; 7]);
+        assert_eq!(custom.method(0), "PROPFIND");
+        assert_eq!(custom.peer_addr(0), Some(addr));
+
+        let trace = build_synthetic_snapshot_with_peer(
+            "TRACE",
+            "/diag",
+            b"",
+            b"",
+            2,
+            2,
+            "1.1",
+            0,
+            b"",
+            Some(addr),
+        );
+        assert_eq!(trace.node(0).method_tag, 7);
+        assert_eq!(trace.node(0).custom_method_len, 0);
+        assert_eq!(trace.method(0), "TRACE");
+
+        let connect = build_synthetic_snapshot_with_peer(
+            "CONNECT",
+            "/tunnel",
+            b"",
+            b"",
+            3,
+            2,
+            "1.1",
+            0,
+            b"",
+            Some(addr),
+        );
+        assert_eq!(connect.node(0).method_tag, 8);
+        assert_eq!(connect.node(0).custom_method_len, 0);
+        assert_eq!(connect.method(0), "CONNECT");
     }
 }

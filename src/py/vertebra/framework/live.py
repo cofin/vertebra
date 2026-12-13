@@ -1,7 +1,5 @@
 """Live Event State subdomain with MessagePack binary deltas and HLC Last-Write-Wins sync."""
 
-from __future__ import annotations
-
 import contextlib
 import hashlib
 import inspect
@@ -11,7 +9,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import msgspec
 
@@ -67,7 +65,7 @@ class HybridLogicalClock:
         return ((self.wall_ms & _HLC_WALL_MASK) << 16) | (self.logical & 0xFFFF)
 
     @classmethod
-    def unpack(cls, packed: int) -> HybridLogicalClock:
+    def unpack(cls, packed: int) -> "HybridLogicalClock":
         """Unpack a 64-bit integer into a HybridLogicalClock instance."""
         return cls(wall_ms=(packed >> 16) & _HLC_WALL_MASK, logical=packed & 0xFFFF)
 
@@ -98,7 +96,7 @@ class HybridLogicalClock:
         return self.pack()
 
 
-class StateDeltaFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, array_like=True):
+class StateDeltaFrame(msgspec.Struct, frozen=True, kw_only=True, array_like=True):
     """Decoded representation of a Live Event State wire frame."""
 
     opcode: StateOpcode
@@ -137,7 +135,7 @@ class StateDeltaFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, array
         return encode_msgpack_bytes(payload)
 
     @classmethod
-    def decode(cls, data: bytes | bytearray | memoryview) -> StateDeltaFrame:
+    def decode(cls, data: bytes | bytearray | memoryview) -> "StateDeltaFrame":
         """Decode a compact MessagePack array into a StateDeltaFrame."""
         try:
             raw = decode_msgpack(data)
@@ -432,7 +430,7 @@ class _ViewerBucket:
 
     __slots__ = ("principal", "refcount")
 
-    def __init__(self, principal: Principal | None, refcount: int = 1) -> None:
+    def __init__(self, principal: "Principal | None", refcount: int = 1) -> None:
         self.principal = principal
         self.refcount = refcount
 
@@ -538,7 +536,7 @@ class LiveStateRoom:
         """Maximum number of canonical frames retained for ``replay_since``."""
         return self._history.maxlen or 0
 
-    def resolve_viewer_key(self, principal: Principal | None = None) -> str:
+    def resolve_viewer_key(self, principal: "Principal | None" = None) -> str:
         """Resolve and validate the visibility-group key for a viewer principal.
 
         Default keys disambiguate tenant-scoped subjects from colon-containing subjects without
@@ -574,13 +572,13 @@ class LiveStateRoom:
             return f"{base}~{digest}"
         return base
 
-    def viewer_channel(self, principal: Principal | None = None) -> str:
+    def viewer_channel(self, principal: "Principal | None" = None) -> str:
         """Return the broadcast channel for a viewer principal."""
         if not self.is_projected:
             return self.channel
         return f"{self.channel}#{self.resolve_viewer_key(principal)}"
 
-    def attach_viewer(self, principal: Principal | None) -> str:
+    def attach_viewer(self, principal: "Principal | None") -> str:
         """Register a viewer subscription and return the channel topic it should subscribe to."""
         if not self.is_projected or self._viewers is None or self._viewer_lock is None:
             return self.channel
@@ -612,7 +610,7 @@ class LiveStateRoom:
             if bucket.refcount <= 0:
                 del self._viewers[key]
 
-    def encode_sync_response(self, principal: Principal | None = None) -> bytes:
+    def encode_sync_response(self, principal: "Principal | None" = None) -> bytes:
         """Encode a SYNC_RESPONSE frame, applying snapshot projection when configured."""
         if self._project_snapshot is None:
             return self.state.encode_sync_response()
@@ -623,7 +621,7 @@ class LiveStateRoom:
             value=projected,
         ).encode()
 
-    def replay_since(self, last_sequence: int, principal: Principal | None = None) -> list[tuple[int, bytes]]:
+    def replay_since(self, last_sequence: int, principal: "Principal | None" = None) -> list[tuple[int, bytes]]:
         """Return the frames a viewer missed after ``last_sequence``, projected for ``principal``.
 
         A resume older than the retained window, or ahead of ``history_sequence``, gets one
@@ -655,7 +653,7 @@ class LiveStateRoom:
     def project_frame(
         self,
         frame: StateDeltaFrame,
-        principal: Principal | None = None,
+        principal: "Principal | None" = None,
     ) -> StateDeltaFrame | None:
         """Project or suppress a delta frame for a viewer principal."""
         if self._project_delta is None or frame.opcode not in _DELTA_OPCODES:
@@ -736,7 +734,7 @@ class LiveStateRoom:
         self,
         frame: StateDeltaFrame,
         canonical: bytes,
-        principal: Principal | None,
+        principal: "Principal | None",
     ) -> bytes | None:
         """Encode the caller's projection of a frame, reusing the canonical bytes when unchanged.
 
@@ -790,12 +788,14 @@ class LiveStateRoom:
         self,
         raw_bytes: bytes,
         *,
-        principal: Principal | None = None,
+        principal: "Principal | None" = None,
         publish_fn: Callable[[str, bytes], Awaitable[None]] | None = None,
     ) -> list[bytes]:
         """Process an incoming client delta or action frame and return outbound response frames.
 
         Projector errors for other viewer groups are logged and never raised here.
+        Client MessagePack can use noncanonical encodings. Encode each accepted
+        delta once for history, publication and the caller.
 
         Raises:
             ValueError: When the frame is malformed.
@@ -847,7 +847,13 @@ _MUTATED_FRAME_LOG = (
 )
 
 
+_IMMUTABLE_DELTA_TYPES: Final = (type(None), bool, int, float, str, bytes)
+
+
 def _encoding_changed(frame: StateDeltaFrame, canonical: bytes) -> bool:
+    """Check mutable values for edits made by a projector returning the original frame."""
+    if isinstance(frame.value, _IMMUTABLE_DELTA_TYPES):
+        return False
     try:
         return frame.encode() != canonical
     except Exception:

@@ -1,13 +1,12 @@
 """Shared Vertebra DatabaseWrapper mixin for Django database backends."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 import os
+import threading
 import types
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
@@ -78,10 +77,10 @@ class DatabaseWrapperMixin:
     ping_sql: str = "SELECT 1"
 
     if TYPE_CHECKING:
-        connection: SyncDBAPIConnection | None
+        connection: "SyncDBAPIConnection | None"
 
         @cached_property
-        def wrap_database_errors(self) -> DatabaseErrorWrapper: ...
+        def wrap_database_errors(self) -> "DatabaseErrorWrapper": ...
 
     def __init__(self, settings_dict: dict[str, Any], alias: str = "default") -> None:
         normalized = dict(settings_dict)
@@ -464,56 +463,68 @@ def translate_format_placeholders(
     return "".join(out), arg_index
 
 
+_DIRECT_SCHEMA_EDITOR_LOCK: Final[threading.Lock] = threading.Lock()
+_MAX_DIRECT_SCHEMA_EDITOR_CACHE: Final[int] = 128
 _DIRECT_SCHEMA_EDITOR_CLASSES: dict[type[Any], type[Any]] = {}
 
 
 def _direct_schema_editor_class(base_cls: type[Any]) -> type[Any]:
     """Return a subclass of `base_cls` that temporarily activates direct DDL settings on enter/exit."""
+    global _DIRECT_SCHEMA_EDITOR_CLASSES
     cached = _DIRECT_SCHEMA_EDITOR_CLASSES.get(base_cls)
     if cached is not None:
         return cached
+    with _DIRECT_SCHEMA_EDITOR_LOCK:
+        current = _DIRECT_SCHEMA_EDITOR_CLASSES
+        cached = current.get(base_cls)
+        if cached is not None:
+            return cached
 
-    def _enter(self: Any) -> Any:
-        wrapper = getattr(self, "_vtb_wrapper", None)
-        if wrapper is not None:
-            direct_settings = wrapper.derive_direct_settings()
-            self._vtb_saved_state = (
-                wrapper.settings_dict,
-                wrapper.pooler_config,
-                getattr(wrapper, "connection", None),
-            )
-            wrapper.settings_dict = direct_settings
-            wrapper.pooler_config = msgspec.structs.replace(
-                wrapper.pooler_config,
-                pooler_mode="session",
-                pgbouncer=False,
-            )
-            if hasattr(wrapper, "connection"):
-                wrapper.connection = None
-        return base_cls.__enter__(self)
-
-    def _exit(self: Any, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
-        wrapper = getattr(self, "_vtb_wrapper", None)
-        saved = getattr(self, "_vtb_saved_state", None)
-        try:
-            return base_cls.__exit__(self, exc_type, exc_val, exc_tb)
-        finally:
-            if wrapper is not None and saved is not None:
-                orig_settings, orig_pooler, orig_conn = saved
-                temp_conn = getattr(wrapper, "connection", None)
-                if temp_conn is not None and temp_conn is not orig_conn:
-                    with contextlib.suppress(Exception):
-                        temp_conn.close()
-                wrapper.settings_dict = orig_settings
-                wrapper.pooler_config = orig_pooler
+        def _enter(self: Any) -> Any:
+            wrapper = getattr(self, "_vtb_wrapper", None)
+            if wrapper is not None:
+                direct_settings = wrapper.derive_direct_settings()
+                self._vtb_saved_state = (
+                    wrapper.settings_dict,
+                    wrapper.pooler_config,
+                    getattr(wrapper, "connection", None),
+                )
+                wrapper.settings_dict = direct_settings
+                wrapper.pooler_config = msgspec.structs.replace(
+                    wrapper.pooler_config,
+                    pooler_mode="session",
+                    pgbouncer=False,
+                )
                 if hasattr(wrapper, "connection"):
-                    wrapper.connection = orig_conn
+                    wrapper.connection = None
+            return base_cls.__enter__(self)
 
-    direct_cls: type[Any] = types.new_class(
-        f"Direct{base_cls.__name__}",
-        (base_cls,),
-        exec_body=lambda ns: ns.update({"__enter__": _enter, "__exit__": _exit}),
-    )
-    direct_cls.__qualname__ = f"Direct{base_cls.__qualname__}"
-    _DIRECT_SCHEMA_EDITOR_CLASSES[base_cls] = direct_cls
-    return direct_cls
+        def _exit(self: Any, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+            wrapper = getattr(self, "_vtb_wrapper", None)
+            saved = getattr(self, "_vtb_saved_state", None)
+            try:
+                return base_cls.__exit__(self, exc_type, exc_val, exc_tb)
+            finally:
+                if wrapper is not None and saved is not None:
+                    orig_settings, orig_pooler, orig_conn = saved
+                    temp_conn = getattr(wrapper, "connection", None)
+                    if temp_conn is not None and temp_conn is not orig_conn:
+                        with contextlib.suppress(Exception):
+                            temp_conn.close()
+                    wrapper.settings_dict = orig_settings
+                    wrapper.pooler_config = orig_pooler
+                    if hasattr(wrapper, "connection"):
+                        wrapper.connection = orig_conn
+
+        direct_cls: type[Any] = types.new_class(
+            f"Direct{base_cls.__name__}",
+            (base_cls,),
+            exec_body=lambda ns: ns.update({"__enter__": _enter, "__exit__": _exit}),
+        )
+        direct_cls.__qualname__ = f"Direct{base_cls.__qualname__}"
+        updated = dict(current)
+        while len(updated) >= _MAX_DIRECT_SCHEMA_EDITOR_CACHE:
+            del updated[next(iter(updated))]
+        updated[base_cls] = direct_cls
+        _DIRECT_SCHEMA_EDITOR_CLASSES = updated
+        return direct_cls

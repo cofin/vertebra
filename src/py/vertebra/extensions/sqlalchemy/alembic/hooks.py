@@ -1,7 +1,5 @@
 """Alembic 1.18+ autogenerate column comparator and item rendering hooks for Vertebra types."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, Literal
 
 from alembic.autogenerate import comparators
@@ -33,13 +31,13 @@ __all__ = (
 
 
 def compare_column_types(
-    autogen_context: AutogenContext,
-    alter_column_op: AlterColumnOp,
+    autogen_context: "AutogenContext",
+    alter_column_op: "AlterColumnOp",
     schema: str | None,
-    tname: quoted_name | str,
-    cname: quoted_name | str,
-    conn_col: Column[Any],
-    metadata_col: Column[Any],
+    tname: "quoted_name | str",
+    cname: "quoted_name | str",
+    conn_col: "Column[Any]",
+    metadata_col: "Column[Any]",
 ) -> PriorityDispatchResult:
     """Compare column types for Vertebra Vector and StructuredJSON using Alembic 1.18+ column dispatch."""
     _ = (schema, tname, cname)
@@ -124,8 +122,8 @@ _VECTOR_TYPES = (Vector, *_NAMED_VECTOR_TYPES)
 
 
 def _compare_vector_types(
-    autogen_context: AutogenContext,
-    alter_column_op: AlterColumnOp,
+    autogen_context: "AutogenContext",
+    alter_column_op: "AlterColumnOp",
     conn_type: Any,
     metadata_type: _VectorType,
 ) -> PriorityDispatchResult:
@@ -162,8 +160,8 @@ def _compare_vector_types(
 
 
 def _compare_json_types(
-    autogen_context: AutogenContext,
-    alter_column_op: AlterColumnOp,
+    autogen_context: "AutogenContext",
+    alter_column_op: "AlterColumnOp",
     conn_type: Any,
     metadata_type: Any,
 ) -> PriorityDispatchResult:

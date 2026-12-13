@@ -6,19 +6,23 @@ from vertebra.utils.module_loader import lazy_exports
 from vertebra.utils.serializers._json import (
     JSONSerializer,
     decode_json,
+    decode_json_lines,
     encode_json,
     encode_json_bytes,
     encode_json_bytes_with_encoders,
     encode_json_into,
+    encode_json_lines,
     encode_json_sorted,
     encode_jsonl,
     format_json,
     get_default_json_serializer,
+    to_json_builtins,
 )
 from vertebra.utils.serializers._msgpack import (
     MsgPackSerializer,
     decode_msgpack,
     encode_msgpack_bytes,
+    encode_msgpack_bytes_with_encoders,
     encode_msgpack_into,
     get_default_msgpack_serializer,
 )
@@ -58,6 +62,7 @@ __all__ = (
     "decode_grpc_frame",
     "decode_grpc_frames",
     "decode_json",
+    "decode_json_lines",
     "decode_msgpack",
     "encode_grpc_frame_bytes",
     "encode_grpc_frame_into",
@@ -66,15 +71,18 @@ __all__ = (
     "encode_json_bytes_with_encoders",
     "encode_json_into",
     "encode_json_into_arena",
+    "encode_json_lines",
     "encode_json_sorted",
     "encode_jsonl",
     "encode_msgpack_bytes",
+    "encode_msgpack_bytes_with_encoders",
     "encode_msgpack_into",
     "encode_msgpack_into_arena",
     "format_json",
     "get_default_json_serializer",
     "get_default_msgpack_serializer",
     "schema_components",
+    "to_json_builtins",
 )
 
 _ZERO_COPY_MODULE = "vertebra.utils.serializers._zero_copy"

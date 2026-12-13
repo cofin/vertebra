@@ -1,7 +1,5 @@
 """Distributed cron and interval schedule parser and lease-elected scheduler."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import inspect
@@ -47,7 +45,7 @@ class CronExpression(msgspec.Struct, frozen=True, kw_only=True, cache_hash=True)
     days_of_week: frozenset[int]
 
     @classmethod
-    def parse(cls, expression: str) -> CronExpression:
+    def parse(cls, expression: str) -> "CronExpression":
         """Parse a standard 5-field cron expression or alias (``@daily``, ``@hourly``, ``@weekly``, ``@monthly``)."""
         raw = expression.strip()
         normalized = CRON_ALIASES.get(raw.lower(), raw)
@@ -151,7 +149,7 @@ class CronScheduler:
 
     def __init__(
         self,
-        queue_service: QueueService,
+        queue_service: "QueueService",
         *,
         node_id: str | None = None,
         lease_key: str = "cron:leader",
@@ -174,7 +172,7 @@ class CronScheduler:
         self,
         name: str,
         cron_expr: str | None,
-        task_name: str | Task[Any, Any] | TaskDef,
+        task_name: "str | Task[Any, Any] | TaskDef",
         *,
         kwargs: Mapping[str, Any] | None = None,
         timezone: str = "UTC",
@@ -208,8 +206,8 @@ class CronScheduler:
     def register_schedule(
         self,
         name: str,
-        schedule: ScheduleConfig,
-        task_name: str | Task[Any, Any] | TaskDef,
+        schedule: "ScheduleConfig",
+        task_name: "str | Task[Any, Any] | TaskDef",
         *,
         kwargs: Mapping[str, Any] | None = None,
     ) -> None:
@@ -227,7 +225,7 @@ class CronScheduler:
 
     def register_task(
         self,
-        task_obj: Task[Any, Any] | TaskDef,
+        task_obj: "Task[Any, Any] | TaskDef",
         *,
         name: str | None = None,
         kwargs: Mapping[str, Any] | None = None,
@@ -421,7 +419,7 @@ class _RegisteredSchedule(msgspec.Struct, frozen=True, kw_only=True):
     kwargs: dict[str, Any] = msgspec.field(default_factory=dict)
 
 
-def _resolve_task_name(task_ref: str | Task[Any, Any] | TaskDef) -> str:
+def _resolve_task_name(task_ref: "str | Task[Any, Any] | TaskDef") -> str:
     if isinstance(task_ref, str):
         return task_ref
     if isinstance(task_ref, TaskDef):

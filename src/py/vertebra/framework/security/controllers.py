@@ -1,7 +1,5 @@
 """Controller base classes declaring layered authentication policies."""
 
-from __future__ import annotations
-
 from typing import ClassVar
 
 from vertebra.framework._router import Controller

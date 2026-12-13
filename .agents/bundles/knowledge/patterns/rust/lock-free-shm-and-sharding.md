@@ -33,8 +33,8 @@ sources:
     resource: repo:src/rs/vertebra-core/src/buffer.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/buffer.rs)"
   - id: src-vertebra-core-src-channel-rs
-    resource: repo:src/rs/vertebra-core/src/channel.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/channel.rs)"
+    resource: repo:src/rs/vertebra-core/src/channel/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs)"
   - id: src-vertebra-core-src-transport-mod-rs
     resource: repo:src/rs/vertebra-core/src/transport/mod.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/mod.rs)"
@@ -42,8 +42,8 @@ sources:
     resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs)"
   - id: src-vertebra-core-src-bridge-rs
-    resource: repo:src/rs/vertebra-core/src/bridge.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/bridge.rs)"
+    resource: repo:src/rs/vertebra-core/src/bridge/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs)"
   - id: src-vertebra-http-src-backpressure-rs
     resource: repo:src/rs/vertebra-http/src/backpressure.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/backpressure.rs)"
@@ -80,11 +80,11 @@ All crates use `edition = "2024"`, and `make lint-all` runs `cargo clippy --work
 
 ## Cache-Line Isolation (`ABI_VERSION = 3`) & Padded MPMC Sequence Slots
 
-Wrap every cross-process hot atomic in `CacheLine<T>` ([`buffer.rs`](../../../../../src/rs/vertebra-core/src/buffer.rs)[^src-vertebra-core-src-buffer-rs]) inside the `#[repr(C)]` `ShmHeader` (`ABI_VERSION = 3`, including `consumer_sleeping: CacheLine<AtomicU32>` and `active_flags: CacheLine<AtomicU32>`). `CacheLine` is 64-byte aligned (128-byte on `aarch64` macOS), and [`MpmcRing`](../../../../../src/rs/vertebra-core/src/channel.rs)[^src-vertebra-core-src-channel-rs] stores its sequence array as `CacheLine<AtomicU64>` per slot so adjacent Vyukov sequence updates never false-share cache lines across concurrent producers or consumers. Bump `ABI_VERSION` whenever `ShmHeader` or `MpmcRing` layout changes; `attach` rejects mismatched regions.
+Wrap every cross-process hot atomic in `CacheLine<T>` ([`buffer.rs`](../../../../../src/rs/vertebra-core/src/buffer.rs)[^src-vertebra-core-src-buffer-rs]) inside the `#[repr(C)]` `ShmHeader` (`ABI_VERSION = 3`, including `consumer_sleeping: CacheLine<AtomicU32>` and `active_flags: CacheLine<AtomicU32>`). `CacheLine` is 64-byte aligned (128-byte on `aarch64` macOS), and [`MpmcRing`](../../../../../src/rs/vertebra-core/src/channel/mod.rs)[^src-vertebra-core-src-channel-rs] stores its sequence array as `CacheLine<AtomicU64>` per slot so adjacent Vyukov sequence updates never false-share cache lines across concurrent producers or consumers. Bump `ABI_VERSION` whenever `ShmHeader` or `MpmcRing` layout changes; `attach` rejects mismatched regions.
 
 ## `SeqCst` Sleeper/Waker & Dekker `consumer_sleeping` Handshakes
 
-A side that may sleep arms its waiter word (`recv_waiters`/`send_waiters` for futex rings, or `prepare_sleep()` on `SpscRing`/`MpmcRing`/`TieredRingSet` setting `ShmHeader::consumer_sleeping = 1` with `SeqCst` for `eventfd`/pipe-driven rings and `BatchBridge`), re-checks the ring cursor (`cancel_sleep()` if data arrived), and blocks. The producer must publish its payload and cursor first (`TieredRingSet` sets `mark_tier_active(bit)` *before* `write_head` is published so non-small tiers are never skipped by `has_non_small_data()`), and only then test-and-clear the sleeper flag with `SeqCst` (`should_notify_and_clear()` / `send_waiters().load(Ordering::SeqCst)`). `SlotView::release` in [`channel.rs`](../../../../../src/rs/vertebra-core/src/channel.rs):
+A side that may sleep arms its waiter word (`recv_waiters`/`send_waiters` for futex rings, or `prepare_sleep()` on `SpscRing`/`MpmcRing`/`TieredRingSet` setting `ShmHeader::consumer_sleeping = 1` with `SeqCst` for `eventfd`/pipe-driven rings and `BatchBridge`), re-checks the ring cursor (`cancel_sleep()` if data arrived), and blocks. The producer must publish its payload and cursor first (`TieredRingSet` sets `mark_tier_active(bit)` *before* `write_head` is published so non-small tiers are never skipped by `has_non_small_data()`), and only then test-and-clear the sleeper flag with `SeqCst` (`should_notify_and_clear()` / `send_waiters().load(Ordering::SeqCst)`). `SlotView::release` in [`channel.rs`](../../../../../src/rs/vertebra-core/src/channel/mod.rs):
 
 ```rust
     pub fn release(&mut self) {
@@ -110,7 +110,7 @@ A side that may sleep arms its waiter word (`recv_waiters`/`send_waiters` for fu
 
 ## Validate SHM-Supplied Lengths & Zero-Copy In-Process Views
 
-Treat every `SlotHeader::len` read from shared memory as untrusted: clamp it to `payload_capacity()` (and to the frame's own declared lengths) before building a slice with `from_raw_parts`. Both `SpscRing::peek_slot` (`try_recv_view` / `drain_with`) and `MpmcRing::try_recv_view` (`MpmcSlotView`) clamp `len` to `payload_capacity()`. For in-process `Topology::Embedded`, [`BatchBridge`](../../../../../src/rs/vertebra-core/src/bridge.rs)[^src-vertebra-core-src-bridge-rs] passes `Arc<BatchSnapshot>` directly via an unbounded `crossbeam_channel` (bounded upstream by `BackpressureController`) and completes unary responses inline through `BatchResponseSink` / `ResponseSink` without intermediate channel serialization; see [SHM gotchas](../../gotchas/shm-and-cross-platform-ipc.md).
+Treat every `SlotHeader::len` read from shared memory as untrusted: clamp it to `payload_capacity()` (and to the frame's own declared lengths) before building a slice with `from_raw_parts`. Both `SpscRing::peek_slot` (`try_recv_view` / `drain_with`) and `MpmcRing::try_recv_view` (`MpmcSlotView`) clamp `len` to `payload_capacity()`. For in-process `Topology::Embedded`, [`BatchBridge`](../../../../../src/rs/vertebra-core/src/bridge/mod.rs)[^src-vertebra-core-src-bridge-rs] passes `Arc<BatchSnapshot>` directly via an unbounded `crossbeam_channel` (bounded upstream by `BackpressureController`) and completes unary responses inline through `BatchResponseSink` / `ResponseSink` without intermediate channel serialization; see [SHM gotchas](../../gotchas/shm-and-cross-platform-ipc.md).
 
 ## Sharded & Lock-Free Hot Paths in `vertebra-http`
 
@@ -124,10 +124,10 @@ Prefer per-shard or stack-local ownership over shared locks when adding hot-path
 Provenance sources: [^src-vertebra-core-src-transport-ring-pair-rs], [^src-vertebra-http-src-server-rs], [^src-vertebra-http-src-dispatcher-correlation-rs], [^src-vertebra-http-src-main-rs].
 
 [^src-vertebra-core-src-buffer-rs]: `src/rs/vertebra-core/src/buffer.rs` — Rust implementation module (src/rs/vertebra-core/src/buffer.rs).
-[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel.rs` — Rust implementation module (src/rs/vertebra-core/src/channel.rs).
+[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs).
 [^src-vertebra-core-src-transport-mod-rs]: `src/rs/vertebra-core/src/transport/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/transport/mod.rs).
 [^src-vertebra-core-src-transport-ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs` — Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs).
-[^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge.rs).
+[^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs).
 [^src-vertebra-http-src-backpressure-rs]: `src/rs/vertebra-http/src/backpressure.rs` — Rust implementation module (src/rs/vertebra-http/src/backpressure.rs).
 [^src-vertebra-http-src-batcher-rs]: `src/rs/vertebra-http/src/batcher.rs` — Rust implementation module (src/rs/vertebra-http/src/batcher.rs).
 [^src-vertebra-http-src-server-rs]: `src/rs/vertebra-http/src/server.rs` — Rust implementation module (src/rs/vertebra-http/src/server.rs).

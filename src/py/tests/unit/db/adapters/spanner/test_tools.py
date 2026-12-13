@@ -1,7 +1,5 @@
 """Unit tests for SpannerToolProvider and joint GCP database tool governance."""
 
-from __future__ import annotations
-
 import importlib
 import threading
 from collections.abc import Sequence

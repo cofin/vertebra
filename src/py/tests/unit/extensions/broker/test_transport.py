@@ -1,7 +1,5 @@
 """Tests for SyncBrokerTransport, AsyncBrokerTransport, SyncSessionBroker, and DBRPC wire frames."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import os
@@ -47,6 +45,7 @@ from vertebra.extensions.broker import (
 )
 from vertebra.extensions.broker import transport as broker_transport_mod
 from vertebra.extensions.broker.dbrpc import (
+    DBRPC_HEADER_STRUCT,
     decode_dbrpc_request,
     decode_dbrpc_response,
     encode_dbrpc_request,
@@ -55,7 +54,7 @@ from vertebra.extensions.broker.dbrpc import (
 from vertebra.framework.di import DIContext, Provider
 from vertebra.server.platform import ZPagesConfig, ZPagesPlugin, ZPagesRegistry
 from vertebra.telemetry.otel import DbPoolRecorder
-from vertebra.utils.serializers import decode_json
+from vertebra.utils.serializers import decode_json, encode_msgpack_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -309,7 +308,7 @@ def test_broker_dialect_tags_cover_all_nine_sql_dialects(dialect: str) -> None:
     sql = "SELECT * FROM events WHERE tenant_id = :tenant_id"
     compiled_count = 0
 
-    def _compile_for(target_dialect: str) -> Callable[[str], tuple[str, tuple[str, ...]]]:
+    def _compile_for(target_dialect: str) -> "Callable[[str], tuple[str, tuple[str, ...]]]":
         def _inner(_raw: str) -> tuple[str, tuple[str, ...]]:
             nonlocal compiled_count
             compiled_count += 1
@@ -483,6 +482,15 @@ def test_dbrpc_roundtrip_all_ops(op: DBRPCOp) -> None:
     )
     raw = encode_dbrpc_request(req)
     assert len(raw) > DBRPC_HEADER_SIZE
+    expected_wire = DBRPC_HEADER_STRUCT.pack(
+        req.version,
+        int(op),
+        req.request_id,
+        req.lease_slot,
+        req.lease_generation,
+    ) + encode_msgpack_bytes(req)
+    assert raw == expected_wire
+    assert raw == req.header().encode() + encode_msgpack_bytes(req)
     hdr, decoded = decode_dbrpc_request(raw)
     assert hdr == DBRPCHeader(
         version=DBRPC_VERSION,
@@ -515,6 +523,35 @@ def test_dbrpc_rejects_malformed_headers(bad_header: bytes) -> None:
     """Verify DBRPCHeader.decode rejects truncated buffers, version mismatches, and invalid ops."""
     with pytest.raises(ValueError):
         DBRPCHeader.decode(bad_header)
+
+
+@pytest.mark.parametrize(
+    ("version", "op"),
+    [
+        (DBRPC_VERSION + 1, int(DBRPCOp.EXECUTE)),
+        (0, int(DBRPCOp.EXECUTE)),
+        (DBRPC_VERSION, 0),
+        (DBRPC_VERSION, 255),
+    ],
+)
+def test_encode_dbrpc_request_rejects_invalid_version_or_op(version: int, op: int) -> None:
+    """Verify encode_dbrpc_request rejects unsupported versions and invalid op discriminants."""
+    req = DBRPCRequest(
+        version=version,
+        op=op,
+        request_id=1,
+        lease_slot=0,
+        lease_generation=1,
+    )
+    with pytest.raises(ValueError):
+        encode_dbrpc_request(req)
+
+
+def test_dbrpc_struct_gc_configuration() -> None:
+    """Verify cyclic-capable DBRPC frames enable GC while the flat integer header stays acyclic."""
+    assert DBRPCRequest.__struct_config__.gc is True
+    assert DBRPCResponse.__struct_config__.gc is True
+    assert DBRPCHeader.__struct_config__.gc is False
 
 
 @pytest.mark.parametrize("bind_key", [None, "writer", "default"])

@@ -1,7 +1,5 @@
 """Unit tests for Redis and Valkey standalone adapter benchmark comparators."""
 
-from __future__ import annotations
-
 from pathlib import Path
 from typing import Any
 

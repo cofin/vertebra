@@ -1,7 +1,5 @@
 """Delayed-commit synchronous and asynchronous query pipelines for the DuckDB driver."""
 
-from __future__ import annotations
-
 import itertools
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
@@ -51,7 +49,7 @@ class SyncDuckDBPipeline(_DuckDBPipelineBase["SyncDuckDBDriver"]):
 
     __slots__ = ()
 
-    _driver: SyncDuckDBDriver
+    _driver: "SyncDuckDBDriver"
 
     def __enter__(self) -> Self:
         """Enter the synchronous pipeline context, opening a transaction or nested savepoint."""
@@ -123,7 +121,7 @@ class AsyncDuckDBPipeline(_DuckDBPipelineBase["AsyncDuckDBDriver"]):
 
     __slots__ = ()
 
-    _driver: AsyncDuckDBDriver
+    _driver: "AsyncDuckDBDriver"
 
     async def __aenter__(self) -> Self:
         """Enter the asynchronous pipeline context, opening a transaction or nested savepoint."""

@@ -1,7 +1,5 @@
 """Google Cloud embedders for Vertex AI REST and Gemini gRPC."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import inspect
@@ -177,7 +175,7 @@ class _GoogleEmbedder(Embedder):
             queue.flush_task = loop.create_task(self._drain_micro_batches(loop, queue))
         return await fut
 
-    def _pop_pending_chunk(self, queue: _LoopMicroBatchQueue) -> tuple[str, list[_PendingMicroBatchItem]] | None:
+    def _pop_pending_chunk(self, queue: "_LoopMicroBatchQueue") -> "tuple[str, list[_PendingMicroBatchItem]] | None":
         """Pop one task-consistent, token-budgeted chunk from `queue.pending` under lock."""
         with self._queues_lock:
             if not queue.pending:
@@ -200,7 +198,7 @@ class _GoogleEmbedder(Embedder):
     async def _drain_micro_batches(
         self,
         loop: asyncio.AbstractEventLoop,
-        queue: _LoopMicroBatchQueue,
+        queue: "_LoopMicroBatchQueue",
     ) -> None:
         """Wait for the coalesce window and dispatch pending items for a single event loop."""
         current_chunk: list[_PendingMicroBatchItem] = []

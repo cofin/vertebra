@@ -1,7 +1,5 @@
 """SQL Server (TDS 7.4) configuration."""
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar, Final, Self
 from urllib.parse import parse_qsl, urlparse, urlunparse
@@ -30,7 +28,7 @@ from vertebra.typing import ImproperConfigurationError
 __all__ = ("MSSQLConfig",)
 
 
-class MSSQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
+class MSSQLConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for the native SQL Server (TDS 7.4) driver."""
 
     dialect: ClassVar[str] = "mssql"
@@ -361,10 +359,10 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
     @classmethod
     def _resolve_driver_config(
         cls,
-        config: MSSQLConfig | str | None,
+        config: "MSSQLConfig | str | None",
         overrides: dict[str, Any],
         dialer: Any = None,
-    ) -> MSSQLConfig:
+    ) -> "MSSQLConfig":
         """Resolve `config`, keyword `overrides`, and optional `dialer` into an `MSSQLConfig` instance."""
         if isinstance(config, str):
             resolved = cls.from_url(config, **overrides)

@@ -1,7 +1,5 @@
 """Unit tests for Oracle drivers, pools, relay, leases, single-call routing, and session context."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import importlib
@@ -2496,7 +2494,7 @@ async def test_sqlspec_oracle_apply_tenant_predicate_and_driver_scope_dispatches
         assert async_execs[2]["sql"] == "BEGIN SEC_PKG.CLEAR_CTX(:namespace, :attribute); END;"
 
 
-def test_oracle_tns_descriptor_and_wallet_extraction(tmp_path: Path) -> None:
+def test_oracle_tns_descriptor_and_wallet_extraction(tmp_path: "Path") -> None:
     """Verify Oracle TNS connect descriptor formatting, tnsnames.ora parsing, and in-memory Wallet zip loading."""
     desc = OracleConnectDescriptor(
         host="adb.us-ashburn-1.oraclecloud.com",

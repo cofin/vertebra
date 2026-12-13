@@ -1,7 +1,5 @@
 """Consolidated offline end-to-end tests for the integrated benchmark suite."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import socket
@@ -466,7 +464,7 @@ def test_fullstack_cli_matrix_e2e_offline(
         def __init__(self, **_kwargs: Any) -> None:
             pass
 
-        def __enter__(self) -> _FakeServerRunner:
+        def __enter__(self) -> "_FakeServerRunner":
             return self
 
         def __exit__(self, *_args: object) -> None:

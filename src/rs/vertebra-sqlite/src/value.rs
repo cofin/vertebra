@@ -2,14 +2,22 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString,
     PyTuple,
 };
 use rusqlite::ToSql;
 use rusqlite::types::{ToSqlOutput, ValueRef};
+
+use vertebra_db::py_cursor::{encode_json_param, rows_to_structs};
+use vertebra_db::wire_encode::{
+    RowWireEncoder, WireCell, WireCellSink, validate_json, write_json_cell,
+};
 
 use crate::errors::SqliteClientError;
 
@@ -55,13 +63,52 @@ impl From<ValueRef<'_>> for SqliteValue {
 impl SqliteValue {
     /// Convert this `SqliteValue` into a Python object.
     pub fn into_py(self, py: Python<'_>) -> Py<PyAny> {
+        self.to_py(py)
+    }
+
+    fn to_py(&self, py: Python<'_>) -> Py<PyAny> {
         match self {
             Self::Null => py.None(),
             Self::Integer(i) => i.into_pyobject(py).unwrap().into_any().unbind(),
             Self::Real(r) => r.into_pyobject(py).unwrap().into_any().unbind(),
             Self::Text(s) => s.into_pyobject(py).unwrap().into_any().unbind(),
-            Self::Blob(b) => PyBytes::new(py, &b).into_any().unbind(),
+            Self::Blob(b) => PyBytes::new(py, b).into_any().unbind(),
         }
+    }
+
+    fn wire_cell(&self, column: JsonColumn) -> WireCell<'_> {
+        match self {
+            Self::Null => WireCell::Null,
+            Self::Integer(v) => WireCell::I64(*v),
+            Self::Real(v) => WireCell::F64(*v),
+            Self::Text(text) if column.contains_json(text) => WireCell::JsonText(text.as_bytes()),
+            Self::Text(text) => WireCell::Str(text),
+            Self::Blob(bytes) => WireCell::Bytes(bytes),
+        }
+    }
+
+    fn json_number(&self) -> Result<Vec<u8>, String> {
+        let mut data = Vec::with_capacity(24);
+        write_json_cell(&mut data, self.wire_cell(JsonColumn::Declared))?;
+        Ok(data)
+    }
+
+    fn to_py_with_raw_json(&self, py: Python<'_>, column: JsonColumn) -> PyResult<Py<PyAny>> {
+        static MSGSPEC_RAW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        let numeric;
+        let bytes = match self {
+            Self::Text(text) if column.contains_json(text) => {
+                validate_json(text.as_bytes()).map_err(PyValueError::new_err)?;
+                text.as_bytes()
+            }
+            Self::Integer(_) | Self::Real(_) if column == JsonColumn::Declared => {
+                numeric = self.json_number().map_err(PyValueError::new_err)?;
+                &numeric[..]
+            }
+            _ => return Ok(self.to_py(py)),
+        };
+        let raw = MSGSPEC_RAW.import(py, "msgspec", "Raw")?;
+        Ok(raw.call1((PyBytes::new(py, bytes),))?.unbind())
     }
 
     /// Extract a `SqliteValue` from a Python object.
@@ -99,7 +146,14 @@ impl SqliteValue {
             return Ok(Self::Blob(b.as_bytes().to_vec()));
         }
         if let Ok(ba) = obj.cast::<PyByteArray>() {
-            return Ok(Self::Blob(unsafe { ba.as_bytes() }.to_vec()));
+            return Ok(Self::Blob(ba.to_vec()));
+        }
+        if obj.is_instance_of::<PyDict>() || obj.is_instance_of::<PyList>() {
+            return encode_json_param(obj).map(Self::Text).map_err(|err| {
+                SqliteClientError::InvalidInput(format!(
+                    "failed to serialize JSON parameter: {err}"
+                ))
+            });
         }
         // If object has `isoformat()`, call it (datetime.datetime, datetime.date, datetime.time)
         if let Ok(iso_fn) = obj.getattr("isoformat")
@@ -120,29 +174,6 @@ impl SqliteValue {
         if type_name == "Decimal" || type_name == "UUID" {
             return Ok(Self::Text(obj.to_string()));
         }
-        // If a dict or list is passed for JSON/JSONB binding, serialize it
-        if obj.is_instance_of::<PyDict>() || obj.is_instance_of::<PyList>() {
-            let json_mod = obj.py().import("json").map_err(|e| {
-                SqliteClientError::InvalidInput(format!("failed to import json: {e}"))
-            })?;
-            let serialized: String = json_mod
-                .call_method1("dumps", (obj,))
-                .map_err(|e| {
-                    SqliteClientError::InvalidInput(format!(
-                        "failed to serialize JSON parameter: {e}"
-                    ))
-                })?
-                .extract()
-                .map_err(|e| {
-                    SqliteClientError::InvalidInput(format!("failed to extract JSON string: {e}"))
-                })?;
-            return Ok(Self::Text(serialized));
-        }
-
-        let type_name = obj
-            .get_type()
-            .name()
-            .map_or_else(|_| "unknown".to_string(), |n| n.to_string());
         Err(SqliteClientError::InvalidInput(format!(
             "unsupported Python parameter type `{type_name}` for SQLite binding"
         )))
@@ -230,7 +261,7 @@ impl BoundParams {
                     Err(err) => {
                         let msg = err.to_string();
                         *first_err.borrow_mut() = Some(err);
-                        Err(pyo3::exceptions::PyValueError::new_err(msg))
+                        Err(PyValueError::new_err(msg))
                     }
                 }
             }) {
@@ -327,7 +358,7 @@ impl BoundParams {
 #[derive(Clone, Debug, Default)]
 pub struct QueryResult {
     /// Ordered column names.
-    pub columns: Vec<String>,
+    pub columns: Arc<[String]>,
     /// Rows aligned with `columns`.
     pub rows: Vec<Vec<SqliteValue>>,
 }
@@ -336,7 +367,7 @@ pub struct QueryResult {
 #[derive(Clone, Debug, Default)]
 pub struct StatementOutcome {
     /// Ordered column names, or `None` when the statement produces no result set.
-    pub columns: Option<Vec<String>>,
+    pub columns: Option<Arc<[String]>>,
     /// Rows aligned with `columns`; empty when the statement produces no result set.
     pub rows: Vec<Vec<SqliteValue>>,
     /// Changed-row count, `0` when nothing changed, or `-1` for a read-only statement.
@@ -345,39 +376,163 @@ pub struct StatementOutcome {
     pub lastrowid: Option<i64>,
 }
 
+/// A declared storage type takes priority over the column label. SQLite omits
+/// declared types for computed expressions and returns aliases in place of SQL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JsonColumn {
+    Plain,
+    Declared,
+    Expression,
+}
+
+impl JsonColumn {
+    pub(crate) fn classify(name: &str, declared_type: Option<&str>) -> Self {
+        if let Some(kind) = declared_type {
+            return if kind
+                .as_bytes()
+                .windows(4)
+                .any(|part| part.eq_ignore_ascii_case(b"json"))
+            {
+                Self::Declared
+            } else {
+                Self::Plain
+            };
+        }
+        let name = name.trim_start();
+        if name
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"json_"))
+            || name
+                .split_once('(')
+                .is_some_and(|(function, _)| function.trim_end().eq_ignore_ascii_case("json"))
+        {
+            return Self::Expression;
+        }
+        Self::Plain
+    }
+
+    fn contains_json(self, text: &str) -> bool {
+        match self {
+            Self::Plain => false,
+            Self::Declared => true,
+            Self::Expression => text.trim_ascii_start().starts_with(['{', '[']),
+        }
+    }
+}
+
+pub(crate) struct SqliteRowsWireEncoder {
+    pub outcome: StatementOutcome,
+    pub json_columns: Vec<JsonColumn>,
+}
+
+impl SqliteRowsWireEncoder {
+    fn json_column(&self, col: usize) -> JsonColumn {
+        self.json_columns
+            .get(col)
+            .copied()
+            .unwrap_or(JsonColumn::Plain)
+    }
+
+    pub fn to_structs<'py>(
+        &self,
+        py: Python<'py>,
+        schema: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        rows_to_structs(
+            py,
+            self.column_names(),
+            &self.outcome.rows,
+            schema,
+            |py, col, value| value.to_py_with_raw_json(py, self.json_column(col)),
+        )
+    }
+
+    pub fn to_raw_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let mut rows = Vec::with_capacity(self.outcome.rows.len());
+        let mut items = Vec::with_capacity(self.json_columns.len());
+        for row in &self.outcome.rows {
+            for (col, value) in row.iter().enumerate() {
+                items.push(value.to_py_with_raw_json(py, self.json_column(col))?);
+            }
+            rows.push(PyTuple::new(py, items.drain(..))?);
+        }
+        PyList::new(py, rows)
+    }
+
+    pub fn into_raw_json_value(mut self) -> Result<Option<Vec<u8>>, String> {
+        if self.column_names().len() != 1 || self.row_count() > 1 {
+            return Err("Expected one column and at most one row for a JSON value".into());
+        }
+        let Some(mut row) = self.outcome.rows.pop() else {
+            return Ok(None);
+        };
+        let bytes = match row.pop() {
+            Some(SqliteValue::Null) => b"null".to_vec(),
+            Some(SqliteValue::Text(text)) => {
+                validate_json(text.as_bytes())?;
+                text.into_bytes()
+            }
+            Some(value @ (SqliteValue::Integer(_) | SqliteValue::Real(_))) => {
+                value.json_number()?
+            }
+            _ => return Err("Expected JSON text, a number or SQL NULL".into()),
+        };
+        Ok(Some(bytes))
+    }
+}
+
+impl RowWireEncoder for SqliteRowsWireEncoder {
+    fn column_names(&self) -> &[String] {
+        self.outcome.columns.as_deref().unwrap_or_default()
+    }
+
+    fn row_count(&self) -> usize {
+        self.outcome.rows.len()
+    }
+
+    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+        for (col, value) in self.outcome.rows[row_idx].iter().enumerate() {
+            sink.write_cell(col, value.wire_cell(self.json_column(col)))?;
+        }
+        Ok(())
+    }
+}
+
 impl QueryResult {
     /// Convert this `QueryResult` into a Python `(columns, rows)` tuple.
     pub fn into_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let col_list = pyo3::types::PyList::empty(py);
-        for col in self.columns {
-            col_list.append(col)?;
-        }
-
-        let row_list = pyo3::types::PyList::empty(py);
+        let names = PyList::new(
+            py,
+            self.columns.iter().map(|name| PyString::intern(py, name)),
+        )?;
+        let mut rows = Vec::with_capacity(self.rows.len());
         for row in self.rows {
-            let mut py_items = Vec::with_capacity(row.len());
-            for val in row {
-                py_items.push(val.into_py(py));
-            }
-            let tuple = pyo3::types::PyTuple::new(py, py_items)?;
-            row_list.append(tuple)?;
+            rows.push(PyTuple::new(
+                py,
+                row.into_iter().map(|value| value.into_py(py)),
+            )?);
         }
-
-        let result_tuple = pyo3::types::PyTuple::new(py, [col_list.as_any(), row_list.as_any()])?;
-        Ok(result_tuple.unbind().into_any())
+        let rows = PyList::new(py, rows)?;
+        Ok(PyTuple::new(py, [names, rows])?.unbind().into_any())
     }
 
     /// Convert this `QueryResult` into a Python list of dicts.
     pub fn to_py_dicts(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let list = pyo3::types::PyList::empty(py);
+        let keys: Vec<_> = self
+            .columns
+            .iter()
+            .map(|name| PyString::intern(py, name))
+            .collect();
+        let mut rows = Vec::with_capacity(self.rows.len());
         for row in self.rows {
-            let dict = pyo3::types::PyDict::new(py);
-            for (col, val) in self.columns.iter().zip(row) {
-                dict.set_item(col, val.into_py(py))?;
+            let dict = PyDict::new(py);
+            for (key, value) in keys.iter().zip(row) {
+                dict.set_item(key, value.into_py(py))?;
             }
-            list.append(dict)?;
+            rows.push(dict);
         }
-        Ok(list.unbind().into_any())
+        Ok(PyList::new(py, rows)?.unbind().into_any())
     }
 }
 

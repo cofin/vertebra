@@ -1,7 +1,5 @@
 """Rust-accelerated humanize formatting, English noun inflection, and byte/duration/rate unit parsing."""
 
-from __future__ import annotations
-
 import math
 
 from vertebra._vertebra import (

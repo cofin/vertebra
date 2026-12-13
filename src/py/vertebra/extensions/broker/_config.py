@@ -1,7 +1,5 @@
 """Configuration, metric, message, and statement plan structs for the SHM broker."""
 
-from __future__ import annotations
-
 from typing import Literal
 
 import msgspec

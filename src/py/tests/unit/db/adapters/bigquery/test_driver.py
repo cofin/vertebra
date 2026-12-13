@@ -1,7 +1,5 @@
 """Unit tests for BigQuery sync and async drivers, Arrow loads, fallbacks, and row hydration."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -13,7 +11,7 @@ import pytest
 import vertebra.db.adapters.bigquery as bq_pkg
 import vertebra.db.adapters.bigquery.object_tables as bq_object_tables_mod
 from tests.unit.db._doubles import settle
-from tests.unit.db.adapters.bigquery._doubles import MockBigQueryRestServer
+from tests.unit.db.adapters.bigquery._doubles import AsyncBigQueryToolClient, BigQueryToolClient, MockBigQueryRestServer
 from vertebra._bigquery import (
     AsyncBigQueryClient,
     SyncBigQueryClient,
@@ -52,6 +50,40 @@ class MetricRow(FrozenBaseStruct, frozen=True, gc=False):
 
     score: float
     """Metric score."""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(("count", "expected"), [(3, 3), (-1, 0), (None, 0), (True, 0)])
+async def test_bigquery_execute_dml_preserves_job_metadata(
+    mode: Literal["sync", "async"], count: int | None, expected: int
+) -> None:
+    """Each DML execution submits one query and records its job and session."""
+
+    class Client(BigQueryToolClient):
+        def query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = super().query(*args, **kwargs)
+            result.update(job_id="job-id", session_id="session-id", num_dml_affected_rows=count)
+            return result
+
+    cfg = BigQueryConfig(project_id="test-proj")
+    client = Client()
+    driver = (
+        SyncBigQueryDriver(cfg, client=client)
+        if mode == "sync"
+        else AsyncBigQueryDriver(cfg, client=AsyncBigQueryToolClient(client))
+    )
+    try:
+        assert await settle(mode, driver.execute_dml("DELETE FROM events WHERE id = @id", {"id": 7})) == (
+            expected,
+            None,
+        )
+        assert len(client.requests) == 1
+        assert driver.last_query_metadata["job_id"] == "job-id"
+        assert driver.last_query_metadata["num_dml_affected_rows"] == count
+        assert driver.session_id == "session-id"
+    finally:
+        await settle(mode, driver.close())
 
 
 def test_sync_bigquery_driver_queries_dry_run_and_transactions(tmp_path: Path) -> None:
@@ -281,72 +313,17 @@ async def test_bigquery_staging_rejects_missing_or_ephemeral_memory_store(
 
 def test_bigquery_select_one_forwards_maximum_bytes_billed() -> None:
     """Verify select_one and select_one_or_none forward kwargs and preserve explicit zero billing cap."""
-    captured_caps: list[int | None] = []
-
-    class _RecordingBqCursor:
-        arraysize: int = 1
-        description: tuple[tuple[Any, ...], ...] | None = (("id", "INT64", None, None, None, None, False),)
-        rowcount: int = 1
-        lastrowid: int | None = None
-        query_metadata: dict[str, Any] | None = {"job_id": "rec-job", "total_rows": 1}
-
-        def execute(self, sql: str, params: Any = ()) -> Any:
-            _ = (sql, params)
-            return self
-
-        def executemany(self, sql: str, seq_of_params: Sequence[Any]) -> Any:
-            _ = (sql, seq_of_params)
-            return self
-
-        def fetchone(self) -> tuple[Any, ...] | None:
-            return (1,)
-
-        def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
-            _ = size
-            return [(1,)]
-
-        def fetchall(self) -> list[tuple[Any, ...]]:
-            return [(1,)]
-
-        def close(self) -> None:
-            return None
-
-    class _RecordingBqClient:
-        def cursor(
-            self,
-            *,
-            session_id: str | None = None,
-            destination_table: str | None = None,
-            write_disposition: str | None = None,
-            maximum_bytes_billed: int | None = None,
-            job_timeout_ms: int | None = None,
-            priority: str | None = None,
-            labels: Any = None,
-            param_encoder: Any = None,
-            lazy_begin: bool = False,
-        ) -> _RecordingBqCursor:
-            _ = (
-                session_id,
-                destination_table,
-                write_disposition,
-                job_timeout_ms,
-                priority,
-                labels,
-                param_encoder,
-                lazy_begin,
-            )
-            captured_caps.append(maximum_bytes_billed)
-            return _RecordingBqCursor()
-
+    client = BigQueryToolClient()
     cfg = BigQueryConfig(project_id="test-proj", maximum_bytes_billed=10_000)
-    driver = SyncBigQueryDriver(cfg)
-    rec_client: Any = _RecordingBqClient()
-    driver._client = rec_client
-    row = driver.select_one("SELECT 1 AS id", maximum_bytes_billed=0)
-    assert row == {"id": 1}
-    row_opt = driver.select_one_or_none("SELECT 1 AS id", maximum_bytes_billed=250)
-    assert row_opt == {"id": 1}
-    assert captured_caps == [0, 250]
+    driver = SyncBigQueryDriver(cfg, client=client)
+    try:
+        sql = "SELECT 1 AS val"
+        assert driver.select_one(sql, maximum_bytes_billed=0) == {"val": 1}
+        assert driver.select_one_or_none(sql, maximum_bytes_billed=250) == {"val": 1}
+        assert driver.select_one(sql) == {"val": 1}
+        assert client.billing_caps == [0, 250, 10_000]
+    finally:
+        driver.close()
     assert bq_pkg.ObjectRef is bq_object_tables_mod.ObjectRef
 
 

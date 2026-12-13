@@ -1,7 +1,5 @@
 """Unit tests for Advanced Alchemy exports, generics, lazy resolution, and host binders."""
 
-from __future__ import annotations
-
 import asyncio
 import datetime
 import importlib
@@ -402,7 +400,7 @@ class _CatalogAuthor(BigIntAuditBase):
     slug: Mapped[str] = mapped_column(String(64), unique=True)
     name: Mapped[str] = mapped_column(String(128))
     bio: Mapped[str | None] = mapped_column(String(256), default=None, nullable=True)
-    books: Mapped[list[_CatalogBook]] = relationship(back_populates="author")
+    books: "Mapped[list[_CatalogBook]]" = relationship(back_populates="author")
 
 
 class _CatalogBook(BigIntAuditBase):

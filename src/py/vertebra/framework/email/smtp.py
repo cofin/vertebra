@@ -1,7 +1,5 @@
 """Pooled SMTP email transport supporting STARTTLS, implicit TLS, and RFC 5322 MIME."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import email.message
@@ -34,9 +32,9 @@ class SMTPEmailTransport:
 
     def __init__(
         self,
-        config: EmailConfig,
+        config: "EmailConfig",
         *,
-        smtp_factory: Callable[[], smtplib.SMTP] | None = None,
+        smtp_factory: "Callable[[], smtplib.SMTP] | None" = None,
     ) -> None:
         """Initialize pooled SMTP transport."""
         self._config = config
@@ -45,7 +43,7 @@ class SMTPEmailTransport:
         self._semaphore = asyncio.Semaphore(config.pool_size)
         self._closed = False
 
-    def build_mime_message(self, message: EmailMessage) -> email.message.EmailMessage:
+    def build_mime_message(self, message: "EmailMessage") -> email.message.EmailMessage:
         """Construct RFC 5322 MIME message from domain EmailMessage."""
         self._validate_header_injection("subject", message.subject)
         self._validate_header_injection("from", message.from_email)
@@ -83,7 +81,7 @@ class SMTPEmailTransport:
 
         return mime_msg
 
-    async def send(self, message: EmailMessage) -> EmailReceipt:
+    async def send(self, message: "EmailMessage") -> EmailReceipt:
         """Dispatch message via SMTP pool with retry on disconnect."""
         if self._closed:
             raise RuntimeError("SMTPEmailTransport is closed")
@@ -128,7 +126,7 @@ class SMTPEmailTransport:
             raw_response={"status": "delivered"},
         )
 
-    async def send_batch(self, messages: Sequence[EmailMessage]) -> list[EmailReceipt]:
+    async def send_batch(self, messages: "Sequence[EmailMessage]") -> list[EmailReceipt]:
         """Send a sequence of messages sequentially."""
         receipts: list[EmailReceipt] = []
         for msg in messages:
@@ -156,7 +154,7 @@ class SMTPEmailTransport:
     def _attach_file(
         self,
         mime_msg: email.message.EmailMessage,
-        attachment: EmailAttachment,
+        attachment: "EmailAttachment",
     ) -> None:
         """Add binary attachment with proper content-type splitting."""
         maintype = "application"

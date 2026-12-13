@@ -1,7 +1,5 @@
 """CLI smoke tests."""
 
-from __future__ import annotations
-
 import importlib
 import sys
 from typing import TYPE_CHECKING, Any
@@ -189,7 +187,7 @@ def ping() -> str:
 
 
 @pytest.fixture
-def launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+def launch(monkeypatch: pytest.MonkeyPatch, tmp_path: "Path") -> dict[str, Any]:
     """Stub the server launch seams of ``vtb run`` and ``vtb dev`` inside an empty project directory."""
     captured: dict[str, Any] = {"banners": []}
 
@@ -298,7 +296,7 @@ def test_help_shows_logging_options(runner: CliRunner, command: str, option: str
 def test_logging_option_precedence(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    tmp_path: "Path",
     launch: dict[str, Any],
     command: str,
     pyproject: str | None,
@@ -363,7 +361,7 @@ def test_banner_is_silent_at_warning_level(
 def test_banner_receives_startup_summary(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    tmp_path: "Path",
     launch: dict[str, Any],
     command: str,
     args: list[str],
@@ -400,7 +398,7 @@ _TLS_ENV_KEYS = ("VERTEBRA_TLS_CERT", "VERTEBRA_TLS_KEY", "VERTEBRA_TLS_PROFILE"
 
 
 @pytest.fixture
-def tls_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
+def tls_files(monkeypatch: pytest.MonkeyPatch, tmp_path: "Path") -> "tuple[Path, Path]":
     """Create placeholder certificate and key files and clear inherited ``VERTEBRA_TLS_*`` values."""
     for key in _TLS_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
@@ -450,7 +448,7 @@ def test_run_forwards_tls_profile(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
     launch: dict[str, Any],
-    tls_files: tuple[Path, Path],
+    tls_files: "tuple[Path, Path]",
     with_tls: bool,
     inherited: str | None,
     args: list[str],
@@ -471,7 +469,7 @@ def test_run_forwards_tls_profile(
 
 
 def test_run_strict_tls_profile_accepts_inherited_certificate_and_key(
-    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, launch: dict[str, Any], tls_files: tuple[Path, Path]
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, launch: dict[str, Any], tls_files: "tuple[Path, Path]"
 ) -> None:
     """Verify a certificate and key inherited from the environment satisfy ``--tls-profile strict``."""
     cert, key_file = tls_files
@@ -510,7 +508,7 @@ def test_run_rejects_unusable_tls_profile(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
     launch: dict[str, Any],
-    tls_files: tuple[Path, Path],
+    tls_files: "tuple[Path, Path]",
     inherited: str | None,
     args: list[str],
     expected_error: str,
@@ -534,7 +532,7 @@ def test_run_rejects_unusable_tls_profile(
 def test_parent_lifespan_failure_logs_once_and_exits_78(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    tmp_path: "Path",
     launch: dict[str, Any],
     command: str,
     args: list[str],

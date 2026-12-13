@@ -1,7 +1,5 @@
 """Configuration and table registration structs for embedded Apache DataFusion federation."""
 
-from __future__ import annotations
-
 from typing import Any, ClassVar, Literal, Self
 from urllib.parse import parse_qsl, urlparse
 

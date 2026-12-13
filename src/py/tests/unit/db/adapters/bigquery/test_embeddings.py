@@ -1,7 +1,5 @@
 """Unit tests for BigQuery embedding pushdown and DataFusion registration."""
 
-from __future__ import annotations
-
 import sys
 from typing import Any
 

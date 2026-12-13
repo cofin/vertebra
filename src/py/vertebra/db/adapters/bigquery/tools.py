@@ -1,7 +1,5 @@
 """Adapter-owned BigQuery operations and execution policies for tool consumers."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, cast
@@ -26,9 +24,9 @@ class BigQueryToolProvider(ToolProvider):
 
     def __init__(
         self,
-        driver: AsyncBigQueryDriver | SyncBigQueryDriver | None = None,
+        driver: "AsyncBigQueryDriver | SyncBigQueryDriver | None" = None,
         *,
-        config: BigQueryConfig | str | None = None,
+        config: "BigQueryConfig | str | None" = None,
         registry: DatabaseRegistry | None = None,
         maximum_bytes_billed: int = 10 * 1024 * 1024 * 1024,
         enforce_dry_run_limit: bool = True,
@@ -173,7 +171,7 @@ class BigQueryToolProvider(ToolProvider):
             "row_count": len(rows),
         }
 
-    def _resolve_driver(self) -> AsyncBigQueryDriver | SyncBigQueryDriver:
+    def _resolve_driver(self) -> "AsyncBigQueryDriver | SyncBigQueryDriver":
         if self._driver is not None:
             return self._driver
         return cast(

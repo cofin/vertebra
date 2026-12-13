@@ -1,7 +1,5 @@
 """Django AppConfig for the Vertebra Django extension."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -34,7 +32,7 @@ class VertebraAppConfig(_AppConfigBase):
     def __init__(
         self,
         app_name: str | None = None,
-        app_module: ModuleType | None = None,
+        app_module: "ModuleType | None" = None,
     ) -> None:
         if _apps_module is None:
             ensure_module("django.apps", package="django")

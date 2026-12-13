@@ -1,7 +1,5 @@
 """Unit tests for TaskExecutionContext, NonRetryableError, JobCancelledError, events, introspection, and cron."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import Sequence
 from datetime import UTC, datetime

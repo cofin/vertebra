@@ -1,7 +1,5 @@
 """Unit tests for SYBASE_DIALECT_TAG and SybaseConfig."""
 
-from __future__ import annotations
-
 import ast
 from pathlib import Path
 from typing import Any

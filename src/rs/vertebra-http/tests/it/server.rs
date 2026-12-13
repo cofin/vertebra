@@ -27,7 +27,7 @@ use vertebra_http::{
 
 /// Ensure the global bridge is initialized (idempotent).
 fn ensure_bridge() {
-    let _ = BatchBridge::init(256, 1_048_576, 4, 1);
+    let _ = BatchBridge::init(1);
 }
 
 /// Drain any stale batches from the bridge.
@@ -1752,4 +1752,388 @@ async fn test_server_enforces_multipart_limits_and_boundary_before_worker_dispat
     assert_eq!(worker_hits.load(Ordering::Acquire), 1);
 
     srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_untrusted_plaintext_strips_forged_mtls_headers_even_with_wildcard_proxy_headers() {
+    use std::collections::HashMap;
+    use vertebra_core::transport::iter_raw_headers;
+    use vertebra_http::tls::ProxyHeadersOffloadConfig;
+
+    let mut table = RouteTable::new();
+    table.insert("GET", "/inspect");
+    let router = Arc::new(Router::from_table(table).unwrap());
+    let (dispatcher, mut direct_rx) = Dispatcher::new_direct(8);
+    let dispatcher = Arc::new(dispatcher);
+    let (collector, collector_tx) =
+        RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 16);
+    let collector_handle = tokio::spawn(collector.run());
+
+    let worker = tokio::spawn(async move {
+        let mut batch = direct_rx.recv().await.expect("worker batch");
+        let request = batch.requests.pop().expect("one request");
+        let headers: HashMap<String, String> = iter_raw_headers(&request.headers_mp)
+            .map(|(k, v)| {
+                (
+                    String::from_utf8_lossy(k).to_ascii_lowercase(),
+                    String::from_utf8_lossy(v).into_owned(),
+                )
+            })
+            .collect();
+        let _ = request.reply.send(PendingResponse::unary(
+            200,
+            bytes::Bytes::new(),
+            bytes::Bytes::from_static(b"ok"),
+        ));
+        headers
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = Arc::new(ServerConfig {
+        bind: addr,
+        proxy_headers: Some(ProxyHeadersOffloadConfig {
+            trusted_hosts: vec!["*".to_string()],
+            ..Default::default()
+        }),
+        ..ServerConfig::default()
+    });
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        server::run_with_listener(
+            listener,
+            config,
+            router,
+            dispatcher,
+            vec![collector_tx],
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let resp = http_client()
+        .get(format!("http://{addr}/inspect"))
+        .header("x-vertebra-mtls-subject", "CN=admin")
+        .header("x-client-ssl-san-uri", "spiffe://spoof")
+        .header("x-vertebra-mtls-sha256", "deadbeef")
+        .header("x-keep", "yes")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let worker_headers = worker.await.unwrap();
+    assert_eq!(
+        worker_headers.get("x-keep").map(String::as_str),
+        Some("yes")
+    );
+    assert!(!worker_headers.contains_key("x-vertebra-mtls-subject"));
+    assert!(!worker_headers.contains_key("x-client-ssl-san-uri"));
+    assert!(!worker_headers.contains_key("x-vertebra-mtls-sha256"));
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap();
+    collector_handle.abort();
+}
+
+#[tokio::test]
+async fn test_trusted_proxy_rewrites_peer_addr_and_injects_canonical_xfcc_headers() {
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use vertebra_core::transport::iter_raw_headers;
+    use vertebra_http::tls::ProxyHeadersOffloadConfig;
+    use vertebra_http::tls::{IpCidr, TrustedProxyConfig};
+
+    let mut table = RouteTable::new();
+    table.insert("GET", "/inspect");
+    let router = Arc::new(Router::from_table(table).unwrap());
+    let (dispatcher, mut direct_rx) = Dispatcher::new_direct(8);
+    let dispatcher = Arc::new(dispatcher);
+    let (collector, collector_tx) =
+        RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 16);
+    let collector_handle = tokio::spawn(collector.run());
+
+    let worker = tokio::spawn(async move {
+        let mut batch = direct_rx.recv().await.expect("worker batch");
+        let request = batch.requests.pop().expect("one request");
+        let peer_addr = request.peer_addr;
+        let headers: HashMap<String, String> = iter_raw_headers(&request.headers_mp)
+            .map(|(k, v)| {
+                (
+                    String::from_utf8_lossy(k).to_ascii_lowercase(),
+                    String::from_utf8_lossy(v).into_owned(),
+                )
+            })
+            .collect();
+        let _ = request.reply.send(PendingResponse::unary(
+            200,
+            bytes::Bytes::new(),
+            bytes::Bytes::from_static(b"ok"),
+        ));
+        (peer_addr, headers)
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = Arc::new(ServerConfig {
+        bind: addr,
+        trusted_proxies: TrustedProxyConfig {
+            trusted_cidrs: vec![IpCidr::parse("127.0.0.0/8").unwrap()],
+        },
+        proxy_headers: Some(ProxyHeadersOffloadConfig {
+            trusted_hosts: vec!["127.0.0.0/8".to_string()],
+            ..Default::default()
+        }),
+        ..ServerConfig::default()
+    });
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        server::run_with_listener(
+            listener,
+            config,
+            router,
+            dispatcher,
+            vec![collector_tx],
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let resp = http_client()
+        .get(format!("http://{addr}/inspect"))
+        .header("x-forwarded-for", "203.0.113.5")
+        .header(
+            "x-forwarded-client-cert",
+            r#"By=spiffe://cluster/ns/ingress/sa/envoy;Subject="CN=svc";URI=spiffe://cluster/ns/a/sa/b;Hash=abcd"#,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let (effective_peer, worker_headers) = worker.await.unwrap();
+    assert_eq!(
+        effective_peer,
+        Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
+            0
+        ))
+    );
+    assert_eq!(
+        worker_headers
+            .get("x-vertebra-mtls-subject")
+            .map(String::as_str),
+        Some("CN=svc")
+    );
+    assert_eq!(
+        worker_headers
+            .get("x-client-ssl-san-uri")
+            .map(String::as_str),
+        Some("spiffe://cluster/ns/a/sa/b")
+    );
+    assert_eq!(
+        worker_headers
+            .get("x-vertebra-mtls-sha256")
+            .map(String::as_str),
+        Some("abcd")
+    );
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap();
+    collector_handle.abort();
+}
+
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
+async fn test_withdrawn_discovery_dispatches_to_discovery_handler_id() {
+    use std::sync::atomic::AtomicU64;
+
+    let _guard = crate::lock_bridge();
+    ensure_bridge();
+    drain_stale();
+    let bridge = BatchBridge::get().expect("bridge initialized");
+    bridge.clear_discovery_sink();
+
+    let router = Arc::new(Router::from_table(RouteTable::new()).unwrap());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
+    let (collector, collector_tx) =
+        RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 128);
+    let collector_handle = tokio::spawn(collector.run());
+
+    let running = Arc::new(AtomicBool::new(true));
+    let worker_running = Arc::clone(&running);
+    let seen_handler_id = Arc::new(AtomicU64::new(0));
+    let worker_seen = Arc::clone(&seen_handler_id);
+
+    let worker_handle = tokio::spawn(async move {
+        while worker_running.load(Ordering::Acquire) {
+            let snapshot = tokio::task::spawn_blocking(|| {
+                BatchBridge::get().and_then(|b| b.poll_batch(Duration::from_millis(5)))
+            })
+            .await
+            .unwrap();
+
+            if let Some(batch) = snapshot {
+                let responses: Vec<BridgeResponse> = (0..batch.len())
+                    .map(|i| {
+                        let node = batch.node(i);
+                        worker_seen.store(node.handler_id, Ordering::Release);
+                        BridgeResponse {
+                            request_id: node.correlation_id,
+                            status: 200,
+                            headers_raw: bytes::Bytes::new(),
+                            body: b"worker-discovery".to_vec().into(),
+                        }
+                    })
+                    .collect();
+
+                if let Some(bridge) = BatchBridge::get() {
+                    let _ = bridge.submit_responses_async(responses).await;
+                }
+            }
+        }
+    });
+
+    let dispatcher_for_resp = Arc::clone(&dispatcher);
+    let resp_handle = tokio::spawn(async move {
+        let bridge = BatchBridge::get().expect("bridge initialized");
+        while let Some(resps) = bridge.recv_responses().await {
+            for resp in resps {
+                dispatcher_for_resp.complete(
+                    resp.request_id,
+                    PendingResponse {
+                        status: resp.status,
+                        headers_mp: resp.headers_raw,
+                        body: resp.body,
+                        stream_rx: None,
+                    },
+                );
+            }
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = Arc::new(ServerConfig {
+        bind: addr,
+        ..ServerConfig::default()
+    });
+    let state = server::ServerState::new(router, dispatcher, config, vec![collector_tx]);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        server::run_with_listener_state(listener, state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    assert!(bridge.withdraw_discovery("/.well-known/a.json".to_owned(), String::new()));
+
+    let resp = http_client()
+        .get(format!("http://{addr}/.well-known/a.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "worker-discovery");
+    assert_eq!(
+        seen_handler_id.load(Ordering::Acquire),
+        vertebra_core::router::DISCOVERY_HANDLER_ID
+    );
+
+    bridge.clear_discovery_sink();
+    let srv = TestServer {
+        addr,
+        running,
+        shutdown_tx: Some(shutdown_tx),
+        collector_handle,
+        worker_handle,
+        resp_handle,
+        server_handle,
+    };
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_parameterized_mount_delivers_path_params_to_worker() {
+    use vertebra_core::transport::iter_raw_headers;
+
+    let mut table = RouteTable::new();
+    let mount_handler_id = table.insert_mount_prefix("/tenants/{tenant_id:int}");
+    let router = Arc::new(Router::from_table(table).unwrap());
+    let (dispatcher, mut direct_rx) = Dispatcher::new_direct(8);
+    let dispatcher = Arc::new(dispatcher);
+    let (collector, collector_tx) =
+        RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 16);
+    let collector_handle = tokio::spawn(collector.run());
+
+    let worker = tokio::spawn(async move {
+        let mut batch = direct_rx.recv().await.expect("worker batch");
+        let request = batch.requests.pop().expect("one request");
+        let handler_id = request.handler_id;
+        let params: Vec<(String, String)> = iter_raw_headers(&request.path_params)
+            .map(|(k, v)| {
+                (
+                    String::from_utf8_lossy(k).into_owned(),
+                    String::from_utf8_lossy(v).into_owned(),
+                )
+            })
+            .collect();
+        let _ = request.reply.send(PendingResponse::unary(
+            200,
+            bytes::Bytes::new(),
+            bytes::Bytes::from_static(b"mounted"),
+        ));
+        (handler_id, params)
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = Arc::new(ServerConfig {
+        bind: addr,
+        ..ServerConfig::default()
+    });
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        server::run_with_listener(
+            listener,
+            config,
+            router,
+            dispatcher,
+            vec![collector_tx],
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let resp = http_client()
+        .get(format!("http://{addr}/tenants/42/orders"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "mounted");
+
+    let (handler_id, params) = worker.await.unwrap();
+    assert_eq!(handler_id, mount_handler_id);
+    assert_eq!(params, vec![("tenant_id".to_owned(), "42".to_owned())]);
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap();
+    collector_handle.abort();
 }

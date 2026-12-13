@@ -1,7 +1,5 @@
 """Enterprise-governed ASGI WebSocket proxy mount for external ACP agents."""
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -17,7 +15,7 @@ from vertebra.agent.core._validation import match_allowed_host, origin_allowed, 
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 from vertebra.utils.validation import FrozenDict
 
 if TYPE_CHECKING:
@@ -43,7 +41,7 @@ class ACPProxyConfig(msgspec.Struct, frozen=True, kw_only=True):
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
     ws_security: WebSocketSecurityConfig | None = None
-    identity_source: IdentitySource | None = None
+    identity_source: "IdentitySource | None" = None
     require_authentication: bool = False
     injected_mcp_servers: tuple[ACPMCPServerConfig, ...] = ()
     mcp_server_injector: MCPInjector | None = None
@@ -271,12 +269,12 @@ class ACPProxyMount:
 
     def _resolve_injected_mcp_servers(self, context: AgentContext) -> list[dict[str, Any]]:
         servers: list[dict[str, Any]] = [
-            cast("dict[str, Any]", decode_json(encode_json_bytes(entry))) for entry in self.config.injected_mcp_servers
+            cast("dict[str, Any]", to_json_builtins(entry)) for entry in self.config.injected_mcp_servers
         ]
         if self.config.mcp_server_injector is not None:
             for item in self.config.mcp_server_injector(context):
                 if isinstance(item, ACPMCPServerConfig):
-                    servers.append(cast("dict[str, Any]", decode_json(encode_json_bytes(item))))
+                    servers.append(cast("dict[str, Any]", to_json_builtins(item)))
                 else:
                     servers.append(dict(item))
         return servers

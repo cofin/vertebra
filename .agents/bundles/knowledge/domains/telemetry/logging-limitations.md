@@ -41,7 +41,7 @@ sources:
   resource: repo:src/py/vertebra/cli/plugin_registry.py::enter_app_server_lifespan
   title: Parent-process server lifespan entry
 - id: vtb-framework-app
-  resource: repo:src/py/vertebra/framework/_app.py::Vertebra
+  resource: repo:src/py/vertebra/framework/app/core.py::Vertebra
   title: Vertebra lifespan, routes, and dev welcome route
 - id: vtb-cli-workers
   resource: repo:src/py/vertebra/cli/workers.py::execute_worker_cli
@@ -79,7 +79,7 @@ sources:
 
 ## Verification gaps
 
-- Stale `src/py/vertebra/bin/vertebra-server` binaries that lag behind the compiled `_vertebra` extension cause the `test_live_embedded_server_zpages_*` tests in `src/py/tests/unit/server/test_platform.py` to fail with `ImportError` while importing `framework/_app.py` inside the spawned server before logging code runs; rebuilding with `make dev` resolves the mismatch.
+- Stale `src/py/vertebra/bin/vertebra-server` binaries that lag behind the compiled `_vertebra` extension cause the `test_live_embedded_server_zpages_*` tests in `src/py/tests/unit/server/test_platform.py` to fail with `ImportError` while importing `framework/app/core.py` inside the spawned server before logging code runs; rebuilding with `make dev` resolves the mismatch.
 - Rich rendering of an exception with `rich_tracebacks=False` is checked only through the handler attribute, not by inspecting terminal output.[^vtb-cli-logging-tests]
 - The `vtb dev` startup failure test passes `--log-format plain`. The Rich rendering of that failure is not asserted.
 - The `vtb dev` TUI tests replace `sys` in `vertebra.cli.dev` with a stand-in whose `stderr.isatty()` is fixed, because `CliRunner` swaps `sys.stderr` for a non-TTY stream. No test runs `vtb dev` on a real terminal.
@@ -95,5 +95,5 @@ sources:
 [^vtb-cli-dev]: `src/py/vertebra/cli/dev.py::dev` — vtb dev logging, TUI access-log defaults, and startup failure handling.
 [^vtb-cli-banner]: `src/py/vertebra/cli/banner/renderer.py::render_banner` — Startup banner and summary rendering.
 [^vtb-cli-plugin-registry]: `src/py/vertebra/cli/plugin_registry.py::enter_app_server_lifespan` — Parent-process server lifespan entry.
-[^vtb-framework-app]: `src/py/vertebra/framework/_app.py::Vertebra` — Vertebra lifespan, routes, and dev welcome route.
+[^vtb-framework-app]: `src/py/vertebra/framework/app/core.py::Vertebra` — Vertebra lifespan, routes, and dev welcome route.
 [^vtb-cli-workers]: `src/py/vertebra/cli/workers.py::execute_worker_cli` — Worker-only CLI execution.

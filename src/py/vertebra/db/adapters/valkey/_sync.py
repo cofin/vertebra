@@ -1,7 +1,5 @@
 """Synchronous native Valkey driver powered by vertebra._valkey."""
 
-from __future__ import annotations
-
 import contextlib
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -50,8 +48,8 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
     _plain_scheme: ClassVar[str] = "valkey"
     _tls_scheme: ClassVar[str] = "valkeys"
 
-    _active_listener: SyncValkeyListener | None
-    _client: SyncValkeyClient
+    _active_listener: "SyncValkeyListener | None"
+    _client: "SyncValkeyClient"
 
     @property
     def cached_keys(self) -> tuple[str, ...]:
@@ -83,7 +81,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         """Encode arbitrary command parts into a RESP3 array of bulk strings."""
         return ValkeyCore.encode_resp_command(*parts)
 
-    def handle_invalidation_push(self, keys: Sequence[str | bytes] | None) -> int:
+    def handle_invalidation_push(self, keys: "Sequence[str | bytes] | None") -> int:
         """Process an invalidation push frame."""
         invalidated = self._client.invalidate_keys(keys)
         self._dispatch_invalidations()
@@ -100,8 +98,8 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
     def eval_script(
         self,
         script: str,
-        keys: Sequence[str | bytes] = (),
-        args: Sequence[bytes | str | int | float] = (),
+        keys: "Sequence[str | bytes]" = (),
+        args: "Sequence[bytes | str | int | float]" = (),
     ) -> Any:
         """Execute a Lua script via EVALSHA with automatic EVAL fallback."""
         key_seq = [k.encode("utf-8") if isinstance(k, str) else k for k in keys]
@@ -114,15 +112,15 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         self._dispatch_invalidations()
         return res
 
-    def pipeline(self, atomic: bool = False) -> SyncValkeyPipeline:
+    def pipeline(self, atomic: bool = False) -> "SyncValkeyPipeline":
         """Create a new command pipeline."""
         self._ensure_token()
         return self._client.pipeline(transaction=atomic)
 
-    def execute_pipeline(self, commands: Sequence[Sequence[bytes | str | int]]) -> list[Any]:
+    def execute_pipeline(self, commands: "Sequence[Sequence[bytes | str | int]]") -> list[Any]:
         """Execute a batch of commands in a single pipeline."""
 
-        def _op(client: SyncValkeyClient) -> list[Any]:
+        def _op(client: "SyncValkeyClient") -> list[Any]:
             pipe = client.pipeline(transaction=False)
             for cmd in commands:
                 pipe.execute_command(*cmd)
@@ -134,7 +132,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         self,
         key: str | bytes,
         ttl_seconds: int,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
         condition: str | None = None,
     ) -> list[int]:
         """Set relative expiration in seconds for specific hash fields."""
@@ -144,7 +142,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         self,
         key: str | bytes,
         ttl_ms: int,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
         condition: str | None = None,
     ) -> list[int]:
         """Set relative expiration in milliseconds for specific hash fields."""
@@ -154,7 +152,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         self,
         key: str | bytes,
         unix_time_seconds: int,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
         condition: str | None = None,
     ) -> list[int]:
         """Set absolute expiration at Unix timestamp in seconds for specific hash fields."""
@@ -166,7 +164,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         self,
         key: str | bytes,
         unix_time_ms: int,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
         condition: str | None = None,
     ) -> list[int]:
         """Set absolute expiration at Unix timestamp in milliseconds for specific hash fields."""
@@ -175,7 +173,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
     def httl(
         self,
         key: str | bytes,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
     ) -> list[int]:
         """Return remaining time to live in seconds for specific hash fields."""
         return self._run_with_client(lambda client: client.httl(key, *fields))
@@ -183,7 +181,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
     def hpttl(
         self,
         key: str | bytes,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
     ) -> list[int]:
         """Return remaining time to live in milliseconds for specific hash fields."""
         return self._run_with_client(lambda client: client.hpttl(key, *fields))
@@ -191,7 +189,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
     def hpersist(
         self,
         key: str | bytes,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
     ) -> list[int]:
         """Remove expiration on specific hash fields."""
         return self._run_with_client(lambda client: client.hpersist(key, *fields))
@@ -278,7 +276,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         config: ValkeyConfig,
         *,
         resolved_password: str | None = None,
-    ) -> SyncValkeyClient:
+    ) -> "SyncValkeyClient":
         """Create a native SyncValkeyClient from ValkeyConfig."""
         mod = ensure_module("vertebra._valkey", package="vertebra-core[valkey]", extra="valkey")
         effective_config = config
@@ -291,6 +289,6 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         return cast("SyncValkeyClient", mod.SyncValkeyClient(client_config))
 
     @classmethod
-    def _query_sentinel_master(cls, client: SyncValkeyClient, name: str) -> Any:
+    def _query_sentinel_master(cls, client: "SyncValkeyClient", name: str) -> Any:
         """Query a Sentinel probe client for the primary address of `name`."""
         return client.execute_command("SENTINEL", "get-master-addr-by-name", name)

@@ -1,7 +1,5 @@
 """Shared-memory connection broker transport and statement cache."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import os
@@ -237,7 +235,7 @@ class _BaseBrokerTransport:
         self,
         dialect: str,
         raw_sql: str,
-        compiler: Callable[[str], tuple[str, tuple[str, ...]]],
+        compiler: "Callable[[str], tuple[str, tuple[str, ...]]]",
     ) -> StatementPlan:
         """Query statement plan from shared memory or compile and publish it."""
         dialect_tag = self._DIALECT_TAGS.get(dialect, 0)
@@ -919,10 +917,8 @@ class SyncBrokerTransport(_BaseBrokerTransport):
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
         lease: _BaseConnectionLease | None = None,
         chunk_size: int = 1024,
-        chunk_source: Iterable[DBRPCResponse | bytes | str]
-        | Callable[[], Iterator[DBRPCResponse | bytes | str]]
-        | None = None,
-        on_cancel: Callable[[], None] | None = None,
+        chunk_source: "Iterable[DBRPCResponse | bytes | str] | Callable[[], Iterator[DBRPCResponse | bytes | str]] | None" = None,
+        on_cancel: "Callable[[], None] | None" = None,
     ) -> SyncBrokerStream:
         """Open a streaming DBRPC cursor supporting ``VTBARROW`` and row chunk responses."""
         return SyncBrokerStream(
@@ -1245,10 +1241,8 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
         lease: _BaseConnectionLease | None = None,
         chunk_size: int = 1024,
-        chunk_source: Iterable[DBRPCResponse | bytes | str]
-        | Callable[[], Iterator[DBRPCResponse | bytes | str]]
-        | None = None,
-        on_cancel: Callable[[], None] | None = None,
+        chunk_source: "Iterable[DBRPCResponse | bytes | str] | Callable[[], Iterator[DBRPCResponse | bytes | str]] | None" = None,
+        on_cancel: "Callable[[], None] | None" = None,
     ) -> AsyncBrokerStream:
         """Open an async streaming DBRPC cursor supporting ``VTBARROW`` and row chunk responses."""
         return AsyncBrokerStream(
@@ -1284,7 +1278,7 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
             fut.set_result(from_broker)
 
     @staticmethod
-    def _credit_local_wake_locked(queue: _PartitionWaitQueue, post_release_seq: int) -> None:
+    def _credit_local_wake_locked(queue: "_PartitionWaitQueue", post_release_seq: int) -> None:
         if not queue.watcher_active:
             return
         pending_delta = (post_release_seq - queue.watcher_seq) & 0xFFFFFFFF
@@ -1311,7 +1305,7 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
         self,
         loop: asyncio.AbstractEventLoop,
         partition: int | None,
-    ) -> _PartitionWaitQueue:
+    ) -> "_PartitionWaitQueue":
         with self._waiter_lock:
             loop_queues = self._waiter_queues.get(loop)
             if loop_queues is None:
@@ -1323,14 +1317,14 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
                 loop_queues[partition] = queue
             return queue
 
-    def _pop_live_waiter_locked(self, queue: _PartitionWaitQueue) -> asyncio.Future[bool] | None:
+    def _pop_live_waiter_locked(self, queue: "_PartitionWaitQueue") -> asyncio.Future[bool] | None:
         while queue.waiters:
             candidate = queue.waiters.popleft()
             if not candidate.done():
                 return candidate
         return None
 
-    def _discard_waiter(self, queue: _PartitionWaitQueue, waiter: asyncio.Future[bool]) -> None:
+    def _discard_waiter(self, queue: "_PartitionWaitQueue", waiter: asyncio.Future[bool]) -> None:
         task_to_cancel: asyncio.Task[None] | None = None
         with self._waiter_lock:
             with contextlib.suppress(ValueError):
@@ -1345,7 +1339,7 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
         if task_to_cancel is not None and not task_to_cancel.done():
             task_to_cancel.cancel()
 
-    async def _watch_broker_wakes(self, queue: _PartitionWaitQueue, initial_seq: int) -> None:
+    async def _watch_broker_wakes(self, queue: "_PartitionWaitQueue", initial_seq: int) -> None:
         """Watch cross-process SHM wake sequence updates for a non-empty partition waiter queue."""
         seq = initial_seq
         current = asyncio.current_task()

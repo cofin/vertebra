@@ -1,22 +1,20 @@
 """OpenAPI 3.1/3.2 specification generator and configurable multi-backend documentation portal."""
 
-from __future__ import annotations
-
 import dataclasses
 import enum
 import html
 import inspect
 import types
 import typing
-from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAliasType
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 from uuid import UUID
 
 import msgspec
+from msgspec.inspect import is_struct_type, type_info
 
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.build._assets import escape_html_json
-from vertebra.framework._app import State, Vertebra, _make_handler_id
 from vertebra.framework._plugins import (
     DIPlugin,
     FieldDefinition,
@@ -26,6 +24,7 @@ from vertebra.framework._plugins import (
     ReceiveRoutePlugin,
 )
 from vertebra.framework._router import WEBSOCKET_METHOD, Controller, ParamSpec, Route, Router, normalize_path
+from vertebra.framework.app import State, Vertebra, _make_handler_id
 from vertebra.framework.di import (
     DEFAULT_SCOPES,
     DependencyKey,
@@ -50,8 +49,10 @@ from vertebra.framework.security._policy import (
     AuthenticationMechanism,
     SecurityRuntimePlan,
 )
+from vertebra.server._guards import _compile_guard_plans
 from vertebra.typing import Empty
 from vertebra.utils.serializers import encode_json, format_json, schema_components
+from vertebra.utils.type_guards import unwrap_type_alias
 
 if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
@@ -290,7 +291,7 @@ def render_redoc_html(
     """Render the HTML document for Redoc."""
     cfg = config or RedocDocsConfig()
     js_src = (
-        cfg.bundle_js_path if cfg.offline else "https://cdn.jsdelivr.net/npm/redoc@next/bundles/redoc.standalone.js"
+        cfg.bundle_js_path if cfg.offline else "https://cdn.jsdelivr.net/npm/redoc@v2.x/bundles/redoc.standalone.js"
     )
     safe_title = html.escape(title)
     return (
@@ -463,10 +464,25 @@ class OpenAPIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return rendered
 
 
+class _PendingRouteSpec(msgspec.Struct, frozen=True, kw_only=True):
+    """Inspected route metadata awaiting OpenAPI schema prewarming and operation registration."""
+
+    path: str
+    method: str
+    summary: str
+    operation_id: str | None
+    response_schema: Any
+    status_code: int
+    request_body_schema: Any
+    param_decls: tuple[ParamDeclaration, ...]
+    tags: tuple[str, ...]
+    security: list[dict[str, list[str]]] | None
+
+
 class OpenAPISpecBuilder:
     """Constructs OpenAPI 3.1/3.2 documents from route metadata and msgspec.Struct types."""
 
-    __slots__ = ("_config", "_paths", "_schemas", "_security_schemes")
+    __slots__ = ("_config", "_paths", "_resolved_batch_schemas", "_schemas", "_security_schemes")
 
     def __init__(self, config: OpenAPIConfig | None = None) -> None:
         """Initialize builder with OpenAPI configuration."""
@@ -474,6 +490,7 @@ class OpenAPISpecBuilder:
         self._paths: dict[str, dict[str, Any]] = {}
         self._schemas: dict[str, dict[str, Any]] = {}
         self._security_schemes: dict[str, dict[str, Any]] = {}
+        self._resolved_batch_schemas: dict[Any, dict[str, Any]] = {}
 
     @property
     def config(self) -> OpenAPIConfig:
@@ -481,7 +498,7 @@ class OpenAPISpecBuilder:
         return self._config
 
     @classmethod
-    def from_app(cls, app: Vertebra, config: OpenAPIConfig | None = None) -> OpenAPISpecBuilder:
+    def from_app(cls, app: Vertebra, config: OpenAPIConfig | None = None) -> "OpenAPISpecBuilder":
         """Build an OpenAPISpecBuilder by inspecting routes on a Vertebra instance."""
         cfg = config or OpenAPIConfig()
         builder = cls(config=cfg)
@@ -489,9 +506,11 @@ class OpenAPISpecBuilder:
         schema_plugins = app.plugins.openapi
         di_plugins = app.plugins.di
         scheme_names = _register_security_schemes(builder, app.state.get("security_plugin"))
+        pending_specs: list[_PendingRouteSpec] = []
+        schema_targets: list[Any] = []
         for route in app.routes:
             route_registry = _resolve_app_route_registry(app, route)
-            builder.add_route(
+            spec = builder._inspect_route(
                 route,
                 excluded_paths=excluded_paths,
                 schema_plugins=schema_plugins,
@@ -499,6 +518,17 @@ class OpenAPISpecBuilder:
                 di_registry=route_registry,
                 security_scheme_names=scheme_names,
             )
+            if spec is None:
+                continue
+            pending_specs.append(spec)
+            if spec.request_body_schema is not None:
+                schema_targets.append(spec.request_body_schema)
+            if spec.response_schema is not None:
+                schema_targets.append(spec.response_schema)
+            schema_targets.extend(builder._parameter_schema_target(decl) for decl in spec.param_decls)
+        builder._prewarm_schemas(schema_targets, schema_plugins=schema_plugins)
+        for spec in pending_specs:
+            builder._register_route_spec(spec, schema_plugins=schema_plugins)
         return builder
 
     def add_security_scheme(self, name: str, scheme: dict[str, Any]) -> None:
@@ -516,11 +546,34 @@ class OpenAPISpecBuilder:
         security_scheme_names: Mapping[str, str] | None = None,
     ) -> None:
         """Inspect a single Route and register its OpenAPI operation, parameters, and schemas."""
-        if not route.include_in_schema or route.opt.get("exclude_from_schema"):
+        spec = self._inspect_route(
+            route,
+            excluded_paths=excluded_paths,
+            schema_plugins=schema_plugins,
+            di_plugins=di_plugins,
+            di_registry=di_registry,
+            security_scheme_names=security_scheme_names,
+        )
+        if spec is None:
             return
+        self._register_route_spec(spec, schema_plugins=schema_plugins)
+
+    def _inspect_route(
+        self,
+        route: Route,
+        *,
+        excluded_paths: frozenset[str] | None = None,
+        schema_plugins: Sequence[OpenAPISchemaPlugin] = (),
+        di_plugins: Sequence[DIPlugin] = (),
+        di_registry: DIRegistry | None = None,
+        security_scheme_names: Mapping[str, str] | None = None,
+    ) -> _PendingRouteSpec | None:
+        """Inspect a single Route into pending operation metadata without resolving schemas yet."""
+        if not route.include_in_schema or route.opt.get("exclude_from_schema"):
+            return None
         effective_excluded = _excluded_paths_for_config(self._config) if excluded_paths is None else excluded_paths
         if normalize_path(route.path) in effective_excluded:
-            return
+            return None
 
         handler = route.handler
         resp_schema: Any = None
@@ -582,7 +635,7 @@ class OpenAPISpecBuilder:
                 handler_param_decls.append(param_decl)
                 continue
             if request_body_schema is None:
-                if inspect.isclass(binding.annotation) and issubclass(binding.annotation, msgspec.Struct):
+                if is_struct_type(binding.annotation):
                     request_body_schema = binding.annotation
                     continue
                 if custom_schema_plugins and binding.annotation is not inspect.Parameter.empty:
@@ -593,6 +646,16 @@ class OpenAPISpecBuilder:
                         continue
                 if self._is_structured_generic_body_type(binding.annotation):
                     request_body_schema = binding.annotation
+
+        if route.guards:
+            _, guard_decls, guard_keys = _compile_guard_plans(
+                route.guards,
+                bound_route=route,
+                route_registry=effective_registry,
+                path_param_names=path_param_names,
+            )
+            handler_param_decls.extend(guard_decls)
+            di_keys.extend(guard_keys)
 
         provider_param_decls: tuple[ParamDeclaration, ...] = ()
         if effective_registry is not None and di_keys:
@@ -605,11 +668,11 @@ class OpenAPISpecBuilder:
             handler_param_decls,
             provider_param_decls,
         )
-        parameters = [
-            self._build_parameter_object(decl, schema_plugins=schema_plugins)
+        visible_decls = tuple(
+            decl
             for decl in merged_decls
             if decl.location != "body" and (decl.constraints is None or decl.constraints.include_in_schema is not False)
-        ]
+        )
 
         raw_plan = route.opt.get(RUNTIME_PLAN_OPT_KEY)
         effective_scheme_names = (
@@ -622,17 +685,39 @@ class OpenAPISpecBuilder:
             effective_scheme_names,
         )
 
-        self.add_operation(
+        return _PendingRouteSpec(
             path=route.path,
             method=route.method,
             summary=inspect.getdoc(handler) or "",
             operation_id=route.name or getattr(handler, "__name__", None),
             response_schema=resp_schema,
+            status_code=route.status_code,
             request_body_schema=request_body_schema,
-            parameters=parameters or None,
+            param_decls=visible_decls,
             tags=route.tags,
-            schema_plugins=schema_plugins,
             security=security,
+        )
+
+    def _register_route_spec(
+        self,
+        spec: _PendingRouteSpec,
+        *,
+        schema_plugins: Sequence[OpenAPISchemaPlugin] = (),
+    ) -> None:
+        """Build parameter objects and register an inspected route specification."""
+        parameters = [self._build_parameter_object(decl, schema_plugins=schema_plugins) for decl in spec.param_decls]
+        self.add_operation(
+            path=spec.path,
+            method=spec.method,
+            summary=spec.summary,
+            operation_id=spec.operation_id,
+            response_schema=spec.response_schema,
+            status_code=spec.status_code,
+            request_body_schema=spec.request_body_schema,
+            parameters=parameters or None,
+            tags=spec.tags,
+            schema_plugins=schema_plugins,
+            security=spec.security,
         )
 
     def add_operation(
@@ -643,6 +728,7 @@ class OpenAPISpecBuilder:
         summary: str = "",
         operation_id: str | None = None,
         response_schema: Any = None,
+        status_code: int = 200,
         request_body_schema: Any = None,
         parameters: list[dict[str, Any]] | None = None,
         tags: tuple[str, ...] = (),
@@ -651,10 +737,11 @@ class OpenAPISpecBuilder:
     ) -> None:
         """Register an HTTP operation in the OpenAPI path map."""
         method_lower = method.lower()
+        response: dict[str, Any] = {"description": "Successful Response"}
         op: dict[str, Any] = {
             "summary": summary,
             "operationId": operation_id or f"{method_lower}_{path.strip('/').replace('/', '_') or 'root'}",
-            "responses": {"200": {"description": "Successful Response"}},
+            "responses": {str(status_code): response},
         }
         if tags:
             op["tags"] = list(tags)
@@ -674,15 +761,18 @@ class OpenAPISpecBuilder:
                 "required": True,
                 "content": {"application/json": {"schema": resolved_body}},
             }
-        resolved_response = self._resolve_schema_object(
-            response_schema,
-            schema_plugins=schema_plugins,
-            default_name="ResponseModel",
-        )
-        if resolved_response is not None:
-            op["responses"]["200"]["content"] = {
-                "application/json": {"schema": resolved_response},
-            }
+        if response_schema is RawJsonResponse:
+            response["content"] = {"application/json": {}}
+        elif response_schema is RawMsgPackResponse:
+            response["content"] = {"application/x-msgpack": {}}
+        else:
+            resolved_response = self._resolve_schema_object(
+                response_schema,
+                schema_plugins=schema_plugins,
+                default_name="ResponseModel",
+            )
+            if resolved_response is not None:
+                response["content"] = {"application/json": {"schema": resolved_response}}
         self._paths.setdefault(path, {})[method_lower] = op
 
     def build(self) -> dict[str, Any]:
@@ -729,6 +819,109 @@ class OpenAPISpecBuilder:
                 {scheme_name: list(scopes) for scheme_name, scopes in entry.items()} for entry in security
             ]
 
+    def _extract_msgspec_target(
+        self,
+        schema_type: Any,
+        field_def: FieldDefinition,
+    ) -> tuple[Any, Any] | None:
+        """Return ``(target, unwrapped)`` for msgspec schema resolution, or ``None`` if unrepresentable."""
+        unwrapped = unwrap_type_alias(field_def.annotation)
+        if isinstance(unwrapped, typing.TypeAliasType) or self._is_unrepresentable_schema_type(unwrapped):
+            return None
+        has_msgspec_meta = any(isinstance(meta, msgspec.Meta) for meta in field_def.metadata)
+        target = schema_type if has_msgspec_meta else field_def.annotation
+        return target, unwrapped
+
+    def _prewarm_schemas(
+        self,
+        targets: Iterable[Any],
+        *,
+        schema_plugins: Sequence[OpenAPISchemaPlugin] = (),
+    ) -> None:
+        """Pre-resolve unique non-plugin schema types in a single batched ``schema_components`` call."""
+        custom_plugins = tuple(plugin for plugin in schema_plugins if not isinstance(plugin, MsgspecDIPlugin))
+        seen: set[Any] = set()
+        unique_targets: list[Any] = []
+        for schema_type in targets:
+            if schema_type is None or schema_type is type(None):
+                continue
+            field_def = FieldDefinition.from_annotation(schema_type)
+            if custom_plugins and any(plugin.is_plugin_supported_field(field_def) for plugin in custom_plugins):
+                continue
+            extracted = self._extract_msgspec_target(schema_type, field_def)
+            if extracted is None:
+                continue
+            target, _ = extracted
+            try:
+                if target in self._resolved_batch_schemas or target in seen:
+                    continue
+                seen.add(target)
+            except TypeError:
+                continue
+            unique_targets.append(target)
+
+        if not unique_targets:
+            return
+
+        try:
+            schemas, components = schema_components(
+                unique_targets,
+                ref_template="#/components/schemas/{name}",
+            )
+        except TypeError:
+            if len(unique_targets) > 1:
+                self._prewarm_partitioned_schemas(unique_targets)
+            return
+
+        self._record_batch_schemas(unique_targets, schemas, components)
+
+    def _record_batch_schemas(
+        self,
+        targets: Sequence[Any],
+        schemas: Sequence[dict[str, Any]],
+        components: Mapping[str, dict[str, Any]],
+    ) -> None:
+        """Store batched component definitions and per-target schema results on this builder."""
+        self._schemas.update(components)
+        for target, schema in zip(targets, schemas, strict=True):
+            self._resolved_batch_schemas[target] = dict(schema)
+
+    def _prewarm_partitioned_schemas(self, targets: Sequence[Any]) -> None:
+        """Partition batch-failing targets into batch-safe types and fallback types, batching the safe set."""
+        safe_targets: list[Any] = []
+        for target in targets:
+            try:
+                type_info(target)
+            except TypeError:
+                continue
+            safe_targets.append(target)
+        if not safe_targets:
+            return
+        if len(safe_targets) == len(targets):
+            mid = len(safe_targets) // 2
+            self._resolve_batch_or_split(safe_targets[:mid])
+            self._resolve_batch_or_split(safe_targets[mid:])
+            return
+        self._resolve_batch_or_split(safe_targets)
+
+    def _resolve_batch_or_split(self, targets: Sequence[Any]) -> None:
+        """Resolve ``targets`` in one batch, splitting only if an opaque custom type still raises ``TypeError``."""
+        if not targets:
+            return
+        try:
+            schemas, components = schema_components(
+                targets,
+                ref_template="#/components/schemas/{name}",
+            )
+        except TypeError:
+            if len(targets) == 1:
+                return
+            mid = len(targets) // 2
+            self._resolve_batch_or_split(targets[:mid])
+            self._resolve_batch_or_split(targets[mid:])
+            return
+        self._record_batch_schemas(targets, schemas, components)
+
     def _resolve_schema_object(
         self,
         schema_type: Any,
@@ -747,12 +940,17 @@ class OpenAPISpecBuilder:
             if plugin.is_plugin_supported_field(field_def):
                 return dict(plugin.to_openapi_schema(field_def, schema_creator=self))
 
-        unwrapped = self._unwrap_type_alias(field_def.annotation)
-        if self._is_unrepresentable_schema_type(unwrapped):
+        extracted = self._extract_msgspec_target(schema_type, field_def)
+        if extracted is None:
             return None
+        target, unwrapped = extracted
 
-        has_msgspec_meta = any(isinstance(meta, msgspec.Meta) for meta in field_def.metadata)
-        target = schema_type if has_msgspec_meta else field_def.annotation
+        try:
+            cached = self._resolved_batch_schemas.get(target)
+        except TypeError:
+            cached = None
+        if cached is not None:
+            return dict(cached)
 
         try:
             schemas, components = schema_components(
@@ -828,6 +1026,13 @@ class OpenAPISpecBuilder:
             if constraints.examples:
                 self._attach_parameter_examples(param_obj, constraints.examples)
         return param_obj
+
+    @classmethod
+    def _parameter_schema_target(cls, decl: ParamDeclaration) -> Any:
+        """Return the effective parameter annotation with ``msgspec.Meta`` constraints applied."""
+        constraints = decl.constraints
+        meta = constraints._msgspec_meta() if constraints is not None else None
+        return cls._apply_msgspec_meta(decl.annotation, meta) if meta is not None else decl.annotation
 
     def _resolve_parameter_schema(
         self,
@@ -932,7 +1137,7 @@ class OpenAPISpecBuilder:
     @staticmethod
     def _declaration_from_doc_only_layer_param(
         layer_kw: ParameterKwarg,
-        layer_key: ParamKey,
+        layer_key: "ParamKey",
     ) -> ParamDeclaration:
         """Build a synthetic ``ParamDeclaration`` for a ``documentation_only=True`` layer parameter."""
         doc_annotation = layer_kw.annotation
@@ -1001,19 +1206,6 @@ class OpenAPISpecBuilder:
             return None
 
     @staticmethod
-    def _unwrap_type_alias(annotation: Any) -> Any:
-        """Unwrap non-generic PEP 695 ``TypeAliasType`` wrappers to inspect their underlying target."""
-        cursor = annotation
-        seen: set[int] = set()
-        while isinstance(cursor, TypeAliasType):
-            obj_id = id(cursor)
-            if obj_id in seen:
-                break
-            seen.add(obj_id)
-            cursor = cursor.__value__
-        return cursor
-
-    @staticmethod
     def _is_unrepresentable_schema_type(annotation: Any) -> bool:
         """Return True when ``annotation`` should not emit a JSON Schema in OpenAPI operations."""
         if (
@@ -1033,17 +1225,20 @@ class OpenAPISpecBuilder:
         origin = typing.get_origin(annotation)
         if origin is None:
             return False
-        if inspect.isclass(origin) and (
-            issubclass(origin, msgspec.Struct)
-            or dataclasses.is_dataclass(origin)
-            or hasattr(origin, "__pydantic_validator__")
-            or hasattr(origin, "__attrs_attrs__")
+        if is_struct_type(origin) or (
+            inspect.isclass(origin)
+            and (
+                dataclasses.is_dataclass(origin)
+                or hasattr(origin, "__pydantic_validator__")
+                or hasattr(origin, "__attrs_attrs__")
+            )
         ):
             return True
         if origin in (list, tuple, set, frozenset, Sequence, dict, Mapping):
             args = typing.get_args(annotation)
             return any(
-                (inspect.isclass(arg) and (issubclass(arg, msgspec.Struct) or dataclasses.is_dataclass(arg)))
+                is_struct_type(arg)
+                or (inspect.isclass(arg) and dataclasses.is_dataclass(arg))
                 or cls._is_structured_generic_body_type(arg)
                 for arg in args
                 if arg is not Ellipsis
@@ -1117,7 +1312,7 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         self._sync_pending_security()
         return self._builder
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Attach OpenAPI config/state, retain DI and schema plugins, and mount schema and portal routes."""
         app_config.openapi_config = self._config
         app_config.state["openapi_plugin"] = self
@@ -1336,6 +1531,8 @@ _NON_JSON_SCHEMA_TYPES: frozenset[Any] = frozenset(
         bytearray,
         memoryview,
         RawBody,
+        RawJsonResponse,
+        RawMsgPackResponse,
         Response,
     }
 )

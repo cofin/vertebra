@@ -1,7 +1,5 @@
 """Immutable middleware configuration value objects with Rust offload conversion."""
 
-from __future__ import annotations
-
 from typing import Any, Literal
 
 import msgspec

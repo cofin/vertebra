@@ -1,14 +1,12 @@
 """Unit tests for Live Event State MessagePack deltas, HLC LWW, and LiveStateRoom."""
 
-from __future__ import annotations
-
 import time
 from typing import Any
 
 import pytest
 
 from vertebra.framework import live as live_mod
-from vertebra.framework._app import State
+from vertebra.framework.app import State
 from vertebra.framework.live import (
     HybridLogicalClock,
     LiveState,
@@ -1139,7 +1137,7 @@ def _per_subject_projection(frame: StateDeltaFrame, principal: Principal | None)
 @pytest.mark.parametrize(
     ("projectors", "encodes_per_frame"),
     [
-        ({"project_delta": lambda frame, _principal: frame}, 2),
+        ({"project_delta": lambda frame, _principal: frame}, 1),
         ({"project_delta": _per_subject_projection}, 5),
         ({"project_snapshot": lambda snapshot, _principal: snapshot}, 1),
     ],
@@ -1150,11 +1148,7 @@ async def test_projected_broadcast_encode_count_per_frame(
     encodes_per_frame: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify one canonical encode per frame, one per distinct projected object, and one edit check per delta projector.
-
-    Four groups receive two frames. An identity delta projector adds one re-encode per frame to detect
-    in-place edits, four distinct projected objects add four encodes, and a snapshot-only room adds none.
-    """
+    """Only distinct projected frames require extra encodes for scalar fields."""
     encode_calls: list[int] = []
     original_encode = StateDeltaFrame.encode
 
@@ -1387,3 +1381,46 @@ async def test_default_max_history_size_bounds_history() -> None:
     assert room.history_sequence == bound + 2
     assert room.replay_since(1) == [(bound + 2, state.encode_sync_response())]
     assert room.replay_since(2) == list(enumerate(frames[2:], start=3))
+
+
+@pytest.mark.parametrize("value", [None, False, 42, 3.5, "title", b"payload"])
+def test_projection_can_reuse_immutable_frame(value: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    frame = StateDeltaFrame(opcode=StateOpcode.FIELD_SET, state_id=1, value=value)
+    canonical = frame.encode()
+
+    def unexpected_encode(self: StateDeltaFrame) -> bytes:
+        pytest.fail("A scalar frame cannot change in place")
+
+    monkeypatch.setattr(StateDeltaFrame, "encode", unexpected_encode)
+    assert not live_mod._encoding_changed(frame, canonical)
+
+
+def test_projector_editing_list_withholds_caller_frame() -> None:
+    def edit(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame:
+        frame.value.append("added")
+        return frame
+
+    room = LiveStateRoom("ledger", Ledger(), project_delta=edit)
+    frame = StateDeltaFrame(opcode=StateOpcode.FIELD_SET, state_id=1, value=["original"])
+    with pytest.raises(RuntimeError, match="in place"):
+        room._encode_for_caller(frame, frame.encode(), None)
+
+
+@pytest.mark.anyio
+async def test_client_scalar_uses_one_canonical_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = GameState()
+    room = LiveStateRoom("scores", state, project_delta=lambda frame, _principal: frame)
+    canonical = _field_set(state, "score", 7)
+    assert canonical.endswith(b"\x07")
+    noncanonical = canonical[:-1] + b"\xcc\x07"
+    encoded: list[bytes] = []
+    original = StateDeltaFrame.encode
+
+    def track(frame: StateDeltaFrame) -> bytes:
+        encoded.append(original(frame))
+        return encoded[-1]
+
+    monkeypatch.setattr(StateDeltaFrame, "encode", track)
+    assert await room.handle_client_frame(noncanonical) == [canonical]
+    assert encoded == [canonical]
+    assert state.score == 7

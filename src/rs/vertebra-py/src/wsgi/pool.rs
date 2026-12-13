@@ -401,7 +401,7 @@ impl WsgiExecutor {
                                 py,
                                 flushed.request_id,
                                 flushed.status,
-                                flushed.headers_raw.as_slice(),
+                                flushed.headers_raw.as_ref(),
                                 flushed.body.as_slice(py),
                             ) {
                                 log_app_exception(

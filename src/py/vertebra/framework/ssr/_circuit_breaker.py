@@ -1,7 +1,5 @@
 """Thread-safe SSR circuit breaker with CLOSED, OPEN, and HALF_OPEN states."""
 
-from __future__ import annotations
-
 import threading
 import time
 from enum import StrEnum
@@ -54,7 +52,7 @@ class SSRCircuitBreaker:
         failure_threshold: int = 3,
         reset_timeout: float = 30.0,
         *,
-        clock: Callable[[], float] = time.monotonic,
+        clock: "Callable[[], float]" = time.monotonic,
     ) -> None:
         """Initialize the circuit breaker with failure threshold, reset timeout, and monotonic clock."""
         if failure_threshold < 1:
@@ -156,7 +154,7 @@ class SSRCircuitBreaker:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> Literal[False]:
         """Record success or failure on exit from a synchronous render block."""
         _ = (exc_val, exc_tb)
@@ -176,7 +174,7 @@ class SSRCircuitBreaker:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> Literal[False]:
         """Record success or failure on exit from an asynchronous render block."""
         _ = (exc_val, exc_tb)

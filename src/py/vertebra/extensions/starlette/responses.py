@@ -1,7 +1,5 @@
 """JSONResponse lazily subclassing ``starlette.responses.JSONResponse``."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions._web.fastpath_base import register_buffered_response_type

@@ -12,7 +12,7 @@ import pytest
 
 from vertebra._vertebra import Request
 from vertebra.framework import Vertebra, realtime_auth
-from vertebra.framework._app import _make_handler_id
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.realtime_auth import (

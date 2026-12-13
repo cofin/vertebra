@@ -30,8 +30,8 @@ sources:
     resource: repo:src/rs/vertebra-http/src/main.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
   - id: src-vertebra-http-src-config-rs
-    resource: repo:src/rs/vertebra-http/src/config.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/config.rs)"
+    resource: repo:src/rs/vertebra-http/src/config/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/config/mod.rs)"
   - id: src-vertebra-http-src-server-rs
     resource: repo:src/rs/vertebra-http/src/server.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/server.rs)"
@@ -42,11 +42,11 @@ sources:
     resource: repo:src/rs/vertebra-py/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/lib.rs)"
   - id: src-vertebra-py-src-transport-rs
-    resource: repo:src/rs/vertebra-py/src/transport.rs
-    title: "Rust implementation module (src/rs/vertebra-py/src/transport.rs)"
+    resource: repo:src/rs/vertebra-py/src/transport/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs)"
   - id: src-server-worker-py
-    resource: repo:src/py/vertebra/server/worker.py
-    title: "Python implementation module (src/py/vertebra/server/worker.py)"
+    resource: repo:src/py/vertebra/server/worker/runner.py
+    title: "Python implementation module (src/py/vertebra/server/worker/runner.py)"
   - id: src-supervisor-worker-py
     resource: repo:src/py/vertebra/supervisor/_worker.py
     title: "Python implementation module (src/py/vertebra/supervisor/_worker.py)"
@@ -66,7 +66,7 @@ sources:
 - `RequestBatcher::spawn_pool` sizes shards to consumer parallelism (`compute_batcher_shard_count`: `workers.count.clamp(1, 8)` in `Shm`, `embedded_consumers.clamp(1, 8)` in `Embedded`, yielding `1` shard on 1-worker GIL Embedded).
 <!-- truth: end -->
 
-The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/src/main.rs)[^src-vertebra-http-src-main-rs]) builds an explicit Tokio runtime (`Builder::new_current_thread` when `worker_threads <= 1`, `Builder::new_multi_thread` when `> 1`) and hosts Python in one of two [`Topology`](../../../../../src/rs/vertebra-http/src/config.rs)[^src-vertebra-http-src-config-rs] variants (`Embedded` or `Shm`), with `VERTEBRA_TOPOLOGY=auto` / `--topology auto` automatically resolving to `Shm` on POSIX non-free-threaded Python when `workers > 1` and `Embedded` for single-worker or free-threaded `3.14t`/`3.15t` runtimes.
+The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/src/main.rs)[^src-vertebra-http-src-main-rs]) builds an explicit Tokio runtime (`Builder::new_current_thread` when `worker_threads <= 1`, `Builder::new_multi_thread` when `> 1`) and hosts Python in one of two [`Topology`](../../../../../src/rs/vertebra-http/src/config/mod.rs)[^src-vertebra-http-src-config-rs] variants (`Embedded` or `Shm`), with `VERTEBRA_TOPOLOGY=auto` / `--topology auto` automatically resolving to `Shm` on POSIX non-free-threaded Python when `workers > 1` and `Embedded` for single-worker or free-threaded `3.14t`/`3.15t` runtimes.
 
 ```mermaid
 flowchart TD
@@ -80,7 +80,7 @@ flowchart TD
 ## Topology Selection
 
 - `vtb run` ([`run.py`](../../../../../src/py/vertebra/cli/run.py)[^src-cli-run-py]) and `ServerLaunchEnv.to_environ()` ([`_launch.py`](../../../../../src/py/vertebra/cli/_launch.py)[^src-cli-launch-py]) preserve inherited `VERTEBRA_TOPOLOGY`, `VERTEBRA_WORKERS`, `VERTEBRA_THREADS`, and `VERTEBRA_JIT` environment variables whenever the corresponding CLI options (`--topology auto|embedded|shm`, `--workers`, `--threads`, `--jit/--no-jit`) are omitted, automatically resolving `auto`/omitted topology to `"shm"` when `workers > 1` on POSIX standard GIL builds (`not is_free_threaded_runtime()`) and `"embedded"` otherwise before launching the binary through `run_supervisor` (see [Platform & Lifecycle](platform-and-lifecycle.md)).
-- In single-worker GIL `Topology::Embedded`, `ServerConfig::apply_runtime_thread_env` ([`config.rs`](../../../../../src/rs/vertebra-http/src/config.rs)[^src-vertebra-http-src-config-rs]) defaults `worker_threads` to `available_cpus.clamp(1, 2)` when `VERTEBRA_TOKIO_THREADS` is unset, keeping Tokio I/O responsive without starving the single Python worker thread.
+- In single-worker GIL `Topology::Embedded`, `ServerConfig::apply_runtime_thread_env` ([`config.rs`](../../../../../src/rs/vertebra-http/src/config/mod.rs)[^src-vertebra-http-src-config-rs]) defaults `worker_threads` to `available_cpus.clamp(1, 2)` when `VERTEBRA_TOKIO_THREADS` is unset, keeping Tokio I/O responsive without starving the single Python worker thread.
 - When `Topology::Embedded` runs with `config.workers.count > 1` (either on free-threaded Python or via explicit `--topology embedded`) and `VERTEBRA_EMBEDDED_WORKER` is unset, `EmbeddedSupervisor` pre-initializes shared SHM broker FDs (`ShmLeaseTable` / `ShmStatementCache`) and spawns `W` child `vertebra-server` worker processes (`VERTEBRA_EMBEDDED_WORKER=1`) binding the same port via `SO_REUSEPORT`, computing per-worker `(tokio_threads, py_threads)` via `compute_embedded_worker_budgets` (`tokio_threads = (cpus / (2 * workers)).max(1)`, `py_threads <= (cpus / workers).max(1)`) against `num_cpus()` (cgroup v2 `cpu.max` and `std::thread::available_parallelism()`) to prevent core oversubscription.
 - `Topology::Shm` (`VERTEBRA_TOPOLOGY=shm`, selected automatically for `workers > 1` on standard GIL Unix or explicitly via `--topology shm`) runs one central Rust HTTP ingress process dispatching across shared-memory `RingPair`s to `W` Python worker subprocesses, sizing `config.worker_threads` (`available_cpus.saturating_sub(W).clamp(1, 4)`) when `VERTEBRA_TOKIO_THREADS` is unset so the central ingress and `W` Python workers share the CPU budget without oversubscription. On non-Unix targets `Shm` falls back to the in-process bridge dispatcher.
 
@@ -103,7 +103,7 @@ Each `vertebra-server` worker process hosts its own Tokio ingress and embedded P
 
 - **Single `_vertebra` copy**: `vertebra-server` links `vertebra-py` directly. `spawn_python_workers` imports the inittab module `_vertebra` and sets `sys.modules["vertebra._vertebra"]` to it, so Python never `dlopen`s the wheel's `_vertebra.cpython-*.so` with a second `static BRIDGE: OnceLock<BatchBridge>`.
 - **Dispatcher**: `Dispatcher::new_with_queue_depth(config.stream_queue_depth)` (`DispatchBackend::Bridge(Arc<BridgeCorrelation>)`) uses an 8-shard `InFlightRequests` correlation slab, submits zero-copy `Vec<InProcessRequest>` batches via `BatchBridge::submit_inprocess_batch`, and registers direct `BatchResponseSink`, `ResponseSink`, and `StreamSink` callbacks on `BatchBridge` that complete Hyper `oneshot::Sender`s directly on submission without an intermediate reader task, alongside `spawn_bridge_sweeper`.
-- **Python worker thread(s)**: `spawn_python_workers` ([`main.rs`](../../../../../src/rs/vertebra-http/src/main.rs)) checks `_vertebra.FREE_THREADED`, sets `BatchBridge::set_consumer_count(worker_threads)`, calls `init_transport()`, creates a `ZPagesRegistry`, and invokes `run_worker` in [`worker.py`](../../../../../src/py/vertebra/server/worker.py)[^src-server-worker-py]. If an embedded worker thread errors or exits unexpectedly before server shutdown, it cancels `server_shutdown_token` and causes `run_server` to exit non-zero. When `consumer_count == 1` and async/ASGI/RSGI handlers are mounted, the worker runs inline on a single `uvloop` thread via `loop.add_reader(request_notify_fd, ...)` with Dekker `prepare_request_sleep` / `cancel_request_sleep`; pure-sync native embedded workers poll `get_batch` directly with `py.detach`.
+- **Python worker thread(s)**: `spawn_python_workers` ([`main.rs`](../../../../../src/rs/vertebra-http/src/main.rs)) checks `_vertebra.FREE_THREADED`, sets `BatchBridge::set_consumer_count(worker_threads)`, calls `init_transport()`, creates a `ZPagesRegistry`, and invokes `run_worker` in [`worker/runner.py`](../../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py]. If an embedded worker thread errors or exits unexpectedly before server shutdown, it cancels `server_shutdown_token` and causes `run_server` to exit non-zero. When `consumer_count == 1` and async/ASGI/RSGI handlers are mounted, the worker runs inline on a single `uvloop` thread via `loop.add_reader(request_notify_fd, ...)` with Dekker `prepare_request_sleep` / `cancel_request_sleep`; pure-sync native embedded workers poll `get_batch` directly with `py.detach`.
 
 ## Shared-Memory Mode (`Topology::Shm`, Unix)
 
@@ -112,7 +112,7 @@ Each `vertebra-server` worker process hosts its own Tokio ingress and embedded P
 - `RingFactory::spawn_all` starts `python -m vertebra.supervisor._worker` once per worker. Spawn, FD inheritance, and shutdown are covered in [SHM Worker Spawn & Shutdown](shm-supervision-and-recovery.md).
 - Inside each child, [`_worker.main`](../../../../../src/py/vertebra/supervisor/_worker.py)[^src-supervisor-worker-py] imports the app (registering native `App` routes only when `VERTEBRA_NATIVE` is truthy so `--asgi` / `VERTEBRA_NATIVE=0` mounts `App` once without double-mounting) and calls `run_worker` (`VERTEBRA_TRANSPORT_MODE=shm` -> `init_transport(mode="shm")`).
 
-## Worker Loop Modes (`worker.py`)
+## Worker Loop Modes (`worker/runner.py`)
 
 - When `scheduler.size == 1` and a request `notify_fd` is active (`RingPair` in `shm` or single-consumer `BatchBridge` in `embedded` with async/ASGI/RSGI routes), `Worker._run_inline_event_loop` drives `try_get_batch()` directly on the `uvloop` / `asyncio` loop thread via `loop.add_reader(notify_fd, ...)` with zero cross-thread `call_soon_threadsafe` hops.
 - When `pool_size > 1` on free-threaded builds without multi-thread `spawn_python_workers`, async work shards across `EventLoopPool(size=pool_size)`.
@@ -127,12 +127,12 @@ Each `vertebra-server` worker process hosts its own Tokio ingress and embedded P
 Provenance sources: [^src-vertebra-http-src-server-rs], [^src-vertebra-http-src-workers-factory-rs], [^src-vertebra-py-src-transport-rs].
 
 [^src-vertebra-http-src-main-rs]: `src/rs/vertebra-http/src/main.rs` — Rust implementation module (src/rs/vertebra-http/src/main.rs).
-[^src-vertebra-http-src-config-rs]: `src/rs/vertebra-http/src/config.rs` — Rust implementation module (src/rs/vertebra-http/src/config.rs).
+[^src-vertebra-http-src-config-rs]: `src/rs/vertebra-http/src/config/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/config/mod.rs).
 [^src-vertebra-http-src-server-rs]: `src/rs/vertebra-http/src/server.rs` — Rust implementation module (src/rs/vertebra-http/src/server.rs).
 [^src-vertebra-http-src-workers-factory-rs]: `src/rs/vertebra-http/src/workers/factory.rs` — Rust implementation module (src/rs/vertebra-http/src/workers/factory.rs).
 [^src-vertebra-py-src-lib-rs]: `src/rs/vertebra-py/src/lib.rs` — Rust implementation module (src/rs/vertebra-py/src/lib.rs).
-[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport.rs` — Rust implementation module (src/rs/vertebra-py/src/transport.rs).
-[^src-server-worker-py]: `src/py/vertebra/server/worker.py` — Python implementation module (src/py/vertebra/server/worker.py).
+[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport/mod.rs` — Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs).
+[^src-server-worker-py]: `src/py/vertebra/server/worker/runner.py` — Python implementation module (src/py/vertebra/server/worker/runner.py).
 [^src-supervisor-worker-py]: `src/py/vertebra/supervisor/_worker.py` — Python implementation module (src/py/vertebra/supervisor/_worker.py).
 [^src-cli-launch-py]: `src/py/vertebra/cli/_launch.py` — Python implementation module (src/py/vertebra/cli/_launch.py).
 [^src-cli-run-py]: `src/py/vertebra/cli/run.py` — Python implementation module (src/py/vertebra/cli/run.py).

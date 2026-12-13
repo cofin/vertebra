@@ -1,7 +1,5 @@
 """Unit tests for Google Cloud Spanner mutations, chunking, batch DML encoding, and batch writes."""
 
-from __future__ import annotations
-
 import gc
 import inspect
 import weakref

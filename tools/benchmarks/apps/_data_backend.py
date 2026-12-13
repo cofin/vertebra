@@ -6,8 +6,6 @@ memory and SQLite backends, real PostgreSQL and ORM/SQLSpec drivers, and
 free-threaded GIL enforcement.
 """
 
-from __future__ import annotations
-
 import os
 import random
 import sys

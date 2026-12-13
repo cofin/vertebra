@@ -1,7 +1,5 @@
 """Litestar 3.0 compatible dependency injection package for Vertebra."""
 
-from __future__ import annotations
-
 from vertebra.framework.di._context import DIContext, PreparedDIContext
 from vertebra.framework.di._core import (
     DEFAULT_SCOPES,

@@ -1,7 +1,5 @@
 """Lazy import-string mount specification parsing, resolution, mount runners, and CLI composition."""
 
-from __future__ import annotations
-
 import asyncio
 import concurrent.futures
 import logging
@@ -19,10 +17,8 @@ from vertebra._vertebra import (
 from vertebra._vertebra import (
     RequestBatch,
     drive_asgi_batch,
-    submit_response,
     submit_stream_frame,
 )
-from vertebra.framework._app import building_mount_target, mark_mount_target
 from vertebra.server._asgi._queues import AsgiResponse
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._fastpath import attach_framework_fastpath
@@ -30,20 +26,21 @@ from vertebra.server._loops import EventLoopPool
 from vertebra.server._protocol import InterfaceMode, detect_interface
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server.responses import submit_response
 from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.config_tools import read_pyproject_section
 from vertebra.utils.module_loader import ensure_module, import_app
 from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
 
 __all__ = (
     "MOUNT_ENTRYPOINT_APP_PATH",
     "VALID_MOUNT_PROTOCOLS",
     "MountSpec",
     "WorkerStartupError",
-    "_build_mount_adapters",
+    "_instantiate_mount_runners",
     "build_mounted_app_from_env",
     "deserialize_mount_specs",
     "load_mounts_pyproject_config",
@@ -107,11 +104,7 @@ def resolve_mount_target(target: Any, *, prefix: str = "") -> Any:
     """Resolve a mount target, importing ``module:attr`` strings lazily and passing live objects through.
 
     Supports both direct attributes (``pkg.mod:app``) and zero-argument factory
-    callables denoted with trailing parentheses (``pkg.mod:create_app()``). ``Vertebra`` apps
-    built on this thread while the import or factory runs, and a ``Vertebra`` app the string
-    resolves to, count as mount targets before this returns, so ``activate_unbound_discovery``
-    never publishes them at their bare paths. Apps a factory builds on other threads are covered
-    only when they are the resolved target.
+    callables denoted with trailing parentheses (``pkg.mod:create_app()``).
 
     Args:
         target: Live application object or ``module:attr`` import specification string.
@@ -128,18 +121,14 @@ def resolve_mount_target(target: Any, *, prefix: str = "") -> Any:
     if not isinstance(target, str):
         return target
     cleaned = validate_mount_target_spec(target, prefix=prefix)
-    with building_mount_target():
-        if cleaned.endswith("()"):
-            raw = import_app(cleaned[:-2], call_factory=False)
-            if not callable(raw):
-                location = f" for prefix {prefix!r}" if prefix else ""
-                msg = f"Mount factory target{location} is not callable: {target!r}"
-                raise ValueError(msg)
-            resolved = raw()
-        else:
-            resolved = import_app(cleaned)
-    mark_mount_target(resolved)
-    return resolved
+    if cleaned.endswith("()"):
+        raw = import_app(cleaned[:-2], call_factory=False)
+        if not callable(raw):
+            location = f" for prefix {prefix!r}" if prefix else ""
+            msg = f"Mount factory target{location} is not callable: {target!r}"
+            raise ValueError(msg)
+        return raw()
+    return import_app(cleaned)
 
 
 def parse_mount_spec(raw: str) -> MountSpec:
@@ -261,7 +250,7 @@ def load_mounts_pyproject_config(project_dir: Path | None = None) -> tuple[Mount
     return tuple(specs)
 
 
-def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vertebra:
+def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> "Vertebra":
     """Construct a composite ``Vertebra`` app from ``VERTEBRA_MOUNTS`` and optional ``VERTEBRA_BASE_APP``.
 
     When the base app is a ``Vertebra`` app, a mount spec replaces the app's own mount at the
@@ -273,7 +262,7 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vert
     Returns:
         Configured ``Vertebra`` app with lazy string mounts attached.
     """
-    vertebra_cls: type[Vertebra] = ensure_module("vertebra.framework._app").Vertebra
+    vertebra_cls: type[Vertebra] = ensure_module("vertebra.framework.app").Vertebra
 
     env = os.environ if environ is None else environ
     raw_mounts = env.get("VERTEBRA_MOUNTS", "").strip()
@@ -301,7 +290,7 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vert
     return root_app
 
 
-def _apply_mount_overrides(app: Vertebra, mount_specs: Sequence[MountSpec]) -> None:
+def _apply_mount_overrides(app: "Vertebra", mount_specs: Sequence[MountSpec]) -> None:
     """Mount ``mount_specs`` on ``app``, each replacing the app's own mounts at the same prefix.
 
     A replaced mount keeps its position and any later mount at that prefix is dropped. Specs
@@ -604,14 +593,6 @@ def _instantiate_mount_runners(
             msg = f"Unknown mount protocol: {resolved!r}"
             raise ValueError(msg)
     return result
-
-
-def _build_mount_adapters(
-    mounts: Sequence[tuple[str, Any, str]],
-    loop: EventLoopPool | None = None,
-) -> list[tuple[str, Any, str]]:
-    """Instantiate mount adapters for ``mounts`` using an ``EventLoopPool``."""
-    return _instantiate_mount_runners(mounts, loop)
 
 
 def __getattr__(name: str) -> Any:

@@ -1,7 +1,5 @@
 """Synchronous host provider executing SQLSpec driver operations over pinned broker leases and Arrow SHM."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 from collections.abc import Callable, Mapping
@@ -10,6 +8,7 @@ from typing import Any, ClassVar
 from sqlspec.config import NoPoolSyncConfig, SyncDatabaseConfig
 from sqlspec.driver import SyncDriverAdapterBase
 
+from vertebra.extensions.sqlspec._driver.projection import SyncProjection
 from vertebra.extensions.sqlspec._leases import (
     acquire_lease,
     extract_lease_coords,
@@ -25,6 +24,7 @@ from vertebra.extensions.sqlspec.provider.arrow import (
 )
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import VertebraError
+from vertebra.utils.module_loader import import_optional
 
 __all__ = ("SQLSpecSyncProvider",)
 
@@ -43,7 +43,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         broker: Optional synchronous broker lease source for lease tracking.
         pool_name: Default pool name registered for a single upstream.
         arrow_threshold_rows: Minimum row count that triggers VTBARROW SHM spill.
-        arrow_threshold_bytes: Minimum MessagePack payload size in bytes that
+        arrow_threshold_bytes: Estimated payload size in bytes that
             triggers VTBARROW SHM spill.
     """
 
@@ -56,7 +56,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
     )
     _UPSTREAM_TYPE_LABEL: ClassVar[str] = "SyncDatabaseConfig, NoPoolSyncConfig, or SyncDriverAdapterBase"
     _op_handlers: ClassVar[
-        Mapping[str, Callable[[SQLSpecSyncProvider, BrokerRPCRequest, tuple[int, int]], BrokerRPCResponse]]
+        Mapping[str, Callable[["SQLSpecSyncProvider", BrokerRPCRequest, tuple[int, int]], BrokerRPCResponse]]
     ]
 
     def __init__(
@@ -207,6 +207,8 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         session = self._ensure_session(key, request.pool_name)
         raw_res = session.execute(*self._prepare_sql_args(request.sql, request.params))
         rows, columns, rowcount = self._extract_sql_result(raw_res)
+        if rows:
+            return self._build_select_response(request, key, rows, columns)
         return self._ok_response(
             request,
             in_tx=self._tx_state_for(key, request.in_tx),
@@ -226,8 +228,18 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
     def _op_select(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute a select query synchronously, spilling to Arrow SHM when thresholds are met."""
         session = self._ensure_session(key, request.pool_name)
-        raw_res = session.execute(*self._prepare_sql_args(request.sql, request.params))
-        rows, columns, _ = self._extract_sql_result(raw_res)
+        args = self._prepare_sql_args(request.sql, request.params)
+        if (
+            request.json_projection is not None
+            and isinstance(session, SyncProjection)
+            and callable(getattr(session.connection, "fetch_raw_json_value", None))
+        ):
+            result = session.execute(*args, json_decode_mode="raw")
+            rows, columns, _ = self._extract_sql_result(result)
+            positions = self._encode_json_cells(rows)
+            return self._build_select_response(request, key, rows, columns, json_positions=positions)
+        result = session.execute(*args)
+        rows, columns, _ = self._extract_sql_result(result)
         return self._build_select_response(request, key, rows, columns)
 
     def _op_select_one(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
@@ -317,11 +329,13 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         self._record_leased_session(key, session, ctx_mgr)
         return session
 
-    def _release_arrow_buffer(self, shm_name: str, key: tuple[int, int] | None = None) -> None:
+    def _release_arrow_buffer(self, shm_name: str, key: tuple[int, int]) -> None:
         """Release and unlink an active VTBARROW SHM cursor synchronously."""
         if not shm_name:
             return
         cursor = self._detach_arrow_buffer(shm_name, key=key)
+        if cursor is None:
+            return
         _unlink_arrow_shm(shm_name, cursor)
 
     def _release_lease_arrow_buffers(self, key: tuple[int, int]) -> None:
@@ -377,16 +391,22 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         self,
         request: BrokerRPCRequest,
         key: tuple[int, int],
-        rows: list[dict[str, Any] | list[Any]],
+        rows: list[list[Any]],
         columns: list[str],
+        *,
+        json_positions: list[int] | None = None,
     ) -> BrokerRPCResponse:
         """Construct a BrokerRPCResponse for select, spilling to a VTBARROW ArrowCursor when thresholds are met."""
         in_tx = self._tx_state_for(key, request.in_tx)
         row_count = len(rows)
-        if rows and self._should_spill_select(rows):
+        if self._should_spill_select(rows) and import_optional("pyarrow") is not None:
             cursor = _write_vtbarrow_cursor(rows, columns=columns)
-            return self._build_spilled_select_response(request, in_tx, columns, row_count, cursor, key=key)
-        return self._ok_response(request, in_tx=in_tx, rows=rows, columns=columns, rowcount=row_count)
+            return self._build_spilled_select_response(
+                request, in_tx, columns, row_count, cursor, key=key, json_positions=json_positions
+            )
+        return self._ok_response(
+            request, in_tx=in_tx, rows=rows, columns=columns, rowcount=row_count, json_positions=json_positions
+        )
 
     @staticmethod
     def _close_stream_handle(stream: _ProviderStream) -> None:
@@ -405,7 +425,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         self,
         stream: _ProviderStream,
         batch_size: int,
-    ) -> tuple[list[dict[str, Any] | list[Any]], list[str], bool]:
+    ) -> tuple[list[list[Any] | dict[str, Any]], list[str], bool]:
         """Read the next batch_size chunk from an open synchronous stream."""
         raw_rows, exhausted = _consume_sync_iterator_chunk(stream.iterator, batch_size)
         return self._finalize_stream_rows(stream, raw_rows, exhausted=exhausted, batch_size=batch_size)
@@ -414,7 +434,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         self,
         stream: _ProviderStream,
         chunk_rows: int,
-    ) -> tuple[str, list[dict[str, Any] | list[Any]], list[str], bool]:
+    ) -> tuple[str, list[list[Any] | dict[str, Any]], list[str], bool]:
         """Read the initial chunk from a newly opened synchronous stream and register or close it."""
         try:
             rows, columns, has_more = self._read_stream_chunk(stream, chunk_rows)
@@ -434,7 +454,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         sql: str,
         params: Any,
         chunk_rows: int,
-    ) -> tuple[str, list[dict[str, Any] | list[Any]], list[str], bool]:
+    ) -> tuple[str, list[list[Any] | dict[str, Any]], list[str], bool]:
         """Open a paged synchronous SQLSpec row stream and return the first chunk."""
         stream_id = self._allocate_stream_id()
         stream_obj = session.select_stream(*self._prepare_sql_args(sql, params), chunk_size=chunk_rows)

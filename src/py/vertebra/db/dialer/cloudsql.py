@@ -1,7 +1,5 @@
 """Zero-sidecar Google Cloud SQL (:3307) mTLS and IAM authentication dialer."""
 
-from __future__ import annotations
-
 import asyncio
 import socket
 import ssl
@@ -53,7 +51,7 @@ class CloudSQLInstanceURI(FrozenBaseStruct, frozen=True, gc=False, kw_only=True,
         return f"{self.project}:{self.instance}"
 
     @classmethod
-    def parse(cls, raw: str) -> CloudSQLInstanceURI:
+    def parse(cls, raw: str) -> "CloudSQLInstanceURI":
         """Parse `project:region:instance` (supporting domain-scoped projects)."""
         trimmed = raw.strip()
         parts = trimmed.split(":")

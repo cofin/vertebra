@@ -1,7 +1,5 @@
 """Shared no-I/O base class for synchronous and asynchronous MySQL and MariaDB drivers."""
 
-from __future__ import annotations
-
 from typing import Any, ClassVar, Protocol
 
 import msgspec

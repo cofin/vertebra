@@ -1,7 +1,5 @@
 """Shared store-backed helpers for SQL task queue backends."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import time
@@ -32,6 +30,7 @@ __all__ = (
     "_SqlQueueBackendBase",
     "decode_entry_envelope",
     "decode_envelope_bytes",
+    "decode_queue_result",
     "envelope_to_queue_entry",
     "error_type_and_message",
     "pop_dead_letter_entry",
@@ -66,9 +65,8 @@ def envelope_to_queue_entry(envelope: TaskEnvelope) -> QueueEntry:
 
 
 def decode_envelope_bytes(payload: Any) -> TaskEnvelope:
-    """Decode a JSON `str` or `bytes` column payload into a `TaskEnvelope`."""
-    payload_data = payload.encode("utf-8") if isinstance(payload, str) else payload
-    return msgspec.convert(decode_json(payload_data), type=TaskEnvelope)
+    """Decode a JSON `str` or buffer column payload into a `TaskEnvelope`."""
+    return decode_json(payload, type=TaskEnvelope)
 
 
 def decode_entry_envelope(
@@ -77,7 +75,7 @@ def decode_entry_envelope(
     """Decode a `QueueEntry` payload into a `TaskEnvelope`, raising on corrupt payloads."""
     attempt = entry.attempt if attempt_override is None else attempt_override
     try:
-        env = msgspec.convert(decode_json(entry.payload), type=TaskEnvelope)
+        env = decode_json(entry.payload, type=TaskEnvelope)
     except (msgspec.DecodeError, msgspec.ValidationError) as exc:
         msg = f"Failed to decode queue payload for job {entry.job_id!r} (task {entry.task_name!r}): {exc}"
         raise msgspec.DecodeError(msg) from exc
@@ -86,6 +84,16 @@ def decode_entry_envelope(
     if attempt_override is not None:
         return msgspec.structs.replace(env, attempt=attempt)
     return env
+
+
+def decode_queue_result(result: object) -> Any:
+    """Decode JSON results while preserving opaque bytes and already-decoded values."""
+    if isinstance(result, bytes):
+        try:
+            return decode_json(result)
+        except msgspec.DecodeError:
+            return result
+    return result
 
 
 def error_type_and_message(error: Exception | str) -> tuple[str, str]:
@@ -113,7 +121,7 @@ def unpack_queue_settings(
     return store, sync_store, driver, sync_driver
 
 
-async def pop_dead_letter_entry(store: AsyncQueueStore, dlq_id: str) -> QueueEntry | None:
+async def pop_dead_letter_entry(store: "AsyncQueueStore", dlq_id: str) -> QueueEntry | None:
     """Invoke ``pop_dead_letter`` when supported by ``store``, otherwise fall back to ``get_entry``."""
     if isinstance(store, _DeadLetterPopCapable):
         result = store.pop_dead_letter(dlq_id)
@@ -127,7 +135,7 @@ async def pop_dead_letter_entry(store: AsyncQueueStore, dlq_id: str) -> QueueEnt
 class _DeadLetterPopCapable(Protocol):
     """Protocol for queue stores providing atomic dead-letter pop operations."""
 
-    def pop_dead_letter(self, job_id: str) -> QueueEntry | Awaitable[QueueEntry | None] | None:
+    def pop_dead_letter(self, job_id: str) -> "QueueEntry | Awaitable[QueueEntry | None] | None":
         """Atomically remove and return a dead-lettered queue entry."""
         ...
 
@@ -163,7 +171,7 @@ class _SqlQueueBackendBase:
         return envelope
 
     async def dequeue(
-        self, lanes: Sequence[TaskLane], *, batch_size: int = 1, timeout_seconds: float = 0.0
+        self, lanes: "Sequence[TaskLane]", *, batch_size: int = 1, timeout_seconds: float = 0.0
     ) -> list[TaskEnvelope]:
         """Claim ready task envelopes from the backing native queue store."""
         store = self._require_store()
@@ -466,18 +474,11 @@ class _SqlQueueBackendBase:
                 error=task.error,
                 completed_at=task.completed_at or 0.0,
             )
-        raw_result = task.get("result")
-        decoded_result = raw_result
-        if isinstance(raw_result, bytes):
-            try:
-                decoded_result = decode_json(raw_result)
-            except msgspec.DecodeError:
-                decoded_result = raw_result
         completed_ms = task.get("completed_at_ms")
         return TaskResultRecord(
             task_id=str(task["task_id"]),
             status=str(task["status"]),
-            result=decoded_result,
+            result=decode_queue_result(task.get("result")),
             error=str(task["error"]) if task.get("error") is not None else None,
             completed_at=(int(completed_ms) / 1000.0) if completed_ms is not None else 0.0,
         )
@@ -487,39 +488,22 @@ class _SqlQueueBackendBase:
         key: str,
         task_id: str,
         *,
+        task_name: str = "",
         ttl_seconds: float | None = None,
     ) -> bool:
-        """Reserve a uniqueness identity key in the backing store when supported."""
-        store = self._require_store()
-        reserve_fn = getattr(store, "reserve_identity", None)
-        if callable(reserve_fn):
-            res = reserve_fn(key, job_id=task_id, ttl_seconds=ttl_seconds)
-            existing = await res if inspect.isawaitable(res) else res
-            return existing is None or existing is True
-        return True
+        """Reserve the task identity unless another job owns it."""
+        existing = await self._require_store().reserve_identity(
+            key, job_id=task_id, task_name=task_name, ttl_seconds=ttl_seconds
+        )
+        return existing is None
 
     async def has_identity(self, key: str) -> bool:
-        """Return True when an active reservation exists in the backing store."""
-        store = self._require_store()
-        has_fn = getattr(store, "has_identity", None)
-        if callable(has_fn):
-            res = has_fn(key)
-            val = await res if inspect.isawaitable(res) else res
-            return bool(val)
-        return False
+        """Return whether a reservation is active in the backing store."""
+        return await self._require_store().get_reservation(key) is not None
 
     async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
-        """Release a uniqueness identity reservation in the backing store."""
-        store = self._require_store()
-        reset_fn = getattr(store, "reset_identity", None)
-        if callable(reset_fn):
-            res = reset_fn(key, expected_job_id=expected_task_id)
-            return bool(await res if inspect.isawaitable(res) else res)
-        release_fn = getattr(store, "release_unique_key", None)
-        if callable(release_fn):
-            res = release_fn(key)
-            return bool(await res if inspect.isawaitable(res) else res)
-        return False
+        """Release a reservation only if the requested owner still holds it."""
+        return bool(await self._require_store().reset_identity(key, expected_job_id=expected_task_id))
 
     async def on_drain(self) -> None:
         """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
@@ -541,12 +525,6 @@ class _SqlQueueBackendBase:
 
 def _entry_to_task_record(entry: QueueEntry, *, status_override: str | None = None) -> TaskRecord:
     env = decode_entry_envelope(entry)
-    result_val: Any = entry.result
-    if isinstance(entry.result, bytes):
-        try:
-            result_val = decode_json(entry.result)
-        except msgspec.DecodeError:
-            result_val = entry.result
     return TaskRecord(
         task_id=entry.job_id,
         task_name=entry.task_name,
@@ -562,7 +540,7 @@ def _entry_to_task_record(entry: QueueEntry, *, status_override: str | None = No
         completed_at=(entry.completed_at_ms / 1000.0) if entry.completed_at_ms is not None else None,
         idempotency_key=env.idempotency_key or entry.headers.get("idempotency_key"),
         worker_id=entry.worker_id,
-        result=result_val,
+        result=decode_queue_result(entry.result),
         error=entry.error,
         envelope=env,
     )

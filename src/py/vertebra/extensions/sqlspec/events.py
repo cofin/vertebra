@@ -1,7 +1,5 @@
 """Change data capture (CDC) event backends for SQLSpec integration."""
 
-from __future__ import annotations
-
 import asyncio
 import collections
 import contextlib
@@ -16,8 +14,10 @@ from uuid import uuid4
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.serializers import decode_json, encode_json
 
 try:
+    from sqlspec.exceptions import EventChannelError
     from sqlspec.extensions.events import (
         MAX_NOTIFY_BYTES,
         AsyncTableEventQueue,
@@ -25,13 +25,10 @@ try:
         EventMessage,
         SyncTableEventQueue,
         build_queue_backend,
-        decode_notify_payload,
         encode_notify_payload,
-        fits_notify_payload,
-        measure_notify_payload,
+        parse_event_timestamp,
     )
     from sqlspec.migrations.schema import ensure_schema_async, ensure_schema_sync
-    from sqlspec.utils.serializers import from_json, to_json
 except ImportError as exc:
     raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
 
@@ -90,7 +87,7 @@ class ChangeFeedSyncEventsBackend:
         config: CDCConfig | None = None,
         store: SyncObjectStore | None = None,
         queue_store: BaseEventQueueStore[Any] | None = None,
-        notify_source: SyncNotificationSource | None = None,
+        notify_source: "SyncNotificationSource | None" = None,
         checkpoint_key: str = "default",
         notify_ceiling_bytes: int = MAX_NOTIFY_BYTES,
     ) -> None:
@@ -194,7 +191,8 @@ class ChangeFeedSyncEventsBackend:
         """Publish an event to ``channel``, spilling oversized notify payloads to EventQueueStore."""
         if self._notify_source is not None:
             candidate_id = uuid4().hex
-            if _exceeds_notify_ceiling(candidate_id, payload, metadata, self._notify_ceiling_bytes):
+            frame = _try_encode_notify_payload(candidate_id, payload, metadata, self._notify_ceiling_bytes)
+            if frame is None:
                 if self._table_queue is None:
                     msg = (
                         "Notification payload exceeds notify_ceiling_bytes and requires "
@@ -206,7 +204,6 @@ class ChangeFeedSyncEventsBackend:
                 self._notify_source.publish(channel, _encode_wakeup_frame(spilled_id, channel))
                 self._event_channels[spilled_id] = channel
                 return spilled_id
-            frame = _encode_notify_frame(candidate_id, payload, metadata)
             self._notify_source.publish(channel, frame)
             self._event_channels[candidate_id] = channel
             return candidate_id
@@ -229,7 +226,7 @@ class ChangeFeedSyncEventsBackend:
 
     def publish_many(
         self,
-        events: Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]],
+        events: "Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]]",
     ) -> list[str]:
         """Publish multiple events in order, batching table-queue inserts and spills."""
         if not events:
@@ -317,19 +314,17 @@ class ChangeFeedSyncEventsBackend:
                         raw_payload = buffered.popleft()
             if raw_payload is None:
                 return None
-            spilled_id = _decode_wakeup_event_id(raw_payload)
+            spilled_id, message = _parse_notify_envelope(channel, raw_payload)
             if spilled_id is not None:
                 if self._table_queue is None:
                     msg = "Received spilled wakeup frame without a configured BaseEventQueueStore"
                     raise ImproperConfigurationError(msg)
                 self._ensure_queue_schema()
                 message = self._table_queue.dequeue_by_event_id(spilled_id, channel)
-                if message is not None:
+            if message is not None:
+                if spilled_id is not None:
                     self._queue_leased.add(message.event_id)
-                    self._event_channels[message.event_id] = channel
-                return message
-            message = _decode_inline_notify(channel, raw_payload)
-            self._event_channels[message.event_id] = channel
+                self._event_channels[message.event_id] = channel
             return message
 
         if self._table_queue is not None and self._store is None:
@@ -444,7 +439,7 @@ class ChangeFeedSyncEventsBackend:
             driver.commit()
         self._schema_ready = True
 
-    def _pump_notify_sync(self, source: SyncNotificationSource) -> None:
+    def _pump_notify_sync(self, source: "SyncNotificationSource") -> None:
         try:
             for frame in source.listen():
                 if self._notify_stop:
@@ -504,7 +499,7 @@ class ChangeFeedAsyncEventsBackend:
         config: CDCConfig | None = None,
         store: AsyncObjectStore | SyncObjectStore | None = None,
         queue_store: BaseEventQueueStore[Any] | None = None,
-        notify_source: AsyncNotificationSource | None = None,
+        notify_source: "AsyncNotificationSource | None" = None,
         checkpoint_key: str = "default",
         notify_ceiling_bytes: int = MAX_NOTIFY_BYTES,
     ) -> None:
@@ -612,7 +607,8 @@ class ChangeFeedAsyncEventsBackend:
         """Publish an event asynchronously, spilling oversized notify payloads to EventQueueStore."""
         if self._notify_source is not None:
             candidate_id = uuid4().hex
-            if _exceeds_notify_ceiling(candidate_id, payload, metadata, self._notify_ceiling_bytes):
+            frame = _try_encode_notify_payload(candidate_id, payload, metadata, self._notify_ceiling_bytes)
+            if frame is None:
                 if self._table_queue is None:
                     msg = (
                         "Notification payload exceeds notify_ceiling_bytes and requires "
@@ -624,7 +620,6 @@ class ChangeFeedAsyncEventsBackend:
                 await self._notify_source.publish(channel, _encode_wakeup_frame(spilled_id, channel))
                 self._event_channels[spilled_id] = channel
                 return spilled_id
-            frame = _encode_notify_frame(candidate_id, payload, metadata)
             await self._notify_source.publish(channel, frame)
             self._event_channels[candidate_id] = channel
             return candidate_id
@@ -646,7 +641,7 @@ class ChangeFeedAsyncEventsBackend:
 
     async def publish_many(
         self,
-        events: Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]],
+        events: "Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]]",
     ) -> list[str]:
         """Publish multiple events asynchronously in order, batching queue inserts and spills."""
         if not events:
@@ -736,19 +731,17 @@ class ChangeFeedAsyncEventsBackend:
                             raw_payload = q.get_nowait()
             if raw_payload is None:
                 return None
-            spilled_id = _decode_wakeup_event_id(raw_payload)
+            spilled_id, message = _parse_notify_envelope(channel, raw_payload)
             if spilled_id is not None:
                 if self._table_queue is None:
                     msg = "Received spilled wakeup frame without a configured BaseEventQueueStore"
                     raise ImproperConfigurationError(msg)
                 await self._ensure_queue_schema()
                 message = await self._table_queue.dequeue_by_event_id(spilled_id, channel)
-                if message is not None:
+            if message is not None:
+                if spilled_id is not None:
                     self._queue_leased.add(message.event_id)
-                    self._event_channels[message.event_id] = channel
-                return message
-            message = _decode_inline_notify(channel, raw_payload)
-            self._event_channels[message.event_id] = channel
+                self._event_channels[message.event_id] = channel
             return message
 
         if self._table_queue is not None and self._store is None:
@@ -858,7 +851,7 @@ class ChangeFeedAsyncEventsBackend:
             await driver.commit()
         self._schema_ready = True
 
-    async def _pump_notify_async(self, source: AsyncNotificationSource) -> None:
+    async def _pump_notify_async(self, source: "AsyncNotificationSource") -> None:
         try:
             async for frame in source.listen():
                 if self._notify_stop:
@@ -897,43 +890,60 @@ def _extract_row_field(row: Any, key: str, index: int = 0) -> Any:
     return getattr(row, key, None)
 
 
-def _exceeds_notify_ceiling(
+def _try_encode_notify_payload(
     event_id: str,
     payload: dict[str, Any],
     metadata: dict[str, Any] | None,
-    ceiling_bytes: int,
-) -> bool:
-    """Return True when the serialized NOTIFY envelope exceeds ``ceiling_bytes``."""
-    measured = measure_notify_payload(payload, metadata, event_id=event_id)
-    if measured > ceiling_bytes:
-        return True
-    if ceiling_bytes == MAX_NOTIFY_BYTES:
-        return not fits_notify_payload(payload, metadata, event_id=event_id)
-    return False
-
-
-def _decode_wakeup_event_id(raw_payload: bytes | str) -> str | None:
-    """Extract the spilled EventQueueStore event_id when a notify frame is a wakeup marker."""
-    text = raw_payload.decode("utf-8") if isinstance(raw_payload, (bytes, bytearray, memoryview)) else raw_payload
+    max_bytes: int,
+) -> str | None:
+    """Encode once, letting SQLSpec enforce the transport limit before any smaller local budget."""
     try:
-        decoded = from_json(text)
-    except (ValueError, TypeError):
+        encoded = encode_notify_payload(event_id, payload, metadata)
+    except EventChannelError:
         return None
-    if isinstance(decoded, dict) and decoded.get("spilled_to_queue") is True:
-        event_id = decoded.get("event_id")
-        if event_id is not None:
-            return str(event_id)
-    return None
+    if max_bytes < MAX_NOTIFY_BYTES:
+        size = len(encoded) if encoded.isascii() else len(encoded.encode("utf-8"))
+        if size > max_bytes:
+            return None
+    return encoded
 
 
-def _encode_notify_frame(event_id: str, payload: dict[str, Any], metadata: dict[str, Any] | None) -> str:
-    """Encode an inline notification envelope for NotificationSource delivery."""
-    return encode_notify_payload(event_id, payload, metadata)
+def _parse_notify_envelope(
+    channel: str,
+    raw_payload: str | bytes | bytearray | memoryview,
+) -> tuple[str | None, EventMessage | None]:
+    """Resolve a queue wakeup or inline SQLSpec message from one JSON decode."""
+    try:
+        decoded = decode_json(raw_payload)
+    except (TypeError, ValueError) as exc:
+        msg = "Malformed event notification payload"
+        raise EventChannelError(msg) from exc
+    data = decoded if isinstance(decoded, dict) else {"payload": decoded}
+    if data.get("spilled_to_queue") is True and data.get("event_id") is not None:
+        return str(data["event_id"]), None
+
+    event_id = data["event_id"] if "event_id" in data else uuid4().hex
+    if not isinstance(event_id, str) or not event_id:
+        msg = "Malformed event notification payload: event_id must be a non-empty string"
+        raise EventChannelError(msg)
+    payload = data.get("payload")
+    metadata = data.get("metadata")
+    timestamp = parse_event_timestamp(data.get("published_at"))
+    return None, EventMessage(
+        event_id=event_id,
+        channel=channel,
+        payload=payload if isinstance(payload, dict) else {"value": payload},
+        metadata=metadata if metadata is None or isinstance(metadata, dict) else {"value": metadata},
+        attempts=0,
+        available_at=timestamp,
+        lease_expires_at=None,
+        created_at=timestamp,
+    )
 
 
 def _encode_wakeup_frame(event_id: str, channel: str) -> str:
     """Encode a compact wakeup envelope referencing a spilled EventQueueStore row."""
-    return to_json(
+    return encode_json(
         {
             "event_id": event_id,
             "channel": channel,
@@ -943,17 +953,11 @@ def _encode_wakeup_frame(event_id: str, channel: str) -> str:
     )
 
 
-def _decode_inline_notify(channel: str, raw_payload: bytes | str) -> EventMessage:
-    """Decode an inline NotificationSource payload into an EventMessage."""
-    text = raw_payload.decode("utf-8") if isinstance(raw_payload, (bytes, bytearray, memoryview)) else raw_payload
-    return decode_notify_payload(channel, text)
-
-
 def _checkpoint_row_params(checkpoint_key: str, channel: str, token: str) -> tuple[str, dict[str, Any]]:
     """Build the checkpoint event ID and parameter mapping for EventQueueStore persistence."""
     now = datetime.now(UTC)
     event_id = _checkpoint_event_id(checkpoint_key, channel)
-    payload_json = to_json(
+    payload_json = encode_json(
         {
             "checkpoint_key": checkpoint_key,
             "channel": channel,
@@ -974,25 +978,21 @@ def _checkpoint_row_params(checkpoint_key: str, channel: str, token: str) -> tup
     }
 
 
-def _decode_checkpoint_rows(rows: Sequence[Any]) -> str | None:
+def _decode_checkpoint_rows(rows: "Sequence[Any]") -> str | None:
     """Extract a persisted resume token from EventQueueStore query rows."""
     if not rows:
         return None
     raw = _extract_row_field(rows[0], "payload_json", 0)
     if raw is None:
         return None
-    decoded = (
-        from_json(bytes(raw) if isinstance(raw, bytearray) else raw)
-        if isinstance(raw, (str, bytes, bytearray))
-        else raw
-    )
+    decoded = decode_json(raw) if isinstance(raw, (str, bytes, bytearray, memoryview)) else raw
     if isinstance(decoded, dict) and decoded.get("resume_token") is not None:
         return str(decoded["resume_token"])
     return None
 
 
 def _plan_notify_batch(
-    events: Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]],
+    events: "Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]]",
     ceiling_bytes: int,
     *,
     has_table_queue: bool,
@@ -1003,7 +1003,8 @@ def _plan_notify_batch(
     spilled: list[tuple[int, str, dict[str, Any], dict[str, Any] | None]] = []
     for idx, (channel, payload, metadata) in enumerate(events):
         candidate_id = uuid4().hex
-        if _exceeds_notify_ceiling(candidate_id, payload, metadata, ceiling_bytes):
+        frame = _try_encode_notify_payload(candidate_id, payload, metadata, ceiling_bytes)
+        if frame is None:
             if not has_table_queue:
                 msg = (
                     "Notification payload exceeds notify_ceiling_bytes and requires "
@@ -1013,5 +1014,5 @@ def _plan_notify_batch(
             spilled.append((idx, channel, payload, metadata))
         else:
             event_ids[idx] = candidate_id
-            frames[idx] = (channel, _encode_notify_frame(candidate_id, payload, metadata))
+            frames[idx] = (channel, frame)
     return event_ids, frames, spilled

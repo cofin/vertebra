@@ -1,7 +1,5 @@
 """Unit tests for standalone PEP 249 interfaces in vertebra.db.dbapi."""
 
-from __future__ import annotations
-
 import datetime
 import functools
 import inspect

@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: '2026-11-04T04:33:00Z'
 verified:
+- by: agent:flow-docs
+  at: '2026-12-13T15:48:03Z'
+  commit: 30416beb
 - by: agent:flow-learn
   at: "2026-12-12T01:56:52Z"
   commit: 565e5a797
@@ -29,12 +32,45 @@ verified:
   at: '2026-11-08T18:26:31.591504Z'
   commit: 067fa901
 sources:
+- id: wire-submit
+  resource: repo:src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw
+  title: Batch response handoff
+- id: wire-streams
+  resource: repo:src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame
+  title: Stream delivery
+- id: router-ffi
+  resource: repo:src/rs/vertebra-py/src/router.rs::PyRouter
+  title: Python binding to the native router
+- id: native-call
+  resource: repo:src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch
+  title: Initial coroutine step
+- id: raw-types
+  resource: repo:src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES
+  title: Directly submitted response classes
+- id: raw-response
+  resource: repo:src/rs/vertebra-py/src/response.rs::RawJsonResponse
+  title: Immutable JSON and MessagePack response buffers
+- id: asgi-mount
+  resource: repo:src/rs/vertebra-py/src/asgi/channel.rs::AsgiStreamChannel
+  title: Bounded ASGI stream handoff
+- id: wsgi-mount
+  resource: repo:src/rs/vertebra-py/src/wsgi/runner/mount.rs::WsgiMountCapture
+  title: WSGI capture and iterator cleanup
+- id: rsgi-mount
+  resource: repo:src/rs/vertebra-py/src/rsgi/mount.rs::RsgiMountProtocol
+  title: RSGI mount response adapter
+- id: sink-capture
+  resource: repo:src/rs/vertebra-py/src/transport/capture.rs::TestResponseSink
+  title: Native test sink
+- id: cache-dto
+  resource: repo:src/rs/vertebra-py/src/msgspec_bridge.rs::ColumnPermutationPlan
+  title: Decoder lookup and DTO projection
 - id: src-vertebra-py-src-lib-rs
   resource: repo:src/rs/vertebra-py/src/lib.rs
   title: Rust implementation module (src/rs/vertebra-py/src/lib.rs)
 - id: src-vertebra-py-src-transport-rs
-  resource: repo:src/rs/vertebra-py/src/transport.rs
-  title: Rust implementation module (src/rs/vertebra-py/src/transport.rs)
+  resource: repo:src/rs/vertebra-py/src/transport/mod.rs
+  title: Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs)
 - id: src-vertebra-py-src-request-rs
   resource: repo:src/rs/vertebra-py/src/request.rs
   title: Rust implementation module (src/rs/vertebra-py/src/request.rs)
@@ -93,8 +129,8 @@ sources:
   resource: repo:src/rs/vertebra-postgres/src/replication/mod.rs
   title: AsyncPostgresReplication bridge, future cancellation, and delivery gating
 - id: src-server-worker-py
-  resource: repo:src/py/vertebra/server/worker.py
-  title: Python implementation module (src/py/vertebra/server/worker.py)
+  resource: repo:src/py/vertebra/server/worker/runner.py
+  title: Python implementation module (src/py/vertebra/server/worker/runner.py)
 - id: src-server-dispatch-py
   resource: repo:src/py/vertebra/server/_dispatch.py
   title: BatchDispatchPlan, partition_batch, and dispatch_batch
@@ -102,7 +138,7 @@ sources:
   resource: repo:src/py/vertebra/server/_handler_spec.py
   title: HandlerSpec and compile_handler_table compilation
 - id: src-server-responses-py
-  resource: repo:src/py/vertebra/server/_responses.py
+  resource: repo:src/py/vertebra/server/responses/coercion.py
   title: Response coercion and progressive stream submission
 - id: src-server-mounts-py
   resource: repo:src/py/vertebra/server/_mounts.py
@@ -135,7 +171,7 @@ sources:
   resource: repo:src/rs/vertebra-core/src/gcp_auth/cache.rs::GcpTokenCache
   title: Canonical GCP token authority
 - id: src-storage-python-facade
-  resource: repo:src/py/vertebra/storage/_store.py
+  resource: repo:src/py/vertebra/storage/_store/sync.py
   title: Storage facade and shared cache handles
 - id: src-storage-codec-bridge
   resource: repo:src/py/vertebra/storage/_arrow.py::_CodecBridge
@@ -145,32 +181,37 @@ sources:
 # PyO3 FFI & Vectorized Batch Dispatch
 
 <!-- truth: start -->
-- All 13 PyO3 extensions (`vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-bigquery`, `vertebra-duckdb`, `vertebra-mssql`, `vertebra-mysql`, `vertebra-oracle`, `vertebra-postgres`, `vertebra-redis`, `vertebra-spanner`, `vertebra-sqlite`, `vertebra-valkey`) compile with `#[pymodule(gil_used = false)]` and stub coverage in `src/py/vertebra/_*.pyi`.
-- `vertebra._vertebra` anchors `Request`, `Headers`, `Response`, and `RequestBatch` to `Arc<BatchSnapshot>` with PEP 688 zero-copy `memoryview` access, owned `submit_batch_flushed` / `submit_batch_raw` batch flushes serialized by `ShmResponseLock` in SHM mode, and progressive `submit_stream_frame` / `max_stream_frame_payload` streaming.
+- All 17 PyO3 extensions declare `#[pymodule(gil_used = false)]`. The public bindings of the core module are listed in `_vertebra.pyi` [^src-vertebra-pyi].
+- `RequestBatch`, `Request` and their read-only views share an `Arc<BatchSnapshot>`. A retained view keeps its backing alive until the last consumer releases it.
 - `Worker` compiles routes into `HandlerSpec` tables, merges `all_sync_native` and `native_only` into a single pass (flushing sync replies via `submit_batch_raw` and driving async replies via `drive_native_batch`), streams tuple iterables progressively, resolves lazy string mounts on startup, and drives ASGI/RSGI/WSGI mounts directly from Rust.
 - Optional database extensions (`_bigquery`, `_duckdb`, `_mssql`, `_mysql`, `_oracle`, `_postgres`, `_redis`, `_spanner`, `_sqlite`, `_valkey`) isolate per-loop completion drainers (`spawn_rust_db_task_with_attr` / `_and_future` / `_and_cancel`), guard ordered replication and listener leases with RAII guards, and transfer Arrow tables via `vertebra.ShmCapsule`.
+- `drive_native_batch` accepts optional `raw_header` and `content_type` alongside the request. The finalizer retains them across suspension [^native-call].
+- `_DIRECT_SUBMIT_TYPES` includes `RawJsonResponse` and `RawMsgPackResponse`. These immutable buffers already carry the encoded payload and media type. Submit them directly to avoid double encoding [^raw-types][^raw-response].
+- `AsgiStreamChannel` bounds outstanding ASGI data. `WsgiMountCapture` collects WSGI output and `RsgiMountProtocol` handles RSGI response calls [^asgi-mount][^wsgi-mount][^rsgi-mount].
+- `TestResponseSink` captures native submissions. `wait_for(count, timeout)` detaches while waiting and raises `TimeoutError` on expiry [^sink-capture].
 <!-- truth: end -->
 
-[`vertebra-py`](../../../../../src/rs/vertebra-py/src/lib.rs)[^src-vertebra-py-src-lib-rs] builds `vertebra._vertebra` (`#[pymodule(gil_used = false)]`, [`_vertebra.pyi`](../../../../../src/py/vertebra/_vertebra.pyi)[^src-vertebra-pyi]) alongside 12 companion extensions ([`_bundler.pyi`](../../../../../src/py/vertebra/_bundler.pyi)[^src-bundler-pyi], [`_storage.pyi`](../../../../../src/py/vertebra/_storage.pyi)[^src-storage-pyi], [`_bigquery.pyi`](../../../../../src/py/vertebra/_bigquery.pyi)[^src-bigquery-pyi], `_duckdb.pyi`, `_mssql.pyi`, `_mysql.pyi`, `_oracle.pyi`, [`_postgres.pyi`](../../../../../src/py/vertebra/_postgres.pyi)[^src-postgres-pyi] from [`vertebra-postgres`](../../../../../src/rs/vertebra-postgres/src/lib.rs)[^src-vertebra-postgres-src-lib-rs], `_redis.pyi`, [`_spanner.pyi`](../../../../../src/py/vertebra/_spanner.pyi)[^src-spanner-pyi], `_sqlite.pyi`, and `_valkey.pyi`). [`Worker`](../../../../../src/py/vertebra/server/worker.py)[^src-server-worker-py] pulls `RequestBatch` snapshots across FFI, executes inline sync, adaptive WSGI (`drive_wsgi_batch`), and event-loop async/ASGI/RSGI batches (`drive_native_batch`, `drive_asgi_batch`, `drive_rsgi_batch`), and flushes responses to Rust.
+The native `Router` exposes the same route matcher used at ingress [^router-ffi].
 
-## Module surface (`lib.rs`, `transport.rs`)
+## Module surface (`lib.rs`, `transport/mod.rs`)
 
 - **Runtime flags & hot classes**: `__version__`, `FREE_THREADED`, `GIL_USED` (`False`), `Request`, `Headers`, `HeadersIterator`, `Response`, `RequestBatch`, and `RequestBatchIterator`. Non-subclassed `#[pyclass]` types declare `immutable_type` (`Py_TPFLAGS_IMMUTABLETYPE`) and gate `freelist = 128` behind `#[cfg_attr(not(Py_GIL_DISABLED), ...)]` to avoid free-threaded global mutex contention.
-- **Protocol & stream drivers**: `AsgiScope`, `AsgiProtocol` (`body_bytes()`, `send_raw_response`, progressive `submit_stream_frame`), `EmptyAwaitable`, `ValueAwaitable`, `drive_asgi_batch`, `drive_native_batch`, `RsgiScope`, `RsgiHttpProtocol`, `RsgiTransport`, `_RsgiReadyAwaitable`, `drive_rsgi_batch`, `WsgiEnviron`, `WsgiInput`, `WsgiFileWrapper`, `_WsgiStartResponse`, `run_wsgi_callable`, `drive_wsgi_batch`, `shutdown_wsgi_executor`, and `stream_file_chunks` (see [ASGI, RSGI & WSGI Runners](asgi-and-wsgi-runners.md)).
-- **Transport, `ShmResponseLock` & Dekker sleep FFI**: `init_transport(mode="inprocess", ...)` attaches `BatchBridge` or inherited `RingPair::from_env` FDs (`mode="shm"` is Unix-only and raises `RuntimeError` on Windows). `get_batch` and `try_get_batch` return zero-copy `RequestBatch` views checking `poll_batch_async` / `try_poll_batch` before `py.detach`. `get_request_notify_fd` (returns `-1` on Windows or multi-consumer Embedded), `clear_request_notification`, `prepare_request_sleep`, and `cancel_request_sleep` drive Dekker `SeqCst` wakeups. `submit_response_raw` and `submit_batch_raw` accept contiguous buffer-protocol objects inline for `<= 64 KiB` payloads; `ResponseSubmitter::submit_batch_flushed` moves owned `Vec<u8>` headers/bodies zero-copy into `Bytes` on Embedded mode and serializes multi-thread SHM response writes under `ShmResponseLock` (`lock_shm_response`, detaching the GIL on contention). `submit_stream_frame` and `max_stream_frame_payload` manage chunked `VRSF` delivery (alongside `submit_response`, `submit_results`, `submit_raw_response`).
+- **Protocol & stream drivers**: `AsgiScope`, `AsgiProtocol` (`body_bytes()`, `send_raw_response`, progressive `submit_stream_frame`), `EmptyAwaitable`, `ValueAwaitable`, `drive_asgi_batch`, `drive_native_batch`, `RsgiScope`, `RsgiHttpProtocol`, `RsgiTransport`, `_RsgiReadyAwaitable`, `drive_rsgi_batch`, `WsgiEnviron`, `WsgiInput`, `WsgiFileWrapper`, `_WsgiStartResponse`, `run_wsgi_callable`, `drive_wsgi_batch` and `shutdown_wsgi_executor` (see [ASGI, RSGI & WSGI Runners](asgi-and-wsgi-runners.md)).
+- `init_transport(mode)` selects the embedded `BatchBridge` (`"inprocess"`) or inherited SHM ring descriptors (`"shm"` on Unix). Use `submit_batch_raw` for unary replies and `submit_stream_frame` for ordered chunks [^wire-submit][^wire-streams].
 - **Async bridge, broker, GCP auth/identity, vectors & text**: [`async_bridge.rs`](../../../../../src/rs/vertebra-py/src/async_bridge.rs)[^src-vertebra-py-src-async-bridge-rs] exports `ReadyAwaitable`, `TaskAwaitable`, and `TaskPanicError`; [`broker.rs`](../../../../../src/rs/vertebra-py/src/broker.rs)[^src-vertebra-py-src-broker-rs] exports `LeaseBroker` (including `wake_seq`, `partition_count`, `record_timeout`, `wait_for_wake_async`), `BrokerAttachServer`, `BrokerAttachClient`, `BrokerEngineRegistry`, `StatementCache`, `SharedCache`, `stable_hash64`, and `pubsub_publish`; [`gcp_auth.rs`](../../../../../src/rs/vertebra-py/src/gcp_auth.rs)[^src-vertebra-py-src-gcp-auth-rs] & [`gcp_identity.rs`](../../../../../src/rs/vertebra-py/src/gcp_identity.rs)[^src-vertebra-py-src-gcp-identity-rs] export `SyncGcpTokenCache`, `AsyncGcpTokenCache`, `GcpTokenSnapshot`, `SyncGcpIdTokenCache`, `AsyncGcpIdTokenCache`, `GcpIdTokenSnapshot`, and `gcp_http2_post_{sync,async}`; [`db/mod.rs`](../../../../../src/rs/vertebra-py/src/db/mod.rs)[^src-py-arrow-cursor] & [`errors.rs`](../../../../../src/rs/vertebra-py/src/errors.rs)[^src-vertebra-py-src-errors-rs] export canonical `DatabaseError`/`GoogleCloudError` subclasses, dialers ([`db/dialers.rs`](../../../../../src/rs/vertebra-py/src/db/dialers.rs)), and `ArrowCursor` ([`db/cursor.rs`](../../../../../src/rs/vertebra-py/src/db/cursor.rs)); [`vector.rs`](../../../../../src/rs/vertebra-py/src/vector.rs)[^src-vertebra-py-src-vector-rs] & [`text.rs`](../../../../../src/rs/vertebra-py/src/text.rs)[^src-vertebra-py-src-text-rs] export `VectorView`/`VectorBatchView`/`VectorCache`/`StaticTextEmbedder`, `encode_gemini_embed_grpc_frame`, `encode_gemini_embed_contents_grpc_frame`, `encode_gemini_embed_grpc_response_frame`, `decode_gemini_embed_grpc_frame_to_batch`, and fail-loud `getrandom` UUID/NanoID primitives.
 
 ## Snapshot types & C-API zero-copy bridge (`request.rs`, `msgspec_bridge.rs`)
 
 - [`RequestBatch`](../../../../../src/rs/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs] and `Request` share `Arc<BatchSnapshot>` without copying payloads; `Request.__getbuffer__` pins `slf.as_ptr()` in `PyBuffer_FillInfo` so `memoryview(req)` and `req.body_view` stay valid past `del req`.
-- [`msgspec_bridge.rs`](../../../../../src/rs/vertebra-py/src/msgspec_bridge.rs)[^src-vertebra-py-src-msgspec-bridge-rs] provides `Request.decode_msgspec` / `WsgiInput.decode_msgspec` / `AsgiScope.decode_msgspec`, `Request.decode_pydantic_json` / `AsgiScope.decode_pydantic_json`, `Request.decode_grpc` / `decode_grpc_frames` / `AsgiScope.decode_grpc` / `decode_grpc_frames`, `hydrate_{one,rows}_vectorcall`, `instantiate_struct_vectorcall`, `orm_to_struct_vectorcall`, `call_vectorcall`, and `pack_grpc_lpm_frame`. [`_zero_copy.py`](../../../../../src/py/vertebra/utils/serializers/_zero_copy.py)[^src-utils-zero-copy-py] imports those native primitives directly from `vertebra._vertebra` with zero pure-Python fallbacks.
+- `Request.decode_with` and `WsgiInput.decode_with` pass a read-only view to the decoder. WSGI advances to EOF before calling Python. A retained slice keeps the original bytes alive, including for gRPC frame payloads. Vectorcall requires distinct string keywords and writable scratch space when using the offset flag.
+- `Request` exposes headers through its snapshot view. The native module handles typed decoding, vectorcall DTO hydration and gRPC framing [^cache-dto].
 - [`Headers`](../../../../../src/rs/vertebra-py/src/headers.rs)[^src-vertebra-py-src-headers-rs] and [`Response`](../../../../../src/rs/vertebra-py/src/response.rs)[^src-vertebra-py-src-response-rs] allocate via `PyBytes::new_with` and intern common header names via `pyo3::intern!`.
 
-## Startup compilation & batch execution (`worker.py`, `_handler_spec.py`, `_dispatch.py`, `_responses.py`, `_mounts.py`, `_loops.py`)
+## Startup compilation & batch execution (`worker/runner.py`, `_handler_spec.py`, `_dispatch.py`, `responses/coercion.py`, `_mounts.py`, `_loops.py`)
 
-- [`compile_handler_table`](../../../../../src/py/vertebra/server/_handler_spec.py)[^src-server-handler-spec-py] compiles routes into frozen `HandlerSpec` entries (pre-merging per-route `ExceptionDispatchContext`, with `sync_to_thread=False` default running inline and flushing via `submit_batch_raw`). [`_submit_coerced` / `_coerce_response`](../../../../../src/py/vertebra/server/_responses.py)[^src-server-responses-py] accept `_RAW_BUFFER_TYPES` copy-free; returning `(status, headers, AsyncIterable | Iterable)` streams non-empty chunks progressively over `submit_stream_frame` / `max_stream_frame_payload` with per-loop stream-task tracking.
+- [`compile_handler_table`](../../../../../src/py/vertebra/server/_handler_spec.py)[^src-server-handler-spec-py] compiles routes into frozen `HandlerSpec` entries (pre-merging per-route `ExceptionDispatchContext`, with `sync_to_thread=False` default running inline and flushing via `submit_batch_raw`). [`_submit_coerced` / `_coerce_response`](../../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py] accept `_RAW_BUFFER_TYPES` copy-free; returning `(status, headers, AsyncIterable | Iterable)` streams non-empty chunks progressively over `submit_stream_frame` / `max_stream_frame_payload` with per-loop stream-task tracking.
 - `Worker._process_batch` delegates pure-sync (`all_sync_native`) and mixed sync/async (`native_only`) batches to `Worker._process_native_batch` in a single pass (flushing sync completions via `submit_batch_raw` and stepping `async def` handlers in C via `drive_native_batch`, zero `asyncio.Task` allocations on `PYGEN_RETURN`), and routes mixed mount or threaded batches through [`partition_batch` / `dispatch_batch`](../../../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py].
-- [`_mounts.py`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] validates and lazily resolves `module:attr` / `module:factory()` mount targets at worker startup and hosts `_AsgiMountRunner`, `_instantiate_mount_runners`, and `_build_mount_adapters`; [`_fastpath_core.py`](../../../../../src/py/vertebra/server/_fastpath_core.py)[^src-server-fastpath-core-py] defines `CompiledRouteBase`, canonical `__vertebra_fastpath__` attachment helpers (`get_attached_fastpath` / `set_attached_fastpath`), `RouteDispatchProvider`, and `CompiledHandlerPlan`; [`attach_framework_fastpath`](../../../../../src/py/vertebra/server/_fastpath.py)[^src-server-fastpath-py] wraps mounted Litestar, FastAPI, Starlette, Flask, and Django apps resolved strictly in `O(1)` via `MOUNT_HANDLER_BASE | mount_idx`.
+- [`_mounts.py`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] validates and lazily resolves `module:attr` / `module:factory()` mount targets at worker startup and hosts `_AsgiMountRunner` and `_instantiate_mount_runners`; [`_fastpath_core.py`](../../../../../src/py/vertebra/server/_fastpath_core.py)[^src-server-fastpath-core-py] defines `CompiledRouteBase`, canonical `__vertebra_fastpath__` attachment helpers (`get_attached_fastpath` / `set_attached_fastpath`), `RouteDispatchProvider`, and `CompiledHandlerPlan`; [`attach_framework_fastpath`](../../../../../src/py/vertebra/server/_fastpath.py)[^src-server-fastpath-py] wraps mounted Litestar, FastAPI, Starlette, Flask, and Django apps resolved strictly in `O(1)` via `MOUNT_HANDLER_BASE | mount_idx`.
 - [`_loops.py`](../../../../../src/py/vertebra/server/_loops.py)[^src-server-loops-py] resolves `LoopBackend` (`uvloop`, `winloop`, `rloop`, `zuvloop`, `asyncio`) via `create_event_loop`; single-loop workers register `_on_notify_readable` on `loop.add_reader(notify_fd, ...)` and delegate draining to `_drain_batches` with Dekker guards.
 
 ## Database & storage extension boundaries
@@ -182,7 +223,7 @@ sources:
 Provenance sources: [^src-vertebra-py-src-transport-rs].
 
 [^src-vertebra-py-src-lib-rs]: `src/rs/vertebra-py/src/lib.rs` — Rust implementation module.
-[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport.rs` — Rust transport, `ShmResponseLock`, `submit_batch_flushed`, and stream FFI.
+[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport/mod.rs` — Rust transport, `ShmResponseLock`, `submit_batch_flushed`, and stream FFI.
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Zero-copy `RequestBatch` and `Request`.
 [^src-vertebra-py-src-headers-rs]: `src/rs/vertebra-py/src/headers.rs` — `Headers` native wrapper.
 [^src-vertebra-py-src-response-rs]: `src/rs/vertebra-py/src/response.rs` — `Response` native wrapper.
@@ -202,10 +243,10 @@ Provenance sources: [^src-vertebra-py-src-transport-rs].
 [^src-postgres-pyi]: `src/py/vertebra/_postgres.pyi` — PostgreSQL extension type stubs.
 [^src-vertebra-postgres-src-lib-rs]: `src/rs/vertebra-postgres/src/lib.rs` — PostgreSQL extension exports & `gil_used = false`.
 [^src-vertebra-postgres-src-replication-mod-rs]: `src/rs/vertebra-postgres/src/replication/mod.rs` — `AsyncPostgresReplication` cancel-safe delivery bridge.
-[^src-server-worker-py]: `src/py/vertebra/server/worker.py` — Worker batch loop & lifespan runner.
+[^src-server-worker-py]: `src/py/vertebra/server/worker/runner.py` — Worker batch loop & lifespan runner.
 [^src-server-dispatch-py]: `src/py/vertebra/server/_dispatch.py` — `BatchDispatchPlan`, `partition_batch`, and `dispatch_batch`.
 [^src-server-handler-spec-py]: `src/py/vertebra/server/_handler_spec.py` — `HandlerSpec` and `compile_handler_table` compilation.
-[^src-server-responses-py]: `src/py/vertebra/server/_responses.py` — Response coercion and progressive stream submission.
+[^src-server-responses-py]: `src/py/vertebra/server/responses/coercion.py` — Response coercion and progressive stream submission.
 [^src-server-mounts-py]: `src/py/vertebra/server/_mounts.py` — Lazy import-string mount resolution.
 [^src-server-loops-py]: `src/py/vertebra/server/_loops.py` — Unified event loop backend resolution.
 [^src-server-fastpath-py]: `src/py/vertebra/server/_fastpath.py` — Framework DirectRouteDispatcher attachment.
@@ -216,5 +257,16 @@ Provenance sources: [^src-vertebra-py-src-transport-rs].
 [^src-py-arrow-cursor]: `src/rs/vertebra-py/src/db/mod.rs` — `ArrowCursor` capsule adoption, dialers, and native DB exports.
 [^src-storage-native-completion]: `src/rs/vertebra-storage/src/lib.rs::spawn_rust_task` — Native storage completion & cancellation.
 [^src-storage-core-gcp]: `src/rs/vertebra-core/src/gcp_auth/cache.rs::GcpTokenCache` — Canonical GCP token authority.
-[^src-storage-python-facade]: `src/py/vertebra/storage/_store.py` — Storage facade & shared cache handles.
+[^src-storage-python-facade]: `src/py/vertebra/storage/_store/sync.py` — Storage facade & shared cache handles.
 [^src-storage-codec-bridge]: `src/py/vertebra/storage/_arrow.py::_CodecBridge` — Caller-loop I/O & worker codec ownership.
+[^wire-submit]: `src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
+[^wire-streams]: `src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame` — Stream delivery.
+[^router-ffi]: `src/rs/vertebra-py/src/router.rs::PyRouter` — Python binding to the native router.
+[^native-call]: `src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch` — Initial coroutine step.
+[^raw-types]: `src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES` — Directly submitted response classes.
+[^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
+[^asgi-mount]: `src/rs/vertebra-py/src/asgi/channel.rs::AsgiStreamChannel` — Bounded ASGI stream handoff.
+[^wsgi-mount]: `src/rs/vertebra-py/src/wsgi/runner/mount.rs::WsgiMountCapture` — WSGI capture and iterator cleanup.
+[^rsgi-mount]: `src/rs/vertebra-py/src/rsgi/mount.rs::RsgiMountProtocol` — RSGI mount response adapter.
+[^sink-capture]: `src/rs/vertebra-py/src/transport/capture.rs::TestResponseSink` — Native test sink.
+[^cache-dto]: `src/rs/vertebra-py/src/msgspec_bridge.rs::ColumnPermutationPlan` — Decoder lookup and DTO projection.

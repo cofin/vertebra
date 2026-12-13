@@ -1,7 +1,5 @@
 """Django MySQL DatabaseWrapper over vertebra.db.dbapi with CloudSQLDialer and LeaseBroker."""
 
-from __future__ import annotations
-
 import functools
 import re
 from functools import cached_property
@@ -247,7 +245,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         cfg = MySQLConfig(**cfg_kwargs)
         return {"config": cfg}
 
-    def get_new_connection(self, conn_params: Mapping[str, Any]) -> SyncDBAPIConnection:
+    def get_new_connection(self, conn_params: "Mapping[str, Any]") -> SyncDBAPIConnection:
         """Open a native SyncDBAPIConnection using MySQLConfig."""
         cfg = conn_params["config"]
         conn = SyncDBAPIConnection(cfg)

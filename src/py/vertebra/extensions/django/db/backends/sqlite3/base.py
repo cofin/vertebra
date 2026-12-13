@@ -1,7 +1,5 @@
 """Django SQLite3 DatabaseWrapper over vertebra.db.dbapi with WAL pragmas and LeaseBroker."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.db.adapters.sqlite import SQLiteConfig
@@ -45,7 +43,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, DjangoSQLiteDatabaseWrapper):
         )
         return {"config": cfg}
 
-    def get_new_connection(self, conn_params: Mapping[str, Any]) -> SyncDBAPIConnection:
+    def get_new_connection(self, conn_params: "Mapping[str, Any]") -> SyncDBAPIConnection:
         """Open a native SyncDBAPIConnection using SQLiteConfig with registered functions and pragmas."""
         cfg = conn_params["config"]
         conn = SyncDBAPIConnection(cfg)

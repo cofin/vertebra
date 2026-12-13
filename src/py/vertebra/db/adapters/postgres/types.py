@@ -1,7 +1,5 @@
 """Owned PostgreSQL value records, query results, pipeline outcomes, and replication models."""
 
-from __future__ import annotations
-
 import math
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -66,11 +64,11 @@ class PostgresColumn(msgspec.Struct, frozen=True, gc=False):
         _validate_int(self.attribute_number, "attribute_number", _I16_MIN, _I16_MAX)
 
 
-class PostgresQueryResult(msgspec.Struct, frozen=True, gc=False):
+class PostgresQueryResult(msgspec.Struct, frozen=True):
     """Owned PostgreSQL single-statement or simple-query result payload."""
 
     columns: tuple[PostgresColumn, ...]
-    rows: tuple[tuple[PostgresValue, ...], ...]
+    rows: "tuple[tuple[PostgresValue, ...], ...]"
     affected_rows: int
     command_tag: str
     transaction_status: Literal["I", "T", "E"]
@@ -146,10 +144,10 @@ class PgInterval(msgspec.Struct, frozen=True, gc=False):
         _validate_int(self.microseconds, "microseconds", _I64_MIN, _I64_MAX)
 
 
-class PgArray(msgspec.Struct, frozen=True, gc=False):
+class PgArray(msgspec.Struct, frozen=True):
     """Lossless PostgreSQL multidimensional array with explicit lower bounds and element OID."""
 
-    values: tuple[PostgresValue, ...]
+    values: "tuple[PostgresValue, ...]"
     dimensions: tuple[int, ...]
     lower_bounds: tuple[int, ...]
     element_oid: int
@@ -190,13 +188,13 @@ class PgArray(msgspec.Struct, frozen=True, gc=False):
             _reject_nested_parameter(item)
 
 
-class PgComposite(msgspec.Struct, frozen=True, gc=False):
+class PgComposite(msgspec.Struct, frozen=True):
     """Lossless PostgreSQL composite or record value with ordered field names and OIDs."""
 
     type_oid: int
     field_names: tuple[str, ...]
     field_oids: tuple[int, ...]
-    values: tuple[PostgresValue, ...]
+    values: "tuple[PostgresValue, ...]"
 
     def __post_init__(self) -> None:
         """Validate composite OID, field names, field OIDs, and value parity."""
@@ -317,7 +315,7 @@ class PgTemporal(msgspec.Struct, frozen=True, gc=False):
                 raise ValueError(msg)
 
 
-class PgJSON(msgspec.Struct, frozen=True, gc=False):
+class PgJSON(msgspec.Struct, frozen=True):
     """Explicit PostgreSQL JSON/JSONB wrapper distinguishing JSON null from SQL NULL."""
 
     value: PostgresJsonValue
@@ -419,10 +417,10 @@ class PgVector(msgspec.Struct, frozen=True, gc=False):
             msgspec.structs.force_setattr(self, "values", tuple(float(x) for x in self.values))
 
 
-class PgParameter(msgspec.Struct, frozen=True, gc=False):
+class PgParameter(msgspec.Struct, frozen=True):
     """Explicit outer query parameter binding value with target PostgreSQL type OID."""
 
-    value: PostgresValue
+    value: "PostgresValue"
     type_oid: int
 
     def __post_init__(self) -> None:
@@ -452,11 +450,11 @@ class PostgresErrorInfo(msgspec.Struct, frozen=True, gc=False):
         _validate_diagnostics(self.diagnostics)
 
 
-class PostgresPipelineOperation(msgspec.Struct, frozen=True, gc=False):
+class PostgresPipelineOperation(msgspec.Struct, frozen=True):
     """Single extended-query operation inside a single-Sync PostgreSQL pipeline batch."""
 
     sql: str
-    parameters: tuple[PostgresValue | PgParameter, ...] = ()
+    parameters: "tuple[PostgresValue | PgParameter, ...]" = ()
     parameter_oids: tuple[int, ...] | None = None
     kind: Literal["execute", "select"] = "execute"
 
@@ -484,7 +482,7 @@ class PostgresPipelineOperation(msgspec.Struct, frozen=True, gc=False):
                     raise ValueError(msg)
 
 
-class PostgresPipelineOutcome(msgspec.Struct, frozen=True, gc=False):
+class PostgresPipelineOutcome(msgspec.Struct, frozen=True):
     """Ordered per-operation outcome from a single-Sync PostgreSQL pipeline batch."""
 
     index: int

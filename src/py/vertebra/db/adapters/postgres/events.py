@@ -1,7 +1,5 @@
 """Adapter-owned PostgreSQL live notification and event driver protocols."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import logging
@@ -28,7 +26,7 @@ class AsyncPostgresNotificationDriver(Protocol):
     """Structural protocol for PostgreSQL drivers supporting notification publish and listen."""
 
     @property
-    def config(self) -> PostgreSQLConfig:
+    def config(self) -> "PostgreSQLConfig":
         """Return the active PostgreSQL driver configuration."""
         ...
 
@@ -38,7 +36,7 @@ class AsyncPostgresNotificationDriver(Protocol):
         *,
         queue_capacity: int = 1024,
         reconnect: bool = False,
-    ) -> AsyncPostgresListener:
+    ) -> "AsyncPostgresListener":
         """Open a dedicated non-pooled direct/session PostgreSQL notification listener."""
         ...
 
@@ -52,7 +50,7 @@ class SyncPostgresNotificationDriver(Protocol):
     """Structural protocol for synchronous PostgreSQL drivers supporting notification publish and listen."""
 
     @property
-    def config(self) -> PostgreSQLConfig:
+    def config(self) -> "PostgreSQLConfig":
         """Return the active PostgreSQL driver configuration."""
         ...
 
@@ -62,7 +60,7 @@ class SyncPostgresNotificationDriver(Protocol):
         *,
         queue_capacity: int = 1024,
         reconnect: bool = False,
-    ) -> SyncPostgresListener:
+    ) -> "SyncPostgresListener":
         """Open a dedicated non-pooled direct/session PostgreSQL notification listener synchronously."""
         ...
 
@@ -76,7 +74,7 @@ class PostgresReplicationDriver(Protocol):
     """Structural protocol for PostgreSQL drivers supporting logical replication CDC streams."""
 
     @property
-    def config(self) -> PostgreSQLConfig:
+    def config(self) -> "PostgreSQLConfig":
         """Return the active PostgreSQL driver configuration."""
         ...
 
@@ -84,17 +82,17 @@ class PostgresReplicationDriver(Protocol):
         self,
         slot: str,
         publication: str,
-    ) -> PostgresReplicationIdentity:
+    ) -> "PostgresReplicationIdentity":
         """Fetch server system identity and replication slot/publication metadata."""
         ...
 
     async def _open_replication_stream(
         self,
-        config: PostgresChangeConfig,
+        config: "PostgresChangeConfig",
         *,
         start_lsn: int | None = None,
         reconnect: bool = False,
-    ) -> AsyncPostgresReplication:
+    ) -> "AsyncPostgresReplication":
         """Open a dedicated non-pooled logical replication stream."""
         ...
 

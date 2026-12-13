@@ -1,7 +1,5 @@
 """Unit and loopback tests for SyncPostgresPortal and AsyncPostgresPortal (`ch17:t03`)."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import gc

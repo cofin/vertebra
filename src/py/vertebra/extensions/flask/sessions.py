@@ -1,7 +1,5 @@
 """Server-side cache-backed SessionInterface for Flask applications."""
 
-from __future__ import annotations
-
 import hashlib
 import hmac
 import secrets
@@ -120,12 +118,12 @@ class _CacheSessionInterfaceMixin:
         def get_cookie_httponly(self, app: Any) -> bool: ...
         def get_cookie_secure(self, app: Any) -> bool: ...
         def get_cookie_samesite(self, app: Any) -> str | None: ...
-        def get_expiration_time(self, app: Any, session: Any) -> datetime | None: ...
+        def get_expiration_time(self, app: Any, session: Any) -> "datetime | None": ...
         def should_set_cookie(self, app: Any, session: Any) -> bool: ...
 
     def __init__(
         self,
-        store: SyncCacheStore | CacheBackend | None = None,
+        store: "SyncCacheStore | CacheBackend | None" = None,
         *,
         key_prefix: str = "vtb:session:",
         default_ttl: int = _DEFAULT_SESSION_TTL,
@@ -148,7 +146,7 @@ class _CacheSessionInterfaceMixin:
         """Underlying cache store."""
         return self._store
 
-    def open_session(self, app: Any, request: Any) -> CacheSession:
+    def open_session(self, app: Any, request: Any) -> "CacheSession":
         """Load an existing session from the backing cache or create a fresh one."""
         session_cls = cast("type[CacheSession]", __getattr__("CacheSession"))
         cookie_name = self.get_cookie_name(app)

@@ -1,7 +1,5 @@
 """Starlette route extraction and typed path parameter conversion for Rust matchit 0.9."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions._web.offload import mount_has_wrapped_middleware
@@ -33,7 +31,7 @@ __all__ = (
 )
 
 
-class ExtractedRoute(BaseExtractedRoute, frozen=True, gc=False, kw_only=True):
+class ExtractedRoute(BaseExtractedRoute, frozen=True, kw_only=True):
     """Pre-compiled Starlette route descriptor indexed by stable uint64 handler_id."""
 
     route: Any = None

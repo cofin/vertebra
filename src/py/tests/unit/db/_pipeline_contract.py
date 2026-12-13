@@ -1,7 +1,5 @@
 """Shared pipeline exit contract scenarios for synchronous and asynchronous database drivers."""
 
-from __future__ import annotations
-
 from typing import Any, Literal, assert_never
 
 import msgspec

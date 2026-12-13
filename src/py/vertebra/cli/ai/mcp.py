@@ -1,7 +1,5 @@
 """CLI commands for inspecting, validating, invoking, and installing MCP servers (vtb ai mcp)."""
 
-from __future__ import annotations
-
 import inspect
 import os
 import shlex
@@ -490,7 +488,7 @@ def _coerce_install_host(raw: str) -> _InstallHost:
     raise click.UsageError(msg)
 
 
-def _resolve_mcp_target(target: Any, app_label: str) -> tuple[MCPCore | MCPServer, MCPBindingsConfig | None]:
+def _resolve_mcp_target(target: Any, app_label: str) -> "tuple[MCPCore | MCPServer, MCPBindingsConfig | None]":
     if isinstance(target, MCPServer):
         return target, target.bindings
     if isinstance(target, MCPCore):
@@ -507,7 +505,7 @@ def _resolve_mcp_target(target: Any, app_label: str) -> tuple[MCPCore | MCPServe
     raise click.ClickException(msg)
 
 
-def _discover_mcp_bindings(app: Any, core: MCPCore) -> MCPBindingsConfig | None:
+def _discover_mcp_bindings(app: Any, core: MCPCore) -> "MCPBindingsConfig | None":
     plugins_attr = getattr(app, "plugins", None)
     raw_plugins = getattr(plugins_attr, "plugins", plugins_attr) if plugins_attr is not None else ()
     if isinstance(raw_plugins, (list, tuple, set, frozenset)):
@@ -676,9 +674,10 @@ def _render_inspection_payload(payload: Mapping[str, Any]) -> None:
 
 def _default_host_config_path(host: _InstallHost) -> Path:
     if host == "claude":
-        if sys.platform == "darwin":
+        platform = sys.platform
+        if platform == "darwin":
             return Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
-        if sys.platform == "win32":
+        if platform == "win32":
             appdata = os.environ.get("APPDATA") or str(Path.home())
             return Path(appdata) / "Claude" / "claude_desktop_config.json"
         return Path.home() / ".config" / "Claude" / "claude_desktop_config.json"

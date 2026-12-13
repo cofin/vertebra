@@ -1,7 +1,5 @@
 """CLI commands for exporting Vertebra apps to external AI build targets (vtb ai export)."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import click

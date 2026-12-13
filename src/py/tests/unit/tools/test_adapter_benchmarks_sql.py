@@ -1,7 +1,5 @@
 """Offline unit tests for standalone SQL, SQLAlchemy `+vtb`, and SQLSpec benchmark comparators."""
 
-from __future__ import annotations
-
 import asyncio
 import types
 from pathlib import Path
@@ -454,6 +452,20 @@ def test_comparator_check_allows_slower_duckdb_case() -> None:
     assert outcomes[0].reason == COMPARATOR_ALLOW_LIST["vertebra-duckdb-sync"]
 
 
+def test_comparator_check_fails_slower_sqlspec_duckdb_case() -> None:
+    """The SQLSpec adapter must meet the upstream DuckDB session median."""
+    report = _report(
+        "sqlspec:duckdb",
+        [
+            ("point_select_1", "vertebra-sqlspec-duckdb-sync", 0.25),
+            ("point_select_1", "sqlspec-duckdb-sync", 0.20),
+        ],
+    )
+    (outcome,) = check_report_against_comparators(report)
+    assert outcome.status == "fail"
+    assert outcome.median_ratio == 1.25
+
+
 @pytest.mark.parametrize(
     ("vertebra_driver", "comparator_driver"),
     [
@@ -721,7 +733,7 @@ def _install_oracle_recording_drivers(
         def __init__(self, config: OracleConfig) -> None:
             sync_configs.append(config)
 
-        def __enter__(self) -> _RecordingSyncOracleDriver:
+        def __enter__(self) -> "_RecordingSyncOracleDriver":
             return self
 
         def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
@@ -734,7 +746,7 @@ def _install_oracle_recording_drivers(
         def __init__(self, config: OracleConfig) -> None:
             async_configs.append(config)
 
-        async def __aenter__(self) -> _RecordingAsyncOracleDriver:
+        async def __aenter__(self) -> "_RecordingAsyncOracleDriver":
             return self
 
         async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:

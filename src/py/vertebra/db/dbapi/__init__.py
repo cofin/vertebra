@@ -1,7 +1,5 @@
 """Standalone PEP 249 DB-API 2.0 interfaces backed by Vertebra drivers."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

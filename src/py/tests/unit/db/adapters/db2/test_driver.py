@@ -1,7 +1,5 @@
 """Mode-parametrized unit tests for ``SyncDB2Driver``, ``AsyncDB2Driver``, and Db2 pools."""
 
-from __future__ import annotations
-
 import asyncio
 import importlib
 import sys
@@ -65,7 +63,7 @@ class _FakeSyncLobReader:
             if self._on_close is not None:
                 self._on_close()
 
-    def __iter__(self) -> _FakeSyncLobReader:
+    def __iter__(self) -> "_FakeSyncLobReader":
         return self
 
     def __next__(self) -> bytes:
@@ -75,7 +73,7 @@ class _FakeSyncLobReader:
             raise StopIteration
         return chunk
 
-    def __enter__(self) -> _FakeSyncLobReader:
+    def __enter__(self) -> "_FakeSyncLobReader":
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Literal[False]:
@@ -118,7 +116,7 @@ class _FakeAsyncLobReader:
             if self._on_close is not None:
                 self._on_close()
 
-    def __aiter__(self) -> _FakeAsyncLobReader:
+    def __aiter__(self) -> "_FakeAsyncLobReader":
         return self
 
     async def __anext__(self) -> bytes:
@@ -128,7 +126,7 @@ class _FakeAsyncLobReader:
             raise StopAsyncIteration
         return chunk
 
-    async def __aenter__(self) -> _FakeAsyncLobReader:
+    async def __aenter__(self) -> "_FakeAsyncLobReader":
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Literal[False]:
@@ -159,7 +157,7 @@ class _FakeSyncArrowStream:
             if self._on_close is not None:
                 self._on_close()
 
-    def __iter__(self) -> _FakeSyncArrowStream:
+    def __iter__(self) -> "_FakeSyncArrowStream":
         return self
 
     def __next__(self) -> ArrowCursor:
@@ -194,7 +192,7 @@ class _FakeAsyncArrowStream:
             if self._on_close is not None:
                 self._on_close()
 
-    def __aiter__(self) -> _FakeAsyncArrowStream:
+    def __aiter__(self) -> "_FakeAsyncArrowStream":
         return self
 
     async def __anext__(self) -> ArrowCursor:
@@ -224,7 +222,7 @@ class _FakeNativeClient:
         self,
         *,
         async_mode: bool = False,
-        pool: _FakeNativePool | None = None,
+        pool: "_FakeNativePool | None" = None,
         fail_connect: bool = False,
         cancel_supported: bool = True,
         rollback_hook: Callable[[], Any] | None = None,

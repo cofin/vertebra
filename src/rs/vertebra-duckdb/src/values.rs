@@ -9,6 +9,7 @@ use pyo3::types::{
 use vertebra_db::arrow_ffi::try_extract_arrow_ffi;
 use vertebra_db::py_async::construct_py_arrow_cursor;
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
+use vertebra_db::py_cursor::encode_json_param;
 
 use crate::errors::DuckDBClientError;
 use crate::inner::{ArrowResultPayload, BoundParams, BulkLoadSource, ShmArrowPayload};
@@ -66,21 +67,8 @@ fn py_to_duck_value(obj: &Bound<'_, PyAny>) -> Result<DuckValue, DuckDBClientErr
         || obj.is_instance_of::<PyList>()
         || obj.is_instance_of::<PyTuple>()
     {
-        let py = obj.py();
-        let serialized = if let Ok(serializers_mod) = py.import("vertebra.utils.serializers") {
-            serializers_mod
-                .call_method1("encode_json", (obj,))
-                .and_then(|v| v.extract::<String>())
-                .map_err(|e: PyErr| DuckDBClientError::Data(e.to_string()))?
-        } else {
-            let json_mod = py
-                .import("json")
-                .map_err(|e| DuckDBClientError::Data(e.to_string()))?;
-            json_mod
-                .call_method1("dumps", (obj,))
-                .and_then(|v| v.extract::<String>())
-                .map_err(|e: PyErr| DuckDBClientError::Data(e.to_string()))?
-        };
+        let serialized =
+            encode_json_param(obj).map_err(|e| DuckDBClientError::Data(e.to_string()))?;
         return Ok(DuckValue::Text(serialized));
     }
     if obj
@@ -518,6 +506,20 @@ pub(crate) fn shm_payloads_to_py_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_bind_encoder_survives_invalid_input() {
+        Python::attach(|py| {
+            let bad = py.eval(c"[object()]", None, None).unwrap();
+            let error = encode_json_param(&bad).unwrap_err();
+            assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+            let valid = py.eval(c"[123]", None, None).unwrap();
+            assert_eq!(
+                py_to_duck_value(&valid).unwrap(),
+                DuckValue::Text("[123]".into())
+            );
+        });
+    }
 
     #[test]
     fn test_extract_bound_params_exact_containers() {

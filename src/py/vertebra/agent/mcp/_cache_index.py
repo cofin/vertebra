@@ -1,7 +1,5 @@
 """Append-only member index over the atomic calls of an asynchronous cache store."""
 
-from __future__ import annotations
-
 import time
 from typing import TYPE_CHECKING
 
@@ -43,12 +41,12 @@ class CacheSlotIndex:
 
     def __init__(
         self,
-        store: AsyncCacheStore,
+        store: "AsyncCacheStore",
         name: str,
         *,
         horizon_s: float,
         buckets: int = 16,
-        clock: Callable[[], float] = time.time,
+        clock: "Callable[[], float]" = time.time,
     ) -> None:
         """Bind the index to ``store`` under ``name``.
 
@@ -154,7 +152,7 @@ class CacheSlotIndex:
         return int(self._clock() // self._width)
 
 
-async def claim_revision(store: AsyncCacheStore, key: str, revision: int, *, ttl: float) -> bool:
+async def claim_revision(store: "AsyncCacheStore", key: str, revision: int, *, ttl: float) -> bool:
     """Lease the right to write ``revision`` of the record at ``key``.
 
     The claim is one atomic ``add`` of a key that lives ``min(ttl, CLAIM_LEASE_S)`` seconds,

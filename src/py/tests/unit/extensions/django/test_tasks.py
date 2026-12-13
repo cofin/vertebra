@@ -1,7 +1,5 @@
 """Unit tests for the Django Vertebra TaskBackend and vertebra_worker command."""
 
-from __future__ import annotations
-
 import asyncio
 from types import SimpleNamespace
 from typing import Any, cast

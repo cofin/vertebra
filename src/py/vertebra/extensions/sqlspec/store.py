@@ -1,7 +1,5 @@
 """Standalone SQLSpec-backed key-value store with dialect-aware DDL and TTL expiration."""
 
-from __future__ import annotations
-
 import functools
 import inspect
 from collections.abc import Mapping

@@ -1,7 +1,5 @@
 """DuckDB synchronous and asynchronous SQLSpec driver adapters over `vertebra._duckdb`."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -34,7 +32,7 @@ class _DuckDBDriverMixin:
     __slots__ = ()
 
     if TYPE_CHECKING:
-        native_driver: Any
+        connection: Any
 
     def prepare_copy_to_query(
         self,
@@ -87,7 +85,7 @@ class _DuckDBDriverMixin:
 
     def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
         """Return the client-bound callables the native driver holds, or `None` to register no executor."""
-        native = self.native_driver
+        native = self.connection
         if getattr(native, "_dynamic_secrets", ()):
             return BaseSyncDriver._single_call_pair(native, "execute_with_description", "execute_dml")
         return BaseSyncDriver._single_call_pair(native, "_fetch_rows", "_run_dml")
@@ -105,7 +103,7 @@ class DuckDBSyncDriver(_DuckDBDriverMixin, BaseSyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: DuckDBDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "DuckDBDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,
@@ -149,7 +147,7 @@ class DuckDBAsyncDriver(_DuckDBDriverMixin, BaseAsyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: DuckDBDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "DuckDBDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,

@@ -32,11 +32,12 @@ from vertebra import (
     Vertebra,
 )
 from vertebra._vertebra import HttpResponse, Request, Response
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.framework import MsgspecDIPlugin, NoRouteMatchFoundException, RouteNameCollisionError
-from vertebra.framework._app import HandlerInfo, State, _make_handler_id
 from vertebra.framework._router import Controller, Route, Router, get, handler_id, post, route, websocket
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import HandlerInfo, State, _make_handler_id
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader
 from vertebra.framework.di import (
     NamedDependency,
@@ -1372,8 +1373,9 @@ def _guarded_route_status(app: Vertebra) -> int:
     """Dispatch GET /guarded through the compiled handler table and return the response status."""
     compiled = compile_handler_table(app._handlers)
     request = Request.from_parts("GET", "/guarded", b"", handler_id=_make_handler_id("GET", "/guarded"), request_id=1)
-    submitted: list[Response] = []
-    dispatch_batch(partition_batch([request], compiled, []), [], submit=submitted.append)
+    with NativeSink() as sink:
+        dispatch_batch(partition_batch([request], compiled, []), [])
+        submitted = sink.responses
     assert len(submitted) == 1
     return int(submitted[0].status)
 

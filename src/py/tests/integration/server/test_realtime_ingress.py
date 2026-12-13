@@ -34,7 +34,7 @@ _REALTIME_APP = textwrap.dedent(
     from collections.abc import Mapping
     from pathlib import Path
 
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
     from vertebra.framework.live import LiveState, LiveStateRoom
     from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
     from vertebra.framework.security import Principal, SecurityContext

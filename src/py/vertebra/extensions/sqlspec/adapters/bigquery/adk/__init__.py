@@ -1,7 +1,5 @@
 """BigQuery ADK session, memory (VECTOR_SEARCH/SEARCH), and ObjectRef->ArtifactReference stores."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from sqlspec.config import ADKConfig

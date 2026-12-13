@@ -1,7 +1,5 @@
 """Oracle connection configuration, TNS connect descriptors, Cloud Wallets, and 26ai feature flags."""
 
-from __future__ import annotations
-
 import io
 import zipfile
 from collections.abc import Callable, Mapping
@@ -113,7 +111,7 @@ def resolve_tns_alias(contents: str, alias: str) -> OracleConnectDescriptor | No
     return OracleConnectDescriptor.resolve_tns_alias(contents, alias)
 
 
-class OracleWallet(FrozenBaseStruct, frozen=True, gc=False):
+class OracleWallet(FrozenBaseStruct, frozen=True):
     """In-memory representation of an Oracle Autonomous Database Cloud Wallet."""
 
     tnsnames_ora: str = ""
@@ -605,9 +603,9 @@ class OracleConfig(BaseDatabaseConfig, frozen=True):
     @classmethod
     def resolve_pool_kwargs(
         cls,
-        config: OracleConfig | None,
+        config: "OracleConfig | None",
         overrides: Mapping[str, Any],
-    ) -> tuple[OracleConfig, dict[str, Any]]:
+    ) -> "tuple[OracleConfig, dict[str, Any]]":
         """Resolve `OracleConfig` and native `_oracle` pool constructor keyword arguments."""
         config_fields = set(cls.__struct_fields__)
         cfg_overrides: dict[str, Any] = {k: v for k, v in overrides.items() if k in config_fields}

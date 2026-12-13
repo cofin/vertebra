@@ -1,7 +1,5 @@
 """MySQL and MariaDB SQLSpec core statement compilation, coercion, and error helpers."""
 
-from __future__ import annotations
-
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -13,7 +11,6 @@ from sqlspec.core import (
     ParameterStyle,
     StatementConfig,
     TypedParameter,
-    build_statement_config_from_profile,
 )
 from sqlspec.data_dictionary.dialects.mysql.config import parse_mysql_engine_version
 from sqlspec.exceptions import (
@@ -34,11 +31,12 @@ from sqlspec.exceptions import (
     TransactionError,
     UniqueViolationError,
 )
-from sqlspec.utils.serializers import from_json, to_json
 from sqlspec.utils.type_converters import build_decimal_converter
 
 from vertebra.db.adapters.mysql.config import MySQLConfig
+from vertebra.extensions.sqlspec._statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
     "MYSQL_SUPPORTS_VECTOR_ERR_HINT",
@@ -93,7 +91,11 @@ def driver_profile() -> DriverParameterProfile:
         json_serializer_strategy="helper",
         custom_type_coercions=coercions,
         default_dialect="mysql",
-        extras={"json_serializer": to_json, "json_deserializer": from_json, "decimal_converter": decimal_converter},
+        extras={
+            "json_serializer": encode_json,
+            "json_deserializer": decode_json,
+            "decimal_converter": decimal_converter,
+        },
     )
 
 
@@ -102,14 +104,12 @@ def build_statement_config(
     json_serializer: Callable[[Any], str] | None = None,
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
-    """Build a MySQL `StatementConfig` targeting `ParameterStyle.QMARK` `?` placeholders."""
-    serializer = json_serializer or to_json
-    deserializer = json_deserializer or from_json
-    return build_statement_config_from_profile(
-        driver_profile(),
-        statement_overrides={"dialect": "mysql"},
-        json_serializer=serializer,
-        json_deserializer=deserializer,
+    """Build a ``mysql`` statement configuration with optional JSON codecs."""
+    return build_cached_statement_config(
+        "mysql",
+        driver_profile,
+        json_serializer=json_serializer,
+        json_deserializer=json_deserializer,
     )
 
 
@@ -200,14 +200,14 @@ def mysql_supports_native_vector(raw_version: str | None) -> bool:
     return parsed.version.major >= 9
 
 
-def mysql_json_for_storage(value: Any, *, serializer: Any = to_json) -> str:
+def mysql_json_for_storage(value: Any, *, serializer: Any = encode_json) -> str:
     """Serialize a Python mapping or JSON string cleanly for MySQL `JSON` columns."""
     if isinstance(value, str):
         return value
     return str(serializer(value))
 
 
-def mysql_json_dict(value: Any, *, deserializer: Any = from_json) -> dict[str, Any]:
+def mysql_json_dict(value: Any, *, deserializer: Any = decode_json) -> dict[str, Any]:
     """Decode a MySQL `JSON` column payload into a dictionary."""
     if value is None:
         return {}
@@ -273,7 +273,7 @@ def format_mysql_vector_literal(embedding: Sequence[float] | None) -> str | None
     """Format a numeric embedding vector into a MySQL `STRING_TO_VECTOR(?)` JSON array literal."""
     if embedding is None:
         return None
-    return to_json([float(x) for x in embedding])
+    return encode_json([float(x) for x in embedding])
 
 
 def parse_mysql_vector(value: Any) -> list[float] | None:
@@ -288,7 +288,7 @@ def parse_mysql_vector(value: Any) -> list[float] | None:
         if not text:
             return None
         if text.startswith("["):
-            decoded = from_json(text)
+            decoded = decode_json(text)
             if isinstance(decoded, list):
                 return [float(x) for x in decoded]
         return None

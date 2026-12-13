@@ -1,7 +1,5 @@
 """Newline-delimited JSON (NDJSON) stdio IPC transport for SSR worker subprocesses."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import logging
@@ -98,10 +96,10 @@ class StdioIPCTransport:
 
     def __init__(
         self,
-        command: Sequence[str],
+        command: "Sequence[str]",
         *,
-        cwd: str | Path | None = None,
-        env: Mapping[str, str] | None = None,
+        cwd: "str | Path | None" = None,
+        env: "Mapping[str, str] | None" = None,
         default_timeout: float = 5.0,
         max_restarts: int = 3,
         stderr_buffer_size: int = 100,

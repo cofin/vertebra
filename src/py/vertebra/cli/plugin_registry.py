@@ -1,7 +1,5 @@
 """Pluggable CLI extension registry, VertebraEnv discovery, and CLIPluginProtocol support."""
 
-from __future__ import annotations
-
 import contextlib
 import functools
 import importlib.metadata
@@ -17,8 +15,8 @@ import click
 import msgspec
 
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
-from vertebra.framework._app import Vertebra
 from vertebra.framework._plugins import CLIPlugin, CLIPluginProtocol
+from vertebra.framework.app import Vertebra
 from vertebra.server._fastpath_core import _is_loaded_instance
 from vertebra.server._realtime import collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.utils.module_loader import import_optional, resolve_app
@@ -64,7 +62,7 @@ _AUTODISCOVER_ATTRS: tuple[str, ...] = (
 )
 
 
-class VertebraEnv(msgspec.Struct, frozen=True, gc=False):
+class VertebraEnv(msgspec.Struct, frozen=True):
     """Resolved application environment injected into CLI commands and plugins."""
 
     app_path: str
@@ -105,7 +103,7 @@ class VertebraEnv(msgspec.Struct, frozen=True, gc=False):
         app_dir: Path | None = None,
         *,
         native: bool = True,
-    ) -> VertebraEnv:
+    ) -> "VertebraEnv":
         """Load the target application and assemble a ``VertebraEnv``."""
         cwd = (app_dir or Path.cwd()).resolve()
         cwd_str = str(cwd)
@@ -148,7 +146,7 @@ class VertebraGroup(click.Group):
     def __init__(
         self,
         name: str | None = None,
-        commands: dict[str, click.Command] | Sequence[click.Command] | None = None,
+        commands: "dict[str, click.Command] | Sequence[click.Command] | None" = None,
         **attrs: Any,
     ) -> None:
         """Initialize the VertebraGroup and wrap any initial commands for argument injection."""
@@ -182,7 +180,7 @@ class VertebraExtensionGroup(VertebraGroup):
     def __init__(
         self,
         name: str | None = None,
-        commands: dict[str, click.Command] | Sequence[click.Command] | None = None,
+        commands: "dict[str, click.Command] | Sequence[click.Command] | None" = None,
         **attrs: Any,
     ) -> None:
         """Initialize the root extension group."""
@@ -385,8 +383,8 @@ def enter_app_server_lifespan(
     *,
     app_path: str | None = None,
     native: bool = True,
-    on_app_resolved: Callable[[Any], None] | None = None,
-) -> Generator[str | None]:
+    on_app_resolved: "Callable[[Any], None] | None" = None,
+) -> "Generator[str | None]":
     """Enter registered ``server_lifespan`` context managers and yield ``VERTEBRA_OFFLOAD_CONFIG`` JSON.
 
     ``on_app_resolved`` receives the resolved application once its framework lifespans are entered,
@@ -503,10 +501,10 @@ def resolve_cli_app_path(
 
 
 def _inject_cli_args(
-    func: Callable[..., Any],
+    func: "Callable[..., Any]",
     *,
-    command_params: Sequence[click.Parameter] | None = None,
-) -> Callable[..., Any]:
+    command_params: "Sequence[click.Parameter] | None" = None,
+) -> "Callable[..., Any]":
     if getattr(func, "__vertebra_cli_wrapped__", False):
         return func
 

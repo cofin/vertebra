@@ -1,7 +1,5 @@
 """Unit tests for native Google Cloud Spanner sync and async cursors."""
 
-from __future__ import annotations
-
 import asyncio
 import threading
 from collections.abc import AsyncIterator

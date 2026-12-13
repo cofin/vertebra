@@ -1,7 +1,5 @@
 """Server targets and runtime topologies for Vertebra HTTP benchmarks."""
 
-from __future__ import annotations
-
 import asyncio
 import glob
 import os
@@ -40,6 +38,7 @@ class Target:
         "pool_size",
         "port",
         "protocol",
+        "scheme",
         "topology",
         "transport",
         "workers",
@@ -61,6 +60,7 @@ class Target:
         broker_mode: str = "none",
         pool_size: int | None = None,
         workers: int = 1,
+        scheme: str = "http",
     ) -> None:
         self.name = name
         self._cmd_data = cmd
@@ -71,6 +71,7 @@ class Target:
         self.description = description
         self.category = category
         self.protocol = protocol
+        self.scheme = scheme
         self.transport = transport
         self.adapter = adapter
         self.broker_mode = broker_mode
@@ -289,6 +290,7 @@ def _vtb(
     env: dict[str, str] | Callable[[], dict[str, str]] | None = None,
     category: str = "vertebra",
     protocol: str = "http1",
+    scheme: str = "http",
     transport: str = "native",
     adapter: str = "none",
     broker_mode: str = "none",
@@ -307,6 +309,7 @@ def _vtb(
         description=description,
         category=category,
         protocol=protocol,
+        scheme=scheme,
         transport=transport,
         adapter=adapter,
         broker_mode=broker_mode,
@@ -577,6 +580,22 @@ ALL_TARGETS: dict[str, Target] = dict(
                 description="Vertebra FT, native handlers, 4 threads",
                 category="freethreaded",
             ),
+        ),
+        _vtb(
+            "vtb-h2c",
+            f"{_VTB_APP}:native_app",
+            8023,
+            "Vertebra native HTTP/2 over cleartext",
+            protocol="http2",
+            env={"VERTEBRA_H2C": "1"},
+        ),
+        _vtb(
+            "vtb-h2-tls",
+            f"{_VTB_APP}:native_app",
+            8024,
+            "Vertebra native HTTP/2 over TLS",
+            protocol="http2",
+            scheme="https",
         ),
         (
             "granian-asgi",

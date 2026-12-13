@@ -1,9 +1,8 @@
 """Unit tests for database driver capability protocols and record structs."""
 
-from __future__ import annotations
-
 import gc
 import time
+import weakref
 from collections.abc import Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Self
@@ -15,7 +14,40 @@ from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.db import (
     ChangeEvent,
 )
+from vertebra.db.adapters.bigquery.config import BigQueryConfig, BigQueryDryRunResult
+from vertebra.db.adapters.databricks.config import DatabricksConfig
+from vertebra.db.adapters.db2.config import DB2Config
+from vertebra.db.adapters.duckdb.config import DuckDBConfig
+from vertebra.db.adapters.mongodb.config import MongoDBConfig
+from vertebra.db.adapters.mssql.config import MSSQLConfig
+from vertebra.db.adapters.mysql.config import MySQLConfig
+from vertebra.db.adapters.oracle.config import OracleConfig, OracleWallet
+from vertebra.db.adapters.postgres.config import PostgreSQLConfig
+from vertebra.db.adapters.postgres.types import (
+    PgArray,
+    PgBitString,
+    PgComposite,
+    PgInterval,
+    PgJSON,
+    PgParameter,
+    PgTemporal,
+    PgUnchangedToast,
+    PgVector,
+    PostgresColumn,
+    PostgresErrorInfo,
+    PostgresPipelineOperation,
+    PostgresPipelineOutcome,
+    PostgresQueryResult,
+    PostgresReplicationIdentity,
+)
+from vertebra.db.adapters.redis.config import RedisConfig
+from vertebra.db.adapters.spanner.change_stream import SpannerChangeStreamRecord
+from vertebra.db.adapters.spanner.config import SpannerConfig
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
+from vertebra.db.adapters.sybase.config import SybaseConfig
+from vertebra.db.adapters.valkey.config import ValkeyConfig
+from vertebra.db.driver._common import BaseDatabaseConfig
+from vertebra.db.driver._resp import BaseRESPConfig
 from vertebra.db.driver.capabilities import (
     AsyncChangeSource,
     AsyncNotificationSource,
@@ -25,6 +57,7 @@ from vertebra.db.driver.capabilities import (
     EmbeddingPushdown,
     NotificationEvent,
     QueueEntry,
+    QueueExtraColumn,
     QueueReservation,
     SyncChangeSource,
     SyncNotificationSource,
@@ -32,6 +65,7 @@ from vertebra.db.driver.capabilities import (
     SyncPipelineCapable,
     SyncQueueStore,
 )
+from vertebra.db.rls import TenantPredicate
 from vertebra.utils.serializers import (
     decode_json,
     decode_msgpack,
@@ -590,7 +624,7 @@ class _ConformingEmbeddingPushdown:
         ),
     ],
 )
-def test_capability_records_frozen_gc_untracked_and_serializer_roundtrip(
+def test_capability_records_frozen_gc_tracked_and_serializer_roundtrip(
     record_cls: type[Any],
     default_kwargs: dict[str, Any],
     full_kwargs: dict[str, Any],
@@ -598,14 +632,14 @@ def test_capability_records_frozen_gc_untracked_and_serializer_roundtrip(
     mutate_val: Any,
     dict_attr: str,
 ) -> None:
-    """Verify NotificationEvent and QueueEntry are frozen, isolated on defaults, and round-trip."""
+    """Verify NotificationEvent and QueueEntry are frozen, GC-tracked, isolated on defaults, and round-trip."""
     first = record_cls(**default_kwargs)
     second = record_cls(**default_kwargs)
     populated = record_cls(**full_kwargs)
 
     if record_cls is NotificationEvent:
-        assert not gc.is_tracked(first)
-        assert not gc.is_tracked(populated)
+        assert gc.is_tracked(first) is True
+        assert gc.is_tracked(populated) is True
         assert first.sender_id is None
     assert getattr(first, dict_attr) == {}
     assert getattr(first, dict_attr) is not getattr(second, dict_attr)
@@ -616,12 +650,85 @@ def test_capability_records_frozen_gc_untracked_and_serializer_roundtrip(
     json_roundtrip = decode_json(encode_json_bytes(populated), type=record_cls)
     assert json_roundtrip == populated
     if record_cls is NotificationEvent:
-        assert not gc.is_tracked(json_roundtrip)
+        assert gc.is_tracked(json_roundtrip) is True
 
     msgpack_roundtrip = decode_msgpack(encode_msgpack_bytes(populated), type=record_cls)
     assert msgpack_roundtrip == populated
     if record_cls is NotificationEvent:
-        assert not gc.is_tracked(msgpack_roundtrip)
+        assert gc.is_tracked(msgpack_roundtrip) is True
+
+
+def test_notification_event_collects_metadata_cycles() -> None:
+    """Verify reference cycles stored inside NotificationEvent.metadata are reclaimed by gc.collect()."""
+
+    class _CycleTarget:
+        def __init__(self) -> None:
+            self.owner: Any = None
+
+    target: Any = _CycleTarget()
+    event = NotificationEvent(channel="events", payload=b"cycle", metadata={"target": target})
+    target.owner = event
+    event.metadata["self"] = event
+    assert gc.is_tracked(event) is True
+    target_ref = weakref.ref(target)
+    del event, target
+    gc.collect()
+    assert target_ref() is None
+
+
+def test_queue_extra_column_remains_gc_untracked() -> None:
+    """Verify strictly primitive QueueExtraColumn structs remain untracked by cyclic GC."""
+    column = QueueExtraColumn(name="tenant_id", source="tenant")
+    assert QueueExtraColumn.__struct_config__.gc is False
+    assert gc.is_tracked(column) is False
+
+
+@pytest.mark.parametrize(
+    ("struct_cls", "expected_gc"),
+    [
+        (BaseDatabaseConfig, True),
+        (BaseRESPConfig, True),
+        (NotificationEvent, True),
+        (ChangeEvent, True),
+        (TenantPredicate, True),
+        (BigQueryConfig, True),
+        (BigQueryDryRunResult, True),
+        (DatabricksConfig, True),
+        (DB2Config, True),
+        (DuckDBConfig, True),
+        (MongoDBConfig, True),
+        (MSSQLConfig, True),
+        (MySQLConfig, True),
+        (OracleWallet, True),
+        (OracleConfig, True),
+        (PostgreSQLConfig, True),
+        (RedisConfig, True),
+        (SpannerChangeStreamRecord, True),
+        (SpannerConfig, True),
+        (SQLiteConfig, True),
+        (SybaseConfig, True),
+        (ValkeyConfig, True),
+        (PostgresQueryResult, True),
+        (PgArray, True),
+        (PgComposite, True),
+        (PgJSON, True),
+        (PgParameter, True),
+        (PostgresPipelineOperation, True),
+        (PostgresPipelineOutcome, True),
+        (QueueExtraColumn, False),
+        (PostgresColumn, False),
+        (PgInterval, False),
+        (PgTemporal, False),
+        (PgBitString, False),
+        (PgVector, False),
+        (PostgresErrorInfo, False),
+        (PgUnchangedToast, False),
+        (PostgresReplicationIdentity, False),
+    ],
+)
+def test_db_structs_gc_tracking_policy(struct_cls: type[Any], expected_gc: bool) -> None:
+    """Verify cyclic-capable DB structs enable cyclic GC while strictly primitive structs opt out."""
+    assert struct_cls.__struct_config__.gc is expected_gc
 
 
 @pytest.mark.parametrize(

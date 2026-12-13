@@ -18,7 +18,7 @@ from vertebra.cli import plugin_registry
 from vertebra.cli import run as cli_run_mod
 from vertebra.cli._launch import ServerLaunchEnv
 from vertebra.cli.plugin_registry import ensure_vertebra_integration, enter_app_server_lifespan
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware import CORSConfig
 from vertebra.server import worker as worker_module
 from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, partition_batch
@@ -225,7 +225,7 @@ def test_build_mounted_app_from_env_and_module_entrypoint(
         tmp_path,
         "base_native_app_mod",
         (
-            "from vertebra.framework._app import Vertebra\n"
+            "from vertebra.framework.app import Vertebra\n"
             "app = Vertebra()\n"
             "@app.get('/health')\n"
             "def health() -> bytes:\n"
@@ -273,7 +273,7 @@ def test_build_mounted_app_from_env_and_module_entrypoint(
 
 
 _OVERRIDE_BASE_SOURCE = """
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 
 
 async def spa(scope, receive, send):
@@ -309,7 +309,7 @@ def test_mount_overrides_replace_base_app_mounts_at_the_same_prefix(
 ) -> None:
     """CLI and pyproject mounts replace the base app's own mount at the same prefix and keep the others in place."""
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(worker_module, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
     mod = _write_temp_mount_module(tmp_path, "override_base_mod", _OVERRIDE_BASE_SOURCE)
     sys.modules.pop(mod, None)
     overrides = [
@@ -408,7 +408,7 @@ def _wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
 
 
 _LAZY_TREE_MODULE = """
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 
 CALLS = []
 
@@ -522,7 +522,7 @@ def test_worker_mount_tree_lists_children_by_parent_identity(
     build: Callable[[], _TreeCase],
 ) -> None:
     """The worker maps each app's identity to its children in order, marking ``Vertebra`` targets as such."""
-    monkeypatch.setattr(worker_module, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
     root, expected = build()
 
     with _started_runtime(Worker(root)) as runtime:
@@ -538,7 +538,7 @@ def test_worker_resolves_lazy_vertebra_mount_once(
     integration_calls: list[Any],
 ) -> None:
     """A lazy ``Vertebra`` mount resolves once, gets the integration hook, and is marked ``vertebra``."""
-    monkeypatch.setattr(worker_module, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
     spec = f"{lazy_tree_module.__name__}:create_vertebra()"
     root = Vertebra()
     root.mount("/lazy", spec)
@@ -559,7 +559,7 @@ def test_worker_resolves_lazy_grandchild_once_under_its_parent(
     integration_calls: list[Any],
 ) -> None:
     """A lazy mount on a mounted app resolves once, is listed under its parent, and keeps its lifespan state."""
-    monkeypatch.setattr(worker_module, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
     spec = f"{lazy_tree_module.__name__}:create_asgi()"
     root, sub = Vertebra(), Vertebra()
     sub.mount("/deep", spec)
@@ -583,7 +583,7 @@ def test_worker_resolves_lazy_root_mount_and_joins_children_from_empty_prefix(
 
     The integration hook walks the resolved app's live children itself, so it also sees the WSGI child.
     """
-    monkeypatch.setattr(worker_module, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
     spec = f"{lazy_tree_module.__name__}:sub"
     root = Vertebra()
     root.mount("/", spec)
@@ -625,8 +625,8 @@ def test_worker_starts_nested_lifespans_parents_first(
     expected_events: list[str],
 ) -> None:
     """Nested ``Vertebra`` lifespans start parents first, stop in reverse, and name the joined prefix on failure."""
-    monkeypatch.setattr(worker_module, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(worker_module, "get_batch", lambda _timeout: [])
+    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_module.runner, "get_batch", lambda _timeout: [])
     events: list[str] = []
     root, sub, deep = Vertebra(), Vertebra(), Vertebra()
     _record_lifecycle(sub, "sub", events, fail=False)
@@ -668,7 +668,7 @@ def test_worker_serves_vertebra_mounts_with_mounted_app_runners_in_declared_orde
     expected: list[tuple[str, str, bool]],
 ) -> None:
     """Top-level runners keep declared order, and only ``Vertebra`` mounts get a ``MountedAppRunner``."""
-    monkeypatch.setattr(worker_module, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
     root, _ = build()
 
     with _started_runtime(Worker(root)) as runtime:
@@ -696,7 +696,7 @@ def test_worker_joins_prefixes_per_mount_path_for_a_reused_app(
     twice: str,
 ) -> None:
     """An app mounted at two paths serves each path's ASGI child under that path's joined prefix."""
-    monkeypatch.setattr(worker_module, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
     sub = Vertebra()
     sub.mount("/asgi", _root_path_echo)
     root = Vertebra()
@@ -721,8 +721,8 @@ def test_worker_joins_prefixes_per_mount_path_for_a_reused_app(
 @pytest.mark.parametrize("offload_active", [True, False], ids=["rust-offload", "python-only"])
 def test_worker_runs_mounted_app_cors_in_python(monkeypatch: pytest.MonkeyPatch, offload_active: bool) -> None:
     """A mounted app's CORS policy runs in Python even when Rust offloads the root app's built-ins."""
-    monkeypatch.setattr(worker_module, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(worker_module, "is_rust_offload_active", lambda: offload_active)
+    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_module.mounts, "is_rust_offload_active", lambda: offload_active)
 
     @get("/ping")
     async def ping() -> dict[str, str]:

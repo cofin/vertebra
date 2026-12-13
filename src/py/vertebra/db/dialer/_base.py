@@ -1,7 +1,5 @@
 """Shared zero-sidecar GCP mTLS dialer primitives for Cloud SQL and AlloyDB."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import logging

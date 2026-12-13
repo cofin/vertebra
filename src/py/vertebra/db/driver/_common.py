@@ -1,7 +1,5 @@
 """Common base configuration and driver mixin for Vertebra database drivers."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import functools
@@ -68,7 +66,7 @@ DB2_DIALECT_TAG: Final[int] = 15
 SYBASE_DIALECT_TAG: Final[int] = 16
 
 
-class BaseDatabaseConfig(FrozenBaseStruct, frozen=True, gc=False):
+class BaseDatabaseConfig(FrozenBaseStruct, frozen=True):
     """Base configuration struct for built-in Vertebra database and cache drivers."""
 
     dialect_tag: ClassVar[int] = 0
@@ -267,6 +265,8 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         Raises:
             PoolExhaustedError: If no slot frees before the acquire timeout.
         """
+        if self._broker is None:
+            return None
         return await self._acquire_broker_lease_async()
 
     def _attach_checkout_lease(self, client: Any, timeout_ms: int | None = None) -> bool:
@@ -284,6 +284,8 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         Raises:
             PoolExhaustedError: If no slot frees before the acquire timeout.
         """
+        if self._broker is None:
+            return None
         return self._acquire_broker_lease()
 
     def _lease_timeout_ms(self) -> int:
@@ -304,7 +306,11 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         broker = self._broker
         if lease is None or broker is None:
             return
-        with contextlib.suppress(Exception):
+        if self._broker_kind == _BROKER_NATIVE:
+            with contextlib.suppress(RuntimeError, OSError):
+                cast("LeaseBroker", broker).release(lease.slot_index, lease.generation)
+            return
+        with contextlib.suppress(RuntimeError, OSError, InterfaceError):
             _release_lease(broker, lease)
 
     @staticmethod
@@ -449,11 +455,11 @@ class _SyncTransportShape(Protocol):
 class _AsyncTransportShape(Protocol):
     """Structural shape of ``AsyncBrokerTransport``."""
 
-    def acquire(self, worker_id: int = 0, timeout_ms: int = 30_000, /) -> Awaitable[Any]:
+    def acquire(self, worker_id: int = 0, timeout_ms: int = 30_000, /) -> "Awaitable[Any]":
         """Acquire a lease asynchronously."""
         ...
 
-    def quarantine(self, target: Any, /) -> Awaitable[Any]:
+    def quarantine(self, target: Any, /) -> "Awaitable[Any]":
         """Quarantine a broken lease."""
         ...
 
@@ -487,6 +493,6 @@ def _release_lease(broker: DriverBroker | None, lease: Any) -> None:
             release()
 
 
-def _lease_releaser(broker: DriverBroker | None, lease: Any) -> Callable[[], None]:
+def _lease_releaser(broker: DriverBroker | None, lease: Any) -> "Callable[[], None]":
     """Return a zero-argument callable that releases the lease and holds no driver reference."""
     return functools.partial(_release_lease, broker, lease)

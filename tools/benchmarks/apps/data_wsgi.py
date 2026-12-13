@@ -4,8 +4,6 @@ Exports both a raw WSGI callable and a ``Vertebra`` app mounting the WSGI
 callable at ``/``.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import parse_qs
@@ -17,7 +15,7 @@ from tools.benchmarks.apps._data_backend import (
     clamp_query_count,
     get_default_backend,
 )
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = (

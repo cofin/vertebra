@@ -1,17 +1,14 @@
 """Core protocol helpers, exception mapping, connection shim, and typed parameter encoding for Spanner."""
 
-from __future__ import annotations
-
 import base64
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Final, Literal, Self
 
 import msgspec
-from sqlspec.core import SQL, ParameterStyle, ParameterStyleConfig, StatementConfig, TypedParameter
-from sqlspec.core.cache import get_cache_config
+from sqlspec.core import SQL, ParameterStyle, StatementConfig, TypedParameter
 from sqlspec.exceptions import (
     CheckViolationError,
     ConnectionTimeoutError,
@@ -31,7 +28,6 @@ from sqlspec.exceptions import (
     SQLSpecError,
     UniqueViolationError,
 )
-from sqlspec.utils.serializers import to_json
 
 from vertebra._vertebra import (
     ConnectionFailure,
@@ -61,9 +57,11 @@ from vertebra.db.adapters.spanner import (
 )
 from vertebra.db.adapters.spanner._farmhash import farm_fingerprint64 as farmhash_fingerprint64
 from vertebra.db.adapters.spanner.core import SpannerCore
+from vertebra.extensions.sqlspec._statement import native_statement_config
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import encode_json
 
 __all__ = (
     "ADAPTER_NAME",
@@ -111,47 +109,6 @@ def sqlspec_dialect_name(value: Any) -> Literal["spanner", "spangres"]:
     return "spangres" if normalize_spanner_dialect(value) == "spangres" else "spanner"
 
 
-def native_statement_config(
-    dialect: str,
-    parameter_style: ParameterStyle,
-    **overrides: Any,
-) -> StatementConfig:
-    """Construct an isolated ``StatementConfig`` configured for the adapter's native bind syntax."""
-    default_style = overrides.pop("default_style", ParameterStyle.QMARK)
-    supported_styles = overrides.pop("supported_styles", None)
-    supported_execution_styles = overrides.pop("supported_execution_styles", None)
-    preserve_parameter_format = bool(overrides.pop("preserve_parameter_format", True))
-    enable_caching = overrides.pop("enable_caching", None)
-
-    if supported_styles is not None:
-        input_styles: Collection[ParameterStyle] = set(supported_styles)
-    elif parameter_style == ParameterStyle.NAMED_COLON:
-        input_styles = {ParameterStyle.QMARK, ParameterStyle.NAMED_COLON}
-    else:
-        input_styles = {default_style, parameter_style}
-
-    exec_styles: Collection[ParameterStyle] = (
-        set(supported_execution_styles) if supported_execution_styles is not None else {parameter_style}
-    )
-    caching = get_cache_config().compiled_cache_enabled if enable_caching is None else enable_caching
-    parameter_config = overrides.pop(
-        "parameter_config",
-        ParameterStyleConfig(
-            default_parameter_style=default_style,
-            supported_parameter_styles=set(input_styles),
-            default_execution_parameter_style=parameter_style,
-            supported_execution_parameter_styles=set(exec_styles),
-            preserve_parameter_format=preserve_parameter_format,
-        ),
-    )
-    return StatementConfig(
-        dialect=dialect,
-        enable_caching=caching,
-        parameter_config=parameter_config,
-        **overrides,
-    )
-
-
 def default_statement_config(dialect: str = "googlesql") -> StatementConfig:
     """Construct the SQLSpec ``StatementConfig`` for Cloud Spanner GoogleSQL or Spangres."""
     public_dialect = sqlspec_dialect_name(dialect)
@@ -194,7 +151,7 @@ def encode_typed_spanner_value(value: Any) -> Any:
             items = [_format_typed_element(item) for item in (inner or ())]
             return {"type": "ARRAY", "array_type": elem_type, "value": items}
         if semantic in {"JSON", "JSONB", "PG_JSONB"}:
-            payload = inner if isinstance(inner, str) else to_json(inner)
+            payload = inner if isinstance(inner, str) else encode_json(inner)
             return {"type": semantic, "value": payload}
         if semantic in {"BYTES", "BYTEA"}:
             if inner is None:
@@ -215,7 +172,7 @@ def encode_typed_spanner_value(value: Any) -> Any:
     if isinstance(value, Mapping):
         if "type" in value and "value" in value:
             return dict(value)
-        return {"type": "JSON", "value": to_json(dict(value))}
+        return {"type": "JSON", "value": encode_json(dict(value))}
     if isinstance(value, (list, tuple)):
         return [encode_typed_spanner_value(item) for item in value]
     return value

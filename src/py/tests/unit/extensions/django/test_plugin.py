@@ -1,7 +1,5 @@
 """Unit tests for the standalone Django Vertebra plugin, fastpath, MCP, mail, channels, and middleware."""
 
-from __future__ import annotations
-
 import asyncio
 import io
 import subprocess
@@ -28,6 +26,7 @@ from django.http import HttpResponse, StreamingHttpResponse
 from django.template import Context, Engine
 from django.utils import deprecation as django_deprecation
 
+import vertebra.extensions.django.db.backends as django_backends
 from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, WsgiEnviron, run_wsgi_callable
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
@@ -82,6 +81,7 @@ from vertebra.framework.storage import AsyncStorageRegistry as NeutralAsyncStora
 from vertebra.framework.storage import SyncStorageRegistry as NeutralSyncStorageRegistry
 from vertebra.framework.vite import ViteBridge as NeutralViteBridge
 from vertebra.framework.vite import ViteConfig as NeutralViteConfig
+from vertebra.framework.vite import get_active_vite_bridge, register_vite_bridge
 from vertebra.server._channels import ChannelBus
 from vertebra.storage import AsyncObjectStore, MemoryConfig, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
@@ -141,7 +141,7 @@ class _MockURLPattern:
     def __init__(
         self,
         route: str,
-        callback: Callable[..., Any],
+        callback: "Callable[..., Any]",
         *,
         name: str | None = None,
         regex: str | None = None,
@@ -288,7 +288,7 @@ def test_django_route_compiler_fastpath_openapi_and_mcp(tmp_path: Any) -> None:
         assert cbv_resp.status == 200
         assert decode_json(bytes(cbv_resp.body)) == {"id": 99, "sku": "CBV-SKU", "qty": 5}
 
-        def _fallback_wsgi(environ: Any, start_response: Callable[..., Any]) -> list[bytes]:
+        def _fallback_wsgi(environ: Any, start_response: "Callable[..., Any]") -> list[bytes]:
             start_response("404 Not Found", [("content-type", "text/plain")])
             return [b"not-found"]
 
@@ -912,6 +912,7 @@ async def test_django_fastpath_dispatch_async_preserves_headers_query_and_scheme
         captured["query"] = request.query
         captured["item_id"] = item_id
         captured["path"] = request.path
+        captured["raw_path"] = request.raw_path
         return {"ok": True}
 
     fp = DirectRouteDispatcher.from_app(
@@ -931,7 +932,8 @@ async def test_django_fastpath_dispatch_async_preserves_headers_query_and_scheme
     status, _headers, _body = outcome
     assert status == 200
     assert captured["item_id"] == 42
-    assert captured["path"] == "/items/42/"
+    assert captured["path"] == "/items/42"
+    assert captured["raw_path"] == b"/items/42/"
     assert captured["query"] == "page=2&sort=asc"
     assert captured["headers"]["x-trace-id"] == "abc-123"
 
@@ -940,7 +942,7 @@ def test_msgspec_view_instantiates_per_request_by_default() -> None:
     """StructuredView creates a fresh instance per request unless stateless=True is set."""
 
     class StatefulView(StructuredView):
-        instances: ClassVar[list[StatefulView]] = []
+        instances: ClassVar[list["StatefulView"]] = []
 
         def get(self, request: Request) -> dict[str, int]:
             _ = request
@@ -1059,7 +1061,7 @@ def test_django_route_compiler_typed_and_inline_patterns(
 
 
 def test_django_offload_middlewares_safety_cors_static_and_compression(
-    tmp_path: Path,
+    tmp_path: "Path",
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """offload_middlewares supports tuple STATICFILES_DIRS, CDN URLs, full CORS, WhiteNoise, and gated stripping."""
@@ -1394,3 +1396,69 @@ def test_django_drf_and_ninja_msgspec_adapters(monkeypatch: pytest.MonkeyPatch) 
     ninja_obj_settings = SimpleNamespace()
     assert apply_ninja_acceleration(settings=ninja_obj_settings) is True
     assert ninja_obj_settings.NINJA_DEFAULT_RENDERER == "vertebra.extensions.django.ninja.NinjaJSONRenderer"
+
+
+def test_direct_schema_editor_class_concurrent_identity_and_cap() -> None:
+    """Verify _direct_schema_editor_class returns identical class identity across 8 concurrent threads and caps size."""
+
+    class _BaseSchemaEditor:
+        def __enter__(self) -> "_BaseSchemaEditor":
+            return self
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            _ = (exc_type, exc_val, exc_tb)
+
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+
+    def _worker() -> type[Any]:
+        barrier.wait()
+        return django_backends._direct_schema_editor_class(_BaseSchemaEditor)
+
+    with ThreadPoolExecutor(max_workers=thread_count) as pool:
+        futures = [pool.submit(_worker) for _ in range(thread_count)]
+        results = [future.result(timeout=10) for future in futures]
+
+    assert len(results) == thread_count
+    first_cls = results[0]
+    assert all(cls is first_cls for cls in results)
+    assert issubclass(first_cls, _BaseSchemaEditor)
+
+    extra_bases = [type(f"_DynamicSchemaEditor{idx}", (_BaseSchemaEditor,), {}) for idx in range(140)]
+    for base in extra_bases:
+        sub = django_backends._direct_schema_editor_class(base)
+        assert issubclass(sub, base)
+    assert len(django_backends._DIRECT_SCHEMA_EDITOR_CLASSES) <= django_backends._MAX_DIRECT_SCHEMA_EDITOR_CACHE
+    assert django_backends._MAX_DIRECT_SCHEMA_EDITOR_CACHE == 128
+
+
+def test_vite_bridges_concurrent_register_get_and_clear() -> None:
+    """Verify concurrent register/get/missing-lookup/clear on _VITE_BRIDGES never raises RuntimeError."""
+    thread_count = 8
+    iterations = 40
+    barrier = threading.Barrier(thread_count)
+
+    def _worker(worker_id: int) -> None:
+        barrier.wait()
+        for step in range(iterations):
+            name = f"bridge-{worker_id}-{step % 5}"
+            bridge = NeutralViteBridge(NeutralViteConfig())
+            register_vite_bridge(bridge, name=name)
+            try:
+                resolved = get_active_vite_bridge(name)
+                assert isinstance(resolved, NeutralViteBridge)
+            except KeyError:
+                pass
+            with pytest.raises(KeyError, match="Unknown Vite bridge"):
+                get_active_vite_bridge(f"missing-{worker_id}-{step}")
+            if step % 10 == 0:
+                clear_vite_bridges()
+
+    clear_vite_bridges()
+    try:
+        with ThreadPoolExecutor(max_workers=thread_count) as pool:
+            futures = [pool.submit(_worker, idx) for idx in range(thread_count)]
+            for future in futures:
+                future.result(timeout=15)
+    finally:
+        clear_vite_bridges()

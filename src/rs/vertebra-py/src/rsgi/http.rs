@@ -281,10 +281,10 @@ pub struct RsgiHttpProtocol {
 
 impl RsgiHttpProtocol {
     /// Borrow method, path, and request id for error logging without allocating.
-    pub(crate) fn error_context(&self) -> (Option<&'static str>, Option<&str>, u64) {
+    pub(crate) fn error_context(&self) -> (Option<&str>, Option<&str>, u64) {
         match &self.body_source {
             RsgiBodySource::Snapshot { batch, index } => (
-                Some(batch.node(*index).method_name()),
+                Some(batch.method(*index)),
                 Some(batch.path(*index)),
                 self.request_id,
             ),
@@ -350,7 +350,7 @@ impl RsgiHttpProtocol {
             return FlushedProtocolResponse {
                 request_id,
                 status: stream.status,
-                headers_raw,
+                headers_raw: headers_raw.into(),
                 body,
             };
         }
@@ -365,7 +365,7 @@ impl RsgiHttpProtocol {
         FlushedProtocolResponse {
             request_id,
             status: st.status,
-            headers_raw: std::mem::take(&mut st.headers_raw),
+            headers_raw: Bytes::from(std::mem::take(&mut st.headers_raw)),
             body,
         }
     }
@@ -481,7 +481,7 @@ impl RsgiHttpProtocol {
                     Some(FlushedProtocolResponse {
                         request_id: self.request_id,
                         status: 500,
-                        headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+                        headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
                         body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
                     })
                 } else {
@@ -511,7 +511,7 @@ impl RsgiHttpProtocol {
                 Some(FlushedProtocolResponse {
                     request_id: self.request_id,
                     status: 500,
-                    headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+                    headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
                     body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
                 })
             }
@@ -524,7 +524,7 @@ impl RsgiHttpProtocol {
                 .map(|_| FlushedProtocolResponse {
                     request_id: self.request_id,
                     status: 500,
-                    headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+                    headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
                     body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
                 });
         }
@@ -1147,7 +1147,7 @@ fn drive_rsgi_targets_inline(
                     "RSGI",
                     &err,
                     AppExceptionContext {
-                        method: Some(snap.node(idx).method_name()),
+                        method: Some(snap.method(idx)),
                         path: Some(snap.path(idx)),
                         request_id: Some(snap.node(idx).correlation_id),
                     },
@@ -1193,7 +1193,7 @@ fn drive_rsgi_targets_inline(
                     "RSGI",
                     &err,
                     AppExceptionContext {
-                        method: Some(snap.node(idx).method_name()),
+                        method: Some(snap.method(idx)),
                         path: Some(snap.path(idx)),
                         request_id: Some(snap.node(idx).correlation_id),
                     },
@@ -1434,6 +1434,8 @@ mod tests {
                     headers_len: 0,
                     body_offset: 0,
                     body_len: 0,
+                    custom_method_len: 0,
+                    _reserved: [0; 7],
                 }],
                 components: vec![b"/v2/secure", b"", b""],
                 flags: 0,

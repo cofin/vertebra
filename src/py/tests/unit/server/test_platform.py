@@ -1,7 +1,5 @@
 """Unit tests for Vertebra platform z-pages, health probes, lame-duck handling, and worker loop telemetry."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import http.client
@@ -242,7 +240,7 @@ class _WorkerSignalingRecorder(EventLoopRecorder):
 
     __slots__ = ("first_sample",)
 
-    created: list[_WorkerSignalingRecorder] = []
+    created: "list[_WorkerSignalingRecorder]" = []
 
     def __init__(self, max_samples: int = 1024, *, emit_otel: bool = False) -> None:
         super().__init__(max_samples, emit_otel=emit_otel)
@@ -278,10 +276,10 @@ def worker_loop_harness(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         return []
 
     monkeypatch.setattr(_WorkerSignalingRecorder, "created", [])
-    monkeypatch.setattr("vertebra.server.worker.EventLoopRecorder", _WorkerSignalingRecorder)
+    monkeypatch.setattr("vertebra.server.worker.runtime.EventLoopRecorder", _WorkerSignalingRecorder)
     monkeypatch.setattr(EventLoopPool, "attach_recorder", _spy_attach)
-    monkeypatch.setattr("vertebra.server.worker.get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr("vertebra.server.worker.get_batch", _fake_get_batch)
+    monkeypatch.setattr("vertebra.server.worker.runtime.get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr("vertebra.server.worker.runner.get_batch", _fake_get_batch)
     monkeypatch.setenv("VERTEBRA_LOOP_SHARDS", "1")
     monkeypatch.delenv("VERTEBRA_LOOP_TELEMETRY", raising=False)
     monkeypatch.delenv("VERTEBRA_LOOP_TELEMETRY_INTERVAL", raising=False)
@@ -366,7 +364,7 @@ def test_worker_loop_recorder_emit_otel_follows_opentelemetry_metrics_availabili
         return SimpleNamespace() if otel_available else None
 
     monkeypatch.setenv("VERTEBRA_LOOP_TELEMETRY", "1")
-    monkeypatch.setattr("vertebra.server.worker.import_optional", _fake_import_optional)
+    monkeypatch.setattr("vertebra.server.worker.runtime.import_optional", _fake_import_optional)
     worker = Worker(
         {1: _async_worker_route},
         zpages=worker_loop_harness["zpages"],
@@ -636,7 +634,7 @@ def test_zpages_thread_safe_concurrent_mutations_and_varz_reads() -> None:
 
 _LIVE_ZPAGES_APP_MODULE = textwrap.dedent(
     """\
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
 
     app = Vertebra()
 
@@ -898,7 +896,7 @@ class _RecordingAdapter:
     """Platform adapter double remembering every registry it configured."""
 
     name = "recording"
-    configured: list[tuple[_RecordingAdapter, ZPagesRegistry]] = []
+    configured: "list[tuple[_RecordingAdapter, ZPagesRegistry]]" = []
 
     def configure_server(self, zpages: ZPagesRegistry, quota: CgroupQuota) -> None:
         assert quota.effective_workers >= 1

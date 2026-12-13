@@ -1,7 +1,5 @@
 """FastAPI middleware, static mount, and OpenAPI JSON schema offload for Rust vertebra-http."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from vertebra.extensions._web.offload import (

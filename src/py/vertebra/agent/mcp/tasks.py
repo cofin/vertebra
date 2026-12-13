@@ -4,8 +4,6 @@ This module provides TaskRecord and MCPTaskStore implementing io.modelcontextpro
 with owner isolation, TTL expiry, and background queue lane integration.
 """
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import hashlib
@@ -139,7 +137,7 @@ class MCPTaskStore:
     def __init__(
         self,
         config: MCPTaskConfig | None = None,
-        queue_service: QueueService | None = None,
+        queue_service: "QueueService | None" = None,
         telemetry: AgentTelemetryRecorder | None = None,
         stream_broker: SseStreamBroker | None = None,
         _clock: Callable[[], float] | None = None,
@@ -460,7 +458,7 @@ class MCPTaskStore:
         """
         self._broker_source = source
 
-    async def _transition(self, task_id: str, owner_id: Any, rule: _TransitionRule) -> TaskRecord:
+    async def _transition(self, task_id: str, owner_id: Any, rule: "_TransitionRule") -> TaskRecord:
         """Apply ``rule`` to the stored record and commit the change against the record read.
 
         Raises:
@@ -657,7 +655,7 @@ class CacheMCPTaskStore(MCPTaskStore):
         cache_url: str = "memory://",
         key_prefix: str = "vtb:mcp:task:",
         config: MCPTaskConfig | None = None,
-        queue_service: QueueService | None = None,
+        queue_service: "QueueService | None" = None,
         telemetry: AgentTelemetryRecorder | None = None,
         stream_broker: SseStreamBroker | None = None,
         _clock: Callable[[], float] | None = None,
@@ -773,7 +771,7 @@ class CacheMCPTaskStore(MCPTaskStore):
         """Wait for a local wake-up or ``delay`` seconds, whichever comes first."""
         await self._await_wake(previous.task_id, delay)
 
-    async def _load_stored(self, task_id: str) -> _StoredTask | None:
+    async def _load_stored(self, task_id: str) -> "_StoredTask | None":
         raw = await self._store.get(self._item_key(task_id))
         if raw is None:
             return None
@@ -803,7 +801,7 @@ _SLOT_BITS = 32
 type _TransitionRule = Callable[[TaskRecord], dict[str, Any] | None]
 
 
-class _StoredTask(msgspec.Struct, frozen=True, gc=False):
+class _StoredTask(msgspec.Struct, frozen=True):
     """Cache value of one task: the record and its creation time in milliseconds."""
 
     task: TaskRecord

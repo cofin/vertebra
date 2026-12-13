@@ -1,7 +1,5 @@
 """Framework-neutral offload specs, CORS/OpenAPI evaluators, and worker offload detection."""
 
-from __future__ import annotations
-
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -110,7 +108,7 @@ class RequestLoggingOffloadSpec(msgspec.Struct, frozen=True, gc=False):
     format: str | None = None
 
 
-class OffloadPlan(msgspec.Struct, frozen=True, gc=False):
+class OffloadPlan(msgspec.Struct, frozen=True):
     """Complete startup offload plan extracted from a host web application."""
 
     compression: CompressionOffloadSpec | None = None

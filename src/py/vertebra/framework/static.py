@@ -1,7 +1,5 @@
 """Native static file and SPA serving plugins with Rust offload emission and Python fallback."""
 
-from __future__ import annotations
-
 import html
 import re
 import urllib.parse
@@ -24,8 +22,8 @@ from vertebra.framework._router import Route
 from vertebra.server._offload import StaticMountOffloadSpec
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.app import Vertebra
     from vertebra.framework.middleware._types import NextHandler
 
 __all__ = (
@@ -398,7 +396,7 @@ def _build_file_response(
     real_path: Path,
     rel_path: str,
     *,
-    config: StaticFilesConfig | SPAConfig,
+    config: "StaticFilesConfig | SPAConfig",
     canonical_root: Path,
     allow_immutable: bool = True,
 ) -> Response:
@@ -492,7 +490,7 @@ class _StaticFilesMiddleware:
         self._config = config
         self._directories: tuple[Path, ...] = tuple(Path(d) for d in config.directories)
 
-    async def __call__(self, request: Request, call_next: NextHandler) -> Response:
+    async def __call__(self, request: Request, call_next: "NextHandler") -> Response:
         """Serve matching static files or delegate non-matching requests to ``call_next``.
 
         Raises:
@@ -558,7 +556,7 @@ class StaticFilesPlugin(InitPlugin):
         """Return the immutable static files configuration."""
         return self._config
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register the Rust static mount spec and Python fallback middleware without adding routes."""
         app_config.static_mounts.append(self._config.to_offload_spec())
         app_config.middleware.append(_StaticFilesMiddleware(self._config))
@@ -683,7 +681,7 @@ class _SPAMiddleware:
     __slots__ = ("_config", "_directories", "_manifest", "_mounts", "_offloads_html")
     rust_offloaded: ClassVar[bool] = True
 
-    def __init__(self, plugin: SPAPlugin) -> None:
+    def __init__(self, plugin: "SPAPlugin") -> None:
         """Bind an initialized ``SPAPlugin`` for Python fallback serving."""
         self._mounts: Sequence[tuple[str, Any, str]] | None = None
         self._config = plugin.config
@@ -691,7 +689,7 @@ class _SPAMiddleware:
         self._offloads_html = self._manifest is None and self._config.index_file == "index.html"
         self._directories: tuple[Path, ...] = (Path(self._config.directory),)
 
-    def bind_app(self, app: Vertebra) -> None:
+    def bind_app(self, app: "Vertebra") -> None:
         """Bind the owning ``Vertebra`` application's live mount registry for mount-prefix detection."""
         self._mounts = app._mounts
 
@@ -709,7 +707,7 @@ class _SPAMiddleware:
                 return True
         return False
 
-    async def __call__(self, request: Request, call_next: NextHandler) -> Response:
+    async def __call__(self, request: Request, call_next: "NextHandler") -> Response:
         """Serve matching SPA static assets and the disk SPA HTML fallback.
 
         Raises:
@@ -878,7 +876,7 @@ class SPAPlugin(InitPlugin):
         )
         return doc.encode("utf-8"), resolved.early_hints
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register the Rust offload spec, Python fallback middleware, and dynamic shell routes when needed."""
         app_config.static_mounts.append(self._config.to_offload_spec())
         middleware = _SPAMiddleware(self)
@@ -888,7 +886,7 @@ class SPAPlugin(InitPlugin):
             app_config.on_app_ready.append(self._register_dynamic_routes)
         return app_config
 
-    def _register_dynamic_routes(self, app: Vertebra) -> None:
+    def _register_dynamic_routes(self, app: "Vertebra") -> None:
         """Register internal GET and HEAD fallback routes after user routes are registered."""
         mount_path = self._config.path
         catchall_path = "/{spa_path:path}" if mount_path == "/" else f"{mount_path}/{{spa_path:path}}"

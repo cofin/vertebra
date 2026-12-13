@@ -1,7 +1,5 @@
 """Valkey synchronous and asynchronous durable queue stores."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.db.driver._resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
@@ -27,9 +25,9 @@ class SyncValkeyQueueStore(SyncRESPQueueStore):
 
     def __init__(
         self,
-        driver: SyncValkeyDriver,
+        driver: "SyncValkeyDriver",
         *,
-        notification_source: SyncValkeyNotificationSource | None = None,
+        notification_source: "SyncValkeyNotificationSource | None" = None,
         key_prefix: str = "vtb:queue",
     ) -> None:
         """Initialize the Valkey synchronous queue store."""
@@ -43,9 +41,9 @@ class AsyncValkeyQueueStore(AsyncRESPQueueStore):
 
     def __init__(
         self,
-        driver: AsyncValkeyDriver,
+        driver: "AsyncValkeyDriver",
         *,
-        notification_source: AsyncValkeyNotificationSource | None = None,
+        notification_source: "AsyncValkeyNotificationSource | None" = None,
         key_prefix: str = "vtb:queue",
     ) -> None:
         """Initialize the Valkey asynchronous queue store."""

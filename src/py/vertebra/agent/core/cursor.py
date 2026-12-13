@@ -23,7 +23,7 @@ __all__ = [
 MAX_CURSOR_LENGTH: int = 64
 
 
-class CursorPage[T](msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class CursorPage[T](msgspec.Struct, frozen=True, kw_only=True):
     """Immutable page of items bounded by an opaque cursor."""
 
     items: tuple[T, ...]

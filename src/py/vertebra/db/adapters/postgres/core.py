@@ -1,7 +1,5 @@
 """PostgreSQL binary JSONB and PGCOPY wire codecs."""
 
-from __future__ import annotations
-
 import struct
 from collections.abc import Buffer, Callable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
@@ -235,7 +233,7 @@ class PostgreSQLCore:
         return data
 
     @staticmethod
-    def validate_direct_session_config(config: PostgreSQLConfig, *, feature: str) -> PostgreSQLConfig:
+    def validate_direct_session_config(config: "PostgreSQLConfig", *, feature: str) -> "PostgreSQLConfig":
         """Ensure direct non-pooled configuration is active before opening LISTEN or CDC streams."""
         direct_cfg = config.derive_direct_config()
         PostgreSQLCore.reject_memory_dsn(direct_cfg.dsn)
@@ -248,7 +246,7 @@ class PostgreSQLCore:
         return direct_cfg
 
     @staticmethod
-    def build_direct_client_kwargs(config: PostgreSQLConfig, *, feature: str) -> dict[str, Any]:
+    def build_direct_client_kwargs(config: "PostgreSQLConfig", *, feature: str) -> dict[str, Any]:
         """Resolve dedicated non-pooled ``AsyncPostgresClient`` keyword arguments from ``config``."""
         direct_cfg = PostgreSQLCore.validate_direct_session_config(config, feature=feature)
         return build_native_client_options(direct_cfg).to_client_kwargs()

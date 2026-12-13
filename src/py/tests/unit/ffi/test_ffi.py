@@ -1,4 +1,4 @@
-"""Tests for the native FFI bridge (Ch6)."""
+"""Tests for the native FFI bridge."""
 
 import asyncio
 import base64
@@ -12,7 +12,10 @@ from typing import Any, cast
 import msgspec
 import pytest
 
+import vertebra._vertebra as _native
 from vertebra._vertebra import (
+    DISCOVERY_HANDLER_ID,
+    MOUNT_HANDLER_BASE,
     STREAM_FLAG_ERROR,
     STREAM_FLAG_FINAL,
     STREAM_FLAG_HEADERS_SENT,
@@ -27,6 +30,8 @@ from vertebra._vertebra import (
     RequestBatch,
     RequestBatchIterator,
     Response,
+    RouteMatchResult,
+    Router,
     RsgiHttpProtocol,
     RsgiTransport,
     TaskAwaitable,
@@ -36,13 +41,15 @@ from vertebra._vertebra import (
     _set_stream_sink,
     _WsgiStartResponse,
     cancel_request_sleep,
+    discovery_withdraw,
     drive_native_batch,
     grpc_timeout_seconds,
     hydrate_one_vectorcall,
     init_transport,
     max_stream_frame_payload,
+    normalize_request_path,
     prepare_request_sleep,
-    submit_raw_response,
+    submit_batch_raw,
     submit_stream_frame,
 )
 from vertebra.server._dispatch import (
@@ -51,6 +58,22 @@ from vertebra.server._dispatch import (
 )
 from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.server._loops import EventLoopPool
+
+
+def test_native_bridge_exports() -> None:
+    exports = set(vars(_native))
+    assert {"encode_pg_jsonb", "uuid4_u128", "uuid7_u128", "submit_batch_raw"} <= exports
+    assert not exports.intersection(
+        {
+            "decode_alloydb_metadata_response",
+            "stream_file_chunks",
+            "strip_pg_jsonb_header",
+            "submit_results",
+            "uuid4_hex",
+            "uuid4_str",
+            "uuid7_str",
+        }
+    )
 
 
 def test_vertebra_response_construct_basic() -> None:
@@ -281,27 +304,6 @@ def test_submit_stream_frame_splits_payload_above_max_stream_frame_payload() -> 
         assert delivered[2][2] == (STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL)
         assert delivered[2][3] == []
         assert b"".join(item[4] for item in delivered) == payload
-
-        delivered.clear()
-        submit_raw: Any = submit_raw_response
-        assert (
-            submit_raw(
-                89,
-                200,
-                [("x-raw", "stream")],
-                b"abcdef",
-                flags=STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL,
-                slot_capacity=64,
-            )
-            is None
-        )
-        assert len(delivered) >= 1
-        assert delivered[0][0] == 89
-        assert delivered[0][1] == 200
-        assert delivered[0][3] == [(b"x-raw", b"stream")]
-        assert (delivered[0][2] & STREAM_FLAG_HEADERS_SENT) != 0
-        assert (delivered[-1][2] & STREAM_FLAG_FINAL) != 0
-        assert b"".join(item[4] for item in delivered) == b"abcdef"
     finally:
         _set_stream_sink(None)
 
@@ -389,12 +391,55 @@ def test_response_from_file_checks_range_overflow(
         assert resp.body == expected_body
 
 
+@pytest.mark.parametrize(
+    ("symbol_name", "expected_present"),
+    [
+        ("submit_results", False),
+        ("submit_response", False),
+        ("submit_response_raw", False),
+        ("submit_raw_response", False),
+        ("submit_batch_raw", True),
+        ("submit_stream_frame", True),
+        ("Router", True),
+        ("RouteMatchResult", True),
+        ("normalize_request_path", True),
+        ("discovery_withdraw", True),
+        ("DISCOVERY_HANDLER_ID", True),
+        ("MOUNT_HANDLER_BASE", True),
+    ],
+)
+def test_native_transport_and_router_surface_exports(symbol_name: str, expected_present: bool) -> None:
+    """Verify legacy submit exports are absent and Chapter 01 native symbols are exported."""
+    assert hasattr(_native, symbol_name) is expected_present
+
+
+def test_init_transport_rejects_removed_sizing_arguments_and_router_sanity() -> None:
+    """Verify init_transport rejects dead sizing args and Router/RouteMatchResult work at the public seam."""
+    init_transport("inprocess")
+    with pytest.raises(TypeError):
+        cast("Any", init_transport)("inprocess", 4096)
+
+    router = Router()
+    router.add_route("GET", "/items/{item_id:int}", 7)
+    result = router.resolve("GET", "//items//42/")
+    assert isinstance(result, RouteMatchResult)
+    assert result.kind == "found"
+    assert result.handler_id == 7
+    assert result.params == [("item_id", "42")]
+    assert normalize_request_path("//items//42/") == "/items/42"
+    assert isinstance(DISCOVERY_HANDLER_ID, int)
+    assert isinstance(MOUNT_HANDLER_BASE, int)
+    assert callable(discovery_withdraw)
+
+
 @pytest.mark.parametrize("as_memoryview", [False, True])
-def test_submit_raw_response_copies_writable_buffer_before_mutation(as_memoryview: bool) -> None:
-    """Verify submit_raw_response copies writable bytearray payloads so post-submit edits cannot leak."""
+def test_submit_stream_frame_and_batch_raw_copy_writable_buffer_before_mutation(as_memoryview: bool) -> None:
+    """Verify submit_stream_frame and submit_batch_raw copy writable buffers so post-submit edits cannot leak."""
     init_transport()
-    original = b"initial-mutable-body" * 6
-    mutated = b"mutated-after-submit" * 6
+    chunk_unit = b"initial-mutable-body"
+    repeat_count = (max_stream_frame_payload() // len(chunk_unit)) + 16
+    original = chunk_unit * repeat_count
+    mutated = b"mutated-after-submit" * repeat_count
     mutable = bytearray(original)
     body_arg: bytearray | memoryview = memoryview(mutable) if as_memoryview else mutable
     delivered: list[tuple[int, int, int, list[tuple[bytes, bytes]], bytes]] = []
@@ -412,13 +457,12 @@ def test_submit_raw_response_copies_writable_buffer_before_mutation(as_memoryvie
 
     _set_stream_sink(sink)
     try:
-        submit_raw_response(
+        submit_stream_frame(
             901,
             200,
+            STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT | STREAM_FLAG_FINAL,
             [("x-mode", "mutable")],
             body_arg,
-            flags=STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL,
-            slot_capacity=64,
         )
         mutable[:] = mutated
         assert len(delivered) >= 2
@@ -429,6 +473,11 @@ def test_submit_raw_response_copies_writable_buffer_before_mutation(as_memoryvie
     finally:
         _set_stream_sink(None)
 
+    batch_mutable = bytearray(b"batch-mutable-payload")
+    batch_arg: bytearray | memoryview = memoryview(batch_mutable) if as_memoryview else batch_mutable
+    submit_batch_raw([(902, 200, batch_arg)])
+    batch_mutable[:] = b"X" * len(batch_mutable)
+
 
 @pytest.mark.parametrize(
     "native_cls",
@@ -438,6 +487,7 @@ def test_submit_raw_response_copies_writable_buffer_before_mutation(as_memoryvie
         HeadersIterator,
         RequestBatch,
         RequestBatchIterator,
+        RouteMatchResult,
         AsgiScopeIterator,
         WsgiEnviron,
         WsgiEnvironIterator,

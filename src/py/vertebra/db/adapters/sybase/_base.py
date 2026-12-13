@@ -1,7 +1,5 @@
 """Shared non-I/O base class for synchronous and asynchronous SAP ASE / Sybase (TDS 5.0) drivers."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from vertebra._vertebra import OperationalError
@@ -53,7 +51,7 @@ class _SybaseDriverBase[ClientT: _SybaseClientShape](CommonDriverMixin[SybaseCon
         self,
         config: SybaseConfig,
         *,
-        broker: DriverBroker | None = None,
+        broker: "DriverBroker | None" = None,
     ) -> None:
         """Initialize shared Sybase driver state without performing network I/O."""
         super().__init__(config, broker=broker)

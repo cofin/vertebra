@@ -11,7 +11,8 @@ use vertebra_core::transport::{BatchSnapshot, encode_headers_compact};
 
 use super::input::{WsgiFileWrapper, WsgiInput};
 use crate::headers::{
-    decode_latin1, iter_raw_headers, percent_decode_bytes, strip_root_path, wire_latin1_str,
+    concrete_root_path, decode_latin1, is_parameterized_root, iter_raw_headers,
+    percent_decode_bytes, strip_root_path, wire_latin1_str,
 };
 use crate::synthetic::SyntheticRequest;
 
@@ -104,6 +105,7 @@ pub fn intern_static_wsgi_key<'py>(py: Python<'py>, key: &str) -> Bound<'py, PyS
 /// Batch-shared PEP 3333 WSGI server metadata with lazily cached Python strings.
 pub struct WsgiServerConfig {
     pub root_path: String,
+    parameterized_root: bool,
     pub server_name: String,
     pub server_port: u16,
     pub server_port_str: String,
@@ -128,6 +130,7 @@ impl Clone for WsgiServerConfig {
     fn clone(&self) -> Self {
         Self {
             root_path: self.root_path.clone(),
+            parameterized_root: self.parameterized_root,
             server_name: self.server_name.clone(),
             server_port: self.server_port,
             server_port_str: self.server_port_str.clone(),
@@ -162,6 +165,7 @@ impl WsgiServerConfig {
             normalized_root.pop();
         }
         Self {
+            parameterized_root: is_parameterized_root(&normalized_root),
             root_path: normalized_root,
             server_name: server_name.into(),
             server_port,
@@ -302,13 +306,17 @@ impl WsgiEnviron {
     fn build_static_key(&mut self, py: Python<'_>, key: &str) -> PyResult<Option<Py<PyAny>>> {
         let obj: Py<PyAny> = match key {
             "REQUEST_METHOD" => {
-                crate::request::intern_http_method(py, self.batch.node(self.index).method_name())
+                crate::request::intern_http_method(py, self.batch.method(self.index))
                     .into_any()
                     .unbind()
             }
             "SCRIPT_NAME" => {
                 if self.config.root_path.is_empty() {
                     pyo3::intern!(py, "").clone().into_any().unbind()
+                } else if self.config.parameterized_root {
+                    let root =
+                        concrete_root_path(self.batch.path(self.index), &self.config.root_path);
+                    wire_latin1_str(py, root.as_bytes())?.into_any().unbind()
                 } else {
                     wire_latin1_str(py, self.config.root_path.as_bytes())?
                         .into_any()
@@ -998,7 +1006,7 @@ impl WsgiEnviron {
     pub fn __repr__(&self) -> String {
         format!(
             "WsgiEnviron(method={:?}, path={:?})",
-            self.batch.node(self.index).method_name(),
+            self.batch.method(self.index),
             self.batch.path(self.index)
         )
     }
@@ -1097,5 +1105,21 @@ mod tests {
         assert_eq!(env_root.config.server_name, "internal");
         assert_eq!(env_root.config.server_port, 9000);
         assert_eq!(env_root.config.url_scheme, "http");
+    }
+
+    #[test]
+    fn wsgi_environ_preserves_custom_method() {
+        Python::attach(|py| {
+            let snap = SyntheticRequest::build("PROPFIND", "/dav/doc", None, b"", b"", 1, 1, "1.1");
+            let mut env =
+                WsgiEnviron::new(snap, 0, "localhost".to_string(), 8000, "http".to_string());
+            let method = env
+                .__getitem__(py, "REQUEST_METHOD")
+                .expect("REQUEST_METHOD")
+                .extract::<String>(py)
+                .expect("string");
+            assert_eq!(method, "PROPFIND");
+            assert!(env.__repr__().contains("PROPFIND"));
+        });
     }
 }

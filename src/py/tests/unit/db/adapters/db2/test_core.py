@@ -1,7 +1,5 @@
 """Unit tests for ``DB2Core`` option normalization, kwargs builder, and ``_DB2DriverBase``."""
 
-from __future__ import annotations
-
 import sys
 
 import pytest

@@ -1,7 +1,5 @@
 """Channels pub/sub backend with per-subscriber fan-out queues for Flask applications."""
 
-from __future__ import annotations
-
 import collections
 import contextlib
 import queue
@@ -64,7 +62,7 @@ class ChannelsBackend:
         *,
         url: str | None = None,
         history: int = 0,
-        sync_notification_source: SyncNotificationSource | None = None,
+        sync_notification_source: "SyncNotificationSource | None" = None,
         node_id: str | None = None,
         bus: ChannelBus | None = None,
         maxsize: int = 256,
@@ -122,7 +120,7 @@ class ChannelsBackend:
         )
         self._bus.publish_sync(raw, [channel])
 
-    def subscribe(self, channels: Iterable[str]) -> None:
+    def subscribe(self, channels: "Iterable[str]") -> None:
         """Synchronously subscribe to notification channels."""
         topics = tuple(channels)
         with self._sub_lock:
@@ -130,7 +128,7 @@ class ChannelsBackend:
         if self._sync_notification_source is not None:
             self._sync_notification_source.subscribe(topics)
 
-    def unsubscribe(self, channels: Iterable[str]) -> None:
+    def unsubscribe(self, channels: "Iterable[str]") -> None:
         """Synchronously unsubscribe from notification channels."""
         topics = tuple(channels)
         with self._sub_lock:
@@ -142,7 +140,7 @@ class ChannelsBackend:
     def _is_closed(self) -> bool:
         return self._closed
 
-    def listen(self, channels: Iterable[str] | None = None) -> Iterator[ChannelMessage]:
+    def listen(self, channels: "Iterable[str] | None" = None) -> "Iterator[ChannelMessage]":
         """Create an eagerly registered blocking fan-out iterator over ``ChannelMessage`` items."""
         if self._is_closed():
             return iter(())
@@ -241,7 +239,7 @@ class ChannelsBackend:
 
 
 def attach_channels(
-    app: Flask | Any,
+    app: "Flask | Any",
     backend: ChannelsBackend | None = None,
     **kwargs: Any,
 ) -> ChannelsBackend:
@@ -270,7 +268,7 @@ class _SubscriberIterator:
         self._channels = channels
         self._closed = False
 
-    def __iter__(self) -> Iterator[ChannelMessage]:
+    def __iter__(self) -> "Iterator[ChannelMessage]":
         return self
 
     def __next__(self) -> ChannelMessage:

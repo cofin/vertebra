@@ -1,7 +1,5 @@
 """Unit tests for MongoDBConfig, dialect tag exports, URL parsing, DocumentDB defaults, and validation."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import pytest

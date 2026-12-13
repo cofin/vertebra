@@ -1,7 +1,5 @@
 """Asynchronous pure-Rust Google Cloud Spanner v1 driver."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import inspect

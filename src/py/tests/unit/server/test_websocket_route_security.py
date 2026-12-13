@@ -8,16 +8,15 @@ import msgspec
 import pytest
 
 from tests.unit.server._server_doubles import AsgiWebSocketPeer
-from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import PermissionDeniedException
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework._websocket import WebSocket
-from vertebra.framework.security import Principal, SecurityContext, requires_capability, requires_role
+from vertebra.framework.app import Vertebra
+from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin, requires_capability, requires_role
 from vertebra.framework.security._config import SecurityConfig
 from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY, public
 from vertebra.framework.security._principal import AuthorizationSnapshot, CredentialRestrictions
 from vertebra.framework.security.jwt import JWTAuthGuard
-from vertebra.framework.security.plugin import SecurityPlugin
 from vertebra.framework.security.websocket import (
     MemoryWebSocketConnectTokenStore,
     WebSocketConnectAuthorization,

@@ -1,7 +1,5 @@
 """Bounded ObjectStore skill manifests for the upstream Litestar MCP catalog."""
 
-from __future__ import annotations
-
 import hashlib
 import inspect
 from threading import Lock
@@ -60,25 +58,25 @@ class ObjectStoreSkillSource:
         return self._prefix
 
     @property
-    def skills(self) -> tuple[Skill, ...]:
+    def skills(self) -> "tuple[Skill, ...]":
         """Current immutable catalog snapshot in name order."""
         with self._lock:
             return self._skills
 
-    def bind_catalog(self, catalog: SkillCatalog) -> None:
+    def bind_catalog(self, catalog: "SkillCatalog") -> None:
         """Publish change notifications through a catalog owning this source."""
         with self._lock:
             if catalog not in self._catalogs:
                 self._catalogs.append(catalog)
 
-    def register_skill(self, skill: Skill) -> None:
+    def register_skill(self, skill: "Skill") -> None:
         """Register a validated manifest and replace the current snapshot atomically."""
         self._validate_manifest(skill)
         with self._lock:
             self._skills_by_name[skill.name] = skill
             self._refresh_snapshot()
 
-    async def update_skill(self, skill: Skill) -> None:
+    async def update_skill(self, skill: "Skill") -> None:
         """Register an updated manifest and notify subscribed catalog readers."""
         self.register_skill(skill)
         await self._notify_catalogs()
@@ -92,16 +90,16 @@ class ObjectStoreSkillSource:
         await self._notify_catalogs()
         return True
 
-    async def list_skills(self, request: Request[Any, Any, Any], /) -> Sequence[Skill]:
+    async def list_skills(self, request: "Request[Any, Any, Any]", /) -> "Sequence[Skill]":
         """Return the current skill snapshot."""
         return self.skills
 
-    async def get_skill(self, request: Request[Any, Any, Any], name: str, /) -> Skill | None:
+    async def get_skill(self, request: "Request[Any, Any, Any]", name: str, /) -> "Skill | None":
         """Return the current skill matching the indexed name."""
         with self._lock:
             return self._skills_by_name.get(name)
 
-    async def read_file(self, request: Request[Any, Any, Any], skill: Skill, file: SkillFile, /) -> bytes:
+    async def read_file(self, request: "Request[Any, Any, Any]", skill: "Skill", file: "SkillFile", /) -> bytes:
         """Read only the selected manifest entry and verify its byte length and digest."""
         self._validate_manifest(skill)
         if file not in skill.files:
@@ -135,7 +133,7 @@ class ObjectStoreSkillSource:
         for catalog in catalogs:
             await catalog.notify_list_changed()
 
-    def _validate_manifest(self, skill: Skill) -> None:
+    def _validate_manifest(self, skill: "Skill") -> None:
         if len(skill.files) > self._max_files_per_skill:
             raise self._integrity_error(f"Skill {skill.name} exceeds its file count limit")
         if sum(file.size for file in skill.files) > self._max_bytes_per_skill:
@@ -145,7 +143,7 @@ class ObjectStoreSkillSource:
         self._skills = tuple(self._skills_by_name[name] for name in sorted(self._skills_by_name))
 
     @staticmethod
-    async def _read(get: Callable[..., Any], *args: Any) -> Any:
+    async def _read(get: "Callable[..., Any]", *args: Any) -> Any:
         if inspect.iscoroutinefunction(get):
             return await get(*args)
         value = await anyio.to_thread.run_sync(get, *args)

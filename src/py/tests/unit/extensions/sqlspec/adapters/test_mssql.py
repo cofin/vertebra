@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec MSSQL adapter."""
 
-from __future__ import annotations
-
 import importlib.util
 import sqlite3
 import sys
@@ -128,6 +126,7 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
     raw.execute("INSERT INTO items (id, name) VALUES (7, 'alpha')")
     raw.commit()
     cfg = MSSQLConfig(host="127.0.0.1", port=1433, database="app")
+    direct_writes: list[tuple[Any, ...]] = []
     counts = {"execute": 0, "fetchall": 0}
 
     class _SyncCountingMSSQLCursor:
@@ -173,6 +172,10 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
         in_transaction: bool = False
         closed: bool = False
 
+        def execute(self, sql: str, params: tuple[Any, ...]) -> int:
+            direct_writes.append(params)
+            return raw.execute(sql, params).rowcount
+
         def cursor(self, *, lazy_begin: bool = False) -> _SyncCountingMSSQLCursor:
             _ = lazy_begin
             return _SyncCountingMSSQLCursor()
@@ -214,6 +217,10 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
         in_transaction: bool = False
         closed: bool = False
 
+        async def execute(self, sql: str, params: tuple[Any, ...]) -> int:
+            direct_writes.append(params)
+            return raw.execute(sql, params).rowcount
+
         def cursor(self, *, lazy_begin: bool = False) -> _AsyncCountingMSSQLCursor:
             _ = lazy_begin
             return _AsyncCountingMSSQLCursor()
@@ -238,6 +245,17 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
 
             upd = await adapter_async.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
             assert upd.rows_affected == 1
+            assert adapter_async._cache_hit_callables() == (
+                native_async.execute_with_description,
+                native_async.execute_dml,
+            )
+            assert not direct_writes
+            counts["execute"] = 0
+            cached = await adapter_async.execute("UPDATE items SET name = ? WHERE id = ?", ("gamma", 7))
+            assert cached.rows_affected == 1
+            assert direct_writes == [("gamma", 7)]
+            assert counts["execute"] == 0
+            assert raw.execute("SELECT name FROM items WHERE id = 7").fetchone() == ("gamma",)
 
             empty_many = await adapter_async.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", [])
             assert empty_many.rows_affected == 0
@@ -278,6 +296,14 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
 
         upd = adapter_sync.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
         assert upd.rows_affected == 1
+        assert adapter_sync._cache_hit_callables() == (native_sync.execute_with_description, native_sync.execute_dml)
+        assert not direct_writes
+        counts["execute"] = 0
+        cached = adapter_sync.execute("UPDATE items SET name = ? WHERE id = ?", ("gamma", 7))
+        assert cached.rows_affected == 1
+        assert direct_writes == [("gamma", 7)]
+        assert counts["execute"] == 0
+        assert raw.execute("SELECT name FROM items WHERE id = 7").fetchone() == ("gamma",)
 
         empty_many = adapter_sync.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", [])
         assert empty_many.rows_affected == 0
@@ -322,7 +348,7 @@ async def test_mssql_session_context_isolation_streams_and_mark_closed() -> None
         assert isinstance(d2, MSSQLSyncDriver)
         assert d1.native_driver is sync_conn
         assert d2.native_driver is sync_conn
-        d1._open_streams.append(sync_stream)
+        d1._register_open_stream(sync_stream)
     assert sync_stream.closed is True
     with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
         _ = d1.connection.execute("SELECT 1")
@@ -342,7 +368,7 @@ async def test_mssql_session_context_isolation_streams_and_mark_closed() -> None
         assert isinstance(ad2, MSSQLAsyncDriver)
         assert ad1.native_driver is async_conn
         assert ad2.native_driver is async_conn
-        ad1._open_streams.append(async_stream)
+        ad1._register_open_stream(async_stream)
     assert async_stream.closed is True
     with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
         _ = ad1.connection.execute("SELECT 1")

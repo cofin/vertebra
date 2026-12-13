@@ -1,7 +1,5 @@
 """External Object Table configuration, storage catalog listing, and presigned reference hydration."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
@@ -285,7 +283,7 @@ class ObjectTableConfig(FrozenBaseStruct, frozen=True, kw_only=True):
 
 def hydrate_object_refs_sync(
     refs: Sequence[ObjectRef] | Sequence[Mapping[str, Any]],
-    store: SyncObjectStore,
+    store: "SyncObjectStore",
     *,
     expires_in_secs: int = 3600,
     fallback_to_authenticated_url: bool = True,
@@ -316,7 +314,7 @@ def hydrate_object_refs_sync(
 
 async def hydrate_object_refs_async(
     refs: Sequence[ObjectRef] | Sequence[Mapping[str, Any]],
-    store: AsyncObjectStore,
+    store: "AsyncObjectStore",
     *,
     expires_in_secs: int = 3600,
     fallback_to_authenticated_url: bool = True,

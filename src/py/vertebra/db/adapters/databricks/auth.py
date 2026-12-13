@@ -1,7 +1,5 @@
 """Bearer token resolution and refresh caching for Databricks SQL drivers."""
 
-from __future__ import annotations
-
 import base64
 import configparser
 import inspect
@@ -501,10 +499,10 @@ class _RefuseOAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(
         self,
         req: urllib.request.Request,
-        fp: IO[bytes],
+        fp: "IO[bytes]",
         code: int,
         msg: str,
-        headers: HTTPMessage,
+        headers: "HTTPMessage",
         newurl: str,
     ) -> urllib.request.Request | None:
         """Reject any redirect so HTTP Basic credentials never reach a second host."""

@@ -1,7 +1,5 @@
 """Protocol negotiation, dispatch, page cache, capabilities, and lifecycle mixin for ``MCPCore``."""
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Hashable, Mapping
 from typing import TYPE_CHECKING, Any, cast
@@ -68,10 +66,10 @@ type _InflightRequestKey = tuple[str | None, str | None, type[str] | type[int], 
 class LifecycleHandlers(CoreBase):
     """Capabilities, version negotiation, JSON-RPC dispatch, page cache, and lifecycle RPCs for ``MCPCore``."""
 
-    _middleware: tuple[MCPMiddleware, ...]
+    _middleware: "tuple[MCPMiddleware, ...]"
     _lifespan_state: Any
     _inflight_requests: dict[_InflightRequestKey, list[tuple[anyio.CancelScope, AgentContext]]]
-    _inflight_requests_lock: threading.Lock
+    _inflight_requests_lock: "threading.Lock"
 
     @property
     def _has_protected_skills(self) -> bool:
@@ -389,7 +387,7 @@ class LifecycleHandlers(CoreBase):
             async def _wrapped(
                 ctx: MCPContext,
                 params: dict[str, Any],
-                _mw: MCPMiddleware = mw,
+                _mw: "MCPMiddleware" = mw,
                 _next: Any = next_call,
             ) -> Any:
                 return await _mw(ctx, params, _next)
@@ -757,12 +755,12 @@ class LifecycleHandlers(CoreBase):
         version = str(context.metadata.get("mcp_protocol_version", MCP_SESSION_PROTOCOL_VERSION))
         return self._apps_binding.accepts(version, self._client_capabilities(context))
 
-    def _active_tool_bindings(self, context: AgentContext | None) -> tuple[ExtensionBinding, ...]:
+    def _active_tool_bindings(self, context: AgentContext | None) -> "tuple[ExtensionBinding, ...]":
         if context is None or not context.metadata.get("mcp_stateless_mode"):
             return ()
         return self._bindings.active_bindings(MCP_PROTOCOL_VERSION, self._client_capabilities(context))
 
-    def _catalog_scopes(self, params: Any, context: AgentContext | None) -> tuple[ExtensionCatalogScope, ...]:
+    def _catalog_scopes(self, params: Any, context: AgentContext | None) -> "tuple[ExtensionCatalogScope, ...]":
         if context is None or not context.metadata.get("mcp_stateless_mode"):
             return ()
         capabilities = self._client_capabilities(context)

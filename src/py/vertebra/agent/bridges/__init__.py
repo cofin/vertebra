@@ -4,8 +4,6 @@ This package provides translation adapters allowing agents and MCP tools/skills 
 exposed as A2A or ACP agents or MCP servers and remote agents/tools to be consumed locally.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.agent._lazy import agent_lazy_exports

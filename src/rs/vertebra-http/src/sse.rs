@@ -503,30 +503,6 @@ impl SseHub {
                 .expect("valid SSE streaming response"),
         )
     }
-
-    /// Subscribe to `topic`, replaying missed frames since `last_event_id` and spawning
-    /// a non-blocking Tokio task that multiplexes live frames with `: ping\r\n\r\n` keepalives.
-    ///
-    /// Returns `503 Service Unavailable` when the public topic map is full of active topics.
-    pub fn subscribe_response(
-        &self,
-        topic: &str,
-        last_event_id: Option<&str>,
-    ) -> SseStreamingResponse {
-        self.try_subscribe_response_with_guard(topic, last_event_id, None)
-            .unwrap_or_else(|| {
-                let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(1);
-                let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(CAP_REJECT_BODY))));
-                Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .header(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("application/json"),
-                    )
-                    .body(FrameReceiver::new(rx))
-                    .expect("valid SSE 503 response")
-            })
-    }
 }
 
 /// Keepalive comment for scoped subscribers; matches the Python broker's keepalive bytes.
@@ -1544,7 +1520,10 @@ mod tests {
             heartbeat_interval: Duration::from_secs(60),
             ..SseHubConfig::default()
         });
-        drop(hub.subscribe_response("public", None));
+        drop(
+            hub.try_subscribe_response_with_guard("public", None, None)
+                .expect("subscribe"),
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(hub.topics.len(), 1);
         hub.sweep(Instant::now() + Duration::from_secs(7200));
@@ -1681,7 +1660,9 @@ mod tests {
             heartbeat_interval: Duration::from_secs(60),
             ..SseHubConfig::default()
         });
-        let _active = hub.subscribe_response("occupied", None);
+        let _active = hub
+            .try_subscribe_response_with_guard("occupied", None, None)
+            .expect("subscribe");
         let fallback = hub.publish("overflow", SseEvent::new("payload").with_id("custom"));
         assert_eq!(&fallback[..], b"id: custom\r\ndata: payload\r\n\r\n");
         assert!(!hub.topics.contains_key("overflow"));

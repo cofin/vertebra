@@ -1,12 +1,12 @@
 """End-to-end integration tests for the batch runner with mount dispatch."""
 
 import asyncio
-import threading
 from typing import Any
 
 import pytest
 
 from vertebra._vertebra import Request, Response, WsgiEnviron
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.server._asgi._queues import AsgiResponse
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._dispatch import (
@@ -16,8 +16,9 @@ from vertebra.server._dispatch import (
 )
 from vertebra.server._handler_spec import compile_handler_table
 from vertebra.server._loops import EventLoopPool
-from vertebra.server._mounts import _build_mount_adapters
+from vertebra.server._mounts import _instantiate_mount_runners
 from vertebra.server._protocol import detect_interface
+from vertebra.server._wsgi._adapter import WsgiAdapter
 
 
 def test_asgi_response_request_id_default_request_id_is_zero() -> None:
@@ -85,18 +86,12 @@ def test_protocol_detection_detect_class_asgi() -> None:
 def _mount_dispatch_dispatch_single(req: Any, handlers: dict[int, Any], mount_runners: list[Any]) -> Response:
     """Helper: dispatch a single request through the batch API."""
     compiled = compile_handler_table(handlers)
-    done = threading.Event()
-    submitted: list[Response] = []
-
-    def on_submit(resp: Response) -> None:
-        submitted.append(resp)
-        done.set()
-
     pool = EventLoopPool(size=1)
     try:
         partitioned = partition_batch([req], compiled, mount_runners)
-        dispatch_batch(partitioned, mount_runners, pool, submit=on_submit)
-        assert done.wait(timeout=2.0)
+        with NativeSink() as sink:
+            dispatch_batch(partitioned, mount_runners, pool)
+            submitted = sink.wait_for(1)
         return submitted[0]
     finally:
         pool.stop()
@@ -113,12 +108,12 @@ def test_mount_dispatch_dispatch_native_handler() -> None:
 
 
 def test_mount_dispatch_dispatch_wsgi_mount() -> None:
-    class FakeWsgiAdapter:
-        def __call__(self, request: Any, **kwargs: Any) -> Response:
-            return Response(status=200, body=b"wsgi", request_id=request.request_id)
+    def app(_env: Any, start_response: Any) -> list[bytes]:
+        start_response("200 OK", [])
+        return [b"wsgi"]
 
     req = Request.from_parts("GET", "/flask/hello", request_id=20, handler_id=_MOUNT_HANDLER_MASK | 0)
-    mount_runners = [("/flask", FakeWsgiAdapter(), "wsgi")]
+    mount_runners = [("/flask", WsgiAdapter(app, mount_prefix="/flask"), "wsgi")]
     result = _mount_dispatch_dispatch_single(req, {}, mount_runners)
     assert result.status == 200
     assert result.body == b"wsgi"
@@ -136,7 +131,7 @@ def test_mount_dispatch_dispatch_asgi_mount() -> None:
     pool = EventLoopPool(size=1)
     try:
         partitioned = partition_batch([req], {}, mount_runners)
-        dispatch_batch(partitioned, mount_runners, pool, submit=lambda _r: None)
+        dispatch_batch(partitioned, mount_runners, pool)
     finally:
         pool.stop()
     assert len(spawned) == 1
@@ -166,24 +161,24 @@ def test_mount_dispatch_native_handler_takes_priority() -> None:
     assert result.body == b"native wins"
 
 
-def test_build_mount_adapters_auto_detection_wsgi() -> None:
+def test_instantiate_mount_runners_auto_detection_wsgi() -> None:
     def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
         return []
 
-    result = _build_mount_adapters([("/wsgi", wsgi_app, "auto")])
+    result = _instantiate_mount_runners([("/wsgi", wsgi_app, "auto")])
     assert result[0][2] == "wsgi"
 
 
-def test_build_mount_adapters_auto_detection_asgi() -> None:
+def test_instantiate_mount_runners_auto_detection_asgi() -> None:
     async def asgi_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         pass
 
-    result = _build_mount_adapters([("/asgi", asgi_app, "auto")])
+    result = _instantiate_mount_runners([("/asgi", asgi_app, "auto")])
     assert result[0][2] == "asgi"
 
 
-def test_build_mount_adapters_explicit_protocol_preserved() -> None:
-    result = _build_mount_adapters([("/x", lambda: None, "wsgi")])
+def test_instantiate_mount_runners_explicit_protocol_preserved() -> None:
+    result = _instantiate_mount_runners([("/x", lambda: None, "wsgi")])
     assert result[0][2] == "wsgi"
 
 

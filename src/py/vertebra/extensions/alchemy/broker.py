@@ -1,7 +1,5 @@
 """SQLAlchemy session connection leasing broker and transport integration."""
 
-from __future__ import annotations
-
 import contextlib
 import threading
 from collections.abc import AsyncGenerator, Awaitable, Generator

@@ -210,11 +210,11 @@ class A2AHttpHandler:
         card_opt = dict(self.config.agent_card_route_opt)
         for method, path in self.route_bindings():
             if (method, path) in rest_templates:
-                app._route(method, path)(rest_endpoint(self._rest_resolver(method, path)))
+                app.route(path, http_method=method)(rest_endpoint(self._rest_resolver(method, path)))
             elif path == self._card_path and card_opt:
                 app.add_route(Route(method=method, path=path, handler=endpoint, opt=dict(card_opt)))
             else:
-                app._route(method, path)(endpoint)
+                app.route(path, http_method=method)(endpoint)
         if self.request_handler is not None and self._rpc_path != "/":
             for method in ("POST", "OPTIONS"):
                 app.add_route(
@@ -922,7 +922,7 @@ class A2AHttpHandler:
         identifier = envelope.id
         if identifier is msgspec.UNSET:
             return None, True, envelope.method, envelope.params
-        return cast("str | int | None", identifier), False, envelope.method, envelope.params
+        return identifier, False, envelope.method, envelope.params
 
     def _decode_rpc_operation(
         self,

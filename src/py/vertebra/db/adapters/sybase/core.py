@@ -1,7 +1,5 @@
 """SAP ASE / Sybase (TDS 5.0) native module loader, normalizers, and client factories."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, Final
 
 from vertebra.db.driver._common import SYBASE_DIALECT_TAG, normalize_tls_profile
@@ -47,7 +45,7 @@ class SybaseCore:
         return normalized
 
     @classmethod
-    def create_sync_rust_client(cls, config: SybaseConfig) -> SyncSybaseClient:
+    def create_sync_rust_client(cls, config: "SybaseConfig") -> "SyncSybaseClient":
         """Instantiate the native Rust ``SyncSybaseClient`` from ``config``."""
         sybase_mod = cls.require_native_module()
         kwargs = cls._build_rust_client_kwargs(config)
@@ -55,7 +53,7 @@ class SybaseCore:
         return client
 
     @classmethod
-    def create_async_rust_client(cls, config: SybaseConfig) -> AsyncSybaseClient:
+    def create_async_rust_client(cls, config: "SybaseConfig") -> "AsyncSybaseClient":
         """Instantiate the native Rust ``AsyncSybaseClient`` from ``config``."""
         sybase_mod = cls.require_native_module()
         kwargs = cls._build_rust_client_kwargs(config)
@@ -70,7 +68,7 @@ class SybaseCore:
         return str(rewritten), int(count)
 
     @staticmethod
-    def _build_rust_client_kwargs(config: SybaseConfig) -> dict[str, Any]:
+    def _build_rust_client_kwargs(config: "SybaseConfig") -> dict[str, Any]:
         """Build the single-session native client keyword arguments from ``config``."""
         return {
             "host": config.host,

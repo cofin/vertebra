@@ -12,8 +12,6 @@ Covers:
 - DuckDB adapter module zero-`to_thread` and zero-legacy-import gate
 """
 
-from __future__ import annotations
-
 import ast
 import importlib
 import inspect

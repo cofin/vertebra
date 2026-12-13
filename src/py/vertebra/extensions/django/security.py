@@ -1,7 +1,5 @@
 """Rust-backed RateLimitGuard, JWTAuthGuard, JWKSVerifier, and SecurityBridge for Django."""
 
-from __future__ import annotations
-
 import inspect
 from typing import TYPE_CHECKING, Any
 
@@ -70,7 +68,7 @@ class SecurityBridge:
         """Configured ``JWKSVerifier`` if enabled."""
         return self._jwks
 
-    def create_middleware(self, get_response: Callable[[Any], Any]) -> Callable[[Any], Any]:
+    def create_middleware(self, get_response: "Callable[[Any], Any]") -> "Callable[[Any], Any]":
         """Build a Django sync or async middleware enforcing rate limits and Bearer JWT/JWKS verification."""
         django_http = ensure_module("django.http", package="django")
 

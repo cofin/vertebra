@@ -1,7 +1,5 @@
 """Standalone SQL, SQLAlchemy `+vtb`, and SQLSpec adapter benchmark comparators."""
 
-from __future__ import annotations
-
 from tools.benchmarks.adapters.sql.advanced_alchemy import capture_advanced_alchemy_report
 from tools.benchmarks.adapters.sql.cli import main
 from tools.benchmarks.adapters.sql.common import (

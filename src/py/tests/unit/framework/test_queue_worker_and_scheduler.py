@@ -1,7 +1,5 @@
 """Unit tests for distributed queue workers, retry/DLQ lifecycle, cron scheduler, and Django tasks."""
 
-from __future__ import annotations
-
 import asyncio
 import time
 import uuid

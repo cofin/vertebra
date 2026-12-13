@@ -1,7 +1,5 @@
 """Starlette plugin activating Vertebra Rust accelerations, fastpath dispatch, and lifespans."""
 
-from __future__ import annotations
-
 import contextlib
 import gzip
 import hashlib
@@ -53,15 +51,15 @@ class StarletteOffloadMiddleware:
 
     __slots__ = ("_plugin", "app")
 
-    def __init__(self, app: Any, *, plugin: VertebraPlugin) -> None:
+    def __init__(self, app: Any, *, plugin: "VertebraPlugin") -> None:
         self.app = app
         self._plugin = plugin
 
     async def __call__(
         self,
         scope: dict[str, Any],
-        receive: Callable[..., Any],
-        send: Callable[..., Any],
+        receive: "Callable[..., Any]",
+        send: "Callable[..., Any]",
     ) -> None:
         """Handle HTTP offload fast paths before falling back to the Starlette ASGI stack."""
         if scope.get("type") != "http":
@@ -367,7 +365,7 @@ class VertebraPlugin:
                 set_state_item(state, "vertebra_lifespan_active", False)
 
     @contextlib.contextmanager
-    def server_lifespan(self, app: Any) -> Generator[None]:
+    def server_lifespan(self, app: Any) -> "Generator[None]":
         """Ensure acceleration state is finalized when entering server lifespan."""
         self.ensure_finalized(app)
         try:
@@ -425,7 +423,7 @@ class VertebraPlugin:
         existing_lifespan = getattr(router, "lifespan_context", None)
 
         @contextlib.asynccontextmanager
-        async def _vertebra_lifespan(target_app: Any) -> AsyncGenerator[Any]:
+        async def _vertebra_lifespan(target_app: Any) -> "AsyncGenerator[Any]":
             self.ensure_finalized(target_app)
             target_state = ensure_app_state(target_app)
             set_state_item(target_state, "vertebra_lifespan_active", True)
@@ -469,7 +467,7 @@ class VertebraPlugin:
 
 
 @contextlib.contextmanager
-def enter_starlette_server_lifespan(app: Any) -> Generator[None]:
+def enter_starlette_server_lifespan(app: Any) -> "Generator[None]":
     """Finalize any registered VertebraPlugin on ``app`` before serving requests."""
     state = getattr(app, "state", None)
     plugin = get_state_item(state, "vertebra_plugin")
@@ -496,7 +494,7 @@ async def _run_lifecycle_hooks(app: Any, attr: str) -> None:
                 await res
 
 
-def _is_streaming_response_headers(headers: Sequence[tuple[bytes, bytes]]) -> bool:
+def _is_streaming_response_headers(headers: "Sequence[tuple[bytes, bytes]]") -> bool:
     content_type = get_header_value(headers, b"content-type")
     if content_type is not None and b"text/event-stream" in content_type.lower():
         return True
@@ -544,7 +542,7 @@ def _maybe_compress_body(
 
 
 async def _send_asgi_response(
-    send: Callable[..., Any],
+    send: "Callable[..., Any]",
     status: int,
     headers: list[tuple[bytes, bytes]],
     body: bytes | memoryview,

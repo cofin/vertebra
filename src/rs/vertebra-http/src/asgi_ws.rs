@@ -216,6 +216,7 @@ async fn dispatch_ws_op(
         body,
         path_params: Bytes::new(),
         peer_addr,
+        custom_method: Bytes::new(),
         reply,
     };
     let mut guard = match state.dispatcher.backend() {
@@ -379,8 +380,11 @@ fn client_chunk_limit(
             let cap = shm
                 .worker_request_payload_capacity(home.unwrap_or(0))
                 .unwrap_or(DEFAULT_CLIENT_CHUNK_BYTES);
-            // Reserve space for batch header (16), one TransportNode (56), path+query, and 10-byte op header.
-            let overhead = 16 + 56 + path_and_query.as_str().len() + 64;
+            // Reserve space for batch header (16), one TransportNode (64), path+query, and 10-byte op header.
+            let overhead = 16
+                + std::mem::size_of::<vertebra_core::transport::TransportNode>()
+                + path_and_query.as_str().len()
+                + 64;
             cap.saturating_sub(overhead)
                 .clamp(MIN_CLIENT_CHUNK_BYTES, DEFAULT_CLIENT_CHUNK_BYTES)
         }

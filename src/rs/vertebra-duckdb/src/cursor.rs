@@ -12,16 +12,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use duckdb::types::Value as DuckValue;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use vertebra_db::py_async::{
-    ReadyAwaitable, TaskAwaitable, ready_ok, spawn_rust_db_task_with_attr,
+    ReadyAwaitable, TaskAwaitable, ready_ok, spawn_blocking_completion_with_cancel,
 };
-use vertebra_db::py_cursor::lock_state;
+use vertebra_db::py_cursor::{lock_state, rows_to_structs};
+use vertebra_db::wire_encode::validate_json;
 
 use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::errors::DuckDBClientError;
-use crate::inner::{CancelOnDropGuard, DuckDBInner, StatementOutcome};
+use crate::inner::{DuckDBInner, StatementOutcome};
 use crate::values::{duck_value_to_py, extract_bound_params, extract_parameter_sets};
 
 /// Reason a cursor rejects a call because of its own state.
@@ -160,15 +163,83 @@ pub(crate) fn names_to_py_tuple<'py>(
     PyTuple::new(py, names)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum JsonDecodeMode {
+    Decode,
+    Raw,
+}
+
+impl JsonDecodeMode {
+    pub(crate) fn parse(mode: &str) -> PyResult<Self> {
+        match mode {
+            "decode" => Ok(Self::Decode),
+            "raw" => Ok(Self::Raw),
+            _ => Err(PyValueError::new_err(
+                "json_decode_mode must be 'decode' or 'raw'",
+            )),
+        }
+    }
+
+    fn cell(
+        self,
+        py: Python<'_>,
+        flags: &[bool],
+        idx: usize,
+        value: &DuckValue,
+    ) -> PyResult<Py<PyAny>> {
+        static RAW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        static DECODE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        if let DuckValue::Text(text) = value
+            && flags.get(idx) == Some(&true)
+        {
+            let convert = match self {
+                Self::Decode => DECODE.import(py, "vertebra.utils.serializers", "decode_json")?,
+                Self::Raw => {
+                    validate_json(text.as_bytes()).map_err(PyValueError::new_err)?;
+                    RAW.import(py, "msgspec", "Raw")?
+                }
+            };
+            return Ok(convert.call1((text.as_bytes(),))?.unbind());
+        }
+        duck_value_to_py(py, value)
+    }
+}
+
+pub(crate) fn outcome_to_structs<'py>(
+    py: Python<'py>,
+    outcome: StatementOutcome,
+    schema_type: &Bound<'py, PyAny>,
+    mode: JsonDecodeMode,
+) -> PyResult<Bound<'py, PyList>> {
+    rows_to_structs(
+        py,
+        outcome.columns.as_deref().unwrap_or_default(),
+        &outcome.rows,
+        schema_type,
+        |py, idx, value| mode.cell(py, &outcome.json_col_flags, idx, value),
+    )
+}
+
 pub(crate) fn outcome_to_rows<'py>(
     py: Python<'py>,
     outcome: StatementOutcome,
+    mode: JsonDecodeMode,
 ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyTuple>)> {
     let Some(columns) = outcome.columns else {
         return Ok((PyList::empty(py), PyTuple::empty(py)));
     };
-    let rows = rows_to_py_list(py, outcome.rows)?;
     let names = names_to_py_tuple(py, &columns)?;
+    if outcome.json_col_flags.is_empty() {
+        return Ok((rows_to_py_list(py, outcome.rows)?, names));
+    }
+    let rows = PyList::empty(py);
+    let mut cells = Vec::with_capacity(columns.len());
+    for row in outcome.rows {
+        for (idx, value) in row.iter().enumerate() {
+            cells.push(mode.cell(py, &outcome.json_col_flags, idx, value)?);
+        }
+        rows.append(PyTuple::new(py, cells.drain(..))?)?;
+    }
     Ok((rows, names))
 }
 
@@ -412,6 +483,7 @@ impl SyncDuckDBCursor {
             if param_sets.is_empty() {
                 return Ok(StatementOutcome {
                     columns: None,
+                    json_col_flags: Vec::new(),
                     rows: Vec::new(),
                     rowcount: 0,
                 });
@@ -464,22 +536,26 @@ impl SyncDuckDBCursor {
 struct ExecutingGuard {
     state: Arc<Mutex<CursorState>>,
     executing: Arc<AtomicBool>,
-    settled: bool,
+    settled: AtomicBool,
 }
 
 impl ExecutingGuard {
-    fn settle_with(mut self, apply: impl FnOnce(&mut CursorState)) {
-        apply(&mut lock_state(&self.state));
-        self.settled = true;
+    fn settle_with(&self, apply: impl FnOnce(&mut CursorState)) {
+        let mut state = lock_state(&self.state);
+        // Cancellation and completion race to settle one statement. A late completion
+        // must never overwrite a result from a subsequent execute on the same cursor.
+        if !self.settled.swap(true, Ordering::AcqRel) {
+            apply(&mut state);
+            self.executing.store(false, Ordering::Release);
+        }
     }
 }
 
 impl Drop for ExecutingGuard {
     fn drop(&mut self) {
-        if !self.settled {
-            lock_state(&self.state).clear_result();
+        if !self.settled.load(Ordering::Acquire) {
+            self.settle_with(CursorState::clear_result);
         }
-        self.executing.store(false, Ordering::Release);
     }
 }
 
@@ -524,20 +600,19 @@ impl AsyncDuckDBCursor {
         Ok(ExecutingGuard {
             state: Arc::clone(&self.state),
             executing: Arc::clone(&self.executing),
-            settled: false,
+            settled: AtomicBool::new(false),
         })
     }
 
     /// Spawn one statement call and resolve its awaitable to the cursor object.
     ///
-    /// Dropping the future before the blocking call returns interrupts the statement
-    /// through the cancel-on-drop guard and clears the result through the in-flight guard.
-    fn spawn_statement<F>(
-        slf: &Bound<'_, Self>,
+    /// Cancelling or dropping the awaitable interrupts only the matching statement.
+    fn spawn_statement<'py, F>(
+        slf: &Bound<'py, Self>,
         guard: ExecutingGuard,
         begin: bool,
         run: F,
-    ) -> PyResult<TaskAwaitable>
+    ) -> PyResult<Bound<'py, TaskAwaitable>>
     where
         F: FnOnce(&DuckDBInner, &Arc<AtomicBool>) -> Result<StatementOutcome, DuckDBClientError>
             + Send
@@ -545,31 +620,26 @@ impl AsyncDuckDBCursor {
     {
         let inner = Arc::clone(&slf.get().inner);
         let cancel_flag = inner.register_cancel_flag();
-        let mut drop_guard = CancelOnDropGuard::new(Arc::clone(&inner), Arc::clone(&cancel_flag));
+        let cancel_inner = Arc::clone(&inner);
+        let cancel = Arc::clone(&cancel_flag);
         let cursor = slf.clone().unbind();
-        spawn_rust_db_task_with_attr(
+        let guard = Arc::new(guard);
+        let cancel_guard = Arc::clone(&guard);
+        spawn_blocking_completion_with_cancel(
             slf.py(),
-            async move {
-                let joined = tokio::task::spawn_blocking(move || {
+            move || {
+                let result = (|| {
                     if begin && !inner.in_transaction.load(Ordering::Acquire) {
                         inner.begin_tx(&cancel_flag)?;
                     }
                     run(&inner, &cancel_flag)
-                })
-                .await;
-                let result = match joined {
-                    Ok(result) => {
-                        drop_guard.mark_completed();
-                        result
-                    }
-                    Err(e) => Err(DuckDBClientError::Operational(e.to_string())),
-                };
+                })();
                 match result {
                     Ok(outcome) => Ok((outcome, guard)),
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |_py, (outcome, guard): (StatementOutcome, ExecutingGuard)| {
+            move |_py, (outcome, guard): (StatementOutcome, Arc<ExecutingGuard>)| {
                 guard.settle_with(|state| {
                     if state.closed {
                         state.clear_result();
@@ -579,9 +649,13 @@ impl AsyncDuckDBCursor {
                 });
                 Ok(cursor.into_any())
             },
-            |py, (err, guard): (DuckDBClientError, ExecutingGuard)| {
+            |py, (err, guard): (DuckDBClientError, Arc<ExecutingGuard>)| {
                 guard.settle_with(CursorState::clear_result);
                 err.into_py_err(py)
+            },
+            move || {
+                cancel_inner.interrupt_matching(&cancel);
+                cancel_guard.settle_with(CursorState::clear_result);
             },
             DUCKDB_COMPLETION_DRAINER_ATTR,
         )
@@ -644,7 +718,7 @@ impl AsyncDuckDBCursor {
         slf: &Bound<'py, Self>,
         sql: &str,
         params: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let py = slf.py();
         let this = slf.get();
         let guard = this.begin_statement(py)?;
@@ -659,7 +733,7 @@ impl AsyncDuckDBCursor {
         slf: &Bound<'py, Self>,
         sql: &str,
         seq_of_params: &Bound<'py, PyAny>,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let py = slf.py();
         let this = slf.get();
         let guard = this.begin_statement(py)?;
@@ -670,6 +744,7 @@ impl AsyncDuckDBCursor {
             if param_sets.is_empty() {
                 return Ok(StatementOutcome {
                     columns: None,
+                    json_col_flags: Vec::new(),
                     rows: Vec::new(),
                     rowcount: 0,
                 });

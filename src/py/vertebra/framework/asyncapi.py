@@ -1,7 +1,5 @@
 """AsyncAPI 3.0.0 specification generator for WebSocket, SSE, and pub/sub channels."""
 
-from __future__ import annotations
-
 import inspect
 import re
 import typing
@@ -139,7 +137,7 @@ class AsyncAPISpecBuilder:
         return MappingProxyType(self._operations)
 
     @classmethod
-    def from_channels(cls, bus: ChannelBus, config: AsyncAPIConfig | None = None) -> AsyncAPISpecBuilder:
+    def from_channels(cls, bus: "ChannelBus", config: AsyncAPIConfig | None = None) -> "AsyncAPISpecBuilder":
         """Build an AsyncAPISpecBuilder from a ChannelBus instance."""
         builder = cls(config=config)
         channels = bus.channels if hasattr(bus, "channels") else ()
@@ -268,7 +266,7 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         self,
         config: AsyncAPIConfig | None = None,
         *,
-        channel_bus: ChannelBus | None = None,
+        channel_bus: "ChannelBus | None" = None,
         channels: Mapping[str, AsyncChannelDef] | None = None,
         servers: Mapping[str, AsyncServerDef] | None = None,
         operations: Mapping[str, AsyncOperationDef] | None = None,
@@ -299,7 +297,7 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         """Incremental AsyncAPISpecBuilder accumulated across app init and route registration."""
         return self._builder
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Populate state, import configured and bus channels, and mount the AsyncAPI schema route."""
         app_config.state["asyncapi_plugin"] = self
         app_config.state["asyncapi_builder"] = self._builder

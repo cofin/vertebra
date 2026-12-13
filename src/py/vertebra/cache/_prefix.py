@@ -1,7 +1,5 @@
 """Relative key-prefix resolution for wrappers backed by ``SyncCacheStore`` or ``AsyncCacheStore``."""
 
-from __future__ import annotations
-
 from typing import Any
 
 __all__ = ("resolve_relative_key_prefix",)

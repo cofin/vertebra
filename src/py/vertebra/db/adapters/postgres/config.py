@@ -1,7 +1,5 @@
 """PostgreSQL configuration supporting Cloud SQL, AlloyDB, and PgBouncer/PgCat/pgdog poolers."""
 
-from __future__ import annotations
-
 import re
 from collections.abc import Mapping
 from typing import Any, ClassVar, Final, Literal, Self
@@ -43,7 +41,7 @@ type PoolerMode = Literal["direct", "transaction", "session", "statement", "auto
 _DSN_PASSWORD_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(password\s*=\s*)('[^']*'|\"[^\"]*\"|\S+)")
 
 
-class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
+class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     """PostgreSQL configuration supporting Cloud SQL, AlloyDB, and PgBouncer/PgCat/pgdog poolers."""
 
     dialect: ClassVar[str] = "postgres"
@@ -190,7 +188,7 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
             f"token_provider={provider_name!r})"
         )
 
-    def derive_direct_config(self) -> PostgreSQLConfig:
+    def derive_direct_config(self) -> "PostgreSQLConfig":
         """Return a session-mode PostgreSQLConfig targeting `effective_direct_dsn` (`sqlspec>=0.68.0`)."""
         if not self.direct_dsn:
             return self

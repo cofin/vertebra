@@ -1,7 +1,5 @@
 """BigQuery Litestar session store backed by GoogleSQL ``MERGE`` and ``PARTITION BY DATE(expires_at)``."""
 
-from __future__ import annotations
-
 import base64
 import binascii
 from datetime import datetime

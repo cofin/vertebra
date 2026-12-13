@@ -1,7 +1,5 @@
 """Bounded cache of encoded MCP list-result pages keyed by request visibility."""
 
-from __future__ import annotations
-
 import hashlib
 import threading
 from collections import OrderedDict
@@ -22,7 +20,7 @@ class CatalogPage(msgspec.Struct, frozen=True, gc=False):
     digest: bytes
 
     @classmethod
-    def from_body(cls, body: bytes) -> CatalogPage:
+    def from_body(cls, body: bytes) -> "CatalogPage":
         """Build a page from encoded result bytes, computing the digest once."""
         return cls(body, hashlib.sha256(body).digest())
 
@@ -48,7 +46,7 @@ class CatalogPageCache:
         self._lock = threading.Lock()
         self._pages: OrderedDict[Hashable, CatalogPage] = OrderedDict()
 
-    def get(self, key: Hashable) -> CatalogPage | None:
+    def get(self, key: "Hashable") -> CatalogPage | None:
         """Return the page stored under ``key`` and mark it most recently used."""
         with self._lock:
             page = self._pages.get(key)
@@ -56,7 +54,7 @@ class CatalogPageCache:
                 self._pages.move_to_end(key)
             return page
 
-    def put(self, key: Hashable, body: bytes) -> CatalogPage:
+    def put(self, key: "Hashable", body: bytes) -> CatalogPage:
         """Store ``body`` under ``key``, evicting the least recently used page when full."""
         page = CatalogPage.from_body(body)
         with self._lock:

@@ -1,7 +1,5 @@
 """BigQuery partitioned and clustered SQLSpec event queue store."""
 
-from __future__ import annotations
-
 from typing import Any, ClassVar, NotRequired
 
 from sqlspec.config import EventsConfig

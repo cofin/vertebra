@@ -1,7 +1,5 @@
 """Shared in-memory test doubles for distributed queue and notification unit suites."""
 
-from __future__ import annotations
-
 import asyncio
 import collections
 import time

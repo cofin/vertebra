@@ -1,7 +1,5 @@
 """Asynchronous base driver contracts for Vertebra database drivers."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager

@@ -4,8 +4,6 @@ This module provides PromptController and SkillController alongside @prompt and 
 decorators for grouping tools, prompts, and resources with shared guards and instructions.
 """
 
-from __future__ import annotations
-
 import functools
 import inspect
 import types

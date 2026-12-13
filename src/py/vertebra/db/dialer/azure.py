@@ -1,7 +1,5 @@
 """Zero-sidecar Microsoft Azure Entra ID TLS and OAuth2 database dialers."""
 
-from __future__ import annotations
-
 import os
 from collections.abc import Callable
 from typing import Any, Final

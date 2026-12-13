@@ -1,7 +1,5 @@
 """Unit tests for Oracle AQ notifications, listeners, channel validation, and change feeds."""
 
-from __future__ import annotations
-
 from collections import deque
 
 import pytest
@@ -90,6 +88,20 @@ async def test_oracle_notification_and_listener_exports_validation_and_fail_loud
         assert listener.is_closed is True
         await listener.close()
         assert await listener.next_notification(timeout=0.05) is None
+    finally:
+        await client.close()
+
+
+@pytest.mark.anyio
+async def test_enqueue_propagates_worker_connection_errors() -> None:
+    client = _oracle.AsyncOracleClient(
+        host="127.0.0.1", port=_reserve_closed_local_port(), user="app", password="secret", connect_timeout=0.5
+    )
+    try:
+        with pytest.raises(ConnectionFailure) as exc:
+            await client.enqueue_notification(queue_name="VTB_AQ_ORDERS", payload=b"order")
+        assert exc.value.sqlstate == "08006"
+        assert exc.value.is_transient is True
     finally:
         await client.close()
 

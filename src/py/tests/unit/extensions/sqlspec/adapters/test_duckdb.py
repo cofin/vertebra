@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec DuckDB adapter."""
 
-from __future__ import annotations
-
 import importlib.util
 import sys
 from datetime import UTC, datetime, timedelta
@@ -58,8 +56,37 @@ from vertebra.extensions.sqlspec.adapters.duckdb.adk import (
     DuckDBSyncADKMemoryStore,
     DuckDBSyncADKStore,
 )
+from vertebra.extensions.sqlspec.adapters.duckdb.core import (
+    build_statement_config,
+    default_statement_config,
+    duckdb_json_dict,
+)
 from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.serializers import decode_json, encode_json
+
+
+def test_duckdb_connection_cache_settings_are_opt_in() -> None:
+    options = ("parquet_metadata_cache", "httpfs_connection_caching", "enable_http_metadata_cache")
+    defaults = build_duckdb_connection_config()
+    for name in options:
+        assert getattr(defaults, name) is False
+        explicit = build_duckdb_connection_config(connection_config={name: True})
+        assert getattr(explicit, name) is True
+        assert all(not getattr(explicit, other) for other in options if other != name)
+
+
+def test_duckdb_statement_config_keeps_custom_codecs_local() -> None:
+    custom = build_statement_config(json_serializer=repr)
+    assert custom.parameter_config.json_serializer is repr
+    assert custom.parameter_config.json_deserializer is decode_json
+    default = default_statement_config()
+    assert default.parameter_config.json_serializer is encode_json
+    assert default.parameter_config.json_deserializer is decode_json
+    assert default.parameter_config is not default_statement_config().parameter_config
+    raw = memoryview(b'{"n": 7}')
+    assert duckdb_json_dict(raw) == {"n": 7}
+    assert duckdb_json_dict(raw, deserializer=lambda text: {"input": text}) == {"input": '{"n": 7}'}
 
 
 def test_duckdb_copy_ordering_arrow_divergence_savepoints_and_stores() -> None:
@@ -199,7 +226,7 @@ async def test_duckdb_session_context_isolation_streams_and_mark_closed() -> Non
         )
         assert "FORMAT PARQUET" in compiled_copy.upper()
         assert copy_params == (11, "/tmp/out.parquet")
-        d1._open_streams.append(sync_stream)
+        d1._register_open_stream(sync_stream)
     assert sync_stream.closed is True
     with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
         _ = d1.connection.execute("SELECT 1")
@@ -222,7 +249,7 @@ async def test_duckdb_session_context_isolation_streams_and_mark_closed() -> Non
         assert isinstance(ad2, DuckDBAsyncDriver)
         assert ad1.native_driver is async_conn
         assert ad2.native_driver is async_conn
-        ad1._open_streams.append(async_stream)
+        ad1._register_open_stream(async_stream)
     assert async_stream.closed is True
     with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
         _ = ad1.connection.execute("SELECT 1")

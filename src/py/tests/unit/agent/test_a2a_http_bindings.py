@@ -1,7 +1,5 @@
 """Unit tests for A2A X-A2A-Tenant fallback precedence and agent_card_route_opt."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 
 import pytest

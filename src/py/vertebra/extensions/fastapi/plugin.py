@@ -1,7 +1,5 @@
 """FastAPI plugin activating Vertebra Rust accelerations, CompiledDependantPlan, and docs."""
 
-from __future__ import annotations
-
 import contextlib
 import weakref
 from typing import TYPE_CHECKING, Any, cast
@@ -60,7 +58,7 @@ class FastAPIOffloadMiddleware:
         self,
         app: Any,
         *,
-        plugin: VertebraPlugin,
+        plugin: "VertebraPlugin",
         app_ref: Any = None,
     ) -> None:
         self._next_app = app
@@ -272,7 +270,7 @@ class VertebraPlugin:
         )
 
     @contextlib.contextmanager
-    def server_lifespan(self, app: Any) -> Generator[None]:
+    def server_lifespan(self, app: Any) -> "Generator[None]":
         """Ensure acceleration state is finalized when entering server lifespan."""
         self.ensure_finalized(app)
         yield
@@ -323,7 +321,7 @@ class VertebraPlugin:
 
 
 @contextlib.contextmanager
-def enter_fastapi_server_lifespan(app: Any) -> Generator[None]:
+def enter_fastapi_server_lifespan(app: Any) -> "Generator[None]":
     """Finalize any registered VertebraPlugin on ``app`` before serving requests."""
     state = getattr(app, "state", None)
     plugin = get_state_item(state, "vertebra_plugin")
@@ -352,7 +350,7 @@ def _wrap_lifespan_context(plugin: VertebraPlugin, app: Any) -> None:
         return
 
     @contextlib.asynccontextmanager
-    async def _vertebra_lifespan(lifespan_app: Any) -> AsyncGenerator[Any]:
+    async def _vertebra_lifespan(lifespan_app: Any) -> "AsyncGenerator[Any]":
         plugin.ensure_finalized(lifespan_app)
         if callable(previous_lifespan):
             async with cast(

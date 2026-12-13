@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import struct
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import Any
@@ -60,6 +61,7 @@ _OUT_CLOSE_HEADER_STRUCT = struct.Struct("<BHH")
 _U16_LE_STRUCT = struct.Struct("<H")
 _SENTINEL: dict[str, Any] = {"type": "__vertebra.ws.eof__"}
 _SESSION_OWNERS: dict[int, tuple["AsgiWebSocketRegistry", asyncio.AbstractEventLoop]] = {}
+_SESSION_OWNERS_LOCK = threading.Lock()
 
 
 class AsgiWebSocketTarget(msgspec.Struct, frozen=True):
@@ -185,9 +187,14 @@ class AsgiWebSocketRegistry:
         payload = body[_OP_HEADER_STRUCT.size :]
         if op == OP_OPEN:
             await self._handle_open(req, conn_id, payload)
-        elif conn_id not in self._sessions and (owner := _SESSION_OWNERS.get(conn_id)) is not None:
-            await self._forward(owner, req)
-        elif op in (OP_TEXT, OP_BINARY):
+            return
+        if conn_id not in self._sessions:
+            with _SESSION_OWNERS_LOCK:
+                owner = _SESSION_OWNERS.get(conn_id)
+            if owner is not None:
+                await self._forward(owner, req)
+                return
+        if op in (OP_TEXT, OP_BINARY):
             await self._handle_frame(req.request_id, conn_id, op, payload)
         elif op == OP_CLOSE:
             await self._handle_close(req.request_id, conn_id, payload)
@@ -199,7 +206,7 @@ class AsgiWebSocketRegistry:
         sessions = list(self._sessions.values())
         self._sessions.clear()
         for session in sessions:
-            _SESSION_OWNERS.pop(session.conn_id, None)
+            _release_session_owner(session.conn_id, self, session.loop)
             session.closed = True
             self._enqueue_disconnect_nowait(session, code, reason)
         tasks = [task for task in self._tasks if not task.done()]
@@ -223,13 +230,23 @@ class AsgiWebSocketRegistry:
             operation.close()
             self._submit_raw(req.request_id, 410, b"")
             return
-        await asyncio.wrap_future(future)
+        try:
+            await asyncio.wrap_future(future)
+        except RuntimeError:
+            self._submit_raw(req.request_id, 410, b"")
+            return
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
+            self._submit_raw(req.request_id, 410, b"")
+            return
 
     def _drop_session(self, conn_id: int) -> "_ActiveSession | None":
         """Remove a session from this registry and from the process-wide owner map."""
         session = self._sessions.pop(conn_id, None)
         if session is not None:
-            _SESSION_OWNERS.pop(conn_id, None)
+            _release_session_owner(session.conn_id, self, session.loop)
         return session
 
     def _resolve_target(self, raw_path: bytes) -> tuple[AsgiWebSocketTarget, str, bytes, str] | None:
@@ -319,9 +336,10 @@ class AsgiWebSocketRegistry:
         incoming: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_INCOMING_QUEUE_MAX)
         outgoing: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_OUTGOING_QUEUE_MAX)
         handshake_future: asyncio.Future[WebSocketHandshakeResult] = loop.create_future()
-        session = _ActiveSession(conn_id, req.request_id, incoming, outgoing)
+        session = _ActiveSession(conn_id, req.request_id, incoming, outgoing, loop)
         self._sessions[conn_id] = session
-        _SESSION_OWNERS[conn_id] = (self, loop)
+        with _SESSION_OWNERS_LOCK:
+            _SESSION_OWNERS[conn_id] = (self, loop)
 
         app_task = loop.create_task(
             self._drive_app(target.app, scope, incoming, outgoing, handshake_future),
@@ -592,6 +610,7 @@ class _ActiveSession:
         "closed",
         "conn_id",
         "incoming",
+        "loop",
         "open_request_id",
         "outgoing",
         "pending_bytes",
@@ -605,16 +624,26 @@ class _ActiveSession:
         open_request_id: int,
         incoming: asyncio.Queue[dict[str, Any]],
         outgoing: asyncio.Queue[dict[str, Any]],
+        loop: asyncio.AbstractEventLoop,
     ) -> None:
         self.conn_id = conn_id
         self.open_request_id = open_request_id
         self.incoming = incoming
         self.outgoing = outgoing
+        self.loop = loop
         self.pending_op: int = 0
         self.pending_chunks: list[bytes] = []
         self.pending_bytes: int = 0
         self.closed = False
         self.app_task: asyncio.Task[None] | None = None
+
+
+def _release_session_owner(conn_id: int, registry: AsgiWebSocketRegistry, loop: asyncio.AbstractEventLoop) -> None:
+    """Remove a session owner entry only when it still matches `(registry, loop)`."""
+    with _SESSION_OWNERS_LOCK:
+        current = _SESSION_OWNERS.get(conn_id)
+        if current is not None and current[0] is registry and current[1] is loop:
+            _SESSION_OWNERS.pop(conn_id, None)
 
 
 def _decode_open_meta(payload: bytes) -> tuple[bool, str, int, bytes] | None:

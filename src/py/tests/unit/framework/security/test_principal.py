@@ -1,7 +1,5 @@
 """Unit tests for Principal, SecurityContext, RBAC/ABAC guards, and security package exports."""
 
-from __future__ import annotations
-
 import gc
 import hashlib
 import hmac

@@ -1,7 +1,5 @@
 """Unit tests for vertebra.utils.correlation."""
 
-from __future__ import annotations
-
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -19,7 +17,7 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture(autouse=True)
-def _reset_correlation_context() -> Iterator[None]:
+def _reset_correlation_context() -> "Iterator[None]":
     """Ensure CorrelationContext is clean before and after each test."""
     CorrelationContext.clear()
     yield

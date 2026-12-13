@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 6be10342
   - by: agent:flow-executor
     at: "2026-11-29T22:00:00Z"
     commit: d45b88de
@@ -29,6 +32,27 @@ verified:
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
 sources:
+  - id: dev-hmr
+    resource: repo:src/rs/vertebra-http/src/hmr.rs::HMR_BOOT_PATH
+    title: Development assets and socket keepalive
+  - id: stage-bundle
+    resource: repo:src/ts/vertebra-client/scripts/sync-bundle.mjs
+    title: Wheel asset staging
+  - id: boot-middleware
+    resource: repo:src/py/vertebra/framework/dev.py::DevMiddleware
+    title: Development HTML injection
+  - id: lazy-subscribe
+    resource: repo:src/ts/vertebra-client/src/client/client.ts::subscribe
+    title: WebSocket subscription lifecycle
+  - id: pointer-write
+    resource: repo:src/ts/vertebra-client/src/agent/a2ui/pointer.ts
+    title: JSON Pointer updates
+  - id: acp-dispatch
+    resource: repo:src/ts/vertebra-client/src/acp/client.ts::dispatchSessionUpdate
+    title: Notification ordering
+  - id: cache-version
+    resource: repo:src/ts/vertebra-client/src/react/cache.ts::versionOf
+    title: Per-key versions
   - id: src-vertebra-bundler-src-lib-rs
     resource: repo:src/rs/vertebra-bundler/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/lib.rs)"
@@ -108,8 +132,10 @@ sources:
 <!-- truth: start -->
 - `vertebra._bundler` (`Bundler`, `SourceWatcher`, `SSRPool`), `vertebra.build`, and `@vertebra/client` (`18` subpath exports including `./csrf`, `./router`, `./webmcp`, and `./agent`) form Vertebra's integrated frontend transform, HMR, SSR, and typed client SDK surface.
 - `BuildConfig` supports `frontend_root` (`frontend-root`, `js_dir`, `js-dir` aliases) anchoring JS sources, `package.json`, `node_modules/`, `public/`, and `tsconfig.json` while `outdir` and `.vertebra/` remain at project root, HTML shell options (`title`, `root_id`, `html_template` injecting before `</head>`), and dedicated `target = "worker"` ESM bundles with `new URL(..., import.meta.url)` rewriting and manifest SRI.
-- `tsup.config.ts` stages built `@vertebra/client` bundles into `src/py/vertebra/server/_js/bundle/` for wheel distribution, with `DevMiddleware`, `load_client_subpaths()` (including `./csrf` in `_FALLBACK_CLIENT_SUBPATHS`), and `get_vertebra_client_vite_aliases()` falling back to `src/ts/vertebra-client/` in source checkouts.
+- `scripts/sync-bundle.mjs` stages the built SDK in `src/py/vertebra/server/_js/bundle/` for wheel distribution [^stage-bundle].
 - `RouteRegistry` (`Record<string, RouteDefinition>`), `routeUrl`, and `wsUrl` drive typed HTTP/WebSocket URL construction, `QueryCache` keeps `staleTime: 0` Suspense queries epoch-stable until `invalidate()`, `svelte/store` backs `@vertebra/client/svelte` without runes, HTMX guards `detail` and form encodings, and WebMCP combines fail-closed `requiresConfirmation` gating with a single-retry `-32003` server confirmation loop (`confirmationMode`, `confirmationEndpoint`, `csrf`, `approveConfirmation`, `MCPCallOptions.meta`).
+- `hmr.rs` serves `/__vertebra/hmr-boot.js`, accepts signals at `/__vertebra/hmr/signal` and sends updates over `/__vertebra/hmr` with a 20-second keepalive [^dev-hmr].
+- React subscribes to per-key snapshots through `QueryCache.versionOf(key)`, so unrelated cache updates leave the current snapshot stable [^cache-version].
 <!-- truth: end -->
 
 The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundler/src/lib.rs)[^src-vertebra-bundler-src-lib-rs] PyO3 extension, the [`vertebra.build`](../../../../../src/py/vertebra/build/__init__.py)[^src-build-init-py] package, and the [`@vertebra/client`](../../../../../src/ts/vertebra-client/src/index.ts)[^src-src-index-ts] TypeScript package. Mechanics live in [Bundler, HMR & SSR](../../architecture/frontend/bundler-hmr-and-ssr.md) and [Codegen & Inertia](../../architecture/frontend/codegen-and-inertia.md); packaging rules for the TS package live in [Client SDK Subpaths](../../patterns/typescript/client-and-adapter-subpaths.md).
@@ -140,11 +166,13 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 
 ## Dev HMR channels
 
-- **Rust endpoint (active)**: when `VERTEBRA_DEV=1` (set by `vtb dev`), `vertebra-http` [`hmr.rs`](../../../../../src/rs/vertebra-http/src/hmr.rs)[^src-vertebra-http-src-hmr-rs] serves `GET /__vertebra/hmr` (WebSocket upgrade or JSON status) and `POST /__vertebra/hmr/signal`. Events carry both `type` and `event` fields (`full-reload`, `types-update`). `HmrNotifier` posts to the signal path.
+- **Rust endpoint (active)**: when `VERTEBRA_DEV=1` (set by `vtb dev`), `vertebra-http` [`hmr.rs`](../../../../../src/rs/vertebra-http/src/hmr.rs)[^src-vertebra-http-src-hmr-rs] serves `GET /__vertebra/hmr` (WebSocket upgrade or JSON status) and `POST /__vertebra/hmr/signal`. Events carry both `type` and `event` fields (`full-reload`, `types-update`, `css-update`, `update`). The socket sends a ping every 20 seconds. The CLI sets `VERTEBRA_DEV_CLIENT_DIR` to the packaged JS directory for the boot script and its imports.
 - **Browser client**: `HotReloadClient` (`src/hmr/index.ts`) defaults to `/__vertebra/hmr`, reconnects with [`computeBackoffDelay`](../../../../../src/ts/vertebra-client/src/client/retry.ts)[^src-src-client-retry-ts] (up to 20 attempts, 1 s base, 30 s cap), times out pings at 45 s, handles `connected`, `update`, `css-update`, `full-reload`, `ping` (replies `pong`), `types-update`, and `vertebra:types-changed`, and renders `#__vertebra_error_overlay`.
-- **Python ASGI path**: [`DevMiddleware(app, type_bridge)`](../../../../../src/py/vertebra/framework/dev.py)[^src-framework-dev-py] serves `/__vertebra/types.d.ts`, `/types/version`, `/schemas.zod.ts`, `/schemas.valibot.ts`, `/routes.ts`, `/manifest.json`, `/client/hmr.js`, and a `/__vertebra/ws` socket fed by `broadcast_hmr_event`; it injects the HMR script into HTML responses. [`TypeBridge`](../../../../../src/py/vertebra/framework/dev.py) caches the generated files (including `schemas.valibot.ts`) and versions them with a 12-char SHA-256.
+- `DevMiddleware` injects an external module script into uncompressed HTML up to 8 MiB. It recalculates `content-length` and passes WebSockets through. CSP can permit the boot module using `script-src 'self'` [^boot-middleware].
 
 ## TypeScript SDK (`@vertebra/client`)
+
+`HttpClient.subscribe()` loads the WebSocket implementation on demand. Unsubscribing before the import resolves prevents a late subscription [^lazy-subscribe]. A2UI pointer writes copy only affected ancestors and isolate caller-owned values. ACP runs synchronous handlers immediately and queues later notifications while a promise is pending [^pointer-write][^acp-dispatch].
 
 | Symbol | Subpath / Source | Responsibility |
 | --- | --- | --- |
@@ -213,3 +241,10 @@ Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-buil
 [^src-src-router-ts]: `src/ts/vertebra-client/src/router.ts` — TypeScript client router module (src/ts/vertebra-client/src/router.ts).
 [^src-src-webmcp-ts]: `src/ts/vertebra-client/src/webmcp.ts` — TypeScript WebMCP client module (src/ts/vertebra-client/src/webmcp.ts).
 [^src-src-agent-index-ts]: `src/ts/vertebra-client/src/agent/index.ts` — TypeScript agent SDK module (src/ts/vertebra-client/src/agent/index.ts).
+[^dev-hmr]: `src/rs/vertebra-http/src/hmr.rs::HMR_BOOT_PATH` — Development assets and socket keepalive.
+[^stage-bundle]: `src/ts/vertebra-client/scripts/sync-bundle.mjs` — Wheel asset staging.
+[^boot-middleware]: `src/py/vertebra/framework/dev.py::DevMiddleware` — Development HTML injection.
+[^lazy-subscribe]: `src/ts/vertebra-client/src/client/client.ts::subscribe` — WebSocket subscription lifecycle.
+[^pointer-write]: `src/ts/vertebra-client/src/agent/a2ui/pointer.ts` — JSON Pointer updates.
+[^acp-dispatch]: `src/ts/vertebra-client/src/acp/client.ts::dispatchSessionUpdate` — Notification ordering.
+[^cache-version]: `src/ts/vertebra-client/src/react/cache.ts::versionOf` — Per-key versions.

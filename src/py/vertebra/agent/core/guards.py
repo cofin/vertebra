@@ -4,8 +4,6 @@ This module provides deterministic parent-to-child guard resolution across appli
 controller, and tool boundaries, supporting both native AgentContext guards and Litestar guards.
 """
 
-from __future__ import annotations
-
 import inspect
 import time
 from collections.abc import Callable, Coroutine, Mapping, Sequence
@@ -306,7 +304,7 @@ class GuardChain:
         return tuple(self._guards)
 
     @classmethod
-    def merge(cls, *layers: Sequence[GuardCallable]) -> GuardChain:
+    def merge(cls, *layers: Sequence[GuardCallable]) -> "GuardChain":
         """Merge multiple layers of guards preserving app -> controller -> handler order."""
         combined: list[GuardCallable] = []
         for layer in layers:

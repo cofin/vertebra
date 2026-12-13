@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec BigQuery ADK, event, reconcile, and migration stores."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import subprocess
@@ -39,7 +37,18 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQuerySyncDriver,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery import reconcile as bigquery_reconcile
+from vertebra.extensions.sqlspec.adapters.bigquery.adk._common import encode_json_text
 from vertebra.storage import SigningConfig, SyncObjectStore
+from vertebra.utils.serializers import decode_json
+
+
+def test_bigquery_adk_json_parameter_preserves_text_and_accepts_custom_bytes() -> None:
+    """PARSE_JSON receives JSON text for nested values and custom binary serializers."""
+    value = {"labels": ["α", "β"], "count": 2}
+    encoded = encode_json_text(value)
+    assert decode_json(encoded) == value
+    assert encode_json_text(encoded) == encoded
+    assert encode_json_text(value, serializer=lambda _: b'{"custom":true}') == '{"custom":true}'
 
 
 def test_bigquery_sync_adk_memory_artifact_litestar_and_event_stores() -> None:

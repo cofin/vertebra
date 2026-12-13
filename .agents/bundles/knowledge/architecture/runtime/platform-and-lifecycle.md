@@ -45,11 +45,11 @@ sources:
     resource: repo:src/py/vertebra/cli/dev.py
     title: "Python implementation module (src/py/vertebra/cli/dev.py)"
   - id: src-server-worker-py
-    resource: repo:src/py/vertebra/server/worker.py
-    title: "Python implementation module (src/py/vertebra/server/worker.py)"
+    resource: repo:src/py/vertebra/server/worker/runner.py
+    title: "Python implementation module (src/py/vertebra/server/worker/runner.py)"
   - id: src-server-responses-py
-    resource: repo:src/py/vertebra/server/_responses.py
-    title: "Worker executor lifecycle and response dispatch (src/py/vertebra/server/_responses.py)"
+    resource: repo:src/py/vertebra/server/responses/coercion.py
+    title: "Worker executor lifecycle and response dispatch (src/py/vertebra/server/responses/coercion.py)"
   - id: src-server-mounts-py
     resource: repo:src/py/vertebra/server/_mounts.py
     title: "Mount specification, lazy resolution, and sharded mount runners (src/py/vertebra/server/_mounts.py)"
@@ -75,8 +75,8 @@ sources:
     resource: repo:src/rs/vertebra-http/src/health.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/health.rs)"
   - id: src-vertebra-http-src-response-rs
-    resource: repo:src/rs/vertebra-http/src/response.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/response.rs)"
+    resource: repo:src/rs/vertebra-http/src/response/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/response/mod.rs)"
 ---
 
 # Server Platform & Process Lifecycle
@@ -99,18 +99,18 @@ This chapter covers the Python runtime that launches `vertebra-server` and execu
 - **Binary Discovery**: `find_server_binary` checks `VERTEBRA_SERVER_BINARY`, then `CARGO_TARGET_DIR/{release,debug}/vertebra-server[.exe]`, then packaged `vertebra/bin/vertebra-server[.exe]`, and finally workspace `target/` and `src/rs/target/` directories (preferring `release` over `debug` and choosing the newest binary by `st_mtime_ns` within the profile).
 - **Runtime & Shutdown Timeouts**: Applies `EmbeddedPythonRuntime.detect()` (`PYTHONHOME`, platform dynamic loader path, and POSIX shared `libpython` validation), exports `VERTEBRA_DRAIN_TIMEOUT_MS` and `VERTEBRA_SHUTDOWN_TIMEOUT_MS`, installs a scoped `SIGTERM` forwarder on the main thread, and on `KeyboardInterrupt` waits `shutdown_timeout_ms`, then (`_wait_or_force_stop`) sends `SIGINT` on POSIX (`SIGTERM` elsewhere), because a draining server ignores further `SIGTERM`s and exits on a second `SIGINT`, and sends `SIGKILL` if the server is still running 5 s later.
 
-## Worker Loop Lifecycle (`worker.py`)
+## Worker Loop Lifecycle (`worker/runner.py`)
 
-[`run_worker`](../../../../../src/py/vertebra/server/worker.py)[^src-server-worker-py] executes inside each embedded Python worker thread or SHM subprocess:
+[`run_worker`](../../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py] executes inside each embedded Python worker thread or SHM subprocess:
 
-1. Validates `SHMAllocationPolicy`, detects `CgroupQuota`, runs `GilAuditReport.audit()`, and applies optional Linux CPU affinity (`VERTEBRA_PIN_AFFINITY=1`/`true`) via `configure_worker_affinity` (`os.sched_setaffinity`). `Worker.handle_sigterm` enters lame-duck draining mode (`_lame_duck.enter_lame_duck()`).
+1. Validates `SHMAllocationPolicy`, runs `GilAuditReport.audit()`, and applies optional Linux CPU affinity (`VERTEBRA_PIN_AFFINITY=1`/`true`) via `configure_worker_affinity` (`os.sched_setaffinity`). `Worker.handle_sigterm` enters lame-duck draining mode (`_lame_duck.enter_lame_duck()`).
 2. Initializes transport (`init_transport(mode="shm")` when `VERTEBRA_TRANSPORT_MODE=shm`, else `init_transport()`).
 3. Compiles handler specs (`sync_inline`, `sync_thread`, or `async_native`), resolves lazy import-string mounts via [`resolve_mount_target`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] (raising `WorkerStartupError(prefix, "import")` on failure and running `ensure_vertebra_integration`), runs the root `Vertebra.startup()` on the primary loop (embedded worker threads and SHM worker processes both pass the app as `app_obj`; `WorkerStartupError("/", "lifespan")`), then enters each ASGI-resolved mount's lifespan (`Vertebra.startup()` for nested `Vertebra` mounts, otherwise `enter_litestar_server_lifespan`, the FastAPI server lifespan, and `AsgiLifespan`; `WorkerStartupError(prefix, "lifespan")`), all through the reference-counted `_enter_shared_lifespan` so worker threads sharing one app start it once per process, and instantiates mount runners (`WorkerStartupError(prefix, "rsgi_init")` on `__rsgi_init__` failure).
 4. Picks the loop mode:
    - Single-shard async/ASGI/RSGI/co-located-worker mode with a request `notify_fd >= 0`: runs `_run_inline_event_loop` splitting `_on_notify_readable` on `loop.add_reader(notify_fd, ...)` and `_drain_batches` (up to `_INLINE_DRAIN_BUDGET = 16` batches per turn with a 1-turn `call_soon` grace check before Dekker `prepare_request_sleep` / `cancel_request_sleep`).
    - Multi-loop free-threaded pools or platforms without a `notify_fd` (such as Windows): polls `get_batch` and dispatches async work via `EventLoopPool` (`spawn_batch` / `drive_*_batch`).
    - Pure-sync (`all_sync_native`) and mixed sync/async (`native_only`) native routes share a single-pass dispatch path flushing sync replies via `submit_batch_raw` and stepping async replies via `drive_native_batch`; single-root ASGI/RSGI/WSGI mounts call `drive_asgi_batch`, `drive_rsgi_batch`, or `drive_wsgi_batch` directly.
-5. On exit, stops co-located `WorkerRunner`, closes WebSocket bridges, shuts down the per-worker sync `executor` and cached [`shutdown_worker_executor(wait=True)`](../../../../../src/py/vertebra/server/_responses.py)[^src-server-responses-py], calls `shutdown_wsgi_executor()`, closes `lifespan_stack` (mount lifespans, then the root `Vertebra.shutdown()`, in reverse start order; the last worker thread sharing an app runs its shutdown, on a fresh loop if the starting thread's loop is already closed), and calls `loop_pool.stop()`.
+5. On exit, stops co-located `WorkerRunner`, closes WebSocket bridges, shuts down the per-worker sync `executor` and cached [`shutdown_worker_executor(wait=True)`](../../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py], calls `shutdown_wsgi_executor()`, closes `lifespan_stack` (mount lifespans, then the root `Vertebra.shutdown()`, in reverse start order; the last worker thread sharing an app runs its shutdown, on a fresh loop if the starting thread's loop is already closed), and calls `loop_pool.stop()`.
 
 ## Event Loops, Telemetry & Free-Threaded Sharding
 
@@ -130,7 +130,7 @@ This chapter covers the Python runtime that launches `vertebra-server` and execu
 
 - **`CgroupQuota.detect()`**: Reads cgroup v2 `cpu.max` and `memory.max` (falling back to `os.cpu_count()`) to compute `effective_workers` and `memory_max_bytes`; `CgroupQuota.effective_cpu_count()` combines `os.sched_getaffinity(0)` with the cgroup quota [^src-server-platform-py].
 - **`LameDuckController`**: `enter_lame_duck()` flips `readiness_status()` from `(200, {"status": "ok"})` to `(503, {"status": "lame_duck", ...})`.
-- **`ZPagesPlugin`, `ZPagesRegistry` & `HealthProbeServer`**: `ZPagesPlugin(ZPagesConfig(...))` registers `ZPagesRegistry` and `LameDuckController` in `app.state` and DI (`TypeDependency`), wires `BrokerPlugin` `/brokerz` metrics, tracks per-route `/rpcz` latencies via `before_send`, and optionally mounts diagnostic routes directly (`mount_routes=True`); `Worker` and `execute_worker_cli` adopt `app.state["zpages"]` and `app.state["lame_duck"]`. `ZPagesRegistry` and `HealthProbeServer` serve `/healthz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, and `/taskz` (`/debug/zpages/tasks`) over async HTTP/1.1, and discover `vertebra.platform_adapters` entry points (`PlatformAdapter`). The Rust `HealthEndpoint` ([`response.rs`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs], [`health.rs`](../../../../../src/rs/vertebra-http/src/health.rs)[^src-vertebra-http-src-health-rs]) intercepts `/healthz`, `/livez`, `/__vertebra/health`, and `/readyz` separately in Rust.
+- **`ZPagesPlugin`, `ZPagesRegistry` & `HealthProbeServer`**: `ZPagesPlugin(ZPagesConfig(...))` registers `ZPagesRegistry` and `LameDuckController` in `app.state` and DI (`TypeDependency`), wires `BrokerPlugin` `/brokerz` metrics, tracks per-route `/rpcz` latencies via `before_send`, and optionally mounts diagnostic routes directly (`mount_routes=True`); `Worker` and `execute_worker_cli` adopt `app.state["zpages"]` and `app.state["lame_duck"]`. `ZPagesRegistry` and `HealthProbeServer` serve `/healthz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, and `/taskz` (`/debug/zpages/tasks`) over async HTTP/1.1, and discover `vertebra.platform_adapters` entry points (`PlatformAdapter`). The Rust `HealthEndpoint` ([`response.rs`](../../../../../src/rs/vertebra-http/src/response/mod.rs)[^src-vertebra-http-src-response-rs], [`health.rs`](../../../../../src/rs/vertebra-http/src/health.rs)[^src-vertebra-http-src-health-rs]) intercepts `/healthz`, `/livez`, `/__vertebra/health`, and `/readyz` separately in Rust.
 - **`SHMAllocationPolicy`**: Allocates anonymous SHM FDs via `os.memfd_create` (or duplicated tmpfile fallback) and passes FDs across `AF_UNIX` sockets via `SCM_RIGHTS`.
 
 Provenance sources: [^src-cli-run-py], [^src-cli-launch-py], [^src-cli-dev-py], [^src-utils-sync-tools-py].
@@ -139,8 +139,8 @@ Provenance sources: [^src-cli-run-py], [^src-cli-launch-py], [^src-cli-dev-py], 
 [^src-cli-run-py]: `src/py/vertebra/cli/run.py` — Python implementation module (src/py/vertebra/cli/run.py).
 [^src-cli-launch-py]: `src/py/vertebra/cli/_launch.py` — Python implementation module (src/py/vertebra/cli/_launch.py).
 [^src-cli-dev-py]: `src/py/vertebra/cli/dev.py` — Python implementation module (src/py/vertebra/cli/dev.py).
-[^src-server-worker-py]: `src/py/vertebra/server/worker.py` — Python implementation module (src/py/vertebra/server/worker.py).
-[^src-server-responses-py]: `src/py/vertebra/server/_responses.py` — Worker executor lifecycle and response dispatch (src/py/vertebra/server/_responses.py).
+[^src-server-worker-py]: `src/py/vertebra/server/worker/runner.py` — Python implementation module (src/py/vertebra/server/worker/runner.py).
+[^src-server-responses-py]: `src/py/vertebra/server/responses/coercion.py` — Worker executor lifecycle and response dispatch (src/py/vertebra/server/responses/coercion.py).
 [^src-server-mounts-py]: `src/py/vertebra/server/_mounts.py` — Mount specification, lazy resolution, and sharded mount runners (src/py/vertebra/server/_mounts.py).
 [^src-server-loops-py]: `src/py/vertebra/server/_loops.py` — Python implementation module (src/py/vertebra/server/_loops.py).
 [^src-server-lanes-py]: `src/py/vertebra/server/lanes.py` — Python implementation module (src/py/vertebra/server/lanes.py).
@@ -149,4 +149,4 @@ Provenance sources: [^src-cli-run-py], [^src-cli-launch-py], [^src-cli-dev-py], 
 [^src-telemetry-otel-py]: `src/py/vertebra/telemetry/otel.py` — Python implementation module (src/py/vertebra/telemetry/otel.py).
 [^src-utils-sync-tools-py]: `src/py/vertebra/utils/sync_tools.py` — Python implementation module (src/py/vertebra/utils/sync_tools.py).
 [^src-vertebra-http-src-health-rs]: `src/rs/vertebra-http/src/health.rs` — Rust implementation module (src/rs/vertebra-http/src/health.rs).
-[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response.rs` — Rust implementation module (src/rs/vertebra-http/src/response.rs).
+[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/response/mod.rs).

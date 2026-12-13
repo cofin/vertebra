@@ -19,7 +19,7 @@ TRANSFER_TOOL_NAME: str = "transfer_to_agent"
 DEFAULT_AGENT_MODEL: str = "gemini-4-hydrogen"
 
 
-class ProviderReplay(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ProviderReplay(msgspec.Struct, frozen=True, kw_only=True):
     """Opaque response state for the originating provider endpoint and model."""
 
     provider_key: str
@@ -27,7 +27,7 @@ class ProviderReplay(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     state: dict[str, Any]
 
 
-class AgentMessage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class AgentMessage(msgspec.Struct, frozen=True, kw_only=True):
     """Normalized message representation in an agent conversation transcript."""
 
     role: Literal["user", "assistant", "system", "tool"]
@@ -54,7 +54,7 @@ class AgentMessage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Internal references to approvals retained until the full tool batch can run."""
 
 
-class Agent(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class Agent(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration and tool registry for a single autonomous agent."""
 
     name: str

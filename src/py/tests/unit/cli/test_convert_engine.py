@@ -1,7 +1,5 @@
 """Unit tests for the Litestar-to-Vertebra source-span-preserving AST codemod engine."""
 
-from __future__ import annotations
-
 import ast
 from pathlib import Path
 from typing import cast
@@ -9,7 +7,7 @@ from typing import cast
 import msgspec
 import pytest
 
-from vertebra.cli._convert_litestar import (
+from vertebra.cli._convert import (
     DEFAULT_EXCLUDED_DIRS,
     ConversionDiagnostic,
     ConversionMode,
@@ -512,6 +510,21 @@ def test_warning_and_info_diagnostics_cover_hooks_state_reserved_params_and_stat
     ast.parse(converted)
 
 
+def test_request_body_import_survives_rewriting_first_statement() -> None:
+    """A new import and a replacement can both start at character zero."""
+    source = (
+        "from litestar.response import Response\n"
+        "import litestar as ls\n"
+        "@ls.post('/items')\n"
+        "def create(data: int) -> Response: ...\n"
+    )
+    converted, result = convert_source(source, path="create.py")
+    assert converted.startswith("from vertebra import RequestBody\nfrom vertebra._vertebra import Response\n")
+    assert "def create(data: RequestBody[int]) -> Response:" in converted
+    assert result.transforms_applied == 3
+    ast.parse(converted)
+
+
 def test_source_preservation_comments_quotes_blank_lines_and_utf8_multibyte() -> None:
     """Untouched comments, blank lines, quotes, and same-line multibyte UTF-8 offsets remain exact."""
     source = (
@@ -700,7 +713,7 @@ def test_request_body_merges_into_existing_vertebra_import_and_inserts_when_abse
 
     inserted_src = (
         '"""Module docstring."""\n'
-        "from __future__ import annotations\n"
+        "from __future__ import generator_stop\n"
         "import litestar\n"
         "\n"
         "@litestar.post('/b', status_code=201)\n"
@@ -710,7 +723,7 @@ def test_request_body_merges_into_existing_vertebra_import_and_inserts_when_abse
     inserted_out, inserted_res = convert_source(inserted_src, path="inserted.py")
     assert inserted_res.changed is True
     assert (
-        '"""Module docstring."""\nfrom __future__ import annotations\nfrom vertebra import RequestBody\n'
+        '"""Module docstring."""\nfrom __future__ import generator_stop\nfrom vertebra import RequestBody\n'
         in inserted_out
     )
     assert "data: RequestBody[dict[str, str]]" in inserted_out

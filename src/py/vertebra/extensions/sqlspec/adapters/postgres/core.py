@@ -1,14 +1,11 @@
 """PostgreSQL SQLSpec core helpers, exception mapping, compilation, and DDL tuning utilities."""
 
-from __future__ import annotations
-
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Final
 
-from sqlspec.core import ParameterStyle, ParameterStyleConfig, StatementConfig
-from sqlspec.core.cache import get_cache_config
+from sqlspec.core import ParameterStyle, StatementConfig
 from sqlspec.core.parameters import TypedParameter
 from sqlspec.exceptions import (
     CheckViolationError,
@@ -45,6 +42,7 @@ from vertebra._vertebra import DataError as NativeDataError
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra._vertebra import NotFoundError as NativeNotFoundError
 from vertebra._vertebra import OperationalError as NativeOperationalError
+from vertebra.extensions.sqlspec._statement import native_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -113,47 +111,6 @@ def pg_index_name(prefix: str, table_name: str, suffix: str) -> str:
 def escape_pg_literal(value: str) -> str:
     """Escape single quotes inside a PostgreSQL string literal."""
     return value.replace("'", "''")
-
-
-def native_statement_config(
-    dialect: str,
-    parameter_style: ParameterStyle,
-    **overrides: Any,
-) -> StatementConfig:
-    """Construct an isolated `StatementConfig` configured for the adapter's native bind syntax."""
-    default_style = overrides.pop("default_style", ParameterStyle.QMARK)
-    supported_styles = overrides.pop("supported_styles", None)
-    supported_execution_styles = overrides.pop("supported_execution_styles", None)
-    preserve_parameter_format = bool(overrides.pop("preserve_parameter_format", True))
-    enable_caching = overrides.pop("enable_caching", None)
-
-    if supported_styles is not None:
-        input_styles: Collection[ParameterStyle] = set(supported_styles)
-    elif parameter_style == ParameterStyle.NAMED_COLON:
-        input_styles = {ParameterStyle.QMARK, ParameterStyle.NAMED_COLON}
-    else:
-        input_styles = {default_style, parameter_style}
-
-    exec_styles: Collection[ParameterStyle] = (
-        set(supported_execution_styles) if supported_execution_styles is not None else {parameter_style}
-    )
-    caching = get_cache_config().compiled_cache_enabled if enable_caching is None else enable_caching
-    parameter_config = overrides.pop(
-        "parameter_config",
-        ParameterStyleConfig(
-            default_parameter_style=default_style,
-            supported_parameter_styles=set(input_styles),
-            default_execution_parameter_style=parameter_style,
-            supported_execution_parameter_styles=set(exec_styles),
-            preserve_parameter_format=preserve_parameter_format,
-        ),
-    )
-    return StatementConfig(
-        dialect=dialect,
-        enable_caching=caching,
-        parameter_config=parameter_config,
-        **overrides,
-    )
 
 
 def map_native_database_exception(exc: BaseException) -> Exception | None:
@@ -231,7 +188,7 @@ def build_postgres_statement_config(statement_config: StatementConfig | None = N
     """Construct the canonical PostgreSQL `StatementConfig` compiling to `$1..$N` numeric binds."""
     if statement_config is not None:
         return statement_config
-    config = native_statement_config(
+    return native_statement_config(
         "postgres",
         ParameterStyle.NUMERIC,
         default_style=ParameterStyle.NUMERIC,
@@ -244,20 +201,8 @@ def build_postgres_statement_config(statement_config: StatementConfig | None = N
         ),
         supported_execution_styles=(ParameterStyle.NUMERIC,),
         preserve_parameter_format=False,
-    )
-    param_cfg: ParameterStyleConfig = config.parameter_config
-    type_coercion_map = dict(param_cfg.type_coercion_map or {})
-    type_coercion_map[TypedParameter] = _unwrap_typed_parameter
-    return config.replace(
-        parameter_config=ParameterStyleConfig(
-            default_parameter_style=param_cfg.default_parameter_style,
-            supported_parameter_styles=param_cfg.supported_parameter_styles,
-            default_execution_parameter_style=ParameterStyle.NUMERIC,
-            supported_execution_parameter_styles={ParameterStyle.NUMERIC},
-            type_coercion_map=type_coercion_map,
-            preserve_parameter_format=False,
-            allow_mixed_parameter_styles=True,
-        )
+        allow_mixed_parameter_styles=True,
+        type_coercion_map={TypedParameter: _unwrap_typed_parameter},
     )
 
 

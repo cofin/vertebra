@@ -9,9 +9,9 @@ from typing import Any
 
 import pytest
 
-from vertebra.framework._app import Vertebra
 from vertebra.framework._router import Route
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import Vertebra
 from vertebra.server import worker
 from vertebra.server._asgi._ws_bridge import OP_OPEN, OUT_TEXT, AsgiWebSocketRequest
 from vertebra.server._loops import EventLoopPool
@@ -37,9 +37,9 @@ def _open_text(
     mounts: Sequence[tuple[str, Any, str]],
 ) -> list[str]:
     frames: list[bytes] = []
-    monkeypatch.setattr(worker, "submit_response_raw", lambda *_args: None)
+    monkeypatch.setattr(worker.runner, "submit_response_raw", lambda *_args: None)
     monkeypatch.setattr(
-        worker, "submit_stream_frame", lambda _req_id, _status, _flags, _hdrs, body: frames.append(bytes(body))
+        worker.runner, "submit_stream_frame", lambda _req_id, _status, _flags, _hdrs, body: frames.append(bytes(body))
     )
     pool = EventLoopPool(size=1)
     try:
@@ -107,8 +107,8 @@ class _Unresolvable:
 
 
 def test_router_conflict_fails_startup_and_unwinds_lifespan(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(worker, "get_batch", lambda _timeout: [])
+    monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker.runner, "get_batch", lambda _timeout: [])
     events: list[str] = []
 
     async def lifespan_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -179,10 +179,10 @@ def _connect(monkeypatch: pytest.MonkeyPatch, root: Vertebra, path: str) -> tupl
     """
     statuses: list[int] = []
     frames: list[bytes] = []
-    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(worker, "submit_response_raw", lambda _req_id, status, _body: statuses.append(status))
+    monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker.runner, "submit_response_raw", lambda _req_id, status, _body: statuses.append(status))
     monkeypatch.setattr(
-        worker, "submit_stream_frame", lambda _req_id, _status, _flags, _hdrs, body: frames.append(bytes(body))
+        worker.runner, "submit_stream_frame", lambda _req_id, _status, _flags, _hdrs, body: frames.append(bytes(body))
     )
     app_worker = Worker(root, max_batches=1)
     runtime = app_worker._setup_runtime()
@@ -226,7 +226,7 @@ def _connect(monkeypatch: pytest.MonkeyPatch, root: Vertebra, path: str) -> tupl
 
 
 _LAZY_WS_MODULE = """
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework._websocket import WebSocket
 
 lazy_app = Vertebra()

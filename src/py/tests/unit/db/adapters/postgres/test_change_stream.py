@@ -1,7 +1,5 @@
 """Unit tests for PostgreSQL EventSessionRegistry and AsyncPostgresChangeStreamSource."""
 
-from __future__ import annotations
-
 import asyncio
 import re
 from typing import Any
@@ -9,6 +7,7 @@ from typing import Any
 import pytest
 
 from vertebra.db.adapters.postgres import SQLPostgresCheckpointStore as ExportedSQLPostgresCheckpointStore
+from vertebra.db.adapters.postgres import change_stream
 from vertebra.db.adapters.postgres.change_stream import (
     AsyncPostgresChangeStreamSource,
     MemoryPostgresCheckpointStore,
@@ -1670,3 +1669,17 @@ async def test_change_source_resumes_from_sql_checkpoint_store() -> None:
         next_event_id=4,
         version=2,
     )
+
+
+def test_replication_payload_defers_encoding_to_change_feed(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_encode(payload: object) -> bytes:
+        pytest.fail("ChangeFeed owns the JSON encoding")
+
+    monkeypatch.setattr(change_stream, "encode_json_bytes", unexpected_encode, raising=False)
+    record = PostgresReplicationRecord(kind="insert", payload={"id": 7}, commit_end_lsn=128, generation=3)
+    assert AsyncPostgresChangeStreamSource._record_to_payload(record) == {
+        "kind": "insert",
+        "id": 7,
+        "commit_end_lsn": 128,
+        "generation": 3,
+    }

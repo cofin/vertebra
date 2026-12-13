@@ -1,7 +1,5 @@
 """Unit tests for ``vtb info``, ``vtb routes``, ``vtb schema``, and single entry-point discovery."""
 
-from __future__ import annotations
-
 import importlib.metadata
 import json
 import sys
@@ -113,7 +111,7 @@ def test_info_json_native_app(runner: CliRunner, monkeypatch: pytest.MonkeyPatch
 
     payload = json.loads(result.output)
     assert payload["app_path"] == app_path
-    assert payload["app_type"] == "vertebra.framework._app.Vertebra"
+    assert payload["app_type"] == "vertebra.framework.app.core.Vertebra"
     assert payload["vertebra_version"] == vertebra.__version__
     assert isinstance(payload["python_version"], str) and payload["python_version"]
     assert payload["debug"] is True
@@ -137,7 +135,7 @@ def test_info_text_mode_native_app(runner: CliRunner, monkeypatch: pytest.Monkey
     result = runner.invoke(cli, ["--app", app_path, "info"])
     assert result.exit_code == 0, result.output
     assert app_path in result.output
-    assert "vertebra.framework._app.Vertebra" in result.output
+    assert "vertebra.framework.app.core.Vertebra" in result.output
     assert "OpenAPIPlugin" in result.output
     assert "_SampleCLIInitPlugin" in result.output
 

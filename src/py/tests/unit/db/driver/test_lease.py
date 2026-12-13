@@ -1,7 +1,5 @@
 """Unit tests for sync and async driver broker lease acquisition, attachment, and release."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import time
@@ -210,6 +208,45 @@ def test_lease_wait_defaults_to_thirty_seconds_without_an_acquire_timeout() -> N
     driver = _LeaseTestDriver(_LeaseTestConfig(), broker=broker)
 
     assert driver._lease_timeout_ms() == 30_000
+
+
+@pytest.mark.anyio
+async def test_pid_lease_helpers_return_none_without_a_broker() -> None:
+    driver = _LeaseTestDriver(_LeaseTestConfig())
+    assert driver._acquire_pid_lease() is None
+    assert await driver._acquire_pid_lease_async() is None
+    driver._release_pid_lease(None)
+
+
+def test_release_pid_lease_releases_native_broker_slot() -> None:
+    broker = LeaseBroker(pool_size=1, max_overflow=0)
+    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=broker)
+    lease = driver._acquire_pid_lease()
+    assert broker.stats().active_leases == 1
+    driver._release_pid_lease(lease)
+    assert broker.stats().active_leases == 0
+    driver._release_pid_lease(lease)
+    assert broker.stats().total_released == 1
+
+
+@pytest.mark.parametrize(
+    ("exc_type", "propagates"), [(RuntimeError, False), (OSError, False), (InterfaceError, False), (ValueError, True)]
+)
+def test_release_pid_lease_suppression_is_narrow(exc_type: type[Exception], *, propagates: bool) -> None:
+    class FailingLease(_SelfReleasingLease):
+        def release(self) -> None:
+            super().release()
+            raise exc_type("failed to release lease")
+
+    source = _RecordingLeaseSource(lease=FailingLease())
+    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=source)
+    lease = driver._acquire_pid_lease()
+    if propagates:
+        with pytest.raises(exc_type, match="failed to release lease"):
+            driver._release_pid_lease(lease)
+    else:
+        driver._release_pid_lease(lease)
+    assert lease.releases == 1
 
 
 def test_acquire_broker_lease_supports_native_transport_and_custom_source() -> None:

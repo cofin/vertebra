@@ -1,4 +1,8 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import manifest from "../package.json";
 import { HttpClient } from "../src/client/client";
 import { TimeoutError } from "../src/client/errors";
 import { computeBackoffDelay } from "../src/client/retry";
@@ -7,6 +11,72 @@ import { initHtmx } from "../src/htmx/index";
 import * as rootExports from "../src/index";
 import { QueryCache } from "../src/react/cache";
 import { WebSocketClient } from "../src/websocket";
+
+const packageDir = fileURLToPath(new URL("../", import.meta.url));
+const dist = path.join(packageDir, "dist");
+const wheel = path.resolve(packageDir, "../../py/vertebra/server/_js/bundle");
+
+function staticModules(entry: string): Map<string, string> {
+  const modules = new Map<string, string>();
+  const visit = (file: string) => {
+    if (modules.has(file)) return;
+    const source = readFileSync(file, "utf8");
+    modules.set(file, source);
+    for (const match of source.matchAll(/\b(?:import|export)\s*(?:[^;"']*?from\s*)?["'](\.[^"']+)["']/g)) {
+      if (match[1]) visit(path.resolve(path.dirname(file), match[1]));
+    }
+  };
+  visit(entry);
+  return modules;
+}
+
+describe.runIf(existsSync(dist))("built client", () => {
+  it("packs every declared JavaScript entry and declaration without source maps or decorator helpers", () => {
+    expect(Object.keys(manifest.exports)).toHaveLength(19);
+    for (const entry of Object.values(manifest.exports)) {
+      for (const relative of [entry.import, entry.types]) {
+        const built = path.resolve(packageDir, relative);
+        expect(existsSync(built), built).toBe(true);
+        if (existsSync(wheel)) {
+          const bundled = path.join(wheel, path.relative(dist, built));
+          expect(readFileSync(bundled).equals(readFileSync(built)), bundled).toBe(true);
+        }
+      }
+    }
+    for (const directory of [dist, wheel].filter((dir) => existsSync(dir))) {
+      const files = readdirSync(directory, { recursive: true, encoding: "utf8" });
+      expect(files.filter((file) => file.endsWith(".map"))).toEqual([]);
+      for (const file of files.filter((file) => file.endsWith(".js"))) {
+        const source = readFileSync(path.join(directory, file), "utf8");
+        expect(source, file).not.toMatch(/Symbol\.metadata|Already initialized|addInitializer|\/\/# sourceMappingURL=/);
+      }
+    }
+  });
+
+  it("uses Angular's imported Injectable directly after minification", () => {
+    const angular = readFileSync(path.join(dist, "angular/index.js"), "utf8");
+    const binding = /import\s*\{[^}]*\bInjectable\b(?:\s+as\s+([\w$]+))?[^}]*\}\s*from\s*['"]@angular\/core['"]/.exec(
+      angular,
+    );
+    expect(binding).not.toBeNull();
+    expect(angular).toContain(`${binding?.[1] ?? "Injectable"}({providedIn:"root"})(`);
+  });
+
+  it("loads the WebSocket protocol only through a dynamic import from React's HTTP client", () => {
+    const modules = staticModules(path.join(dist, "react/index.js"));
+    const protocol = ["vertebra.livestate.v1", "vertebra.ticket."];
+    for (const [file, source] of modules) {
+      for (const literal of protocol) expect(source, file).not.toContain(literal);
+    }
+    const http = [...modules].find(([, source]) => source.includes("/__vertebra/ws"));
+    if (!http) throw new Error("Missing HttpClient chunk");
+    const lazy = /\bimport\(["'](\.[^"']+)["']\)/.exec(http[1])?.[1];
+    if (!lazy) throw new Error("Missing dynamic import in HttpClient");
+    const websocket = staticModules(path.resolve(path.dirname(http[0]), lazy));
+    for (const literal of protocol)
+      expect([...websocket.values()].some((source) => source.includes(literal))).toBe(true);
+  });
+});
 
 describe("HttpClient", () => {
   let client: HttpClient;
@@ -17,12 +87,73 @@ describe("HttpClient", () => {
   });
 
   it("exports canonical domain names from root", () => {
+    expect(rootExports.computeBackoffDelay).toBe(computeBackoffDelay);
     expect(rootExports.HttpClient).toBe(HttpClient);
     expect(rootExports.WebSocketClient).toBe(WebSocketClient);
     expect(rootExports.HotReloadClient).toBe(HotReloadClient);
-    expect(typeof rootExports.routeUrl).toBe("function");
-    expect(typeof rootExports.wsUrl).toBe("function");
-    expect(typeof rootExports.interpolateRoutePath).toBe("function");
+    const names = [
+      "ACPClient",
+      "ACPClientError",
+      "ACP_PROTOCOL_VERSION",
+      "A2AClient",
+      "A2UISurfaceStore",
+      "AgentStreamClient",
+      "MCPClient",
+      "MCPClientError",
+      "WorkflowLiveSubscriber",
+      "projectA2UISurface",
+      "renderA2UISurfaceToHtml",
+      "ApexRegion",
+      "ApexOfflineOutbox",
+      "ArrowStreamClient",
+      "ARROW_STREAM_MIME",
+      "ClientError",
+      "NetworkError",
+      "TimeoutError",
+      "ServerError",
+      "ValidationError",
+      "throwParsedError",
+      "csrfFetch",
+      "createCsrfFetch",
+      "getCsrfToken",
+      "isTrustedOrigin",
+      "DEFAULT_CSRF_COOKIE_NAME",
+      "DEFAULT_CSRF_HEADER_NAME",
+      "initHotReload",
+      "LiveStateClient",
+      "HybridLogicalClock",
+      "OfflineDeltaQueue",
+      "StateOpcode",
+      "fnv1aFieldId",
+      "fnv1aStateId",
+      "createRoutes",
+      "routeUrl",
+      "wsUrl",
+      "interpolateRoutePath",
+      "SseClient",
+      "SessionStore",
+      "store",
+      "TraceContext",
+      "WASMClient",
+      "WASM_MAGIC_BYTES",
+      "registerWebMCPTools",
+      "WebMCPConfirmationDeclinedError",
+    ] satisfies (keyof typeof rootExports)[];
+    for (const name of names) expect(rootExports).toHaveProperty(name, expect.anything());
+  });
+
+  it("accepts the root client types in a request returning a typed response", async () => {
+    const retry = { maxAttempts: 0 } satisfies rootExports.RetryConfig;
+    const config = { baseURL: "https://api.test", retry } satisfies rootExports.ClientConfig;
+    const options = { timeout: 50 } satisfies rootExports.ClientCallOptions;
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ id: 42 }));
+    const response = (await new HttpClient(config).callWithResponse<undefined, { id: number }>(
+      "GET",
+      "/user",
+      undefined,
+      options,
+    )) satisfies rootExports.RouteResponse<{ id: number }>;
+    expect(response.data.id).toBe(42);
   });
 
   it("routeUrl and wsUrl support RouteRegistry contracts from root export", () => {

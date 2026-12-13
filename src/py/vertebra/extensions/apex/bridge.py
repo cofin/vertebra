@@ -1,7 +1,5 @@
 """Vertebra + Oracle APEX reactive islands, offline HLC sync, and federated DataFusion queries."""
 
-from __future__ import annotations
-
 import html
 import re
 from collections.abc import Awaitable, Callable, Sequence
@@ -32,7 +30,7 @@ _APEX_ITEM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,127}$")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,127}$")
 
 
-class ApexIslandSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ApexIslandSpec(msgspec.Struct, frozen=True, kw_only=True):
     """Specification for mounting a reactive Vertebra island inside an Oracle APEX region."""
 
     component_name: str
@@ -147,7 +145,7 @@ class ApexIslandRegistry:
         return msgspec.structs.replace(context, page_items=merged_items)
 
 
-class ApexOfflineMutation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ApexOfflineMutation(msgspec.Struct, frozen=True, kw_only=True):
     """Client mutation queued while an Oracle APEX browser client was offline."""
 
     mutation_id: str
@@ -164,7 +162,7 @@ class ApexOfflineMutation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             raise ValueError(msg)
 
 
-class ApexOfflineSyncResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ApexOfflineSyncResult(msgspec.Struct, frozen=True, kw_only=True):
     """Outcome of synchronizing an offline batch of Oracle APEX client mutations."""
 
     applied_ids: tuple[str, ...]

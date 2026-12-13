@@ -1,7 +1,5 @@
 """Inertia.js v3 redirect responses and 303/PRG redirect enforcement middleware."""
 
-from __future__ import annotations
-
 import urllib.parse
 from collections.abc import Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Final
@@ -213,7 +211,7 @@ class InertiaRedirectMiddleware:
         """Active ``InertiaConfig`` associated with this middleware."""
         return self._config
 
-    async def __call__(self, request: Request, call_next: NextHandler) -> Response:
+    async def __call__(self, request: Request, call_next: "NextHandler") -> Response:
         """Enforce Inertia 303 redirect status, persist PRG transient state, and emit flash cookies."""
         if self._config is not None:
             req_state = getattr(request, "state", None)

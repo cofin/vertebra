@@ -1,7 +1,5 @@
 """Zero-overhead W3C Trace Context, SpanExporter, and GenAI telemetry histograms."""
 
-from __future__ import annotations
-
 import math
 import os
 import secrets
@@ -37,7 +35,7 @@ __all__ = (
     "calculate_percentile",
 )
 
-_ACTIVE_TRACE_CTX: ContextVar[TraceContext | None] = ContextVar(
+_ACTIVE_TRACE_CTX: "ContextVar[TraceContext | None]" = ContextVar(
     "_ACTIVE_TRACE_CTX",
     default=None,
 )
@@ -57,7 +55,7 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
         return bool(self.trace_flags & 0x01)
 
     @classmethod
-    def parse(cls, header: str) -> TraceContext | None:
+    def parse(cls, header: str) -> "TraceContext | None":
         """Parse a W3C traceparent header string using native Rust parser."""
         result = parse_traceparent(header)
         if result is None:
@@ -71,7 +69,7 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
         )
 
     @classmethod
-    def generate(cls, *, sampled: bool = True) -> TraceContext:
+    def generate(cls, *, sampled: bool = True) -> "TraceContext":
         """Generate a new root TraceContext from one draw of operating-system randomness."""
         entropy = os.urandom(24).hex()
         return cls(
@@ -81,21 +79,21 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
         )
 
     @staticmethod
-    def current() -> TraceContext | None:
+    def current() -> "TraceContext | None":
         """Return the active TraceContext from the current execution context."""
         return _ACTIVE_TRACE_CTX.get()
 
     @staticmethod
-    def set_current(ctx: TraceContext | None) -> Token[TraceContext | None]:
+    def set_current(ctx: "TraceContext | None") -> "Token[TraceContext | None]":
         """Bind ctx as the active W3C trace context for the current execution context."""
         return _ACTIVE_TRACE_CTX.set(ctx)
 
     @staticmethod
-    def reset_current(token: Token[TraceContext | None]) -> None:
+    def reset_current(token: "Token[TraceContext | None]") -> None:
         """Restore the active W3C trace context to a previously captured token."""
         _ACTIVE_TRACE_CTX.reset(token)
 
-    def new_child(self) -> TraceContext:
+    def new_child(self) -> "TraceContext":
         """Create a child span context sharing trace_id."""
         return TraceContext(
             trace_id=self.trace_id,
@@ -109,7 +107,7 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
         return format_traceparent(self.trace_id, self.span_id, self.trace_flags)
 
 
-class SpanData(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class SpanData(msgspec.Struct, frozen=True, kw_only=True):
     """Lightweight span record exported through SpanExporter."""
 
     name: str

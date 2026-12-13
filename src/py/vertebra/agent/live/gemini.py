@@ -1,7 +1,5 @@
 """ASGI 3.0 WebSocket bridge for Gemini Live API with server-side credentials and tool dispatch."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 import os
@@ -34,7 +32,7 @@ from vertebra.agent.core.schema import Tool, ToolArgumentError, ToolCall
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes, to_json_builtins
 from vertebra.utils.validation import FrozenDict
 
 if TYPE_CHECKING:
@@ -127,7 +125,7 @@ class GeminiLiveConfig(msgspec.Struct, frozen=True, kw_only=True):
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
     ws_security: WebSocketSecurityConfig | None = None
-    identity_source: IdentitySource | None = None
+    identity_source: "IdentitySource | None" = None
     require_authentication: bool = False
     max_message_bytes: int = 4_194_304
     upstream_url: str | None = None
@@ -177,8 +175,8 @@ class GeminiLiveBridge:
         self,
         config: GeminiLiveConfig | None = None,
         *,
-        tool_registry: ToolRegistry | None = None,
-        runtime: AgentRuntime | None = None,
+        tool_registry: "ToolRegistry | None" = None,
+        runtime: "AgentRuntime | None" = None,
         confirmation_gate: ConfirmationGate | None = None,
         approval_handler: LiveToolApprovalHandler | None = None,
         upstream_factory: GeminiLiveUpstreamFactory | None = None,
@@ -681,7 +679,7 @@ class GeminiLiveBridge:
 
     @staticmethod
     def _normalize_tool_output(output: Any) -> dict[str, Any]:
-        wire = decode_json(encode_json_bytes(output))
+        wire = to_json_builtins(output)
         if isinstance(wire, Mapping):
             return dict(wire)
         return {"result": wire}

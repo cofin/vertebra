@@ -1,7 +1,5 @@
 """Unit tests for SQLAlchemy Alembic impls, column comparators, and DDL operations."""
 
-from __future__ import annotations
-
 import importlib.util
 from typing import Any, cast
 

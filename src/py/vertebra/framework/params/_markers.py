@@ -1,7 +1,5 @@
 """Parameter, body, and validation marker definitions and errors."""
 
-from __future__ import annotations
-
 import functools
 import re
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NewType, TypeVar
@@ -61,7 +59,7 @@ class ParamValidationError(msgspec.ValidationError, VertebraError):
         self,
         message: str,
         *,
-        errors: Sequence[dict[str, Any]] = (),
+        errors: "Sequence[dict[str, Any]]" = (),
         status_code: int = 400,
     ) -> None:
         """Initialize the validation error with HTTP status code and structured error entries."""
@@ -70,7 +68,7 @@ class ParamValidationError(msgspec.ValidationError, VertebraError):
         super().__init__(message)
 
 
-class KwargDefinition(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class KwargDefinition(msgspec.Struct, frozen=True, kw_only=True):
     """Base descriptor carrying validation constraints and OpenAPI metadata for parameters and bodies."""
 
     default: Any = Empty
@@ -144,7 +142,7 @@ class KwargDefinition(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return msgspec.Meta(**meta_kwargs)
 
 
-class ParameterKwarg(KwargDefinition, frozen=True, gc=False, kw_only=True):
+class ParameterKwarg(KwargDefinition, frozen=True, kw_only=True):
     """Litestar v3 parameter specification for query, header, cookie, and path parameters."""
 
     name: str | None = None
@@ -185,7 +183,7 @@ class ParameterKwarg(KwargDefinition, frozen=True, gc=False, kw_only=True):
         return (self.param_type, _ascii_lower(self.name) if self.param_type == "header" else self.name)
 
 
-class QueryParameter(ParameterKwarg, frozen=True, gc=False):
+class QueryParameter(ParameterKwarg, frozen=True):
     """Litestar v3 query parameter descriptor accepting an optional positional wire ``name``."""
 
     name: str | None = None
@@ -201,7 +199,7 @@ class QueryParameter(ParameterKwarg, frozen=True, gc=False):
         super().__post_init__()
 
 
-class HeaderParameter(ParameterKwarg, frozen=True, gc=False):
+class HeaderParameter(ParameterKwarg, frozen=True):
     """Litestar v3 header parameter descriptor accepting an optional positional wire ``name``."""
 
     name: str | None = None
@@ -217,7 +215,7 @@ class HeaderParameter(ParameterKwarg, frozen=True, gc=False):
         super().__post_init__()
 
 
-class CookieParameter(ParameterKwarg, frozen=True, gc=False):
+class CookieParameter(ParameterKwarg, frozen=True):
     """Litestar v3 cookie parameter descriptor accepting an optional positional wire ``name``."""
 
     name: str | None = None
@@ -233,7 +231,7 @@ class CookieParameter(ParameterKwarg, frozen=True, gc=False):
         super().__post_init__()
 
 
-class PathParameter(ParameterKwarg, frozen=True, gc=False):
+class PathParameter(ParameterKwarg, frozen=True):
     """Litestar v3 path parameter descriptor accepting an optional positional wire ``name``."""
 
     name: str | None = None
@@ -249,7 +247,7 @@ class PathParameter(ParameterKwarg, frozen=True, gc=False):
         super().__post_init__()
 
 
-class BodyKwarg(KwargDefinition, frozen=True, gc=False, kw_only=True):
+class BodyKwarg(KwargDefinition, frozen=True, kw_only=True):
     """Litestar v3 request body specification for payload encoding, limits, and metadata."""
 
     media_type: str = "application/json"
@@ -269,7 +267,7 @@ def Body(
     media_type: str = "application/json",
     title: str | None = None,
     description: str | None = None,
-    examples: Sequence[Any] | None = None,
+    examples: "Sequence[Any] | None" = None,
     deprecated: bool | None = None,
     include_in_schema: bool = True,
     multipart_form_part_limit: int | None = None,

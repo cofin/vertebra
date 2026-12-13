@@ -81,6 +81,8 @@ fn bench_batch_snapshot_serde(c: &mut Criterion) {
                 headers_len: 0,
                 body_offset: 0,
                 body_len: 0,
+                custom_method_len: 0,
+                _reserved: [0; 7],
             })
             .collect();
 
@@ -160,6 +162,8 @@ fn bench_transport_parity(c: &mut Criterion) {
             headers_len: 0,
             body_offset: 0,
             body_len: 0,
+            custom_method_len: 0,
+            _reserved: [0; 7],
         })
         .collect();
 

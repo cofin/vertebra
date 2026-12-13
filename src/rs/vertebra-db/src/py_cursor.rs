@@ -1,79 +1,128 @@
 //! Shared PEP 249 buffered cursor state, generic SQL plan LRU cache, and column-description helpers
 //! for `vertebra-*` SQL PyO3 extensions.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use pyo3::exceptions::{PyModuleNotFoundError, PyTypeError, PyValueError};
+use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyList, PyString, PyTuple};
 
 use crate::py_errors::{cursor_interface_err, cursor_programming_err};
 
 /// Default per-process capacity for compiled SQL/parameter plan LRU caches.
 pub const DEFAULT_PLAN_CACHE_CAPACITY: usize = 512;
 
-/// Bounded LRU cache keyed by SQL text (`Box<str>`).
+struct LruNode<V> {
+    key: Box<str>,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded SQL plan cache. The head is most recently used. Eviction reuses
+/// the tail slot so node indices remain stable until the cache is cleared.
 pub struct PlanLruCache<V> {
     capacity: usize,
-    entries: HashMap<Box<str>, V>,
-    order: VecDeque<Box<str>>,
+    index: HashMap<Box<str>, usize>,
+    nodes: Vec<LruNode<V>>,
+    head: Option<usize>,
+    tail: Option<usize>,
 }
 
 impl<V: Clone> PlanLruCache<V> {
     /// Construct a bounded LRU cache holding at most `capacity` entries (clamped to `>= 1`).
     pub fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
+        let capacity = capacity.max(1);
         Self {
-            capacity: cap,
-            entries: HashMap::with_capacity(cap),
-            order: VecDeque::with_capacity(cap),
+            capacity,
+            index: HashMap::with_capacity(capacity),
+            nodes: Vec::with_capacity(capacity),
+            head: None,
+            tail: None,
         }
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let LruNode { prev, next, .. } = self.nodes[idx];
+        if let Some(prev) = prev {
+            self.nodes[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(next) = next {
+            self.nodes[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = self.head;
+        if let Some(head) = self.head {
+            self.nodes[head].prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
     }
 
     /// Look up `key`, promoting it to most-recently-used on hit.
     pub fn get(&mut self, key: &str) -> Option<V> {
-        let val = self.entries.get(key).cloned()?;
-        if self.order.back().map(AsRef::as_ref) != Some(key)
-            && let Some(pos) = self.order.iter().rposition(|k| k.as_ref() == key)
-            && let Some(entry_key) = self.order.remove(pos)
-        {
-            self.order.push_back(entry_key);
+        let &idx = self.index.get(key)?;
+        if self.head != Some(idx) {
+            self.detach(idx);
+            self.push_front(idx);
         }
-        Some(val)
+        Some(self.nodes[idx].value.clone())
     }
 
-    /// Insert `(key, value)` if absent, evicting the least-recently-used key when at capacity.
+    /// Return the cached plan on a hit or insert `value`, evicting the oldest plan if full.
     pub fn insert(&mut self, key: Box<str>, value: V) -> V {
-        if let Some(existing) = self.get(key.as_ref()) {
+        if let Some(existing) = self.get(&key) {
             return existing;
         }
-        while self.entries.len() >= self.capacity {
-            if let Some(evicted) = self.order.pop_front() {
-                self.entries.remove(evicted.as_ref());
-            } else {
-                break;
-            }
-        }
-        self.order.push_back(key.clone());
-        self.entries.insert(key, value.clone());
+        let node = LruNode {
+            key: key.clone(),
+            value: value.clone(),
+            prev: None,
+            next: None,
+        };
+        let idx = if self.nodes.len() == self.capacity {
+            let tail = self.tail.expect("a full cache has a tail");
+            self.detach(tail);
+            self.index.remove(&self.nodes[tail].key);
+            self.nodes[tail] = node;
+            tail
+        } else {
+            self.nodes.push(node);
+            self.nodes.len() - 1
+        };
+        self.index.insert(key, idx);
+        self.push_front(idx);
         value
     }
 
     /// Return the current number of cached entries.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.nodes.len()
     }
 
     /// Return `true` when the cache holds no entries.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.nodes.is_empty()
     }
 
     /// Remove all cached entries.
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+        self.index.clear();
+        self.nodes.clear();
+        self.head = None;
+        self.tail = None;
     }
 }
 
@@ -377,18 +426,299 @@ where
     Ok(out)
 }
 
+/// Encode a structured bind parameter using the framework serializer when installed.
+pub fn encode_json_param(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    static ENCODER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let py = obj.py();
+    let encoder = ENCODER.get_or_try_init(py, || -> PyResult<_> {
+        let function = match py.import("vertebra.utils.serializers") {
+            Ok(module) => module.getattr("encode_json")?,
+            Err(err) if err.is_instance_of::<PyModuleNotFoundError>(py) => {
+                py.import("json")?.getattr("dumps")?
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(function.unbind())
+    })?;
+    encoder.bind(py).call1((obj,))?.extract()
+}
+
+enum StructHydrationPlan<'py> {
+    Identity,
+    Permuted(Vec<usize>),
+    Keywords(Bound<'py, PyTuple>),
+}
+
+impl<'py> StructHydrationPlan<'py> {
+    fn compile(py: Python<'py>, schema: &Bound<'py, PyAny>, columns: &[String]) -> PyResult<Self> {
+        let mut sources = HashMap::with_capacity(columns.len());
+        for (index, name) in columns.iter().enumerate() {
+            if sources.insert(name.as_str(), index).is_some() {
+                return Err(PyTypeError::new_err(format!(
+                    "duplicate column name {name:?}"
+                )));
+            }
+        }
+
+        let keywords = || PyTuple::new(py, columns).map(Self::Keywords);
+        static IS_STRUCT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        let is_struct = IS_STRUCT.import(py, "msgspec.inspect", "is_struct_type")?;
+        if columns.is_empty() || !is_struct.call1((schema,))?.is_truthy()? {
+            return keywords();
+        }
+        let fields = schema.getattr(pyo3::intern!(py, "__struct_fields__"))?;
+        let Some(positional) = schema.getattr_opt(pyo3::intern!(py, "__match_args__"))? else {
+            return keywords();
+        };
+        let Ok(fields) = fields.cast::<PyTuple>() else {
+            return keywords();
+        };
+        if fields.len() < columns.len() || !positional.eq(fields)? {
+            return keywords();
+        }
+
+        // Only a complete prefix can bind positionally. A gap before a defaulted
+        // field would shift the next selected column into the wrong parameter.
+        let mut order = Vec::new();
+        for (dst, field) in fields.as_slice()[..columns.len()].iter().enumerate() {
+            let Ok(field) = field.cast::<PyString>() else {
+                return keywords();
+            };
+            let Some(&src) = sources.get(field.to_str()?) else {
+                return keywords();
+            };
+            if order.is_empty() {
+                if src == dst {
+                    continue;
+                }
+                order.reserve_exact(columns.len());
+                order.extend(0..dst);
+            }
+            order.push(src);
+        }
+        Ok(if order.is_empty() {
+            Self::Identity
+        } else {
+            Self::Permuted(order)
+        })
+    }
+}
+
+/// Convert cells in source order and call the schema once per row, reusing the
+/// column plan, keyword names, argument storage, and owned cell references.
+pub fn rows_to_structs<'py, T, F>(
+    py: Python<'py>,
+    columns: &[String],
+    rows: &[Vec<T>],
+    schema_type: &Bound<'py, PyAny>,
+    mut convert_cell: F,
+) -> PyResult<Bound<'py, PyList>>
+where
+    F: FnMut(Python<'py>, usize, &T) -> PyResult<Py<PyAny>>,
+{
+    let output = PyList::empty(py);
+    if rows.is_empty() {
+        return Ok(output);
+    }
+    let plan = StructHydrationPlan::compile(py, schema_type, columns)?;
+    let width = columns.len();
+    let (nargs, names) = match &plan {
+        StructHydrationPlan::Keywords(names) => (0, names.as_ptr()),
+        _ => (width, std::ptr::null_mut()),
+    };
+    let mut cells = Vec::with_capacity(width);
+    let mut stack = [std::ptr::null_mut(); 33];
+    let mut heap;
+    let args = if width < stack.len() {
+        &mut stack[..=width]
+    } else {
+        heap = vec![std::ptr::null_mut(); width + 1];
+        heap.as_mut_slice()
+    };
+
+    for row in rows {
+        if row.len() != width {
+            return Err(PyValueError::new_err(format!(
+                "expected {width} columns, got {}",
+                row.len()
+            )));
+        }
+        cells.clear();
+        for (index, cell) in row.iter().enumerate() {
+            cells.push(convert_cell(py, index, cell)?);
+        }
+        if let StructHydrationPlan::Permuted(order) = &plan {
+            for (slot, &index) in args[1..].iter_mut().zip(order) {
+                *slot = cells[index].as_ptr();
+            }
+        } else {
+            for (slot, value) in args[1..].iter_mut().zip(&cells) {
+                *slot = value.as_ptr();
+            }
+        }
+        // SAFETY: The attached thread owns cells and the unique keyword tuple
+        // throughout the call. The array has one writable scratch slot before
+        // the width initialized pointers and is private even on free-threaded Python.
+        let instance = unsafe {
+            Bound::from_owned_ptr_or_err(
+                py,
+                ffi::PyObject_Vectorcall(
+                    schema_type.as_ptr(),
+                    args.as_mut_ptr().add(1),
+                    nargs | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                    names,
+                ),
+            )?
+        };
+        output.append(instance)?;
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use pyo3::exceptions::PyRuntimeError;
+    use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
     use pyo3::prelude::*;
+    use pyo3::types::{PyList, PyModule};
 
     use super::{
         BufferedCursorState, BufferedExecutingGuard, CursorResultState, PlanLruCache,
-        build_description_7tuple, lock_state, rows_to_tuples,
+        build_description_7tuple, lock_state, rows_to_structs, rows_to_tuples,
     };
+
+    fn hydrate<'py>(
+        py: Python<'py>,
+        schema: &Bound<'py, PyAny>,
+        names: &[&str],
+        rows: &[Vec<usize>],
+    ) -> PyResult<Bound<'py, PyList>> {
+        let columns = names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        rows_to_structs(py, &columns, rows, schema, |py, _, value| {
+            Ok(value.into_pyobject(py)?.into_any().unbind())
+        })
+    }
+
+    #[test]
+    fn rows_to_structs_preserves_field_order_defaults_and_errors() {
+        Python::initialize();
+        Python::attach(|py| {
+            let models = PyModule::from_code(
+                py,
+                pyo3::ffi::c_str!(
+                    r#"
+import msgspec
+
+class Model(msgspec.Struct):
+    a: int
+    b: int = 0
+    c: int = 0
+
+class Keyword(msgspec.Struct, kw_only=True):
+    a: int
+    b: int
+
+calls = []
+def custom(**kwargs):
+    calls.append(kwargs)
+    return kwargs
+"#
+                ),
+                c"models.py",
+                c"models",
+            )
+            .unwrap();
+            let model = models.getattr("Model").unwrap();
+            for (columns, expected) in [
+                (["a", "b"], (1, 2, 0)),
+                (["b", "a"], (2, 1, 0)),
+                (["c", "a"], (2, 0, 1)),
+            ] {
+                let rows = hydrate(py, &model, &columns, &[vec![1, 2], vec![3, 4]]).unwrap();
+                assert_eq!(rows.len(), 2);
+                assert!(
+                    rows.get_item(0)
+                        .unwrap()
+                        .eq(model.call1(expected).unwrap())
+                        .unwrap()
+                );
+            }
+            let keyword = models.getattr("Keyword").unwrap();
+            let rows = hydrate(py, &keyword, &["b", "a"], &[vec![2, 1]]).unwrap();
+            assert_eq!(
+                rows.get_item(0)
+                    .unwrap()
+                    .getattr("a")
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                1
+            );
+            let custom = models.getattr("custom").unwrap();
+            let err = hydrate(py, &custom, &["a", "a"], &[vec![1, 2]]).unwrap_err();
+            assert!(err.is_instance_of::<PyTypeError>(py));
+            assert!(models.getattr("calls").unwrap().is_empty().unwrap());
+            let unknown = hydrate(py, &model, &["a", "unknown"], &[vec![1, 2]]).unwrap_err();
+            assert!(unknown.is_instance_of::<PyTypeError>(py));
+            assert!(
+                hydrate(py, &custom, &["a"], &[vec![]])
+                    .unwrap_err()
+                    .is_instance_of::<PyValueError>(py)
+            );
+            assert!(hydrate(py, &model, &["a"], &[]).unwrap().is_empty());
+            let result = hydrate(py, &custom, &["x"], &[vec![2], vec![3]]).unwrap();
+            assert_eq!(
+                result
+                    .get_item(1)
+                    .unwrap()
+                    .get_item("x")
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                3
+            );
+        });
+    }
+
+    #[test]
+    fn rows_to_structs_wide_permutation_and_keywords() {
+        Python::initialize();
+        Python::attach(|py| {
+            let names = (0..40).map(|i| format!("field_{i}")).collect::<Vec<_>>();
+            let model = py
+                .import("msgspec")
+                .unwrap()
+                .call_method1("defstruct", ("Wide", &names))
+                .unwrap();
+            let reversed = names.iter().rev().map(String::as_str).collect::<Vec<_>>();
+            let rows = [(0..40).collect()];
+            let result = hydrate(py, &model, &reversed, &rows).unwrap();
+            let values = result.get_item(0).unwrap();
+            let dict = hydrate(
+                py,
+                py.get_type::<pyo3::types::PyDict>().as_any(),
+                &reversed,
+                &rows,
+            )
+            .unwrap();
+            let mapping = dict.get_item(0).unwrap();
+            for (index, name) in reversed.iter().copied().enumerate() {
+                assert_eq!(
+                    values.getattr(name).unwrap().extract::<usize>().unwrap(),
+                    index
+                );
+                assert_eq!(
+                    mapping.get_item(name).unwrap().extract::<usize>().unwrap(),
+                    index
+                );
+            }
+        });
+    }
 
     #[derive(Default)]
     struct DummyState {
@@ -605,15 +935,59 @@ mod tests {
 
     #[test]
     fn plan_lru_cache_mru_hit_promotion_and_eviction() {
+        let mut cache = PlanLruCache::new(3);
+        cache.insert("a".into(), 1);
+        cache.insert("b".into(), 2);
+        cache.insert("c".into(), 3);
+        assert_eq!(cache.get("c"), Some(3));
+        assert_eq!(cache.get("a"), Some(1));
+        cache.insert("d".into(), 4);
+        assert_eq!(cache.get("b"), None);
+        assert_eq!(cache.get("a"), Some(1));
+        assert_eq!(cache.get("c"), Some(3));
+        assert_eq!(cache.get("d"), Some(4));
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn plan_lru_cache_insert_returns_existing_value() {
         let mut cache = PlanLruCache::new(2);
-        cache.insert("SELECT 1".into(), 1_u32);
-        cache.insert("SELECT 2".into(), 2_u32);
-        assert_eq!(cache.get("SELECT 2"), Some(2));
-        assert_eq!(cache.get("SELECT 1"), Some(1));
-        cache.insert("SELECT 3".into(), 3_u32);
-        assert_eq!(cache.get("SELECT 2"), None);
-        assert_eq!(cache.get("SELECT 1"), Some(1));
-        assert_eq!(cache.get("SELECT 3"), Some(3));
+        cache.insert("k".into(), 1);
+        cache.insert("j".into(), 3);
+        assert_eq!(cache.insert("k".into(), 2), 1);
+        cache.insert("a".into(), 4);
+        assert_eq!(cache.get("k"), Some(1));
+        assert_eq!(cache.get("j"), None);
+    }
+
+    #[test]
+    fn plan_lru_cache_capacity_zero_and_one() {
+        for capacity in [0, 1] {
+            let mut cache = PlanLruCache::new(capacity);
+            cache.insert("a".into(), 1);
+            assert_eq!(cache.get("a"), Some(1));
+            cache.insert("b".into(), 2);
+            assert_eq!(cache.get("a"), None);
+            assert_eq!(cache.get("b"), Some(2));
+            assert_eq!(cache.len(), 1);
+        }
+    }
+
+    #[test]
+    fn plan_lru_cache_reuses_slots_and_clears() {
+        let mut cache = PlanLruCache::new(4);
+        for i in 0..1000 {
+            cache.insert(i.to_string().into(), i);
+        }
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.nodes.len(), 4);
+        assert_eq!(cache.get("995"), None);
+        assert_eq!(cache.get("996"), Some(996));
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.get("996"), None);
+        cache.insert("a".into(), 1);
+        assert_eq!(cache.get("a"), Some(1));
     }
 
     #[test]

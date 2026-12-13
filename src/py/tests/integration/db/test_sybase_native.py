@@ -1,7 +1,5 @@
 """Live SAP ASE / Sybase (TDS 5.0) native protocol, codec, Arrow, cursor, and transaction suite."""
 
-from __future__ import annotations
-
 import os
 from datetime import date, datetime
 from decimal import Decimal

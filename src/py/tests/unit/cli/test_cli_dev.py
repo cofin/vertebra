@@ -1,7 +1,5 @@
 """Tests for the dev CLI command."""
 
-from __future__ import annotations
-
 import importlib
 import sys
 import types
@@ -64,7 +62,7 @@ def test_cli_help_lists_dev_and_js(runner: CliRunner) -> None:
 
 
 @pytest.fixture
-def dev_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+def dev_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: "Path") -> dict[str, Any]:
     """Stub the ``vtb dev`` launch seams inside an empty project directory."""
     dev_module = importlib.import_module("vertebra.cli.dev")
     captured: dict[str, Any] = {}
@@ -212,3 +210,24 @@ def test_dev_with_workers_preflight_accepts_di_registered_queue_service(
 
     assert result.exit_code == 0, result.output
     assert dev_launch["env"]["VERTEBRA_WITH_WORKERS"] == "1"
+
+
+@pytest.mark.parametrize(("host", "target"), [("0.0.0.0", "127.0.0.1"), ("::", "[::1]"), ("::1", "[::1]")])
+def test_dev_notifies_listener_on_backend_only_apps(
+    runner: CliRunner, dev_launch: dict[str, Any], monkeypatch: pytest.MonkeyPatch, host: str, target: str
+) -> None:
+    from pathlib import Path
+
+    def start(*args: Any, **kwargs: Any) -> tuple[None, None]:
+        dev_launch["frontend"] = kwargs
+        return None, None
+
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.dev"), "_start_frontend_dev", start)
+    result = runner.invoke(
+        cli, ["dev", "sample_app:app", "--no-banner", "--no-reload", "--host", host, "--port", "8083"]
+    )
+    assert result.exit_code == 0, result.output
+    assert dev_launch["frontend"]["hmr_base_url"] == f"http://{target}:8083"
+    assert dev_launch["frontend"]["watch_codegen"] is False
+    assert Path(dev_launch["env"]["VERTEBRA_DEV_CLIENT_DIR"]).name == "bundle"
+    assert "VERTEBRA_STATIC_DIR" not in dev_launch["env"]

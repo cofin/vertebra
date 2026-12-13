@@ -1,7 +1,5 @@
 """Tests for PEP 562 lazy export resolution across agent packages."""
 
-from __future__ import annotations
-
 import importlib
 import os
 import subprocess

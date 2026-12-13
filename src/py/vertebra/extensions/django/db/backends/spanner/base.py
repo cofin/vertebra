@@ -1,7 +1,5 @@
 """Django Cloud Spanner DatabaseWrapper over vertebra.db.dbapi with LeaseBroker."""
 
-from __future__ import annotations
-
 import functools
 from typing import TYPE_CHECKING, Any
 
@@ -106,7 +104,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
             )
         return {"config": cfg}
 
-    def get_new_connection(self, conn_params: Mapping[str, Any]) -> SyncDBAPIConnection:
+    def get_new_connection(self, conn_params: "Mapping[str, Any]") -> SyncDBAPIConnection:
         """Open a native SyncDBAPIConnection using SpannerConfig."""
         cfg = conn_params["config"]
         conn = SyncDBAPIConnection(cfg)

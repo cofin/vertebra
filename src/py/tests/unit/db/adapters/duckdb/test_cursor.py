@@ -1,7 +1,5 @@
 """Unit tests for native DuckDB sync and async cursors, single-call parity, weakrefs, and ArrowCursor."""
 
-from __future__ import annotations
-
 import asyncio
 import datetime
 import decimal
@@ -10,14 +8,16 @@ import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
+import msgspec
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pytest
 
 import vertebra._vertebra as native_core_mod
 import vertebra.db.dbapi as dbapi_mod
+from tests.unit.db._doubles import CountingClient, settle
 from vertebra._duckdb import AsyncDuckDBClient, SyncDuckDBClient
 from vertebra.db import (
     ArrowCursor,
@@ -25,6 +25,57 @@ from vertebra.db import (
     InterfaceError,
     NotFoundError,
 )
+from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, SyncDuckDBDriver
+from vertebra.utils.serializers import decode_json, decode_msgpack
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_driver_wire_and_structs(mode: Literal["sync", "async"]) -> None:
+    """Each driver operation makes one native call and retains named or positional parameters."""
+
+    class Document(msgspec.Struct, kw_only=True):
+        id: int
+        payload: msgspec.Raw
+
+    client_cls: Any = SyncDuckDBClient if mode == "sync" else AsyncDuckDBClient
+    driver_cls: Any = SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver
+    client = CountingClient(client_cls(":memory:"))
+    driver = driver_cls(_client=client)
+    sql = "SELECT :id AS id, CAST(:payload AS JSON) AS payload"
+    parameters = {"id": 41, "payload": '{"items" : [1]}'}
+    client.calls.clear()
+    try:
+        json = await settle(mode, driver.fetch_json_bytes(sql, parameters=parameters, status=201))
+        msgpack = await settle(mode, driver.fetch_msgpack_bytes(sql, parameters=parameters, status=202))
+        raw = await settle(mode, driver.fetch_raw_json_value("SELECT ?::JSON", (parameters["payload"],), status=203))
+        documents = await settle(mode, driver.fetch_structs(sql, parameters, Document, json_decode_mode="raw"))
+        rows, columns = await settle(mode, driver.execute_with_description(sql, parameters, json_decode_mode="raw"))
+        tuples = await settle(mode, driver.execute_tuples(sql, parameters, json_decode_mode="raw"))
+        assert client.calls == [
+            "fetch_json_bytes",
+            "fetch_msgpack_bytes",
+            "fetch_raw_json_value",
+            "fetch_structs",
+            "fetch_rows",
+            "fetch_rows",
+        ]
+        assert (json.status, msgpack.status, raw.status) == (201, 202, 203)
+        assert decode_json(json) == decode_msgpack(msgpack) == [{"id": 41, "payload": {"items": [1]}}]
+        assert columns == ("id", "payload")
+        assert documents[0].id == rows[0][0] == tuples[0][0] == 41
+        assert bytes(raw) == b'{"items" : [1]}'
+        for cell in (documents[0].payload, rows[0][1], tuples[0][1]):
+            assert isinstance(cell, msgspec.Raw)
+            assert bytes(cell) == bytes(raw)
+    finally:
+        await settle(mode, driver.close())
+
+    for method in (driver.fetch_json_bytes, driver.fetch_msgpack_bytes, driver.fetch_raw_json_value):
+        with pytest.raises(InterfaceError, match="closed"):
+            await settle(mode, method(sql, parameters))
+    with pytest.raises(InterfaceError, match="closed"):
+        await settle(mode, driver.fetch_structs(sql, parameters, Document))
 
 
 def _native_cursor_names(cursor: Any) -> list[str] | None:
@@ -1037,3 +1088,19 @@ def test_arrow_cursor_unified_close_and_release_clears_references() -> None:
     assert cursor._rows == []
     assert cursor._native_ipc_cursor is None
     assert cursor._shm_cursor is None
+
+
+@pytest.mark.anyio
+async def test_duckdb_async_cursor_cancelled_execute_clears_result() -> None:
+    """Cancelling a cursor statement clears the last result and permits immediate reuse."""
+    async with AsyncDuckDBClient(":memory:", max_connections=1) as client:
+        cursor = client.cursor()
+        await cursor.execute("SELECT 1 AS previous")
+        task = asyncio.ensure_future(cursor.execute("SELECT max(random() * i) FROM range(100000000000) t(i)"))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cursor.description is None
+        await asyncio.wait_for(cursor.execute("SELECT 7 AS n"), 10)
+        assert await cursor.fetchall() == [(7,)]

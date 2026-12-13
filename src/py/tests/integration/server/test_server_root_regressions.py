@@ -57,7 +57,8 @@ def only_shadow() -> bytes:
 
 shadow.publish_discovery_document(DiscoveryDocument(path="/.well-known/root", body=b'{"doc":"shadow"}'))
 shadow.publish_discovery_document(DiscoveryDocument(path="/.well-known/clash", body=b'{"doc":"shadow-clash"}'))
-app.mount("/", shadow)
+if os.environ.get("ROOT_MOUNT") == "yes":
+    app.mount("/", shadow)
 
 extra = Vertebra()
 extra.publish_discovery_document(DiscoveryDocument(path="/.well-known/extra", body=b'{"doc":"extra"}'))
@@ -67,40 +68,38 @@ _SENTINEL_DEADLINE_SECONDS = 5.0
 
 
 def _await_body(port: int, target: str, expected: bytes) -> HttpExchange:
-    """Poll ``GET target`` until it answers 200 with ``expected`` or the sentinel deadline passes.
+    """Wait for the ingress cache to serve the expected document.
 
     Returns:
         The last response read.
     """
     deadline = time.monotonic() + _SENTINEL_DEADLINE_SECONDS
     response = http_request(port, "GET", target)
-    while (response[0], response[2]) != (200, expected) and time.monotonic() < deadline:
+    while (
+        (response[0], response[2]) != (200, expected) or "x-answered-by" in response[1]
+    ) and time.monotonic() < deadline:
         time.sleep(0.05)
         response = http_request(port, "GET", target)
     return response
 
 
-@pytest.mark.parametrize(
-    ("topology", "extra_status"),
-    [("embedded", 200), ("shm", 404)],
-)
-def test_root_app_regressions(tmp_path: Path, topology: str, extra_status: int) -> None:
-    """A root app keeps its sync handler, static files, CORS, and discovery documents with an app mounted at ``/``.
+@pytest.mark.parametrize("topology", ["embedded", "shm"])
+@pytest.mark.parametrize("with_mount", [True, False], ids=["root-mount", "no-mount"])
+def test_root_app_regressions(tmp_path: Path, topology: str, with_mount: bool) -> None:
+    """Runtime publications reach ingress with or without a root mount.
 
-    Documents the root publishes while serving answer with the root's body, including one at a path
-    the ``/`` mount also holds. Shm workers send only withdraw frames, so the ingress serves the
-    root's import-time documents but not an unmounted app's, and the worker answers the root's
-    later documents. The root document is read once the ingress answers the sentinel document the
-    root republished last with its new body, which proves every earlier withdraw frame has drained.
-    The root's ``before_send`` marks every response the worker answers and never runs on the
-    ingress copy, so in shm the root document must still come from the ingress then, and a frame
-    for the shadowed document would fail the check.
+    Wait for the last publication before checking the earlier documents. The
+    before_send header distinguishes worker responses from ingress cache hits.
     """
     static_dir = tmp_path / "public"
     static_dir.mkdir()
     (static_dir / "hello.txt").write_bytes(b"hello static\n")
     with serve_vtb_run(
-        tmp_path, topology, "root_regressions_app", _ROOT_APP_MODULE, {"ROOT_STATIC_DIR": str(static_dir)}
+        tmp_path,
+        topology,
+        "root_regressions_app",
+        _ROOT_APP_MODULE,
+        {"ROOT_STATIC_DIR": str(static_dir), "ROOT_MOUNT": "yes" if with_mount else "no"},
     ) as run:
         port = run.port
         sync_status, sync_headers, sync_body, _ = http_request(port, "GET", "/sync", {"Origin": "https://root.example"})
@@ -108,9 +107,9 @@ def test_root_app_regressions(tmp_path: Path, topology: str, extra_status: int) 
         only_shadow = http_request(port, "GET", "/only-shadow")
         extra_document = http_request(port, "GET", "/.well-known/extra")
         publish = http_request(port, "GET", "/publish")
+        sentinel_document = _await_body(port, "/.well-known/sentinel", b'{"doc":"sentinel-late"}')
         late_document = http_request(port, "GET", "/.well-known/late")
         clash_document = http_request(port, "GET", "/.well-known/clash")
-        sentinel_document = _await_body(port, "/.well-known/sentinel", b'{"doc":"sentinel-late"}')
         root_document = http_request(port, "GET", "/.well-known/root")
     stderr = (tmp_path / "stderr.log").read_text(encoding="utf-8")
 
@@ -121,15 +120,14 @@ def test_root_app_regressions(tmp_path: Path, topology: str, extra_status: int) 
     assert (static[0], static[2]) == (200, b"hello static\n"), stderr
     assert (sentinel_document[0], sentinel_document[2]) == (200, b'{"doc":"sentinel-late"}'), stderr
     assert (root_document[0], root_document[2]) == (200, b'{"doc":"root"}'), stderr
-    if topology == "shm":
-        assert "x-answered-by" not in root_document[1], stderr
-        assert late_document[1].get("x-answered-by") == "worker", stderr
-        assert sentinel_document[1].get("x-answered-by") == "worker", stderr
-    assert (only_shadow[0], only_shadow[2]) == (200, b"shadow"), stderr
-    assert extra_document[0] == extra_status, stderr
+    for document in (root_document, late_document, clash_document, sentinel_document):
+        assert "x-answered-by" not in document[1], stderr
+    if with_mount:
+        assert (only_shadow[0], only_shadow[2]) == (200, b"shadow"), stderr
+    else:
+        assert only_shadow[0] == 404, stderr
+    assert extra_document[0] == 404, stderr
     assert (publish[0], publish[2]) == (200, b"published"), stderr
     assert (late_document[0], late_document[2]) == (200, b'{"doc":"late"}'), stderr
     assert (clash_document[0], clash_document[2]) == (200, b'{"doc":"root-clash"}'), stderr
-    if extra_status == 200:
-        assert extra_document[2] == b'{"doc":"extra"}', stderr
     assert run.proc.returncode == 0, stderr

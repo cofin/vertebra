@@ -1,7 +1,5 @@
 """Unit tests for native SQLite sync and async cursors and single-call client parity."""
 
-from __future__ import annotations
-
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +7,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple
 
+import msgspec
 import pytest
 
 import vertebra.db.dbapi as dbapi_pkg
@@ -23,6 +22,61 @@ from vertebra._vertebra import (
     ReadyAwaitable,
 )
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(("placeholder", "params"), [("?", (7,)), (":id", {"id": 7})])
+async def test_sqlite_driver_wire_and_struct_queries(
+    mode: Literal["sync", "async"], placeholder: str, params: tuple[int] | dict[str, int]
+) -> None:
+    """The driver preserves raw JSON and status codes for both styles of parameter binding."""
+
+    class Document(msgspec.Struct, frozen=True, gc=False):
+        json_data: msgspec.Raw
+
+    driver = SyncSQLiteDriver() if mode == "sync" else AsyncSQLiteDriver()
+    sql = f"SELECT json_object('id', {placeholder}) AS json_data"
+    try:
+        response = await settle(mode, driver.fetch_json_bytes(sql, parameters=params, status=202))
+        assert response.status == 202
+        assert bytes(response.buffer_view()) == b'[{"json_data":{"id":7}}]'
+        packed = await settle(mode, driver.fetch_msgpack_bytes(sql, parameters=params, status=203))
+        assert packed.status == 203
+        assert msgspec.msgpack.decode(packed.buffer_view()) == [{"json_data": {"id": 7}}]
+        scalar = await settle(mode, driver.fetch_raw_json_value(sql, parameters=params, status=201))
+        assert scalar is not None and scalar.status == 201
+        assert bytes(scalar.buffer_view()) == b'{"id":7}'
+        docs = await settle(
+            mode, driver.fetch_structs(sql, parameters=params, schema_type=Document, json_decode_mode="raw")
+        )
+        rows, names = await settle(mode, driver.execute_with_description(sql, params, json_decode_mode="raw"))
+        assert names == ("json_data",)
+        tuples = await settle(mode, driver.execute_tuples(sql, params, json_decode_mode="raw"))
+        for raw in (docs[0].json_data, rows[0][0], tuples[0][0]):
+            assert isinstance(raw, msgspec.Raw)
+            assert bytes(raw) == b'{"id":7}'
+        assert await settle(mode, driver.execute_tuples(sql, params)) == [('{"id":7}',)]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_driver_closed_projections(mode: Literal["sync", "async"]) -> None:
+    """No projection may reopen a closed driver."""
+    driver = SyncSQLiteDriver() if mode == "sync" else AsyncSQLiteDriver()
+    await settle(mode, driver.close())
+    for fetch in (
+        driver.fetch_json_bytes,
+        driver.fetch_msgpack_bytes,
+        driver.fetch_raw_json_value,
+        driver.execute_tuples,
+    ):
+        with pytest.raises(InterfaceError, match="SQLite driver is closed"):
+            await settle(mode, fetch("SELECT 1"))
+    with pytest.raises(InterfaceError, match="SQLite driver is closed"):
+        await settle(mode, driver.fetch_structs("SELECT 1 AS value", None, dict))
 
 
 def _seeded_cursor_client() -> SyncSQLiteClient:
@@ -471,16 +525,8 @@ async def test_async_cursor_cancelled_execute_clears_result_and_releases_cursor(
         assert cursor.description is None
         assert cursor.rowcount == -1
 
-        rows: list[tuple[Any, ...]] | None = None
-        for _ in range(1500):
-            try:
-                await cursor.execute("SELECT 2 AS b")
-            except InterfaceError:
-                await asyncio.sleep(0.01)
-                continue
-            rows = await cursor.fetchall()
-            break
-        assert rows == [(2,)]
+        await asyncio.wait_for(cursor.execute("SELECT 2 AS b"), 5)
+        assert await cursor.fetchall() == [(2,)]
     finally:
         await client.close()
 
@@ -1139,3 +1185,35 @@ async def test_lazy_begin_raw_sql_transaction_control_syncs_in_transaction() -> 
         assert await driver.execute_tuples("SELECT id, val FROM items ORDER BY id") == [(1, 100)]
     finally:
         await driver.close()
+
+
+def test_sync_cursor_description_follows_schema_changes() -> None:
+    """Refresh cursor metadata even when a rename leaves the column count unchanged."""
+    client = _seeded_cursor_client()
+    try:
+        cursor = client.cursor()
+        cursor.execute("SELECT * FROM items")
+        assert [item[0] for item in cursor.description or ()] == ["id", "label"]
+        client.execute("ALTER TABLE items RENAME COLUMN label TO title")
+        cursor.execute("SELECT * FROM items")
+        assert [item[0] for item in cursor.description or ()] == ["id", "title"]
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("row_count", [0, 1, 257])
+def test_sync_client_row_lists_have_exact_length(row_count: int) -> None:
+    """Both row formats preserve the exact result length and column order."""
+    client = _seeded_cursor_client()
+    try:
+        expected = [(i, str(i)) for i in range(row_count)]
+        client.execute_many("INSERT INTO items VALUES (?, ?)", expected)
+        sql = "SELECT id, label FROM items ORDER BY id"
+        rows, names = client.fetch_rows(sql)
+        assert names == ("id", "label")
+        assert rows == expected
+        dicts = client.fetch_dicts(sql)
+        assert len(dicts) == row_count
+        assert all(list(row) == ["id", "label"] for row in dicts)
+    finally:
+        client.close()

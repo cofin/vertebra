@@ -1,7 +1,5 @@
 """Unit tests for CDC ChangeFeed ObjectStore spill, tenant validation, and DataFusionEngine."""
 
-from __future__ import annotations
-
 import re
 import sys
 from typing import Any

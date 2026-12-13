@@ -1,11 +1,10 @@
 """Framework-neutral Vite asset manifest resolution, HMR tags, and client path helpers."""
 
-from __future__ import annotations
-
 import html
+import threading
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
@@ -257,7 +256,7 @@ class VitePlugin(InitPlugin):
         """Managed ``FragmentEngine`` associated with this plugin's ``ViteBridge``."""
         return self._bridge.fragment_engine
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register the Vite bridge and fragment engine in the module registry, app state, and DI."""
         register_vite_bridge(self._bridge, self._name)
         app_config.state[self._state_key] = self._bridge
@@ -286,7 +285,11 @@ class VitePlugin(InitPlugin):
 
 def register_vite_bridge(bridge: ViteBridge, name: str = "default") -> ViteBridge:
     """Register a named ``ViteBridge`` instance in the process-wide bridge registry."""
-    _VITE_BRIDGES[name] = bridge
+    global _VITE_BRIDGES
+    with _VITE_BRIDGES_LOCK:
+        updated = dict(_VITE_BRIDGES)
+        updated[name] = bridge
+        _VITE_BRIDGES = updated
     return bridge
 
 
@@ -297,14 +300,20 @@ def get_active_vite_bridge(name: str = "default") -> ViteBridge:
         return bridge
     if name == "default":
         return _DEFAULT_VITE_BRIDGE
-    available = ", ".join(sorted(_VITE_BRIDGES)) or "<none>"
+    with _VITE_BRIDGES_LOCK:
+        bridge = _VITE_BRIDGES.get(name)
+        if bridge is not None:
+            return bridge
+        available = ", ".join(sorted(_VITE_BRIDGES)) or "<none>"
     msg = f"Unknown Vite bridge {name!r}; registered bridges: {available}"
     raise KeyError(msg)
 
 
 def clear_vite_bridges() -> None:
     """Remove all registered ``ViteBridge`` instances from the registry."""
-    _VITE_BRIDGES.clear()
+    global _VITE_BRIDGES
+    with _VITE_BRIDGES_LOCK:
+        _VITE_BRIDGES = {}
 
 
 def vite_hmr_client(*, name: str = "default", csp_nonce: str | None = None) -> str:
@@ -369,5 +378,6 @@ def get_vertebra_client_vite_aliases() -> dict[str, str]:
     return aliases
 
 
+_VITE_BRIDGES_LOCK: Final[threading.Lock] = threading.Lock()
 _VITE_BRIDGES: dict[str, ViteBridge] = {}
 _DEFAULT_VITE_BRIDGE = ViteBridge()

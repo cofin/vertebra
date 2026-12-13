@@ -1,7 +1,5 @@
 """Application inspection CLI commands: ``vtb info``, ``vtb routes``, and ``vtb schema``."""
 
-from __future__ import annotations
-
 import platform
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -13,7 +11,6 @@ import msgspec
 import vertebra
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.cli.plugin_registry import app_options
-from vertebra.framework._app import Vertebra
 from vertebra.framework._plugins import (
     CLIPluginProtocol,
     DIPlugin,
@@ -24,6 +21,7 @@ from vertebra.framework._plugins import (
     SerializationPlugin,
 )
 from vertebra.framework._router import Route
+from vertebra.framework.app import Vertebra
 from vertebra.framework.asyncapi import AsyncAPIPlugin, AsyncAPISpecBuilder
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
 from vertebra.utils.module_loader import import_optional
@@ -47,7 +45,7 @@ _PLUGIN_PROTOCOL_TAGS: tuple[tuple[str, type[Any]], ...] = (
 @click.command("info")
 @app_options
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit application information as JSON.")
-def info(env: VertebraEnv, as_json: bool = False) -> None:
+def info(env: "VertebraEnv", as_json: bool = False) -> None:
     """Display application metadata, route and mount counts, and registered plugins."""
     payload = _build_app_info(env)
     if as_json:
@@ -62,7 +60,7 @@ def info(env: VertebraEnv, as_json: bool = False) -> None:
 @click.option("--tag", default=None, help="Filter routes by tag (case-insensitive).")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit route entries as JSON.")
 def routes(
-    env: VertebraEnv,
+    env: "VertebraEnv",
     method: str | None = None,
     tag: str | None = None,
     as_json: bool = False,
@@ -113,7 +111,7 @@ def routes(
     help="Write the rendered specification to a UTF-8 file instead of stdout.",
 )
 def schema(
-    env: VertebraEnv,
+    env: "VertebraEnv",
     schema_type: str = "openapi",
     output_format: str = "json",
     output: Path | None = None,
@@ -383,7 +381,7 @@ def _get_state_value(app: Any, key: str) -> Any:
     return getattr(state, key, None)
 
 
-def _build_app_info(env: VertebraEnv) -> _AppInfo:
+def _build_app_info(env: "VertebraEnv") -> _AppInfo:
     """Collect application runtime metadata for ``vtb info``."""
     app = env.app
     app_cls = type(app)

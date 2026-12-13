@@ -37,7 +37,6 @@ from vertebra.framework._router import get
 from vertebra.framework.params import ParamValidationError
 from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.framework.security import PermissionDeniedError
-from vertebra.server import _responses as _responses_mod
 from vertebra.server._asgi._queues import (
     AsgiProtocolError,
     AsgiReceive,
@@ -61,7 +60,8 @@ from vertebra.server._fastpath_core import (
 from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.server._loops import EventLoopPool
 from vertebra.server._mounts import _AsgiMountRunner
-from vertebra.server._responses import _await_async_item
+from vertebra.server.responses import _await_async_item
+from vertebra.server.responses import coercion as _responses_mod
 
 
 async def _noop_app(scope: Any, receive: Any, send: Any) -> None:
@@ -258,10 +258,11 @@ def test_asgi_send_multi_chunk_body_concatenation() -> None:
     assert send.response.body == b"chunk1-chunk2"
 
 
-def test_asgi_send_body_before_start_raises() -> None:
+@pytest.mark.anyio
+async def test_asgi_send_body_before_start_raises() -> None:
     send = AsgiSend()
     with pytest.raises(AsgiProtocolError, match="before 'http.response.start'"):
-        asyncio.run(send({"type": "http.response.body", "body": b"oops"}))
+        await send({"type": "http.response.body", "body": b"oops"})
 
 
 def test_asgi_send_duplicate_start_raises() -> None:
@@ -599,6 +600,16 @@ def test_rust_empty_and_value_awaitables_complete_without_suspension() -> None:
         results = list(pool.map(_step_worker, range(64)))
 
     assert all(r == (None, {"ok": True}) for r in results)
+
+
+@pytest.mark.anyio
+async def test_native_awaitables_can_be_reused() -> None:
+    payload = object()
+    empty = EmptyAwaitable()
+    ready = ValueAwaitable(payload)
+    for _ in range(2):
+        await empty
+        assert await ready is payload
 
 
 @pytest.mark.anyio
@@ -1591,3 +1602,14 @@ async def test_await_async_item_lazy_error_stub_and_placeholder_validation_detai
     )
     assert len(bg_submitted) == 1
     assert hook_targets == [(err_method, err_path, 9702)]
+
+
+def test_send_processes_messages_synchronously() -> None:
+    send = AsgiSend()
+    start = {"type": "http.response.start", "status": 201}
+    result = send(start)
+    assert type(result) is EmptyAwaitable
+    assert send.started
+    with pytest.raises(AsgiProtocolError, match="Duplicate"):
+        send(start)
+    assert send({"type": "http.response.body", "body": b"ok"}) is result

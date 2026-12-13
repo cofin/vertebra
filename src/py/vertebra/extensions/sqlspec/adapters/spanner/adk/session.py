@@ -1,26 +1,24 @@
 """Cloud Spanner synchronous and asynchronous ADK session and event stores."""
 
-from __future__ import annotations
-
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from sqlspec.extensions.adk import StoredEvent, StoredSession
-from sqlspec.extensions.adk.store import normalize_session_list_options
-from sqlspec.utils.serializers import from_json
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKStore,
     AdapterSyncADKStore,
+    ADKParams,
     WriteStatement,
     adk_settings,
-    decode_json_dict,
     merge_scoped_state,
     returns_when_table_missing,
     returns_when_table_missing_async,
 )
+from vertebra.extensions.sqlspec._adk.session import _ADKSessionStoreCore
 from vertebra.extensions.sqlspec.adapters.spanner.adk._common import (
+    SPANNER_ADK_DIALECT,
     SPANNER_ADK_EXTENSION_OPTIONS,
     config_dialect,
     encode_json_text,
@@ -49,15 +47,12 @@ __all__ = (
 )
 
 
-class _SpannerADKSessionMixin:
+class _SpannerADKSessionMixin(_ADKSessionStoreCore):
     """Shared DDL, SQL, parameter builders, and state delta helpers for Spanner ADK session stores."""
 
     __slots__ = ()
 
-    if TYPE_CHECKING:
-        _events_table: str
-        _json_deserializer: Any
-        _user_state_table: str
+    _adk_dialect = SPANNER_ADK_DIALECT
 
     adapter_name: ClassVar[str | None] = "vertebra_spanner"
     extension_config_options: ClassVar[frozenset[str]] = SPANNER_ADK_EXTENSION_OPTIONS
@@ -76,6 +71,15 @@ class _SpannerADKSessionMixin:
             self._build_user_states_ddl(),
             self._build_metadata_ddl(),
         )
+
+    def _quote_table(self, name: str) -> str:
+        return validate_spanner_identifier(name)
+
+    def _decode_timestamp(self, value: Any) -> datetime:
+        return parse_utc_timestamp(value)
+
+    def _metadata_key_column(self) -> str:
+        return self._metadata_key_col(config_dialect(self._config))
 
     def _init_common(self, config: Any) -> None:
         store = cast("Any", self)
@@ -120,48 +124,11 @@ class _SpannerADKSessionMixin:
         store = cast("Any", self)
         return self._render_metadata_ddl(store._config, store._metadata_table)
 
-    def _drop_tables_sql(self) -> list[str]:
-        store = cast("Any", self)
-        return [
-            f"DROP TABLE IF EXISTS {validate_spanner_identifier(store._events_table, 'events_table')}",
-            f"DROP TABLE IF EXISTS {validate_spanner_identifier(store._session_table, 'session_table')}",
-        ]
-
-    def _drop_app_states_table_sql(self) -> str:
-        store = cast("Any", self)
-        return f"DROP TABLE IF EXISTS {validate_spanner_identifier(store._app_state_table, 'app_state_table')}"
-
-    def _drop_user_states_table_sql(self) -> str:
-        store = cast("Any", self)
-        return f"DROP TABLE IF EXISTS {validate_spanner_identifier(store._user_state_table, 'user_state_table')}"
-
-    def _drop_metadata_table_sql(self) -> str:
-        store = cast("Any", self)
-        return f"DROP TABLE IF EXISTS {validate_spanner_identifier(store._metadata_table, 'metadata_table')}"
-
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_spanner_table_missing(exc)
 
-    def _decode_session_row(
-        self,
-        row: Any,
-        *,
-        app_state: dict[str, Any] | None = None,
-        user_state: dict[str, Any] | None = None,
-        merge_scopes: bool = False,
-    ) -> StoredSession:
-        mapping = row if isinstance(row, Mapping) else dict(row)
-        rec = self._row_to_stored_session(mapping, deserializer=self._json_deserializer)
-        if merge_scopes:
-            rec["state"] = merge_scoped_state(rec["state"], app_state, user_state)
-        return rec
-
-    def _decode_event_row(self, row: Any) -> StoredEvent:
-        mapping = row if isinstance(row, Mapping) else dict(row)
-        return self._row_to_stored_event(mapping, deserializer=self._json_deserializer)
-
     def _encode_session_timestamp(self, dt: datetime) -> str:
-        return dt.isoformat()
+        return parse_utc_timestamp(dt).isoformat()
 
     def _build_create_session_sql_and_params(
         self,
@@ -235,20 +202,6 @@ class _SpannerADKSessionMixin:
             },
         )
 
-    def _get_session_sql_and_params(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-    ) -> tuple[str, dict[str, Any]]:
-        store = cast("Any", self)
-        table = validate_spanner_identifier(store._session_table, "session_table")
-        sql = (
-            f"SELECT id, app_name, user_id, state, create_time, update_time FROM {table} "
-            "WHERE id = @id AND app_name = @app_name AND user_id = @user_id LIMIT 1"
-        )
-        return sql, {"id": session_id, "app_name": app_name, "user_id": user_id}
-
     def _build_touch_session_sql_and_params(
         self,
         app_name: str,
@@ -293,55 +246,6 @@ class _SpannerADKSessionMixin:
         }
         return sql, params
 
-    def _list_sessions_sql_and_params(
-        self,
-        app_name: str,
-        user_id: str | None = None,
-        *,
-        order_by: Any = "update_time",
-        descending: bool = True,
-        limit: int | None = None,
-        offset: int | None = None,
-    ) -> tuple[str, dict[str, Any]] | None:
-        store = cast("Any", self)
-        column, direction, page_limit, page_offset = normalize_session_list_options(order_by, descending, limit, offset)
-        if page_limit == 0:
-            return None
-        table = validate_spanner_identifier(store._session_table, "session_table")
-        where = "app_name = @app_name" + (" AND user_id = @user_id" if user_id is not None else "")
-        params: dict[str, Any] = {"app_name": app_name}
-        if user_id is not None:
-            params["user_id"] = user_id
-        limit_sql = ""
-        if page_limit is not None:
-            limit_sql = " LIMIT @limit OFFSET @offset"
-            params["limit"] = page_limit
-            params["offset"] = page_offset
-        elif page_offset:
-            limit_sql = " OFFSET @offset"
-            params["offset"] = page_offset
-        sql = (
-            f"SELECT id, app_name, user_id, state, create_time, update_time FROM {table} "
-            f"WHERE {where} ORDER BY {column} {direction}, id {direction}{limit_sql}"
-        )
-        return sql, params
-
-    def _delete_session_sqls_and_params(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-    ) -> list[tuple[str, dict[str, Any]]]:
-        store = cast("Any", self)
-        sessions_table = validate_spanner_identifier(store._session_table, "session_table")
-        events_table = validate_spanner_identifier(store._events_table, "events_table")
-        params = {"id": session_id, "app_name": app_name, "user_id": user_id}
-        events_sql = (
-            f"DELETE FROM {events_table} WHERE session_id = @id AND app_name = @app_name AND user_id = @user_id"
-        )
-        sessions_sql = f"DELETE FROM {sessions_table} WHERE id = @id AND app_name = @app_name AND user_id = @user_id"
-        return [(events_sql, params), (sessions_sql, params)]
-
     def _append_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         events_table = validate_spanner_identifier(store._events_table, "events_table")
@@ -377,7 +281,7 @@ class _SpannerADKSessionMixin:
         datetime,
         str,
         dict[str, Any],
-        tuple[str, dict[str, Any]],
+        tuple[str, ADKParams],
         tuple[str, dict[str, Any]],
         tuple[str, dict[str, Any]],
     ]:
@@ -444,16 +348,12 @@ class _SpannerADKSessionMixin:
         )
         return sql, params
 
-    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, dict[str, Any]]:
-        store = cast("Any", self)
-        table = validate_spanner_identifier(store._app_state_table, "app_state_table")
-        return f"SELECT state FROM {table} WHERE app_name = @app_name LIMIT 1", {"app_name": app_name}
-
     def _upsert_app_state_sql_and_params(
         self,
         app_name: str,
         state: dict[str, Any],
-        now_iso: str | None = None,
+        *,
+        now: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._app_state_table, "app_state_table")
@@ -461,23 +361,16 @@ class _SpannerADKSessionMixin:
         return self._upsert_app_state_sql(table, dialect), {
             "app_name": app_name,
             "state": encode_json_text(state, serializer=store._json_serializer),
-            "update_time": now_iso or datetime.now(UTC).isoformat(),
+            "update_time": now or datetime.now(UTC).isoformat(),
         }
-
-    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, dict[str, Any]]:
-        store = cast("Any", self)
-        table = validate_spanner_identifier(store._user_state_table, "user_state_table")
-        return (
-            f"SELECT state FROM {table} WHERE app_name = @app_name AND user_id = @user_id LIMIT 1",
-            {"app_name": app_name, "user_id": user_id},
-        )
 
     def _upsert_user_state_sql_and_params(
         self,
         app_name: str,
         user_id: str,
         state: dict[str, Any],
-        now_iso: str | None = None,
+        *,
+        now: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._user_state_table, "user_state_table")
@@ -486,14 +379,8 @@ class _SpannerADKSessionMixin:
             "app_name": app_name,
             "user_id": user_id,
             "state": encode_json_text(state, serializer=store._json_serializer),
-            "update_time": now_iso or datetime.now(UTC).isoformat(),
+            "update_time": now or datetime.now(UTC).isoformat(),
         }
-
-    def _get_metadata_sql_and_params(self, key: str) -> tuple[str, dict[str, Any]]:
-        store = cast("Any", self)
-        table = validate_spanner_identifier(store._metadata_table, "metadata_table")
-        key_col = self._metadata_key_col(config_dialect(store._config))
-        return f"SELECT value FROM {table} WHERE {key_col} = @key LIMIT 1", {"key": key}
 
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
@@ -504,54 +391,6 @@ class _SpannerADKSessionMixin:
             "value": value,
             "update_time": datetime.now(UTC).isoformat(),
         }
-
-    def _build_delete_expired_events_sql_and_params(
-        self,
-        before: datetime,
-        app_name: str | None,
-    ) -> tuple[str, dict[str, Any]]:
-        store = cast("Any", self)
-        events_table = validate_spanner_identifier(store._events_table, "events_table")
-        where = "timestamp < @before" + (" AND app_name = @app_name" if app_name is not None else "")
-        params: dict[str, Any] = {"before": parse_utc_timestamp(before).isoformat()}
-        if app_name is not None:
-            params["app_name"] = app_name
-        return f"DELETE FROM {events_table} WHERE {where}", params
-
-    def _build_delete_idle_sessions_sql_and_params(
-        self,
-        updated_before: datetime,
-        app_name: str | None,
-    ) -> tuple[str, dict[str, Any]]:
-        store = cast("Any", self)
-        sessions_table = validate_spanner_identifier(store._session_table, "session_table")
-        where = "update_time < @before" + (" AND app_name = @app_name" if app_name is not None else "")
-        params: dict[str, Any] = {"before": parse_utc_timestamp(updated_before).isoformat()}
-        if app_name is not None:
-            params["app_name"] = app_name
-        return f"DELETE FROM {sessions_table} WHERE {where}", params
-
-    def _build_delete_idle_user_states_sql_and_params(
-        self,
-        updated_before: datetime,
-        app_name: str | None,
-    ) -> tuple[str, dict[str, Any]]:
-        store = cast("Any", self)
-        table = validate_spanner_identifier(store._user_state_table, "user_state_table")
-        where = "update_time < @before" + (" AND app_name = @app_name" if app_name is not None else "")
-        params: dict[str, Any] = {"before": parse_utc_timestamp(updated_before).isoformat()}
-        if app_name is not None:
-            params["app_name"] = app_name
-        return f"DELETE FROM {table} WHERE {where}", params
-
-    def _delete_before_sql_and_params(
-        self, table_name: str, column_name: str, before: datetime, app_name: str | None
-    ) -> tuple[str, dict[str, Any]]:
-        if table_name == self._events_table:
-            return self._build_delete_expired_events_sql_and_params(before, app_name)
-        if table_name == self._user_state_table:
-            return self._build_delete_idle_user_states_sql_and_params(before, app_name)
-        return self._build_delete_idle_sessions_sql_and_params(before, app_name)
 
     @staticmethod
     def _driver_features(config: Any) -> dict[str, Any]:
@@ -746,52 +585,6 @@ class _SpannerADKSessionMixin:
         )
 
     @staticmethod
-    def _row_to_stored_session(
-        row: Mapping[str, Any],
-        *,
-        deserializer: Callable[[str], Any] = from_json,
-        app_state: dict[str, Any] | None = None,
-        user_state: dict[str, Any] | None = None,
-        merge_scopes: bool = False,
-    ) -> StoredSession:
-        session_state = decode_json_dict(row.get("state"), deserializer=deserializer)
-        if merge_scopes:
-            session_state = merge_scoped_state(session_state, app_state, user_state)
-        return cast(
-            "StoredSession",
-            {
-                "id": str(row.get("id") or ""),
-                "app_name": str(row.get("app_name") or ""),
-                "user_id": str(row.get("user_id") or ""),
-                "state": session_state,
-                "create_time": parse_utc_timestamp(row.get("create_time")),
-                "update_time": parse_utc_timestamp(row.get("update_time")),
-            },
-        )
-
-    @staticmethod
-    def _row_to_stored_event(
-        row: Mapping[str, Any],
-        *,
-        deserializer: Callable[[str], Any] = from_json,
-    ) -> StoredEvent:
-        event_data = decode_json_dict(row.get("event_data"), deserializer=deserializer)
-        if not event_data and row.get("event_json") is not None:
-            event_data = decode_json_dict(row.get("event_json"), deserializer=deserializer)
-        return cast(
-            "StoredEvent",
-            {
-                "id": str(row.get("id") or ""),
-                "app_name": str(row.get("app_name") or ""),
-                "user_id": str(row.get("user_id") or ""),
-                "session_id": str(row.get("session_id") or ""),
-                "invocation_id": str(row.get("invocation_id") or ""),
-                "timestamp": parse_utc_timestamp(row.get("timestamp")),
-                "event_data": event_data,
-            },
-        )
-
-    @staticmethod
     def _upsert_app_state_sql(
         table: str,
         dialect: Literal["googlesql", "spangres"],
@@ -876,7 +669,7 @@ class SpannerSyncADKStore(_SpannerADKSessionMixin, AdapterSyncADKStore):
         "_shard_count",
     )
 
-    def __init__(self, config: SpannerSyncConfig, *, read_config: SpannerSyncConfig | None = None) -> None:
+    def __init__(self, config: "SpannerSyncConfig", *, read_config: "SpannerSyncConfig | None" = None) -> None:
         """Initialize the synchronous Cloud Spanner ADK store."""
         super().__init__(config, read_config=read_config)
 
@@ -971,37 +764,8 @@ class SpannerSyncADKStore(_SpannerADKSessionMixin, AdapterSyncADKStore):
             rows = driver.select(sql, params)
         return [self._decode_event_row(row) for row in rows]
 
-    def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
+    def _provide_state_read_session_sync(self) -> "AbstractContextManager[Any]":
         return self._provide_replica_session(primary=False, **self._read_session_kwargs_map)
-
-    def _merge_app_state_delta_sync(
-        self,
-        driver: Any,
-        app_name: str,
-        delta: Mapping[str, Any],
-        now: Any,
-    ) -> dict[str, Any]:
-        existing = self._select_state_with_driver_sync(driver, *self._get_app_state_sql_and_params(app_name)) or {}
-        merged = {**existing, **delta}
-        sql, params = self._upsert_app_state_sql_and_params(app_name, merged, now_iso=str(now))
-        driver.execute(sql, params)
-        return merged
-
-    def _merge_user_state_delta_sync(
-        self,
-        driver: Any,
-        app_name: str,
-        user_id: str,
-        delta: Mapping[str, Any],
-        now: Any,
-    ) -> dict[str, Any]:
-        existing = (
-            self._select_state_with_driver_sync(driver, *self._get_user_state_sql_and_params(app_name, user_id)) or {}
-        )
-        merged = {**existing, **delta}
-        sql, params = self._upsert_user_state_sql_and_params(app_name, user_id, merged, now_iso=str(now))
-        driver.execute(sql, params)
-        return merged
 
 
 class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
@@ -1014,7 +778,7 @@ class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
         "_shard_count",
     )
 
-    def __init__(self, config: SpannerAsyncConfig, *, read_config: SpannerAsyncConfig | None = None) -> None:
+    def __init__(self, config: "SpannerAsyncConfig", *, read_config: "SpannerAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous Cloud Spanner ADK store."""
         super().__init__(config, read_config=read_config)
 
@@ -1109,37 +873,5 @@ class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
             rows = await driver.select(sql, params)
         return [self._decode_event_row(row) for row in rows]
 
-    def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
+    def _provide_state_read_session_async(self) -> "AbstractAsyncContextManager[Any]":
         return self._provide_replica_session(primary=False, **self._read_session_kwargs_map)
-
-    async def _merge_app_state_delta_async(
-        self,
-        driver: Any,
-        app_name: str,
-        delta: Mapping[str, Any],
-        now: Any,
-    ) -> dict[str, Any]:
-        existing = (
-            await self._select_state_with_driver_async(driver, *self._get_app_state_sql_and_params(app_name)) or {}
-        )
-        merged = {**existing, **delta}
-        sql, params = self._upsert_app_state_sql_and_params(app_name, merged, now_iso=str(now))
-        await driver.execute(sql, params)
-        return merged
-
-    async def _merge_user_state_delta_async(
-        self,
-        driver: Any,
-        app_name: str,
-        user_id: str,
-        delta: Mapping[str, Any],
-        now: Any,
-    ) -> dict[str, Any]:
-        existing = (
-            await self._select_state_with_driver_async(driver, *self._get_user_state_sql_and_params(app_name, user_id))
-            or {}
-        )
-        merged = {**existing, **delta}
-        sql, params = self._upsert_user_state_sql_and_params(app_name, user_id, merged, now_iso=str(now))
-        await driver.execute(sql, params)
-        return merged

@@ -1,7 +1,5 @@
 """Asynchronous pure-Rust SQL Server (TDS 7.4) driver."""
 
-from __future__ import annotations
-
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self, cast
@@ -36,18 +34,18 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         "_in_transaction",
     )
 
-    _client: AsyncMSSQLClient | None
+    _client: "AsyncMSSQLClient | None"
     _client_token: str | None
-    _dialer: AsyncCloudSQLDialer | None
+    _dialer: "AsyncCloudSQLDialer | None"
     _in_transaction: bool
 
     def __init__(
         self,
         config: MSSQLConfig | str | None = None,
         *,
-        dialer: AsyncCloudSQLDialer | None = None,
+        dialer: "AsyncCloudSQLDialer | None" = None,
         broker: Any = None,
-        client: AsyncMSSQLClient | None = None,
+        client: "AsyncMSSQLClient | None" = None,
         **overrides: Any,
     ) -> None:
         resolved = MSSQLConfig._resolve_driver_config(config, overrides, dialer)
@@ -65,7 +63,7 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         self._client_token = None
         self._in_transaction = False
 
-    def cursor(self, *, lazy_begin: bool = False) -> AsyncMSSQLCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "AsyncMSSQLCursor":
         """Return an asynchronous cursor bound to this driver's client.
 
         When `token_provider` is configured, wraps the native cursor so initial Entra ID token
@@ -116,7 +114,7 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
     async def begin(self, isolation_level: str | None = None) -> None:
         """Begin an explicit SQL Server transaction."""
 
-        async def _op(client: AsyncMSSQLClient) -> None:
+        async def _op(client: "AsyncMSSQLClient") -> None:
             if isolation_level is not None:
                 await client.begin(isolation_level)
             else:
@@ -178,6 +176,17 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         """Execute a DML or DDL statement asynchronously and return affected row count."""
         cur = await self._execute_cursor(sql, parameters)
         return max(int(cur.rowcount), 0)
+
+    async def execute_dml(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[int, int | None]:
+        """Return the affected row count. TDS exposes inserted IDs only in result sets."""
+        self._ensure_open()
+        count = await self._run_with_client(lambda client: client.execute(sql, parameters or ()))
+        return max(0, count), None
 
     async def execute_many(
         self,
@@ -354,7 +363,7 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> AsyncMSSQLCursor:
+    ) -> "AsyncMSSQLCursor":
         self._ensure_open()
         bound = parameters or ()
         return await self._run_with_client(lambda client: client.cursor().execute(sql, bound))
@@ -367,7 +376,7 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
             self._client.set_aad_token(token)
             self._client_token = token
 
-    async def _run_with_client[T](self, op: Callable[[AsyncMSSQLClient], Awaitable[T]]) -> T:
+    async def _run_with_client[T](self, op: "Callable[[AsyncMSSQLClient], Awaitable[T]]") -> T:
         client = self._client
         if client is None:
             msg = f"{type(self).__name__} is closed"
@@ -399,7 +408,7 @@ class _AsyncMSSQLTokenCursor:
 
     __slots__ = ("__weakref__", "_cursor", "_driver")
 
-    def __init__(self, driver: AsyncMSSQLDriver, cursor: AsyncMSSQLCursor) -> None:
+    def __init__(self, driver: AsyncMSSQLDriver, cursor: "AsyncMSSQLCursor") -> None:
         self._driver = driver
         self._cursor = cursor
 
@@ -434,7 +443,7 @@ class _AsyncMSSQLTokenCursor:
     ) -> Self:
         """Resolve or refresh the Entra token if needed and execute `sql` on the native cursor."""
 
-        async def _op(_client: AsyncMSSQLClient) -> Any:
+        async def _op(_client: "AsyncMSSQLClient") -> Any:
             if params is None:
                 return await self._cursor.execute(sql)
             return await self._cursor.execute(sql, params)

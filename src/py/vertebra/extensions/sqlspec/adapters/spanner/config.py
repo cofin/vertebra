@@ -1,7 +1,5 @@
 """Cloud Spanner and Spangres SQLSpec synchronous and asynchronous adapter configurations."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 from collections.abc import Mapping, Sequence
@@ -640,7 +638,7 @@ class SpannerSyncConfig(
         self,
         *args: Any,
         statement_config: StatementConfig | None = None,
-        tenant: str | UUID | Any | None = None,
+        tenant: "str | UUID | Any | None" = None,
         bypass_tenant: bool = False,
         transaction: bool = False,
         staleness: StalenessBound | None = None,
@@ -744,7 +742,7 @@ class SpannerAsyncConfig(
         self,
         *args: Any,
         statement_config: StatementConfig | None = None,
-        tenant: str | UUID | Any | None = None,
+        tenant: "str | UUID | Any | None" = None,
         bypass_tenant: bool = False,
         transaction: bool = False,
         staleness: StalenessBound | None = None,
@@ -856,7 +854,7 @@ class _SyncSnapshotAsyncProxy:
         """Return the underlying snapshot staleness bound."""
         return getattr(self._snapshot, "staleness", None)
 
-    async def __aenter__(self) -> _SyncSnapshotAsyncProxy:
+    async def __aenter__(self) -> "_SyncSnapshotAsyncProxy":
         enter = getattr(self._snapshot, "__enter__", None)
         if callable(enter):
             await asyncio.to_thread(enter)
@@ -957,7 +955,7 @@ class _SyncSpannerAsyncProxy:
         """Open a thread-offloaded async snapshot wrapper over ``SyncSpannerSnapshot``."""
         return _SyncSnapshotAsyncProxy(self._sync.snapshot(staleness, multi_use=multi_use))
 
-    async def connect(self) -> _SyncSpannerAsyncProxy:
+    async def connect(self) -> "_SyncSpannerAsyncProxy":
         """Connect the underlying synchronous driver on a worker thread."""
         await asyncio.to_thread(self._sync.connect)
         return self

@@ -12,9 +12,15 @@ generated:
   by: flow/0.39.0
   at: "2026-12-11T18:54:05Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T16:48:28Z"
+    commit: d64def3b
   - by: agent:flow-learn
     at: "2026-12-11T18:54:05Z"
 sources:
+  - id: replay-growth
+    resource: repo:src/rs/vertebra-core/src/outbound/provider/anthropic.rs::long_stream_appends_text_without_rebuilding_each_prefix
+    title: Linear growth bound for streamed text
   - id: core-client
     resource: repo:src/rs/vertebra-core/src/outbound/client.rs::OutboundClient
     title: "Pooled reqwest client, permits, timeouts, and address policy"
@@ -62,6 +68,8 @@ Both Rust layers ship in the `vertebra-core` wheel, which already links `reqwest
 
 ## Bounds
 
+The Anthropic replay test tracks the length of the accumulated text whenever the allocation moves. The sum must stay within twice the final byte count. Assert the replayed text and event boundaries too. This catches repeated prefix copies without a machine-dependent timeout [^replay-growth].
+
 | Setting | Default |
 | --- | --- |
 | `max_connections` (permits) | 256 |
@@ -106,3 +114,4 @@ Text deltas keep upstream fragment boundaries. Tool-call arguments are joined in
 [^py-http]: [`http_client.rs`](../../../../../src/rs/vertebra-py/src/http_client.rs)
 [^py-provider]: [`provider_stream.rs`](../../../../../src/rs/vertebra-py/src/provider_stream.rs)
 [^py-transport]: [`_http.py`](../../../../../src/py/vertebra/agent/providers/_http.py)
+[^replay-growth]: `src/rs/vertebra-core/src/outbound/provider/anthropic.rs::long_stream_appends_text_without_rebuilding_each_prefix` — Linear growth bound for streamed text.

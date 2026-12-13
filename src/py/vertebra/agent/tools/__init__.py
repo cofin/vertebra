@@ -1,7 +1,5 @@
 """Typed tool adaptation and caller-bound confirmation for neutral providers."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Awaitable, Callable, Iterable
 from copy import deepcopy

@@ -1,4 +1,4 @@
-import { get } from "svelte/store";
+import { derived, get } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { routeUrl } from "../src/router";
 import { createDeferred, jsonResponse, routes } from "./helpers";
@@ -60,6 +60,11 @@ describe("Svelte adapter", () => {
       emissions.push({ ...state });
     });
 
+    const snapshots: unknown[] = [];
+    const combined = derived([query.loading, query.data], ([loading, data]) => ({ loading, data }));
+    const stopCombined = combined.subscribe((value) => snapshots.push(value));
+    const values: unknown[] = [];
+    const stop = query.data.subscribe((value) => values.push(value));
     expect(get(query.loading)).toBe(true);
     expect(get(query.data)).toBeNull();
 
@@ -71,6 +76,12 @@ describe("Svelte adapter", () => {
       { data: null, loading: true, error: null },
       { data: { id: 7, version: "v1" }, loading: false, error: null },
     ]);
+
+    expect(snapshots).toEqual([
+      { loading: true, data: null },
+      { loading: false, data: { id: 7, version: "v1" } },
+    ]);
+    stopCombined();
 
     const firstRefresh = query.refresh();
     const secondRefresh = query.refresh();
@@ -87,6 +98,12 @@ describe("Svelte adapter", () => {
     expect(get(query.loading)).toBe(false);
     expect(get(query.error)).toBeInstanceOf(Error);
     expect(get(query.error)?.message).toContain("Server down");
+    expect(values).toEqual([null, { id: 7, version: "v1" }, { id: 7, version: "v3-fresh" }]);
+    mockFetch.mockResolvedValueOnce(jsonResponse({ id: 7, version: "v4" }));
+    await query.refresh();
+    expect(values).toHaveLength(4);
+    expect(values.at(-1)).toEqual({ id: 7, version: "v4" });
+    stop();
 
     unsub();
   });
@@ -114,9 +131,18 @@ describe("Svelte adapter", () => {
     expect(loadingStates).toEqual([false, true, false]);
     expect(get(mutation.error)).toBeNull();
 
+    const snapshots: unknown[] = [];
+    const combined = derived([mutation.loading, mutation.error], ([loading, error]) => ({ loading, error }));
+    const stopCombined = combined.subscribe((value) => snapshots.push(value));
     await expect(mutation.mutate({ name: "Denied" })).rejects.toThrow("Forbidden");
     expect(get(mutation.loading)).toBe(false);
     expect(get(mutation.error)).toBeInstanceOf(Error);
+    expect(snapshots).toEqual([
+      { loading: false, error: null },
+      { loading: true, error: null },
+      { loading: false, error: expect.any(Error) },
+    ]);
+    stopCombined();
 
     unsub();
   });

@@ -1,7 +1,5 @@
 """Unit tests for core plugin protocols, PluginRegistry, MsgspecDIPlugin, and AppConfig."""
 
-from __future__ import annotations
-
 import inspect
 import subprocess
 import sys

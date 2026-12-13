@@ -1,12 +1,8 @@
 """Cloud Spanner synchronous and asynchronous ADK artifact metadata stores."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
-
-from sqlspec.utils.serializers import from_json
 
 from vertebra.extensions.sqlspec._adk import (
     CloudAsyncADKArtifactStore,
@@ -33,6 +29,7 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.spanner.config import SpannerAsyncConfig, SpannerSyncConfig
@@ -250,7 +247,7 @@ class _SpannerADKArtifactMixin:
     def _row_to_stored_artifact(
         row: Mapping[str, Any],
         *,
-        deserializer: Callable[[str], Any] = from_json,
+        deserializer: Callable[[str], Any] = decode_json,
     ) -> StoredArtifact:
         custom_raw = row.get("custom_metadata")
         return cast(
@@ -329,9 +326,9 @@ class SpannerSyncADKArtifactStore(_SpannerADKArtifactMixin, CloudSyncADKArtifact
 
     def __init__(
         self,
-        config: SpannerSyncConfig,
+        config: "SpannerSyncConfig",
         *,
-        read_config: SpannerSyncConfig | None = None,
+        read_config: "SpannerSyncConfig | None" = None,
         storage_backend: ObjectStoreBackend | str | None = None,
     ) -> None:
         """Initialize the synchronous Cloud Spanner ADK artifact store."""
@@ -351,9 +348,9 @@ class SpannerAsyncADKArtifactStore(_SpannerADKArtifactMixin, CloudAsyncADKArtifa
 
     def __init__(
         self,
-        config: SpannerAsyncConfig,
+        config: "SpannerAsyncConfig",
         *,
-        read_config: SpannerAsyncConfig | None = None,
+        read_config: "SpannerAsyncConfig | None" = None,
         storage_backend: ObjectStoreBackend | str | None = None,
     ) -> None:
         """Initialize the asynchronous Cloud Spanner ADK artifact store."""

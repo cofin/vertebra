@@ -1,0 +1,269 @@
+//! Vectorized batch FFI API and response submission.
+//!
+//! Connects Python workers to either:
+//! - `BatchBridge` (in-process mode, default)
+//! - `Transport::SharedMemory` (SHM mode, for forked workers)
+//!
+//! The transport mode is selected by the `mode` parameter of `init_transport()`.
+
+mod capture;
+mod stream;
+mod submit;
+
+pub use capture::TestResponseSink;
+pub(crate) use stream::{StreamFramePart, closed_streams};
+pub use stream::{max_stream_frame_payload, set_stream_sink_py, submit_stream_frame};
+pub(crate) use submit::with_buffer_slice;
+pub use submit::{ResponseSubmitter, submit_batch_raw};
+#[cfg(test)]
+pub(crate) use tests::lock_test_bridge;
+
+use crate::request::RequestBatch;
+use bytes::Bytes;
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
+use vertebra_core::bridge::BatchBridge;
+use vertebra_core::transport::Transport;
+
+/// Global SHM transport, set once by `init_transport(mode="shm")`.
+static SHM_TRANSPORT: OnceLock<Transport> = OnceLock::new();
+/// Serializes multi-thread producer writes to the single-producer SHM response rings.
+#[derive(Default)]
+struct ShmResponseLock {
+    state: Mutex<ShmLockState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct ShmLockState {
+    locked: bool,
+    waiters: usize,
+}
+
+static SHM_RESPONSE_LOCK: ShmResponseLock = ShmResponseLock {
+    state: Mutex::new(ShmLockState {
+        locked: false,
+        waiters: 0,
+    }),
+    cv: Condvar::new(),
+};
+
+struct ShmResponseGuard<'a>(&'a ShmResponseLock);
+
+impl Drop for ShmResponseGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.locked = false;
+        let should_notify = state.waiters != 0;
+        drop(state);
+        if should_notify {
+            self.0.cv.notify_one();
+        }
+    }
+}
+
+impl ShmResponseLock {
+    #[inline]
+    fn acquire(&self, py: Python<'_>) -> ShmResponseGuard<'_> {
+        if let Ok(mut state) = self.state.try_lock()
+            && !state.locked
+        {
+            state.locked = true;
+            return ShmResponseGuard(self);
+        }
+        py.detach(|| self.acquire_detached())
+    }
+
+    #[inline]
+    fn acquire_detached(&self) -> ShmResponseGuard<'_> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.locked {
+            state.waiters += 1;
+            state = self
+                .cv
+                .wait_while(state, |state| state.locked)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.waiters -= 1;
+        }
+        state.locked = true;
+        ShmResponseGuard(self)
+    }
+}
+
+/// Report whether `init_transport(mode="shm")` installed the SHM ring transport in this process.
+#[inline]
+pub(crate) fn shm_transport_initialized() -> bool {
+    SHM_TRANSPORT.get().is_some()
+}
+
+/// Initialize the transport channel. Called once during worker startup.
+///
+/// # Modes
+/// - `mode="inprocess"` (default): Uses the in-process `BatchBridge` (crossbeam channels).
+/// - `mode="shm"`: Reads `VERTEBRA_*` env vars to reconstruct a `RingPair`
+///   from inherited file descriptors. Used by forked worker processes.
+#[pyfunction]
+#[pyo3(name = "init_transport", signature = (mode="inprocess"))]
+pub fn init_transport(mode: &str) -> PyResult<()> {
+    match mode {
+        "shm" => {
+            #[cfg(unix)]
+            {
+                use std::sync::Arc;
+                use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+
+                let config = RingPairConfig::default();
+                let ring_pair = RingPair::from_env(config).map_err(|e| {
+                    PyRuntimeError::new_err(format!("failed to init SHM transport: {e}"))
+                })?;
+
+                let transport = Transport::new_shared_memory(Arc::new(ring_pair));
+                SHM_TRANSPORT
+                    .set(transport)
+                    .map_err(|_| PyRuntimeError::new_err("SHM transport already initialized"))?;
+
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            {
+                Err(PyRuntimeError::new_err(
+                    "SHM transport is not supported on this platform",
+                ))
+            }
+        }
+        _ => match BatchBridge::init(1) {
+            Ok(()) => Ok(()),
+            Err("bridge already initialized") => Ok(()),
+            Err(e) => Err(PyRuntimeError::new_err(e.to_string())),
+        },
+    }
+}
+
+/// Fetch the next batch of requests as a vectorized object. GIL released.
+#[pyfunction]
+#[pyo3(name = "get_batch", signature = (timeout_ms=100))]
+pub fn get_batch(py: Python<'_>, timeout_ms: u64) -> PyResult<Option<RequestBatch>> {
+    // SHM path: poll from SPSC ring
+    if let Some(transport) = SHM_TRANSPORT.get() {
+        if let Some(s) = transport.poll_batch_async() {
+            return Ok(Some(RequestBatch::new(s)));
+        }
+        let snapshot = py.detach(|| transport.poll_batch(Duration::from_millis(timeout_ms)));
+        return Ok(snapshot.map(RequestBatch::new));
+    }
+
+    // In-process path: poll from BatchBridge
+    let bridge = BatchBridge::get().ok_or_else(|| {
+        PyRuntimeError::new_err("transport not initialized; call init_transport() first")
+    })?;
+
+    if let Some(s) = bridge.try_poll_batch() {
+        return Ok(Some(RequestBatch::new(s)));
+    }
+
+    let snapshot = py.detach(|| bridge.poll_batch(Duration::from_millis(timeout_ms)));
+    Ok(snapshot.map(RequestBatch::new))
+}
+
+/// Get the request notification FD for asyncio `loop.add_reader()`.
+///
+/// Available in SHM mode and single-consumer Embedded mode. Returns -1 otherwise.
+#[pyfunction]
+#[pyo3(name = "get_request_notify_fd")]
+pub fn get_request_notify_fd() -> i32 {
+    #[cfg(unix)]
+    {
+        if let Some(transport) = SHM_TRANSPORT.get()
+            && let vertebra_core::transport::Backend::SharedMemory(rp) = transport.backend()
+        {
+            return rp.request_notifier.as_raw_fd();
+        }
+        if let Some(bridge) = BatchBridge::get() {
+            return bridge.request_notify_fd();
+        }
+    }
+    -1
+}
+
+#[pyfunction]
+#[pyo3(name = "clear_request_notification")]
+pub fn clear_request_notification() -> PyResult<()> {
+    if let Some(transport) = SHM_TRANSPORT.get() {
+        transport
+            .clear_request()
+            .map_err(|e| PyRuntimeError::new_err(format!("clear failed: {e}")))?;
+        return Ok(());
+    }
+    if let Some(bridge) = BatchBridge::get() {
+        bridge
+            .clear_request_notification()
+            .map_err(|e| PyRuntimeError::new_err(format!("clear failed: {e}")))?;
+    }
+    Ok(())
+}
+
+#[pyfunction]
+#[pyo3(name = "try_get_batch")]
+pub fn try_get_batch() -> PyResult<Option<RequestBatch>> {
+    if let Some(transport) = SHM_TRANSPORT.get() {
+        let snapshot = transport.poll_batch_async();
+        return Ok(snapshot.map(RequestBatch::new));
+    }
+    if let Some(bridge) = BatchBridge::get() {
+        let snapshot = bridge.try_poll_batch();
+        return Ok(snapshot.map(RequestBatch::new));
+    }
+    Ok(None)
+}
+
+/// Arm Dekker sleep on the request queue (`true` when empty and safe to park).
+#[pyfunction]
+#[pyo3(name = "prepare_request_sleep")]
+pub fn prepare_request_sleep() -> bool {
+    if let Some(transport) = SHM_TRANSPORT.get() {
+        return transport.prepare_request_sleep();
+    }
+    if let Some(bridge) = BatchBridge::get() {
+        return bridge.prepare_request_sleep();
+    }
+    false
+}
+
+/// Cancel Dekker sleep on the request queue.
+#[pyfunction]
+#[pyo3(name = "cancel_request_sleep")]
+pub fn cancel_request_sleep() {
+    if let Some(transport) = SHM_TRANSPORT.get() {
+        transport.cancel_request_sleep();
+        return;
+    }
+    if let Some(bridge) = BatchBridge::get() {
+        bridge.cancel_request_sleep();
+    }
+}
+
+pub(crate) const ZERO_COPY_BYTES_THRESHOLD: usize = 4096;
+
+#[inline]
+pub(crate) fn extract_pybytes_into_bytes(obj: &Bound<'_, PyBytes>) -> Bytes {
+    if obj.as_bytes().len() >= ZERO_COPY_BYTES_THRESHOLD {
+        Bytes::from_owner(pyo3::pybacked::PyBackedBytes::from(obj.clone()))
+    } else {
+        Bytes::copy_from_slice(obj.as_bytes())
+    }
+}
+
+const INLINE_SUBMIT_THRESHOLD: usize = 65_536;
+
+#[cfg(test)]
+mod tests;

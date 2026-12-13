@@ -1,7 +1,5 @@
 """Zero-socket unit tests for OAuthProxy, OIDCProxy, RFC 7662 introspection, PKCE provider, and SEP-835 step-up."""
 
-from __future__ import annotations
-
 import base64
 import logging
 import sys
@@ -14,7 +12,6 @@ import msgspec
 import pytest
 from litestar.testing import AsyncTestClient
 
-import vertebra.agent.mcp.oauth_proxy as oauth_proxy_mod
 from tests.unit.agent.mcp._doubles import _stateless_request
 from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.core.context import AgentContext, CallerIdentity
@@ -41,6 +38,7 @@ from vertebra.agent.mcp.oauth_proxy import (
     generate_pkce_verifier,
     verify_pkce_s256,
 )
+from vertebra.agent.mcp.oauth_proxy import models as oauth_proxy_mod
 from vertebra.agent.mcp.routes import AsgiMCPApp, MCPBindingsConfig, MCPHttpHandler, WsgiMCPApp
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.framework import Vertebra
@@ -1462,3 +1460,18 @@ async def test_proxy_rejects_disabled_dcr_duplicate_params_and_wrong_client_secr
         )
         assert bad_secret.status_code == 401
         assert bad_secret.json()["error"] == "invalid_client"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("address", ["2002:7f00:1::", "2001:0:7f00:1::", "2001:0:808:808::80ff:fffe"])
+async def test_cimd_loopback_opt_in_excludes_tunnels(address: str) -> None:
+    transport = _MockTransport(lambda req: _json_reply(200, {}))
+    proxy = OAuthProxy(
+        _proxy_config(allow_insecure_localhost=True),
+        client=transport,
+        dns_resolver=lambda host: [address],
+        clock=_Clock(),
+    )
+    with pytest.raises(MCPAuthError):
+        await proxy.fetch_cimd("https://client.example/oauth/client.json")
+    assert transport.requests == []

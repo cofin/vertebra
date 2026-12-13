@@ -16,7 +16,7 @@ from vertebra._vertebra import (
     Response,
 )
 from vertebra.framework.middleware import NextHandler
-from vertebra.server import _mount_pipeline, _responses
+from vertebra.server import _mount_pipeline, responses
 from vertebra.server._asgi._queues import DEFAULT_STREAM_HIGH_WATERMARK
 from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._loops import EventLoopPool
@@ -77,7 +77,7 @@ class _Client:
 def client(monkeypatch: pytest.MonkeyPatch) -> _Client:
     """Capture what a spawned wrapped mount sends to the client."""
     recorder = _Client()
-    monkeypatch.setattr(_responses, "submit_stream_frame", recorder.stream)
+    monkeypatch.setattr(responses.streaming, "submit_stream_frame", recorder.stream)
     monkeypatch.setattr(_mount_pipeline, "submit_response", recorder.submit)
     return recorder
 
@@ -551,7 +551,7 @@ async def test_send_waits_at_queue_bound_until_drained(pool: EventLoopPool, clie
 async def test_early_close_with_full_queue_stops_app(pool: EventLoopPool, monkeypatch: pytest.MonkeyPatch) -> None:
     """Closing the stream while the app waits on a full queue ends the app and resolves ``client_disconnect()``."""
     recorder = _Client(reset_at_frame=0)
-    monkeypatch.setattr(_responses, "submit_stream_frame", recorder.stream)
+    monkeypatch.setattr(responses.streaming, "submit_stream_frame", recorder.stream)
     app = _FloodingApp(DEFAULT_STREAM_HIGH_WATERMARK + 100)
 
     await _spawn(_wrap(app, pool, app.hold_until_blocked), recorder)
@@ -638,3 +638,8 @@ async def test_dropped_stream_stops_app_once(
     assert client.frames == []
     assert app.outcome.count("finally") == 1
     assert "cancelled" in app.outcome
+
+
+def test_mount_pipeline_uses_native_protocols() -> None:
+    for name in ("_WsgiCall", "_RsgiHttpShim", "_RsgiTransportShim"):
+        assert not hasattr(_mount_pipeline, name)

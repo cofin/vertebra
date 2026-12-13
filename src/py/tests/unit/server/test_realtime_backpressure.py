@@ -5,12 +5,12 @@ from typing import Any
 
 import pytest
 
+from vertebra._vertebra import AsgiStreamChannel
 from vertebra.db.driver import NotificationEvent
 from vertebra.extensions.django.channels import ChannelLayer
 from vertebra.framework.channels import create_channels_backend
 from vertebra.server._asgi._queues import (
     DEFAULT_STREAM_QUEUE_MAXSIZE,
-    AsgiStreamQueuePair,
 )
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._channels import ChannelBus
@@ -18,16 +18,15 @@ from vertebra.server._channels import ChannelBus
 
 def test_default_stream_queue_maxsize_is_256() -> None:
     """Verify streaming ASGI queues default to bounded maxsize=256."""
-    pair = AsgiStreamQueuePair()
+    pair = AsgiStreamChannel()
     assert DEFAULT_STREAM_QUEUE_MAXSIZE == 256
-    assert pair.receive_queue.maxsize == 256
-    assert pair.send_queue.maxsize == 256
+    assert pair.maxsize == 256
 
 
 @pytest.mark.anyio
 async def test_stream_queue_pair_pauses_at_high_watermark_and_resumes_at_low() -> None:
-    """Verify high/low watermark pause and resume notification on AsgiStreamQueuePair."""
-    pair = AsgiStreamQueuePair(maxsize=8, high_watermark=4, low_watermark=2)
+    """Verify high/low watermark pause and resume notification on AsgiStreamChannel."""
+    pair = AsgiStreamChannel(maxsize=8, high_watermark=4, low_watermark=2)
 
     for i in range(4):
         await pair.send({"type": "http.response.body", "body": f"c{i}".encode(), "more_body": True})
@@ -69,7 +68,7 @@ async def test_asgi_runner_executes_streaming_session_with_bounded_queues() -> N
     await runner.run_stream_session(scope, pair)
 
     messages: list[dict[str, Any]] = []
-    while not pair.send_queue.empty():
+    while pair.outbound_size:
         messages.append(await pair.pop_outbound())
 
     assert messages[0]["type"] == "http.response.start"

@@ -487,15 +487,151 @@ fn test_trailing_slash_fold_keeps_mount_precedence() {
 }
 
 #[test]
-fn test_parameterized_mount_prefix_is_rejected_by_name() {
+fn test_parameterized_mount_prefixes_and_precedence() {
+    use vertebra_core::transport::iter_raw_headers;
+    use vertebra_http::routing::mount_handler_id;
+
     let mut table = RouteTable::new();
-    table.insert("GET", "/t/{id:int}/page");
-    table.insert_mount_prefix("/t/{id:int}");
-    let error = Router::from_table(table)
-        .err()
-        .expect("a parameterized mount prefix must not compile")
-        .to_string();
-    assert!(error.contains("/t/{id:int}"), "{error}");
+    table.insert("GET", "/tenants/{id:int}/page");
+    table.insert_mount_prefix("/tenants/{tenant_id:int}");
+    table.insert_mount_prefix("/tenants/admin");
+    table.insert_mount_prefix("/orgs/{org}/teams/{team}");
+    table.insert_mount_prefix("/");
+    let router = Router::from_table(table).unwrap();
+
+    assert_eq!(
+        router.lookup("GET", "/tenants/42/page").unwrap().handler_id,
+        handler_id("GET", "/tenants/{id:int}/page")
+    );
+
+    for path in ["/tenants/42", "/tenants/42/", "/tenants/42/orders"] {
+        let matched = router.lookup("GET", path).unwrap();
+        assert_eq!(matched.handler_id, mount_handler_id(0), "{path}");
+        assert_eq!(matched.matched_prefix_len, Some(11), "{path}");
+        assert_eq!(matched.params.get("tenant_id"), Some("42"), "{path}");
+        let encoded = matched.encoded_params();
+        assert_eq!(&encoded[..], b"\x09tenant_id\x02\x0042", "{path}");
+        let decoded: Vec<(&[u8], &[u8])> = iter_raw_headers(&encoded).collect();
+        assert_eq!(decoded, vec![(&b"tenant_id"[..], &b"42"[..])], "{path}");
+    }
+
+    assert_eq!(
+        router
+            .lookup("GET", "/tenants/abc/orders")
+            .unwrap()
+            .handler_id,
+        mount_handler_id(3)
+    );
+    assert_eq!(
+        router
+            .lookup("GET", "/tenants/420extra")
+            .unwrap()
+            .handler_id,
+        mount_handler_id(3)
+    );
+
+    let admin = router.lookup("GET", "/tenants/admin/dashboard").unwrap();
+    assert_eq!(admin.handler_id, mount_handler_id(1));
+    assert_eq!(admin.matched_prefix_len, Some("/tenants/admin".len()));
+    assert!(admin.params.is_empty());
+
+    let nested = router
+        .lookup("GET", "/orgs/acme/teams/core/members")
+        .unwrap();
+    assert_eq!(nested.handler_id, mount_handler_id(2));
+    assert_eq!(
+        nested.matched_prefix_len,
+        Some("/orgs/acme/teams/core".len())
+    );
+    assert_eq!(nested.params.get("org"), Some("acme"));
+    assert_eq!(nested.params.get("team"), Some("core"));
+
+    let mut no_root = RouteTable::new();
+    no_root.insert_mount_prefix("/tenants/{tenant_id:int}");
+    let no_root_router = Router::from_table(no_root).unwrap();
+    assert_routes(
+        &no_root_router,
+        &[
+            ("GET", "/tenants/abc/orders", Outcome::NotFound),
+            ("GET", "/tenants/420extra", Outcome::NotFound),
+        ],
+    );
+}
+
+#[test]
+fn test_invalid_mount_prefix_syntax_is_rejected() {
+    for invalid in ["/t/{}", "/t/{id", "/t/id}", "/t/{id:unknown}"] {
+        let mut table = RouteTable::new();
+        table.insert_mount_prefix(invalid);
+        assert!(
+            Router::from_table(table).is_err(),
+            "expected invalid mount prefix {invalid:?} to fail"
+        );
+    }
+}
+
+#[test]
+fn test_path_normalization_and_owned_params_via_http_routing() {
+    use std::borrow::Cow;
+    use vertebra_core::transport::iter_raw_headers;
+    use vertebra_http::routing::{
+        MatchedParams, collapse_repeated_slashes, normalize_request_path,
+    };
+
+    assert_eq!(normalize_request_path(""), "/");
+    assert_eq!(normalize_request_path("///"), "/");
+    assert_eq!(normalize_request_path("/users//42/"), "/users/42");
+    assert!(matches!(
+        normalize_request_path("/users/42"),
+        Cow::Borrowed("/users/42")
+    ));
+    assert_eq!(collapse_repeated_slashes("/a//b/"), "/a/b/");
+
+    let router = compile(&[("GET", "/strict/"), ("GET", "/users/{id}")], &[]);
+    assert_routes(
+        &router,
+        &[
+            ("GET", "/strict/", parent("GET", "/strict/")),
+            ("GET", "/strict//", parent("GET", "/strict/")),
+            ("GET", "/strict", Outcome::NotFound),
+            ("GET", "/users/42", parent("GET", "/users/{id}")),
+            ("GET", "/users/42/", parent("GET", "/users/{id}")),
+            ("GET", "/users//42/", parent("GET", "/users/{id}")),
+        ],
+    );
+
+    let m = router.lookup("GET", "/users//42/").unwrap();
+    assert!(matches!(m.params, MatchedParams::OwnedPairs(_)));
+    assert_eq!(m.params.get("id"), Some("42"));
+    let mut compact = Vec::new();
+    m.params.encode_compact_into(&mut compact);
+    let decoded: Vec<(&[u8], &[u8])> = iter_raw_headers(&compact).collect();
+    assert_eq!(decoded, vec![(&b"id"[..], &b"42"[..])]);
+}
+
+#[test]
+fn test_custom_methods_and_reserved_handler_ids_reexported() {
+    use vertebra_http::routing::{
+        DISCOVERY_HANDLER_ID, REALTIME_HANDLER_ID, WEBSOCKET_HANDLER_ID, ZPAGES_HANDLER_ID,
+    };
+
+    assert_eq!(ZPAGES_HANDLER_ID, 0xFFFE_0000_0000_0001);
+    assert_eq!(REALTIME_HANDLER_ID, 0xFFFE_0000_0000_0002);
+    assert_eq!(WEBSOCKET_HANDLER_ID, 0xFFFE_0000_0000_0003);
+    assert_eq!(DISCOVERY_HANDLER_ID, 0xFFFE_0000_0000_0004);
+
+    let router = compile(
+        &[("PROPFIND", "/dav/{item}"), ("PURGE", "/dav/{item}")],
+        &[],
+    );
+    assert_routes(
+        &router,
+        &[
+            ("PROPFIND", "/dav/file", parent("PROPFIND", "/dav/{item}")),
+            ("PURGE", "/dav/file", parent("PURGE", "/dav/{item}")),
+            ("GET", "/dav/file", not_allowed(&["PROPFIND", "PURGE"])),
+        ],
+    );
 }
 
 #[tokio::test]

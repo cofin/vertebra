@@ -1,7 +1,5 @@
 """MySQL/MariaDB SQLSpec adapter typed schemas and per-session/connection lifecycle contexts."""
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
@@ -93,7 +91,7 @@ class MySQLConnectionParams(TypedDict, total=False):
     """Preferred IP type for Cloud SQL Dialer connections."""
     enable_iam_auth: NotRequired[bool]
     """Authenticate database connections with cloud IAM tokens."""
-    token_provider: NotRequired[DatabaseTokenProvider | None]
+    token_provider: "NotRequired[DatabaseTokenProvider | None]"
     """Cloud database token provider supplying dynamic IAM passwords."""
     extra: NotRequired[dict[str, Any]]
     """Additional backend-specific keyword parameters."""

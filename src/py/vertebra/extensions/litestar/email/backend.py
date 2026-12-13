@@ -1,7 +1,5 @@
 """Amazon SES email backend using the Rust SigV4 signer and the native HTTP transport by default."""
 
-from __future__ import annotations
-
 import email.utils
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Self
@@ -118,7 +116,7 @@ class _HttpClientTransport:
         return self
 
     async def __aexit__(
-        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: "TracebackType | None"
     ) -> None:
         await self.close()
 
@@ -176,7 +174,7 @@ class _SESEmailBackendImpl:
             finally:
                 self._transport = None
 
-    async def send_messages(self, messages: list[EmailMessage]) -> int:
+    async def send_messages(self, messages: "list[EmailMessage]") -> int:
         """Send messages via Amazon SES API v2."""
         if not messages:
             return 0
@@ -204,7 +202,7 @@ class _SESEmailBackendImpl:
             if new_connection:
                 await self.close()
 
-    async def _send_message(self, message: EmailMessage) -> None:
+    async def _send_message(self, message: "EmailMessage") -> None:
         """Send a single message via Amazon SES API v2 using Rust SigV4 headers."""
         if self._transport is None:
             msg = "SES transport not initialized"

@@ -1,7 +1,5 @@
 """Core DI v3 exceptions, markers, Provider descriptors, target metadata, and callable inspection."""
 
-from __future__ import annotations
-
 import contextlib
 import enum
 import functools
@@ -16,11 +14,13 @@ from collections.abc import (
     Generator,
     Iterable,
     Iterator,
+    Mapping,
     Sequence,
 )
 from typing import Annotated, Any, Final, Literal, TypeVar, Union, get_args, get_origin
 
 import msgspec
+from msgspec.inspect import is_struct_type
 
 from vertebra.typing import Empty, VertebraError
 from vertebra.utils.module_loader import ensure_module
@@ -231,7 +231,7 @@ class DIContextClosedError(DIResolutionError):
     """Raised when an operation is attempted on a closed ``DIContext``."""
 
 
-class Dependency(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
+class Dependency(msgspec.Struct, frozen=True, cache_hash=True):
     """Explicit dependency injection marker attached via ``typing.Annotated``."""
 
     key: DependencyKey | None = None
@@ -289,7 +289,7 @@ class Dependency(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
         raise DIRegistrationError(msg)
 
 
-class InjectionParameter(msgspec.Struct, frozen=True, gc=False):
+class InjectionParameter(msgspec.Struct, frozen=True):
     """Public descriptor for a single dependency-injected parameter on an ``InjectionTarget``."""
 
     name: str
@@ -310,7 +310,7 @@ class InjectionParameter(msgspec.Struct, frozen=True, gc=False):
     """Whether an absent provider or seed may fall back cleanly."""
 
 
-class RequestParameter(msgspec.Struct, frozen=True, gc=False):
+class RequestParameter(msgspec.Struct, frozen=True):
     """Public descriptor for a single request parameter consumed by an ``InjectionTarget``."""
 
     name: str
@@ -329,7 +329,7 @@ class RequestParameter(msgspec.Struct, frozen=True, gc=False):
     """Whether the parameter must be present on incoming requests."""
 
 
-class InjectionTarget(msgspec.Struct, frozen=True, gc=False):
+class InjectionTarget(msgspec.Struct, frozen=True):
     """Public validation target representing a callable's dependency and request parameters."""
 
     name: str
@@ -352,7 +352,7 @@ class InjectionTarget(msgspec.Struct, frozen=True, gc=False):
         name: str | None = None,
         di_plugins: Sequence[Any] = (),
         seed_keys: Iterable[DependencyKey] = (),
-    ) -> InjectionTarget:
+    ) -> "InjectionTarget":
         """Inspect ``fn`` and construct an ``InjectionTarget`` capturing its dependencies and request parameters."""
         params_mod = ensure_module("vertebra.framework.params")
         seed_key_set = frozenset(seed_keys)
@@ -437,7 +437,7 @@ class InjectionTarget(msgspec.Struct, frozen=True, gc=False):
         )
 
 
-class DependencyBinding(msgspec.Struct, frozen=True, gc=False):
+class DependencyBinding(msgspec.Struct, frozen=True):
     """Precomputed parameter descriptor produced by callable inspection.
 
     ``default`` holds a static default value shared by every call. ``default_factory`` is set instead when the
@@ -468,9 +468,11 @@ class DependencyBinding(msgspec.Struct, frozen=True, gc=False):
     """Zero-argument factory producing per-call defaults for ``msgspec.Struct`` fields."""
     is_variadic: bool = False
     """True for ``*args`` or ``**kwargs`` parameters."""
+    is_keyword_only: bool = False
+    """True when the callable accepts this parameter only by name."""
 
 
-class Provider(msgspec.Struct, frozen=True, gc=False):
+class Provider(msgspec.Struct, frozen=True):
     """Immutable dependency provider descriptor with scope, return type, and callable flags."""
 
     fn: Callable[..., Any] | None = None
@@ -559,7 +561,7 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
         return self.fn(*args, **kwargs)
 
     @classmethod
-    def seed(cls, key: DependencyKey, scope: str = "handler") -> Provider:
+    def seed(cls, key: DependencyKey, scope: str = "handler") -> "Provider":
         """Construct a seed provider whose value is supplied externally at scope entry."""
         return cls(
             fn=None,
@@ -576,7 +578,7 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
         *,
         key: DependencyKey | None = None,
         scope: str = "app",
-    ) -> Provider:
+    ) -> "Provider":
         """Construct a constant provider returning a pre-built instance."""
         instance_type = type(instance)
         if key is None:
@@ -736,32 +738,34 @@ def inspect_callable_bindings(
     *,
     di_plugins: Sequence[Any] = (),
     signature: inspect.Signature | None = None,
+    hints: Mapping[str, Any] | None = None,
 ) -> tuple[DependencyBinding, ...]:
-    """Inspect a callable or class and return precomputed ``DependencyBinding`` descriptors."""
+    """Inspect dependency bindings, reusing resolved hints when a signature is supplied."""
     if signature is not None:
-        hint_target = (
-            fn.__init__
-            if (inspect.isclass(fn) and fn.__init__ is not object.__init__)
-            else _resolve_callable_target(fn)
-        )
-        hints = _safe_get_type_hints(hint_target)
+        if hints is None:
+            hint_target = (
+                fn.__init__
+                if (inspect.isclass(fn) and fn.__init__ is not object.__init__)
+                else _resolve_callable_target(fn)
+            )
+            hints = _safe_get_type_hints(hint_target)
         return _bindings_from_signature(signature, hints, skip_receiver=False)
 
     if inspect.isclass(fn):
         for plugin in di_plugins:
             has_typed_init = getattr(plugin, "has_typed_init", None)
             if callable(has_typed_init) and has_typed_init(fn):
-                sig, hints = plugin.get_typed_init(fn)
-                factory_map = _struct_factory_map(fn) if issubclass(fn, msgspec.Struct) else None
+                sig, plugin_hints = plugin.get_typed_init(fn)
+                factory_map = _struct_factory_map(fn) if is_struct_type(fn) else None
                 return _bindings_from_signature(
                     sig,
-                    hints,
+                    plugin_hints,
                     skip_receiver=False,
                     from_di_plugin=True,
                     factory_map=factory_map,
                 )
 
-        if issubclass(fn, msgspec.Struct) and fn is not msgspec.Struct:
+        if is_struct_type(fn) and fn is not msgspec.Struct:
             return _bindings_from_struct(fn)
 
         if fn.__init__ is object.__init__:
@@ -974,7 +978,7 @@ def _struct_factory_map(struct_cls: type[msgspec.Struct]) -> dict[str, Callable[
 
 def _bindings_from_signature(
     sig: inspect.Signature,
-    hints: dict[str, Any],
+    hints: Mapping[str, Any],
     *,
     skip_receiver: bool,
     from_di_plugin: bool = False,
@@ -1012,6 +1016,7 @@ def _bindings_from_signature(
                 default=default_value,
                 default_factory=default_factory,
                 is_variadic=param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD),
+                is_keyword_only=param.kind is inspect.Parameter.KEYWORD_ONLY,
             )
         )
     return tuple(bindings)
@@ -1076,6 +1081,7 @@ def _build_binding(
     default: Any,
     default_factory: Callable[[], Any] | None = None,
     is_variadic: bool = False,
+    is_keyword_only: bool = False,
 ) -> DependencyBinding:
     """Build one ``DependencyBinding`` from a parameter or struct field annotation and its default."""
     base_type, marker, skip_validation = extract_dependency_marker(raw_annotation)
@@ -1092,6 +1098,7 @@ def _build_binding(
         default=default,
         default_factory=default_factory,
         is_variadic=is_variadic,
+        is_keyword_only=is_keyword_only,
     )
 
 
@@ -1108,14 +1115,14 @@ def _safe_get_type_hints(target: Any) -> dict[str, Any]:
         try:
             caller = frame.f_back if frame is not None else None
             depth = 0
-            frames: list[Any] = []
             while caller is not None and depth < 12:
                 if caller.f_code.co_filename != __file__:
-                    frames.append(caller)
+                    for name, value in caller.f_locals.items():
+                        localns.setdefault(name, value)
                 caller = caller.f_back
                 depth += 1
-            for caller_frame in reversed(frames):
-                localns.update(caller_frame.f_locals)
+            localns.setdefault("NamedDependency", NamedDependency)
+            localns.setdefault("TypeDependency", TypeDependency)
         finally:
             del frame
         try:

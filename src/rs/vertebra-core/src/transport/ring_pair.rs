@@ -28,36 +28,55 @@ use crate::notify::Notifier;
 use crate::shm::ShmRegion;
 use crate::tiered_ring::{RingTier, TieredRingConfig};
 
-/// Magic marker for response wire format validation.
-pub const RESPONSE_STREAM_MAGIC: u32 = 0x56_52_53_46;
-const RESPONSE_STREAM_HEADER_SIZE: usize = 22;
-
-pub const RESPONSE_MAGIC: u32 = 0x56_52_45_53; // "VRES"
+/// Magic marker for unified 24-byte `VRE2` response wire format validation.
+pub const RESPONSE_FRAME_MAGIC: u32 = 0x5652_4532; // "VRE2"
 
 /// Magic marker for out-of-line named SHM overflow responses (`> xlarge` tier).
 pub const RESPONSE_OVERFLOW_MAGIC: u32 = 0x56_52_4F_56; // "VROV"
 /// Maximum response frame size (64 MiB) allowed through a one-shot SHM overflow region.
 pub const MAX_OVERFLOW_RESPONSE_SIZE: usize = 64 * 1024 * 1024;
 
-/// Fixed header size for serialized responses (magic + correlation_id + status + headers_len + body_len).
-const RESPONSE_HEADER_SIZE: usize = 4 + 8 + 2 + 2 + 4; // 20 bytes
+/// Fixed header size for serialized `VRE2` responses
+/// (`magic + correlation_id + status + flags + headers_len + body_len`).
+pub const RESPONSE_HEADER_SIZE: usize = 24;
 
 /// Active tier bitmask constants stored in `TieredRingSet.small`'s `ShmHeader.active_flags`.
-pub const TIER_BIT_SMALL: u32 = 1 << 0;
+/// Small responses are always polled and need no bit.
 pub const TIER_BIT_MEDIUM: u32 = 1 << 1;
 pub const TIER_BIT_LARGE: u32 = 1 << 2;
 pub const TIER_BIT_XLARGE: u32 = 1 << 3;
+
+/// Write a unified 24-byte `VRE2` response frame into `buf`.
+pub fn write_response_frame(
+    buf: &mut [u8],
+    correlation_id: u64,
+    status: u16,
+    flags: u16,
+    headers_raw: &[u8],
+    body: &[u8],
+) {
+    buf[0..4].copy_from_slice(&RESPONSE_FRAME_MAGIC.to_le_bytes());
+    buf[4..12].copy_from_slice(&correlation_id.to_le_bytes());
+    buf[12..14].copy_from_slice(&status.to_le_bytes());
+    buf[14..16].copy_from_slice(&flags.to_le_bytes());
+    buf[16..20].copy_from_slice(&(headers_raw.len() as u32).to_le_bytes());
+    buf[20..24].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    let headers_end = RESPONSE_HEADER_SIZE + headers_raw.len();
+    buf[RESPONSE_HEADER_SIZE..headers_end].copy_from_slice(headers_raw);
+    buf[headers_end..headers_end + body.len()].copy_from_slice(body);
+}
 
 /// Deserialized response data from a ring slot.
 #[derive(Debug, Clone)]
 pub struct ResponseData {
     pub correlation_id: u64,
     pub status: u16,
+    pub flags: u16,
     pub headers_raw: Bytes,
     pub body: Bytes,
 }
 
-/// Zero-copy parsed `VRES` response frame view: `(correlation_id, status, headers_raw, body)`.
+/// Zero-copy parsed `VRE2` response frame view: `(correlation_id, status, headers_raw, body)`.
 pub type ParsedResponseSlice<'a> = (u64, u16, &'a [u8], &'a [u8]);
 
 /// Borrowed unary or stream response parsed directly from its ring slot.
@@ -71,89 +90,56 @@ pub struct ResponseFrameView<'a> {
 }
 
 impl ResponseData {
-    /// Parse either a legacy unary response or a flagged streaming frame.
+    /// Parse a unified 24-byte `VRE2` unary or streaming response frame.
     pub fn parse_frame(data: &[u8]) -> Result<ResponseFrameView<'_>, RingPairError> {
         if data.len() < 4 {
             return Err(RingPairError::InvalidResponse("too short"));
         }
-        match u32::from_le_bytes(data[..4].try_into().unwrap()) {
-            RESPONSE_MAGIC => {
-                let (correlation_id, status, headers_raw, body) = Self::parse_slice(data)?;
-                Ok(ResponseFrameView {
-                    correlation_id,
-                    status,
-                    flags: crate::ipc::FLAG_FINAL,
-                    headers_raw,
-                    body,
-                })
-            }
-            RESPONSE_STREAM_MAGIC => {
-                if data.len() < RESPONSE_STREAM_HEADER_SIZE {
-                    return Err(RingPairError::InvalidResponse("too short"));
-                }
-                let headers_len = u16::from_le_bytes(data[16..18].try_into().unwrap()) as usize;
-                let body_len = u32::from_le_bytes(data[18..22].try_into().unwrap()) as usize;
-                let headers_end = RESPONSE_STREAM_HEADER_SIZE + headers_len;
-                let end = headers_end
-                    .checked_add(body_len)
-                    .ok_or(RingPairError::InvalidResponse("length overflow"))?;
-                if end > data.len() {
-                    return Err(RingPairError::InvalidResponse("truncated"));
-                }
-                Ok(ResponseFrameView {
-                    correlation_id: u64::from_le_bytes(data[4..12].try_into().unwrap()),
-                    status: u16::from_le_bytes(data[12..14].try_into().unwrap()),
-                    flags: u16::from_le_bytes(data[14..16].try_into().unwrap()),
-                    headers_raw: &data[RESPONSE_STREAM_HEADER_SIZE..headers_end],
-                    body: &data[headers_end..end],
-                })
-            }
-            _ => Err(RingPairError::InvalidResponse("bad magic")),
+        let magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        if magic != RESPONSE_FRAME_MAGIC {
+            return Err(RingPairError::InvalidResponse("bad magic"));
         }
-    }
-
-    /// Parse a serialized `VRES` response slot in-place without copying header or body slices.
-    #[inline]
-    pub fn parse_slice(data: &[u8]) -> Result<ParsedResponseSlice<'_>, RingPairError> {
         if data.len() < RESPONSE_HEADER_SIZE {
             return Err(RingPairError::InvalidResponse("too short"));
         }
-        let magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
-        if magic != RESPONSE_MAGIC {
-            return Err(RingPairError::InvalidResponse("bad magic"));
-        }
         let correlation_id = u64::from_le_bytes(data[4..12].try_into().unwrap());
         let status = u16::from_le_bytes(data[12..14].try_into().unwrap());
-        let headers_len = u16::from_le_bytes(data[14..16].try_into().unwrap()) as usize;
-        let body_len = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
-
-        let expected = RESPONSE_HEADER_SIZE
-            .checked_add(headers_len)
-            .and_then(|s| s.checked_add(body_len))
+        let flags = u16::from_le_bytes(data[14..16].try_into().unwrap());
+        let headers_len_u32 = u32::from_le_bytes(data[16..20].try_into().unwrap());
+        let body_len_u32 = u32::from_le_bytes(data[20..24].try_into().unwrap());
+        headers_len_u32
+            .checked_add(body_len_u32)
             .ok_or(RingPairError::InvalidResponse("length overflow"))?;
-        if data.len() < expected {
+        let headers_len = headers_len_u32 as usize;
+        let body_len = body_len_u32 as usize;
+        let headers_end = RESPONSE_HEADER_SIZE
+            .checked_add(headers_len)
+            .ok_or(RingPairError::InvalidResponse("length overflow"))?;
+        let end = headers_end
+            .checked_add(body_len)
+            .ok_or(RingPairError::InvalidResponse("length overflow"))?;
+        if end > data.len() {
             return Err(RingPairError::InvalidResponse("truncated"));
         }
-
-        let headers_end = RESPONSE_HEADER_SIZE + headers_len;
-        let headers_raw = &data[RESPONSE_HEADER_SIZE..headers_end];
-        let body = &data[headers_end..headers_end + body_len];
-        Ok((correlation_id, status, headers_raw, body))
+        Ok(ResponseFrameView {
+            correlation_id,
+            status,
+            flags,
+            headers_raw: &data[RESPONSE_HEADER_SIZE..headers_end],
+            body: &data[headers_end..end],
+        })
     }
 
-    #[cfg(unix)]
-    fn with_overflow_slice<R, F>(data: &[u8], f: F) -> Result<R, RingPairError>
-    where
-        F: FnOnce(ParsedResponseSlice<'_>) -> R,
-    {
-        Self::with_overflow_frame(data, |frame| {
-            f((
-                frame.correlation_id,
-                frame.status,
-                frame.headers_raw,
-                frame.body,
-            ))
-        })
+    /// Parse a serialized `VRE2` response slot in-place without copying header or body slices.
+    #[inline]
+    pub fn parse_slice(data: &[u8]) -> Result<ParsedResponseSlice<'_>, RingPairError> {
+        let frame = Self::parse_frame(data)?;
+        Ok((
+            frame.correlation_id,
+            frame.status,
+            frame.headers_raw,
+            frame.body,
+        ))
     }
 
     #[cfg(unix)]
@@ -183,22 +169,21 @@ impl ResponseData {
         if data.len() >= 4
             && u32::from_le_bytes(data[0..4].try_into().unwrap()) == RESPONSE_OVERFLOW_MAGIC
         {
-            return Self::with_overflow_slice(
-                data,
-                |(correlation_id, status, headers_raw, body)| Self {
-                    correlation_id,
-                    status,
-                    headers_raw: Bytes::copy_from_slice(headers_raw),
-                    body: Bytes::copy_from_slice(body),
-                },
-            );
+            return Self::with_overflow_frame(data, |frame| Self {
+                correlation_id: frame.correlation_id,
+                status: frame.status,
+                flags: frame.flags,
+                headers_raw: Bytes::copy_from_slice(frame.headers_raw),
+                body: Bytes::copy_from_slice(frame.body),
+            });
         }
-        let (correlation_id, status, headers_raw, body) = Self::parse_slice(data)?;
+        let frame = Self::parse_frame(data)?;
         Ok(Self {
-            correlation_id,
-            status,
-            headers_raw: Bytes::copy_from_slice(headers_raw),
-            body: Bytes::copy_from_slice(body),
+            correlation_id: frame.correlation_id,
+            status: frame.status,
+            flags: frame.flags,
+            headers_raw: Bytes::copy_from_slice(frame.headers_raw),
+            body: Bytes::copy_from_slice(frame.body),
         })
     }
 }
@@ -217,7 +202,7 @@ pub struct RingPairConfig {
 impl Default for RingPairConfig {
     fn default() -> Self {
         Self {
-            // 64 KiB slots accommodate ~64 requests × 56-byte TransportNode + slab data;
+            // 64 KiB slots accommodate ~64 requests × 64-byte TransportNode + slab data;
             // 256 slots = 16 MiB per worker (~16,384 queued requests, 4x the server admission bound).
             request_slot_size: 64 * 1024,
             request_slots: 256,
@@ -353,36 +338,11 @@ impl TieredRingSet {
         Ok(Arc::new(ring))
     }
 
-    fn write_response_slot(
-        slot: &mut [u8],
-        correlation_id: u64,
-        status: u16,
-        headers_raw: &[u8],
-        body: &[u8],
-    ) {
-        let mut offset = 0;
-        slot[offset..offset + 4].copy_from_slice(&RESPONSE_MAGIC.to_le_bytes());
-        offset += 4;
-        slot[offset..offset + 8].copy_from_slice(&correlation_id.to_le_bytes());
-        offset += 8;
-        slot[offset..offset + 2].copy_from_slice(&status.to_le_bytes());
-        offset += 2;
-        let headers_len = headers_raw.len() as u16;
-        slot[offset..offset + 2].copy_from_slice(&headers_len.to_le_bytes());
-        offset += 2;
-        let body_len = body.len() as u32;
-        slot[offset..offset + 4].copy_from_slice(&body_len.to_le_bytes());
-        offset += 4;
-        slot[offset..offset + headers_raw.len()].copy_from_slice(headers_raw);
-        offset += headers_raw.len();
-        slot[offset..offset + body.len()].copy_from_slice(body);
-    }
-
     /// Maximum combined headers and body size of an ordered stream frame.
     pub fn max_stream_frame_payload(&self) -> usize {
         self.xlarge
             .payload_capacity()
-            .saturating_sub(RESPONSE_STREAM_HEADER_SIZE)
+            .saturating_sub(RESPONSE_HEADER_SIZE)
     }
 
     /// Send all stream frames through one tier so changing chunk sizes preserves order.
@@ -418,20 +378,15 @@ impl TieredRingSet {
         body: &[u8],
         blocking: bool,
     ) -> Result<(), RingPairError> {
-        let total = RESPONSE_STREAM_HEADER_SIZE + headers_raw.len() + body.len();
+        let total = RESPONSE_HEADER_SIZE
+            .checked_add(headers_raw.len())
+            .and_then(|n| n.checked_add(body.len()))
+            .ok_or(RingPairError::ResponseTooLarge(usize::MAX))?;
         if headers_raw.len() > u16::MAX as usize || total > self.xlarge.payload_capacity() {
             return Err(RingPairError::ResponseTooLarge(total));
         }
         let write = |slot: &mut [u8]| {
-            slot[..4].copy_from_slice(&RESPONSE_STREAM_MAGIC.to_le_bytes());
-            slot[4..12].copy_from_slice(&correlation_id.to_le_bytes());
-            slot[12..14].copy_from_slice(&status.to_le_bytes());
-            slot[14..16].copy_from_slice(&flags.to_le_bytes());
-            slot[16..18].copy_from_slice(&(headers_raw.len() as u16).to_le_bytes());
-            slot[18..22].copy_from_slice(&(body.len() as u32).to_le_bytes());
-            let headers_end = RESPONSE_STREAM_HEADER_SIZE + headers_raw.len();
-            slot[RESPONSE_STREAM_HEADER_SIZE..headers_end].copy_from_slice(headers_raw);
-            slot[headers_end..total].copy_from_slice(body);
+            write_response_frame(slot, correlation_id, status, flags, headers_raw, body);
         };
         self.mark_tier_active(TIER_BIT_XLARGE);
         let result = if blocking {
@@ -446,23 +401,53 @@ impl TieredRingSet {
         Ok(())
     }
 
-    /// Send a response through the appropriate tier ring without intermediate heap allocation.
-    pub fn send_response(
+    /// Send a response with explicit frame flags through the appropriate tier ring without
+    /// intermediate heap allocation.
+    pub fn send_response_with_flags(
         &self,
         correlation_id: u64,
         status: u16,
+        flags: u16,
         headers_raw: &[u8],
         body: &[u8],
+    ) -> Result<(), RingPairError> {
+        self.send_response_inner(correlation_id, status, flags, headers_raw, body, false)
+    }
+
+    /// Send a response with explicit frame flags through the appropriate tier ring, blocking
+    /// until space is available if the ring is currently full.
+    pub fn send_response_with_flags_blocking(
+        &self,
+        correlation_id: u64,
+        status: u16,
+        flags: u16,
+        headers_raw: &[u8],
+        body: &[u8],
+    ) -> Result<(), RingPairError> {
+        self.send_response_inner(correlation_id, status, flags, headers_raw, body, true)
+    }
+
+    fn send_response_inner(
+        &self,
+        correlation_id: u64,
+        status: u16,
+        flags: u16,
+        headers_raw: &[u8],
+        body: &[u8],
+        blocking: bool,
     ) -> Result<(), RingPairError> {
         if headers_raw.len() > u16::MAX as usize {
             return Err(RingPairError::InvalidResponse("headers exceed 65535 bytes"));
         }
-        let total_size = RESPONSE_HEADER_SIZE + headers_raw.len() + body.len();
+        let total_size = RESPONSE_HEADER_SIZE
+            .checked_add(headers_raw.len())
+            .and_then(|n| n.checked_add(body.len()))
+            .ok_or(RingPairError::ResponseTooLarge(usize::MAX))?;
         let Some((ring, bit)) = self.select_ring_with_bit(total_size) else {
             #[cfg(unix)]
             {
-                return self.send_overflow_response(total_size, false, |slot| {
-                    Self::write_response_slot(slot, correlation_id, status, headers_raw, body)
+                return self.send_overflow_response(total_size, blocking, |slot| {
+                    write_response_frame(slot, correlation_id, status, flags, headers_raw, body);
                 });
             }
             #[cfg(not(unix))]
@@ -472,13 +457,37 @@ impl TieredRingSet {
         };
 
         self.mark_tier_active(bit);
-        if let Err(e) = ring.try_send_with(total_size, 0, |slot| {
-            Self::write_response_slot(slot, correlation_id, status, headers_raw, body);
-        }) {
+        let result = if blocking {
+            ring.send_with(total_size, 0, |slot| {
+                write_response_frame(slot, correlation_id, status, flags, headers_raw, body);
+            })
+        } else {
+            ring.try_send_with(total_size, 0, |slot| {
+                write_response_frame(slot, correlation_id, status, flags, headers_raw, body);
+            })
+        };
+        if let Err(e) = result {
             self.clear_tier_if_empty(ring, bit);
             return Err(RingPairError::Channel(e));
         }
         Ok(())
+    }
+
+    /// Send a response through the appropriate tier ring without intermediate heap allocation.
+    pub fn send_response(
+        &self,
+        correlation_id: u64,
+        status: u16,
+        headers_raw: &[u8],
+        body: &[u8],
+    ) -> Result<(), RingPairError> {
+        self.send_response_with_flags(
+            correlation_id,
+            status,
+            crate::ipc::FLAG_FINAL,
+            headers_raw,
+            body,
+        )
     }
 
     /// Send a response through the appropriate tier ring, blocking until
@@ -490,31 +499,13 @@ impl TieredRingSet {
         headers_raw: &[u8],
         body: &[u8],
     ) -> Result<(), RingPairError> {
-        if headers_raw.len() > u16::MAX as usize {
-            return Err(RingPairError::InvalidResponse("headers exceed 65535 bytes"));
-        }
-        let total_size = RESPONSE_HEADER_SIZE + headers_raw.len() + body.len();
-        let Some((ring, bit)) = self.select_ring_with_bit(total_size) else {
-            #[cfg(unix)]
-            {
-                return self.send_overflow_response(total_size, true, |slot| {
-                    Self::write_response_slot(slot, correlation_id, status, headers_raw, body)
-                });
-            }
-            #[cfg(not(unix))]
-            {
-                return Err(RingPairError::ResponseTooLarge(total_size));
-            }
-        };
-
-        self.mark_tier_active(bit);
-        if let Err(e) = ring.send_with(total_size, 0, |slot| {
-            Self::write_response_slot(slot, correlation_id, status, headers_raw, body);
-        }) {
-            self.clear_tier_if_empty(ring, bit);
-            return Err(RingPairError::Channel(e));
-        }
-        Ok(())
+        self.send_response_with_flags_blocking(
+            correlation_id,
+            status,
+            crate::ipc::FLAG_FINAL,
+            headers_raw,
+            body,
+        )
     }
 
     /// Send a pre-encoded raw response frame through the appropriate tier ring.
@@ -561,7 +552,6 @@ impl TieredRingSet {
         write_fn(unsafe { &mut region.as_mut_slice()[..total_size] });
         let name_bytes = name.as_bytes();
         let env_len = 16 + name_bytes.len();
-        self.mark_tier_active(TIER_BIT_SMALL);
         let send_res = if blocking {
             self.small.send_with(env_len, 0, |slot| {
                 slot[0..4].copy_from_slice(&RESPONSE_OVERFLOW_MAGIC.to_le_bytes());
@@ -579,7 +569,6 @@ impl TieredRingSet {
         };
         if let Err(e) = send_res {
             let _ = crate::shm::shm_unlink_named(&name);
-            self.clear_tier_if_empty(&self.small, TIER_BIT_SMALL);
             return Err(RingPairError::Channel(e));
         }
         Ok(())
@@ -587,6 +576,9 @@ impl TieredRingSet {
 
     #[inline]
     fn mark_tier_active(&self, bit: u32) {
+        if bit == 0 {
+            return;
+        }
         let flags = self.small.active_flags();
         if (flags.load(std::sync::atomic::Ordering::SeqCst) & bit) == 0 {
             flags.fetch_or(bit, std::sync::atomic::Ordering::SeqCst);
@@ -595,7 +587,7 @@ impl TieredRingSet {
 
     #[inline]
     fn clear_tier_if_empty(&self, ring: &SpscRing, bit: u32) {
-        if !ring.has_data_acquire() {
+        if bit != 0 && !ring.has_data_acquire() {
             let flags = self.small.active_flags();
             flags.fetch_and(!bit, std::sync::atomic::Ordering::SeqCst);
             if ring.has_data_acquire() {
@@ -604,7 +596,7 @@ impl TieredRingSet {
         }
     }
 
-    /// Return the bitmask (`TIER_BIT_*`) of currently active response tiers.
+    /// Return the bitmask (`TIER_BIT_*`) of potentially active non-small tiers.
     #[inline]
     pub fn active_tier_mask(&self) -> u32 {
         self.small
@@ -663,21 +655,16 @@ impl TieredRingSet {
     /// Try to receive a zero-copy [`SlotView`] from any active tier.
     pub fn try_recv_view(&self) -> Result<Option<SlotView>, RingPairError> {
         let mask = self.active_tier_mask();
-        if (mask & !TIER_BIT_SMALL) == 0 && !self.has_non_small_data() {
+        if mask == 0 && !self.has_non_small_data() {
             return match self.small.try_recv_view() {
                 Ok(view) => Ok(Some(view)),
-                Err(ChannelError::Empty) => {
-                    if (mask & TIER_BIT_SMALL) != 0 {
-                        self.clear_tier_if_empty(&self.small, TIER_BIT_SMALL);
-                    }
-                    Ok(None)
-                }
+                Err(ChannelError::Empty) => Ok(None),
                 Err(e) => Err(RingPairError::Channel(e)),
             };
         }
 
         let tiers = [
-            (&self.small, TIER_BIT_SMALL),
+            (&self.small, 0),
             (&self.medium, TIER_BIT_MEDIUM),
             (&self.large, TIER_BIT_LARGE),
             (&self.xlarge, TIER_BIT_XLARGE),
@@ -687,7 +674,7 @@ impl TieredRingSet {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for offset in 0..tiers.len() {
             let (ring, bit) = tiers[(start.wrapping_add(offset)) % tiers.len()];
-            if bit != TIER_BIT_SMALL && (mask & bit) == 0 && !ring.has_data_acquire() {
+            if bit != 0 && (mask & bit) == 0 && !ring.has_data_acquire() {
                 continue;
             }
             match ring.try_recv_view() {
@@ -728,7 +715,7 @@ impl TieredRingSet {
 
         let mask = self.active_tier_mask();
         let tiers = [
-            (&self.small, TIER_BIT_SMALL),
+            (&self.small, 0),
             (&self.medium, TIER_BIT_MEDIUM),
             (&self.large, TIER_BIT_LARGE),
             (&self.xlarge, TIER_BIT_XLARGE),
@@ -741,7 +728,7 @@ impl TieredRingSet {
             if total_drained >= max_items {
                 break;
             }
-            if bit != TIER_BIT_SMALL && (mask & bit) == 0 && !ring.has_data_acquire() {
+            if bit != 0 && (mask & bit) == 0 && !ring.has_data_acquire() {
                 continue;
             }
             let remaining = max_items - total_drained;
@@ -781,26 +768,20 @@ impl TieredRingSet {
     /// Try to receive a response from any tier using round-robin rotation and zero-copy slot views.
     pub fn try_recv_response(&self) -> Result<Option<ResponseData>, RingPairError> {
         let mask = self.active_tier_mask();
-        if (mask & !TIER_BIT_SMALL) == 0 && !self.has_non_small_data() {
+        if mask == 0 && !self.has_non_small_data() {
             return match self.small.try_recv_view() {
                 Ok(view) => {
                     let parsed = ResponseData::deserialize(view.as_slice());
                     drop(view);
-                    self.clear_tier_if_empty(&self.small, TIER_BIT_SMALL);
                     parsed.map(Some)
                 }
-                Err(ChannelError::Empty) => {
-                    if (mask & TIER_BIT_SMALL) != 0 {
-                        self.clear_tier_if_empty(&self.small, TIER_BIT_SMALL);
-                    }
-                    Ok(None)
-                }
+                Err(ChannelError::Empty) => Ok(None),
                 Err(e) => Err(RingPairError::Channel(e)),
             };
         }
 
         let tiers = [
-            (&self.small, TIER_BIT_SMALL),
+            (&self.small, 0),
             (&self.medium, TIER_BIT_MEDIUM),
             (&self.large, TIER_BIT_LARGE),
             (&self.xlarge, TIER_BIT_XLARGE),
@@ -810,7 +791,7 @@ impl TieredRingSet {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for offset in 0..tiers.len() {
             let (ring, bit) = tiers[(start.wrapping_add(offset)) % tiers.len()];
-            if bit != TIER_BIT_SMALL && (mask & bit) == 0 && !ring.has_data_acquire() {
+            if bit != 0 && (mask & bit) == 0 && !ring.has_data_acquire() {
                 continue;
             }
             match ring.try_recv_view() {
@@ -832,7 +813,7 @@ impl TieredRingSet {
     #[inline]
     fn select_ring_with_bit(&self, response_size: usize) -> Option<(&Arc<SpscRing>, u32)> {
         if response_size <= self.small.payload_capacity() {
-            Some((&self.small, TIER_BIT_SMALL))
+            Some((&self.small, 0))
         } else if response_size <= self.medium.payload_capacity() {
             Some((&self.medium, TIER_BIT_MEDIUM))
         } else if response_size <= self.large.payload_capacity() {
@@ -1305,6 +1286,42 @@ impl RingPair {
         self.response_rings.drain_frames_with(max_items, f)
     }
 
+    /// Send one response frame with explicit flags through the tiered response rings.
+    pub fn send_response_with_flags(
+        &self,
+        correlation_id: u64,
+        status: u16,
+        flags: u16,
+        headers_raw: &[u8],
+        body: &[u8],
+    ) -> Result<(), RingPairError> {
+        self.response_rings.send_response_with_flags(
+            correlation_id,
+            status,
+            flags,
+            headers_raw,
+            body,
+        )
+    }
+
+    /// Wait for room to send one response frame with explicit flags through the tiered response rings.
+    pub fn send_response_with_flags_blocking(
+        &self,
+        correlation_id: u64,
+        status: u16,
+        flags: u16,
+        headers_raw: &[u8],
+        body: &[u8],
+    ) -> Result<(), RingPairError> {
+        self.response_rings.send_response_with_flags_blocking(
+            correlation_id,
+            status,
+            flags,
+            headers_raw,
+            body,
+        )
+    }
+
     /// Send a pre-encoded raw response frame through the tiered response rings.
     pub fn send_response_bytes(&self, raw_frame: &[u8]) -> Result<(), RingPairError> {
         self.response_rings.send_response_bytes(raw_frame)
@@ -1563,7 +1580,7 @@ mod tests {
         let set = TieredRingSet::create(&config).expect("create");
 
         // Small tier capacity is 4096 - SlotHeader::SIZE (8) = 4088 bytes
-        // Frame size is RESPONSE_HEADER_SIZE (20) + headers_len + body_len
+        // Frame size is RESPONSE_HEADER_SIZE (24) + headers_len + body_len
         // If total frame size is small.payload_capacity() + 1, it must select medium tier and succeed
         let small_cap = set.small.payload_capacity();
         let body_len = (small_cap + 1) - RESPONSE_HEADER_SIZE;
@@ -1645,6 +1662,8 @@ mod tests {
                         headers_len: 0,
                         body_offset: 0,
                         body_len: 0,
+                        custom_method_len: 0,
+                        _reserved: [0; 7],
                     })
                     .collect();
 
@@ -1826,5 +1845,129 @@ mod tests {
         let slice = unsafe { std::slice::from_raw_parts(opened.as_ptr(), 18) };
         assert_eq!(slice, b"hello-tmp-overflow");
         let _ = crate::shm::shm_unlink_named("/tmp/vtb-test-ovf");
+    }
+
+    #[test]
+    fn vre2_frame_roundtrips_flags_across_tiers_and_overflow() {
+        use crate::ipc::{FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, FLAG_TRAILERS};
+
+        let config = TieredRingConfig::default();
+        let set = TieredRingSet::create(&config).expect("create");
+        let headers = b"\x04x-id\x01\x001";
+        let small_flags = FLAG_STREAMING | FLAG_FINAL;
+
+        let cases: &[(u64, u16, u16, usize)] = &[
+            (1, 200, small_flags, 2),
+            (
+                2,
+                201,
+                FLAG_STREAMING | FLAG_HEADERS_SENT,
+                set.small.payload_capacity() + 32,
+            ),
+            (
+                3,
+                202,
+                FLAG_STREAMING | FLAG_TRAILERS,
+                set.medium.payload_capacity() + 32,
+            ),
+            (4, 203, FLAG_FINAL, set.large.payload_capacity() + 32),
+        ];
+
+        for &(corr_id, status, flags, body_len) in cases {
+            let body = vec![(corr_id as u8).wrapping_mul(17); body_len];
+            set.send_response_with_flags(corr_id, status, flags, headers, &body)
+                .expect("send flagged response");
+            let resp = set
+                .try_recv_response()
+                .expect("recv")
+                .expect("response present");
+            assert_eq!(resp.correlation_id, corr_id);
+            assert_eq!(resp.status, status);
+            assert_eq!(resp.flags, flags);
+            assert_eq!(resp.headers_raw.as_ref(), headers);
+            assert_eq!(resp.body.as_ref(), body.as_slice());
+        }
+
+        #[cfg(unix)]
+        {
+            let overflow_flags = FLAG_STREAMING | FLAG_TRAILERS | FLAG_FINAL;
+            let overflow_body = vec![0x5Au8; set.xlarge.payload_capacity() + 4096];
+            set.send_response_with_flags(99, 206, overflow_flags, headers, &overflow_body)
+                .expect("send overflow response");
+            let mut seen = None;
+            let drained = set
+                .drain_frames_with(4, |frame| {
+                    seen = Some((
+                        frame.correlation_id,
+                        frame.status,
+                        frame.flags,
+                        frame.headers_raw.to_vec(),
+                        frame.body.len(),
+                    ));
+                })
+                .expect("drain overflow frame");
+            assert_eq!(drained, 1);
+            assert_eq!(
+                seen,
+                Some((
+                    99,
+                    206,
+                    overflow_flags,
+                    headers.to_vec(),
+                    overflow_body.len()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn vre2_parse_frame_rejects_legacy_magics_truncation_and_overflow() {
+        let mut legacy_vres = vec![0u8; 20];
+        legacy_vres[0..4].copy_from_slice(&0x56_52_45_53u32.to_le_bytes());
+        assert!(matches!(
+            ResponseData::parse_frame(&legacy_vres),
+            Err(RingPairError::InvalidResponse("bad magic"))
+        ));
+
+        let mut legacy_vrsf = vec![0u8; 22];
+        legacy_vrsf[0..4].copy_from_slice(&0x56_52_53_46u32.to_le_bytes());
+        assert!(matches!(
+            ResponseData::parse_frame(&legacy_vrsf),
+            Err(RingPairError::InvalidResponse("bad magic"))
+        ));
+
+        let mut short_vre2 = vec![0u8; RESPONSE_HEADER_SIZE - 1];
+        short_vre2[0..4].copy_from_slice(&RESPONSE_FRAME_MAGIC.to_le_bytes());
+        assert!(matches!(
+            ResponseData::parse_frame(&short_vre2),
+            Err(RingPairError::InvalidResponse("too short"))
+        ));
+
+        let mut truncated = vec![0u8; RESPONSE_HEADER_SIZE + 4];
+        truncated[0..4].copy_from_slice(&RESPONSE_FRAME_MAGIC.to_le_bytes());
+        truncated[16..20].copy_from_slice(&3u32.to_le_bytes());
+        truncated[20..24].copy_from_slice(&2u32.to_le_bytes());
+        assert!(matches!(
+            ResponseData::parse_frame(&truncated),
+            Err(RingPairError::InvalidResponse("truncated"))
+        ));
+
+        let mut overflow = vec![0u8; RESPONSE_HEADER_SIZE];
+        overflow[0..4].copy_from_slice(&RESPONSE_FRAME_MAGIC.to_le_bytes());
+        overflow[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        overflow[20..24].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            ResponseData::parse_frame(&overflow),
+            Err(RingPairError::InvalidResponse("length overflow"))
+        ));
+
+        let mut valid = vec![0u8; RESPONSE_HEADER_SIZE + 7];
+        write_response_frame(&mut valid, 42, 200, 0x0015, b"hdr", b"body");
+        let (corr, status, hdrs, body) =
+            ResponseData::parse_slice(&valid).expect("parse_slice delegates to parse_frame");
+        assert_eq!(
+            (corr, status, hdrs, body),
+            (42, 200, &b"hdr"[..], &b"body"[..])
+        );
     }
 }

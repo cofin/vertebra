@@ -1,7 +1,5 @@
 """Low-level route path parameter converters, segment trie routing, and FNV-1a handler ID hashing."""
 
-from __future__ import annotations
-
 import math
 import re
 from collections.abc import Callable, Iterable, Sequence
@@ -110,7 +108,7 @@ def convert_path_params(
     return converted
 
 
-class ExtractedRoute(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ExtractedRoute(msgspec.Struct, frozen=True, kw_only=True):
     """Framework-neutral compiled route descriptor indexed by stable uint64 handler_id."""
 
     handler_id: int

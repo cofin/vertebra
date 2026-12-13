@@ -1,20 +1,25 @@
 """Unit tests for Vertebra SQLSpec base drivers, adapter configs, and session contexts."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import importlib
 import subprocess
 import sys
 from collections.abc import Mapping
+from copy import copy
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, assert_type, cast
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict, assert_type, cast
 
+import msgspec
+import pydantic
 import pytest
+from sqlspec import SQLResult
 from sqlspec.core import SQL, ParameterStyle, ParameterStyleConfig, StatementConfig
 from sqlspec.driver import (
     AsyncDriverAdapterBase,
+    ExecutionResult,
     SyncDriverAdapterBase,
 )
 from sqlspec.exceptions import (
@@ -26,6 +31,8 @@ from sqlspec.exceptions import (
     DialectNotSupportedError,
     ForeignKeyViolationError,
     IntegrityError,
+    MultipleResultsFoundError,
+    NotFoundError,
     NotNullViolationError,
     OperationalError,
     OperationCancelledError,
@@ -34,6 +41,8 @@ from sqlspec.exceptions import (
     SQLParsingError,
     UniqueViolationError,
 )
+from sqlspec.exceptions import ImproperConfigurationError as SQLSpecConfigurationError
+from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime, StatementEvent
 
 from tests.unit.db._doubles import settle
 from tests.unit.extensions.sqlspec._doubles import (
@@ -55,11 +64,12 @@ from vertebra._vertebra import (
     DatabaseError,
     GoogleCloudAuthError,
     GoogleCloudError,
-    NotFoundError,
     NotSupportedError,
     PoolExhaustedError,
     ProgrammingError,
     QueryCancelledError,
+    RawJsonResponse,
+    RawMsgPackResponse,
     SerializationFailure,
     SpannerAbortedError,
     SpannerError,
@@ -67,6 +77,7 @@ from vertebra._vertebra import (
 from vertebra._vertebra import DataError as NativeDataError
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra._vertebra import InterfaceError as NativeInterfaceError
+from vertebra._vertebra import NotFoundError as NativeNotFoundError
 from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.db import ARROW_SHM_THRESHOLD_ROWS, dbapi
 from vertebra.db.adapters.duckdb import (
@@ -95,6 +106,7 @@ from vertebra.extensions.sqlspec._driver import (
     _AdapterAsyncConnectionContext,
     _AdapterLifecycleMixin,
     _AdapterSyncConnectionContext,
+    native_statement_config,
 )
 from vertebra.extensions.sqlspec.adapters import DuckDBAsyncConfig, DuckDBSyncConfig
 from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
@@ -238,7 +250,7 @@ def test_non_mutating_statement_config_merge() -> None:
         (lambda: GoogleCloudError("InvalidArgument invalid parameter"), OperationalError),
         (lambda: BigQueryError("Permission denied on dataset"), PermissionDeniedError),
         (lambda: BigQueryRowError("invalid row payload"), DataError),
-        (lambda: NotFoundError("table not found"), DataError),
+        (lambda: NativeNotFoundError("table not found"), DataError),
         (lambda: NotSupportedError("feature unsupported"), DialectNotSupportedError),
         (lambda: ProgrammingError("syntax error near FROM"), SQLParsingError),
         (lambda: SpannerError("Unavailable transient error"), OperationalError),
@@ -495,16 +507,13 @@ def test_isolated_adapter_native_statement_config_returns_fresh_instances(
     dialect: str,
     parameter_style: ParameterStyle,
 ) -> None:
-    """Isolated native_statement_config builds a fresh StatementConfig per call without aliasing."""
-    core_mod = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.core")
-    local_builder = core_mod.native_statement_config
-    assert local_builder is not BaseSyncDriver._build_statement_config
-
-    first = local_builder(dialect, parameter_style)
-    second = local_builder(dialect, parameter_style, enable_caching=False)
-    assert isinstance(first, StatementConfig)
-    assert isinstance(second, StatementConfig)
-    assert first is not second
+    """Each adapter uses the shared builder and owns its mutable configuration."""
+    core = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.core")
+    assert core.native_statement_config is native_statement_config
+    first = core.native_statement_config(dialect, parameter_style, enable_caching=False)
+    second = core.native_statement_config(dialect, parameter_style, enable_caching=False)
+    first.enable_caching = True
+    assert first.parameter_config is not second.parameter_config
     assert first.dialect == dialect
     assert first.parameter_config.default_execution_parameter_style == parameter_style
     assert second.enable_caching is False
@@ -547,7 +556,6 @@ def test_isolated_adapter_map_native_database_exception_specificity(
 def test_spanner_core_isolated_helpers_handle_spanner_errors_and_dialects() -> None:
     """Spanner core helpers build fresh dialect StatementConfigs and map Spanner/GoogleCloud exceptions."""
     spanner_core = importlib.import_module("vertebra.extensions.sqlspec.adapters.spanner.core")
-    assert spanner_core.native_statement_config is not BaseSyncDriver._build_statement_config
 
     googlesql_cfg = spanner_core.default_statement_config("googlesql")
     spangres_cfg = spanner_core.default_statement_config("spangres")
@@ -631,7 +639,7 @@ async def test_concurrent_provide_session_distinct_drivers_exit_cleanup_and_arg_
     stream_sync = TrackingStream()
     with sync_cfg.provide_session() as d1, sync_cfg.provide_session() as d2:
         assert d1 is not d2
-        d1._open_streams.append(stream_sync)
+        d1._register_open_stream(stream_sync)
         d1.begin()
         assert d1.connection.in_transaction is True
     sync_conn = sync_cfg.connection_instance
@@ -652,7 +660,7 @@ async def test_concurrent_provide_session_distinct_drivers_exit_cleanup_and_arg_
     stream_async = TrackingStream()
     async with async_cfg.provide_session() as a1, async_cfg.provide_session() as a2:
         assert a1 is not a2
-        a1._open_streams.append(stream_async)
+        a1._register_open_stream(stream_async)
         await a1.begin()
         assert a1.connection.in_transaction is True
     async_conn = async_cfg.connection_instance
@@ -2001,3 +2009,503 @@ async def test_base_drivers_resolve_direct_statement_config_and_folded_helpers(
     assert BaseSyncDriver._arrow_call_options(_with_batch, 64) == {"batch_size": 64}
     assert BaseSyncDriver._arrow_call_options(_without_batch, 64) == {}
     assert BaseSyncDriver._arrow_call_options(_with_batch, None) == {}
+
+
+class _HydratedStruct(msgspec.Struct, frozen=True, gc=False):
+    """Frozen msgspec Struct with optional default field for driver hydration tests."""
+
+    id: int
+    name: str
+    tag: str = "default"
+
+
+class _HydratedPydanticModel(pydantic.BaseModel):
+    """Pydantic model for driver hydration tests."""
+
+    id: int
+    name: str
+    tag: str = "default"
+
+
+@dataclass(frozen=True)
+class _HydratedDataclass:
+    """Dataclass for driver hydration tests."""
+
+    id: int
+    name: str
+    tag: str = "default"
+
+
+class _HydratedTypedDict(TypedDict, total=False):
+    """TypedDict for driver hydration tests."""
+
+    id: int
+    name: str
+    tag: str
+
+
+@pytest.mark.parametrize(
+    ("schema_type", "rows", "expected"),
+    [
+        (
+            _HydratedStruct,
+            [{"name": "alpha", "id": 1, "tag": "t1"}, {"id": 2, "name": "beta"}],
+            [
+                _HydratedStruct(id=1, name="alpha", tag="t1"),
+                _HydratedStruct(id=2, name="beta", tag="default"),
+            ],
+        ),
+        (
+            _HydratedStruct,
+            [{"id": 1, "name": "alpha"}, {"tag": "t2", "name": "beta", "id": 2}],
+            [
+                _HydratedStruct(id=1, name="alpha", tag="default"),
+                _HydratedStruct(id=2, name="beta", tag="t2"),
+            ],
+        ),
+        (
+            _HydratedPydanticModel,
+            [{"name": "alpha", "id": 1, "tag": "t1"}, {"id": 2, "name": "beta"}],
+            [
+                _HydratedPydanticModel(id=1, name="alpha", tag="t1"),
+                _HydratedPydanticModel(id=2, name="beta", tag="default"),
+            ],
+        ),
+        (
+            _HydratedDataclass,
+            [{"name": "alpha", "id": 1, "tag": "t1"}, {"id": 2, "name": "beta"}],
+            [
+                _HydratedDataclass(id=1, name="alpha", tag="t1"),
+                _HydratedDataclass(id=2, name="beta", tag="default"),
+            ],
+        ),
+        (
+            _HydratedTypedDict,
+            [{"id": 1, "name": "alpha", "tag": "t1"}, {"id": 2, "name": "beta"}],
+            [
+                {"id": 1, "name": "alpha", "tag": "t1"},
+                {"id": 2, "name": "beta"},
+            ],
+        ),
+        (
+            _HydratedStruct,
+            [
+                MappingProxyType({"id": 1, "name": "alpha", "tag": "t1"}),
+                MappingProxyType({"id": 2, "name": "beta", "tag": "t2"}),
+            ],
+            [
+                _HydratedStruct(id=1, name="alpha", tag="t1"),
+                _HydratedStruct(id=2, name="beta", tag="t2"),
+            ],
+        ),
+    ],
+    ids=[
+        "struct-permuted-and-default",
+        "struct-heterogeneous-omitted-first",
+        "pydantic-model-with-default",
+        "dataclass-with-default",
+        "typed-dict-msgspec-convert",
+        "non-dict-mapping-proxy",
+    ],
+)
+def test_hydrate_rows_schema_direct_vectorcall_and_typed_dict(
+    schema_type: type[Any],
+    rows: list[Any],
+    expected: list[Any],
+) -> None:
+    """BaseSyncDriver._hydrate_rows_schema hydrates dicts, mappings, and TypedDict without tuple rebuilds."""
+    result = BaseSyncDriver._hydrate_rows_schema(rows, schema_type)
+    assert result == expected
+    if schema_type is not _HydratedTypedDict:
+        assert all(isinstance(item, schema_type) for item in result)
+
+
+def test_hydrate_rows_schema_passthrough_and_already_hydrated() -> None:
+    """BaseSyncDriver._hydrate_rows_schema short-circuits empty, dict, None, and pre-hydrated rows."""
+    assert BaseSyncDriver._hydrate_rows_schema([], _HydratedStruct) == []
+    raw = [{"id": 1, "name": "alpha"}]
+    assert BaseSyncDriver._hydrate_rows_schema(raw, None) is raw
+    assert BaseSyncDriver._hydrate_rows_schema(raw, dict) is raw
+    hydrated = [_HydratedStruct(id=1, name="alpha")]
+    assert BaseSyncDriver._hydrate_rows_schema(hydrated, _HydratedStruct) is hydrated
+
+
+class _Projection(msgspec.Struct, kw_only=True):
+    id: int
+    count: int = 1
+    label: str
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
+async def test_native_projections(mode: Literal["sync", "async"], engine: str) -> None:
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, engine]
+    driver = adapter(native(config))
+    try:
+        sql = "SELECT 'first' AS label, 7 AS id"
+        json = await settle(mode, driver.execute(sql, return_format="json_bytes", response_status=201))
+        assert isinstance(json, RawJsonResponse)
+        assert json.status == 201
+        rows = [{"label": "first", "id": 7}]
+        assert msgspec.json.decode(json.buffer_view()) == rows
+        packed = await settle(mode, driver.execute(sql, return_format="msgpack_bytes"))
+        assert isinstance(packed, RawMsgPackResponse)
+        assert msgspec.msgpack.decode(packed.buffer_view()) == rows
+        first = _Projection(label="first", id=7)
+        assert await settle(mode, driver.select(sql, schema_type=_Projection)) == [first]
+        assert await settle(mode, driver.select_one(sql, schema_type=_Projection)) == first
+        empty = f"{sql} WHERE 1=0"
+        assert await settle(mode, driver.select_one_or_none(empty, schema_type=_Projection)) is None
+        with pytest.raises(NotFoundError):
+            await settle(mode, driver.select_one(empty, schema_type=_Projection))
+        for select in (driver.select_one, driver.select_one_or_none):
+            with pytest.raises(MultipleResultsFoundError):
+                await settle(mode, select(f"{sql} UNION ALL {sql}", schema_type=_Projection))
+        await settle(mode, driver.execute("CREATE TABLE docs(data JSON)"))
+        await settle(mode, driver.execute("""INSERT INTO docs VALUES ('{"ok":true}')"""))
+        query = "SELECT data FROM docs"
+        raw = await settle(mode, driver.execute(query, json_decode_mode="raw"))
+        assert isinstance(raw.one()["data"], msgspec.Raw)
+        assert bytes(raw.one()["data"]) == b'{"ok":true}'
+        scalar = await settle(mode, driver.select_raw_json_value(query, response_status=202))
+        assert scalar.status == 202
+        assert bytes(scalar.buffer_view()) == b'{"ok":true}'
+        null = await settle(mode, driver.select_raw_json_value("SELECT NULL"))
+        assert bytes(null.buffer_view()) == b"null"
+        with pytest.raises(NotFoundError):
+            await settle(mode, driver.select_raw_json_value(f"{query} WHERE 1=0"))
+        for invalid in ({"return_format": "str"}, {"json_decode_mode": "bytes"}):
+            with pytest.raises(ValueError):
+                await settle(mode, driver.execute("DELETE FROM docs", **invalid))
+        assert await settle(mode, driver.select_value("SELECT COUNT(*) FROM docs")) == 1
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_projection_status_binds(mode: Literal["sync", "async"]) -> None:
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
+    driver = adapter(native(config))
+    try:
+        for value in ("pending", None):
+            result = await settle(mode, driver.execute("SELECT :response_status AS v", response_status=value))
+            assert result.one() == {"v": value}
+        response = await settle(mode, driver.execute("SELECT :status AS v", status="ok", return_format="json_bytes"))
+        assert msgspec.json.decode(response.buffer_view()) == [{"v": "ok"}]
+        assert await settle(mode, driver.select("SELECT :status AS v", status="ok")) == [{"v": "ok"}]
+        created = await settle(mode, driver.execute("CREATE TABLE sample(id INTEGER)", return_format="json_bytes"))
+        assert bytes(created.buffer_view()) == b"[]"
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_projection_fallback(mode: Literal["sync", "async"]) -> None:
+    native, adapter = (
+        (RecordingSyncNativeDriver, SampleSyncAdapter)
+        if mode == "sync"
+        else (RecordingAsyncNativeDriver, SampleAsyncAdapter)
+    )
+    rows = [{"label": "first", "id": 7}]
+    driver: Any = adapter(native(rows, ["label", "id"]))
+    sql = "SELECT label, id FROM things"
+    with pytest.raises(ValueError, match="status"):
+        await settle(mode, driver.select_raw_json_value(sql, response_status=600))
+    assert not driver.connection.calls
+    with pytest.raises(ValueError, match="one column"):
+        await settle(mode, driver.select_raw_json_value(sql))
+    many: Any = adapter(native([{"data": "[1]"}, {"data": "[2]"}], ["data"]))
+    with pytest.raises(MultipleResultsFoundError):
+        await settle(mode, many.select_raw_json_value("SELECT data FROM things"))
+    json = await settle(mode, driver.execute(sql, return_format="json_bytes", response_status=201))
+    assert json.status == 201
+    assert msgspec.json.decode(json.buffer_view()) == rows
+    packed = await settle(mode, driver.execute(sql, return_format="msgpack_bytes"))
+    assert msgspec.msgpack.decode(packed.buffer_view()) == rows
+    assert await settle(mode, driver.select(sql, schema_type=_Projection)) == [_Projection(label="first", id=7)]
+    assert await settle(mode, driver.select_one(sql, schema_type=_Projection)) == _Projection(label="first", id=7)
+    driver = adapter(native([{"data": "[1]"}], ["data"]))
+    raw = await settle(mode, driver.select_one("SELECT data FROM things", json_decode_mode="raw"))
+    assert isinstance(raw["data"], msgspec.Raw)
+    response = await settle(mode, driver.select_raw_json_value("SELECT data FROM things"))
+    assert bytes(response.buffer_view()) == b"[1]"
+
+
+@pytest.mark.parametrize("driver_cls", [SampleSyncAdapter, SampleAsyncAdapter])
+def test_storage_pipeline_lifetime(driver_cls: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vertebra.extensions.sqlspec import storage
+
+    driver = driver_cls(None)
+    monkeypatch.setattr(storage, "_OBJECT_STORE_REGISTRY", None)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pipelines = list(pool.map(lambda _: driver._storage_pipeline(), range(32)))
+    first = pipelines[0]
+    assert all(p is first for p in pipelines)
+    registry = storage.get_object_store_registry()
+    registry.register_alias("bucket", "memory://one")
+    before = first._backend("alias://bucket/test", None)[0]
+    registry.unregister_alias("bucket")
+    registry.register_alias("bucket", "memory://two")
+    assert first._backend("alias://bucket/test", None)[0] is not before
+    monkeypatch.setattr(storage, "_OBJECT_STORE_REGISTRY", None)
+    assert driver._storage_pipeline() is not first
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_released_session_cannot_project(mode: Literal["sync", "async"]) -> None:
+    factory = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
+    config = factory(path=":memory:", share_pool=False)
+    try:
+        async with enter_context(mode, config.provide_session()) as session:
+            await settle(mode, session.execute("CREATE TABLE docs(id INTEGER)"))
+        async with enter_context(mode, config.provide_session()) as current:
+            for options in (
+                {"return_format": "json_bytes"},
+                {"return_format": "msgpack_bytes"},
+                {"json_decode_mode": "raw"},
+            ):
+                with pytest.raises(SQLSpecConfigurationError, match="closed"):
+                    await settle(mode, session.execute("INSERT INTO docs VALUES (1) RETURNING id", **options))
+            with pytest.raises(SQLSpecConfigurationError, match="closed"):
+                await settle(mode, session.select_raw_json_value("SELECT 'null'"))
+            with pytest.raises(SQLSpecConfigurationError, match="closed"):
+                await settle(mode, session.select("SELECT 1 AS id, 'test' AS label", schema_type=_Projection))
+            assert await settle(mode, current.select_value("SELECT COUNT(*) FROM docs")) == 0
+    finally:
+        await settle(mode, config.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_observed_projection_keeps_json_and_text_distinct(mode: Literal["sync", "async"]) -> None:
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    driver = adapter(native(config), observability=runtime)
+    try:
+        await settle(mode, driver.execute("CREATE TABLE docs(payload JSON, label TEXT)"))
+        await settle(mode, driver.execute("INSERT INTO docs VALUES ('[1]', '[2]')"))
+        events.clear()
+        sql = "SELECT payload, label FROM docs"
+        for fmt, decoder in (("json_bytes", msgspec.json.decode), ("msgpack_bytes", msgspec.msgpack.decode)):
+            wire = await settle(mode, driver.execute(sql, return_format=fmt))
+            assert decoder(wire.buffer_view()) == [{"payload": [1], "label": "[2]"}]
+        raw = await settle(mode, driver.select_one(sql, json_decode_mode="raw"))
+        assert bytes(raw["payload"]) == b"[1]"
+        assert raw["label"] == "[2]"
+        assert len(events) == 3
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("observed", [False, True])
+async def test_sqlite_json_numeric_affinity(mode: Literal["sync", "async"], observed: bool) -> None:
+    """SQLite may store valid JSON numbers as native integers or reals."""
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    driver = adapter(native(config), observability=runtime) if observed else adapter(native(config))
+    try:
+        await settle(mode, driver.execute("CREATE TABLE docs(payload JSON, counter INTEGER)"))
+        await settle(mode, driver.execute("INSERT INTO docs VALUES ('123', 1), ('2.5', 2)"))
+        for key, expected in ((1, b"123"), (2, b"2.5")):
+            response = await settle(
+                mode, driver.select_raw_json_value("SELECT payload FROM docs WHERE counter = ?", key)
+            )
+            assert bytes(response.buffer_view()) == expected
+            row = await settle(
+                mode, driver.select_one("SELECT * FROM docs WHERE counter = ?", key, json_decode_mode="raw")
+            )
+            assert isinstance(row["payload"], msgspec.Raw)
+            assert bytes(row["payload"]) == expected
+            assert row["counter"] == key
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_observed_duckdb_wire_matches_native_encoding(mode: Literal["sync", "async"]) -> None:
+    """Statement observers see row counts without changing any DuckDB cell representation."""
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "duckdb"]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    connection = native(config)
+    driver = adapter(connection, observability=runtime)
+    try:
+        sql = (
+            "SELECT INTERVAL '1 year' AS period, 18446744073709551616::HUGEINT AS n, "
+            "TIMESTAMP '2024-03-01 10:11:12' AS stamp FROM range(2)"
+        )
+        prepared = SQL(sql, statement_config=driver.statement_config)
+        for fmt, fetch in (
+            ("json_bytes", connection.fetch_json_bytes),
+            ("msgpack_bytes", connection.fetch_msgpack_bytes),
+        ):
+            expected = await settle(mode, fetch(sql))
+            for query in (sql, prepared):
+                response = await settle(mode, driver.execute(query, return_format=fmt, response_status=202))
+                assert response.status == 202
+                assert bytes(response.buffer_view()) == bytes(expected.buffer_view())
+        scalar = await settle(mode, driver.select_raw_json_value("SELECT INTERVAL '1 year'", response_status=201))
+        assert scalar.status == 201
+        assert msgspec.json.decode(scalar.buffer_view()) == {"months": 12, "days": 0, "nanos": 0}
+        with pytest.raises(NotFoundError):
+            await settle(mode, driver.select_raw_json_value("SELECT 1 WHERE false"))
+        assert [event.rows_affected for event in events] == [2, 2, 2, 2, 1, 0]
+        assert prepared.statement_config is driver.statement_config
+        for count in (16, 65536):
+            await settle(mode, driver.execute(f"SELECT 1 AS n FROM range({count})", return_format="msgpack_bytes"))
+            assert events[-1].rows_affected == count
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
+@pytest.mark.parametrize("parse", [True, False])
+async def test_observed_json_rejects_nonfinite_numbers(
+    mode: Literal["sync", "async"], engine: str, parse: bool
+) -> None:
+    """Encoding failures reach the statement observer and the caller."""
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, engine]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    driver = adapter(native(config), observability=runtime)
+    try:
+        statement_config = driver.statement_config.replace(enable_parsing=parse)
+        with pytest.raises(ValueError, match="Non-finite"):
+            await settle(
+                mode, driver.execute("SELECT 1e999", statement_config=statement_config, return_format="json_bytes")
+            )
+        with pytest.raises(ValueError, match="Non-finite"):
+            await settle(mode, driver.select_raw_json_value("SELECT 1e999", statement_config=statement_config))
+        assert [event.rows_affected for event in events] == [None, None]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
+async def test_observed_projection_keeps_statement_coercions(mode: Literal["sync", "async"], engine: str) -> None:
+    class Wrapped:
+        pass
+
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, engine]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    driver = adapter(native(config), observability=runtime)
+    try:
+        parameters = copy(driver.statement_config.parameter_config)
+        parameters.type_coercion_map[Wrapped] = lambda _: 53
+        custom = driver.statement_config.replace(parameter_config=parameters)
+        query = SQL("SELECT ? AS val", Wrapped(), statement_config=custom)
+        response = await settle(mode, driver.execute(query, return_format="json_bytes"))
+        assert msgspec.json.decode(response.buffer_view()) == [{"val": 53}]
+        assert query.statement_config is custom
+        assert [event.rows_affected for event in events] == [1]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
+@pytest.mark.parametrize("parse", [True, False])
+async def test_observed_wire_reports_write_count(mode: Literal["sync", "async"], engine: str, parse: bool) -> None:
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, engine]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    driver = adapter(native(config), observability=runtime)
+    try:
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER)"))
+        events.clear()
+        statement_config = driver.statement_config.replace(enable_parsing=parse)
+        for fmt, decode in (("json_bytes", msgspec.json.decode), ("msgpack_bytes", msgspec.msgpack.decode)):
+            response = await settle(
+                mode,
+                driver.execute(
+                    "INSERT INTO items VALUES (1), (2)", statement_config=statement_config, return_format=fmt
+                ),
+            )
+            assert decode(response.buffer_view()) == []
+        assert [event.rows_affected for event in events] == [2, 2]
+        assert await settle(mode, driver.select_value("SELECT COUNT(*) FROM items")) == 4
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_observed_wire_respects_lazy_transactions(mode: Literal["sync", "async"]) -> None:
+    """A projected write runs inside SQLSpec’s transaction and can be rolled back."""
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    driver = adapter(native(config), observability=runtime)
+    try:
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER)"))
+        driver._auto_begin_on_write = True
+        response = await settle(
+            mode, driver.execute("INSERT INTO items VALUES (?) RETURNING id", 7, return_format="json_bytes")
+        )
+        assert msgspec.json.decode(response.buffer_view()) == [{"id": 7}]
+        await settle(mode, driver.rollback())
+        assert await settle(mode, driver.select_value("SELECT COUNT(*) FROM items")) == 0
+    finally:
+        await settle(mode, driver.close())
+
+    assert [event.operation for event in events] == ["DDL", "INSERT", "SELECT"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_observed_wire_respects_custom_results(mode: Literal["sync", "async"]) -> None:
+    """A subclass can replace the selected data on every call."""
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+
+    def build_result(self: BaseSyncDriver | BaseAsyncDriver, statement: SQL, execution: ExecutionResult) -> SQLResult:
+        result: SQLResult = adapter.build_statement_result(self, statement, execution._replace(selected_data=[(42,)]))
+        return result
+
+    custom = type("Custom", (adapter,), {"build_statement_result": build_result})(native(config), observability=runtime)
+    try:
+        for _ in range(2):
+            response = await settle(mode, custom.execute("SELECT 1 AS n", return_format="msgpack_bytes"))
+            assert msgspec.msgpack.decode(response.buffer_view()) == [{"n": 42}]
+        assert [event.rows_affected for event in events] == [1, 1]
+    finally:
+        await settle(mode, custom.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
+async def test_nested_integer_limits_in_msgpack_projection(mode: Literal["sync", "async"], engine: str) -> None:
+    """Nested JSON integers must fit MessagePack without floating-point rounding."""
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, engine]
+    driver = adapter(native(config))
+    low, high = -(1 << 63), (1 << 64) - 1
+    try:
+        await settle(mode, driver.execute("CREATE TABLE docs(id INTEGER, payload JSON)"))
+        for key, value in enumerate((low, high, low - 1, high + 1)):
+            payload = f'{{"nested":[{value}]}}'
+            await settle(mode, driver.execute("INSERT INTO docs VALUES (?, ?)", key, payload))
+        sql = "SELECT payload FROM docs WHERE id = ?"
+        for key, value in enumerate((low, high)):
+            response = await settle(mode, driver.execute(sql, key, return_format="msgpack_bytes"))
+            rows = msgspec.msgpack.decode(response.buffer_view())
+            assert rows == [{"payload": {"nested": [value]}}]
+            assert isinstance(rows[0]["payload"]["nested"][0], int)
+        for key in (2, 3):
+            with pytest.raises(ValueError, match="JSON integer is out of range for MessagePack"):
+                await settle(mode, driver.execute(sql, key, return_format="msgpack_bytes"))
+    finally:
+        await settle(mode, driver.close())

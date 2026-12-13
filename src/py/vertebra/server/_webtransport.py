@@ -1,7 +1,5 @@
 """Embedded HTTP/3 WebTransport session dispatch helpers."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable

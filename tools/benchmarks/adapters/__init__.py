@@ -1,7 +1,5 @@
 """Shared comparator package for standalone SQL, cache, storage, and ORM benchmarks."""
 
-from __future__ import annotations
-
 from tools.benchmarks.adapters.base import (
     ADAPTER_SCHEMA_VERSION,
     DEFAULT_MAX_LATENCY_RATIO,

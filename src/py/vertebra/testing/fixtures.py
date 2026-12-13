@@ -6,8 +6,6 @@ parsing, ``msgspec`` decoding/conversion, and non-blocking async execution via
 ``anyio.to_thread.run_sync``.
 """
 
-from __future__ import annotations
-
 import functools
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -19,7 +17,7 @@ import yaml
 from anyio import Path as AnyioPath
 
 from vertebra.typing import VertebraError
-from vertebra.utils.serializers import decode_json
+from vertebra.utils.serializers import decode_json, decode_json_lines
 
 __all__ = (
     "FixtureError",
@@ -262,17 +260,20 @@ def _parse_fixture_text(raw_text: str, fmt: FixtureFormat, path: Path) -> Any:
             raise FixtureError(msg) from exc
 
     if fmt == "jsonl":
-        records: list[Any] = []
-        for line_no, line in enumerate(raw_text.splitlines(), start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                records.append(decode_json(stripped))
-            except msgspec.DecodeError as exc:
-                msg = f"Invalid JSONL at line {line_no} in fixture {str(path)!r}: {exc}"
-                raise FixtureError(msg) from exc
-        return records
+        try:
+            return decode_json_lines(raw_text)
+        except msgspec.DecodeError as exc:
+            for line_no, line in enumerate(raw_text.splitlines(), start=1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    decode_json(stripped)
+                except msgspec.DecodeError as line_exc:
+                    msg = f"Invalid JSONL at line {line_no} in fixture {str(path)!r}: {line_exc}"
+                    raise FixtureError(msg) from line_exc
+            msg = f"Invalid JSONL in fixture {str(path)!r}: {exc}"
+            raise FixtureError(msg) from exc
 
     try:
         return yaml.safe_load(raw_text)

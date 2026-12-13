@@ -1,7 +1,5 @@
 """Tests for Vertebra CLI theme module."""
 
-from __future__ import annotations
-
 import io
 from collections.abc import Callable, Generator
 from typing import Any

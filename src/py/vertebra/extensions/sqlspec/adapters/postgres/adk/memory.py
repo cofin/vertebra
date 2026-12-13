@@ -1,9 +1,6 @@
 """PostgreSQL ADK vector, BM25, and full-text memory stores."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 from vertebra.extensions.sqlspec._adk import (
@@ -12,7 +9,11 @@ from vertebra.extensions.sqlspec._adk import (
     StoredMemory,
     escape_like_pattern,
 )
-from vertebra.extensions.sqlspec.adapters.postgres.adk._common import POSTGRES_ADK_EXTENSION_OPTIONS
+from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
+from vertebra.extensions.sqlspec.adapters.postgres.adk._common import (
+    POSTGRES_ADK_DIALECT,
+    POSTGRES_ADK_EXTENSION_OPTIONS,
+)
 from vertebra.extensions.sqlspec.adapters.postgres.core import (
     POSTGRES_JSON_FALLBACK,
     is_pg_table_missing,
@@ -38,20 +39,17 @@ __all__ = (
 )
 
 
-class _PostgresADKMemorySQLMixin:
+class _PostgresADKMemorySQLMixin(_ADKMemoryStoreCore):
     """Shared PostgreSQL DDL and query builders for sync/async ADK memory stores."""
 
     __slots__ = ()
 
+    _adk_dialect = POSTGRES_ADK_DIALECT
     extension_config_options: ClassVar[frozenset[str]] = POSTGRES_ADK_EXTENSION_OPTIONS
 
     if TYPE_CHECKING:
         _enable_bm25: bool
-        _enabled: bool
-        _json_deserializer: Any
-        _json_serializer: Any
         _max_results: int
-        _memory_table: str
         _owner_id_column_ddl: str | None
         _owner_id_column_name: str | None
         _scann_num_leaves: int
@@ -60,7 +58,8 @@ class _PostgresADKMemorySQLMixin:
         _vector_dimensions: int
         _vector_index_type: str
 
-        def _ensure_enabled(self) -> None: ...
+    def _quote_table(self, name: str) -> str:
+        return pg_table_ref(name)
 
     def _build_memory_table_ddl(self) -> str:
         return self._render_memory_table_ddl(
@@ -73,9 +72,6 @@ class _PostgresADKMemorySQLMixin:
             enable_bm25=self._enable_bm25,
             use_fts=self._use_fts,
         )
-
-    def _drop_memory_table_sql(self) -> list[str]:
-        return [f"DROP TABLE IF EXISTS {pg_table_ref(self._memory_table)};"]
 
     def _build_insert_sql_and_params(self, entry: StoredMemory, owner_id: object | None) -> tuple[str, tuple[Any, ...]]:
         table_ref = pg_table_ref(self._memory_table)
@@ -151,7 +147,8 @@ class _PostgresADKMemorySQLMixin:
         if effective_limit <= 0:
             return None
         table_ref = pg_table_ref(self._memory_table)
-        where_scope, scope_params = self._build_memory_scope_where(app_name, user_id, scope_filter)
+        where_scope, pairs = self._build_memory_scope_where(app_name, user_id, scope_filter)
+        scope_params = tuple(value for _, value in pairs)
         scope_count = len(scope_params)
         columns = (
             "id, session_id, app_name, user_id, scope, event_id, author, "
@@ -207,37 +204,6 @@ class _PostgresADKMemorySQLMixin:
             f"ORDER BY timestamp DESC LIMIT {p_lim}"
         )
         return sql, (*scope_params, f"%{escaped}%", effective_limit)
-
-    def _delete_by_session_sql_and_params(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-    ) -> tuple[str, tuple[str, str, str]]:
-        self._ensure_enabled()
-        table_ref = pg_table_ref(self._memory_table)
-        sql = f"DELETE FROM {table_ref} WHERE session_id = $1 AND app_name = $2 AND user_id = $3"
-        return sql, (session_id, app_name, user_id)
-
-    def _delete_older_than_sql_and_params(
-        self,
-        days: int,
-        app_name: str | None,
-        scope: str | None,
-    ) -> tuple[str, list[Any]]:
-        self._ensure_enabled()
-        table_ref = pg_table_ref(self._memory_table)
-        cutoff = datetime.now(UTC) - timedelta(days=days)
-        params: list[Any] = [cutoff]
-        clauses = ["inserted_at < $1"]
-        if app_name is not None:
-            params.append(app_name)
-            clauses.append(f"app_name = ${len(params)}")
-        if scope in {"user", "app"}:
-            params.append(scope)
-            clauses.append(f"scope = ${len(params)}")
-        sql = f"DELETE FROM {table_ref} WHERE {' AND '.join(clauses)}"
-        return sql, params
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_pg_table_missing(exc)
@@ -344,24 +310,13 @@ class _PostgresADKMemorySQLMixin:
         )
         return "\n".join((create_stmt, *indexes))
 
-    @staticmethod
-    def _build_memory_scope_where(
-        app_name: str, user_id: str, scope_filter: Literal["all", "user", "app"]
-    ) -> tuple[str, tuple[Any, ...]]:
-        """Build ``$N`` PostgreSQL scope predicates matching user, app, or combined memory scopes."""
-        if scope_filter == "user":
-            return "app_name = $1 AND scope = 'user' AND user_id = $2", (app_name, user_id)
-        if scope_filter == "app":
-            return "app_name = $1 AND scope = 'app'", (app_name,)
-        return "app_name = $1 AND ((scope = 'user' AND user_id = $2) OR scope = 'app')", (app_name, user_id)
-
 
 class PostgresSyncADKMemoryStore(_PostgresADKMemorySQLMixin, AdapterSyncADKMemoryStore):
     """Synchronous PostgreSQL ADK memory store supporting pgvector, BM25, and ``tsvector`` FTS."""
 
     __slots__ = ()
 
-    def __init__(self, config: PostgresSyncConfig, *, read_config: PostgresSyncConfig | None = None) -> None:
+    def __init__(self, config: "PostgresSyncConfig", *, read_config: "PostgresSyncConfig | None" = None) -> None:
         """Initialize synchronous PostgreSQL memory store settings."""
         super().__init__(config, read_config=read_config)
 
@@ -371,7 +326,7 @@ class PostgresAsyncADKMemoryStore(_PostgresADKMemorySQLMixin, AdapterAsyncADKMem
 
     __slots__ = ()
 
-    def __init__(self, config: PostgresAsyncConfig, *, read_config: PostgresAsyncConfig | None = None) -> None:
+    def __init__(self, config: "PostgresAsyncConfig", *, read_config: "PostgresAsyncConfig | None" = None) -> None:
         """Initialize asynchronous PostgreSQL memory store settings."""
         super().__init__(config, read_config=read_config)
 

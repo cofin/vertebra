@@ -1,7 +1,5 @@
 """Fused direct Litestar v2/v3 HTTPRouteHandler execution and ScopeState.body pre-seeding."""
 
-from __future__ import annotations
-
 import contextlib
 import inspect
 import threading
@@ -64,7 +62,7 @@ _CACHED_ASGI_RESPONSE: type[Any] | None = None
 _CACHED_SCOPE_STATE: type[Any] | None = None
 
 
-class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
+class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     """Pre-compiled per-route dispatch metadata for zero-overhead Litestar v2/v3 handler invocation."""
 
     method: str

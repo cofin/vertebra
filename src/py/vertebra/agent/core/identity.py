@@ -1,7 +1,5 @@
 """Explicit trusted proxy policies and SPIFFE/agent principal helpers for caller identity."""
 
-from __future__ import annotations
-
 import ipaddress
 import logging
 import math
@@ -90,7 +88,7 @@ class IdentityRequest(msgspec.Struct, frozen=True, kw_only=True):
 class IdentitySource(Protocol):
     """Application policy resolving a caller from trusted request metadata."""
 
-    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
+    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
         """Resolve identity, or return None when the request establishes none."""
         ...
 
@@ -124,7 +122,7 @@ class MtlsIdentitySource(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 raise ValueError(f"Invalid trusted proxy CIDR: {value!r}") from exc
         msgspec.structs.force_setattr(self, "header", self.header.lower())
 
-    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
+    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
         """Resolve the certificate subject only for peers inside trusted networks."""
         if not request.peer or not (subject := request.headers.get(self.header)):
             return None
@@ -140,14 +138,14 @@ class MtlsIdentitySource(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 class CallableIdentitySource(msgspec.Struct, frozen=True, kw_only=True):
     """Delegate caller resolution to an application-owned synchronous policy."""
 
-    resolver: Callable[[IdentityRequest], CallerIdentity | None]
+    resolver: "Callable[[IdentityRequest], CallerIdentity | None]"
     """Synchronous callback returning a ``CallerIdentity`` or ``None``."""
 
     def __post_init__(self) -> None:
         if not callable(self.resolver):
             raise TypeError("CallableIdentitySource.resolver must be callable")
 
-    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
+    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
         """Resolve identity with the configured application policy."""
         return self.resolver(request)
 
@@ -172,7 +170,7 @@ class IapIdentitySource:
         additional_claim_names: tuple[str, ...] = (),
         algorithms: tuple[str, ...] = ("ES256",),
         allow_loopback_http: bool = False,
-        sync_client: SyncHttpRequester | None = None,
+        sync_client: "SyncHttpRequester | None" = None,
     ) -> None:
         """Configure IAP audience, header, issuer, JWK endpoint, limits, and federated claim options."""
         if callable(audience):
@@ -241,7 +239,7 @@ class IapIdentitySource:
             if isinstance(client, SyncHttpClient):
                 client.close()
 
-    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
+    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
         """Verify the configured assertion header and return a verified CallerIdentity."""
         jwt_mod = ensure_module(
             "jwt",
@@ -474,7 +472,7 @@ def is_agent_principal(value: str | None) -> bool:
     return is_spiffe_uri(value)
 
 
-def extract_principal_identifier(identity_or_claims: CallerIdentity | Mapping[str, Any]) -> str | None:
+def extract_principal_identifier(identity_or_claims: "CallerIdentity | Mapping[str, Any]") -> str | None:
     """Return the preferred principal identifier, reading ``iam_principal`` before ``sub``/``user_id``."""
     if isinstance(identity_or_claims, Mapping):
         iam_principal = _optional_nonempty_str(identity_or_claims.get("iam_principal"))
@@ -487,7 +485,7 @@ def extract_principal_identifier(identity_or_claims: CallerIdentity | Mapping[st
     return _optional_nonempty_str(getattr(identity_or_claims, "user_id", None))
 
 
-def is_agent_caller(identity_or_claims: CallerIdentity | Mapping[str, Any]) -> bool:
+def is_agent_caller(identity_or_claims: "CallerIdentity | Mapping[str, Any]") -> bool:
     """Return True when the caller identity or claims map represents an agent or SPIFFE principal."""
     return is_agent_principal(extract_principal_identifier(identity_or_claims))
 
@@ -523,7 +521,7 @@ def caller_identity_from_principal(
     *,
     tenant_claim: str = "tenant_id",
     roles_claim: str = "roles",
-) -> CallerIdentity:
+) -> "CallerIdentity":
     """Convert a verified ``AuthenticatedPrincipal`` into a ``CallerIdentity``."""
     claims = principal.claims
     user_id = principal.sub or None
@@ -581,7 +579,7 @@ class JwksIdentitySource:
         self.tenant_claim = tenant_claim
         self.roles_claim = roles_claim
 
-    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
+    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
         """Synchronously verify an Authorization Bearer JWT and return a CallerIdentity or None."""
         token = extract_bearer_token(request.headers)
         if not token:
@@ -597,7 +595,7 @@ class JwksIdentitySource:
             roles_claim=self.roles_claim,
         )
 
-    async def resolve_async(self, request: IdentityRequest) -> CallerIdentity | None:
+    async def resolve_async(self, request: IdentityRequest) -> "CallerIdentity | None":
         """Asynchronously verify an Authorization Bearer JWT and return a CallerIdentity or None."""
         token = extract_bearer_token(request.headers)
         if not token:
@@ -618,7 +616,7 @@ async def resolve_caller_identity(
     source: IdentitySource | None,
     headers: Mapping[str, str],
     peer: str | None,
-) -> CallerIdentity | None:
+) -> "CallerIdentity | None":
     """Resolve the caller through ``resolve_async`` or a worker thread.
 
     Args:

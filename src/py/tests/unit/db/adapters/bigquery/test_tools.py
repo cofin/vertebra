@@ -1,7 +1,5 @@
 """Unit tests for BigQueryToolProvider billing cap enforcement and validation."""
 
-from __future__ import annotations
-
 import asyncio
 from typing import Any
 

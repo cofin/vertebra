@@ -1,11 +1,11 @@
 """Unit tests for Vertebra OpenTelemetry trace context, span ring, pool, and event-loop recorders."""
 
-from __future__ import annotations
-
 import asyncio
+import gc
 import importlib
 import sys
 import threading
+import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,6 +18,7 @@ import pytest
 import vertebra
 import vertebra.telemetry as telemetry_pkg
 import vertebra.telemetry.otel as otel_module
+from vertebra.build.codegen._ir import ObjectType
 from vertebra.server.platform import CgroupQuota, LameDuckController, ZPagesRegistry
 from vertebra.telemetry import (
     EventLoopMetricSample,
@@ -30,6 +31,8 @@ from vertebra.telemetry import (
     TraceContext,
 )
 from vertebra.telemetry.otel import DbPoolMetricSample, DbPoolRecorder
+from vertebra.telemetry.plugin import TelemetryConfig
+from vertebra.testing._capture import _CapturedDirectResult
 from vertebra.utils.module_loader import reset_dependency_cache
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -582,3 +585,45 @@ def test_trace_context_generate_splits_one_entropy_read_into_both_ids(monkeypatc
     assert reads == [24]
     assert generated == TraceContext(trace_id=bytes(range(16)).hex(), span_id=bytes(range(16, 24)).hex(), trace_flags=0)
     assert TraceContext.parse(generated.format()) == generated
+
+
+@pytest.mark.parametrize(
+    ("struct_cls", "expected_gc"),
+    [
+        (SpanData, True),
+        (TelemetryConfig, True),
+        (ObjectType, True),
+        (_CapturedDirectResult, True),
+        (TraceContext, False),
+    ],
+)
+def test_audited_telemetry_build_and_testing_struct_gc_config(
+    struct_cls: type[msgspec.Struct],
+    expected_gc: bool,
+) -> None:
+    """Verify cyclic-capable structs track GC while flat primitive TraceContext retains gc=False."""
+    assert struct_cls.__struct_config__.gc is expected_gc
+
+
+def test_cyclic_span_data_attributes_collect_under_gc() -> None:
+    """Verify a reference cycle through SpanData.attributes is reclaimed by gc.collect()."""
+
+    class _CycleSentinel:
+        pass
+
+    sentinel = _CycleSentinel()
+    attrs: dict[str, Any] = {"sentinel": sentinel}
+    span = SpanData(
+        name="GET /cycle",
+        trace_id="4bf92f3577b34da6a3ce929d0e0e4736",
+        span_id="00f067aa0ba902b7",
+        attributes=attrs,
+    )
+    attrs["self_span"] = span
+    assert gc.is_tracked(span) is True
+    ref = weakref.ref(sentinel)
+    del span
+    del attrs
+    del sentinel
+    gc.collect()
+    assert ref() is None

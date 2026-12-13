@@ -1,7 +1,5 @@
 """Delayed-commit synchronous and asynchronous query pipelines for the SQLite driver."""
 
-from __future__ import annotations
-
 import itertools
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
@@ -44,7 +42,7 @@ class SyncSQLitePipeline(_SQLitePipelineBase["SyncSQLiteDriver"]):
 
     __slots__ = ()
 
-    _driver: SyncSQLiteDriver
+    _driver: "SyncSQLiteDriver"
 
     def __enter__(self) -> Self:
         """Enter the synchronous pipeline context, opening a transaction or nested savepoint."""
@@ -112,7 +110,7 @@ class AsyncSQLitePipeline(_SQLitePipelineBase["AsyncSQLiteDriver"]):
 
     __slots__ = ()
 
-    _driver: AsyncSQLiteDriver
+    _driver: "AsyncSQLiteDriver"
 
     async def __aenter__(self) -> Self:
         """Enter the asynchronous pipeline context, opening a transaction or nested savepoint."""

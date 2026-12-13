@@ -1,7 +1,5 @@
 """Rust JWTGuard, JWKS verifier, and RateLimitGuard security integration for FastAPI applications."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.framework.security import (
@@ -81,7 +79,7 @@ if TYPE_CHECKING:
     class JWTAuthBackend(_JWTAuthBackendBase, _AuthenticationBackend):
         """FastAPI authentication backend backed by framework ``JWTAuthGuard``."""
 
-        async def authenticate(self, conn: Any) -> tuple[_StarletteAuthCredentials, Any] | None:
+        async def authenticate(self, conn: Any) -> "tuple[_StarletteAuthCredentials, Any] | None":
             """Validate Bearer JWT token on ``conn`` using ``JWTAuthGuard``."""
             ...
 

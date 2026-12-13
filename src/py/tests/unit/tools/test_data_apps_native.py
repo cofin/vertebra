@@ -1,7 +1,5 @@
 """Unit tests for the shared benchmark DataBackend and Vertebra native data app."""
 
-from __future__ import annotations
-
 import asyncio
 import sys
 from pathlib import Path

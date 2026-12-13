@@ -1,7 +1,5 @@
 """Application initialization plugin for Vertebra background task queues."""
 
-from __future__ import annotations
-
 import contextvars
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
@@ -20,8 +18,8 @@ from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.app import Vertebra
     from vertebra.framework.di import DIRegistry
     from vertebra.framework.queues.base import QueueBackendSettings
 
@@ -54,7 +52,7 @@ class QueuePlugin(InitPlugin):
 
     def __init__(
         self,
-        config: QueueConfig | QueueBackendSettings | None = None,
+        config: "QueueConfig | QueueBackendSettings | None" = None,
         *,
         queue_service: QueueService | None = None,
         tasks: Sequence[TaskDef | Any] = (),
@@ -143,7 +141,7 @@ class QueuePlugin(InitPlugin):
         """Return the active running ``QueueService`` instance bound to this plugin."""
         return self._running_service if self._running_service is not None else self._service
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Attach the queue service to app state, dependencies, DI runtime binding, and lifecycle hooks."""
         if self._auto_register_tasks:
             self._sync_global_registry()
@@ -169,7 +167,7 @@ class QueuePlugin(InitPlugin):
             if name not in existing:
                 self._service.register(registered_task)
 
-    def _bind_app_di(self, app: Vertebra) -> None:
+    def _bind_app_di(self, app: "Vertebra") -> None:
         """Attach the application's frozen DIRegistry and app DIContext onto QueueService if unset.
 
         A service the caller bound to its own registry is left as it is.

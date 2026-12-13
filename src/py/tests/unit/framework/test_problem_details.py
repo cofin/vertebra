@@ -1,7 +1,5 @@
 """Unit tests for RFC 9457 Problem Details support and lazy exception exports."""
 
-from __future__ import annotations
-
 import subprocess
 import sys
 from typing import Any
@@ -29,7 +27,7 @@ from vertebra.framework.problem_details import (
     create_problem_details_response,
 )
 from vertebra.framework.security import PermissionDeniedError
-from vertebra.server._responses import _AsyncErrorStub
+from vertebra.server.responses import _AsyncErrorStub
 from vertebra.utils.serializers import decode_json
 
 

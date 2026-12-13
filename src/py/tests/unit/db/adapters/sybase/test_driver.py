@@ -1,7 +1,5 @@
 """Mode-parametrized unit tests for SyncSybaseDriver, AsyncSybaseDriver, and lazy package exports."""
 
-from __future__ import annotations
-
 import importlib
 import sys
 from collections.abc import Callable, Mapping, Sequence

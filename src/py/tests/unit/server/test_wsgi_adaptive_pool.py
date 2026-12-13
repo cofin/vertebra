@@ -1,7 +1,5 @@
 """Concurrency, inline fastpath, error isolation, and shutdown tests for the adaptive WSGI pool."""
 
-from __future__ import annotations
-
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
@@ -304,9 +302,9 @@ def test_worker_run_calls_shutdown_wsgi_executor_in_finally(
         calls.append("shutdown")
         shutdown_wsgi_executor()
 
-    monkeypatch.setattr(worker_mod, "shutdown_wsgi_executor", record_shutdown)
-    monkeypatch.setattr(worker_mod, "init_transport", lambda *_a, **_kw: None)
-    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_mod.runtime, "shutdown_wsgi_executor", record_shutdown)
+    monkeypatch.setattr(worker_mod.runtime, "init_transport", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker_mod.runtime, "get_request_notify_fd", lambda: -1)
 
     worker = Worker({}, max_batches=0)
     worker.run()
@@ -316,7 +314,7 @@ def test_worker_run_calls_shutdown_wsgi_executor_in_finally(
         msg = "simulated startup failure"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(worker_mod, "enter_litestar_server_lifespan", fail_lifespan)
+    monkeypatch.setattr(worker_mod.lifespan, "enter_litestar_server_lifespan", fail_lifespan)
     failing_worker = Worker({}, mounts=[("/bad", object(), "asgi")], max_batches=0)
     with pytest.raises(RuntimeError):
         failing_worker.run()

@@ -1,9 +1,9 @@
 """Type stubs for the vertebra._sqlite native extension module."""
 
 from collections.abc import Awaitable, Mapping, Sequence
-from typing import Any, final
+from typing import Any, Literal, final
 
-from vertebra._vertebra import ArrowCursor
+from vertebra._vertebra import ArrowCursor, RawJsonResponse, RawMsgPackResponse
 
 __version__: str
 FREE_THREADED: bool
@@ -147,8 +147,47 @@ class SyncSQLiteClient:
         self,
         sql: str,
         params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute a statement and return rows as tuples paired with column names."""
+
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+    ) -> list[T]:
+        """Construct schema instances directly from SQLite rows."""
+
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse:
+        """Encode rows as a JSON array of objects."""
+
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawMsgPackResponse:
+        """Encode rows as a MessagePack array of maps."""
+
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse | None:
+        """Return one validated JSON value or None for an empty result."""
 
     def fetch_dicts(
         self,
@@ -331,8 +370,47 @@ class AsyncSQLiteClient:
         self,
         sql: str,
         params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
     ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]:
         """Execute a statement asynchronously and return rows as tuples paired with column names."""
+
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+    ) -> Awaitable[list[T]]:
+        """Construct schema instances directly from SQLite rows."""
+
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse]:
+        """Encode rows as a JSON array of objects."""
+
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawMsgPackResponse]:
+        """Encode rows as a MessagePack array of maps."""
+
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse | None]:
+        """Return one validated JSON value or None for an empty result."""
 
     def fetch_dicts(
         self,

@@ -228,21 +228,6 @@ impl InFlightRequests {
         targets
     }
 
-    /// Sweep for entries targeting a specific dead worker.
-    pub fn sweep_for_worker(&mut self, dead_worker_id: u32) -> usize {
-        let targets = self.take_for_worker(dead_worker_id);
-        let count = targets.len();
-        for reply in targets {
-            let _ = reply.send(PendingResponse {
-                status: 502,
-                headers_mp: bytes::Bytes::new(),
-                body: bytes::Bytes::from_static(b"Bad Gateway"),
-                stream_rx: None,
-            });
-        }
-        count
-    }
-
     /// Number of active in-flight requests.
     pub fn in_flight(&self) -> usize {
         self.capacity - self.free_list.len()
@@ -427,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn sweep_for_worker() {
+    fn take_for_worker_reclaims_only_dead_worker_entries() {
         let mut slab = InFlightRequests::new(64);
 
         // Insert entries for workers 0, 1, 2
@@ -439,9 +424,7 @@ mod tests {
         }
         assert_eq!(slab.in_flight(), 15);
 
-        // Kill worker 1 — sweep its entries
-        let swept = slab.sweep_for_worker(1);
-        assert_eq!(swept, 5);
+        assert_eq!(slab.take_for_worker(1).len(), 5);
         assert_eq!(slab.in_flight(), 10);
     }
 

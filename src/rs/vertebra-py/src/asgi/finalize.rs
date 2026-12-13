@@ -1,8 +1,10 @@
 //! Response finalization, native return conversion, and unhandled exception logging.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use bytes::Bytes;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -11,10 +13,10 @@ use pyo3::types::{
     PyTuple, PyType,
 };
 
-use vertebra_core::transport::encode_headers_compact;
+use vertebra_core::transport::{encode_headers_compact, push_compact_pair};
 
-use crate::response::Response;
-use crate::transport::{ResponseSubmitter, with_buffer_slice};
+use crate::response::{RawJsonResponse, RawMsgPackResponse, RawResponse, Response};
+use crate::transport::ResponseSubmitter;
 
 use super::protocol::AsgiProtocol;
 
@@ -35,6 +37,7 @@ pub(crate) enum PreparedRawBody {
     Empty,
     PyBytes(Py<PyBytes>),
     Owned(Vec<u8>),
+    Shared(Bytes),
 }
 
 impl PreparedRawBody {
@@ -44,6 +47,16 @@ impl PreparedRawBody {
             Self::Empty => b"",
             Self::PyBytes(b) => b.bind(py).as_bytes(),
             Self::Owned(v) => v.as_slice(),
+            Self::Shared(data) => data,
+        }
+    }
+
+    pub(crate) fn into_bytes(self, py: Python<'_>) -> Bytes {
+        match self {
+            Self::Empty => Bytes::new(),
+            Self::PyBytes(b) => crate::transport::extract_pybytes_into_bytes(b.bind(py)),
+            Self::Owned(v) => v.into(),
+            Self::Shared(data) => data,
         }
     }
 }
@@ -51,17 +64,17 @@ impl PreparedRawBody {
 pub(crate) struct FlushedProtocolResponse {
     pub(crate) request_id: u64,
     pub(crate) status: u16,
-    pub(crate) headers_raw: Vec<u8>,
+    pub(crate) headers_raw: Bytes,
     pub(crate) body: PreparedRawBody,
 }
 
-pub(crate) const JSON_CONTENT_TYPE_COMPACT: &[u8] = b"\x0ccontent-type\x10\x00application/json";
+pub(crate) static JSON_CONTENT_TYPE_COMPACT: &[u8] = b"\x0ccontent-type\x10\x00application/json";
 pub(crate) const ERROR_403_BODY: &[u8] = b"forbidden";
 pub(crate) const ERROR_500_HANDLER_BODY: &[u8] = b"internal server error";
 
 static ENCODE_JSON_BYTES_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static DISPATCH_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
-static RESPONSES_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+static STREAMING_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
 static IS_DATACLASS_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static MSGSPEC_STRUCT_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static FORMAT_DEFAULT_NATIVE_ERROR_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -115,6 +128,8 @@ fn try_submit_native_special_checked<'py>(
         || raw.is_instance_of::<PyBool>()
         || raw.is_instance_of::<PyInt>()
         || raw.is_instance_of::<PyFloat>()
+        || raw.is_instance_of::<RawJsonResponse>()
+        || raw.is_instance_of::<RawMsgPackResponse>()
     {
         return Ok(SpecialOutcome::NotSpecial);
     }
@@ -123,6 +138,11 @@ fn try_submit_native_special_checked<'py>(
             .get()
             .finish_unfinished(py)
             .map_err(SpecialSubmitError::AfterSubmit)?;
+        return Ok(SpecialOutcome::SubmittedInline);
+    }
+    if let Ok(sub) = raw.cast::<crate::sse::TopicSubscription>() {
+        crate::sse::submit_topic_subscription(py, request_id, sub, default_status, None)
+            .map_err(SpecialSubmitError::BeforeSubmit)?;
         return Ok(SpecialOutcome::SubmittedInline);
     }
     let struct_type = MSGSPEC_STRUCT_TYPE
@@ -237,15 +257,15 @@ fn try_submit_native_special_checked<'py>(
         .set_item(pyo3::intern!(py, "status_code"), default_status)
         .map_err(SpecialSubmitError::BeforeSubmit)?;
     if !is_direct_async_stream {
-        let responses_mod = RESPONSES_MODULE
+        let streaming_mod = STREAMING_MODULE
             .get_or_try_init(py, || -> PyResult<Py<PyModule>> {
                 Ok(py
-                    .import(pyo3::intern!(py, "vertebra.server._responses"))?
+                    .import(pyo3::intern!(py, "vertebra.server.responses.streaming"))?
                     .unbind())
             })
             .map_err(SpecialSubmitError::BeforeSubmit)?
             .bind(py);
-        let stream_fn = responses_mod
+        let stream_fn = streaming_mod
             .getattr(pyo3::intern!(py, "submit_stream_frame"))
             .map_err(SpecialSubmitError::BeforeSubmit)?;
         let tracked_stream = Py::new(
@@ -306,54 +326,10 @@ pub(super) fn try_submit_native_special<'py>(
     }
 }
 
-pub(super) fn prepare_native_flushed_response(
-    py: Python<'_>,
-    request_id: u64,
-    default_status: u16,
-    raw: &Bound<'_, PyAny>,
-) -> PyResult<FlushedProtocolResponse> {
-    if let Ok(py_b) = raw.cast::<PyBytes>() {
-        return Ok(FlushedProtocolResponse {
-            request_id,
-            status: default_status,
-            headers_raw: Vec::new(),
-            body: PreparedRawBody::PyBytes(py_b.clone().unbind()),
-        });
-    }
-    if let Ok(py_s) = raw.cast::<PyString>() {
-        return Ok(FlushedProtocolResponse {
-            request_id,
-            status: default_status,
-            headers_raw: Vec::new(),
-            body: PreparedRawBody::Owned(py_s.to_str()?.as_bytes().to_vec()),
-        });
-    }
-    if let Ok(resp) = raw.cast::<Response>() {
-        let r = resp.borrow();
-        let resolved_id = if r.request_id == 0 {
-            request_id
-        } else {
-            r.request_id
-        };
-        let headers_raw = encode_headers_compact(&r.headers);
-        return Ok(FlushedProtocolResponse {
-            request_id: resolved_id,
-            status: r.status,
-            headers_raw,
-            body: PreparedRawBody::Owned(r.body.to_vec()),
-        });
-    }
-    if raw.is_instance_of::<pyo3::types::PyByteArray>()
-        || raw.is_instance_of::<pyo3::types::PyMemoryView>()
-    {
-        let owned = with_buffer_slice(py, raw, |s| Ok(s.to_vec()))?;
-        return Ok(FlushedProtocolResponse {
-            request_id,
-            status: default_status,
-            headers_raw: Vec::new(),
-            body: PreparedRawBody::Owned(owned),
-        });
-    }
+fn encode_default_json<'py>(
+    py: Python<'py>,
+    raw: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
     let encode_fn = ENCODE_JSON_BYTES_FN.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
         let json_mod = py.import(pyo3::intern!(py, "vertebra.utils.serializers._json"))?;
         let serializer = json_mod
@@ -364,21 +340,119 @@ pub(super) fn prepare_native_flushed_response(
             .getattr(pyo3::intern!(py, "encode"))?
             .unbind())
     })?;
-    let encoded_any = encode_fn.bind(py).call1((raw,))?;
+    encode_fn.bind(py).call1((raw,))
+}
+
+pub(super) fn prepare_native_flushed_response(
+    py: Python<'_>,
+    request_id: u64,
+    default_status: u16,
+    raw: &Bound<'_, PyAny>,
+    raw_header: Option<&Bound<'_, PyBytes>>,
+    content_type: Option<&Bound<'_, PyAny>>,
+) -> PyResult<FlushedProtocolResponse> {
+    if let Ok(py_b) = raw.cast::<PyBytes>() {
+        let headers_raw =
+            raw_header.map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h.as_bytes()));
+        return Ok(FlushedProtocolResponse {
+            request_id,
+            status: default_status,
+            headers_raw,
+            body: PreparedRawBody::PyBytes(py_b.clone().unbind()),
+        });
+    }
+    if let Ok(py_s) = raw.cast::<PyString>() {
+        let headers_raw =
+            raw_header.map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h.as_bytes()));
+        return Ok(FlushedProtocolResponse {
+            request_id,
+            status: default_status,
+            headers_raw,
+            body: PreparedRawBody::Owned(py_s.to_str()?.as_bytes().to_vec()),
+        });
+    }
+    if let Ok(resp) = raw.cast::<Response>() {
+        let r = resp.borrow();
+        let resolved_id = if r.request_id == 0 {
+            request_id
+        } else {
+            r.request_id
+        };
+        let headers_raw = Bytes::from(encode_headers_compact(&r.headers));
+        return Ok(FlushedProtocolResponse {
+            request_id: resolved_id,
+            status: r.status,
+            headers_raw,
+            body: PreparedRawBody::Shared(r.body.clone()),
+        });
+    }
+    if let Some(response) = RawResponse::extract(raw) {
+        let mut headers_raw = encode_headers_compact(&response.headers);
+        if !response
+            .headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case(b"content-type"))
+        {
+            headers_raw.reserve_exact(3 + b"content-type".len() + response.media_type.len());
+            push_compact_pair(
+                &mut headers_raw,
+                b"content-type",
+                response.media_type.as_bytes(),
+            );
+        }
+        return Ok(FlushedProtocolResponse {
+            request_id,
+            status: if response.status == 200 {
+                default_status
+            } else {
+                response.status
+            },
+            headers_raw: headers_raw.into(),
+            body: PreparedRawBody::Shared(response.payload.clone()),
+        });
+    }
+    if raw.is_instance_of::<PyByteArray>() || raw.is_instance_of::<PyMemoryView>() {
+        let owned = crate::response::extract_byte_buffer(py, raw)?;
+        let headers_raw =
+            raw_header.map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h.as_bytes()));
+        return Ok(FlushedProtocolResponse {
+            request_id,
+            status: default_status,
+            headers_raw,
+            body: PreparedRawBody::Shared(owned),
+        });
+    }
+    let (encoded_any, headers_raw) = if let Some(ct) = content_type {
+        let encode_attr = ct.getattr(pyo3::intern!(py, "encode"))?;
+        let encoded_header_any = ct.getattr(pyo3::intern!(py, "encoded_header"))?;
+        let encoded_header =
+            Bytes::copy_from_slice(encoded_header_any.cast::<PyBytes>()?.as_bytes());
+        let encoded = if encode_attr.is_none() {
+            encode_default_json(py, raw)?
+        } else {
+            encode_attr.call1((raw, py.None()))?
+        };
+        (encoded, encoded_header)
+    } else {
+        (
+            encode_default_json(py, raw)?,
+            Bytes::from_static(JSON_CONTENT_TYPE_COMPACT),
+        )
+    };
     if let Ok(py_b) = encoded_any.cast::<PyBytes>() {
         return Ok(FlushedProtocolResponse {
             request_id,
             status: default_status,
-            headers_raw: JSON_CONTENT_TYPE_COMPACT.to_vec(),
+            headers_raw,
             body: PreparedRawBody::PyBytes(py_b.clone().unbind()),
         });
     }
-    let extracted = with_buffer_slice(py, &encoded_any, |s| Ok(s.to_vec()))?;
+    let extracted = crate::response::extract_byte_buffer(py, &encoded_any)?;
     Ok(FlushedProtocolResponse {
         request_id,
         status: default_status,
-        headers_raw: JSON_CONTENT_TYPE_COMPACT.to_vec(),
-        body: PreparedRawBody::Owned(extracted),
+        headers_raw,
+        body: PreparedRawBody::Shared(extracted),
     })
 }
 
@@ -395,14 +469,14 @@ pub(super) fn prepare_native_error_response(
         FlushedProtocolResponse {
             request_id,
             status: 403,
-            headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+            headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
             body: PreparedRawBody::Owned(ERROR_403_BODY.to_vec()),
         }
     } else {
         FlushedProtocolResponse {
             request_id,
             status: 500,
-            headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+            headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
             body: PreparedRawBody::Owned(ERROR_500_HANDLER_BODY.to_vec()),
         }
     }
@@ -420,7 +494,7 @@ pub(super) fn prepare_native_error_response_logged(
             let helper_fn =
                 FORMAT_DEFAULT_NATIVE_ERROR_FN.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
                     let mod_responses =
-                        py.import(pyo3::intern!(py, "vertebra.server._responses"))?;
+                        py.import(pyo3::intern!(py, "vertebra.server.responses"))?;
                     Ok(mod_responses
                         .getattr(pyo3::intern!(py, "_format_default_native_error"))?
                         .unbind())
@@ -435,12 +509,12 @@ pub(super) fn prepare_native_error_response_logged(
                 } else {
                     r.request_id
                 };
-                let headers_raw = encode_headers_compact(&r.headers);
+                let headers_raw = Bytes::from(encode_headers_compact(&r.headers));
                 return Ok(Some(FlushedProtocolResponse {
                     request_id: resolved_id,
                     status: r.status,
                     headers_raw,
-                    body: PreparedRawBody::Owned(r.body.to_vec()),
+                    body: PreparedRawBody::Shared(r.body.clone()),
                 }));
             }
             Ok(None)
@@ -468,7 +542,9 @@ pub(crate) enum ProtocolFinalizer {
     Native {
         request_id: u64,
         default_status: u16,
-        error_meta: Option<(&'static str, String)>,
+        error_meta: Option<(Cow<'static, str>, String)>,
+        raw_header: Option<Py<PyBytes>>,
+        content_type: Option<Py<PyAny>>,
     },
     StreamDone,
 }
@@ -493,6 +569,8 @@ impl ProtocolFinalizer {
                 request_id,
                 default_status,
                 error_meta,
+                raw_header,
+                content_type,
             } => {
                 let special = match try_submit_native_special_checked(
                     py,
@@ -504,7 +582,7 @@ impl ProtocolFinalizer {
                     Err(SpecialSubmitError::AfterSubmit(err)) => {
                         let (method, path) = error_meta
                             .as_ref()
-                            .map_or((None, None), |(m, p)| (Some(*m), Some(p.as_str())));
+                            .map_or((None, None), |(m, p)| (Some(m.as_ref()), Some(p.as_str())));
                         log_app_exception(
                             py,
                             "Native",
@@ -523,7 +601,7 @@ impl ProtocolFinalizer {
                                 py,
                                 *request_id,
                                 &err,
-                                method,
+                                method.as_ref(),
                                 path.as_str(),
                             );
                             ResponseSubmitter::submit_raw_inner(
@@ -548,6 +626,8 @@ impl ProtocolFinalizer {
                     *request_id,
                     *default_status,
                     ret_val,
+                    raw_header.as_ref().map(|h| h.bind(py)),
+                    content_type.as_ref().map(|c| c.bind(py)),
                 ) {
                     Ok(flushed) => flushed,
                     Err(err) => {
@@ -556,7 +636,7 @@ impl ProtocolFinalizer {
                                 py,
                                 *request_id,
                                 &err,
-                                method,
+                                method.as_ref(),
                                 path.as_str(),
                             )
                         } else {
@@ -564,13 +644,7 @@ impl ProtocolFinalizer {
                         }
                     }
                 };
-                ResponseSubmitter::submit_raw_inner(
-                    py,
-                    flushed.request_id,
-                    flushed.status,
-                    &flushed.headers_raw,
-                    flushed.body.as_slice(py),
-                )?;
+                ResponseSubmitter::submit_flushed(py, flushed)?;
                 Ok(None)
             }
         }
@@ -633,7 +707,7 @@ impl ProtocolFinalizer {
                         py,
                         *request_id,
                         err,
-                        method,
+                        method.as_ref(),
                         path.as_str(),
                     ),
                     None => prepare_native_error_response(py, *request_id, err),
@@ -737,6 +811,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn raw_responses_keep_their_payload_on_native_dispatch() {
+        Python::attach(|py| {
+            let body = Bytes::from(b"opaque".to_vec());
+            let json = RawJsonResponse::from_bytes(body.clone(), 200, vec![]);
+            let pack = RawMsgPackResponse::from_bytes(
+                body.clone(),
+                202,
+                vec![(b"Content-Type".to_vec(), b"custom".to_vec())],
+            );
+            for (raw, status, expected) in [
+                (
+                    Bound::new(py, json).unwrap().into_any(),
+                    201,
+                    JSON_CONTENT_TYPE_COMPACT,
+                ),
+                (
+                    Bound::new(py, pack).unwrap().into_any(),
+                    202,
+                    &b"\x0cContent-Type\x06\x00custom"[..],
+                ),
+            ] {
+                assert!(matches!(
+                    try_submit_native_special(py, 101, 201, &raw).unwrap(),
+                    SpecialOutcome::NotSpecial
+                ));
+                let response =
+                    prepare_native_flushed_response(py, 101, 201, &raw, None, None).unwrap();
+                drop(raw);
+                assert_eq!(response.status, status);
+                assert_eq!(response.headers_raw, expected);
+                assert_eq!(response.body.into_bytes(py).as_ptr(), body.as_ptr());
+            }
+        });
+    }
+
+    #[test]
     fn plain_struct_and_enc_hook_serialization_fastpath() {
         Python::attach(|py| {
             crate::ensure_embedded_vertebra_module(py);
@@ -791,11 +901,18 @@ def make_unserializable():
             let outcome = try_submit_native_special(py, 101, 200, &order).expect("order special");
             assert!(matches!(outcome, SpecialOutcome::NotSpecial));
 
-            let flushed_order =
-                prepare_native_flushed_response(py, 101, 200, &order).expect("order flushed");
+            let flushed_order = prepare_native_flushed_response(py, 101, 200, &order, None, None)
+                .expect("order flushed");
             assert_eq!(flushed_order.request_id, 101);
             assert_eq!(flushed_order.status, 200);
-            assert_eq!(flushed_order.headers_raw, JSON_CONTENT_TYPE_COMPACT);
+            assert_eq!(
+                flushed_order.headers_raw.as_ptr(),
+                JSON_CONTENT_TYPE_COMPACT.as_ptr()
+            );
+            assert_eq!(
+                crate::headers::iter_raw_headers(&flushed_order.headers_raw).collect::<Vec<_>>(),
+                [(b"content-type".as_slice(), b"application/json".as_slice())]
+            );
             assert_eq!(
                 flushed_order.body.as_slice(py),
                 br#"{"order_id":9,"status":"shipped","status_code":200}"#
@@ -806,8 +923,8 @@ def make_unserializable():
                 try_submit_native_special(py, 102, 200, &rich).expect("rich special");
             assert!(matches!(rich_outcome, SpecialOutcome::NotSpecial));
 
-            let flushed_rich =
-                prepare_native_flushed_response(py, 102, 200, &rich).expect("rich flushed");
+            let flushed_rich = prepare_native_flushed_response(py, 102, 200, &rich, None, None)
+                .expect("rich flushed");
             let serializers = py.import("vertebra.utils.serializers").unwrap();
             let expected_rich = serializers
                 .getattr("encode_json_bytes")
@@ -833,7 +950,7 @@ def make_unserializable():
                 .unwrap()
                 .call0()
                 .unwrap();
-            let err = match prepare_native_flushed_response(py, 104, 200, &bad) {
+            let err = match prepare_native_flushed_response(py, 104, 200, &bad, None, None) {
                 Ok(_) => panic!("unserializable must raise TypeError"),
                 Err(err) => err,
             };
@@ -889,7 +1006,8 @@ def raise_base():
                     r#"
 import msgspec
 import vertebra.server._dispatch as _dispatch
-import vertebra.server._responses as _responses
+import vertebra.server.responses.streaming as _responses
+from vertebra._vertebra import STREAM_FLAG_HEADERS_SENT, STREAM_FLAG_STREAMING
 from vertebra.framework.queues.background import BackgroundResponse
 
 class FailingFastpathStruct(msgspec.Struct, frozen=True, gc=False):
@@ -918,6 +1036,10 @@ def make_post_submit_sync_stream():
 
 submitted_unary = []
 submitted_streams = []
+expected_streams = [
+    (303, 200, STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT, [(b"content-type", b"text/plain")], b""),
+    (303, 200, STREAM_FLAG_STREAMING, None, b"chunk-1"),
+]
 _orig_submit = _dispatch.submit_response
 _orig_stream = _responses.submit_stream_frame
 
@@ -948,7 +1070,9 @@ def restore_spies():
                 let fin_pre = ProtocolFinalizer::Native {
                     request_id: 301,
                     default_status: 200,
-                    error_meta: Some(("GET", "/pre-submit".to_owned())),
+                    error_meta: Some((Cow::Borrowed("GET"), "/pre-submit".to_owned())),
+                    raw_header: None,
+                    content_type: None,
                 };
                 assert!(fin_pre.on_return(py, &pre_err).unwrap().is_none());
                 assert_eq!(helper.getattr("submitted_unary").unwrap().len().unwrap(), 0);
@@ -969,7 +1093,9 @@ def restore_spies():
                 let fin_bg = ProtocolFinalizer::Native {
                     request_id: 302,
                     default_status: 200,
-                    error_meta: Some(("POST", "/post-bg".to_owned())),
+                    error_meta: Some((Cow::Borrowed("POST"), "/post-bg".to_owned())),
+                    raw_header: None,
+                    content_type: None,
                 };
                 assert!(fin_bg.on_return(py, &post_bg).unwrap().is_none());
                 assert!(
@@ -1009,34 +1135,345 @@ def restore_spies():
                 let fin_stream = ProtocolFinalizer::Native {
                     request_id: 303,
                     default_status: 200,
-                    error_meta: Some(("GET", "/post-stream".to_owned())),
+                    error_meta: Some((Cow::Borrowed("GET"), "/post-stream".to_owned())),
+                    raw_header: None,
+                    content_type: None,
                 };
                 assert!(fin_stream.on_return(py, &post_stream).unwrap().is_none());
                 assert!(
                     fallback_unary.lock().unwrap().is_empty(),
                     "must not synthesize unary 500 after stream headers were sent"
                 );
-                let py_streams = helper.getattr("submitted_streams").unwrap();
-                assert_eq!(py_streams.len().unwrap(), 2);
-                let first_frame = py_streams.get_item(0).unwrap();
-                assert_eq!(
-                    first_frame.get_item(0).unwrap().extract::<u64>().unwrap(),
-                    303
-                );
-                let second_frame = py_streams.get_item(1).unwrap();
-                assert_eq!(
-                    second_frame
-                        .get_item(4)
-                        .unwrap()
-                        .extract::<Vec<u8>>()
-                        .unwrap(),
-                    b"chunk-1"
-                );
+                let frames = helper.getattr("submitted_streams").unwrap();
+                let expected = helper.getattr("expected_streams").unwrap();
+                assert!(frames.eq(&expected).unwrap(), "unexpected frames: {frames}");
             }));
             helper.getattr("restore_spies").unwrap().call0().unwrap();
             if let Err(payload) = result {
                 std::panic::resume_unwind(payload);
             }
+        });
+    }
+
+    #[test]
+    fn prepare_native_flushed_response_applies_raw_header_and_content_type() {
+        Python::attach(|py| {
+            crate::ensure_embedded_vertebra_module(py);
+            let helper = PyModule::from_code(
+                py,
+                c_str!(
+                    r#"
+import types
+
+TEXT_HEADER = b"\x0ccontent-type\x19\x00text/plain; charset=utf-8"
+JSON_HEADER = b"\x0ccontent-type\x10\x00application/json"
+MSGPACK_HEADER = b"\x0ccontent-type\x15\x00application/x-msgpack"
+
+def _encode_text(val, encoders):
+    assert encoders is None
+    if not val:
+        return b""
+    raise ValueError("unrenderable text payload")
+
+def _encode_msgpack(val, encoders):
+    assert encoders is None
+    return b"MP:" + str(val).encode("utf-8")
+
+CT_TEXT = types.SimpleNamespace(encode=_encode_text, encoded_header=TEXT_HEADER)
+CT_JSON = types.SimpleNamespace(encode=None, encoded_header=JSON_HEADER)
+CT_MSGPACK = types.SimpleNamespace(encode=_encode_msgpack, encoded_header=MSGPACK_HEADER)
+
+def make_bytearray():
+    return bytearray(b"ba-body")
+
+def make_memoryview():
+    return memoryview(b"mv-body")
+"#
+                ),
+                c_str!("test_finalize_content_type.py"),
+                c_str!("test_finalize_content_type"),
+            )
+            .expect("compile content_type helper");
+
+            let text_hdr_obj = helper.getattr("TEXT_HEADER").unwrap();
+            let text_hdr = text_hdr_obj.cast::<PyBytes>().unwrap();
+            let json_hdr = helper
+                .getattr("JSON_HEADER")
+                .unwrap()
+                .cast::<PyBytes>()
+                .unwrap()
+                .as_bytes()
+                .to_vec();
+            let msgpack_hdr = helper
+                .getattr("MSGPACK_HEADER")
+                .unwrap()
+                .cast::<PyBytes>()
+                .unwrap()
+                .as_bytes()
+                .to_vec();
+            let ct_text = helper.getattr("CT_TEXT").unwrap();
+            let ct_json = helper.getattr("CT_JSON").unwrap();
+            let ct_msgpack = helper.getattr("CT_MSGPACK").unwrap();
+
+            let raw_str = PyString::new(py, "hello");
+            let flushed_str = prepare_native_flushed_response(
+                py,
+                401,
+                200,
+                raw_str.as_any(),
+                Some(text_hdr),
+                Some(&ct_text),
+            )
+            .expect("str flushed");
+            assert_eq!(flushed_str.headers_raw, text_hdr.as_bytes());
+            assert_eq!(flushed_str.body.as_slice(py), b"hello");
+
+            let raw_bytes = PyBytes::new(py, b"raw-bytes");
+            let flushed_bytes = prepare_native_flushed_response(
+                py,
+                402,
+                200,
+                raw_bytes.as_any(),
+                Some(text_hdr),
+                Some(&ct_text),
+            )
+            .expect("bytes flushed");
+            assert_eq!(flushed_bytes.headers_raw, text_hdr.as_bytes());
+            assert_eq!(flushed_bytes.body.as_slice(py), b"raw-bytes");
+
+            let raw_ba = helper.getattr("make_bytearray").unwrap().call0().unwrap();
+            let flushed_ba = prepare_native_flushed_response(
+                py,
+                403,
+                200,
+                &raw_ba,
+                Some(text_hdr),
+                Some(&ct_text),
+            )
+            .expect("bytearray flushed");
+            assert_eq!(flushed_ba.headers_raw, text_hdr.as_bytes());
+            assert_eq!(flushed_ba.body.as_slice(py), b"ba-body");
+
+            let raw_mv = helper.getattr("make_memoryview").unwrap().call0().unwrap();
+            let flushed_mv = prepare_native_flushed_response(
+                py,
+                404,
+                200,
+                &raw_mv,
+                Some(text_hdr),
+                Some(&ct_text),
+            )
+            .expect("memoryview flushed");
+            assert_eq!(flushed_mv.headers_raw, text_hdr.as_bytes());
+            assert_eq!(flushed_mv.body.as_slice(py), b"mv-body");
+
+            let resp_headers = PyList::new(
+                py,
+                [PyTuple::new(
+                    py,
+                    [
+                        PyString::new(py, "content-type"),
+                        PyString::new(py, "text/html"),
+                    ],
+                )
+                .unwrap()],
+            )
+            .unwrap();
+            let resp_obj = py
+                .get_type::<Response>()
+                .call1((201u16, PyBytes::new(py, b"custom"), resp_headers))
+                .expect("Response instance");
+            let flushed_resp = prepare_native_flushed_response(
+                py,
+                405,
+                200,
+                &resp_obj,
+                Some(text_hdr),
+                Some(&ct_text),
+            )
+            .expect("Response flushed");
+            assert_eq!(flushed_resp.status, 201);
+            assert_eq!(
+                flushed_resp.headers_raw,
+                encode_headers_compact(&[("content-type", "text/html")])
+            );
+            assert_eq!(flushed_resp.body.as_slice(py), b"custom");
+
+            let py_none = py.None();
+            let none_bound = py_none.bind(py);
+            let flushed_none_text = prepare_native_flushed_response(
+                py,
+                406,
+                200,
+                none_bound,
+                Some(text_hdr),
+                Some(&ct_text),
+            )
+            .expect("None on text route");
+            assert_eq!(flushed_none_text.headers_raw, text_hdr.as_bytes());
+            assert_eq!(flushed_none_text.body.as_slice(py), b"");
+
+            let flushed_none_json = prepare_native_flushed_response(
+                py,
+                407,
+                200,
+                none_bound,
+                Some(text_hdr),
+                Some(&ct_json),
+            )
+            .expect("None on JSON route");
+            assert_eq!(flushed_none_json.headers_raw, json_hdr);
+            assert_eq!(flushed_none_json.body.as_slice(py), b"null");
+
+            let payload = PyDict::new(py);
+            payload.set_item("k", 1).unwrap();
+            let flushed_msgpack = prepare_native_flushed_response(
+                py,
+                408,
+                200,
+                payload.as_any(),
+                Some(text_hdr),
+                Some(&ct_msgpack),
+            )
+            .expect("msgpack route");
+            assert_eq!(flushed_msgpack.headers_raw, msgpack_hdr);
+            assert_eq!(flushed_msgpack.body.as_slice(py), b"MP:{'k': 1}");
+
+            let err = match prepare_native_flushed_response(
+                py,
+                409,
+                200,
+                payload.as_any(),
+                Some(text_hdr),
+                Some(&ct_text),
+            ) {
+                Ok(_) => panic!("truthy non-raw payload on text/plain must raise"),
+                Err(err) => err,
+            };
+            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+        });
+    }
+
+    #[test]
+    fn topic_subscription_is_submitted_directly_before_attribute_probes() {
+        let guard = crate::transport::lock_test_bridge();
+        let bridge = guard.bridge;
+        let captured: Arc<std::sync::Mutex<Vec<vertebra_core::bridge::ResponseStreamFrame>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_buf = Arc::clone(&captured);
+        bridge.set_stream_sink(Arc::new(move |frame| {
+            sink_buf.lock().unwrap().push(frame);
+            vertebra_core::bridge::StreamDelivery::Accepted
+        }));
+
+        Python::attach(|py| {
+            let sub = py
+                .get_type::<crate::sse::TopicSubscription>()
+                .call1(("events",))
+                .expect("TopicSubscription");
+            let outcome =
+                try_submit_native_special(py, 501, 202, &sub).expect("submit TopicSubscription");
+            assert!(matches!(outcome, SpecialOutcome::SubmittedInline));
+            let frames = captured.lock().unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].request_id, 501);
+            assert_eq!(frames[0].status, 202);
+            assert_ne!(frames[0].flags & vertebra_core::ipc::FLAG_SSE_ATTACH, 0);
+        });
+    }
+
+    #[test]
+    fn drive_native_batch_validates_tuple_lengths_and_forwards_raw_header_and_content_type() {
+        let guard = crate::transport::lock_test_bridge();
+        let bridge = guard.bridge;
+        let captured: Arc<std::sync::Mutex<Vec<vertebra_core::bridge::BridgeResponse>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_buf = Arc::clone(&captured);
+        bridge.set_response_sink(Arc::new(move |resp| {
+            sink_buf.lock().unwrap().push(resp);
+        }));
+
+        Python::attach(|py| {
+            crate::ensure_embedded_vertebra_module(py);
+            let helper = PyModule::from_code(
+                py,
+                c_str!(
+                    r#"
+import types
+
+TEXT_HEADER = b"\x0ccontent-type\x19\x00text/plain; charset=utf-8"
+
+def _encode_text(val, encoders):
+    return b"" if not val else str(val).encode("utf-8")
+
+CT_TEXT = types.SimpleNamespace(encode=_encode_text, encoded_header=TEXT_HEADER)
+
+async def ret_str():
+    return "ok"
+
+async def ret_none():
+    return None
+
+def make_too_short():
+    return [(1,)]
+
+def make_too_long():
+    return [(1, None, 200, None, None, None, "extra")]
+
+def make_bad_raw_header():
+    return [(1, None, 200, None, "not-bytes")]
+
+def make_valid_items():
+    return [
+        (601, ret_str()),
+        (602, ret_str(), 201),
+        (603, ret_str(), 200, None),
+        (604, ret_str(), 200, None, None),
+        (605, ret_str(), 200, None, TEXT_HEADER),
+        (606, ret_none(), 200, None, TEXT_HEADER, CT_TEXT),
+    ]
+"#
+                ),
+                c_str!("test_drive_native_tuples.py"),
+                c_str!("test_drive_native_tuples"),
+            )
+            .expect("compile tuple helper");
+
+            for bad_fn in ["make_too_short", "make_too_long", "make_bad_raw_header"] {
+                let items = helper.getattr(bad_fn).unwrap().call0().unwrap();
+                let err = super::super::batch::drive_native_batch(py, &items, None)
+                    .expect_err("invalid tuple must raise TypeError");
+                assert!(
+                    err.is_instance_of::<PyTypeError>(py),
+                    "{bad_fn} must raise TypeError"
+                );
+            }
+
+            let items = helper.getattr("make_valid_items").unwrap().call0().unwrap();
+            let completed =
+                super::super::batch::drive_native_batch(py, &items, None).expect("valid batch");
+            assert_eq!(completed, 6);
+
+            let sent = captured.lock().unwrap();
+            assert_eq!(sent.len(), 6);
+            assert_eq!(sent[0].request_id, 601);
+            assert_eq!(sent[0].status, 200);
+            assert!(sent[0].headers_raw.is_empty());
+            assert_eq!(sent[1].request_id, 602);
+            assert_eq!(sent[1].status, 201);
+            assert_eq!(sent[3].request_id, 604);
+            assert!(sent[3].headers_raw.is_empty());
+            assert_eq!(sent[4].request_id, 605);
+            assert_eq!(
+                sent[4].headers_raw.as_ref(),
+                b"\x0ccontent-type\x19\x00text/plain; charset=utf-8"
+            );
+            assert_eq!(sent[5].request_id, 606);
+            assert_eq!(
+                sent[5].headers_raw.as_ref(),
+                b"\x0ccontent-type\x19\x00text/plain; charset=utf-8"
+            );
+            assert_eq!(sent[5].body.as_ref(), b"");
         });
     }
 }

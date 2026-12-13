@@ -58,7 +58,7 @@ type InterfaceResolver = Callable[[Mapping[str, str]], Sequence[proto.AgentInter
 type TenantAuthorizer = Callable[[AgentContext, str], bool | Awaitable[bool]]
 
 
-class A2ABindingsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class A2ABindingsConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configure native HTTP and gRPC bindings and the shared A2A wire adapter."""
 
     http_json_path: str | None = None
@@ -75,7 +75,7 @@ class A2ABindingsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     authorize_tenant: TenantAuthorizer | None = None
 
 
-class A2ACall(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class A2ACall(msgspec.Struct, frozen=True, kw_only=True):
     """Transport-neutral facts of one A2A request that the model operations authorize against."""
 
     headers: Mapping[str, str]

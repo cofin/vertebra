@@ -1,7 +1,5 @@
 """Application initialization plugin for Vertebra transactional email delivery."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.framework._plugins import InitPlugin
@@ -24,10 +22,10 @@ class EmailPlugin(InitPlugin):
 
     def __init__(
         self,
-        config: EmailConfig | None = None,
+        config: "EmailConfig | None" = None,
         *,
         service: EmailService | None = None,
-        transport: EmailTransport | None = None,
+        transport: "EmailTransport | None" = None,
         state_key: str = "email_service",
         dependency_key: str = "email_service",
     ) -> None:
@@ -45,7 +43,7 @@ class EmailPlugin(InitPlugin):
             self._service = EmailService(self._config, transport=self._transport)
         return self._service
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Attach the email service to app state, dependencies, and shutdown lifecycle."""
         if self._service is None:
             candidate = app_config.state.get(QUEUE_SERVICE_STATE_KEY)

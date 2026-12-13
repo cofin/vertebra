@@ -1,7 +1,5 @@
 """Multi-lane worker runner, admission controller, and OpenTelemetry instrumentation."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import contextvars
@@ -69,7 +67,7 @@ class LaneConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Maximum number of tasks allowed to execute concurrently in this lane."""
     drain_timeout_s: float = 30.0
     """Grace period in seconds to await in-flight tasks during lame-duck shutdown."""
-    lane_kind: TaskLane = "io"
+    lane_kind: "TaskLane" = "io"
     """Workload scheduling class (`"io"`, `"cpu"`, or `"agent"`)."""
 
 
@@ -120,20 +118,20 @@ class WorkerRunner:
 
     def __init__(
         self,
-        lanes: Sequence[LaneConfig],
+        lanes: "Sequence[LaneConfig]",
         *,
-        queue_service: QueueService | None = None,
+        queue_service: "QueueService | None" = None,
         lame_duck: LameDuckController | None = None,
         span_exporter: SpanExporter | None = None,
-        scheduler: CronScheduler | None = None,
-        di_registry: DIRegistry | None = None,
-        app_di_context: DIContext | None = None,
+        scheduler: "CronScheduler | None" = None,
+        di_registry: "DIRegistry | None" = None,
+        app_di_context: "DIContext | None" = None,
         heartbeat_interval_seconds: float = 10.0,
         reap_interval_seconds: float = 60.0,
         purge_interval_seconds: float | None = None,
         terminal_retention_seconds: float | None = None,
         cancel_on_claim_loss: bool = True,
-        on_drain: Callable[[], Awaitable[None] | None] | None = None,
+        on_drain: "Callable[[], Awaitable[None] | None] | None" = None,
     ) -> None:
         self._lanes: dict[str, LaneConfig] = {lane.queue_name: lane for lane in lanes}
         self._lane_counters: dict[str, itertools.count[int]] = {lane.queue_name: itertools.count(1) for lane in lanes}
@@ -181,22 +179,22 @@ class WorkerRunner:
         return self._lame_duck
 
     @property
-    def queue_service(self) -> QueueService | None:
+    def queue_service(self) -> "QueueService | None":
         """Return the bound QueueService if configured."""
         return self._queue_service
 
     @property
-    def scheduler(self) -> CronScheduler | None:
+    def scheduler(self) -> "CronScheduler | None":
         """Return the bound CronScheduler if configured."""
         return self._scheduler
 
     @property
-    def di_registry(self) -> DIRegistry | None:
+    def di_registry(self) -> "DIRegistry | None":
         """Return the bound DIRegistry if configured."""
         return self._di_registry
 
     @property
-    def app_di_context(self) -> DIContext | None:
+    def app_di_context(self) -> "DIContext | None":
         """Return the bound app-scoped DIContext if configured."""
         return self._app_di_context
 
@@ -231,14 +229,14 @@ class WorkerRunner:
         return self._stopping
 
     @property
-    def on_drain(self) -> Callable[[], Awaitable[None] | None] | None:
+    def on_drain(self) -> "Callable[[], Awaitable[None] | None] | None":
         """Return the configured drain callback, if any."""
         return self._on_drain
 
     def submit(
         self,
         queue_name: str,
-        job_factory: Callable[[], Awaitable[Any] | Any],
+        job_factory: "Callable[[], Awaitable[Any] | Any]",
     ) -> asyncio.Task[Any]:
         """Schedule a job onto the specified queue lane bounded by that lane's semaphore."""
         if self._stopping:
@@ -464,7 +462,7 @@ class WorkerRunner:
         return tuple(lanes)
 
     @staticmethod
-    def resolve_job(app: Any, job_name: str) -> Callable[..., Any] | None:
+    def resolve_job(app: Any, job_name: str) -> "Callable[..., Any] | None":
         """Look up a named job callable on a Litestar or Vertebra app."""
         state = getattr(app, "state", None)
         if state is not None:
@@ -479,7 +477,7 @@ class WorkerRunner:
         return None
 
     @staticmethod
-    def resolve_queue_service(target: Any) -> QueueService:
+    def resolve_queue_service(target: Any) -> "QueueService":
         """Resolve a configured QueueService directly, from state, or from app-scoped DI."""
         queue_service_cls: type[QueueService] = ensure_module("vertebra.framework.queues.service").QueueService
         if isinstance(target, queue_service_cls):
@@ -562,7 +560,7 @@ class WorkerRunner:
         return 0
 
     @staticmethod
-    def _auto_bind_app_di(target: Any, service: QueueService) -> None:
+    def _auto_bind_app_di(target: Any, service: "QueueService") -> None:
         """Bind ``target``'s DI registry and app context onto ``service`` when unset."""
         dep_reg = getattr(target, "dependency_registry", None)
         dep_ctx = getattr(target, "dependency_context", None)
@@ -578,8 +576,8 @@ class WorkerRunner:
         target: Any,
         dependency_registry: Any,
         dependency_context: Any,
-        queue_service_cls: type[QueueService],
-    ) -> QueueService | None:
+        queue_service_cls: "type[QueueService]",
+    ) -> "QueueService | None":
         """Resolve an app-scoped synchronous QueueService provider from ``dependency_registry``."""
         get_provider = getattr(dependency_registry, "get_provider", None)
         if not callable(get_provider):
@@ -645,7 +643,7 @@ class WorkerRunner:
             self._metrics[lane_key] = LaneMetrics(queue_name=lane_key)
         return semaphore
 
-    def _target_lanes(self) -> list[TaskLane]:
+    def _target_lanes(self) -> "list[TaskLane]":
         """Return unique TaskLane kinds configured on this runner."""
         target_lanes: list[TaskLane] = []
         for lane in self._lanes.values():
@@ -674,7 +672,7 @@ class WorkerRunner:
             self._lane_counters[lane_key] = counter
         return f"vertebra.worker.lane.{lane_key}.{next(counter)}"
 
-    def _spawn_envelope_task(self, env: TaskEnvelope, *, skip_semaphore: bool = False) -> asyncio.Task[int]:
+    def _spawn_envelope_task(self, env: "TaskEnvelope", *, skip_semaphore: bool = False) -> asyncio.Task[int]:
         """Spawn a tracked asyncio.Task executing env under its resolved lane semaphore."""
         lane_key = self._resolve_lane_key(env.lane)
         semaphore = self._ensure_semaphore(lane_key)
@@ -731,7 +729,7 @@ class WorkerRunner:
 
     async def _process_envelope_guarded(
         self,
-        env: TaskEnvelope,
+        env: "TaskEnvelope",
         *,
         lane_key: str | None = None,
         track_metric: bool = True,
@@ -917,8 +915,8 @@ run_oneshot = WorkerRunner.run_oneshot
 
 
 def _invoke_backend_heartbeat(
-    heartbeat_fn: Callable[..., Any],
-    env: TaskEnvelope,
+    heartbeat_fn: "Callable[..., Any]",
+    env: "TaskEnvelope",
     *,
     worker_id: str,
     lease_seconds: float,

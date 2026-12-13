@@ -10,7 +10,7 @@ import msgspec
 from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.build.codegen._typescript import TypeScriptGenerator
 from vertebra.build.codegen.zod import ZodGenerator
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 
 
 class User(msgspec.Struct):

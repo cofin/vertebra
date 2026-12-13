@@ -1,7 +1,5 @@
 """Shared mixins and execution contexts for SQLAlchemy 2.1 Vertebra dialects."""
 
-from __future__ import annotations
-
 import logging
 import re
 from typing import Any, ClassVar

@@ -50,6 +50,7 @@ pub mod sync_client;
 pub mod tls;
 pub mod transaction;
 pub mod types;
+pub(crate) mod wire_encode;
 
 pub use crate::async_client::{
     AsyncPostgresArrowStream, AsyncPostgresCopyIn, AsyncPostgresCopyOut, AsyncPostgresListener,

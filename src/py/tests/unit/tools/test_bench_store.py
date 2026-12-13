@@ -1,7 +1,5 @@
 """Unit tests for tools.benchmarks.store DuckDB matrix schema and queries."""
 
-from __future__ import annotations
-
 import argparse
 import json
 from typing import TYPE_CHECKING, Any
@@ -88,7 +86,7 @@ def test_schema_and_query_files_define_all_matrix_columns() -> None:
 
 
 @pytest.mark.parametrize("include_topology", [False, True])
-def test_store_migrates_legacy_duckdb_idempotently(tmp_path: Path, include_topology: bool) -> None:
+def test_store_migrates_legacy_duckdb_idempotently(tmp_path: "Path", include_topology: bool) -> None:
     """Verify BenchmarkStore upgrades legacy 14-column and 15-column DuckDB tables idempotently."""
     duckdb = pytest.importorskip("duckdb")
     db_path = tmp_path / f"legacy_{'15' if include_topology else '14'}.duckdb"
@@ -209,7 +207,7 @@ def test_store_migrates_legacy_duckdb_idempotently(tmp_path: Path, include_topol
     ],
 )
 def test_store_round_trip_matrix_insert_filter_and_compare(
-    tmp_path: Path,
+    tmp_path: "Path",
     filter_kwargs: dict[str, Any],
     expected_rps: list[float],
 ) -> None:
@@ -319,7 +317,7 @@ def test_store_round_trip_matrix_insert_filter_and_compare(
         store.close()
 
 
-def test_store_ingest_legacy_jsonl_applies_defaults(tmp_path: Path) -> None:
+def test_store_ingest_legacy_jsonl_applies_defaults(tmp_path: "Path") -> None:
     """Verify ingest_jsonl inserts legacy JSONL payloads with default matrix column values."""
     pytest.importorskip("duckdb")
     jsonl_path = tmp_path / "legacy.jsonl"
@@ -345,7 +343,7 @@ def test_store_ingest_legacy_jsonl_applies_defaults(tmp_path: Path) -> None:
         store.close()
 
 
-def test_baseline_corrupt_criterion_estimates_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_baseline_corrupt_criterion_estimates_raises(tmp_path: "Path", monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify find_criterion_estimates raises on corrupt JSON instead of returning {}."""
     monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
     est_path = tmp_path / "src/rs/target/criterion/spsc/throughput/new/estimates.json"
@@ -356,7 +354,7 @@ def test_baseline_corrupt_criterion_estimates_raises(tmp_path: Path, monkeypatch
         find_criterion_estimates(tmp_path)
 
 
-def test_baseline_corrupt_e2e_duckdb_raises(tmp_path: Path) -> None:
+def test_baseline_corrupt_e2e_duckdb_raises(tmp_path: "Path") -> None:
     """Verify find_latest_e2e_results raises on a corrupt DuckDB file instead of returning {}."""
     duckdb = pytest.importorskip("duckdb")
     db_path = tmp_path / "tools/benchmarks/results/benchmarks.duckdb"
@@ -367,7 +365,7 @@ def test_baseline_corrupt_e2e_duckdb_raises(tmp_path: Path) -> None:
         find_latest_e2e_results(tmp_path)
 
 
-def test_baseline_check_command_corrupt_baseline_json_raises(tmp_path: Path) -> None:
+def test_baseline_check_command_corrupt_baseline_json_raises(tmp_path: "Path") -> None:
     """Verify check_command raises JSONDecodeError when the baseline JSON file is corrupt."""
     baseline_path = tmp_path / "tools/benchmarks/baselines/broken.json"
     baseline_path.parent.mkdir(parents=True)

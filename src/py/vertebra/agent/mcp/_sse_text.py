@@ -1,7 +1,5 @@
 """Buffered ``text/event-stream`` parsing shared by the MCP client, bridge, and stdio relay."""
 
-from __future__ import annotations
-
 __all__ = ("sse_events",)
 
 

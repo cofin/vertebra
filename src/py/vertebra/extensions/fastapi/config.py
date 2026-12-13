@@ -1,7 +1,5 @@
 """Configuration for VertebraPlugin integration in FastAPI."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import msgspec
@@ -9,7 +7,7 @@ import msgspec
 __all__ = ("VertebraConfig",)
 
 
-class VertebraConfig(msgspec.Struct, frozen=True, gc=False):
+class VertebraConfig(msgspec.Struct, frozen=True):
     """Configuration controlling FastAPI Rust accelerations, dependency compilation, and docs portal."""
 
     offload_compression: bool = True

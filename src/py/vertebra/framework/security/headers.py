@@ -1,7 +1,5 @@
 """Opt-in browser response security headers, Content Security Policy, and per-request CSP nonces."""
 
-from __future__ import annotations
-
 import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
@@ -150,7 +148,7 @@ class SecurityHeadersConfig(msgspec.Struct, frozen=True, kw_only=True):
         msgspec.structs.force_setattr(self, "static", FrozenDict(normalized))
 
     @classmethod
-    def hardened(cls, *, csp: ContentSecurityPolicy | None = None) -> SecurityHeadersConfig:
+    def hardened(cls, *, csp: ContentSecurityPolicy | None = None) -> "SecurityHeadersConfig":
         """Construct the recommended opt-in hardened static browser security baseline."""
         return cls(
             static={
@@ -177,7 +175,7 @@ def _get_or_create_csp_nonce(request: Request | None = None) -> str:
 
 def build_security_headers_hook(
     default_config: SecurityHeadersConfig,
-    route_lookup: Callable[[Request], Route | None],
+    route_lookup: "Callable[[Request], Route | None]",
 ) -> Callable[[Response, Request], None]:
     """Build a synchronous ``before_send`` hook applying static headers and CSP in-place."""
     default_static = tuple(default_config.static.items())

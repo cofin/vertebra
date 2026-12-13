@@ -1,7 +1,5 @@
 """Litestar plugin activating Vertebra Rust accelerations and CLI server lifespan hooks."""
 
-from __future__ import annotations
-
 import contextlib
 import os
 from typing import TYPE_CHECKING, Any, cast
@@ -165,7 +163,7 @@ class VertebraPlugin:
             plugin_ref = self
 
             @contextlib.asynccontextmanager
-            async def _vertebra_finalize_lifespan(app: Any) -> AsyncGenerator[None]:
+            async def _vertebra_finalize_lifespan(app: Any) -> "AsyncGenerator[None]":
                 plugin_ref.ensure_finalized(app)
                 yield
 
@@ -189,7 +187,7 @@ class VertebraPlugin:
             add_cmd(build_litestar_run_command(self, enter_litestar_server_lifespan), name="run")
 
     @contextlib.contextmanager
-    def server_lifespan(self, app: Any) -> Generator[None]:
+    def server_lifespan(self, app: Any) -> "Generator[None]":
         """Ensure acceleration state is finalized when entering Litestar's server lifespan."""
         self.ensure_finalized(app)
         yield
@@ -258,7 +256,7 @@ class VertebraPlugin:
 
 
 @contextlib.contextmanager
-def enter_litestar_server_lifespan(app: Any, *, app_path: str | None = None) -> Generator[None]:
+def enter_litestar_server_lifespan(app: Any, *, app_path: str | None = None) -> "Generator[None]":
     """Export LITESTAR_APP and enter all registered CLIPlugin.server_lifespan context managers."""
     saved_env = {key: os.environ.get(key) for key in ("LITESTAR_APP", "VERTEBRA_APP", "VERTEBRA_OFFLOAD_CONFIG")}
     try:
@@ -308,7 +306,7 @@ def enter_litestar_server_lifespan(app: Any, *, app_path: str | None = None) -> 
                 os.environ[key] = prev_val
 
 
-def _load_litestar_get() -> Callable[..., Callable[[Callable[..., Any]], Any]]:
+def _load_litestar_get() -> "Callable[..., Callable[[Callable[..., Any]], Any]]":
     mod = ensure_module("litestar", package="litestar")
     get_fn: Callable[..., Callable[[Callable[..., Any]], Any]] = mod.get
     return get_fn

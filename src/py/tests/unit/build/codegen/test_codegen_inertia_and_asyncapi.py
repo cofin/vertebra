@@ -1,7 +1,5 @@
 """Unit tests for Inertia TypeGen and AsyncAPI 3.0 normalization / channels.ts codegen."""
 
-from __future__ import annotations
-
 import shutil
 import subprocess
 import textwrap
@@ -26,8 +24,8 @@ from vertebra.build.codegen.inertia import (
     render_inertia_dts,
     render_page_props_ts,
 )
-from vertebra.framework._app import Vertebra
 from vertebra.framework._router import Route
+from vertebra.framework.app import Vertebra
 from vertebra.framework.asyncapi import (
     AsyncAPIConfig,
     AsyncAPIPlugin,

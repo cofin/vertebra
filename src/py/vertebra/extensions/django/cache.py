@@ -1,7 +1,5 @@
 """Django CacheBackend supporting full synchronous and *a-prefixed asynchronous cache operations."""
 
-from __future__ import annotations
-
 import math
 import pickle
 from collections.abc import Iterable, Mapping, Sequence

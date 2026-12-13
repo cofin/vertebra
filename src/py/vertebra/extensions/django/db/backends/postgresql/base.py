@@ -1,7 +1,5 @@
 """Django PostgreSQL DatabaseWrapper over vertebra.db.dbapi with Cloud Dialers and LeaseBroker."""
 
-from __future__ import annotations
-
 import re
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, cast
@@ -199,7 +197,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         cfg = PostgreSQLConfig(**cfg_kwargs)
         return {"config": cfg}
 
-    def get_new_connection(self, conn_params: Mapping[str, Any]) -> SyncDBAPIConnection:
+    def get_new_connection(self, conn_params: "Mapping[str, Any]") -> SyncDBAPIConnection:
         """Open a native SyncDBAPIConnection using PostgreSQLConfig."""
         cfg = conn_params["config"]
         conn = SyncDBAPIConnection(cfg)
@@ -286,7 +284,7 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
         columns = [f"{self.quote_name(field.model._meta.db_table)}.{self.quote_name(field.column)}" for field in fields]
         return f"RETURNING {', '.join(columns)}", ()
 
-    def distinct_sql(self, fields: Sequence[str], params: Sequence[Any] | None) -> tuple[list[str], list[Any]]:
+    def distinct_sql(self, fields: "Sequence[str]", params: "Sequence[Any] | None") -> tuple[list[str], list[Any]]:
         """Render ``DISTINCT`` or ``DISTINCT ON (...)`` clauses."""
         if fields:
             flat_params = [param for param_list in (params or ()) for param in param_list]
@@ -304,7 +302,7 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
             return f"{lookup}::text"
         return lookup
 
-    def date_extract_sql(self, lookup_type: str, sql: str, params: Sequence[Any]) -> tuple[str, tuple[Any, ...]]:
+    def date_extract_sql(self, lookup_type: str, sql: str, params: "Sequence[Any]") -> tuple[str, tuple[Any, ...]]:
         """Render ``EXTRACT(...)`` SQL for PostgreSQL date lookups."""
         if lookup_type == "week_day":
             return f"EXTRACT(DOW FROM {sql}) + 1", tuple(params)
@@ -315,7 +313,7 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
         self,
         lookup_type: str,
         sql: str,
-        params: Sequence[Any],
+        params: "Sequence[Any]",
         tzname: str | None,
     ) -> tuple[str, tuple[Any, ...]]:
         """Render timezone-adjusted ``EXTRACT(...)`` SQL for PostgreSQL datetimes."""
@@ -326,7 +324,7 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
         self,
         lookup_type: str,
         sql: str,
-        params: Sequence[Any],
+        params: "Sequence[Any]",
         tzname: str | None = None,
     ) -> tuple[str, tuple[Any, ...]]:
         """Render ``DATE_TRUNC(...)`` SQL for PostgreSQL dates."""
@@ -337,7 +335,7 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
         self,
         lookup_type: str,
         sql: str,
-        params: Sequence[Any],
+        params: "Sequence[Any]",
         tzname: str | None,
     ) -> Any:
         """Render timezone-adjusted ``DATE_TRUNC(...)`` SQL for PostgreSQL datetimes."""
@@ -347,7 +345,7 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
         self,
         lookup_type: str,
         sql: str,
-        params: Sequence[Any],
+        params: "Sequence[Any]",
         tzname: str | None = None,
     ) -> Any:
         """Render ``DATE_TRUNC(...)`` cast to ``time`` for PostgreSQL time values."""
@@ -366,7 +364,7 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
     def sql_flush(
         self,
         style: Any,
-        tables: Sequence[str],
+        tables: "Sequence[str]",
         *,
         reset_sequences: bool = False,
         allow_cascade: bool = False,
@@ -384,7 +382,7 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
             sql_parts.append(style.SQL_KEYWORD("CASCADE"))
         return [f"{' '.join(sql_parts)};"]
 
-    def sequence_reset_by_name_sql(self, style: Any, sequences: Sequence[Mapping[str, Any]]) -> list[str]:
+    def sequence_reset_by_name_sql(self, style: Any, sequences: "Sequence[Mapping[str, Any]]") -> list[str]:
         """Generate ``setval`` statements resetting sequences to each table's current maximum."""
         statements: list[str] = []
         for seq in sequences:
@@ -403,8 +401,8 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
     def subtract_temporals(
         self,
         internal_type: str,
-        lhs: tuple[str, Sequence[Any]],
-        rhs: tuple[str, Sequence[Any]],
+        lhs: "tuple[str, Sequence[Any]]",
+        rhs: "tuple[str, Sequence[Any]]",
     ) -> tuple[str, tuple[Any, ...]]:
         """Render temporal subtraction SQL yielding PostgreSQL intervals."""
         lhs_sql, lhs_params = lhs
@@ -416,7 +414,7 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
     def _convert_field_to_tz(
         self,
         sql: str,
-        params: Sequence[Any],
+        params: "Sequence[Any]",
         tzname: str | None,
     ) -> tuple[str, tuple[Any, ...]]:
         if tzname and self.connection.timezone_name != tzname:
@@ -510,7 +508,7 @@ class _PostgreSQLIntrospection(BaseDatabaseIntrospection):
         )
         return {row[0]: (row[1], row[2]) for row in cursor.fetchall()}
 
-    def get_sequences(self, cursor: Any, table_name: str, table_fields: Iterable[Any] = ()) -> list[Any]:
+    def get_sequences(self, cursor: Any, table_name: str, table_fields: "Iterable[Any]" = ()) -> list[Any]:
         """Return sequence descriptors attached to ``table_name``."""
         _ = table_fields
         cursor.execute(
@@ -567,19 +565,19 @@ class _PostgreSQLSchemaEditor(BaseDatabaseSchemaEditor):
     sql_delete_index_concurrently: str = "DROP INDEX CONCURRENTLY IF EXISTS %(name)s"
 
 
-def _get_varchar_column(data: Mapping[str, Any]) -> str:
+def _get_varchar_column(data: "Mapping[str, Any]") -> str:
     if data.get("max_length") is None:
         return "varchar"
     return f"varchar({data['max_length']})"
 
 
-def _get_decimal_column(data: Mapping[str, Any]) -> str:
+def _get_decimal_column(data: "Mapping[str, Any]") -> str:
     if data.get("max_digits") is None and data.get("decimal_places") is None:
         return "numeric"
     return f"numeric({data['max_digits']}, {data['decimal_places']})"
 
 
-def _merge_dsn_query_params(dsn: str, extra: Mapping[str, str]) -> str:
+def _merge_dsn_query_params(dsn: str, extra: "Mapping[str, str]") -> str:
     """Append missing libpq query parameters onto a PostgreSQL URI without disturbing existing keys."""
     if not extra or "://" not in dsn:
         return dsn

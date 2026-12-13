@@ -1,16 +1,15 @@
 """Shared constants, dialect helpers, TTL policies, and JSON helpers for Cloud Spanner ADK stores."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Literal
 
-from sqlspec.utils.serializers import from_json, to_json
-
 from vertebra.extensions.sqlspec._adk import resolve_json_codecs
+from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
 from vertebra.extensions.sqlspec.adapters.spanner.core import normalize_spanner_dialect
+from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
+    "SPANNER_ADK_DIALECT",
     "SPANNER_ADK_EXTENSION_OPTIONS",
     "config_dialect",
     "encode_json_text",
@@ -18,6 +17,15 @@ __all__ = (
     "resolve_spanner_json_codecs",
     "retention_ttl_days",
     "row_deletion_suffix",
+)
+
+SPANNER_ADK_DIALECT: Final = ADKSQLDialect(
+    "at",
+    include_zero_offset=True,
+    named_params=True,
+    delete_events_explicitly=True,
+    drop_state_tables=False,
+    select_one_suffix=" LIMIT 1",
 )
 
 SPANNER_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(
@@ -52,7 +60,7 @@ def config_dialect(config: Any) -> Literal["googlesql", "spangres"]:
 
 def resolve_spanner_json_codecs(config: Any) -> tuple[Callable[[Any], str], Callable[[str], Any]]:
     """Resolve JSON serializer and deserializer callables for Spanner ADK stores."""
-    return resolve_json_codecs(config, default_serializer=to_json, default_deserializer=from_json)
+    return resolve_json_codecs(config, default_serializer=encode_json, default_deserializer=decode_json)
 
 
 def retention_ttl_days(adk: Mapping[str, Any], key: str) -> int | None:
@@ -79,7 +87,7 @@ def row_deletion_suffix(
     return f", ROW DELETION POLICY (OLDER_THAN({column}, INTERVAL {ttl_days} DAY))"
 
 
-def encode_json_text(value: Any, *, serializer: Callable[[Any], str] = to_json) -> str:
+def encode_json_text(value: Any, *, serializer: Callable[[Any], str] = encode_json) -> str:
     """Serialize a Python value into a JSON text string for Spanner parameter bindings."""
     if value is None:
         return "{}"

@@ -1,7 +1,5 @@
 """Unit tests for PostgreSQL config, cloud auth, CockroachDB, AlloyDB, and TLS profiles."""
 
-from __future__ import annotations
-
 import socket
 import struct
 import threading

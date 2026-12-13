@@ -1,7 +1,5 @@
 """Rust-accelerated text case conversion, slugification, SQL identifier quoting/splitting/validation, and UTF-8 truncation."""
 
-from __future__ import annotations
-
 from vertebra._vertebra import (
     camelize as _native_camelize,
 )

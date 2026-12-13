@@ -1,7 +1,5 @@
 """Unit tests for Vertebra TelemetryPlugin spans, traceparent propagation, eviction, OTel, and route naming."""
 
-from __future__ import annotations
-
 import logging
 import subprocess
 import sys
@@ -15,14 +13,15 @@ import pytest
 import vertebra.telemetry.plugin as telemetry_plugin_module
 from vertebra._vertebra import Request as NativeRequest
 from vertebra._vertebra import Response as NativeResponse
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework import HTTPException, Vertebra
-from vertebra.framework._app import _make_handler_id
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import Dependency, TypeDependency
 from vertebra.server._dispatch import BatchDispatchPlan, dispatch_batch, partition_batch
 from vertebra.server._exception_policy import apply_before_send_sync
 from vertebra.server._handler_spec import compile_handler_spec
-from vertebra.server._responses import _await_async_item, _materialize_response, _run_before_send_sync
 from vertebra.server.platform import LameDuckController, ZPagesConfig, ZPagesPlugin, ZPagesRegistry
+from vertebra.server.responses import _await_async_item, _materialize_response, _run_before_send_sync
 from vertebra.server.worker import Worker
 from vertebra.telemetry import (
     GenAiRecorder,
@@ -206,12 +205,9 @@ def _run_hooks(app: Vertebra, request: NativeRequest, response: NativeResponse) 
 def _serve(app: Vertebra, request: NativeRequest) -> NativeResponse:
     """Dispatch ``request`` through guards, its handler, the exception policy, and the before_send hooks."""
     spec = compile_handler_spec(app._handlers[request.handler_id])
-    captured: list[NativeResponse] = []
-    dispatch_batch(
-        BatchDispatchPlan(sync_native=[(0, request, spec)]),
-        [],
-        submit=captured.append,
-    )
+    with NativeSink() as sink:
+        dispatch_batch(BatchDispatchPlan(sync_native=[(0, request, spec)]), [])
+        captured = sink.responses
     return captured[0]
 
 
@@ -1116,11 +1112,9 @@ async def test_telemetry_plugin_streaming_direct_submit_closes_span_and_active_r
     stream_frames: list[Any] = []
 
     req_sync = _route_request("GET", "/stream-sync", request_id=401)
-    dispatch_batch(
-        partition_batch([req_sync], compiled, []),
-        [],
-        submit=submitted.append,
-    )
+    with NativeSink() as sink:
+        dispatch_batch(partition_batch([req_sync], compiled, []), [])
+        assert sink.raw_responses == [(401, 201, [("content-type", "text/plain")], b"sync-tuple")]
     assert evictions == []
     assert len(plugin._open_spans) == 0
     assert _collect_otel_metrics(metric_reader)["http.server.active_requests"][0].value == 0

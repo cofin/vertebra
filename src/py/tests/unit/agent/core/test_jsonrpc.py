@@ -1,11 +1,14 @@
 """Unit tests for agent core JSON-RPC parsing, classification, and routing."""
 
+import gc
 import inspect
+import weakref
 from typing import Any
 
 import msgspec
 import pytest
 
+import vertebra.agent.core.jsonrpc as jsonrpc_mod
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -21,8 +24,10 @@ from vertebra.agent.core.jsonrpc import (
     METHOD_NOT_FOUND,
     PARSE_ERROR,
     CallableShape,
+    JSONRPCError,
     JSONRPCException,
     JSONRPCRequest,
+    JSONRPCResponse,
     JSONRPCRouter,
     callable_shape,
     parse_request,
@@ -361,3 +366,187 @@ def test_truncate_method_name_caps_at_128_chars() -> None:
     long_method = "x" * 200
     assert len(truncate_method_name(long_method)) == 128
     assert truncate_method_name("ping") == "ping"
+
+
+@pytest.mark.anyio
+async def test_dispatch_payload_skips_decoding_params_for_unregistered_method(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unregistered methods return METHOD_NOT_FOUND or None without decoding deferred msgspec.Raw params."""
+    router = JSONRPCRouter()
+    router.register("echo", lambda message: message)
+
+    decode_calls: list[tuple[type[Any], Any]] = []
+    real_decode_json = decode_json
+
+    def spy_decode_json(data: Any, *, decode_bytes: bool = True, type: Any = Any) -> Any:
+        decode_calls.append((data.__class__, type))
+        return real_decode_json(data, decode_bytes=decode_bytes, type=type)
+
+    monkeypatch.setattr(jsonrpc_mod, "decode_json", spy_decode_json)
+
+    unknown_req = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "unknown/method",
+            "params": {"blob": "x" * 16384, "nested": [1, 2, 3]},
+        }
+    )
+    res_bytes = await router.dispatch_payload(unknown_req)
+    assert res_bytes is not None
+    assert real_decode_json(res_bytes) == {
+        "jsonrpc": "2.0",
+        "id": 42,
+        "error": {"code": METHOD_NOT_FOUND, "message": "Method not found: unknown/method"},
+    }
+    assert len(decode_calls) == 1
+    assert decode_calls[0][0] is bytes
+
+    decode_calls.clear()
+    unknown_notif = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "method": "unknown/notification",
+            "params": {"blob": "y" * 8192},
+        }
+    )
+    assert await router.dispatch_payload(unknown_notif) is None
+    assert len(decode_calls) == 1
+    assert decode_calls[0][0] is bytes
+
+    decode_calls.clear()
+    known_req = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": 43,
+            "method": "echo",
+            "params": {"message": "hello"},
+        }
+    )
+    ok_bytes = await router.dispatch_payload(known_req)
+    assert ok_bytes is not None
+    assert real_decode_json(ok_bytes) == {"jsonrpc": "2.0", "id": 43, "result": "hello"}
+    assert len(decode_calls) == 2
+    assert decode_calls[1][0] is msgspec.Raw
+
+
+@pytest.mark.anyio
+async def test_dispatch_payload_mixed_batch_responses() -> None:
+    """Batch payloads mixing valid, notification, non-object, invalid params, and unknown method return exact responses."""
+    router = JSONRPCRouter()
+    router.register("ping", lambda: "pong")
+    router.register("echo", lambda message: message)
+
+    payload = encode_json_bytes(
+        [
+            {"jsonrpc": "2.0", "method": "echo", "params": {"message": "ok"}, "id": 1},
+            {"jsonrpc": "2.0", "method": "ping"},
+            42,
+            {"jsonrpc": "2.0", "method": "echo", "params": [1, 2], "id": 2},
+            {"jsonrpc": "2.0", "method": "missing", "params": {"large": "z" * 4096}, "id": 3},
+            {"jsonrpc": "2.0", "method": "ping", "params": None, "id": None},
+        ]
+    )
+    res_bytes = await router.dispatch_payload(payload)
+    assert res_bytes is not None
+    responses = decode_json(res_bytes)
+    assert responses == [
+        {"jsonrpc": "2.0", "id": 1, "result": "ok"},
+        {"jsonrpc": "2.0", "id": None, "error": {"code": INVALID_REQUEST, "message": "Invalid request envelope"}},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": {"code": INVALID_PARAMS, "message": "Invalid params: expected JSON object"},
+        },
+        {"jsonrpc": "2.0", "id": 3, "error": {"code": METHOD_NOT_FOUND, "message": "Method not found: missing"}},
+        {"jsonrpc": "2.0", "id": None, "result": "pong"},
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("raw_payload", "expected_code", "expected_id"),
+    [
+        pytest.param(b"", PARSE_ERROR, None, id="empty"),
+        pytest.param(b"   \n\t ", PARSE_ERROR, None, id="whitespace-only"),
+        pytest.param(b'{"jsonrpc":"2.0"', PARSE_ERROR, None, id="truncated-object"),
+        pytest.param(b'[{"jsonrpc":"2.0"', PARSE_ERROR, None, id="truncated-array"),
+        pytest.param(b"not-json", PARSE_ERROR, None, id="malformed-scalar"),
+        pytest.param(b'"hello"', INVALID_REQUEST, None, id="string-root"),
+        pytest.param(b"42", INVALID_REQUEST, None, id="number-root"),
+        pytest.param(b"true", INVALID_REQUEST, None, id="bool-root"),
+        pytest.param(b"null", INVALID_REQUEST, None, id="null-root"),
+        pytest.param(b'{"jsonrpc":"1.0","method":"ping","id":7}', INVALID_REQUEST, 7, id="bad-version"),
+        pytest.param(b'{"jsonrpc":"2.0","method":"ping","id":true}', INVALID_REQUEST, None, id="bool-id"),
+        pytest.param(b'{"jsonrpc":"2.0","method":"","id":8}', INVALID_REQUEST, 8, id="empty-method"),
+    ],
+)
+async def test_dispatch_payload_envelope_errors(
+    raw_payload: bytes,
+    expected_code: int,
+    expected_id: str | int | None,
+) -> None:
+    """Malformed JSON and invalid envelope roots map to exact PARSE_ERROR or INVALID_REQUEST responses."""
+    router = JSONRPCRouter()
+    router.register("ping", lambda: "pong")
+    res_bytes = await router.dispatch_payload(raw_payload)
+    assert res_bytes is not None
+    decoded = decode_json(res_bytes)
+    assert decoded["id"] == expected_id
+    assert decoded["error"]["code"] == expected_code
+
+
+@pytest.mark.anyio
+async def test_jsonrpc_raw_result_and_raw_params_support() -> None:
+    """JSONRPCResponse encodes msgspec.Raw verbatim and direct callers may pass msgspec.Raw params."""
+    raw_result = msgspec.Raw(b'{"pre":1}')
+    response_struct = JSONRPCResponse(id=1, result=raw_result)
+    encoded_struct = encode_json_bytes(response_struct)
+    assert b'"result":{"pre":1}' in encoded_struct
+    assert encode_json_bytes(response_struct.to_dict()) == b'{"jsonrpc":"2.0","id":1,"result":{"pre":1}}'
+
+    router = JSONRPCRouter()
+    router.register("prebuilt", lambda: msgspec.Raw(b'{"pre":1}'))
+    router.register("echo", lambda message: message)
+
+    dispatched = await router.dispatch_payload(b'{"jsonrpc":"2.0","id":9,"method":"prebuilt"}')
+    assert dispatched == b'{"jsonrpc":"2.0","id":9,"result":{"pre":1}}'
+
+    req_raw = parse_request(
+        {"jsonrpc": "2.0", "id": 10, "method": "echo", "params": msgspec.Raw(b'{"message":"from-raw"}')}
+    )
+    assert await router.dispatch(req_raw) == {"jsonrpc": "2.0", "id": 10, "result": "from-raw"}
+
+    with pytest.raises(JSONRPCException) as exc_info:
+        parse_request({"jsonrpc": "2.0", "id": 11, "method": "echo", "params": msgspec.Raw(b"[1, 2]")})
+    assert exc_info.value.error.code == INVALID_PARAMS
+
+
+class _CycleHolder:
+    """Weakrefable container used to verify cyclic garbage collection."""
+
+    def __init__(self) -> None:
+        self.target: Any = None
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        pytest.param(lambda holder: JSONRPCRequest(method="ping", id=1, params=holder), id="request"),
+        pytest.param(lambda holder: JSONRPCResponse(id=1, result=holder), id="response"),
+        pytest.param(lambda holder: JSONRPCError(code=INTERNAL_ERROR, message="err", data=holder), id="error"),
+    ],
+)
+def test_jsonrpc_structs_collect_reference_cycles(factory: Any) -> None:
+    """JSONRPCRequest, JSONRPCResponse, and JSONRPCError are GC-tracked and collect cyclic references."""
+    holder = _CycleHolder()
+    holder_ref = weakref.ref(holder)
+    struct_obj = factory(holder)
+    assert gc.is_tracked(struct_obj) is True
+    holder.target = struct_obj
+    del struct_obj
+    del holder
+    gc.collect()
+    assert holder_ref() is None
+    assert gc.is_tracked(CallableShape()) is False

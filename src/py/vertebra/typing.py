@@ -5,8 +5,6 @@ conditional exports for optional dependencies. Always import from ``vertebra.typ
 instead of ``vertebra._typing``.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra import _typing

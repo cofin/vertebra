@@ -1,7 +1,5 @@
 """Synchronous and asynchronous query pipelining for Oracle 26ai."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
@@ -74,7 +72,7 @@ class SyncOraclePipeline(_OraclePipelineBase["SyncOracleDriver"]):
 
     __slots__ = ()
 
-    _driver: SyncOracleDriver
+    _driver: "SyncOracleDriver"
 
     def __enter__(self) -> Self:
         """Pin a session and open a transaction or nested `SAVEPOINT _vtb_pipe_<n>`."""
@@ -183,7 +181,7 @@ class AsyncOraclePipeline(_OraclePipelineBase["AsyncOracleDriver"]):
 
     __slots__ = ()
 
-    _driver: AsyncOracleDriver
+    _driver: "AsyncOracleDriver"
 
     async def __aenter__(self) -> Self:
         """Pin a session and open an async transaction or nested `SAVEPOINT _vtb_pipe_<n>`."""

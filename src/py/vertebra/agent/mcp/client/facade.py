@@ -1,0 +1,290 @@
+"""MCP client and transport selection."""
+
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from typing import Any, Self, cast
+
+from vertebra.agent.core._validation import require_positive_finite, require_positive_int
+from vertebra.agent.mcp.client.http import MCPStreamableHttpClient
+from vertebra.agent.mcp.client.models import (
+    CallToolResult,
+    MCPClientError,
+    MCPMode,
+    MCPTransport,
+    RootsSpec,
+    _InputHandler,
+    _Observer,
+    validate_mcp_server_url,
+)
+from vertebra.utils.http_client import AsyncHttpClient
+from vertebra.utils.module_loader import import_module
+
+__all__ = ("MCPClient",)
+
+
+class MCPClient:
+    """Unified multi-transport Model Context Protocol client facade.
+
+    Automatically resolves the appropriate ``MCPTransport`` from ``target``:
+
+    - ``MCPServer``, ``MCPCore``, or ``MCPHttpHandler`` -> ``InMemoryMCPTransport``
+    - ``StdioServerConfig`` or explicit command sequence -> ``StdioMCPTransport``
+    - ``http://`` or ``https://`` URL string -> ``MCPStreamableHttpClient``
+    - ``{"mcpServers": {...}}`` config mapping -> ``MultiServerMCPTransport``
+    - Any explicit ``MCPTransport`` instance directly
+    """
+
+    __slots__ = ("_transport",)
+
+    def __init__(
+        self,
+        target: Any,
+        *,
+        sampling_handler: _InputHandler | None = None,
+        elicitation_handler: _InputHandler | None = None,
+        roots: RootsSpec | None = None,
+        log_handler: _Observer | None = None,
+        progress_handler: _Observer | None = None,
+        headers: Mapping[str, str] | None = None,
+        token_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
+        allowed_hosts: Sequence[str] | None = None,
+        allow_private_addresses: bool = False,
+        max_message_bytes: int = 4_194_304,
+        timeout_s: float = 30.0,
+        allow_stdio: bool = False,
+        mode: MCPMode | None = None,
+        http_client: AsyncHttpClient | None = None,
+        http_transport: Callable[..., Any] | Mapping[str, Callable[..., Any]] | None = None,
+        on_notification: _Observer | None = None,
+    ) -> None:
+        validated_timeout = require_positive_finite(timeout_s, "timeout_s")
+        validated_max_bytes = require_positive_int(max_message_bytes, "max_message_bytes")
+        self._transport: MCPTransport = self._resolve_transport(
+            target,
+            sampling_handler=sampling_handler,
+            elicitation_handler=elicitation_handler,
+            roots=roots,
+            log_handler=log_handler,
+            progress_handler=progress_handler,
+            headers=headers,
+            token_provider=token_provider,
+            allowed_hosts=allowed_hosts,
+            allow_private_addresses=allow_private_addresses,
+            max_message_bytes=validated_max_bytes,
+            timeout_s=validated_timeout,
+            allow_stdio=allow_stdio,
+            mode=mode,
+            http_client=http_client,
+            http_transport=http_transport,
+            on_notification=on_notification,
+        )
+
+    @property
+    def transport(self) -> MCPTransport:
+        """Return the underlying resolved ``MCPTransport`` instance."""
+        return self._transport
+
+    async def __aenter__(self) -> Self:
+        await self._transport.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self._transport.__aexit__(*exc_info)
+
+    async def initialize(self) -> dict[str, Any]:
+        """Initialize or discover the connected MCP server."""
+        return await self._transport.initialize()
+
+    async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+        """List available tools from the connected MCP server."""
+        return await self._transport.list_tools(cursor=cursor)
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        _meta: dict[str, Any] | None = None,
+    ) -> CallToolResult:
+        """Invoke a named tool and return a typed ``CallToolResult``."""
+        raw = await self._transport.call_tool(name, arguments, _meta)
+        if isinstance(raw, CallToolResult):
+            return raw
+        return CallToolResult.from_raw(raw)
+
+    async def list_resources(self, cursor: str | None = None) -> dict[str, Any]:
+        """List available static resources."""
+        return await self._transport.list_resources(cursor=cursor)
+
+    async def read_resource(self, uri: str) -> dict[str, Any]:
+        """Read a resource by URI."""
+        return await self._transport.read_resource(uri)
+
+    async def list_resource_templates(self, cursor: str | None = None) -> dict[str, Any]:
+        """List available resource URI templates."""
+        return await self._transport.list_resource_templates(cursor=cursor)
+
+    async def subscribe_resource(self, uri: str) -> dict[str, Any]:
+        """Subscribe to updates for ``uri``."""
+        return await self._transport.subscribe_resource(uri)
+
+    async def unsubscribe_resource(self, uri: str) -> dict[str, Any]:
+        """Unsubscribe from updates for ``uri``."""
+        return await self._transport.unsubscribe_resource(uri)
+
+    async def list_prompts(self, cursor: str | None = None) -> dict[str, Any]:
+        """List available prompt templates."""
+        return await self._transport.list_prompts(cursor=cursor)
+
+    async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Retrieve and render a named prompt template."""
+        return await self._transport.get_prompt(name, arguments)
+
+    async def complete(self, ref: Mapping[str, Any], argument: Mapping[str, Any]) -> dict[str, Any]:
+        """Request argument completion suggestions."""
+        return await self._transport.complete(ref, argument)
+
+    async def ping(self) -> dict[str, Any]:
+        """Probe liveness of the connected MCP server."""
+        return await self._transport.ping()
+
+    async def set_logging_level(self, level: str) -> dict[str, Any]:
+        """Set the minimum MCP log severity emitted by the connected server."""
+        setter: Callable[[str], Awaitable[dict[str, Any]]] | None = getattr(self._transport, "set_logging_level", None)
+        if not callable(setter):
+            msg = f"Transport {type(self._transport).__name__} does not support set_logging_level"
+            raise MCPClientError(msg)
+        return await setter(level)
+
+    async def subscriptions_listen(
+        self,
+        notifications: Mapping[str, Any] | None = None,
+        *,
+        resource_subscriptions: Sequence[str] | None = None,
+        tools_list_changed: bool | None = None,
+        resources_list_changed: bool | None = None,
+        prompts_list_changed: bool | None = None,
+        task_ids: Sequence[str] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream server notifications matching the requested subscription filter."""
+        async for frame in self._transport.subscriptions_listen(
+            notifications,
+            resource_subscriptions=resource_subscriptions,
+            tools_list_changed=tools_list_changed,
+            resources_list_changed=resources_list_changed,
+            prompts_list_changed=prompts_list_changed,
+            task_ids=task_ids,
+        ):
+            yield frame
+
+    async def aclose(self) -> None:
+        """Close the underlying transport and release all resources."""
+        await self._transport.aclose()
+
+    @staticmethod
+    def _resolve_transport(
+        target: Any,
+        *,
+        sampling_handler: _InputHandler | None,
+        elicitation_handler: _InputHandler | None,
+        roots: RootsSpec | None,
+        log_handler: _Observer | None,
+        progress_handler: _Observer | None,
+        headers: Mapping[str, str] | None,
+        token_provider: Callable[[], str | None | Awaitable[str | None]] | None,
+        allowed_hosts: Sequence[str] | None,
+        allow_private_addresses: bool,
+        max_message_bytes: int,
+        timeout_s: float,
+        allow_stdio: bool,
+        mode: MCPMode | None,
+        http_client: AsyncHttpClient | None,
+        http_transport: Callable[..., Any] | Mapping[str, Callable[..., Any]] | None,
+        on_notification: _Observer | None,
+    ) -> MCPTransport:
+        if isinstance(target, MCPTransport):
+            return target
+        if isinstance(target, str):
+            validate_mcp_server_url(
+                target,
+                allowed_hosts=allowed_hosts,
+                allow_private_addresses=allow_private_addresses,
+            )
+            single_http_transport = http_transport if callable(http_transport) else None
+            if http_transport is not None and single_http_transport is None:
+                msg = "http_transport must be callable when connecting to a single HTTP URL"
+                raise TypeError(msg)
+            return MCPStreamableHttpClient(
+                target,
+                mode=mode or "auto",
+                timeout_s=timeout_s,
+                transport=single_http_transport,
+                client=http_client,
+                headers=headers,
+                token_provider=token_provider,
+                sampling_handler=sampling_handler,
+                elicitation_handler=elicitation_handler,
+                roots=roots,
+                log_handler=log_handler,
+                progress_handler=progress_handler,
+                on_notification=on_notification,
+                allowed_hosts=allowed_hosts,
+                allow_private_addresses=allow_private_addresses,
+            )
+        if isinstance(target, Mapping):
+            if "mcpServers" not in target:
+                msg = "MCPClient mapping target must contain an 'mcpServers' configuration mapping"
+                raise ValueError(msg)
+            multi_mod = import_module("vertebra.agent.mcp.transports.multi")
+            return cast(
+                "MCPTransport",
+                multi_mod.MultiServerMCPTransport(
+                    target,
+                    allow_stdio=allow_stdio,
+                    sampling_handler=sampling_handler,
+                    elicitation_handler=elicitation_handler,
+                    roots=roots,
+                    log_handler=log_handler,
+                    progress_handler=progress_handler,
+                    on_notification=on_notification,
+                    headers=headers,
+                    token_provider=token_provider,
+                    allowed_hosts=allowed_hosts,
+                    allow_private_addresses=allow_private_addresses,
+                    max_message_bytes=max_message_bytes,
+                    timeout_s=timeout_s,
+                    http_client=http_client,
+                    http_transport=http_transport,
+                ),
+            )
+        stdio_mod = import_module("vertebra.agent.mcp.transports.stdio")
+        if isinstance(target, (stdio_mod.StdioServerConfig, list, tuple)):
+            return cast(
+                "MCPTransport",
+                stdio_mod.StdioMCPTransport(
+                    target,
+                    timeout_s=timeout_s,
+                    max_message_bytes=max_message_bytes,
+                    sampling_handler=sampling_handler,
+                    elicitation_handler=elicitation_handler,
+                    roots=roots,
+                    log_handler=log_handler,
+                    progress_handler=progress_handler,
+                    on_notification=on_notification,
+                ),
+            )
+        memory_mod = import_module("vertebra.agent.mcp.transports.memory")
+        if memory_mod.is_in_memory_target(target):
+            return cast(
+                "MCPTransport",
+                memory_mod.InMemoryMCPTransport(
+                    target,
+                    sampling_handler=sampling_handler,
+                    elicitation_handler=elicitation_handler,
+                    roots=roots,
+                    log_handler=log_handler,
+                    progress_handler=progress_handler,
+                    on_notification=on_notification,
+                    timeout_s=timeout_s,
+                ),
+            )
+        msg = f"Unsupported MCPClient target type: {type(target).__name__}"
+        raise TypeError(msg)

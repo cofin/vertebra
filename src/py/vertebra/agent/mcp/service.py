@@ -6,8 +6,6 @@ server/discover, tools/*, resources/*, prompts/*, skills/*, tasks/*, logging,
 and completions with OpenTelemetry observability.
 """
 
-from __future__ import annotations
-
 import asyncio
 import itertools
 import threading
@@ -147,9 +145,9 @@ class MCPCore(
         skill_catalog: SkillCatalog | MCPSkillsConfig | None = None,
         confirmation_gate: ConfirmationGate | None = None,
         session_store: MCPSessionStore | CacheMCPSessionStore | None = None,
-        di_registry: DIRegistry | None = None,
-        app_di_context: DIContext | None = None,
-        middleware: Sequence[MCPMiddleware] = (),
+        di_registry: "DIRegistry | None" = None,
+        app_di_context: "DIContext | None" = None,
+        middleware: "Sequence[MCPMiddleware]" = (),
     ) -> None:
         self.config = config if config is not None else MCPConfig()
         self.confirmation_gate = confirmation_gate if confirmation_gate is not None else ConfirmationGate()
@@ -288,7 +286,7 @@ class MCPCore(
             self._owned_stream_broker = None
 
     @property
-    def middleware(self) -> tuple[MCPMiddleware, ...]:
+    def middleware(self) -> "tuple[MCPMiddleware, ...]":
         """Return registered bidirectional MCP middleware in execution order."""
         return self._middleware
 
@@ -297,7 +295,7 @@ class MCPCore(
         """Return the active lifespan state bound to this core, or ``None``."""
         return self._lifespan_state
 
-    def add_middleware(self, middleware: MCPMiddleware) -> None:
+    def add_middleware(self, middleware: "MCPMiddleware") -> None:
         """Append a bidirectional ``MCPMiddleware`` to the request dispatch pipeline."""
         self._middleware = (*self._middleware, middleware)
         self._pages.clear()
@@ -308,8 +306,8 @@ class MCPCore(
 
     def bind_di(
         self,
-        registry: DIRegistry,
-        app_context: DIContext | None = None,
+        registry: "DIRegistry",
+        app_context: "DIContext | None" = None,
     ) -> None:
         """Bind a native Vertebra ``DIRegistry`` and optional app-scoped ``DIContext`` for tool DI."""
         self._di_registry = registry

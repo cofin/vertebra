@@ -6,8 +6,6 @@ The server runs in a subprocess so its work does not count against the measured 
 after each. ``provider`` consumes the adapter's batches directly; ``turn`` runs ``AgentRuntime.stream_turn``.
 """
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import struct

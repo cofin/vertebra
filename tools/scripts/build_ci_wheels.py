@@ -1,7 +1,5 @@
 """Build, stage, and verify Vertebra wheels and sdists for build-once CI workflows."""
 
-from __future__ import annotations
-
 import argparse
 import os
 import shutil
@@ -91,7 +89,7 @@ def build_ci_distributions(
     repo_root: Path,
     *,
     wheel_dir: Path,
-    packages: Sequence[str] = ALL_PACKAGES,
+    packages: "Sequence[str]" = ALL_PACKAGES,
     profile: str = "dev",
     strip: bool = True,
     skip_auditwheel: bool = True,
@@ -162,7 +160,7 @@ def build_ci_distributions(
 
 
 def stage_wheel_binaries(
-    wheel_paths: Sequence[Path],
+    wheel_paths: "Sequence[Path]",
     package_dir: Path,
 ) -> list[Path]:
     """Extract compiled native extensions and bundled server binary into ``src/py/vertebra``."""
@@ -194,7 +192,7 @@ def install_prebuilt_wheels(
     repo_root: Path,
     *,
     wheel_dir: Path,
-    packages: Sequence[str] = ALL_PACKAGES,
+    packages: "Sequence[str]" = ALL_PACKAGES,
     python_bin: Path | None = None,
     stage_editable: bool = True,
 ) -> list[Path]:
@@ -272,7 +270,7 @@ def verify_prebuilt_wheels(
         _run_vtb_smoke(resolved_root, core_wheel, wheel_dir)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: "Sequence[str] | None" = None) -> int:
     """CLI entrypoint supporting ``build``, ``install``, and ``verify`` subcommands."""
     args = _parse_args(argv)
     repo_root = args.repo_root.resolve()
@@ -404,7 +402,7 @@ def _run_vtb_smoke(repo_root: Path, core_wheel: Path, wheel_dir: Path) -> None:
         )
 
 
-def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+def _parse_args(argv: "Sequence[str] | None" = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build, install, and verify Vertebra CI wheel distributions.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 

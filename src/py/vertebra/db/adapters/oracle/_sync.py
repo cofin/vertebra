@@ -1,7 +1,5 @@
 """Synchronous native Oracle 26ai Thin driver and connection pool."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -59,7 +57,7 @@ __all__ = (
 class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
     """Synchronous physical Oracle connection pool backed by `vertebra._oracle.SyncOraclePool`."""
 
-    _pool: NativeSyncOraclePool
+    _pool: "NativeSyncOraclePool"
 
     def __init__(
         self,
@@ -114,7 +112,7 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
         module: str | None = None,
         action: str | None = None,
         ecid: str | None = None,
-    ) -> NativeSyncOracleClient:
+    ) -> "NativeSyncOracleClient":
         """Acquire a `SyncOracleClient` lease from the pool."""
         client = self._pool.acquire(
             timeout=timeout,
@@ -128,7 +126,7 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
         self._run_checkout_session_callback(client, connection_tag)
         return client
 
-    def acquire_from_pool(self, **kwargs: Any) -> NativeSyncOracleClient:
+    def acquire_from_pool(self, **kwargs: Any) -> "NativeSyncOracleClient":
         """Acquire a `SyncOracleClient` lease from the pool with DRCP tag and TTC piggyback options."""
         if hasattr(self._pool, "acquire_from_pool"):
             client = self._pool.acquire_from_pool(**kwargs)
@@ -139,7 +137,7 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
 
     def release(
         self,
-        client: NativeSyncOracleClient,
+        client: "NativeSyncOracleClient",
         *,
         connection_tag: str | None = None,
         discard: bool = False,
@@ -147,14 +145,14 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
         """Release a borrowed `SyncOracleClient` lease back to the pool."""
         self._pool.release(client, connection_tag=connection_tag, discard=discard)
 
-    def release_to_pool(self, client: NativeSyncOracleClient, **kwargs: Any) -> None:
+    def release_to_pool(self, client: "NativeSyncOracleClient", **kwargs: Any) -> None:
         """Release a borrowed `SyncOracleClient` lease back to the pool with tag or discard flags."""
         if hasattr(self._pool, "release_to_pool"):
             self._pool.release_to_pool(client, **kwargs)
         else:
             self._pool.release(client, **kwargs)
 
-    def evict(self, client: NativeSyncOracleClient) -> None:
+    def evict(self, client: "NativeSyncOracleClient") -> None:
         """Permanently evict and close a broken or poisoned `SyncOracleClient`."""
         self._pool.evict(client)
 
@@ -169,7 +167,7 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
         module: str | None = None,
         action: str | None = None,
         ecid: str | None = None,
-    ) -> Generator[SyncOracleDriver]:
+    ) -> "Generator[SyncOracleDriver]":
         """Check out a pooled connection wrapped in a `SyncOracleDriver` and release on exit."""
         client = self.acquire_from_pool(
             timeout=timeout,
@@ -210,7 +208,7 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
         """Close the synchronous pool on context exit."""
         self.close()
 
-    def _run_checkout_session_callback(self, client: NativeSyncOracleClient, connection_tag: str | None) -> None:
+    def _run_checkout_session_callback(self, client: "NativeSyncOracleClient", connection_tag: str | None) -> None:
         callback = self._config.session_callback
         if callback is None:
             return
@@ -255,7 +253,7 @@ class SyncOracleDriver(
             resolved_client = mod.SyncOracleClient(**resolved.to_client_kwargs())
         super().__init__(resolved, broker=broker, client=resolved_client, pool=pool)
 
-    def cursor(self, *, lazy_begin: bool = False) -> SyncOracleCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "SyncOracleCursor":
         """Return a native `SyncOracleCursor` on the pinned transaction client or single client."""
         active = self._get_pinned_lease()
         if active is None:
@@ -268,7 +266,7 @@ class SyncOracleDriver(
         return cur
 
     @contextmanager
-    def checkout_cursor(self, *, lazy_begin: bool = False) -> Generator[SyncOracleCursor]:
+    def checkout_cursor(self, *, lazy_begin: bool = False) -> "Generator[SyncOracleCursor]":
         """Check out a client, yield a native `SyncOracleCursor`, and close the cursor on exit."""
         with self._checkout_client() as active_client:
             cur: SyncOracleCursor = active_client.cursor(**self._cursor_options(), lazy_begin=lazy_begin)
@@ -704,7 +702,7 @@ class SyncOracleDriver(
         self,
         config: OracleNotifyConfig | None = None,
         *,
-        change_feed: ChangeFeed | None = None,
+        change_feed: "ChangeFeed | None" = None,
     ) -> SyncOracleNotificationSource:
         """Construct a SyncOracleNotificationSource bound to this synchronous driver."""
         return SyncOracleNotificationSource(self, config, change_feed=change_feed)
@@ -763,7 +761,7 @@ class SyncOracleDriver(
         finally:
             self._release_pool_client(lease, discard=discard)
 
-    def _acquire_pool_client(self) -> NativeSyncOracleClient:
+    def _acquire_pool_client(self) -> "NativeSyncOracleClient":
         if self._pool is None:
             raise InterfaceError("Oracle connection pool is not configured")
         attrs = self._pending_session_attrs
@@ -781,7 +779,7 @@ class SyncOracleDriver(
                 raise
         return client
 
-    def _release_pool_client(self, lease: NativeSyncOracleClient, *, discard: bool = False) -> None:
+    def _release_pool_client(self, lease: "NativeSyncOracleClient", *, discard: bool = False) -> None:
         if self._pool is None:
             return
         self._capture_piggyback(lease)
@@ -795,7 +793,7 @@ class SyncOracleDriver(
             self._pool.release(lease, connection_tag=effective_tag, discard=discard)
 
     @contextmanager
-    def _checkout_client(self) -> Generator[NativeSyncOracleClient]:
+    def _checkout_client(self) -> "Generator[NativeSyncOracleClient]":
         pinned = self._get_pinned_lease()
         if pinned is not None:
             self._apply_pending_session_attrs(pinned)

@@ -1,7 +1,5 @@
 """Synchronous and asynchronous email delivery bridge for Flask applications."""
 
-from __future__ import annotations
-
 import smtplib
 from email.message import EmailMessage as StdlibEmailMessage
 from typing import TYPE_CHECKING, Any, cast
@@ -33,7 +31,7 @@ class MailConfig(msgspec.Struct, frozen=True, gc=False):
     suppress_send: bool = False
 
 
-class MailMessage(msgspec.Struct, frozen=True, gc=False):
+class MailMessage(msgspec.Struct, frozen=True):
     """Structured outbound email message."""
 
     subject: str
@@ -86,7 +84,7 @@ class MailBackend:
             return
         await anyio.to_thread.run_sync(self.send, message)
 
-    def init_app(self, app: Flask | Any) -> None:
+    def init_app(self, app: "Flask | Any") -> None:
         """Attach this ``MailBackend`` to a Flask application."""
         ensure_module("flask", package="flask")
         cast("Any", app).mail = self

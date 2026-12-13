@@ -1,7 +1,5 @@
 """UUID and NanoID generation utilities backed by native Rust and standard library primitives."""
 
-from __future__ import annotations
-
 from uuid import NAMESPACE_DNS, NAMESPACE_OID, NAMESPACE_URL, NAMESPACE_X500, UUID
 from uuid import uuid1 as _stdlib_uuid1
 from uuid import uuid3 as _stdlib_uuid3

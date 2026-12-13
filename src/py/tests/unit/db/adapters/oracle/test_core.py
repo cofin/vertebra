@@ -1,7 +1,5 @@
 """Unit tests for Oracle codecs, binds, OSON, vectors, embeddings, UUIDs, and TNS wire helpers."""
 
-from __future__ import annotations
-
 import datetime
 import uuid
 from decimal import Decimal
@@ -30,6 +28,24 @@ from vertebra.db.adapters.oracle.core import OracleCore
 from vertebra.db.driver import (
     DataError,
 )
+
+
+@pytest.mark.anyio
+async def test_async_pool_releases_and_evicts_unborrowed_client() -> None:
+    pool = _oracle.AsyncOraclePool(host="nonexistent.invalid", min_size=0, max_size=1)
+    client = _oracle.AsyncOracleClient(host="nonexistent.invalid")
+    try:
+        await pool.release(client)
+        assert pool.size == 0
+        released_closed = client.closed
+        assert not released_closed
+        await pool.evict(client)
+        assert client.closed
+    finally:
+        await client.close()
+        await pool.close()
+    assert pool.closed
+    await pool.close()
 
 
 def test_oracle_column_query_result_and_pipeline_outcome_pyclasses() -> None:

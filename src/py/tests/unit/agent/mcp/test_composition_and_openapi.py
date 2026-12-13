@@ -1,7 +1,5 @@
 """Unit tests for MCP registry lifecycle, tags, transforms, server mounting, proxy, and OpenAPI import."""
 
-from __future__ import annotations
-
 import socket
 from collections.abc import AsyncIterator, Buffer, Mapping, Sequence
 from contextlib import asynccontextmanager

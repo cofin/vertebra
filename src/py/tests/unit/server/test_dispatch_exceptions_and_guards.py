@@ -4,16 +4,17 @@ import inspect
 import logging
 import threading
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any
 
 import pytest
 
 from vertebra._vertebra import Request, Response, init_transport
-from vertebra.framework._app import Vertebra
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework._exceptions import HTTPException, NotFoundException
 from vertebra.framework._router import Route, get, post
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import CaptiveDependencyError, Dependency, DependencyKey, DIContext, DIScopeError, Provider
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, inertia
@@ -26,7 +27,7 @@ from vertebra.framework.params import (
 )
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
-from vertebra.server import _dispatch, _guards, _handler_spec, _responses
+from vertebra.server import _dispatch, _guards, _handler_spec, responses
 from vertebra.server._dispatch import BatchDispatchPlan, dispatch_batch
 from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_sync
 from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
@@ -92,29 +93,13 @@ def _dispatch_async(
         + sum(len(entries) for entries in plan.mounts.values())
         + len(plan.unmatched)
     )
-    cond = threading.Condition()
-
-    def on_submit(resp: Any) -> None:
-        with cond:
-            submitted.append(resp)
-            cond.notify_all()
 
     pool = EventLoopPool(size=1) if use_loop else None
     executor = ThreadPoolExecutor(max_workers=1)
     try:
-        dispatch_batch(
-            plan,
-            [],
-            pool,
-            submit=on_submit,
-            executor=executor,
-            exception_context=exception_context,
-        )
-        executor.shutdown(wait=True)
-        with cond:
-            if not cond.wait_for(lambda: len(submitted) >= expected, timeout=2.0):
-                msg = f"Timed out waiting for {expected} submissions; got {len(submitted)}"
-                raise TimeoutError(msg)
+        with NativeSink() as sink:
+            dispatch_batch(plan, [], pool, executor=executor, exception_context=exception_context)
+            submitted = sink.wait_for(expected)
     finally:
         executor.shutdown(wait=True)
         if pool is not None:
@@ -291,9 +276,9 @@ def test_native_batch_keeps_flat_invoker_and_maps_bare_async_http_exception(
     assert flat.__qualname__ == missing.__qualname__
     flat.close()
 
-    driven: list[tuple[int, Any, int, Request]] = []
+    driven: list[tuple[Any, ...]] = []
 
-    def fake_drive_native_batch(items: list[tuple[int, Any, int, Request]], *, loop_obj: Any = None) -> int:
+    def fake_drive_native_batch(items: Sequence[tuple[Any, ...]], *, loop_obj: Any = None) -> int:
         del loop_obj
         driven.extend(items)
         return len(items)
@@ -305,11 +290,12 @@ def test_native_batch_keeps_flat_invoker_and_maps_bare_async_http_exception(
     plan = BatchDispatchPlan(async_native=[(0, req, spec)])
     dispatch_batch(plan, [], None)
     assert len(driven) == 1
-    req_id, coro, status_code, driven_req = driven[0]
+    req_id, coro, status_code, driven_req, *rest = driven[0]
     assert req_id == 41
     assert status_code == 200
     assert driven_req is req
     assert coro.__qualname__ == missing.__qualname__
+    assert rest[0] == b"\x0ccontent-type\x10\x00application/json"
     coro.close()
 
     monkeypatch.undo()
@@ -323,7 +309,7 @@ def test_native_batch_keeps_flat_invoker_and_maps_bare_async_http_exception(
             captured.append(resp)
         return resp
 
-    monkeypatch.setattr(_responses, "handle_exception_sync", spy_handle_exception_sync)
+    monkeypatch.setattr(responses.coercion, "handle_exception_sync", spy_handle_exception_sync)
     real_plan = BatchDispatchPlan(async_native=[(0, _req(request_id=41, path="/missing"), spec)])
     with caplog.at_level(logging.DEBUG):
         dispatch_batch(real_plan, [], None)
@@ -411,18 +397,7 @@ def test_async_route_with_type_encoders_bypasses_drive_native_batch(
         msg = "type_encoders routes must not use drive_native_batch"
         raise AssertionError(msg)
 
-    submitted: list[Any] = []
-    cond = threading.Condition()
-
-    def on_submit(resp: Any) -> None:
-        with cond:
-            submitted.append(resp)
-            cond.notify_all()
-
     monkeypatch.setattr(_dispatch, "drive_native_batch", _forbidden_drive)
-    monkeypatch.setattr(_dispatch, "submit_response", on_submit)
-    monkeypatch.setattr(_dispatch, "submit_response_raw", lambda *_args: None)
-    monkeypatch.setattr(_dispatch, "submit_batch_raw", lambda _batch: None)
 
     plan = BatchDispatchPlan(async_native=[(0, _req(request_id=88, path="/encoded"), spec)])
     with pytest.raises(RuntimeError, match="EventLoopPool scheduler"):
@@ -430,9 +405,9 @@ def test_async_route_with_type_encoders_bypasses_drive_native_batch(
 
     pool = EventLoopPool(size=1)
     try:
-        dispatch_batch(plan, [], pool, exception_context=dispatch_ctx)
-        with cond:
-            assert cond.wait_for(lambda: len(submitted) >= 1, timeout=2.0)
+        with NativeSink() as sink:
+            dispatch_batch(plan, [], pool, exception_context=dispatch_ctx)
+            submitted = sink.wait_for(1)
     finally:
         pool.stop()
 
@@ -623,20 +598,13 @@ def test_sync_before_send_runs_inline_on_success_and_error_without_event_loop() 
 def test_hook_free_route_keeps_raw_fast_path() -> None:
     spec = _spec_for(Vertebra(route_handlers=[get("/ok")(_ok_sync)]), "/ok")
     assert spec.exception_context is None
-    submitted: list[Any] = []
-    raw_calls: list[tuple[Any, ...]] = []
-    dispatch_batch(
-        BatchDispatchPlan(sync_native=[(0, _req(request_id=5, path="/ok"), spec)]),
-        [],
-        None,
-        submit=submitted.append,
-        submit_raw=lambda *args: raw_calls.append(args),
-    )
+    with NativeSink() as sink:
+        dispatch_batch(BatchDispatchPlan(sync_native=[(0, _req(request_id=5, path="/ok"), spec)]), [], None)
+        raw_calls = sink.raw_responses
 
-    assert submitted == []
     assert len(raw_calls) == 1
     assert raw_calls[0][:2] == (5, 200)
-    assert decode_json(raw_calls[0][2]) == {"ok": True}
+    assert decode_json(raw_calls[0][3]) == {"ok": True}
 
 
 def _sync_not_found_handler(_request: Any, exc: Exception) -> Any:
@@ -1117,3 +1085,22 @@ def test_layer_parameters_reject_untyped_orphan_and_allow_absent_optional() -> N
     ok_req = _req(request_id=2, path="/layered", headers={"x-required": "yes"})
     ok_resp = _dispatch_async(BatchDispatchPlan(sync_native=[(0, ok_req, spec)]))
     assert ok_resp[0].status == 200
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+@pytest.mark.parametrize("background", [False, True])
+def test_sync_route_preserves_type_encoders(threaded: bool, background: bool) -> None:
+    from vertebra.framework.queues.background import BackgroundResponse
+
+    @get("/encoded", sync_to_thread=threaded, type_encoders={_CustomTag: lambda tag: tag.value})
+    def encoded() -> Any:
+        payload = {"custom": _CustomTag("ok")}
+        return BackgroundResponse(content=payload, background=()) if background else payload
+
+    spec = _spec_for(Vertebra(route_handlers=[encoded]), "/encoded")
+    plan = BatchDispatchPlan()
+    group = plan.sync_thread if threaded else plan.sync_native
+    group.append((0, _req(request_id=17, path="/encoded"), spec))
+    (response,) = _dispatch_async(plan, use_loop=False)
+    assert response.status == 200
+    assert decode_json(response.body) == {"custom": "ok"}

@@ -1,7 +1,5 @@
 """Unit tests for Google Cloud Spanner configuration, DSN registry, imports, and token caches."""
 
-from __future__ import annotations
-
 import gc
 import importlib
 import sys

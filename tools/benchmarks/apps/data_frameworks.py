@@ -8,8 +8,6 @@ framework dependency is resolved via ``import_optional`` inside its factory so
 importing this module never fails when comparator packages are absent.
 """
 
-from __future__ import annotations
-
 import inspect
 import os
 import sys

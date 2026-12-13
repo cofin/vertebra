@@ -1,7 +1,5 @@
 """Live MySQL and MariaDB native binary protocol, Arrow SHM, pipeline, and cancellation integration suite."""
 
-from __future__ import annotations
-
 import contextlib
 import os
 import threading

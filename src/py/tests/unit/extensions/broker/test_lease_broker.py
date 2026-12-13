@@ -1,7 +1,5 @@
 """Tests for cross-process shared-memory connection broker."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import gc
@@ -13,6 +11,7 @@ import threading
 import time
 import warnings
 import weakref
+from multiprocessing.synchronize import Barrier, Event
 from typing import Any, cast
 
 import pytest
@@ -37,7 +36,7 @@ from vertebra.extensions.broker.transport import AsyncBrokerLeaseSource, SyncBro
 from vertebra.utils.module_loader import import_optional
 
 
-def _worker_contention_loop(name: str, iterations: int, start_barrier: mp.synchronize.Barrier) -> None:
+def _worker_contention_loop(name: str, iterations: int, start_barrier: Barrier) -> None:
     """Worker process contending for connection leases from a shared named broker.
 
     Args:
@@ -56,8 +55,8 @@ def _worker_contention_loop(name: str, iterations: int, start_barrier: mp.synchr
 
 def _worker_hold_and_pause(
     name: str,
-    ready_event: mp.synchronize.Event,
-    stop_event: mp.synchronize.Event,
+    ready_event: Event,
+    stop_event: Event,
 ) -> None:
     """Worker process acquiring leases and pausing until killed.
 
@@ -77,8 +76,8 @@ def _worker_hold_and_pause(
 
 def _worker_hold_and_release_named(
     name: str,
-    ready_event: mp.synchronize.Event,
-    release_event: mp.synchronize.Event,
+    ready_event: Event,
+    release_event: Event,
 ) -> None:
     """Acquire the sole lease in a named SHM broker and release it once signaled."""
     broker = LeaseBroker.open_named(name, pool_size=1, max_overflow=0)
@@ -528,7 +527,7 @@ async def test_async_broker_release_bypasses_sync_pool_waiters(
 
     class _ForbidSyncPool:
         @classmethod
-        def default(cls) -> _ForbidSyncPool:
+        def default(cls) -> "_ForbidSyncPool":
             raise AssertionError("release() must not queue behind SyncPool.default()")
 
     monkeypatch.setattr(transport_mod, "SyncPool", _ForbidSyncPool)
@@ -545,7 +544,7 @@ async def test_async_broker_c128_contention_bypasses_sync_pool(
 
     class _ForbidSyncPool:
         @classmethod
-        def default(cls) -> _ForbidSyncPool:
+        def default(cls) -> "_ForbidSyncPool":
             raise AssertionError("acquire() must not submit contended waits to SyncPool.default()")
 
     monkeypatch.setattr(transport_mod, "SyncPool", _ForbidSyncPool)

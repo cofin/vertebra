@@ -1,7 +1,5 @@
 """DuckDB SQLSpec adapter typed schemas and per-session/connection lifecycle contexts."""
 
-from __future__ import annotations
-
 import inspect
 import logging
 from collections.abc import Callable, Mapping, Sequence

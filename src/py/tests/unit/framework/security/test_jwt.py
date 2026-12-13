@@ -1,7 +1,5 @@
 """Unit tests for JWTAuthGuard and JWKSVerifier token validation, caching, and error mapping."""
 
-from __future__ import annotations
-
 import time
 from typing import Any
 
@@ -25,6 +23,7 @@ from vertebra.framework.security import (
     MemoryAccessTokenRevocationStore,
     SecurityPlugin,
 )
+from vertebra.framework.security._plugin import mechanisms
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -199,7 +198,7 @@ async def test_jwks_verifier_size_lifetime_subject_and_503() -> None:
 
     plugin = SecurityPlugin(jwks=down_verifier)
     with pytest.raises(ServiceUnavailableException) as plugin_exc:
-        await plugin._resolve_principal_async({"authorization": f"Bearer {tok}"}, excluded=False)
+        await mechanisms.resolve_principal_async(plugin, {"authorization": f"Bearer {tok}"}, excluded=False)
     assert plugin_exc.value.status_code == 503
 
 
@@ -339,9 +338,9 @@ def test_revocation_enabled_jwt_and_jwks_fail_closed_on_sync_verification() -> N
 
 
 def test_hmac_require_jti_degrades_to_none_on_excluded_routes() -> None:
-    """_resolve_hmac_principal degrades NotAuthorizedException from missing jti to None on excluded routes."""
+    """A missing jti yields an anonymous principal only on excluded routes."""
     plugin = SecurityPlugin(jwt_auth=JWTAuthGuard(_JWT_SECRET, require_jti=True))
     token_without_jti = _hs256_token({"sub": "alice"})
-    assert plugin._resolve_hmac_principal(f"Bearer {token_without_jti}", excluded=True) is None
+    assert mechanisms.resolve_hmac_principal(plugin, f"Bearer {token_without_jti}", excluded=True) is None
     with pytest.raises(NotAuthorizedException, match="jti"):
-        plugin._resolve_hmac_principal(f"Bearer {token_without_jti}", excluded=False)
+        mechanisms.resolve_hmac_principal(plugin, f"Bearer {token_without_jti}", excluded=False)

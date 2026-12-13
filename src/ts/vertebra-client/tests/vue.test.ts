@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { nextTick, ref } from "vue";
+import { isReactive, nextTick, ref, watch } from "vue";
 import { routeUrl } from "../src/router";
 import { jsonResponse, routes } from "./helpers";
 
@@ -69,7 +69,15 @@ describe("Vue adapter", () => {
       expect.objectContaining({ method: "GET" }),
     );
 
+    expect(isReactive(query.data.value)).toBe(false);
+    const changed = vi.fn();
+    const stop = watch(query.data, changed);
     await query.refresh();
+    await nextTick();
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(changed.mock.calls[0]?.[0]).toBe(query.data.value);
+    expect(isReactive(query.data.value)).toBe(false);
+    stop();
     expect(query.data.value).toEqual({ id: 10, name: "Lin v2" });
     expect(mockFetch).toHaveBeenCalledTimes(2);
 
@@ -85,6 +93,11 @@ describe("Vue adapter", () => {
     await expect(mutation.mutate({ name: "" })).rejects.toThrow("Validation failed");
     expect(mutation.loading.value).toBe(false);
     expect(mutation.error.value).toBeInstanceOf(Error);
+    expect(isReactive(mutation.error.value)).toBe(false);
     expect(mutation.error.value?.message).toContain("Validation failed");
+    mockFetch.mockResolvedValueOnce(jsonResponse({ message: "Unavailable" }, 500));
+    await query.refresh();
+    expect(query.error.value).toBeInstanceOf(Error);
+    expect(isReactive(query.error.value)).toBe(false);
   });
 });

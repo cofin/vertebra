@@ -1,7 +1,5 @@
 """Unit tests for security configuration models, RequestPathAudience, and shared validation helpers."""
 
-from __future__ import annotations
-
 import json
 import pickle
 from typing import Any

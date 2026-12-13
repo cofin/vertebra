@@ -6,6 +6,11 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 ### Added
 
+- SQLSpec drivers can return a `RawJsonResponse` or `RawMsgPackResponse` directly from `execute()`. Set `return_format="json_bytes"` or `"msgpack_bytes"`. Use `json_decode_mode="raw"` to keep JSON cells encoded, or `select_raw_json_value()` for one document. Arrow cursors expose `to_json_buffer()`, `to_msgpack_buffer()` and `to_structs()`.
+- `Request.decode_with()` and `WsgiInput.decode_with()` pass a body buffer to a decoder. `JSONSerializer.encode_lines()` and `decode_lines()` handle newline-delimited JSON. ([#341](https://github.com/cofin/vertebra/issues/341), [#342](https://github.com/cofin/vertebra/issues/342))
+- Mount prefixes accept path parameters such as `/tenants/{tenant_id}`. Mounted applications receive extension HTTP methods in both embedded and shared-memory deployments. ([#346](https://github.com/cofin/vertebra/issues/346), [#349](https://github.com/cofin/vertebra/issues/349))
+- TLS client identity can reach handlers as a forwarded client certificate or DER bytes. WebSocket upgrades honor mount boundaries.
+- DuckDB's `statement_cache_size` controls how many prepared statements a connection retains. Set it to zero to disable caching. The `brotli` extra installs the codec for Python compression middleware.
 - Agent Client Protocol support in `vertebra.agent.acp`: `ACPService` and `ACPConfig` serve an `AgentRuntime` over ACP, `ACPMount` exposes it on a WebSocket route, `ACPClient` with `WorkspaceFilesystemHandler` connects to subprocess or WebSocket agents, and `ACPProxyMount` with `ACPProxyConfig` forwards sessions to another agent. The `agent_to_acp`, `acp_to_tools`, and `acp_to_a2a` bridges join the existing MCP and A2A bridges, `AgentServices` gives typed access to the agent services on every supported framework, and the optional `acp` extra installs `websockets>=15.0`.
 - `AgentRuntime.run_turn()` and `AgentRuntime.stream_turn()` take `extra_tools=` and `approval_handler=` (`ToolApprovalHandler`) to add per-turn tools and approve tool calls during a turn.
 - `vtb run APP --stdio` serves the app's agent protocol (ACP or MCP) over standard input and output, and `vtb ai acp connect` opens a session against an ACP agent.
@@ -38,6 +43,14 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 ### Changed
 
+- **Breaking.** Upgrade the server, native extensions and workers together. Protocol v2 uses a 64-byte transport node and a 24-byte response header. Both inline and overflow responses retain their flags. The native response API uses `submit_batch_raw` and `submit_stream_frame`. ([#359](https://github.com/cofin/vertebra/issues/359))
+- The Rust router uses `matchit` and normalizes request paths before dispatch. Compatible Vertebra mounts share the parent route table. Child applications with separate policies keep their own dispatch boundary. ([#356](https://github.com/cofin/vertebra/issues/356))
+- **Breaking.** `BaseStruct` and `FrozenBaseStruct` enable garbage collection by default. This allows Python to collect cycles through containers and closures. ([#344](https://github.com/cofin/vertebra/issues/344))
+- Vertebra requires `msgspec>=0.23.0`. JSON and MessagePack serializers reuse encoders per thread and encoding hook. The native bridge caches generic and union decoders and constructs rows positionally. ([#340](https://github.com/cofin/vertebra/issues/340), [#343](https://github.com/cofin/vertebra/issues/343), [#345](https://github.com/cofin/vertebra/issues/345))
+- `SQLSpecPlugin` opens sessions on demand and closes them when the guard or handler exits. A guard or handler exception rolls back the transaction. A later serialization or middleware error cannot reverse a commit.
+- DuckDB reuses prepared statements and keeps in-memory databases isolated by default. SQLite invalidates column metadata after schema changes. Blocking database work shares a completion path. Local storage resolves its root once and object stores share a runtime.
+- HTTP responses use vectored writes and reuse compression state. Native adapters handle ASGI streams, WSGI response capture and RSGI messages. SQL queues and key-value stores share backend logic.
+- Development reloads use the Rust server and `/__vertebra/hmr-boot.js`. The wheel ships minified client modules. Python annotations use native evaluation with quoted forward references. ([#355](https://github.com/cofin/vertebra/issues/355))
 - Public classes are named for what they are instead of how they are built. The old names are removed without aliases:
   - Shared-memory queues, caches, and brokers: `ShmCache` → `SharedCache`, `ShmCacheStats` → `SharedCacheStats`, `ShmQueueRing` → `SharedQueue`, `SpanRing` → `SpanBuffer`, `SHMQueueBackend` → `SharedQueueBackend`, `SHMQueueBackendConfig` → `SharedQueueBackendConfig`, `SHMExecutionBackend` → `SharedExecutionBackend`, `SyncSHMSessionBroker` / `AsyncSHMSessionBroker` → `SyncSessionBroker` / `AsyncSessionBroker`, and `SyncSHMBrokerTransport` / `AsyncSHMBrokerTransport` → `SyncBrokerTransport` / `AsyncBrokerTransport`.
   - Dispatch and codecs: `FastPath` → `DirectRouteDispatcher`, `AsgiFastPathBase` / `WsgiFastPathBase` → `AsgiDirectRouteBase` / `WsgiDirectRouteBase`, `FastPathProvider` → `RouteDispatchProvider`, `DirectPlan` → `CompiledHandlerPlan`, `ZeroCopyServiceMixin` → `SchemaServiceMixin`, `ZeroCopyCodecRegistry` → `TypeCodecRegistry`, `TypeAdapterPlan` → `TypeCodecPlan`, `JSONRPCFrameAccelerator` → `JSONRPCFrameClassifier`, `IsolatedDeclarationsGenerator` → `TypeDeclarationGenerator`, `ArrowStreamCapsuleProxy` / `ArrowArrayCapsuleProxy` → `ArrowStreamView` / `ArrowArrayView`, `ThreadOffloadAsyncDatabaseDriver` → `DelegatedAsyncDatabaseDriver`, `ObjectStoreLitestarStore` → `ObjectKVStore`, `PushdownEmbedder` → `DatabaseEmbedder`, and `StaticEmbedderCore` → `StaticTextEmbedder`.
@@ -75,11 +88,18 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 ### Removed
 
+- The unused `BatchWriter` allocation, Python route matcher, Python mount protocol shims, legacy response submission helpers and transport sizing options are gone. Use `Request.headers` in place of `Request.cached_headers`.
+- The development middleware no longer serves its own `/__vertebra/ws` endpoint. The wheel omits client source maps and the internal `client/types` module drops its unused `computeBackoffDelay` re-export.
 - `vtb workers run` and `vtb queues run`; use `vtb run APP --worker-only` and `vtb run APP --oneshot-job NAME --payload JSON`.
 - `vtb ai mcp serve` and `vtb ai mcp bridge`; use `vtb run APP --stdio` and `vtb ai bridge`.
 
 ### Fixed
 
+- Discovery documents published after startup are available through shared-memory workers. Documents that vary across workers still reach the application. Both serving paths derive default ETags from the SHA-256 digest of the body. ([#347](https://github.com/cofin/vertebra/issues/347), [#348](https://github.com/cofin/vertebra/issues/348))
+- Serializers check writable buffers before encoding and isolate custom hooks. Queues normalize dataclass keys. Shared decoder caches synchronize lookups on free-threaded Python. ([#339](https://github.com/cofin/vertebra/issues/339), [#340](https://github.com/cofin/vertebra/issues/340))
+- MessagePack responses honor `type_encoders`. An unrenderable response retains the route media type on the 500 error. The native coroutine driver applies default content types without a Python header lookup. ([#350](https://github.com/cofin/vertebra/issues/350), [#351](https://github.com/cofin/vertebra/issues/351), [#354](https://github.com/cofin/vertebra/issues/354))
+- WebSocket cleanup checks session ownership and cancels forwarding tasks. Batch delivery reports failures. Development reloads respect content security policy and update response lengths. Watchers shut down cleanly, idle connections receive keepalives and import maps resolve package subpaths.
+- The DuckDB shared-memory test counts only its own segments. PostgreSQL COPY cancellation tests wait for the peer before cancelling. ([#352](https://github.com/cofin/vertebra/issues/352), [#353](https://github.com/cofin/vertebra/issues/353))
 - `@vertebra/client` accepts `AbortSignal` and `Request` objects created in another JavaScript realm, such as an iframe or a test environment.
 - Static serving returns `404` for `tauri.conf.json` and paths under `.vertebra/`.
 - `vtb run` serves a route on its path with a trailing slash too, so `@get("/users")` answers `GET /users/` instead of `404`, as the test client and Litestar do.

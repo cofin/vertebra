@@ -9,6 +9,8 @@ import contextlib
 import logging
 import os
 import socket
+import subprocess
+import sys
 import threading
 from collections.abc import Sequence
 from pathlib import Path
@@ -20,7 +22,7 @@ from vertebra.build._npm import install_js_dependencies
 from vertebra.build._vite import DevServerProcess, run_vite_build
 from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
 from vertebra.build.codegen._typescript import render_routes_ts
-from vertebra.build.codegen._watch import HmrNotifier
+from vertebra.build.codegen._watch import CodegenWatcher, HmrNotifier
 from vertebra.build.codegen.plugin import CodegenConfig, CodegenPlugin
 from vertebra.build.spa import export_static_spa
 from vertebra.utils.module_loader import ensure_module, import_app
@@ -29,6 +31,21 @@ from vertebra.utils.serializers import format_json
 __all__ = ("BuildOrchestrator",)
 
 logger = logging.getLogger("vertebra.build")
+
+
+_CODEGEN_SUBPROCESS_SCRIPT = """
+import os
+import sys
+from pathlib import Path
+from vertebra.build import BuildConfig, BuildOrchestrator
+
+project, app, output, names = sys.argv[1:]
+targets = tuple(names.split(",")) if names else ()
+config = BuildConfig(codegen=True, app=app, codegen_output=output, codegen_targets=targets)
+sys.dont_write_bytecode = True
+sys.pycache_prefix = os.devnull
+BuildOrchestrator(Path(project), config).codegen_only()
+"""
 
 
 class BuildOrchestrator:
@@ -54,10 +71,13 @@ class BuildOrchestrator:
         self._dev_sdk_client: Path | None = None
         self._dev_watch_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._codegen_watcher: CodegenWatcher | None = None
 
     @property
     def is_watching(self) -> bool:
-        """Return True when the native bundler dev watcher loop is actively running."""
+        """Return True while code generation or the native bundler watches for changes."""
+        if self._codegen_watcher is not None and self._codegen_watcher.is_running:
+            return True
         return (
             self._native_bundler is not None
             and getattr(self._native_bundler, "is_dev_mode", False)
@@ -73,6 +93,10 @@ class BuildOrchestrator:
     def stop(self) -> None:
         """Stop background dev watchers, dev threads, and Vite server processes."""
         self._stop_event.set()
+        atexit.unregister(self.stop)
+        if self._codegen_watcher is not None:
+            self._codegen_watcher.stop()
+            self._codegen_watcher = None
         if self._dev_watch_thread is not None and self._dev_watch_thread.is_alive():
             self._dev_watch_thread.join(timeout=1.0)
             self._dev_watch_thread = None
@@ -114,14 +138,62 @@ class BuildOrchestrator:
             asset_base_url=asset_base_url,
         )
 
-    def dev(self) -> None:
-        """Start dev mode with native watcher and HMR."""
-        self._dev_port = self._resolve_dev_port()
+    def dev(self, *, watch_codegen: bool = True) -> None:
+        """Build configured assets and watch for source changes until stopped."""
+        if self.config.has_frontend:
+            self._dev_port = self._resolve_dev_port()
         if self.config.codegen:
             self._run_codegen()
-        if self.config.js.dependencies or self.config.js.dev_dependencies:
-            self._resolve_js_deps()
-        self._run_bundler(dev=True)
+        if self.config.has_frontend:
+            if self.config.js.dependencies or self.config.js.dev_dependencies:
+                self._resolve_js_deps()
+            self._run_bundler(dev=True)
+        if self.config.codegen and watch_codegen and self._app_path and not self._stop_event.is_set():
+            notifier = HmrNotifier(self._hmr_base_url) if self._hmr_base_url else None
+
+            def on_python_change() -> None:
+                if self._run_codegen_subprocess() and notifier is not None and not self._stop_event.is_set():
+                    notifier.notify_types_update()
+
+            self._codegen_watcher = CodegenWatcher(self.project_dir, on_python_change)
+            self._codegen_watcher.start()
+            atexit.register(self.stop)
+
+    def _run_codegen_subprocess(self) -> bool:
+        """Reload the app from source even for same-size edits within one timestamp tick."""
+        project = str(self.project_dir)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (project, env.get("PYTHONPATH"))))
+        command = [
+            sys.executable,
+            "-c",
+            _CODEGEN_SUBPROCESS_SCRIPT,
+            project,
+            self._app_path or "",
+            str(self.project_dir / self.config.codegen_output),
+            ",".join(self.config.codegen_targets),
+        ]
+        try:
+            result = subprocess.run(
+                command, cwd=project, env=env, capture_output=True, text=True, check=False, timeout=30
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Code generation failed: %s", exc)
+            return False
+        if result.returncode:
+            logger.warning("Code generation failed: %s", result.stderr.strip())
+            return False
+        return True
+
+    def _normalize_css_hmr_path(self, raw_path: str, frontend_root: Path) -> str:
+        path = Path(raw_path)
+        if not path.is_absolute():
+            return path.as_posix()
+        resolved = path.resolve()
+        for root in (frontend_root, self.project_dir):
+            if resolved.is_relative_to(root):
+                return resolved.relative_to(root).as_posix()
+        return path.name
 
     def codegen_only(
         self,
@@ -265,6 +337,8 @@ class BuildOrchestrator:
                     "jpg",
                     "webp",
                 ]
+            elif "css" not in dev_config.extensions:
+                dev_config.extensions = [*dev_config.extensions, "css"]
         bundler = bundler_mod.Bundler(bundle_config, dev_config=dev_config)
         if dev and self._frontend_base is not None:
             self._dev_sdk_client = ImportMapGenerator.sync_wheel_client(self.project_dir / ".vertebra" / "dev-sdk")
@@ -290,6 +364,8 @@ class BuildOrchestrator:
             bundler.start_dev()
             atexit.register(self.stop)
 
+            notifier = HmrNotifier(self._hmr_base_url) if self._hmr_base_url else None
+
             def _dev_loop() -> None:
                 while not self._stop_event.is_set():
                     try:
@@ -303,8 +379,12 @@ class BuildOrchestrator:
                         continue
                     try:
                         build()
-                        if self._hmr_base_url:
-                            HmrNotifier(self._hmr_base_url).notify_reload(reason=changed[0])
+                        if notifier is not None:
+                            if self._frontend_base is None and all(path.lower().endswith(".css") for path in changed):
+                                for path in changed:
+                                    notifier.notify_css_update(self._normalize_css_hmr_path(path, frontend_root))
+                            else:
+                                notifier.notify_reload(reason=self._normalize_css_hmr_path(changed[0], frontend_root))
                     except Exception:
                         logger.exception("Rebuild on file change failed")
 

@@ -1,7 +1,5 @@
 """Shared route-compilation primitives, scalar converters, and RouteDispatchProvider registry."""
 
-from __future__ import annotations
-
 import enum
 import inspect
 import sys
@@ -13,8 +11,10 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol, Union, get_args, get_origin, runtime_checkable
 
 import msgspec
+from msgspec.inspect import is_struct
 
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.db.arrow import ArrowCursor
 from vertebra.utils.module_loader import import_optional
@@ -35,12 +35,10 @@ __all__ = (
     "get_fastpath_providers",
     "has_custom_exception_handlers",
     "parse_bool_query",
-    "parse_lenient_bool_query",
     "register_fastpath_provider",
     "resolve_fastpath_provider",
     "resolve_scalar_query_converter",
     "resolve_wsgi_relative_path",
-    "scalar_query_converter",
     "serialize_buffered_response",
     "serialize_fastpath_special_result",
     "serialize_litestar_http_exception",
@@ -63,7 +61,7 @@ _BUFFERED_RESPONSE_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-class CompiledRouteBase(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class CompiledRouteBase(msgspec.Struct, frozen=True, kw_only=True):
     """Shared base struct for pre-compiled framework fastpath routes."""
 
     handler_id: int
@@ -79,7 +77,7 @@ class CompiledRouteBase(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Ordered ``(param_name, converter_name)`` pairs extracted from the route pattern."""
 
 
-class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
+class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     """Framework-neutral compiled fastpath route descriptor."""
 
     method: str = "GET"
@@ -109,13 +107,15 @@ def serialize_fastpath_special_result(
     *,
     default_status: int = 200,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
-    """Serialize ``ArrowCursor`` or a ``msgspec.Struct`` response that defines ``to_fastpath_tuple()``.
+    """Serialize a raw response, Arrow cursor, or buffered response struct.
 
     ``StreamingStorageResponse`` and the buffered frontend response structs share that method, so this
     module recognises them by the one attribute instead of importing their modules.
     """
     if result is None:
         return None
+    if isinstance(result, (RawJsonResponse, RawMsgPackResponse)):
+        return result.to_fastpath_tuple(status=default_status if result.status == 200 else result.status)
     if isinstance(result, _ARROW_CURSOR_TYPES):
         raw_arrow: memoryview = result.buffer_view()
         return (
@@ -126,7 +126,7 @@ def serialize_fastpath_special_result(
             ],
             raw_arrow,
         )
-    if isinstance(result, msgspec.Struct):
+    if is_struct(result):
         to_fastpath_tuple = getattr(type(result), "to_fastpath_tuple", None)
         if to_fastpath_tuple is not None:
             serialized: tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] = to_fastpath_tuple(result)
@@ -222,7 +222,7 @@ class RouteDispatchProvider(Protocol):
         ...
 
 
-class QueryParamSpec(msgspec.Struct, frozen=True, gc=False):
+class QueryParamSpec(msgspec.Struct, frozen=True):
     """Compiled scalar query parameter extraction specification for ``CompiledHandlerPlan``."""
 
     name: str
@@ -235,7 +235,7 @@ class QueryParamSpec(msgspec.Struct, frozen=True, gc=False):
     """Default parameter value or ``UNSET_DEFAULT`` when required."""
 
 
-class CompiledHandlerPlan(msgspec.Struct, frozen=True, gc=False):
+class CompiledHandlerPlan(msgspec.Struct, frozen=True):
     """Zero-allocation compiled signature execution plan for pure route handlers."""
 
     fn: Callable[..., Any]
@@ -292,11 +292,6 @@ def parse_bool_query(raw: str) -> bool:
     raise ValueError(msg)
 
 
-def parse_lenient_bool_query(raw: str) -> bool:
-    """Parse a truthy boolean query token leniently."""
-    return raw.strip().lower() in {"1", "true", "t", "yes", "y", "on"}
-
-
 def resolve_scalar_query_converter(annotation: Any) -> Callable[[str], Any] | None:
     """Resolve a strict scalar converter for ``annotation``, or ``None`` for non-scalar types."""
     if annotation is inspect.Parameter.empty or annotation is Any or annotation is str:
@@ -324,17 +319,6 @@ def resolve_scalar_query_converter(annotation: Any) -> Callable[[str], Any] | No
     if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
         return _make_enum_query_converter(annotation)
     return None
-
-
-def scalar_query_converter(annotation: Any) -> Callable[[str], Any]:
-    """Resolve a scalar query converter defaulting unknown annotations to ``str``."""
-    if annotation is int:
-        return int
-    if annotation is float:
-        return float
-    if annotation is bool:
-        return parse_lenient_bool_query
-    return str
 
 
 def coerce_path_param(raw: str, converter: str) -> Any:

@@ -1,7 +1,5 @@
 """Sequential transaction-scoped pipeline context managers for MySQL and MariaDB drivers."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
@@ -65,7 +63,7 @@ class SyncMySQLPipeline(_MySQLPipelineBase["SyncMySQLDriver"]):
 
     __slots__ = ()
 
-    _driver: SyncMySQLDriver
+    _driver: "SyncMySQLDriver"
 
     def __enter__(self) -> Self:
         """Enter the synchronous pipeline context."""
@@ -165,7 +163,7 @@ class AsyncMySQLPipeline(_MySQLPipelineBase["AsyncMySQLDriver"]):
 
     __slots__ = ()
 
-    _driver: AsyncMySQLDriver
+    _driver: "AsyncMySQLDriver"
 
     async def __aenter__(self) -> Self:
         """Enter the asynchronous pipeline context."""

@@ -1,6 +1,7 @@
-//! Bridge dispatch: submit zero-copy [`InProcessRequest`] batches to [`BatchBridge`]
-//! and track correlation IDs in an 8-shard O(1) [`InFlightRequests`] slab with
-//! direct [`BatchResponseSink`] and [`ResponseSink`] completion outside shard locks.
+//! Submit zero-copy [`InProcessRequest`] batches to [`BatchBridge`] and track
+//! correlation IDs across eight [`InFlightRequests`] shards. The bridge invokes
+//! [`BatchResponseSink`](vertebra_core::bridge::BatchResponseSink) and
+//! [`ResponseSink`](vertebra_core::bridge::ResponseSink) outside the shard locks.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -12,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 use vertebra_core::bridge::{BatchBridge, BridgeResponse, StreamDelivery};
 use vertebra_core::buffer::CacheLine;
+use vertebra_core::layout::CacheLine as LayoutCacheLine;
 use vertebra_core::protocol::flags;
-use vertebra_core::transport::{InProcessRequest, node_request_flags};
+use vertebra_core::transport::{InProcessRequest, METHOD_TAG_CUSTOM, node_request_flags};
 
 use super::correlation::{CorrelationId, InFlightRequests};
 use super::streams::{DEFAULT_STREAM_QUEUE_DEPTH, ResponseStreamRegistry};
@@ -27,7 +29,7 @@ pub(super) const DEFAULT_BRIDGE_MAX_INFLIGHT: usize = 65_536;
 
 /// Sharded O(1) in-flight correlation table for embedded bridge mode.
 pub struct BridgeCorrelation {
-    shards: [Mutex<InFlightRequests>; BRIDGE_SHARDS],
+    shards: [LayoutCacheLine<Mutex<InFlightRequests>>; BRIDGE_SHARDS],
     next_batch: AtomicUsize,
     active_requests: CacheLine<AtomicUsize>,
     sink_registered: AtomicBool,
@@ -50,12 +52,19 @@ impl BridgeCorrelation {
     pub fn with_capacity_and_queue_depth(max_inflight: usize, stream_queue_depth: usize) -> Self {
         let per_shard = (max_inflight / BRIDGE_SHARDS).max(64);
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(InFlightRequests::new(per_shard))),
+            shards: std::array::from_fn(|_| {
+                LayoutCacheLine::new(Mutex::new(InFlightRequests::new(per_shard)))
+            }),
             next_batch: AtomicUsize::new(0),
             active_requests: CacheLine(AtomicUsize::new(0)),
             sink_registered: AtomicBool::new(false),
             streams: ResponseStreamRegistry::with_capacity(stream_queue_depth),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn correlation_shards(&self) -> &[LayoutCacheLine<Mutex<InFlightRequests>>] {
+        &self.shards
     }
 
     /// Return `true` when zero requests are currently in flight.
@@ -181,6 +190,9 @@ impl BridgeCorrelation {
             req.path_params,
         )
         .with_peer_addr(req.peer_addr);
+        if req.method_tag == METHOD_TAG_CUSTOM {
+            inproc_req = inproc_req.with_custom_method(req.custom_method);
+        }
         inproc_req.node.request_flags = node_request_flags(req.flags);
 
         if let Err(e) = bridge.submit_inprocess_batch(vec![inproc_req]) {
@@ -473,6 +485,9 @@ pub(super) fn dispatch_bridge_vec(
             req.path_params,
         )
         .with_peer_addr(req.peer_addr);
+        if req.method_tag == METHOD_TAG_CUSTOM {
+            inproc_req = inproc_req.with_custom_method(req.custom_method);
+        }
         inproc_req.node.request_flags = node_request_flags(req.flags);
         inproc_reqs.push(inproc_req);
     }
@@ -511,14 +526,14 @@ pub(super) fn dispatch_bridge_vec(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     static TEST_BRIDGE_LOCK: Mutex<()> = Mutex::new(());
 
-    struct TestBridgeGuard {
+    pub(in crate::dispatcher) struct TestBridgeGuard {
         _guard: std::sync::MutexGuard<'static, ()>,
-        bridge: &'static BatchBridge,
+        pub(in crate::dispatcher) bridge: &'static BatchBridge,
     }
 
     impl Drop for TestBridgeGuard {
@@ -530,11 +545,11 @@ mod tests {
         }
     }
 
-    fn lock_test_bridge() -> TestBridgeGuard {
+    pub(in crate::dispatcher) fn lock_test_bridge() -> TestBridgeGuard {
         let guard = TEST_BRIDGE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = BatchBridge::init(64, 65_536, 16, 1);
+        let _ = BatchBridge::init(1);
         let bridge = BatchBridge::get().expect("global BatchBridge initialized");
         drain_bridge_batches(bridge);
         TestBridgeGuard {
@@ -562,6 +577,7 @@ mod tests {
             body: Bytes::new(),
             path_params: Bytes::new(),
             peer_addr: None,
+            custom_method: Bytes::new(),
             reply: tx,
         };
         (req, rx)

@@ -1,7 +1,5 @@
 """Unit tests for DatabricksTokenProvider credential resolution, OAuth M2M, and caching."""
 
-from __future__ import annotations
-
 import base64
 import threading
 import time
@@ -39,7 +37,7 @@ class _OAuthServerState:
 
 
 @pytest.fixture
-def start_oauth_server() -> Iterator[Any]:
+def start_oauth_server() -> "Iterator[Any]":
     """Yield a factory that starts a loopback ``/oidc/v1/token`` HTTP server and shuts it down after the test."""
     servers: list[ThreadingHTTPServer] = []
 
@@ -84,7 +82,7 @@ def start_oauth_server() -> Iterator[Any]:
         srv.server_close()
 
 
-def test_pat_wins_over_env_and_config_file(tmp_path: Path) -> None:
+def test_pat_wins_over_env_and_config_file(tmp_path: "Path") -> None:
     """Explicit PAT takes precedence over environment variables and config-file tokens."""
     cfg_file = tmp_path / ".databrickscfg"
     cfg_file.write_text("[DEFAULT]\ntoken = cfg-tok\n", encoding="utf-8")
@@ -233,7 +231,7 @@ def test_environ_resolution_prefers_token_then_oauth(start_oauth_server: Any) ->
     assert len(state.requests) == 1
 
 
-def test_config_file_default_and_named_profiles(tmp_path: Path, start_oauth_server: Any) -> None:
+def test_config_file_default_and_named_profiles(tmp_path: "Path", start_oauth_server: Any) -> None:
     """Config file resolves DEFAULT PAT and named OAuth profiles without bleeding DEFAULT into named sections."""
     cfg_file = tmp_path / ".databrickscfg"
     cfg_file.write_text(

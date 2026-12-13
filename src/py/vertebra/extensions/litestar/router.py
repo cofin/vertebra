@@ -1,7 +1,5 @@
 """Litestar v2 and v3 route extraction and typed path parameter conversion for Rust matchit 0.9."""
 
-from __future__ import annotations
-
 import contextlib
 import weakref
 from typing import TYPE_CHECKING, Any
@@ -36,7 +34,7 @@ __all__ = (
 _EXECUTED_AUTOWIRE_PLUGINS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
-class ExtractedRoute(_BaseExtractedRoute, frozen=True, gc=False, kw_only=True):
+class ExtractedRoute(_BaseExtractedRoute, frozen=True, kw_only=True):
     """Pre-compiled Litestar route entry indexed by stable uint64 handler_id."""
 
     route: Any = None
@@ -102,7 +100,7 @@ def extract_route_entries(app: Any) -> list[ExtractedRoute]:
     return list(extract_routes(app).routes.values())
 
 
-def _claim_autowire_plugins(target: Any) -> Iterator[tuple[Any, Callable[[Any], Any]]]:
+def _claim_autowire_plugins(target: Any) -> "Iterator[tuple[Any, Callable[[Any], Any]]]":
     """Yield each unexecuted AutowirePlugin and its on_app_init hook after marking it executed."""
     raw_plugins = getattr(target, "plugins", None)
     plugins = getattr(raw_plugins, "plugins", raw_plugins) or ()

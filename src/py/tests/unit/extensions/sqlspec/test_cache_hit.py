@@ -1,10 +1,14 @@
 """Unit tests for Vertebra SQLSpec cached statement executor dispatch."""
 
-from __future__ import annotations
-
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import partial
+from threading import Barrier
 from typing import Any, Literal, cast
 
 import pytest
+from sqlspec.core import DriverParameterProfile, ParameterStyle, ParameterStyleConfig, StatementConfig
+from sqlspec.core.cache import get_cache_config
 from sqlspec.driver import (
     AsyncCachedStatementExecutor,
     SyncCachedStatementExecutor,
@@ -40,26 +44,143 @@ from vertebra.db.driver import DelegatedAsyncDatabaseDriver
 from vertebra.extensions.sqlspec._driver import (
     BaseAsyncDriver,
     BaseSyncDriver,
+    build_cached_statement_config,
+    native_statement_config,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery.driver import BigQueryAsyncDriver, BigQuerySyncDriver
+from vertebra.extensions.sqlspec.adapters.duckdb.core import driver_profile as duckdb_profile
 from vertebra.extensions.sqlspec.adapters.duckdb.driver import DuckDBAsyncDriver, DuckDBSyncDriver
 from vertebra.extensions.sqlspec.adapters.mssql.driver import MSSQLAsyncDriver, MSSQLSyncDriver
+from vertebra.extensions.sqlspec.adapters.mysql.core import driver_profile as mysql_profile
 from vertebra.extensions.sqlspec.adapters.mysql.driver import MySQLAsyncDriver, MySQLSyncDriver
 from vertebra.extensions.sqlspec.adapters.oracle.driver import OracleAsyncDriver, OracleSyncDriver
 from vertebra.extensions.sqlspec.adapters.postgres.driver import PostgresAsyncDriver, PostgresSyncDriver
 from vertebra.extensions.sqlspec.adapters.spanner.driver import SpannerAsyncDriver, SpannerSyncDriver
 from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver, SQLiteSyncDriver
+from vertebra.utils.serializers import decode_json, encode_json
+
+
+def test_statement_templates_isolate_driver_and_cache_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The compiled cache switch selects the template without exposing mutable state to drivers."""
+    calls = 0
+
+    def factory() -> DriverParameterProfile:
+        nonlocal calls
+        calls += 1
+        return mysql_profile()
+
+    setting = get_cache_config()
+    for enabled in (True, False, True):
+        monkeypatch.setattr(setting, "compiled_cache_enabled", enabled)
+        for build in (
+            partial(build_cached_statement_config, "mysql", factory),
+            partial(build_cached_statement_config, "duckdb", duckdb_profile),
+            partial(native_statement_config, "sqlite", ParameterStyle.QMARK),
+        ):
+            first = build()
+            assert first.enable_caching is enabled
+            first.enable_caching = not enabled
+            first.parameter_config.json_serializer = str
+            first.parameter_config.type_coercion_map[bytes] = repr
+            second = build()
+            assert first is not second
+            assert first.parameter_validator is not second.parameter_validator
+            assert first.parameter_converter is not second.parameter_converter
+            assert second.enable_caching is enabled
+            assert second.parameter_config.json_serializer is encode_json
+            assert second.parameter_config.json_deserializer is decode_json
+            assert bytes not in second.parameter_config.type_coercion_map
+    assert calls == 2
+
+
+def test_cached_profile_construction_across_threads() -> None:
+    """A concurrent first use resolves a profile once and gives each driver independent coercions."""
+    start = Barrier(8)
+    profiles: list[DriverParameterProfile] = []
+
+    def factory() -> DriverParameterProfile:
+        profile = mysql_profile()
+        profiles.append(profile)
+        return profile
+
+    def build(_: int) -> StatementConfig:
+        start.wait(timeout=5)
+        return build_cached_statement_config("mysql", factory)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        configs = list(pool.map(build, range(8)))
+    assert len(profiles) == 1
+    assert len({id(config.parameter_config.type_coercion_map) for config in configs}) == 8
+    assert all(config.parameter_config.type_coercion_map[dict] is encode_json for config in configs)
+
+
+def test_statement_config_customizations_do_not_pollute_defaults() -> None:
+    """Custom codecs, transformations, and unhashable callables apply only to their own query."""
+
+    @dataclass(slots=True)
+    class Factory:
+        calls: list[DriverParameterProfile]
+
+        def __call__(self) -> DriverParameterProfile:
+            profile = mysql_profile()
+            self.calls.append(profile)
+            return profile
+
+    @dataclass(slots=True)
+    class Coercion:
+        def __call__(self, value: Any) -> str:
+            return str(value)
+
+    def transform(sql: str, params: Any) -> tuple[str, Any]:
+        return sql.upper(), params
+
+    factory = Factory([])
+    with pytest.raises(TypeError):
+        hash(factory)
+    for _ in range(2):
+        assert build_cached_statement_config("mysql", factory).dialect == "mysql"
+    assert len(factory.calls) == 2
+    custom = build_cached_statement_config(
+        "duckdb",
+        duckdb_profile,
+        json_serializer=repr,
+        json_deserializer=str,
+        custom_type_coercions={bytes: str},
+        output_transformer=transform,
+        enable_validation=False,
+    )
+    assert not custom.enable_validation
+    assert custom.parameter_config.json_serializer is repr
+    assert custom.parameter_config.json_deserializer is str
+    assert custom.parameter_config.type_coercion_map[bytes] is str
+    assert custom.parameter_config.output_transformer is transform
+    default = build_cached_statement_config("duckdb", duckdb_profile)
+    assert default.enable_validation
+    assert default.parameter_config.output_transformer is None
+    assert default.parameter_config.json_serializer is encode_json
+    assert bytes not in default.parameter_config.type_coercion_map
+    coercion = Coercion()
+    with pytest.raises(TypeError):
+        hash(coercion)
+    for handler in (coercion, str, repr):
+        native = native_statement_config("sqlite", ParameterStyle.QMARK, type_coercion_map={bytes: handler})
+        assert native.parameter_config.type_coercion_map[bytes] is handler
+    assert not native_statement_config("sqlite", ParameterStyle.QMARK, enable_caching=False).enable_caching
+    explicit = ParameterStyleConfig(default_parameter_style=ParameterStyle.NAMED_AT)
+    assert (
+        native_statement_config("sqlite", ParameterStyle.QMARK, parameter_config=explicit).parameter_config is explicit
+    )
 
 
 class _SingleCallSyncCursor(RecordingSyncCursor):
     """Sync cursor double propagating configured errors, rowcount, and lastrowid."""
 
-    _driver: _SingleCallSyncNative
+    _driver: "_SingleCallSyncNative"
 
-    def __init__(self, driver: _SingleCallSyncNative) -> None:
+    def __init__(self, driver: "_SingleCallSyncNative") -> None:
         super().__init__(driver)
 
-    def execute(self, sql: str, parameters: Any = None) -> _SingleCallSyncCursor:
+    def execute(self, sql: str, parameters: Any = None) -> "_SingleCallSyncCursor":
         if self._driver.fail_with is not None:
             raise self._driver.fail_with
         super().execute(sql, parameters)
@@ -72,7 +193,7 @@ class _SingleCallSyncCursor(RecordingSyncCursor):
 class _SingleCallSyncClient:
     """Sync client double recording single-call fetch_rows and execute_dml invocations."""
 
-    def __init__(self, driver: _SingleCallSyncNative) -> None:
+    def __init__(self, driver: "_SingleCallSyncNative") -> None:
         self._driver = driver
 
     def fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
@@ -143,12 +264,12 @@ class _SingleCallSyncNative(RecordingSyncNativeDriver):
 class _SingleCallAsyncCursor(RecordingAsyncCursor):
     """Async cursor double propagating configured errors, rowcount, and lastrowid."""
 
-    _driver: _SingleCallAsyncNative
+    _driver: "_SingleCallAsyncNative"
 
-    def __init__(self, driver: _SingleCallAsyncNative) -> None:
+    def __init__(self, driver: "_SingleCallAsyncNative") -> None:
         super().__init__(driver)
 
-    async def execute(self, sql: str, parameters: Any = None) -> _SingleCallAsyncCursor:
+    async def execute(self, sql: str, parameters: Any = None) -> "_SingleCallAsyncCursor":
         self._driver.awaited += 1
         if self._driver.fail_with is not None:
             raise self._driver.fail_with
@@ -162,7 +283,7 @@ class _SingleCallAsyncCursor(RecordingAsyncCursor):
 class _SingleCallAsyncClient:
     """Async client double recording single-call fetch_rows and execute_dml invocations."""
 
-    def __init__(self, driver: _SingleCallAsyncNative) -> None:
+    def __init__(self, driver: "_SingleCallAsyncNative") -> None:
         self._driver = driver
 
     async def fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
@@ -917,6 +1038,10 @@ def test_cached_statement_executors_conform_to_sqlspec_protocols() -> None:
 
 
 _WATCHED_CACHE_HIT_HOOKS = (
+    "build_statement_result",
+    "dispatch_execute",
+    "create_execution_result",
+    "dispatch_statement_execution",
     "with_cursor",
     "collect_rows",
     "resolve_rowcount",
@@ -969,7 +1094,12 @@ async def test_subclass_overriding_watched_hook_declines_executor(
     )
     await settle(mode, adapter.execute(sql))
     override_calls = 0
-    await settle(mode, adapter.execute(sql))
+    if hook_name == "handle_database_exceptions":
+        adapter.connection.fail_with = ProgrammingError("syntax error")
+        with pytest.raises(SQLParsingError):
+            await settle(mode, adapter.execute(sql))
+    else:
+        await settle(mode, adapter.execute(sql))
     assert override_calls == 1
 
 

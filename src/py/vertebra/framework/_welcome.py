@@ -6,8 +6,6 @@ slate/indigo backdrop, the Vertebra Isometric Axial Vertebrae SVG mark, a
 quickstart route snippet, active endpoint pills, and documentation links.
 """
 
-from __future__ import annotations
-
 import functools
 import html
 import importlib.resources
@@ -26,7 +24,7 @@ from vertebra.utils.config_tools import get_env, is_env_set
 from vertebra.utils.humanize import pluralize
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
 
 __all__ = (
     "WelcomePageRenderer",
@@ -100,7 +98,7 @@ class WelcomePageRenderer:
     __slots__ = ()
 
     @classmethod
-    def collect_snapshot(cls, app: Vertebra) -> WelcomeSnapshot:
+    def collect_snapshot(cls, app: "Vertebra") -> WelcomeSnapshot:
         """Collect runtime topology, interpreter state, and registered routes from ``app``."""
         gil_enabled_fn = getattr(sys, "_is_gil_enabled", None)
         is_free_threaded = bool(FREE_THREADED or (callable(gil_enabled_fn) and not gil_enabled_fn()))
@@ -165,7 +163,7 @@ class WelcomePageRenderer:
         )
 
     @classmethod
-    def render_html(cls, app: Vertebra) -> str:
+    def render_html(cls, app: "Vertebra") -> str:
         """Render the complete offline-ready HTML5 welcome page for ``app``."""
         snap = cls.collect_snapshot(app)
         esc = cls._escape
@@ -193,7 +191,7 @@ class WelcomePageRenderer:
         return _TEMPLATE_TOKEN_RE.sub(lambda match: tokens[match.group(1)], cls._load_compiled_welcome_template())
 
     @classmethod
-    def make_handler(cls, app: Vertebra) -> Callable[[], Response]:
+    def make_handler(cls, app: "Vertebra") -> Callable[[], Response]:
         """Create the zero-argument ``GET /`` handler returning an HTML ``Response`` for ``app``."""
 
         def handle_welcome() -> Response:

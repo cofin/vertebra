@@ -226,7 +226,7 @@ pub struct PostgresConnection {
 }
 
 impl PostgresConnection {
-    /// Monotonic connection generation assigned by the parent [`SessionHandle`].
+    /// Monotonic connection generation assigned by the parent [`crate::session::SessionHandle`].
     pub const fn generation(&self) -> u64 {
         self.generation
     }

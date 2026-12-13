@@ -1,7 +1,5 @@
 """Cloud and internal platform runtime adapter, cgroup v2 sizing, z-pages, and lame-duck drain."""
 
-from __future__ import annotations
-
 import array
 import asyncio
 import collections.abc
@@ -83,7 +81,7 @@ class CgroupQuota(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         memory_max_path: str | Path = "/sys/fs/cgroup/memory.max",
         host_cpus: int | None = None,
         fallback_cpus: int | None = None,
-    ) -> CgroupQuota:
+    ) -> "CgroupQuota":
         """Read Linux cgroup v2 cpu.max and memory.max to compute container-safe worker counts."""
         resolved_cpus = host_cpus or fallback_cpus or (os.cpu_count() or 1)
         cpu_cores = float(resolved_cpus)
@@ -229,7 +227,7 @@ class SHMAllocationPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         cls,
         name: str,
         size: int,
-        policy: SHMAllocationPolicy | None = None,
+        policy: "SHMAllocationPolicy | None" = None,
     ) -> tuple[int, str]:
         """Allocate an anonymous shared-memory file descriptor using policy or defaults."""
         active_policy = policy if policy is not None else cls()
@@ -301,7 +299,7 @@ class ZPagesRegistry:
         with self._lock:
             self._event_loops[name] = (loop, shard_id)
 
-    def register_loop_pool(self, name: str, pool: EventLoopPool) -> None:
+    def register_loop_pool(self, name: str, pool: "EventLoopPool") -> None:
         """Register an EventLoopPool for /taskz diagnostics across all shards."""
         with self._lock:
             self._loop_pools[name] = pool
@@ -326,7 +324,7 @@ class ZPagesRegistry:
                 lame_duck, worker_id, _prev_state = existing
                 self._workers[name] = (lame_duck, worker_id, state)
 
-    def register_loop_recorder(self, name: str, recorder: EventLoopRecorder) -> None:
+    def register_loop_recorder(self, name: str, recorder: "EventLoopRecorder") -> None:
         """Register an EventLoopRecorder so /varz exports its latest lag and active-task snapshots."""
         with self._lock:
             self._loop_recorders[name] = recorder
@@ -335,7 +333,7 @@ class ZPagesRegistry:
     def discover_adapters(
         cls,
         group: str = "vertebra.platform_adapters",
-    ) -> list[PlatformAdapter]:
+    ) -> "list[PlatformAdapter]":
         """Build PlatformAdapter instances from the plugins installed under group.
 
         Installed distributions are scanned and entry points loaded once per process for each
@@ -586,7 +584,7 @@ class ZPagesRegistry:
         return targets
 
     @staticmethod
-    def _serialize_loop_recorder(recorder: EventLoopRecorder) -> dict[str, Any]:
+    def _serialize_loop_recorder(recorder: "EventLoopRecorder") -> dict[str, Any]:
         """Serialize an EventLoopRecorder's per-shard latest samples and lag histogram for /varz."""
         latest = recorder.latest_by_shard()
         hist = recorder.lag_histogram()
@@ -622,7 +620,7 @@ class ZPagesRegistry:
             return None
 
     @staticmethod
-    def _snapshot_to_dict(snap: LoopTaskSnapshot) -> dict[str, Any]:
+    def _snapshot_to_dict(snap: "LoopTaskSnapshot") -> dict[str, Any]:
         return {
             "task_name": snap.task_name,
             "coro_qualname": snap.coro_qualname,
@@ -644,7 +642,7 @@ class HealthProbeServer:
         *,
         host: str = "127.0.0.1",
         port: int = 8000,
-        worker_runner: WorkerRunner | _WorkerRunnerMetrics | None = None,
+        worker_runner: "WorkerRunner | _WorkerRunnerMetrics | None" = None,
         metrics_provider: (
             collections.abc.Callable[
                 [],
@@ -912,7 +910,7 @@ class ZPagesPlugin(InitPlugin):
         """Return the managed LameDuckController instance."""
         return self._lame_duck
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Attach z-pages and lame-duck controllers to app state, DI, optional routes, and RPC hooks."""
         app_config.state[self._state_key] = self._zpages
         app_config.state["zpages"] = self._zpages
@@ -972,7 +970,7 @@ class ZPagesPlugin(InitPlugin):
 
         return record_response
 
-    def _append_zpage_routes(self, app_config: AppConfig) -> None:
+    def _append_zpage_routes(self, app_config: "AppConfig") -> None:
         """Mount diagnostic GET routes directly on the application when mount_routes is enabled."""
         occupied = {
             getattr(item, "path", None)

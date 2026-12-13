@@ -45,7 +45,6 @@ pub mod vector;
 // Re-exports for ergonomics
 pub use bridge::{
     BatchBridge, BridgeResponse, ResponseSink, ResponseStreamFrame, StreamDelivery, StreamSink,
-    WriteRequest,
 };
 pub use broker::{
     BrokerError, LeaseGrant, LeaseSlot, LeaseState, LeaseTableStats, MAX_POOL_PARTITIONS,

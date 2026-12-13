@@ -1,16 +1,18 @@
 """Schema hydration, recursive dictionary key transformation, and scalar value coercion."""
 
-from __future__ import annotations
-
+import threading
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from types import GenericAlias, UnionType
-from typing import Annotated, Any, Union, cast, get_args, get_origin, overload
+from typing import TYPE_CHECKING, Annotated, Any, Final, Union, cast, get_args, get_origin, overload
 from uuid import UUID
 
 import msgspec
+
+if TYPE_CHECKING:
+    from typing_extensions import TypeForm
 
 from vertebra.utils.type_guards import (
     dataclass_to_dict,
@@ -33,6 +35,7 @@ __all__ = (
 _SCHEMA_CACHE_MAX_SIZE = 1024
 _NULLABLE_UNION_ARG_COUNT = 2
 _MAPPING_TYPE_ARG_COUNT = 2
+_MISSING: Final[object] = object()
 _SEQUENCE_ORIGINS: frozenset[Any] = frozenset({list, tuple, set, frozenset, Sequence, Collection, Iterable})
 _SCALAR_PASSTHROUGH_TYPES: frozenset[type[Any]] = frozenset({str, int, float, bool, bytes, type(None)})
 
@@ -45,6 +48,7 @@ type _MsgspecFieldPlan = tuple[
     bool,
     Any,
 ]
+_MSGSPEC_FIELD_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
 _MSGSPEC_FIELD_CACHE: dict[type[Any], _MsgspecFieldPlan] = {}
 
 
@@ -60,11 +64,19 @@ def to_schema(data: Any, *, schema_type: None = None, normalize_nested: bool = F
 
 
 @overload
-def to_schema[T](data: Sequence[Any], *, schema_type: type[T], normalize_nested: bool = False) -> list[T]: ...
+def to_schema[T](data: Sequence[Any], *, schema_type: "TypeForm[T]", normalize_nested: bool = False) -> list[T]: ...
 
 
 @overload
-def to_schema[T](data: Any, *, schema_type: type[T], normalize_nested: bool = False) -> T: ...
+def to_schema[T](data: Any, *, schema_type: "TypeForm[T]", normalize_nested: bool = False) -> T: ...
+
+
+@overload
+def to_schema(data: Sequence[Any], *, schema_type: Any, normalize_nested: bool = False) -> list[Any]: ...
+
+
+@overload
+def to_schema(data: Any, *, schema_type: Any = None, normalize_nested: bool = False) -> Any: ...
 
 
 def to_schema(data: Any, *, schema_type: Any = None, normalize_nested: bool = False) -> Any:
@@ -105,62 +117,70 @@ def can_vectorcall_hydrate_schema(schema_type: Any) -> bool:
     return _msgspec_field_plan(schema_type)[3]
 
 
-def to_value_type[T](value: Any, value_type: type[T]) -> T:
+@overload
+def to_value_type[T](value: Any, value_type: "TypeForm[T]") -> T: ...
+
+
+@overload
+def to_value_type(value: Any, value_type: Any) -> Any: ...
+
+
+def to_value_type(value: Any, value_type: Any) -> Any:
     """Coerce a raw scalar or mapping value into ``value_type``."""
     if value is None:
-        return cast("T", value)
+        return value
     runtime_type: Any = value_type
     if runtime_type is Any or runtime_type is object:
-        return cast("T", value)
+        return value
 
     if is_typed_dict(value_type):
-        return cast("T", dict(value) if isinstance(value, Mapping) else value)
+        return _convert_typed_dict(value, value_type)
 
     if isinstance(runtime_type, type):
         try:
             if isinstance(value, runtime_type):
-                return cast("T", value)
+                return value
         except TypeError:
             pass
 
     if is_msgspec_struct_type(value_type):
-        return cast("T", _convert_msgspec(value, value_type, is_batch=False, normalize_nested=False))
+        return _convert_msgspec(value, value_type, is_batch=False, normalize_nested=False)
 
     if is_dataclass(value_type) or is_pydantic_model(value_type) or is_attrs_schema(value_type):
-        return cast("T", _hydrate_single_schema(value, value_type))
+        return _hydrate_single_schema(value, value_type)
 
     if value_type is bool:
         if isinstance(value, str):
             lowered = value.strip().lower()
             if lowered in {"1", "true", "yes", "on", "t", "y"}:
-                return cast("T", True)
+                return True
             if lowered in {"0", "false", "no", "off", "f", "n", ""}:
-                return cast("T", False)
-        return cast("T", bool(value))
+                return False
+        return bool(value)
 
     raw_value: Any = value
     if value_type is int:
-        return cast("T", int(raw_value))
+        return int(raw_value)
     if value_type is float:
-        return cast("T", float(raw_value))
+        return float(raw_value)
     if value_type is str:
-        return cast("T", str(value))
+        return str(value)
     if value_type is bytes:
         if isinstance(value, str):
-            return cast("T", value.encode("utf-8"))
-        return cast("T", bytes(raw_value))
+            return value.encode("utf-8")
+        return bytes(raw_value)
     if value_type is Decimal:
-        return cast("T", Decimal(str(value)))
+        return Decimal(str(value))
     if value_type is UUID:
-        return cast("T", UUID(str(value)))
+        return UUID(str(value))
     if value_type is Path:
-        return cast("T", Path(str(value)))
+        return Path(str(value))
     if value_type is datetime and isinstance(value, str):
-        return cast("T", datetime.fromisoformat(value))
+        return datetime.fromisoformat(value)
     if value_type is date and isinstance(value, str):
-        return cast("T", date.fromisoformat(value))
+        return date.fromisoformat(value)
     if value_type is time and isinstance(value, str):
-        return cast("T", time.fromisoformat(value))
+        return time.fromisoformat(value)
 
     return msgspec.convert(value, type=value_type, strict=False)
 
@@ -340,6 +360,7 @@ def _contains_msgspec_struct(target_type: Any) -> bool:
 
 def _msgspec_field_plan(schema_type: type[Any]) -> _MsgspecFieldPlan:
     """Compile and cache field metadata and batch conversion type for ``schema_type``."""
+    global _MSGSPEC_FIELD_CACHE
     cached = _MSGSPEC_FIELD_CACHE.get(schema_type)
     if cached is not None:
         return cached
@@ -371,22 +392,57 @@ def _msgspec_field_plan(schema_type: type[Any]) -> _MsgspecFieldPlan:
         has_nested_struct,
         list_type,
     )
-    if len(_MSGSPEC_FIELD_CACHE) >= _SCHEMA_CACHE_MAX_SIZE:
-        _MSGSPEC_FIELD_CACHE.pop(next(iter(_MSGSPEC_FIELD_CACHE)), None)
-    _MSGSPEC_FIELD_CACHE[schema_type] = plan
+    with _MSGSPEC_FIELD_CACHE_LOCK:
+        existing = _MSGSPEC_FIELD_CACHE.get(schema_type)
+        if existing is not None:
+            return existing
+        updated = dict(_MSGSPEC_FIELD_CACHE)
+        while len(updated) >= _SCHEMA_CACHE_MAX_SIZE:
+            updated.pop(next(iter(updated)), None)
+        updated[schema_type] = plan
+        _MSGSPEC_FIELD_CACHE = updated
     return plan
+
+
+def _convert_typed_dict(item: Any, schema_type: Any) -> Any:
+    """Validate and coerce ``item`` into a ``TypedDict`` via ``msgspec.convert``."""
+    if isinstance(item, Mapping):
+        return msgspec.convert(item, type=schema_type, strict=False, from_attributes=True)
+    if is_msgspec_struct(item):
+        return msgspec.convert(msgspec.to_builtins(item), type=schema_type, strict=False, from_attributes=True)
+    if is_dataclass_instance(item):
+        return msgspec.convert(dataclass_to_dict(item), type=schema_type, strict=False, from_attributes=True)
+
+    declared_keys: frozenset[str] = getattr(schema_type, "__required_keys__", frozenset()) | getattr(
+        schema_type, "__optional_keys__", frozenset()
+    )
+    extracted: dict[str, Any] = {}
+    for key in declared_keys:
+        attr_val = getattr(item, key, _MISSING)
+        if attr_val is not _MISSING:
+            extracted[key] = attr_val
+
+    if extracted:
+        return msgspec.convert(extracted, type=schema_type, strict=False, from_attributes=True)
+
+    if isinstance(item, Iterable) and not isinstance(item, (str, bytes, bytearray, memoryview)):
+        try:
+            mapped = dict(item)
+        except (TypeError, ValueError):
+            mapped = None
+        if mapped is not None:
+            return msgspec.convert(mapped, type=schema_type, strict=False, from_attributes=True)
+
+    if not isinstance(item, type) and (hasattr(item, "__dict__") or getattr(type(item), "__slots__", None) is not None):
+        return msgspec.convert(extracted, type=schema_type, strict=False, from_attributes=True)
+
+    return msgspec.convert(item, type=schema_type, strict=False, from_attributes=True)
 
 
 def _hydrate_single_schema(item: Any, schema_type: Any) -> Any:
     """Hydrate a single row or mapping into a non-Struct ``schema_type``."""
     if is_typed_dict(schema_type):
-        if isinstance(item, Mapping):
-            return dict(item)
-        if is_dataclass_instance(item):
-            return dataclass_to_dict(item)
-        if is_msgspec_struct(item):
-            return msgspec.structs.asdict(item)
-        return dict(item)
+        return _convert_typed_dict(item, schema_type)
 
     if isinstance(schema_type, type):
         try:
@@ -412,7 +468,7 @@ def _hydrate_single_schema(item: Any, schema_type: Any) -> Any:
     if is_attrs_schema(schema_type) and isinstance(item, Mapping):
         return schema_type(**item)
 
-    if isinstance(item, Mapping) and callable(schema_type):
+    if isinstance(item, Mapping) and callable(schema_type) and get_origin(schema_type) is None:
         return schema_type(**item)
 
     return msgspec.convert(item, type=schema_type, strict=False)

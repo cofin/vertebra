@@ -172,9 +172,9 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
             None,
             None,
             None,
-            true,
-            true,
-            true,
+            false,
+            false,
+            false,
             None,
             None,
             None,
@@ -375,4 +375,23 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
 #[pyfunction]
 pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
     new_broker_engine_pycapsule(py, Arc::new(DuckDBBrokerBackend::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broker_pool_leaves_optional_extensions_unloaded() {
+        let broker = DuckDBBrokerBackend::new();
+        let pool = broker.open_pool(":memory:", 1).unwrap();
+        let entry = broker.pools.get(pool).unwrap();
+        let result = entry.inner.query_sql(
+            "SELECT extension_name FROM duckdb_extensions() WHERE loaded AND extension_name IN ('parquet', 'httpfs')".into(),
+            BoundParams::Empty,
+            &entry.inner.register_cancel_flag(),
+        ).unwrap();
+        broker.close_pool(pool);
+        assert!(result.rows.is_empty());
+    }
 }

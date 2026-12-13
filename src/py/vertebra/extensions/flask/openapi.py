@@ -1,7 +1,5 @@
 """OpenAPI 3.1.0 schema extraction and configurable Scalar/Swagger/AsyncAPI docs for Flask."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions._web.wsgi_shared import build_openapi_operation
@@ -77,7 +75,7 @@ def extract_openapi_schema(
 
 
 def attach_openapi_docs(
-    app: Flask | Any,
+    app: "Flask | Any",
     config: OpenAPIConfig | None = None,
     *,
     openapi_schema: dict[str, Any] | None = None,

@@ -1,7 +1,5 @@
 """Unit tests for RSGI, ASGI, and WSGI TechEmpower data benchmark apps."""
 
-from __future__ import annotations
-
 import asyncio
 import io
 import sys
@@ -33,7 +31,7 @@ from tools.benchmarks.apps.data_wsgi import (
     wsgi_app,
 )
 
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.utils.serializers import decode_json
 
 

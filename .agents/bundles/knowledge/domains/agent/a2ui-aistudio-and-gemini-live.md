@@ -16,12 +16,18 @@ generated:
   at: "2026-12-10T22:36:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-12-13T16:48:28Z"
+    commit: d64def3b
+  - by: agent:flow-executor
     at: "2026-12-11T01:52:33Z"
     commit: ed4e3a6b
   - by: agent:flow-learn
     at: "2026-12-10T22:36:00Z"
     commit: 045964f1
 sources:
+  - id: export-child
+    resource: repo:src/py/tests/unit/agent/test_aistudio_export.py::_node_command
+    title: Node executable selection and server teardown
   - id: a2ui-protocol
     resource: repo:src/py/vertebra/agent/ui/a2ui.py
     title: "A2UI v1.0 constants, MCP capability negotiation, and A2A extension helpers"
@@ -35,7 +41,7 @@ sources:
     resource: repo:src/py/vertebra/agent/mcp/models.py
     title: "A2UI protocol constants shared with the MCP models"
   - id: a2ui-registry
-    resource: repo:src/py/vertebra/agent/mcp/registry.py::ToolRegistry.mcp_tool_visible
+    resource: repo:src/py/vertebra/agent/mcp/registry/core.py::ToolRegistry.mcp_tool_visible
     title: "SEP-1865 and A2UI tool visibility and capability projection"
   - id: a2ui-service
     resource: repo:src/py/vertebra/agent/mcp/service.py::MCPCore
@@ -97,6 +103,8 @@ The TypeScript client mirrors the receiving side: [`A2UISurfaceStore`](../../../
 
 ## 3. Google AI Studio Build export
 
+For local export tests, resolve `process.execPath` through the selected Node command and launch that executable directly. A version manager such as Volta can leave the server running when the wrapper receives `terminate()`. Wait for process exit and drain captured output to EOF so the reader also exits [^export-child].
+
 AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0:3000`, reads `metadata.json`, and supplies secrets declared in `.env.example`; the app never asks the user for an API key. [`export_aistudio_app(app, output_path, *, runtime="web", include_mocks=True, force=False, app_name=None, description=None)`](../../../../../src/py/vertebra/agent/aistudio/exporter.py)[^aistudio-exporter] follows those rules.
 
 - **Source introspection**: accepts an `MCPServer`, `MCPCore`, `ToolRegistry`, a Vertebra or host application with `AgentServices` (MCP, A2A card, ACP path), or a `litestar-mcp` app, and collects tools with `exposure="mcp"`. Name and description come from the arguments, then the MCP config or A2A card, then defaults.
@@ -131,7 +139,7 @@ AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0
 [^a2ui-builder]: `src/py/vertebra/agent/ui/builder.py::Surface` — `Surface`, `SurfaceTemplate`, component structs, and A2UI message projection.
 [^a2ui-html]: `src/py/vertebra/agent/ui/html_fallback.py::render_sep1865_html` — Escaped SEP-1865 HTML fallback with a restrictive CSP.
 [^a2ui-models]: `src/py/vertebra/agent/mcp/models.py` — `A2UI_*` protocol constants.
-[^a2ui-registry]: `src/py/vertebra/agent/mcp/registry.py::ToolRegistry.mcp_tool_visible` — SEP-1865 and A2UI visibility, `a2ui_binding`, and `has_a2ui_surface`.
+[^a2ui-registry]: `src/py/vertebra/agent/mcp/registry/core.py::ToolRegistry.mcp_tool_visible` — SEP-1865 and A2UI visibility, `a2ui_binding`, and `has_a2ui_surface`.
 [^a2ui-service]: `src/py/vertebra/agent/mcp/service.py::MCPCore` — `_prepare_a2ui_tool_call` reserved-tool gate and renderer data model scoping.
 [^a2ui-server]: `src/py/vertebra/agent/mcp/server.py::MCPServer` — `tool(ui=...)` resource registration and `_merge_ui_meta`.
 [^a2ui-ts]: `src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore` — TypeScript A2UI surface store, projection, and HTML rendering.
@@ -139,3 +147,4 @@ AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0
 [^aistudio-cli]: `src/py/vertebra/cli/ai/export.py` — `vtb ai export aistudio` options.
 [^gemini-live]: `src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge` — Gemini Live WebSocket relay, server-side credentials, and confirmed tool dispatch.
 [^a2ui-spec]: A2UI v1.0 specification — protocol messages, MCP extension, and A2A extension.
+[^export-child]: `src/py/tests/unit/agent/test_aistudio_export.py::_node_command` — Node executable selection and server teardown.

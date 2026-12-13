@@ -1,7 +1,5 @@
 """ArrowQuerySetMixin and ArrowQuerySet for zero-copy Arrow, Polars, and Struct projections in Django."""
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, cast
@@ -23,7 +21,7 @@ _logger = logging.getLogger(__name__)
 class ArrowQuerySetMixin:
     """Mixin adding ``to_arrow()``, ``to_polars()``, ``to_schema()``, and ``from_arrow()`` to Django QuerySets."""
 
-    def to_arrow(self, *, fields: Sequence[str] | None = None) -> Any:
+    def to_arrow(self, *, fields: "Sequence[str] | None" = None) -> Any:
         """Execute this QuerySet and return a ``pyarrow.Table`` via native Arrow path when available."""
         pa = import_optional("pyarrow")
         if pa is None:
@@ -44,7 +42,7 @@ class ArrowQuerySetMixin:
             return pa.Table.from_pydict(arrays)
         return pa.Table.from_pydict({col: [rec.get(col) for rec in records] for col in cols})
 
-    def to_polars(self, *, fields: Sequence[str] | None = None) -> Any:
+    def to_polars(self, *, fields: "Sequence[str] | None" = None) -> Any:
         """Execute this QuerySet and return a ``polars.DataFrame`` via Arrow zero-copy handoff."""
         pl = import_optional("polars")
         arrow_table = self.to_arrow(fields=fields)
@@ -52,7 +50,7 @@ class ArrowQuerySetMixin:
             return pl.from_arrow(arrow_table)
         return arrow_table
 
-    def to_schema[T](self, schema_type: type[T], *, fields: Sequence[str] | None = None) -> list[T]:
+    def to_schema[T](self, schema_type: type[T], *, fields: "Sequence[str] | None" = None) -> list[T]:
         """Project QuerySet rows directly into ``schema_type`` bypassing Django Model instantiation."""
         target_fields = tuple(fields) if fields is not None else _struct_fields(schema_type)
         values_list_fn = getattr(self, "values_list", None)
@@ -88,7 +86,7 @@ class ArrowQuerySetMixin:
             records_attr.extend(rows)
         return rows
 
-    def _extract_records(self, fields: Sequence[str] | None = None) -> tuple[list[str], list[dict[str, Any]]]:
+    def _extract_records(self, fields: "Sequence[str] | None" = None) -> tuple[list[str], list[dict[str, Any]]]:
         """Extract column names and row dictionaries from this QuerySet."""
         values_fn = getattr(self, "values", None)
         if callable(values_fn):
@@ -108,7 +106,7 @@ class ArrowQuerySetMixin:
         cols = list(fields) if fields else (list(records[0].keys()) if records else [])
         return cols, records
 
-    def _try_native_select_to_arrow(self, fields: Sequence[str] | None = None) -> Any | None:
+    def _try_native_select_to_arrow(self, fields: "Sequence[str] | None" = None) -> Any | None:
         """Route compiled Django QuerySet SQL directly to connection ``select_to_arrow()`` when supported."""
         target: Any = self
         if fields:
@@ -157,7 +155,7 @@ class ArrowQuerySet(ArrowQuerySetMixin):
         self._records: list[dict[str, Any]] = []
 
     @classmethod
-    def from_records(cls, records: Iterable[dict[str, Any]], *, model: Any = None) -> ArrowQuerySet:
+    def from_records(cls, records: Iterable[dict[str, Any]], *, model: Any = None) -> "ArrowQuerySet":
         """Construct an in-memory ``ArrowQuerySet`` seeded with ``records``."""
         qs = cls(model=model)
         qs._records = [dict(r) for r in records]

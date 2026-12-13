@@ -9,11 +9,11 @@ import vertebra
 import vertebra.framework
 from vertebra._vertebra import Request
 from vertebra.build.codegen._metadata import RouteCollector
-from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import RouteNameCollisionError
 from vertebra.framework._router import Controller, Route, Router, WebSocketRouteOptions, get, handler_id, websocket
 from vertebra.framework._websocket import WebSocket
-from vertebra.framework.security.plugin import SecurityPlugin
+from vertebra.framework.app import Vertebra
+from vertebra.framework.security import SecurityPlugin
 from vertebra.framework.security.websocket import MemoryWebSocketConnectTokenStore, WebSocketSecurityConfig
 from vertebra.typing import ImproperConfigurationError
 

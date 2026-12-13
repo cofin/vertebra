@@ -1,7 +1,5 @@
 """SQLAlchemy 2.1 synchronous and asynchronous dialects for Microsoft SQL Server (+vtb / +vertebra)."""
 
-from __future__ import annotations
-
 import re
 from typing import Any
 

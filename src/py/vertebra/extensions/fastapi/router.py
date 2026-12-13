@@ -1,7 +1,5 @@
 """FastAPI APIRoute extraction and typed path parameter conversion for Rust matchit 0.9."""
 
-from __future__ import annotations
-
 import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -47,7 +45,7 @@ _ANNOTATION_TYPE_NAMES: dict[Any, str] = {
 }
 
 
-class ExtractedRoute(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ExtractedRoute(msgspec.Struct, frozen=True, kw_only=True):
     """Pre-compiled FastAPI APIRoute descriptor indexed by stable uint64 handler_id."""
 
     handler_id: int

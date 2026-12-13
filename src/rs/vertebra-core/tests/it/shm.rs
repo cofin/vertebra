@@ -357,7 +357,8 @@ fn tiered_ring_set_default_absorbs_256_burst_active_mask_and_zero_copy_drain() {
         set.send_response(i, 200, b"\x04host\x09\x00localhost", b"ok")
             .expect("300 small responses must fit without overflow");
     }
-    assert_eq!(set.active_tier_mask(), 0b0001);
+    assert_eq!(set.active_tier_mask(), 0);
+    assert!(set.has_any_data());
 
     let mut seen = Vec::with_capacity(300);
     let drained = set
@@ -402,6 +403,8 @@ fn tiered_ring_set_default_absorbs_256_burst_active_mask_and_zero_copy_drain() {
         headers_len: 0,
         body_offset: 15,
         body_len: 13,
+        custom_method_len: 0,
+        _reserved: [0; 7],
     };
     let src_snap = BatchSnapshot::new(payload.to_vec(), vec![node]);
     req_ring
@@ -534,7 +537,7 @@ fn stream_frames_preserve_cross_size_order_and_unary_flags() {
 #[test]
 fn stream_frames_validate_lengths_capacity_and_transport_backend() {
     use vertebra_core::transport::ring_pair::{
-        RESPONSE_STREAM_MAGIC, ResponseData, RingPair, RingPairConfig, RingPairError,
+        RESPONSE_FRAME_MAGIC, ResponseData, RingPair, RingPairConfig, RingPairError,
     };
     use vertebra_core::transport::{Transport, TransportError};
     let pair = RingPair::create(RingPairConfig::compact()).unwrap();
@@ -555,9 +558,21 @@ fn stream_frames_validate_lengths_capacity_and_transport_backend() {
         ResponseData::parse_frame(&[0; 32]),
         Err(RingPairError::InvalidResponse("bad magic"))
     ));
+    let mut legacy_vres = vec![0; 20];
+    legacy_vres[..4].copy_from_slice(&0x56_52_45_53u32.to_le_bytes());
+    assert!(matches!(
+        ResponseData::parse_frame(&legacy_vres),
+        Err(RingPairError::InvalidResponse("bad magic"))
+    ));
+    let mut legacy_vrsf = vec![0; 22];
+    legacy_vrsf[..4].copy_from_slice(&0x56_52_53_46u32.to_le_bytes());
+    assert!(matches!(
+        ResponseData::parse_frame(&legacy_vrsf),
+        Err(RingPairError::InvalidResponse("bad magic"))
+    ));
     let mut truncated = vec![0; 32];
-    truncated[..4].copy_from_slice(&RESPONSE_STREAM_MAGIC.to_le_bytes());
-    truncated[18..22].copy_from_slice(&100u32.to_le_bytes());
+    truncated[..4].copy_from_slice(&RESPONSE_FRAME_MAGIC.to_le_bytes());
+    truncated[20..24].copy_from_slice(&100u32.to_le_bytes());
     assert!(matches!(
         ResponseData::parse_frame(&truncated),
         Err(RingPairError::InvalidResponse("truncated"))
@@ -612,6 +627,89 @@ fn stream_frame_backpressure_waits_until_the_reader_releases_a_slot() {
     pair.drain_frames_with(8, |frame| bodies.push(frame.body.to_vec()))
         .unwrap();
     assert_eq!(bodies, vec![b"a".to_vec(), b"b".to_vec()]);
+}
+
+#[test]
+fn wire_v2_shm_small_flags_overflow_and_custom_methods_roundtrip() {
+    use std::borrow::Cow;
+    use vertebra_core::ipc::{FLAG_FINAL, FLAG_STREAMING, FLAG_TRAILERS};
+    use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+    use vertebra_core::transport::{
+        BatchSnapshot, InProcessRequest, METHOD_TAG_CUSTOM, method_tag_from_str,
+    };
+
+    let pair = RingPair::create(RingPairConfig::compact()).unwrap();
+    let small_flags = FLAG_STREAMING | FLAG_FINAL;
+    pair.send_response_with_flags(7, 200, small_flags, b"", b"ok")
+        .unwrap();
+    let mut drained_flags = Vec::new();
+    pair.drain_frames_with(4, |frame| {
+        drained_flags.push((
+            frame.correlation_id,
+            frame.status,
+            frame.flags,
+            frame.body.to_vec(),
+        ));
+    })
+    .unwrap();
+    assert_eq!(drained_flags, vec![(7, 200, small_flags, b"ok".to_vec())]);
+
+    #[cfg(unix)]
+    {
+        let overflow_flags = FLAG_STREAMING | FLAG_TRAILERS | FLAG_FINAL;
+        let overflow_body = vec![0xCDu8; pair.response_rings.xlarge.payload_capacity() + 1024];
+        pair.send_response_with_flags(8, 206, overflow_flags, b"", &overflow_body)
+            .unwrap();
+        let mut overflow_seen = None;
+        pair.drain_frames_with(4, |frame| {
+            overflow_seen = Some((
+                frame.correlation_id,
+                frame.status,
+                frame.flags,
+                frame.body.len(),
+            ));
+        })
+        .unwrap();
+        assert_eq!(
+            overflow_seen,
+            Some((8, 206, overflow_flags, overflow_body.len()))
+        );
+    }
+
+    let req_std = InProcessRequest::new(
+        method_tag_from_str("TRACE"),
+        1,
+        10,
+        100,
+        bytes::Bytes::from_static(b"/trace"),
+        bytes::Bytes::new(),
+        bytes::Bytes::new(),
+        bytes::Bytes::new(),
+        bytes::Bytes::new(),
+    );
+    let req_custom = InProcessRequest::new(
+        METHOD_TAG_CUSTOM,
+        1,
+        11,
+        101,
+        bytes::Bytes::from_static(b"/dav"),
+        bytes::Bytes::new(),
+        bytes::Bytes::new(),
+        bytes::Bytes::from_static(b"body"),
+        bytes::Bytes::new(),
+    )
+    .try_with_custom_method(bytes::Bytes::from_static(b"PROPFIND"))
+    .unwrap();
+    let src = BatchSnapshot::from_inprocess(vec![req_std, req_custom]);
+    pair.request_ring
+        .try_send_with(0, |slot| src.serialize_into(slot))
+        .unwrap();
+    let view = pair.request_ring.try_recv_view().unwrap();
+    let shm_snap = BatchSnapshot::from_mpmc_slot(view).unwrap();
+    assert_eq!(shm_snap.method(0), "TRACE");
+    assert!(matches!(shm_snap.method_cow(0), Cow::Borrowed("TRACE")));
+    assert_eq!(shm_snap.method(1), "PROPFIND");
+    assert!(matches!(shm_snap.method_cow(1), Cow::Owned(ref m) if m == "PROPFIND"));
 }
 
 #[cfg(unix)]

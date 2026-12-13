@@ -1,26 +1,29 @@
 """Unit tests for Vertebra SQLSpec ChangeFeed event backends and pumps."""
 
-from __future__ import annotations
-
 import asyncio
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
+from unittest.mock import Mock
 
 import pytest
-from sqlspec.extensions.events import AsyncEventBackendProtocol, SyncEventBackendProtocol
+from sqlspec.exceptions import EventChannelError
+from sqlspec.extensions.events import (
+    MAX_NOTIFY_BYTES,
+    AsyncEventBackendProtocol,
+    SyncEventBackendProtocol,
+    decode_notify_payload,
+    encode_notify_payload,
+)
 
 from tests.unit.db._doubles import settle
-from tests.unit.extensions.sqlspec._doubles import (
-    enter_context,
-)
+from tests.unit.extensions.sqlspec._doubles import enter_context
 from vertebra.db.cdc import CDCConfig, ChangeFeed
-from vertebra.db.driver.capabilities import (
-    NotificationEvent,
-)
+from vertebra.db.driver.capabilities import NotificationEvent
+from vertebra.extensions.sqlspec import events as events_module
 from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleAsyncConfig,
     OracleAsyncEventsBackend,
@@ -34,26 +37,19 @@ from vertebra.extensions.sqlspec.adapters.postgres import (
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteEventQueueStore, SQLiteSyncConfig
 from vertebra.extensions.sqlspec.events import ChangeFeedAsyncEventsBackend, ChangeFeedSyncEventsBackend
 from vertebra.storage import SyncObjectStore
-from vertebra.typing import (
-    ImproperConfigurationError,
-)
-
-if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
-    from pathlib import Path
+from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json
 
 
 class _LoopbackSyncNotify:
     """In-memory SyncNotificationSource double for ChangeFeed event backend testing."""
 
     def __init__(self, initial_frames: list[tuple[str, bytes]] | None = None) -> None:
-
         self.published: list[tuple[str, bytes]] = []
         self.subscribed: list[str] = []
         self._frames = [NotificationEvent(channel=ch, payload=data) for ch, data in (initial_frames or [])]
 
     def publish(self, channel: str, payload: bytes | str) -> None:
-
         raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
         self.published.append((channel, raw))
         self._frames.append(NotificationEvent(channel=channel, payload=raw))
@@ -66,7 +62,7 @@ class _LoopbackSyncNotify:
             if ch in self.subscribed:
                 self.subscribed.remove(ch)
 
-    def listen(self) -> Any:
+    def listen(self) -> Iterator[NotificationEvent]:
         while self._frames:
             yield self._frames.pop(0)
 
@@ -75,13 +71,11 @@ class _LoopbackAsyncNotify:
     """In-memory AsyncNotificationSource double for ChangeFeed event backend testing."""
 
     def __init__(self, initial_frames: list[tuple[str, bytes]] | None = None) -> None:
-
         self.published: list[tuple[str, bytes]] = []
         self.subscribed: list[str] = []
         self._frames = [NotificationEvent(channel=ch, payload=data) for ch, data in (initial_frames or [])]
 
     async def publish(self, channel: str, payload: bytes | str) -> None:
-
         raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
         self.published.append((channel, raw))
         self._frames.append(NotificationEvent(channel=channel, payload=raw))
@@ -94,9 +88,44 @@ class _LoopbackAsyncNotify:
             if ch in self.subscribed:
                 self.subscribed.remove(ch)
 
-    async def listen(self) -> Any:
+    async def listen(self) -> AsyncIterator[NotificationEvent]:
         while self._frames:
             yield self._frames.pop(0)
+
+
+def _notify_backend(
+    mode: Literal["sync", "async"],
+    queue_store: SQLiteEventQueueStore | None = None,
+    *,
+    ceiling: int = MAX_NOTIFY_BYTES,
+) -> tuple[ChangeFeedSyncEventsBackend | ChangeFeedAsyncEventsBackend, _LoopbackSyncNotify | _LoopbackAsyncNotify]:
+    if mode == "sync":
+        sync_source = _LoopbackSyncNotify()
+        return ChangeFeedSyncEventsBackend(
+            notify_source=sync_source,
+            queue_store=queue_store,
+            notify_ceiling_bytes=ceiling,
+            checkpoint_key="worker-orders",
+        ), sync_source
+    async_source = _LoopbackAsyncNotify()
+    return ChangeFeedAsyncEventsBackend(
+        notify_source=async_source,
+        queue_store=queue_store,
+        notify_ceiling_bytes=ceiling,
+        checkpoint_key="worker-orders",
+    ), async_source
+
+
+@pytest.fixture
+def notify_codecs(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Mock]:
+    """Count real codec calls and reject any separate re-encoding to measure the envelope."""
+    encoder = Mock(wraps=encode_notify_payload)
+    decoder = Mock(wraps=decode_json)
+    monkeypatch.setattr(events_module, "encode_notify_payload", encoder)
+    monkeypatch.setattr(events_module, "decode_json", decoder)
+    for name in ("measure_notify_payload", "fits_notify_payload"):
+        monkeypatch.setattr(events_module, name, Mock(side_effect=AssertionError(name)), raising=False)
+    return encoder, decoder
 
 
 @pytest.mark.parametrize(
@@ -112,7 +141,7 @@ def test_changefeed_event_backends_protocol(
     expected_sync: bool,
     expected_async: bool,
 ) -> None:
-    """ChangeFeed event backends satisfy SQLSpec 0.72.0 event protocols."""
+    """ChangeFeed event backends satisfy SQLSpec event protocols."""
     backend = backend_cls()
     assert isinstance(backend, protocol_cls)
     assert backend.backend_name == "changefeed"
@@ -137,8 +166,6 @@ def test_changefeed_event_backend_rejects_invalid_notify_ceiling(backend_cls: ty
 
 def test_changefeed_event_backend_rejects_mismatched_queue_store_mode(tmp_path: Path) -> None:
     """Passing an async store to sync backend or sync store to async backend fails fast."""
-    from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig, SQLiteSyncConfig
-    from vertebra.extensions.sqlspec.adapters.sqlite.events import SQLiteEventQueueStore
 
     sync_store = SQLiteEventQueueStore(SQLiteSyncConfig(connection_config={"database": str(tmp_path / "sync.db")}))
     async_store = SQLiteEventQueueStore(SQLiteAsyncConfig(connection_config={"database": str(tmp_path / "async.db")}))
@@ -155,7 +182,7 @@ async def test_changefeed_spilled_wakeup_without_queue_store_raises() -> None:
 
     wakeup_frame = b'{"event_id": "spilled-1", "channel": "orders", "wakeup": true, "spilled_to_queue": true}'
     sync_backend = ChangeFeedSyncEventsBackend(
-        notify_source=cast("Any", _LoopbackSyncNotify([("orders", wakeup_frame)])),
+        notify_source=_LoopbackSyncNotify([("orders", wakeup_frame)]),
     )
     try:
         with pytest.raises(ImproperConfigurationError, match="BaseEventQueueStore"):
@@ -164,7 +191,7 @@ async def test_changefeed_spilled_wakeup_without_queue_store_raises() -> None:
         sync_backend.shutdown()
 
     async_backend = ChangeFeedAsyncEventsBackend(
-        notify_source=cast("Any", _LoopbackAsyncNotify([("orders", wakeup_frame)])),
+        notify_source=_LoopbackAsyncNotify([("orders", wakeup_frame)]),
     )
     try:
         with pytest.raises(ImproperConfigurationError, match="BaseEventQueueStore"):
@@ -178,10 +205,9 @@ async def test_changefeed_spilled_wakeup_without_queue_store_raises() -> None:
 async def test_changefeed_schema_reconciliation_and_publish_many_order(
     mode: Literal["sync", "async"],
     tmp_path: Path,
+    notify_codecs: tuple[Mock, Mock],
 ) -> None:
     """Sync and async backends reconcile queue schema via BaseEventQueueStore hooks and preserve batch order."""
-    from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig, SQLiteSyncConfig
-    from vertebra.extensions.sqlspec.adapters.sqlite.events import SQLiteEventQueueStore
 
     class _SpySQLiteEventQueueStore(SQLiteEventQueueStore):
         def __init__(self, config: Any) -> None:
@@ -230,31 +256,15 @@ async def test_changefeed_schema_reconciliation_and_publish_many_order(
             self.reconcile_calls.append(f"reconcile_native_backend_async:{backend_name}:{create_schema}")
             await super().reconcile_native_backend_async(driver, backend_name, targets, create_schema=create_schema)
 
-    config_cls: dict[Literal["sync", "async"], type[Any]] = {
-        "sync": SQLiteSyncConfig,
-        "async": SQLiteAsyncConfig,
-    }
-    notify_cls: dict[Literal["sync", "async"], type[Any]] = {
-        "sync": _LoopbackSyncNotify,
-        "async": _LoopbackAsyncNotify,
-    }
-    backend_cls: dict[Literal["sync", "async"], type[Any]] = {
-        "sync": ChangeFeedSyncEventsBackend,
-        "async": ChangeFeedAsyncEventsBackend,
-    }
+    config_cls = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
     table_name = f"vtb_cdc_{mode}_queue"
     db_path = tmp_path / f"{mode}_batch.db"
-    cfg = config_cls[mode](
+    cfg = config_cls(
         connection_config={"database": str(db_path)},
         extension_config={"events": {"queue_table": table_name}},
     )
     queue_store = _SpySQLiteEventQueueStore(cfg)
-    notify = notify_cls[mode]()
-    backend = backend_cls[mode](
-        queue_store=queue_store,
-        notify_source=cast("Any", notify),
-        checkpoint_key=f"{mode}-batch",
-    )
+    backend, notify = _notify_backend(mode, queue_store)
     try:
         blob_char = "x" if mode == "sync" else "y"
         events: list[tuple[str, dict[str, Any], dict[str, Any] | None]] = [
@@ -263,6 +273,8 @@ async def test_changefeed_schema_reconciliation_and_publish_many_order(
             ("ch_a", {"seq": 2}, {"kind": "inline"}),
         ]
         ids = await settle(mode, backend.publish_many(events))
+        encoder, decoder = notify_codecs
+        assert encoder.call_count == 3
         assert len(ids) == 3
         assert len(set(ids)) == 3
         assert queue_store.reconcile_calls == [
@@ -272,9 +284,9 @@ async def test_changefeed_schema_reconciliation_and_publish_many_order(
             f"reconcile_native_backend_{mode}:changefeed:True",
         ]
         assert [ch for ch, _ in notify.published] == ["ch_a", "ch_b", "ch_a"]
-        assert len(notify.published[0][1]) <= 7999
+        assert len(notify.published[0][1]) <= MAX_NOTIFY_BYTES
         assert b"spilled_to_queue" in notify.published[1][1]
-        assert len(notify.published[2][1]) <= 7999
+        assert len(notify.published[2][1]) <= MAX_NOTIFY_BYTES
 
         async with enter_context(mode, cfg.provide_session()) as drv:
             indexes = await settle(mode, drv.data_dictionary.get_indexes(drv, table=table_name))
@@ -283,7 +295,9 @@ async def test_changefeed_schema_reconciliation_and_publish_many_order(
         msg0 = await settle(mode, backend.dequeue("ch_a", 0.0))
         msg2 = await settle(mode, backend.dequeue("ch_a", 0.0))
         msg1 = await settle(mode, backend.dequeue("ch_b", 0.0))
+        assert decoder.call_count == 3
         assert msg0 is not None and msg0.event_id == ids[0] and msg0.payload == {"seq": 0}
+        assert msg0 == decode_notify_payload("ch_a", notify.published[0][1].decode())
         assert msg2 is not None and msg2.event_id == ids[2] and msg2.payload == {"seq": 2}
         assert msg1 is not None and msg1.event_id == ids[1] and msg1.payload == {"blob": blob_char * 9200}
         assert msg1.metadata == {"kind": "spilled"}
@@ -299,8 +313,6 @@ async def test_changefeed_schema_reconciliation_and_publish_many_order(
 @pytest.mark.anyio
 async def test_changefeed_table_queue_publish_many_preserves_order(tmp_path: Path) -> None:
     """Table-queue-only publish_many batches through native TableEventQueue in input order."""
-    from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig, SQLiteSyncConfig
-    from vertebra.extensions.sqlspec.adapters.sqlite.events import SQLiteEventQueueStore
 
     sync_cfg = SQLiteSyncConfig(connection_config={"database": str(tmp_path / "tbl_sync.db")})
     sync_backend = ChangeFeedSyncEventsBackend(queue_store=SQLiteEventQueueStore(sync_cfg))
@@ -525,138 +537,97 @@ async def test_changefeed_event_backend_lifecycle(mode: Literal["sync", "async"]
     assert await settle(mode, backend.dequeue("other", 0)) is None
 
 
-class _InMemorySyncNotifySource:
-    """In-memory SyncNotificationSource recording emitted notify frame sizes."""
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("ceiling", "blob"), [(MAX_NOTIFY_BYTES, "x" * 9200), (512, "雪" * 200)], ids=["transport", "local"]
+)
+async def test_changefeed_checkpoint_restart_and_notify_spill(
+    mode: Literal["sync", "async"],
+    ceiling: int,
+    blob: str,
+    tmp_path: Path,
+    notify_codecs: tuple[Mock, Mock],
+) -> None:
+    """Measure the UTF-8 envelope once and recover spilled messages and checkpoints from SQLite."""
+    config = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
+    database = str(tmp_path / "changefeed.db")
+    store = SQLiteEventQueueStore(config(connection_config={"database": database}))
+    backend, notify = _notify_backend(mode, store, ceiling=ceiling)
+    encoder, decoder = notify_codecs
+    try:
+        small_id = await settle(mode, backend.publish("orders", {"id": 1}, {"source": "cdc"}))
+        assert encoder.call_count == 1
+        large_id = await settle(mode, backend.publish("orders", {"blob": blob}, {"oversized": True}))
+        assert encoder.call_count == 2
+        inline, wakeup = (frame for _, frame in notify.published)
+        assert len(inline) <= ceiling and len(wakeup) <= ceiling
+        expected = decode_notify_payload("orders", inline.decode())
+        assert (expected.event_id, expected.payload, expected.metadata) == (small_id, {"id": 1}, {"source": "cdc"})
+        assert decode_json(wakeup) == {
+            "channel": "orders",
+            "event_id": large_id,
+            "spilled_to_queue": True,
+            "wakeup": True,
+        }
+        first = await settle(mode, backend.dequeue("orders", 1.0))
+        assert first == expected
+        decoder.assert_called_once_with(inline)
+        await settle(mode, backend.ack(small_id))
+        second = await settle(mode, backend.dequeue("orders", 1.0))
+        assert decoder.call_count == 2
+        decoder.assert_called_with(wakeup)
+        assert second is not None and second.event_id == large_id
+        assert second.payload == {"blob": blob} and second.metadata == {"oversized": True}
+        await settle(mode, backend.ack(large_id))
+        assert await settle(mode, backend.load_checkpoint("orders")) == large_id
+        await settle(mode, backend.save_checkpoint("orders", "lsn:0/ABCDEF"))
+    finally:
+        await settle(mode, backend.shutdown())
 
-    def __init__(self) -> None:
-        self.published: list[tuple[str, bytes]] = []
-        self.subscribed: list[str] = []
-        self._frames: list[NotificationEvent] = []
-
-    def publish(self, channel: str, payload: bytes | str) -> None:
-        raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
-        self.published.append((channel, raw))
-        self._frames.append(NotificationEvent(channel=channel, payload=raw))
-
-    def subscribe(self, channels: Sequence[str]) -> None:
-        self.subscribed.extend(channels)
-
-    def unsubscribe(self, channels: Sequence[str]) -> None:
-        for ch in channels:
-            if ch in self.subscribed:
-                self.subscribed.remove(ch)
-
-    def listen(self) -> Iterator[NotificationEvent]:
-        while self._frames:
-            yield self._frames.pop(0)
-
-
-class _InMemoryAsyncNotifySource:
-    """In-memory AsyncNotificationSource recording emitted notify frame sizes."""
-
-    def __init__(self) -> None:
-        self.published: list[tuple[str, bytes]] = []
-        self.subscribed: list[str] = []
-        self._frames: list[NotificationEvent] = []
-
-    async def publish(self, channel: str, payload: bytes | str) -> None:
-        raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
-        self.published.append((channel, raw))
-        self._frames.append(NotificationEvent(channel=channel, payload=raw))
-
-    async def subscribe(self, channels: Sequence[str]) -> None:
-        self.subscribed.extend(channels)
-
-    async def unsubscribe(self, channels: Sequence[str]) -> None:
-        for ch in channels:
-            if ch in self.subscribed:
-                self.subscribed.remove(ch)
-
-    async def listen(self) -> AsyncIterator[NotificationEvent]:
-        while self._frames:
-            yield self._frames.pop(0)
-
-
-def test_changefeed_sync_checkpoint_restart_and_notify_spill(tmp_path: Path) -> None:
-    """Sync ChangeFeed backend persists checkpoints across restarts and spills >8000B notify frames."""
-    db_path = tmp_path / "sync_changefeed.db"
-    cfg = SQLiteSyncConfig(connection_config={"database": str(db_path)})
-    queue_store = SQLiteEventQueueStore(cfg)
-    notify = _InMemorySyncNotifySource()
-
-    backend = ChangeFeedSyncEventsBackend(
-        queue_store=queue_store,
-        notify_source=notify,
-        checkpoint_key="worker-orders",
-    )
-    small_id = backend.publish("orders", {"id": 1}, {"source": "cdc"})
-    assert len(notify.published[0][1]) <= 7999
-    large_blob = "v" * 9200
-    large_id = backend.publish("orders", {"blob": large_blob}, {"oversized": True})
-    assert len(notify.published[1][1]) < 300
-
-    first_msg = backend.dequeue("orders", 0.0)
-    assert first_msg is not None
-    assert first_msg.event_id == small_id
-    assert first_msg.payload == {"id": 1}
-    backend.ack(first_msg.event_id)
-
-    second_msg = backend.dequeue("orders", 0.0)
-    assert second_msg is not None
-    assert second_msg.event_id == large_id
-    assert second_msg.payload == {"blob": large_blob}
-    assert second_msg.metadata == {"oversized": True}
-    backend.ack(second_msg.event_id)
-    backend.save_checkpoint("orders", "lsn:0/ABCDEF")
-    backend.shutdown()
-
-    restarted_cfg = SQLiteSyncConfig(connection_config={"database": str(db_path)})
-    restarted_backend = ChangeFeedSyncEventsBackend(
-        queue_store=SQLiteEventQueueStore(restarted_cfg),
-        notify_source=_InMemorySyncNotifySource(),
-        checkpoint_key="worker-orders",
-    )
-    assert restarted_backend.load_checkpoint("orders") == "lsn:0/ABCDEF"
+    restarted, _ = _notify_backend(mode, SQLiteEventQueueStore(config(connection_config={"database": database})))
+    try:
+        assert await settle(mode, restarted.load_checkpoint("orders")) == "lsn:0/ABCDEF"
+    finally:
+        await settle(mode, restarted.shutdown())
 
 
 @pytest.mark.anyio
-async def test_changefeed_async_checkpoint_restart_and_notify_spill(tmp_path: Path) -> None:
-    """Async ChangeFeed backend persists checkpoints across restarts and spills >8000B notify frames."""
-    db_path = tmp_path / "async_changefeed.db"
-    cfg = SQLiteAsyncConfig(connection_config={"database": str(db_path)})
-    queue_store = SQLiteEventQueueStore(cfg)
-    notify = _InMemoryAsyncNotifySource()
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(("ceiling", "size"), [(MAX_NOTIFY_BYTES, 9200), (300, 250)])
+async def test_notify_spill_requires_queue(mode: Literal["sync", "async"], ceiling: int, size: int) -> None:
+    """A failed spill leaves no notification or partial batch behind."""
+    backend, notify = _notify_backend(mode, ceiling=ceiling)
+    try:
+        with pytest.raises(ImproperConfigurationError, match="BaseEventQueueStore"):
+            await settle(mode, backend.publish("orders", {"blob": "x" * size}))
+        with pytest.raises(ImproperConfigurationError, match="BaseEventQueueStore"):
+            await settle(mode, backend.publish_many([("orders", {}, None), ("orders", {"blob": "x" * size}, None)]))
+        assert notify.published == []
+    finally:
+        await settle(mode, backend.shutdown())
 
-    backend = ChangeFeedAsyncEventsBackend(
-        queue_store=queue_store,
-        notify_source=notify,
-        checkpoint_key="worker-orders-async",
+
+def test_notify_ceiling_includes_exact_utf8_size() -> None:
+    payload = {"city": "München"}
+    size = len(encode_notify_payload("id", payload, None).encode())
+    assert events_module._try_encode_notify_payload("id", payload, None, size) is not None
+    assert events_module._try_encode_notify_payload("id", payload, None, size - 1) is None
+
+
+@pytest.mark.parametrize("raw", [b'{"event_id":null}', b'{"event_id":""}', b'{"event_id":1}', b"bad JSON"])
+def test_malformed_notify_raises_event_channel_error(raw: bytes) -> None:
+    with pytest.raises(EventChannelError, match="Malformed event notification payload"):
+        events_module._parse_notify_envelope("orders", raw)
+
+
+def test_notify_envelope_matches_sqlspec_scalar_coercions() -> None:
+    raw = b'{"event_id":"x","payload":42,"metadata":[1],"published_at":"2026-01-02T03:04:05"}'
+    assert events_module._parse_notify_envelope("orders", memoryview(raw)) == (
+        None,
+        decode_notify_payload("orders", raw.decode()),
     )
-    small_id = await backend.publish("orders", {"id": 1}, {"source": "cdc"})
-    assert len(notify.published[0][1]) <= 7999
-    large_blob = "a" * 9200
-    large_id = await backend.publish("orders", {"blob": large_blob}, {"oversized": True})
-    assert len(notify.published[1][1]) < 300
-
-    first_msg = await backend.dequeue("orders", 0.0)
-    assert first_msg is not None
-    assert first_msg.event_id == small_id
-    assert first_msg.payload == {"id": 1}
-    await backend.ack(first_msg.event_id)
-
-    second_msg = await backend.dequeue("orders", 0.0)
-    assert second_msg is not None
-    assert second_msg.event_id == large_id
-    assert second_msg.payload == {"blob": large_blob}
-    assert second_msg.metadata == {"oversized": True}
-    await backend.ack(second_msg.event_id)
-    assert await backend.load_checkpoint("orders") == large_id
-    await backend.shutdown()
-
-    restarted_cfg = SQLiteAsyncConfig(connection_config={"database": str(db_path)})
-    restarted_backend = ChangeFeedAsyncEventsBackend(
-        queue_store=SQLiteEventQueueStore(restarted_cfg),
-        notify_source=_InMemoryAsyncNotifySource(),
-        checkpoint_key="worker-orders-async",
-    )
-    assert await restarted_backend.load_checkpoint("orders") == large_id
+    spilled, message = events_module._parse_notify_envelope("orders", bytearray(b"[1]"))
+    assert spilled is None
+    assert message is not None and message.event_id and message.payload == {"value": [1]}
+    assert message.metadata is None

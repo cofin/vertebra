@@ -1,7 +1,5 @@
 """Unit tests for BigQuery, Spanner, and Spangres SQLAlchemy 2.1 +vtb dialects and Alembic batching."""
 
-from __future__ import annotations
-
 import importlib
 import importlib.util
 import io
@@ -223,7 +221,7 @@ def test_spanner_alembic_impl_batches_ddl_in_exec_and_offline_sql() -> None:
         def __init__(self, driver_obj: Any) -> None:
             self.connection = SimpleNamespace(dbapi_connection=SimpleNamespace(driver=driver_obj))
 
-        def execution_options(self, **_kw: Any) -> _FakeSAConnection:
+        def execution_options(self, **_kw: Any) -> "_FakeSAConnection":
             return self
 
         def execute(self, construct: Any, params: Any = None) -> None:
@@ -321,7 +319,7 @@ async def test_gcp_alchemy_configs_use_broker_pool_and_stripped_dialects_module(
 class _ProtocolFakeGCPCursor:
     """PEP 249 cursor backed by `_ProtocolFakeGCPDriver`."""
 
-    def __init__(self, driver: _ProtocolFakeGCPDriver) -> None:
+    def __init__(self, driver: "_ProtocolFakeGCPDriver") -> None:
         self._driver = driver
         self.description: Any = None
         self.rowcount: int = -1

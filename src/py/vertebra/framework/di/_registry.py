@@ -1,7 +1,5 @@
 """Frozen DI v3 dependency registry, graph compilation, divergence checking, and startup validation."""
 
-from __future__ import annotations
-
 import graphlib
 import inspect
 import warnings
@@ -44,7 +42,7 @@ __all__ = (
 )
 
 
-class ValueGraphDivergence(msgspec.Struct, frozen=True, gc=False):
+class ValueGraphDivergence(msgspec.Struct, frozen=True):
     """Structured record describing a provider graph mismatch across two registries in a shared scope."""
 
     key: DependencyKey
@@ -61,7 +59,7 @@ class ValueGraphDivergence(msgspec.Struct, frozen=True, gc=False):
     """Human-readable explanation of the mismatch."""
 
 
-class ProviderPlan(msgspec.Struct, frozen=True, gc=False):
+class ProviderPlan(msgspec.Struct, frozen=True):
     """Compiled dependency resolution plan for a single registered provider.
 
     ``default_params`` lists only static defaults. A parameter whose default comes from a ``msgspec.Struct``
@@ -84,7 +82,7 @@ class ProviderPlan(msgspec.Struct, frozen=True, gc=False):
     """Non-seed dependency parameters as ``(param_name, dependency_key)`` pairs."""
     seed_params: tuple[tuple[str, DependencyKey], ...]
     """Seed parameters as ``(param_name, seed_key)`` pairs."""
-    request_params: tuple[ParamDeclaration, ...]
+    request_params: "tuple[ParamDeclaration, ...]"
     """Explicit request parameters extracted from the provider signature."""
     default_params: tuple[tuple[str, Any], ...]
     """Static default parameter values as ``(param_name, default_value)`` pairs."""
@@ -97,7 +95,11 @@ class ProviderPlan(msgspec.Struct, frozen=True, gc=False):
     seed_specs: tuple[tuple[str, DependencyKey, int, Any], ...] = ()
     """Absence fallback policies for each entry in ``seed_params``."""
     has_params: bool = False
-    """True when the provider requires any dependency, seed, request, or default kwargs."""
+    """True when calling the provider requires keyword arguments."""
+    context_param: str | None = None
+    """Name of the parameter receiving the provider's owning scope."""
+    is_subgraph_context_aware: bool = False
+    """True when this provider or any transitive dependency takes a DIContext."""
 
 
 class DIRegistry:
@@ -123,7 +125,7 @@ class DIRegistry:
         *,
         scopes: Sequence[str] = DEFAULT_SCOPES,
         di_plugins: Sequence[Any] = (),
-        parent: DIRegistry | None = None,
+        parent: "DIRegistry | None" = None,
         name: str | None = None,
     ) -> None:
         """Initialize a mutable dependency registry, optionally inheriting from a parent registry."""
@@ -260,7 +262,7 @@ class DIRegistry:
         *,
         di_plugins: Sequence[Any] = (),
         name: str | None = None,
-    ) -> DIRegistry:
+    ) -> "DIRegistry":
         """Create a new mutable child registry inheriting this registry's providers and plugins."""
         return DIRegistry(
             overrides,
@@ -270,7 +272,7 @@ class DIRegistry:
             name=name,
         )
 
-    def freeze(self) -> DIRegistry:
+    def freeze(self) -> "DIRegistry":
         """Inspect, validate, topologically sort, and freeze the dependency graph."""
         if self._frozen:
             return self
@@ -281,6 +283,7 @@ class DIRegistry:
         seed_specs_by_key: dict[DependencyKey, tuple[tuple[str, DependencyKey, int, Any], ...]] = {}
         request_params_by_key: dict[DependencyKey, tuple[ParamDeclaration, ...]] = {}
         default_params_by_key: dict[DependencyKey, tuple[tuple[str, Any], ...]] = {}
+        context_param_by_key: dict[DependencyKey, str | None] = {}
         graph_deps_by_key: dict[DependencyKey, list[DependencyKey]] = {}
         seeds_by_scope: dict[int, set[DependencyKey]] = {}
         request_scope_index = self._scope_indices.get("request")
@@ -295,6 +298,7 @@ class DIRegistry:
                 request_params_by_key[key] = ()
                 default_params_by_key[key] = ()
                 graph_deps_by_key[key] = []
+                context_param_by_key[key] = None
                 seeds_by_scope.setdefault(scope_index, set()).add(key)
                 continue
 
@@ -306,6 +310,7 @@ class DIRegistry:
                 request_params_by_key[key],
                 default_params_by_key[key],
                 graph_deps_by_key[key],
+                context_param_by_key[key],
             ) = self._resolve_provider_dependencies(key, provider, scope_index, request_scope_index)
 
         sorter: graphlib.TopologicalSorter[DependencyKey] = graphlib.TopologicalSorter()
@@ -334,6 +339,7 @@ class DIRegistry:
             seed_entries = seed_params_by_key[key]
             request_entries = request_params_by_key[key]
             default_entries = default_params_by_key[key]
+            context_param = context_param_by_key[key]
             compiled_plans[key] = ProviderPlan(
                 key=key,
                 provider=provider,
@@ -347,7 +353,12 @@ class DIRegistry:
                 is_subgraph_generator=is_subgraph_generator,
                 requires_thread=requires_thread,
                 seed_specs=seed_specs_by_key[key],
-                has_params=bool(dep_entries or seed_entries or request_entries or default_entries),
+                has_params=bool(
+                    dep_entries or seed_entries or request_entries or default_entries or context_param is not None
+                ),
+                context_param=context_param,
+                is_subgraph_context_aware=context_param is not None
+                or any(child.is_subgraph_context_aware for child in child_plans),
             )
 
         self._plans.clear()
@@ -456,11 +467,16 @@ class DIRegistry:
         return scope_index
 
     def is_pure_sync_no_gen(self, keys: Sequence[DependencyKey]) -> bool:
-        """Return True when every key's transitive subgraph is sync, generator-free, and non-threaded."""
+        """Return True when every key supports synchronous resolution without a scope object."""
         self._require_frozen()
         for key in keys:
             plan = self.get_plan(key)
-            if plan.is_subgraph_async or plan.is_subgraph_generator or plan.requires_thread:
+            if (
+                plan.is_subgraph_async
+                or plan.is_subgraph_generator
+                or plan.is_subgraph_context_aware
+                or plan.requires_thread
+            ):
                 return False
         return True
 
@@ -469,14 +485,15 @@ class DIRegistry:
         fn: Callable[..., Any],
         *,
         signature: inspect.Signature | None = None,
+        hints: Mapping[str, Any] | None = None,
     ) -> tuple[DependencyBinding, ...]:
-        """Inspect a callable or class using this registry's DI plugins and optional signature override."""
-        return inspect_callable_bindings(fn, di_plugins=self._di_plugins, signature=signature)
+        """Resolve bindings using this registry's DI plugins or a supplied signature and hints."""
+        return inspect_callable_bindings(fn, di_plugins=self._di_plugins, signature=signature, hints=hints)
 
     def collect_request_param_declarations(
         self,
         keys: Iterable[DependencyKey],
-    ) -> tuple[ParamDeclaration, ...]:
+    ) -> "tuple[ParamDeclaration, ...]":
         """Collect request-parameter declarations across the transitive dependency subgraph of ``keys``."""
         self._require_frozen()
         visited: set[DependencyKey] = set()
@@ -498,7 +515,7 @@ class DIRegistry:
 
     def check_divergence(
         self,
-        other: DIRegistry,
+        other: "DIRegistry",
         *,
         shared_scopes: Sequence[str] | None = None,
         ignore: Collection[DependencyKey] = (),
@@ -538,17 +555,9 @@ class DIRegistry:
         provider: Provider,
         scope_index: int,
         request_scope_index: int | None,
-    ) -> tuple[
-        tuple[DependencyBinding, ...],
-        tuple[tuple[str, DependencyKey], ...],
-        tuple[tuple[str, DependencyKey], ...],
-        tuple[tuple[str, DependencyKey, int, Any], ...],
-        tuple[ParamDeclaration, ...],
-        tuple[tuple[str, Any], ...],
-        list[DependencyKey],
-    ]:
+    ) -> "tuple[tuple[DependencyBinding, ...], tuple[tuple[str, DependencyKey], ...], tuple[tuple[str, DependencyKey], ...], tuple[tuple[str, DependencyKey, int, Any], ...], tuple[ParamDeclaration, ...], tuple[tuple[str, Any], ...], list[DependencyKey], str | None]":
         if provider.fn is None:
-            return (), (), (), (), (), (), []
+            return (), (), (), (), (), (), [], None
 
         bindings = self.resolve_callable_bindings(provider.fn, signature=provider.signature)
         dep_params: list[tuple[str, DependencyKey]] = []
@@ -557,11 +566,19 @@ class DIRegistry:
         request_params: list[ParamDeclaration] = []
         default_params: list[tuple[str, Any]] = []
         graph_deps: list[DependencyKey] = []
+        context_param: str | None = None
 
         for binding in bindings:
             if binding.is_variadic:
                 msg = f"Provider {format_dependency_key(key)} cannot declare variadic parameter {binding.name!r}"
                 raise DIRegistrationError(msg)
+
+            if binding.marker is None and _is_di_context_annotation(binding.annotation):
+                if context_param is not None:
+                    msg = f"Provider {format_dependency_key(key)} declares more than one DIContext parameter"
+                    raise DIRegistrationError(msg)
+                context_param = binding.name
+                continue
 
             if binding.marker is not None:
                 dep_key = binding.dependency_key
@@ -661,6 +678,7 @@ class DIRegistry:
             tuple(request_params),
             tuple(default_params),
             graph_deps,
+            context_param,
         )
 
     @staticmethod
@@ -902,6 +920,12 @@ def _rekey_provider(
         signature=provider.signature,
         return_type=provider.return_type,
     )
+
+
+def _is_di_context_annotation(annotation: Any) -> bool:
+    """Recognize DIContext and its optional form without importing the runtime context."""
+    inner = unwrap_optional_type(annotation)
+    return isinstance(inner, type) and getattr(inner, "__vertebra_di_context__", False) is True
 
 
 def _match_seed_key(annotation: Any, providers: Mapping[DependencyKey, Provider]) -> DependencyKey | None:

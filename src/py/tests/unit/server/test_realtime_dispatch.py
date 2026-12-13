@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from vertebra.framework import realtime_auth
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext

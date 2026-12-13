@@ -42,9 +42,13 @@ async fn connect_h3_client(
     roots
         .add(rustls::pki_types::CertificateDer::from(cert_der.to_vec()))
         .unwrap();
-    let mut client_tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     client_tls.alpn_protocols = vec![b"h3".to_vec()];
 
     let quic_client_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
@@ -108,10 +112,14 @@ async fn test_http3_quic_unary_and_streaming_roundtrip() {
         rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
     );
 
-    let tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
-        .unwrap();
+    let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der.clone()], key_der)
+    .unwrap();
 
     let h3_cfg = Http3Config {
         enabled: true,
@@ -853,10 +861,14 @@ fn build_test_tls_server_config() -> (
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
         rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
     );
-    let tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
-        .unwrap();
+    let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der.clone()], key_der)
+    .unwrap();
     (tls_config, cert_der)
 }
 
@@ -873,9 +885,13 @@ async fn connect_webtransport_h3_client(
     roots
         .add(rustls::pki_types::CertificateDer::from(cert_der.to_vec()))
         .unwrap();
-    let mut client_tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     client_tls.alpn_protocols = vec![b"h3".to_vec()];
 
     let quic_client_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
@@ -1170,7 +1186,7 @@ async fn test_webtransport_connect_returns_501_when_disabled_or_unattached() {
 )]
 async fn test_server_webtransport_connect_guards_shm_and_bridges_embedded_sink() {
     let _guard = crate::lock_bridge();
-    let _ = BatchBridge::init(256, 1_048_576, 4, 1);
+    let _ = BatchBridge::init(1);
     if let Some(bridge) = BatchBridge::get() {
         bridge.clear_webtransport_sink();
     }

@@ -1,7 +1,5 @@
 """Configuration and secret structs for the embedded DuckDB analytical engine."""
 
-from __future__ import annotations
-
 import math
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -79,7 +77,7 @@ class DuckDBSecretConfig(FrozenBaseStruct, frozen=True, gc=True):
         )
 
     @classmethod
-    def from_mapping(cls, raw: DuckDBSecretConfig | Mapping[str, Any]) -> Self:
+    def from_mapping(cls, raw: "DuckDBSecretConfig | Mapping[str, Any]") -> Self:
         """Normalize a `DuckDBSecretConfig` or `sqlspec`-compatible mapping into `DuckDBSecretConfig`."""
         if isinstance(raw, cls):
             return raw
@@ -192,7 +190,7 @@ class DuckDBSecretConfig(FrozenBaseStruct, frozen=True, gc=True):
         return f"[{', '.join(items)}]"
 
 
-class DuckDBConfig(BaseDatabaseConfig, frozen=True, gc=False):
+class DuckDBConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for the embedded DuckDB analytical engine."""
 
     dialect: ClassVar[str] = "duckdb"
@@ -212,11 +210,11 @@ class DuckDBConfig(BaseDatabaseConfig, frozen=True, gc=False):
     """Number of DuckDB execution threads (`SET threads`)."""
     temp_directory: str | None = None
     """Optional spill directory configured via `SET temp_directory`."""
-    parquet_metadata_cache: bool = True
+    parquet_metadata_cache: bool = False
     """When True, enable `SET parquet_metadata_cache = true` after connection bootstrap."""
-    httpfs_connection_caching: bool = True
+    httpfs_connection_caching: bool = False
     """When True, keep remote HTTP/object-storage connections warm (`SET http_keep_alive = true`)."""
-    enable_http_metadata_cache: bool = True
+    enable_http_metadata_cache: bool = False
     """When True, cache remote HTTP/Parquet `HEAD` metadata (`SET enable_http_metadata_cache = true`)."""
     read_only: bool = False
     """When True, open the DuckDB file in read-only mode allowing multi-process readers."""
@@ -249,7 +247,7 @@ class DuckDBConfig(BaseDatabaseConfig, frozen=True, gc=False):
     def bootstrap_statements(self) -> list[str]:
         """Return post-initialization `SET` and static `CREATE SECRET` statements."""
         resolved = self.resolved_path()
-        raw_stmts = _native_duckdb_bootstrap_statements(
+        stmts = _native_duckdb_bootstrap_statements(
             resolved,
             self.memory_limit_mb,
             self.threads,
@@ -257,7 +255,6 @@ class DuckDBConfig(BaseDatabaseConfig, frozen=True, gc=False):
             self.httpfs_connection_caching,
             self.enable_http_metadata_cache,
         )
-        stmts = [s.replace("SET httpfs_connection_caching = ", "SET http_keep_alive = ") for s in raw_stmts]
         if self.temp_directory is not None:
             escaped_dir = self._escape_literal(self.temp_directory, "temp_directory")
             stmts.append(f"SET temp_directory = '{escaped_dir}'")

@@ -56,8 +56,8 @@ impl SessionHandle {
         .await
     }
 
-    /// Generation-fenced implementation of [`SessionHandle::copy_from_arrow_as`] fencing both the
-    /// bound `pg_catalog` + [`TypeCatalog::discover`] preflight and `CopySessionLease` startup.
+    /// Run [`SessionHandle::copy_from_arrow_as`] under one operation generation across
+    /// the `pg_catalog` query, [`crate::types::TypeCatalog::discover`], and `CopySessionLease` startup.
     pub async fn copy_from_arrow_with_generation_as(
         self: &Arc<Self>,
         op_gen: OperationGeneration,

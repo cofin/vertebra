@@ -1,7 +1,5 @@
 """SQL Server (MSSQL) synchronous and asynchronous SQLSpec drivers over Vertebra TDS 7.4."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, cast
 
 from sqlspec.core import ParameterStyle, StatementConfig
@@ -35,7 +33,7 @@ class MSSQLSyncDriver(BaseSyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: MSSQLDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "MSSQLDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,
@@ -103,7 +101,7 @@ class MSSQLAsyncDriver(BaseAsyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: MSSQLDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "MSSQLDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,

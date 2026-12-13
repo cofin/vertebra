@@ -1,7 +1,5 @@
 """SQLAlchemy 2.1 custom vector, spatial, and JSON types with Comparator expressions."""
 
-from __future__ import annotations
-
 import array
 import struct
 from collections.abc import Sequence
@@ -44,23 +42,23 @@ type VectorDistanceMetric = Literal["cosine", "l2", "inner_product"]
 class _VectorComparator(UserDefinedType.Comparator[Any]):
     """Dialect-aware vector distance operators for similarity search."""
 
-    def cosine_distance(self, other: Sequence[float] | ColumnElement[Any]) -> _VectorDistance:
+    def cosine_distance(self, other: Sequence[float] | ColumnElement[Any]) -> "_VectorDistance":
         """Build a cosine distance SQL expression."""
         return self._distance(other, "cosine")
 
-    def l2_distance(self, other: Sequence[float] | ColumnElement[Any]) -> _VectorDistance:
+    def l2_distance(self, other: Sequence[float] | ColumnElement[Any]) -> "_VectorDistance":
         """Build an L2 Euclidean distance SQL expression."""
         return self._distance(other, "l2")
 
-    def l1_distance(self, other: Sequence[float] | ColumnElement[Any]) -> _VectorDistance:
+    def l1_distance(self, other: Sequence[float] | ColumnElement[Any]) -> "_VectorDistance":
         """Build an L1 Manhattan distance SQL expression."""
         return self._distance(other, "l1")
 
-    def inner_product(self, other: Sequence[float] | ColumnElement[Any]) -> _VectorDistance:
+    def inner_product(self, other: Sequence[float] | ColumnElement[Any]) -> "_VectorDistance":
         """Build an inner-product distance SQL expression."""
         return self._distance(other, "inner_product")
 
-    def max_inner_product(self, other: Sequence[float] | ColumnElement[Any]) -> _VectorDistance:
+    def max_inner_product(self, other: Sequence[float] | ColumnElement[Any]) -> "_VectorDistance":
         """Build a maximum inner-product SQL expression."""
         return self._distance(other, "inner_product")
 
@@ -69,7 +67,7 @@ class _VectorComparator(UserDefinedType.Comparator[Any]):
         other: Sequence[float] | ColumnElement[Any],
         *,
         num_leaves_to_search: int | None = None,
-    ) -> _VectorDistance:
+    ) -> "_VectorDistance":
         """Build an approximate cosine distance SQL expression."""
         options_json = (
             encode_json({"num_leaves_to_search": int(num_leaves_to_search)}) if num_leaves_to_search is not None else ""
@@ -88,7 +86,7 @@ class _VectorComparator(UserDefinedType.Comparator[Any]):
         *,
         approximate: bool = False,
         options_json: str = "",
-    ) -> _VectorDistance:
+    ) -> "_VectorDistance":
         operand: ColumnElement[Any] = (
             other if isinstance(other, ColumnElement) else literal([float(v) for v in other], type_=self.type)
         )
@@ -177,7 +175,7 @@ class Vector(UserDefinedType[Any]):
             return "BLOB"
         return f"VECTOR({self.dimensions})" if self.dimensions is not None else "VECTOR"
 
-    def bind_processor(self, dialect: Dialect | Any) -> Any:
+    def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return a processor callable for binding Python float lists to DBAPI parameters."""
         dname = getattr(dialect, "name", "postgresql")
 
@@ -186,7 +184,7 @@ class Vector(UserDefinedType[Any]):
 
         return _process
 
-    def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
+    def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return a processor callable for decoding database result values into Python float lists."""
         _ = coltype
         dname = getattr(dialect, "name", "postgresql")
@@ -298,12 +296,12 @@ class PgVector(UserDefinedType[Any]):
             return f"VECTOR({self.dimensions})"
         return "VECTOR"
 
-    def bind_processor(self, dialect: Dialect | Any) -> Any:
+    def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return bind processor converting sequence of floats to pgvector string."""
         _ = dialect
         return _bind_pgvector_text
 
-    def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
+    def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return result processor converting pgvector result to list of floats."""
         _ = (dialect, coltype)
 
@@ -360,12 +358,12 @@ class HalfVector(UserDefinedType[Any]):
             return f"HALFVEC({self.dimensions})"
         return "HALFVEC"
 
-    def bind_processor(self, dialect: Dialect | Any) -> Any:
+    def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return bind processor converting sequence of floats to halfvec string."""
         _ = dialect
         return _bind_pgvector_text
 
-    def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
+    def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return result processor converting halfvec result to list of floats."""
         _ = (dialect, coltype)
 
@@ -414,7 +412,7 @@ class SparseVector(UserDefinedType[Any]):
             return f"SPARSEVEC({self.dimensions})"
         return "SPARSEVEC"
 
-    def bind_processor(self, dialect: Dialect | Any) -> Any:
+    def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return bind processor for sparse vectors."""
         _ = dialect
 
@@ -425,7 +423,7 @@ class SparseVector(UserDefinedType[Any]):
 
         return _process
 
-    def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
+    def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return result processor for sparse vectors."""
         _ = (dialect, coltype)
 
@@ -471,7 +469,7 @@ class OracleVector(UserDefinedType[Any]):
             return f"VECTOR(*, {ora_fmt})"
         return f"VECTOR({self.dimensions}, {ora_fmt})"
 
-    def bind_processor(self, dialect: Dialect | Any) -> Any:
+    def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return bind processor converting floats to array.array or binary bytes."""
         _ = dialect
         typecode = "d" if self.precision == "float64" else "f"
@@ -493,7 +491,7 @@ class OracleVector(UserDefinedType[Any]):
 
         return _process
 
-    def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
+    def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return result processor converting Oracle vector bytes/arrays to list of floats."""
         _ = (dialect, coltype)
 
@@ -551,7 +549,7 @@ class SpannerVector(UserDefinedType[Any]):
             return f"ARRAY<{elem_type}>(vector_length=>{self.dimensions})"
         return f"ARRAY<{elem_type}>"
 
-    def bind_processor(self, dialect: Dialect | Any) -> Any:
+    def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return bind processor converting float sequence to list."""
         _ = dialect
 
@@ -564,7 +562,7 @@ class SpannerVector(UserDefinedType[Any]):
 
         return _process
 
-    def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
+    def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return result processor converting Spanner result to list of floats."""
         _ = (dialect, coltype)
 
@@ -590,12 +588,12 @@ class BigQueryGeography(UserDefinedType[Any]):
         _ = (dialect_name, kw)
         return "GEOGRAPHY"
 
-    def bind_processor(self, dialect: Dialect | Any) -> Any:
+    def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return bind processor converting spatial payload to WKT string."""
         _ = dialect
         return _coerce_geography_wkt
 
-    def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
+    def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return result processor converting GEOGRAPHY to WKT string."""
         _ = (dialect, coltype)
         return _coerce_geography_wkt
@@ -609,7 +607,7 @@ class StructuredJSON(TypeDecorator[Any]):
     operator_classes = OperatorClass.ANY
     __slots__ = ()
 
-    def load_dialect_impl(self, dialect: Dialect | Any) -> TypeEngine[Any]:
+    def load_dialect_impl(self, dialect: "Dialect | Any") -> "TypeEngine[Any]":
         """Select the dialect-native JSON type implementation."""
         name = getattr(dialect, "name", "").lower()
         if name in ("postgresql", "cockroachdb", "spangres"):
@@ -625,7 +623,7 @@ class StructuredJSON(TypeDecorator[Any]):
             return dialect.type_descriptor(oracle.JSON())
         return dialect.type_descriptor(JSON())
 
-    def bind_processor(self, dialect: Dialect | Any) -> Any:
+    def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return a processor calling process_bind_param without double-encoding via sqltypes.JSON."""
 
         def _process(value: Any) -> Any:
@@ -633,7 +631,7 @@ class StructuredJSON(TypeDecorator[Any]):
 
         return _process
 
-    def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
+    def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return a processor calling process_result_value directly on DBAPI results."""
         _ = coltype
 
@@ -642,14 +640,14 @@ class StructuredJSON(TypeDecorator[Any]):
 
         return _process
 
-    def process_bind_param(self, value: Any, dialect: Dialect | Any) -> Any:
+    def process_bind_param(self, value: Any, dialect: "Dialect | Any") -> Any:
         """Encode Python values including str to JSON strings using encode_json."""
         _ = dialect
         if value is None or isinstance(value, bytes):
             return value
         return encode_json(value)
 
-    def process_result_value(self, value: Any, dialect: Dialect | Any) -> Any:
+    def process_result_value(self, value: Any, dialect: "Dialect | Any") -> Any:
         """Decode database JSON payloads into Python objects using decode_json."""
         _ = dialect
         if value is None or isinstance(value, (dict, list)):
@@ -786,7 +784,7 @@ def _coerce_geography_wkt(value: Any) -> str | None:
 
 
 @compiles(_VectorDistance)
-def _compile_vector_distance_unsupported(element: _VectorDistance, compiler: SQLCompiler, **kw: Any) -> str:
+def _compile_vector_distance_unsupported(element: _VectorDistance, compiler: "SQLCompiler", **kw: Any) -> str:
     _ = (element, kw)
     dialect_name = getattr(compiler.dialect, "name", "unknown")
     msg = (
@@ -798,7 +796,7 @@ def _compile_vector_distance_unsupported(element: _VectorDistance, compiler: SQL
 
 @compiles(_VectorDistance, "postgresql")
 @compiles(_VectorDistance, "spangres")
-def _compile_vector_distance_postgresql(element: _VectorDistance, compiler: SQLCompiler, **kw: Any) -> str:
+def _compile_vector_distance_postgresql(element: _VectorDistance, compiler: "SQLCompiler", **kw: Any) -> str:
     op = _PGVECTOR_OPERATORS.get(element.metric)
     if op is None:
         msg = f"Unsupported vector distance metric for pgvector: {element.metric!r}"
@@ -807,7 +805,7 @@ def _compile_vector_distance_postgresql(element: _VectorDistance, compiler: SQLC
 
 
 @compiles(_VectorDistance, "oracle")
-def _compile_vector_distance_oracle(element: _VectorDistance, compiler: SQLCompiler, **kw: Any) -> str:
+def _compile_vector_distance_oracle(element: _VectorDistance, compiler: "SQLCompiler", **kw: Any) -> str:
     metric = _ORACLE_METRICS.get(element.metric)
     if metric is None:
         msg = f"Unsupported vector distance metric for Oracle 23ai: {element.metric!r}"
@@ -816,7 +814,7 @@ def _compile_vector_distance_oracle(element: _VectorDistance, compiler: SQLCompi
 
 
 @compiles(_VectorDistance, "mysql")
-def _compile_vector_distance_mysql(element: _VectorDistance, compiler: SQLCompiler, **kw: Any) -> str:
+def _compile_vector_distance_mysql(element: _VectorDistance, compiler: "SQLCompiler", **kw: Any) -> str:
     fn = _MYSQL_DISTANCE_FUNCTIONS.get(element.metric)
     if fn is None:
         msg = f"Unsupported vector distance metric for MySQL: {element.metric!r}"
@@ -825,7 +823,7 @@ def _compile_vector_distance_mysql(element: _VectorDistance, compiler: SQLCompil
 
 
 @compiles(_VectorDistance, "bigquery")
-def _compile_vector_distance_bigquery(element: _VectorDistance, compiler: SQLCompiler, **kw: Any) -> str:
+def _compile_vector_distance_bigquery(element: _VectorDistance, compiler: "SQLCompiler", **kw: Any) -> str:
     fn = _GCP_DISTANCE_FUNCTIONS.get(element.metric)
     if fn is None or element.approximate:
         msg = f"Unsupported vector distance metric for BigQuery: {element.metric!r}"
@@ -834,7 +832,7 @@ def _compile_vector_distance_bigquery(element: _VectorDistance, compiler: SQLCom
 
 
 @compiles(_VectorDistance, "spanner")
-def _compile_vector_distance_spanner(element: _VectorDistance, compiler: SQLCompiler, **kw: Any) -> str:
+def _compile_vector_distance_spanner(element: _VectorDistance, compiler: "SQLCompiler", **kw: Any) -> str:
     left_sql = compiler.process(element.left, **kw)
     right_sql = compiler.process(element.right, **kw)
     if element.approximate:
@@ -853,7 +851,7 @@ def _compile_vector_distance_spanner(element: _VectorDistance, compiler: SQLComp
 
 
 @compiles(_VectorDistance, "duckdb")
-def _compile_vector_distance_duckdb(element: _VectorDistance, compiler: SQLCompiler, **kw: Any) -> str:
+def _compile_vector_distance_duckdb(element: _VectorDistance, compiler: "SQLCompiler", **kw: Any) -> str:
     if element.approximate:
         msg = f"Unsupported approximate vector distance metric for DuckDB: {element.metric!r}"
         raise NotImplementedError(msg)

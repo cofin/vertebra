@@ -1,7 +1,5 @@
 """Unit tests for OpenAPI parameter emission, LayerParameters, transitive DI params, and generic schemas."""
 
-from __future__ import annotations
-
 import enum
 import typing
 from typing import Annotated, Any, Literal
@@ -12,11 +10,12 @@ import pytest
 from advanced_alchemy.filters import LimitOffsetFilter, SearchFilter
 from advanced_alchemy.service import CursorPagination, OffsetPagination
 
-from vertebra import AppConfig, InitPlugin, Vertebra
+from vertebra import AppConfig, InitPlugin, RawJsonResponse, RawMsgPackResponse, Vertebra
 from vertebra._vertebra import Request, Response
-from vertebra.framework._app import _make_handler_id
+from vertebra.framework import openapi as openapi_module
 from vertebra.framework._plugins import FieldDefinition
 from vertebra.framework._router import Controller, Route, Router, get, post
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import DIRegistry, NamedDependency, Provider, TypeDependency
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
 from vertebra.framework.params import (
@@ -32,6 +31,7 @@ from vertebra.framework.params import (
     PathParameter,
     QueryParameter,
 )
+from vertebra.utils.serializers import schema_components
 
 
 class MyItem(msgspec.Struct, frozen=True, gc=False):
@@ -810,3 +810,211 @@ def test_openapi_add_operation_parameters_argument_and_router_layer_inheritance(
     assert params[("path", "record_id")]["schema"] == {"type": "string", "format": "uuid"}
     assert params[("header", "x-api-key")]["description"] == "Router API key"
     assert params[("header", "x-api-key")]["required"] is True
+
+
+class _BatchMeta(msgspec.Struct, frozen=True, gc=False):
+    """Nested metadata struct shared across multi-route batching tests."""
+
+    source: str
+    version: int = 1
+
+
+class _BatchCreateInput(msgspec.Struct, frozen=True, gc=False):
+    """Request struct referencing nested metadata and item structs."""
+
+    item: MyItem
+    meta: _BatchMeta
+
+
+class _BatchRecord(msgspec.Struct, frozen=True, gc=False):
+    """Response struct referencing nested metadata and item structs."""
+
+    item: MyItem
+    meta: _BatchMeta
+    order: SortOrder = SortOrder.ASC
+
+
+class _OpaqueUnregisteredType:
+    """Custom class without a schema plugin that fails msgspec schema_components with TypeError."""
+
+
+def test_openapi_from_app_batches_six_routes_in_single_schema_components_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenAPISpecBuilder.from_app resolves six routes with nested structs and query params in one batch call."""
+
+    @get("/v1/items")
+    def list_items(
+        limit: Annotated[int, QueryParameter(ge=1, le=100)] = 20,
+        order: Annotated[SortOrder, QueryParameter(description="Sort order")] = SortOrder.ASC,
+    ) -> list[_BatchRecord]:
+        _ = (limit, order)
+        return []
+
+    @post("/v1/items")
+    def create_item(payload: _BatchCreateInput) -> _BatchRecord:
+        return _BatchRecord(item=payload.item, meta=payload.meta)
+
+    @get("/v1/items/{item_id:int}")
+    def get_item(
+        item_id: Annotated[int, PathParameter(ge=1)],
+        include_meta: Annotated[bool, QueryParameter()] = True,
+    ) -> _BatchRecord:
+        _ = include_meta
+        return _BatchRecord(item=MyItem(id=item_id, name="x"), meta=_BatchMeta(source="db"))
+
+    @post("/v1/items/bulk")
+    def bulk_create(payload: list[_BatchCreateInput]) -> OffsetPagination[_BatchRecord]:
+        _ = payload
+        return OffsetPagination(items=[], limit=20, offset=0, total=0)
+
+    @get("/v1/items/search")
+    def search_items(
+        q: Annotated[str | None, QueryParameter(min_length=2, max_length=64)] = None,
+        order: Annotated[SortOrder, QueryParameter()] = SortOrder.DESC,
+    ) -> CursorPagination[MyItem]:
+        _ = (q, order)
+        return CursorPagination(
+            items=[],
+            limit=20,
+            next_cursor=None,
+            previous_cursor=None,
+            has_next=False,
+            has_previous=False,
+        )
+
+    @post("/v1/items/validate")
+    def validate_item(payload: _BatchCreateInput) -> MyItem | None:
+        return payload.item
+
+    cfg = OpenAPIConfig(title="Batched Six Routes API")
+    app = Vertebra(
+        route_handlers=[list_items, create_item, get_item, bulk_create, search_items, validate_item],
+        openapi_config=cfg,
+    )
+    plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
+
+    recorded_batches: list[tuple[Any, ...]] = []
+
+    def spy_schema_components(
+        types: Any,
+        *,
+        schema_hook: Any = None,
+        ref_template: str = "#/$defs/{name}",
+    ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
+        batch = tuple(types)
+        recorded_batches.append(batch)
+        return schema_components(batch, schema_hook=schema_hook, ref_template=ref_template)
+
+    monkeypatch.setattr(openapi_module, "schema_components", spy_schema_components)
+
+    from_app_spec = OpenAPISpecBuilder.from_app(app, config=cfg).build()
+
+    assert len(recorded_batches) == 1
+    assert len(recorded_batches[0]) >= 6
+    assert from_app_spec == plugin_spec
+    schemas = from_app_spec["components"]["schemas"]
+    assert {"MyItem", "_BatchMeta", "_BatchCreateInput", "_BatchRecord", "SortOrder"} <= set(schemas)
+    assert from_app_spec["paths"]["/v1/items"]["post"]["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/_BatchCreateInput"
+    }
+    assert from_app_spec["paths"]["/v1/items"]["post"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/_BatchRecord"
+    }
+
+
+@pytest.mark.parametrize("include_opaque_type", [False, True])
+def test_openapi_from_app_partitions_untagged_union_without_penalizing_valid_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    include_opaque_type: bool,
+) -> None:
+    """Mixed apps with an untagged Struct union still batch valid schemas cleanly and resolve via anyOf fallback."""
+
+    @get("/std/one")
+    def std_one() -> MyItem:
+        return MyItem(id=1, name="one")
+
+    @get("/std/two")
+    def std_two() -> AlternateItem:
+        return AlternateItem(code="two")
+
+    @post("/std/three")
+    def std_three(payload: _BatchCreateInput) -> _BatchRecord:
+        return _BatchRecord(item=payload.item, meta=payload.meta)
+
+    @get("/std/four")
+    def std_four(order: Annotated[SortOrder, QueryParameter()] = SortOrder.ASC) -> list[MyItem]:
+        _ = order
+        return []
+
+    @get("/untagged-union")
+    def untagged_union() -> MyItem | AlternateItem:
+        return MyItem(id=1, name="union")
+
+    @get("/opaque")
+    def opaque_route() -> _OpaqueUnregisteredType:
+        return _OpaqueUnregisteredType()
+
+    handlers: list[Any] = [std_one, std_two, std_three, std_four, untagged_union]
+    if include_opaque_type:
+        handlers.append(opaque_route)
+
+    cfg = OpenAPIConfig(title="Mixed Union Batch API")
+    app = Vertebra(
+        route_handlers=handlers,
+        openapi_config=cfg,
+    )
+    plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
+
+    successful_batches: list[tuple[Any, ...]] = []
+    total_calls = 0
+
+    def spy_schema_components(
+        types: Any,
+        *,
+        schema_hook: Any = None,
+        ref_template: str = "#/$defs/{name}",
+    ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
+        nonlocal total_calls
+        total_calls += 1
+        batch = tuple(types)
+        result = schema_components(batch, schema_hook=schema_hook, ref_template=ref_template)
+        successful_batches.append(batch)
+        return result
+
+    monkeypatch.setattr(openapi_module, "schema_components", spy_schema_components)
+
+    from_app_spec = OpenAPISpecBuilder.from_app(app, config=cfg).build()
+
+    assert from_app_spec == plugin_spec
+    assert from_app_spec["paths"]["/untagged-union"]["get"]["responses"]["200"]["content"]["application/json"][
+        "schema"
+    ] == {
+        "anyOf": [
+            {"$ref": "#/components/schemas/MyItem"},
+            {"$ref": "#/components/schemas/AlternateItem"},
+        ]
+    }
+    if not include_opaque_type:
+        assert len(successful_batches) == 1
+        assert len(successful_batches[0]) == 6
+        assert total_calls == 3
+    else:
+        assert any(len(batch) >= 2 for batch in successful_batches)
+        assert "content" not in from_app_spec["paths"]["/opaque"]["get"]["responses"]["200"]
+
+
+def test_preencoded_response_media_and_status() -> None:
+    @post("/rows", status_code=201)
+    async def created() -> RawJsonResponse:
+        return RawJsonResponse("[]")
+
+    @get("/packed")
+    async def packed() -> RawMsgPackResponse:
+        return RawMsgPackResponse(b"\x90")
+
+    app = Vertebra(route_handlers=[created, packed], openapi_config=OpenAPIConfig(title="Reports"))
+    for builder in (app.plugins.get(OpenAPIPlugin).builder, OpenAPISpecBuilder.from_app(app)):
+        paths = builder.build()["paths"]
+        assert paths["/rows"]["post"]["responses"]["201"]["content"] == {"application/json": {}}
+        assert paths["/packed"]["get"]["responses"]["200"]["content"] == {"application/x-msgpack": {}}

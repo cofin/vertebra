@@ -1,16 +1,17 @@
 """Unit tests for ArrowCursor, Arrow IPC SHM zero-copy helpers, and bulk input classification."""
 
-from __future__ import annotations
-
 import gc
-import importlib
+import importlib.util
 import mmap
 import os
 import struct
 import sys
 import time
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Literal
 
+import msgspec
 import pyarrow as pa
 import pytest
 
@@ -614,3 +615,114 @@ def test_rows_to_dicts_unrolled_and_ragged_fallback(
     """_rows_to_dicts handles 1- to 5-column fast paths, wider rows, and ragged-row padding."""
     assert _rows_to_dicts(rows, columns) == expected
     assert _hydrate_rows_with_schema(rows, columns, dict) == expected
+
+
+def test_arrow_wire_formats_across_batches() -> None:
+    table = pa.table(
+        {
+            "number": [1, 2],
+            "ok": [True, None],
+            "amount": [1.25, 2.5],
+            "word": ["café", "b"],
+            "blob": [b"\x00\xff", b""],
+            "day": [date(2025, 4, 1), None],
+            "time": [datetime(2025, 4, 1, 10, 30), None],
+            "price": [Decimal("12.03"), None],
+            "nested": [{"tags": ["a", "b"]}, None],
+        }
+    )
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table, max_chunksize=1)
+    cursor = ArrowCursor(sink.getvalue())
+    json = cursor.to_json_buffer(status=201)
+    pack = cursor.to_msgpack_buffer()
+    assert json.status == 201 and pack.status == 200
+    assert isinstance(json, native_vertebra.RawJsonResponse)
+    assert isinstance(pack, native_vertebra.RawMsgPackResponse)
+    expected: list[dict[str, object]] = [
+        {
+            "number": 1,
+            "ok": True,
+            "amount": 1.25,
+            "word": "café",
+            "blob": "AP8=",
+            "day": "2025-04-01",
+            "time": "2025-04-01T10:30:00",
+            "price": "12.03",
+            "nested": {"tags": ["a", "b"]},
+        },
+        {
+            "number": 2,
+            "ok": None,
+            "amount": 2.5,
+            "word": "b",
+            "blob": "",
+            "day": None,
+            "time": None,
+            "price": None,
+            "nested": None,
+        },
+    ]
+    assert msgspec.json.decode(memoryview(json)) == expected
+    assert msgspec.msgpack.decode(memoryview(pack)) == [
+        dict(row, blob=blob) for row, blob in zip(expected, [b"\x00\xff", b""], strict=True)
+    ]
+    with pytest.raises(ValueError):
+        cursor.to_json_buffer(status=600)
+    cursor.release()
+    for method in (cursor.to_json_buffer, cursor.to_msgpack_buffer, lambda: cursor.to_structs(dict)):
+        with pytest.raises(ValueError, match="released"):
+            method()
+
+
+@pytest.mark.parametrize("use_ipc", [True, False])
+def test_arrow_struct_hydration_preserves_defaults(use_ipc: bool) -> None:
+    class Item(msgspec.Struct):
+        a: int
+        b: int = 2
+        c: int = 3
+
+    class NamedItem(msgspec.Struct, kw_only=True):
+        a: int
+        c: int
+
+    cursor = (
+        ArrowCursor(_arrow_ipc_stream_bytes(pa.table({"c": [7], "a": [1]})))
+        if use_ipc
+        else ArrowCursor(b"", columns=("c", "a"), rows=[(7, 1)])
+    )
+    assert cursor.to_structs(Item) == [Item(1, 2, 7)]
+    assert cursor.to_structs(NamedItem) == [NamedItem(a=1, c=7)]
+    assert msgspec.json.decode(cursor.to_json_buffer()) == [{"a": 1, "c": 7}]
+    assert msgspec.msgpack.decode(cursor.to_msgpack_buffer()) == [{"a": 1, "c": 7}]
+    empty = ArrowCursor(_arrow_ipc_stream_bytes(pa.table({"a": []})) if use_ipc else b"")
+    assert empty.to_structs(Item) == []
+    assert bytes(empty.to_json_buffer()) == b"[]"
+    assert bytes(empty.to_msgpack_buffer()) == b"\x90"
+
+
+def test_arrow_duplicate_column_names_fail_before_hydration() -> None:
+    table = pa.Table.from_arrays([pa.array([1]), pa.array([2])], names=["id", "id"])
+    cursor = ArrowCursor(_arrow_ipc_stream_bytes(table))
+    with pytest.raises(TypeError, match="multiple values for keyword argument .*id"):
+        cursor.to_structs(dict)
+
+
+def test_native_arrow_shm_writes_contiguous_buffers() -> None:
+    data = _arrow_ipc_stream_bytes(pa.table({"id": [7]}))
+    source = bytearray(data)
+    cursor = NativeArrowCursor.from_ipc_bytes(data)
+    for payload in (
+        source,
+        memoryview(source).toreadonly(),
+        memoryview(data),
+        cursor.buffer_view(),
+        pa.py_buffer(data),
+    ):
+        with NativeArrowCursor.write_ipc_to_shm(f"/vtb-{os.getpid()}-{time.time_ns():x}", payload, 1) as result:
+            assert result.read_bytes() == data
+            assert result.row_count == 1
+            assert bytes(result.to_json_buffer()) == b'[{"id":7}]'
+    with pytest.raises(BufferError):
+        NativeArrowCursor.write_ipc_to_shm("/vtb-strided", memoryview(data)[::2])

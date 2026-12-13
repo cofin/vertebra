@@ -1,7 +1,5 @@
 """Route-annotation/controller-driven MCP and browser WebMCP integration for FastAPI."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from vertebra.agent.mcp.controllers import (

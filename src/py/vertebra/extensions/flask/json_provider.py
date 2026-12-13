@@ -1,7 +1,5 @@
 """JSONProvider for Flask applications."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder

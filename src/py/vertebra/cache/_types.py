@@ -1,7 +1,5 @@
 """Shared value types for the framework-neutral ``vertebra.cache`` package."""
 
-from __future__ import annotations
-
 import msgspec
 
 __all__ = ("CacheStats",)

@@ -1,7 +1,5 @@
 """Shared non-I/O base class for synchronous and asynchronous Databricks SQL drivers."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -27,7 +25,7 @@ class _DatabricksDriverBase(CommonDriverMixin[DatabricksConfig]):
         self,
         config: DatabricksConfig,
         *,
-        broker: DriverBroker | None = None,
+        broker: "DriverBroker | None" = None,
     ) -> None:
         """Initialize shared Databricks driver state without performing network I/O."""
         super().__init__(config, broker=broker)

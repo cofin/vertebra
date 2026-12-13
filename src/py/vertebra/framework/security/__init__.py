@@ -1,7 +1,5 @@
 """Authentication, layered policies, RBAC/ABAC guards, sessions, CSRF, rate limiting, headers, revocation, step-up, and WebSocket security primitives."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports
@@ -25,6 +23,7 @@ if TYPE_CHECKING:
         SecretProtectorKey,
         hkdf_sha256,
     )
+    from vertebra.framework.security._plugin import SecurityPlugin, collect_guard_security_keys
     from vertebra.framework.security._policy import (
         AUTH_OPT_KEY,
         RUNTIME_PLAN_OPT_KEY,
@@ -130,7 +129,6 @@ if TYPE_CHECKING:
         RateLimitUnavailable,
         UnlimitedRateLimiter,
     )
-    from vertebra.framework.security.plugin import SecurityPlugin, collect_guard_security_keys
     from vertebra.framework.security.rate_limit import (
         KVRateLimitStore,
         MemoryRateLimitStore,
@@ -496,8 +494,8 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "RateLimitUnavailable": ("vertebra.framework.security.operations", "RateLimitUnavailable"),
     "RateLimited": ("vertebra.framework.security.operations", "RateLimited"),
     "UnlimitedRateLimiter": ("vertebra.framework.security.operations", "UnlimitedRateLimiter"),
-    "SecurityPlugin": ("vertebra.framework.security.plugin", "SecurityPlugin"),
-    "collect_guard_security_keys": ("vertebra.framework.security.plugin", "collect_guard_security_keys"),
+    "SecurityPlugin": ("vertebra.framework.security._plugin", "SecurityPlugin"),
+    "collect_guard_security_keys": ("vertebra.framework.security._plugin", "collect_guard_security_keys"),
     "KVRateLimitStore": ("vertebra.framework.security.rate_limit", "KVRateLimitStore"),
     "MemoryRateLimitStore": ("vertebra.framework.security.rate_limit", "MemoryRateLimitStore"),
     "RateLimitGuard": ("vertebra.framework.security.rate_limit", "RateLimitGuard"),

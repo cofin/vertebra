@@ -110,10 +110,11 @@ async def test_remote_a2a_bridge_sends_v03_slash_method() -> None:
 
     async def transport(request: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
         assert "A2A-Version" not in headers
-        assert request["method"] == "message/send"
-        assert request["params"]["contextId"] == "v03-ctx"
-        assert request["params"]["message"]["role"] == "user"
-        assert request["params"]["message"]["parts"] == [{"kind": "text", "text": "Hello"}]
+        wire = decode_json(encode_json_bytes(request))
+        assert wire["method"] == "message/send"
+        assert wire["params"]["contextId"] == "v03-ctx"
+        assert wire["params"]["message"]["role"] == "user"
+        assert wire["params"]["message"]["parts"] == [{"kind": "text", "text": "Hello"}]
         return {"result": result}
 
     (tool,) = a2a_card_to_mcp_tools(card, transport, dialect="0.3")

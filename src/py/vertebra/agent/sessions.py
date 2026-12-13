@@ -5,8 +5,6 @@ MemorySessionStore, KVSessionStore, SQLSpecSessionStore, AlchemySessionStore, an
 ObjectStoreSessionStore, serializing conversation history via vertebra.utils.serializers.
 """
 
-from __future__ import annotations
-
 import logging
 import time
 from collections import OrderedDict
@@ -163,7 +161,7 @@ class SQLSpecSessionStore:
 
     def __init__(
         self,
-        driver: AsyncDriverAdapterBase,
+        driver: "AsyncDriverAdapterBase",
         *,
         table_name: str = "vertebra_agent_sessions",
     ) -> None:
@@ -306,7 +304,7 @@ class ObjectStoreSessionStore:
 
     def __init__(
         self,
-        bucket_store: AsyncObjectStore,
+        bucket_store: "AsyncObjectStore",
         *,
         prefix: str = "agent-sessions/",
     ) -> None:

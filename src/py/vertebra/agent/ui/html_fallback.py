@@ -5,8 +5,6 @@ strict HTML escaping, safe URL scheme sanitization, and RFC 6901 ``A2UIBinding``
 resolution so MCP clients supporting only SEP-1865 render rich fallback views safely.
 """
 
-from __future__ import annotations
-
 import html
 import re
 from collections.abc import Mapping, Sequence

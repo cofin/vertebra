@@ -1,12 +1,10 @@
 """Synchronous SQLite WAL driver backed by `vertebra._sqlite`."""
 
-from __future__ import annotations
-
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
-from vertebra._vertebra import NotFoundError
+from vertebra._vertebra import NotFoundError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.sqlite._base import _raise_closed, _SQLiteDriverBase
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
 from vertebra.db.adapters.sqlite.pipeline import SyncSQLitePipeline
@@ -32,13 +30,13 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
     if TYPE_CHECKING:
         __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml")
 
-        def cursor(self, *, lazy_begin: bool = False) -> SyncSQLiteCursor:
+        def cursor(self, *, lazy_begin: bool = False) -> "SyncSQLiteCursor":
             """Return a native synchronous SQLite cursor bound to this driver."""
             ...
     else:
         __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml", "cursor")
 
-    _client: SyncSQLiteClient | None
+    _client: "SyncSQLiteClient | None"
     _fetch_dicts: Callable[..., list[dict[str, Any]]]
     _fetch_rows: Callable[..., tuple[list[tuple[Any, ...]], tuple[str, ...]]]
     _fetch_value: Callable[..., Any]
@@ -145,19 +143,68 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute a query and return `(tuple_rows, column_names)`."""
-        return self._fetch_rows(sql, parameters)
+        if json_decode_mode == "decode":
+            return self._fetch_rows(sql, parameters)
+        return self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode)
 
     def execute_tuples(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         **kwargs: Any,
     ) -> list[tuple[Any, ...]]:
         """Execute a query and return unboxed tuple rows."""
-        return self._fetch_rows(sql, parameters)[0]
+        if json_decode_mode == "decode":
+            return self._fetch_rows(sql, parameters)[0]
+        return self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode)[0]
+
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse:
+        """Return rows as a JSON array of objects."""
+        return self._require_client().fetch_json_bytes(sql, parameters, status=status)
+
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawMsgPackResponse:
+        """Return rows as a MessagePack array of maps."""
+        return self._require_client().fetch_msgpack_bytes(sql, parameters, status=status)
+
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse | None:
+        """Return one validated JSON value, or None when the query returns no rows."""
+        return self._require_client().fetch_raw_json_value(sql, parameters, status=status)
+
+    def fetch_structs[T](
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+    ) -> list[T]:
+        """Construct schema instances directly from SQLite rows."""
+        return self._require_client().fetch_structs(sql, parameters, schema_type, json_decode_mode=json_decode_mode)
 
     def execute_dml(
         self,
@@ -308,7 +355,7 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         raw_id = self._require_client().last_insert_rowid
         return int(raw_id) if raw_id > 0 else None
 
-    def _bind_client(self, client: SyncSQLiteClient | None) -> None:
+    def _bind_client(self, client: "SyncSQLiteClient | None") -> None:
         """Set the client and bind its native methods, or the closed-driver error when there is none."""
         self._client = client
         if client is None:
@@ -321,7 +368,7 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         self._run_dml = client.execute_dml
         object.__setattr__(self, "cursor", client.cursor)
 
-    def _create_client(self) -> SyncSQLiteClient:
+    def _create_client(self) -> "SyncSQLiteClient":
         """Create a new native SyncSQLiteClient handle."""
         native_mod = self._load_native_module()
         return cast("SyncSQLiteClient", native_mod.SyncSQLiteClient(**self._client_kwargs()))

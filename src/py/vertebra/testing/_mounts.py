@@ -1,7 +1,5 @@
 """Mounted sub-application compilation, prefix matching, lifespans, and protocol drivers for test clients."""
 
-from __future__ import annotations
-
 import contextlib
 import inspect
 import urllib.parse
@@ -11,19 +9,22 @@ from typing import Any, Literal, cast
 
 import msgspec
 
-from vertebra._vertebra import Request, Response
-from vertebra.framework._app import Vertebra
+from vertebra._vertebra import Request, Response, Router
+from vertebra._vertebra import normalize_request_path as _normalize_request_path
+from vertebra.framework.app import Vertebra
 from vertebra.server._asgi._queues import AsgiReceive, AsgiSend
 from vertebra.server._asgi._runner import AsgiLifespan
+from vertebra.server._dispatch import split_mount_prefix_as_sent
 from vertebra.server._mounts import resolve_mount_target
 from vertebra.server._protocol import detect_interface
-from vertebra.server._responses import _to_str_header_pairs
-from vertebra.server._route_matcher import match_mount_prefix
 from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server.responses import _to_str_header_pairs
 
 __all__ = (
     "CompiledTestMount",
     "MountLifespanManager",
+    "_normalize_request_path",
+    "_split_matched_prefix",
     "compile_test_mounts",
     "dispatch_http_mount",
     "parse_server_tuple",
@@ -34,6 +35,16 @@ type MountProtocol = Literal["vertebra", "asgi", "wsgi", "rsgi"]
 type MountHttpResult = tuple[int, list[tuple[str, str]], bytes, list[bytes] | None]
 
 
+def _split_matched_prefix(normalized_path: str, matched_prefix_len: int) -> tuple[str, str]:
+    """Split ``normalized_path`` at ``matched_prefix_len`` UTF-8 bytes into ``(concrete_prefix, child_path)``."""
+    if matched_prefix_len <= 0:
+        return "", normalized_path or "/"
+    if normalized_path.isascii():
+        return normalized_path[:matched_prefix_len], normalized_path[matched_prefix_len:] or "/"
+    encoded = normalized_path.encode("utf-8")
+    return encoded[:matched_prefix_len].decode("utf-8"), encoded[matched_prefix_len:].decode("utf-8") or "/"
+
+
 class CompiledTestMount(msgspec.Struct, frozen=True):
     """Immutable compiled representation of one mounted sub-application."""
 
@@ -41,7 +52,7 @@ class CompiledTestMount(msgspec.Struct, frozen=True):
     target: Any
     protocol: MountProtocol
     lifespan_state: dict[str, Any]
-    children: tuple[CompiledTestMount, ...] = ()
+    children: tuple["CompiledTestMount", ...] = ()
 
 
 def _normalize_mount_prefix(prefix: str) -> str:
@@ -68,7 +79,7 @@ def compile_test_mounts(
     _cache_out: dict[tuple[str, Any], CompiledTestMount] | None = None,
     _nested_caches: dict[int, dict[tuple[str, Any], CompiledTestMount]] | None = None,
 ) -> tuple[CompiledTestMount, ...]:
-    """Resolve and sort all mounted sub-applications registered on ``app``.
+    """Resolve all mounted sub-applications registered on ``app``.
 
     Reuses previously resolved targets and lifespan state dictionaries from
     ``existing_mounts`` so lazy ``"module:factory()"`` specs are invoked at most once across
@@ -82,7 +93,7 @@ def compile_test_mounts(
         _nested_caches: Optional internal per-sub-app cache preserving nested lazy string keys.
 
     Returns:
-        Compiled mounts sorted longest prefix first, preserving registration order on ties.
+        Compiled mounts in registration order.
 
     Raises:
         ValueError: If a mount declares an unsupported protocol name or malformed target string.
@@ -146,7 +157,6 @@ def compile_test_mounts(
             _cache_out[cache_key] = entry
         compiled.append(entry)
 
-    compiled.sort(key=lambda item: len(item.prefix), reverse=True)
     return tuple(compiled)
 
 
@@ -154,12 +164,18 @@ def resolve_test_mount(
     mounts: Sequence[CompiledTestMount],
     path: str,
 ) -> tuple[CompiledTestMount, str] | None:
-    """Return the first matching ``(mount, stripped_path)`` for ``path``, or ``None``."""
-    for mount in mounts:
-        stripped = match_mount_prefix(path, mount.prefix)
-        if stripped is not None:
-            return mount, stripped
-    return None
+    """Return the most specific matching ``(mount, stripped_path)`` for ``path``, or ``None``."""
+    if not mounts:
+        return None
+    router = Router()
+    for mount_idx, mount in enumerate(mounts):
+        router.add_mount(mount.prefix or "/", mount_idx)
+    match = router.resolve("GET", path)
+    if match.kind != "found" or not match.is_mount or match.mount_index is None:
+        return None
+    mount = mounts[match.mount_index]
+    _, stripped = split_mount_prefix_as_sent(path, mount.prefix.count("/"))
+    return mount, stripped
 
 
 def parse_server_tuple(netloc: str, scheme: str) -> tuple[str, int]:
@@ -215,16 +231,29 @@ class MountLifespanManager:
             await self.shutdown()
 
 
+def _path_matches_prefix(path: str, prefix: str) -> bool:
+    """Return whether ``path`` begins with ``prefix`` on a segment boundary."""
+    return not prefix or path == prefix or path.startswith(f"{prefix}/")
+
+
 def _build_mount_request(
     request: Request,
     *,
     scheme: str,
     parent_root_path: str,
+    path_params: Mapping[str, str] | None = None,
+    override_path: str | None = None,
 ) -> Request:
-    """Return ``request`` directly at root or rebuild with ``parent_root_path`` prepended."""
-    if not parent_root_path:
+    """Return ``request`` directly at root or rebuild with accumulated prefix, path, or parameters."""
+    existing_params = request.path_params
+    merged_params: dict[str, str] = dict(existing_params)
+    if path_params:
+        merged_params.update(path_params)
+    needs_params_update = bool(path_params) and merged_params != existing_params
+    if not parent_root_path and override_path is None and not needs_params_update:
         return request
-    full_path = f"{parent_root_path}{request.path}"
+    base_path = override_path if override_path is not None else request.raw_path.decode()
+    full_path = f"{parent_root_path}{base_path}" if parent_root_path else base_path
     if request.query:
         full_path = f"{full_path}?{request.query}"
     return Request.from_parts(
@@ -235,6 +264,7 @@ def _build_mount_request(
         handler_id=request.handler_id,
         headers=request.headers.items(),
         tls=(scheme.lower() == "https"),
+        path_params=merged_params or None,
         client=request.client,
     )
 
@@ -251,11 +281,19 @@ def _dispatch_wsgi_mount(
     scheme: str,
     netloc: str,
     parent_root_path: str = "",
+    matched_prefix: str | None = None,
+    path_params: Mapping[str, str] | None = None,
     raise_server_exceptions: bool,
 ) -> MountHttpResult:
     """Invoke a mounted WSGI application synchronously and return normalized response parts."""
-    full_root_path = f"{parent_root_path}{mount.prefix}"
-    mount_request = _build_mount_request(request, scheme=scheme, parent_root_path=parent_root_path)
+    concrete_prefix = mount.prefix if matched_prefix is None else matched_prefix
+    full_root_path = f"{parent_root_path}{concrete_prefix}"
+    mount_request = _build_mount_request(
+        request,
+        scheme=scheme,
+        parent_root_path=parent_root_path,
+        path_params=path_params,
+    )
     host, port = parse_server_tuple(netloc, scheme)
     try:
         response: Response = WsgiAdapter(mount.target, mount_prefix=full_root_path).handle_request(
@@ -278,6 +316,8 @@ async def dispatch_http_mount(
     scheme: str,
     netloc: str,
     parent_root_path: str = "",
+    matched_prefix: str | None = None,
+    path_params: Mapping[str, str] | None = None,
     raise_server_exceptions: bool,
 ) -> MountHttpResult:
     """Dispatch an HTTP request to a compiled ASGI, WSGI, or RSGI sub-application.
@@ -287,7 +327,10 @@ async def dispatch_http_mount(
         request: Native request with path relative to the owning ``Vertebra`` app.
         scheme: Per-request URL scheme (``"http"`` or ``"https"``).
         netloc: Per-request URL authority (``host`` or ``host:port``).
-        parent_root_path: Accumulated mount prefix of ancestor ``Vertebra`` apps.
+        parent_root_path: Accumulated concrete mount prefix of ancestor ``Vertebra`` apps.
+        matched_prefix: Concrete prefix matched by the native router for ``mount``; defaults to
+            ``mount.prefix`` when omitted.
+        path_params: Captured path parameters forwarded from parameterized mounts.
         raise_server_exceptions: When ``True``, re-raise unhandled sub-app exceptions;
             otherwise return a plain-text ``500`` response tuple.
 
@@ -297,6 +340,7 @@ async def dispatch_http_mount(
     Raises:
         ValueError: If called with an unsupported mount protocol.
     """
+    concrete_prefix = mount.prefix if matched_prefix is None else matched_prefix
     if mount.protocol == "wsgi":
         return _dispatch_wsgi_mount(
             mount,
@@ -304,14 +348,21 @@ async def dispatch_http_mount(
             scheme=scheme,
             netloc=netloc,
             parent_root_path=parent_root_path,
+            matched_prefix=concrete_prefix,
+            path_params=path_params,
             raise_server_exceptions=raise_server_exceptions,
         )
 
-    full_root_path = f"{parent_root_path}{mount.prefix}"
-    mount_request = _build_mount_request(request, scheme=scheme, parent_root_path=parent_root_path)
+    full_root_path = f"{parent_root_path}{concrete_prefix}"
     host, port = parse_server_tuple(netloc, scheme)
 
     if mount.protocol == "asgi":
+        mount_request = _build_mount_request(
+            request,
+            scheme=scheme,
+            parent_root_path=parent_root_path,
+            path_params=path_params,
+        )
         scope = mount_request.asgi_scope(full_root_path or None)
         scope["scheme"] = scheme
         scope["server"] = (host, port)
@@ -333,6 +384,15 @@ async def dispatch_http_mount(
         return asgi_response.status, list(asgi_response.headers), body_bytes, None
 
     if mount.protocol == "rsgi":
+        raw_sub_path = request.raw_path.decode()
+        override_path = None if _path_matches_prefix(raw_sub_path, concrete_prefix) else request.path
+        mount_request = _build_mount_request(
+            request,
+            scheme=scheme,
+            parent_root_path=parent_root_path,
+            path_params=path_params,
+            override_path=override_path,
+        )
         rsgi_target = getattr(mount.target, "__rsgi__", mount.target)
         client = mount_request.client
         client_addr = f"{client[0]}:{client[1]}" if client is not None else "127.0.0.1:0"

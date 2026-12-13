@@ -1,12 +1,13 @@
 """Unit tests for GeminiLiveBridge ASGI WebSocket mount, security, relay, and tool dispatch."""
 
-from __future__ import annotations
-
 import contextlib
 from collections.abc import AsyncIterator, Mapping
+from datetime import UTC, datetime
+from enum import Enum
 from typing import Any, Literal
 
 import anyio
+import msgspec
 import pytest
 
 import vertebra.agent.live as live_pkg
@@ -578,3 +579,51 @@ async def test_gemini_live_bridge_drops_client_setup_in_binary_frames() -> None:
         await ws.send_bytes(b"\x00\x01\xffraw-pcm")
         relayed = await fake_upstream.next_from_bridge()
         assert relayed == b"\x00\x01\xffraw-pcm"
+
+
+class _LiveToolStatus(Enum):
+    OK = "ok"
+
+
+class _LiveToolResult(msgspec.Struct, frozen=True):
+    status: _LiveToolStatus
+    at: datetime
+    items: list[int]
+
+
+@pytest.mark.parametrize(
+    ("raw_output", "expected"),
+    [
+        (
+            _LiveToolResult(
+                status=_LiveToolStatus.OK,
+                at=datetime(2026, 5, 6, 7, 8, 9, tzinfo=UTC),
+                items=[1, 2],
+            ),
+            {"status": "ok", "at": "2026-05-06T07:08:09Z", "items": [1, 2]},
+        ),
+        (
+            {"nested": {"items": [3, 4]}, "status": _LiveToolStatus.OK},
+            {"nested": {"items": [3, 4]}, "status": "ok"},
+        ),
+        (
+            [1, _LiveToolStatus.OK, datetime(2026, 5, 6, 7, 8, 9, tzinfo=UTC)],
+            {"result": [1, "ok", "2026-05-06T07:08:09Z"]},
+        ),
+        ("plain-text", {"result": "plain-text"}),
+        (42, {"result": 42}),
+        (True, {"result": True}),
+        (None, {"result": None}),
+    ],
+    ids=["struct", "dict", "list", "str", "int", "bool", "none"],
+)
+def test_gemini_live_normalize_tool_output_json_builtins(raw_output: Any, expected: dict[str, Any]) -> None:
+    """GeminiLiveBridge._normalize_tool_output converts structs, dicts, lists, and scalars via to_json_builtins."""
+    normalized = GeminiLiveBridge._normalize_tool_output(raw_output)
+    assert normalized == expected
+    if isinstance(raw_output, dict):
+        normalized["nested"]["items"].append(99)
+        assert raw_output["nested"]["items"] == [3, 4]
+    elif isinstance(raw_output, _LiveToolResult):
+        normalized["items"].append(99)
+        assert raw_output.items == [1, 2]

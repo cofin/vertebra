@@ -1,7 +1,5 @@
 """Python Agent Client Protocol (ACP) client over subprocess stdio, WebSocket, or custom transport."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import logging
@@ -30,7 +28,7 @@ from vertebra.agent.acp.models import (
 from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_positive_int
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import to_json_builtins
 
 __all__ = (
     "ACPClient",
@@ -424,7 +422,7 @@ class ACPClient:
         timeout_s: float = 300.0,
         max_message_bytes: int = 4_194_304,
         capture_stderr: bool = False,
-    ) -> ACPClient:
+    ) -> "ACPClient":
         """Create an ``ACPClient`` connected to a local ACP agent subprocess over stdio."""
         transport = SubprocessACPTransport(
             command,
@@ -456,7 +454,7 @@ class ACPClient:
         client_info: ACPImplementationInfo | None = None,
         timeout_s: float = 300.0,
         max_message_bytes: int = 4_194_304,
-    ) -> ACPClient:
+    ) -> "ACPClient":
         """Create an ``ACPClient`` connected to a remote ACP WebSocket endpoint."""
         transport = WebSocketACPTransport(
             url,
@@ -780,4 +778,4 @@ def _is_within_root(path: Path, root: Path) -> bool:
 
 
 def _to_wire_dict(value: Any) -> dict[str, Any]:
-    return cast("dict[str, Any]", decode_json(encode_json_bytes(value)))
+    return cast("dict[str, Any]", to_json_builtins(value))

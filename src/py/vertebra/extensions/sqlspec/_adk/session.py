@@ -1,13 +1,12 @@
 """Shared template-method ADK session and event store bases for SQLSpec adapters."""
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from sqlspec.extensions.adk import BaseAsyncADKStore, BaseSyncADKStore, StoredEvent, StoredSession
+from sqlspec.extensions.adk.store import normalize_session_list_options
 
 from vertebra.extensions.sqlspec._adk._exec import (
     ADKCreateSessionPlan,
@@ -15,9 +14,10 @@ from vertebra.extensions.sqlspec._adk._exec import (
     ADKRowWritePlan,
     ReturningStatement,
     WriteThenSelectStatements,
-    _ADKAdapterHooksMixin,
+    _ADKSQLMixin,
     adk_bind_args,
     decode_json_dict,
+    ensure_utc,
     implicit_write_tx_async,
     implicit_write_tx_sync,
     is_renewal_requested,
@@ -46,7 +46,10 @@ __all__ = (
 _logger = logging.getLogger(__name__)
 
 
-class _ADKSessionStoreCore(_ADKAdapterHooksMixin):
+_SESSION_COLUMNS = "id, app_name, user_id, state, create_time, update_time"
+
+
+class _ADKSessionStoreCore(_ADKSQLMixin):
     """Shared non-I/O hooks, statement plans, validation, and decoders for ADK session stores."""
 
     __slots__ = ()
@@ -55,6 +58,41 @@ class _ADKSessionStoreCore(_ADKAdapterHooksMixin):
     _ignore_missing_on_delete_session: ClassVar[bool] = False
     _session_not_found_template: ClassVar[str] = "Session {session_id} not found during append_event_and_update_state."
     _session_reload_failed_template: ClassVar[str] = "Failed to reload newly created ADK session {session_id!r}"
+
+    if TYPE_CHECKING:
+        _session_table: str
+        _events_table: str
+        _user_state_table: str
+        _app_state_table: str
+        _metadata_table: str
+
+    def _drop_app_states_table_sql(self) -> str:
+        return self._render_drop_table_sql(self._app_state_table)
+
+    def _drop_user_states_table_sql(self) -> str:
+        return self._render_drop_table_sql(self._user_state_table)
+
+    def _drop_metadata_table_sql(self) -> str:
+        return self._render_drop_table_sql(self._metadata_table)
+
+    def _drop_tables_sql(self) -> list[str]:
+        statements = [self._render_drop_table_sql(self._events_table), self._render_drop_table_sql(self._session_table)]
+        if not self._dialect.drop_state_tables:
+            return statements
+        return [
+            self._drop_metadata_table_sql(),
+            self._drop_user_states_table_sql(),
+            self._drop_app_states_table_sql(),
+            *statements,
+        ]
+
+    def _metadata_key_column(self) -> str:
+        return self._dialect.metadata_key_column
+
+    def _session_extra_where(
+        self, *, table_kind: Literal["sessions", "events", "user_states"], include_lookup_window: bool = False
+    ) -> tuple[str, list[tuple[str, Any]]]:
+        return "", []
 
     def _build_sessions_ddl(self, *args: Any, **kwargs: Any) -> str:
         raise NotImplementedError
@@ -79,10 +117,34 @@ class _ADKSessionStoreCore(_ADKAdapterHooksMixin):
         user_state: dict[str, Any] | None = None,
         merge_scopes: bool = False,
     ) -> StoredSession:
-        raise NotImplementedError
+        data = row if isinstance(row, Mapping) else dict(row)
+        state = decode_json_dict(data.get("state"), deserializer=self._json_deserializer)
+        return StoredSession(
+            id=str(data.get("id") or ""),
+            app_name=str(data.get("app_name") or ""),
+            user_id=str(data.get("user_id") or ""),
+            state=merge_scoped_state(state, app_state, user_state) if merge_scopes else state,
+            create_time=self._decode_timestamp(data.get("create_time")),
+            update_time=self._decode_timestamp(data.get("update_time")),
+        )
+
+    def _decode_timestamp(self, value: Any) -> datetime:
+        return ensure_utc(value)
 
     def _decode_event_row(self, row: Any) -> StoredEvent:
-        raise NotImplementedError
+        data = row if isinstance(row, Mapping) else dict(row)
+        event_data = decode_json_dict(data.get("event_data"), deserializer=self._json_deserializer)
+        if not event_data and data.get("event_json") is not None:
+            event_data = decode_json_dict(data["event_json"], deserializer=self._json_deserializer)
+        return StoredEvent(
+            id=str(data.get("id") or ""),
+            app_name=str(data.get("app_name") or ""),
+            user_id=str(data.get("user_id") or ""),
+            session_id=str(data.get("session_id") or ""),
+            invocation_id=str(data.get("invocation_id") or ""),
+            timestamp=self._decode_timestamp(data.get("timestamp")),
+            event_data=event_data,
+        )
 
     def _decode_event_rows(self, rows: list[Any], limit: int | None) -> list[StoredEvent]:
         if limit is not None and self._reverse_limited_events:
@@ -153,8 +215,28 @@ class _ADKSessionStoreCore(_ADKAdapterHooksMixin):
     ) -> ADKCreateSessionPlan:
         raise NotImplementedError
 
+    def _session_where(
+        self, app_name: str, user_id: str, session_id: str, *, events: bool = False, lookup: bool = False
+    ) -> tuple[str, ADKParams]:
+        dialect = self._dialect
+        extra, pairs = self._session_extra_where(
+            table_kind="events" if events else "sessions", include_lookup_window=lookup
+        )
+        key = "session_id" if events else "id"
+        scope = f"app_name = {dialect.param(1, 'app_name')} AND user_id = {dialect.param(2, 'user_id')}"
+        identity = f"{key} = {dialect.param(3, 'id')}"
+        where = f"{identity} AND {scope}" if dialect.placeholder == "at" else f"{scope} AND {identity}"
+        return where + extra, dialect.bind((("app_name", app_name), ("user_id", user_id), ("id", session_id), *pairs))
+
     def _get_session_sql_and_params(self, app_name: str, user_id: str, session_id: str) -> tuple[str, ADKParams]:
-        raise NotImplementedError
+        where, params = self._session_where(app_name, user_id, session_id, lookup=True)
+        return self._dialect.select_one(_SESSION_COLUMNS, self._quote_table(self._session_table), where), params
+
+    def _write_then_get_session(
+        self, app_name: str, user_id: str, session_id: str, write_sql: str, write_params: ADKParams
+    ) -> WriteThenSelectStatements:
+        select_sql, select_params = self._get_session_sql_and_params(app_name, user_id, session_id)
+        return WriteThenSelectStatements(write_sql, write_params, select_sql, select_params)
 
     def _get_session_renew_plan(self, app_name: str, user_id: str, session_id: str, now: Any) -> ADKRowWritePlan:
         raise NotImplementedError
@@ -167,11 +249,31 @@ class _ADKSessionStoreCore(_ADKAdapterHooksMixin):
     def _list_sessions_sql_and_params(
         self,
         app_name: str,
-        user_id: str | None,
-        *args: Any,
-        **kwargs: Any,
-    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]] | None:
-        raise NotImplementedError
+        user_id: str | None = None,
+        *,
+        order_by: "SessionOrderBy" = "update_time",
+        descending: bool = True,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> tuple[str, ADKParams] | None:
+        column, direction, page_limit, page_offset = normalize_session_list_options(order_by, descending, limit, offset)
+        if page_limit == 0:
+            return None
+        dialect = self._dialect
+        pairs: list[tuple[str, Any]] = [("app_name", app_name)]
+        where = f"app_name = {dialect.param(1, 'app_name')}"
+        if user_id is not None:
+            pairs.append(("user_id", user_id))
+            where += f" AND user_id = {dialect.param(2, 'user_id')}"
+        extra, extra_pairs = self._session_extra_where(table_kind="sessions", include_lookup_window=True)
+        pairs.extend(extra_pairs)
+        sql = (
+            f"SELECT {_SESSION_COLUMNS} FROM {self._quote_table(self._session_table)} WHERE {where}{extra} "
+            f"ORDER BY {column} {direction}, id {direction}"
+        )
+        if page_limit is not None:
+            sql += dialect.pagination(pairs, page_limit, page_offset)
+        return sql, dialect.bind(pairs)
 
     def _get_events_sql_and_params(
         self,
@@ -186,7 +288,13 @@ class _ADKSessionStoreCore(_ADKAdapterHooksMixin):
     def _delete_session_sqls_and_params(
         self, app_name: str, user_id: str, session_id: str
     ) -> Sequence[tuple[str, Sequence[Any] | Mapping[str, Any]]]:
-        raise NotImplementedError
+        steps: list[tuple[str, ADKParams]] = []
+        if self._dialect.delete_events_explicitly:
+            where, params = self._session_where(app_name, user_id, session_id, events=True)
+            steps.append((f"DELETE FROM {self._quote_table(self._events_table)} WHERE {where}", params))
+        where, params = self._session_where(app_name, user_id, session_id)
+        steps.append((f"DELETE FROM {self._quote_table(self._session_table)} WHERE {where}", params))
+        return steps
 
     def _append_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
         raise NotImplementedError
@@ -207,26 +315,52 @@ class _ADKSessionStoreCore(_ADKAdapterHooksMixin):
     def _delete_before_sql_and_params(
         self, table_name: str, column_name: str, before: datetime, app_name: str | None, /
     ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
-        raise NotImplementedError
+        dialect = self._dialect
+        name = "before" if dialect.placeholder == "at" else "cutoff"
+        pairs = [(name, self._encode_session_timestamp(before))]
+        where = f"{column_name} < {dialect.param(1, name)}"
+        if app_name is not None:
+            pairs.append(("app_name", app_name))
+            where += f" AND app_name = {dialect.param(2, 'app_name')}"
+        kind: Literal["sessions", "events", "user_states"] = "sessions"
+        if table_name == self._events_table:
+            kind = "events"
+        elif table_name == self._user_state_table:
+            kind = "user_states"
+        extra, extra_pairs = self._session_extra_where(table_kind=kind)
+        pairs.extend(extra_pairs)
+        sql = f"DELETE FROM {self._quote_table(table_name)} WHERE {where}{extra}{dialect.delete_returning_clause}"
+        return sql, dialect.bind(pairs)
 
     def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, ADKParams]:
-        raise NotImplementedError
+        dialect = self._dialect
+        where = f"app_name = {dialect.param(1, 'app_name')}"
+        return dialect.select_one("state", self._quote_table(self._app_state_table), where), dialect.bind(
+            (("app_name", app_name),)
+        )
 
     def _upsert_app_state_sql_and_params(
-        self, app_name: str, state: dict[str, Any]
+        self, app_name: str, state: dict[str, Any], *, now: Any = None
     ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
         raise NotImplementedError
 
     def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, ADKParams]:
-        raise NotImplementedError
+        dialect = self._dialect
+        where = f"app_name = {dialect.param(1, 'app_name')} AND user_id = {dialect.param(2, 'user_id')}"
+        params = dialect.bind((("app_name", app_name), ("user_id", user_id)))
+        return dialect.select_one("state", self._quote_table(self._user_state_table), where), params
 
     def _upsert_user_state_sql_and_params(
-        self, app_name: str, user_id: str, state: dict[str, Any]
+        self, app_name: str, user_id: str, state: dict[str, Any], *, now: Any = None
     ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
         raise NotImplementedError
 
     def _get_metadata_sql_and_params(self, key: str) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
-        raise NotImplementedError
+        dialect = self._dialect
+        where = f"{self._metadata_key_column()} = {dialect.param(1, 'key')}"
+        return dialect.select_one("value", self._quote_table(self._metadata_table), where), dialect.bind(
+            (("key", key),)
+        )
 
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
         raise NotImplementedError
@@ -356,7 +490,7 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
         app_name: str,
         user_id: str | None = None,
         *,
-        order_by: SessionOrderBy = "update_time",
+        order_by: "SessionOrderBy" = "update_time",
         descending: bool = True,
         limit: int | None = None,
         offset: int | None = None,
@@ -556,10 +690,10 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
             self._commit_sync(driver)
             return rows_affected(res)
 
-    def _begin_session_write_sync(self, driver: Any) -> AbstractContextManager[None]:
+    def _begin_session_write_sync(self, driver: Any) -> "AbstractContextManager[None]":
         return implicit_write_tx_sync(driver, self._commit_sync)
 
-    def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
+    def _provide_state_read_session_sync(self) -> "AbstractContextManager[Any]":
         return cast("AbstractContextManager[Any]", self._config.provide_session(**self._read_session_kwargs_map))
 
     @returns_when_table_missing(None)
@@ -584,12 +718,20 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
     def _merge_app_state_delta_sync(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        raise NotImplementedError
+        existing = self._select_state_with_driver_sync(driver, *self._get_app_state_sql_and_params(app_name))
+        merged = {**(existing or {}), **delta}
+        sql, params = self._upsert_app_state_sql_and_params(app_name, merged, now=now)
+        driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+        return merged
 
     def _merge_user_state_delta_sync(
         self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        raise NotImplementedError
+        existing = self._select_state_with_driver_sync(driver, *self._get_user_state_sql_and_params(app_name, user_id))
+        merged = {**(existing or {}), **delta}
+        sql, params = self._upsert_user_state_sql_and_params(app_name, user_id, merged, now=now)
+        driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+        return merged
 
 
 class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
@@ -724,7 +866,7 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
         app_name: str,
         user_id: str | None = None,
         *,
-        order_by: SessionOrderBy = "update_time",
+        order_by: "SessionOrderBy" = "update_time",
         descending: bool = True,
         limit: int | None = None,
         offset: int | None = None,
@@ -928,10 +1070,10 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
             await self._commit_async(driver)
             return rows_affected(res)
 
-    def _begin_session_write_async(self, driver: Any) -> AbstractAsyncContextManager[None]:
+    def _begin_session_write_async(self, driver: Any) -> "AbstractAsyncContextManager[None]":
         return implicit_write_tx_async(driver, self._commit_async)
 
-    def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
+    def _provide_state_read_session_async(self) -> "AbstractAsyncContextManager[Any]":
         return cast("AbstractAsyncContextManager[Any]", self._config.provide_session(**self._read_session_kwargs_map))
 
     @returns_when_table_missing_async(None)
@@ -956,9 +1098,19 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
     async def _merge_app_state_delta_async(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        raise NotImplementedError
+        existing = await self._select_state_with_driver_async(driver, *self._get_app_state_sql_and_params(app_name))
+        merged = {**(existing or {}), **delta}
+        sql, params = self._upsert_app_state_sql_and_params(app_name, merged, now=now)
+        await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+        return merged
 
     async def _merge_user_state_delta_async(
         self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        raise NotImplementedError
+        existing = await self._select_state_with_driver_async(
+            driver, *self._get_user_state_sql_and_params(app_name, user_id)
+        )
+        merged = {**(existing or {}), **delta}
+        sql, params = self._upsert_user_state_sql_and_params(app_name, user_id, merged, now=now)
+        await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+        return merged

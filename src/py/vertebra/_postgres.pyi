@@ -2,9 +2,10 @@
 
 from collections.abc import Awaitable, Buffer, Callable, Mapping, Sequence
 from types import TracebackType
-from typing import Any, Self, final
+from typing import Any, Literal, Self, final
 
 from vertebra._vertebra import ArrowCursor as _NativeArrowCursor
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.postgres.types import (
     PgParameter,
     PostgresArrowResult,
@@ -66,9 +67,55 @@ class SyncPostgresClient:
         params: Sequence[Any] | Mapping[str, Any] | None = (),
         *,
         parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Run one statement and return its rows and column names."""
+
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        status: int = 200,
+        timeout: float | None = None,
+    ) -> RawJsonResponse:
+        """Encode result rows as a JSON array of objects."""
+
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        status: int = 200,
+        timeout: float | None = None,
+    ) -> RawMsgPackResponse:
+        """Encode result rows as a MessagePack array of maps."""
+
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        status: int = 200,
+        timeout: float | None = None,
+    ) -> RawJsonResponse | None:
+        """Return a single JSON value. SQL NULL yields JSON null and an empty result yields None."""
+
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+    ) -> list[T]:
+        """Hydrate msgspec structs directly from the projected PostgreSQL rows."""
 
     def fetch_dicts(
         self,
@@ -358,9 +405,55 @@ class AsyncPostgresClient:
         params: Sequence[Any] | Mapping[str, Any] | None = (),
         *,
         parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
     ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]:
         """Run one statement asynchronously and return its rows and column names."""
+
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        status: int = 200,
+        timeout: float | None = None,
+    ) -> Awaitable[RawJsonResponse]:
+        """Encode result rows as a JSON array of objects."""
+
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        status: int = 200,
+        timeout: float | None = None,
+    ) -> Awaitable[RawMsgPackResponse]:
+        """Encode result rows as a MessagePack array of maps."""
+
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        status: int = 200,
+        timeout: float | None = None,
+    ) -> Awaitable[RawJsonResponse | None]:
+        """Return a single JSON value. SQL NULL yields JSON null and an empty result yields None."""
+
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+    ) -> Awaitable[list[T]]:
+        """Hydrate msgspec structs directly from the projected PostgreSQL rows."""
 
     def fetch_dicts(
         self,
@@ -670,9 +763,55 @@ class SyncPostgresPool:
         params: Sequence[Any] | Mapping[str, Any] | None = (),
         *,
         parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Run one statement and return its rows and column names."""
+
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        status: int = 200,
+        timeout: float | None = None,
+    ) -> RawJsonResponse:
+        """Encode result rows as a JSON array of objects."""
+
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        status: int = 200,
+        timeout: float | None = None,
+    ) -> RawMsgPackResponse:
+        """Encode result rows as a MessagePack array of maps."""
+
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        status: int = 200,
+        timeout: float | None = None,
+    ) -> RawJsonResponse | None:
+        """Return a single JSON value. SQL NULL yields JSON null and an empty result yields None."""
+
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+    ) -> list[T]:
+        """Hydrate msgspec structs directly from the projected PostgreSQL rows."""
 
     def fetch_dicts(
         self,
@@ -809,9 +948,55 @@ class AsyncPostgresPool:
         params: Sequence[Any] | Mapping[str, Any] | None = (),
         *,
         parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
     ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]:
         """Run one statement asynchronously and return its rows and column names."""
+
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        status: int = 200,
+        timeout: float | None = None,
+    ) -> Awaitable[RawJsonResponse]:
+        """Encode result rows as a JSON array of objects."""
+
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        status: int = 200,
+        timeout: float | None = None,
+    ) -> Awaitable[RawMsgPackResponse]:
+        """Encode result rows as a MessagePack array of maps."""
+
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        status: int = 200,
+        timeout: float | None = None,
+    ) -> Awaitable[RawJsonResponse | None]:
+        """Return a single JSON value. SQL NULL yields JSON null and an empty result yields None."""
+
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+    ) -> Awaitable[list[T]]:
+        """Hydrate msgspec structs directly from the projected PostgreSQL rows."""
 
     def fetch_dicts(
         self,

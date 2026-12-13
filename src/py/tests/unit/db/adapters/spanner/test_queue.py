@@ -1,7 +1,5 @@
 """Unit tests for SpannerQueueBackend, queue stores, sharding, fencing, and leases."""
 
-from __future__ import annotations
-
 import asyncio
 import sys
 import time
@@ -122,7 +120,7 @@ class _QueueRwTxHandle:
 
     def __init__(
         self,
-        backend: _InMemorySpannerQueueWire,
+        backend: "_InMemorySpannerQueueWire",
         tx_id: bytes,
     ) -> None:
         self._backend = backend
@@ -204,7 +202,7 @@ class _QueueRwTxHandle:
         *,
         request_tag: str | None = None,
         param_encoder: Callable[[Any], str | None] | None = None,
-    ) -> _QueueSyncCursor:
+    ) -> "_QueueSyncCursor":
         return _QueueSyncCursor(
             tx=self,
             request_tag=request_tag,
@@ -257,7 +255,7 @@ class _QueueSyncCursor:
         self,
         sql: str,
         params: str | Sequence[Any] | Mapping[str, Any] | None = (),
-    ) -> _QueueSyncCursor:
+    ) -> "_QueueSyncCursor":
         self._description = None
         self._rows = []
         self._index = 0
@@ -293,7 +291,7 @@ class _QueueSyncCursor:
         self,
         sql: str,
         seq_of_params: Sequence[str | Sequence[Any] | Mapping[str, Any]],
-    ) -> _QueueSyncCursor:
+    ) -> "_QueueSyncCursor":
         total = 0
         for p in seq_of_params:
             self.execute(sql, p)
@@ -353,7 +351,7 @@ class _QueueAsyncCursor:
         self,
         sql: str,
         params: str | Sequence[Any] | Mapping[str, Any] | None = (),
-    ) -> _QueueAsyncCursor:
+    ) -> "_QueueAsyncCursor":
         self._sync.execute(sql, params)
         return self
 
@@ -361,7 +359,7 @@ class _QueueAsyncCursor:
         self,
         sql: str,
         seq_of_params: Sequence[str | Sequence[Any] | Mapping[str, Any]],
-    ) -> _QueueAsyncCursor:
+    ) -> "_QueueAsyncCursor":
         self._sync.executemany(sql, seq_of_params)
         return self
 

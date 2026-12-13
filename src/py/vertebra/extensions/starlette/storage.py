@@ -1,7 +1,5 @@
 """Sync and async object storage integration for Starlette and FastAPI applications."""
 
-from __future__ import annotations
-
 from vertebra.extensions._web.state import attach_state_storage as attach_storage
 from vertebra.framework.storage import (
     AsyncObjectStore,

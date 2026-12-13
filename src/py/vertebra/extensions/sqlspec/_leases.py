@@ -1,7 +1,5 @@
 """Shared broker lease acquisition, coordinate extraction, quarantine, and release helpers."""
 
-from __future__ import annotations
-
 import inspect
 import os
 from collections.abc import Awaitable
@@ -67,7 +65,7 @@ def validate_broker_lease_source(broker: object) -> BrokerLeaseSource:
 def extract_lease_coords(
     lease: Any,
     *,
-    next_generation: Callable[[], int] | None = None,
+    next_generation: "Callable[[], int] | None" = None,
 ) -> tuple[int, int]:
     """Extract ``(slot_idx, generation)`` from a broker lease object or tuple.
 

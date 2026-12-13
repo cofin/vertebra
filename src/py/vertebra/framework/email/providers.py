@@ -1,7 +1,5 @@
 """REST API transports and webhook verification for transactional email providers."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import binascii
@@ -39,7 +37,7 @@ __all__ = (
 )
 
 
-class HttpResponseData(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class HttpResponseData(msgspec.Struct, frozen=True, kw_only=True):
     """Raw HTTP response data returned by HttpTransportClient."""
 
     status_code: int

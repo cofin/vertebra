@@ -1,8 +1,6 @@
 """Unit tests for native SQLSpecPlugin lifecycle, DI v3 providers, transactions, and Litestar isolation."""
 
-from __future__ import annotations
-
-import inspect
+import asyncio
 import logging
 import sqlite3
 import sys
@@ -18,7 +16,7 @@ from sqlspec.adapters.aiosqlite import AiosqliteConfig, AiosqliteDriver
 from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
 from sqlspec.config import AsyncDatabaseConfig, NoPoolSyncConfig, SyncDatabaseConfig
 
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.cli import cli as root_cli
 from vertebra.cli.plugin_registry import VertebraExtensionGroup
 from vertebra.db.adapters.sqlite import SyncSQLiteDriver
@@ -33,9 +31,12 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
 from vertebra.extensions.sqlspec.cli import get_sqlspec_plugin, register_sqlspec_cli, sqlspec_group
 from vertebra.extensions.sqlspec.native import SQLSpecPlugin
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, create_sqlspec_plugin
-from vertebra.framework._app import Vertebra
+from vertebra.framework._config import AppConfig
 from vertebra.framework._plugins import CLIPluginProtocol, InitPluginProtocol
-from vertebra.framework.di import Dependency, DIContext, NamedDependency, TypeDependency
+from vertebra.framework.app import Vertebra
+from vertebra.framework.di import Dependency, DIContext, DIContextClosedError, NamedDependency, Provider, TypeDependency
+from vertebra.framework.queues.background import BackgroundResponse
+from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 
@@ -50,26 +51,26 @@ class _DummyNoPoolTarget:
     bind_key = "proxied"
     extension_config: dict[str, Any] = {}
     statement_config: Any = None
-    driver_type: Any = Any
-    connection_type: Any = Any
+    driver_type = object
+    connection_type = object
 
 
 class _NoTransactionSyncConfig(NoPoolSyncConfig[Any, Any]):
     """Minimal non-transactional sync config for testing ``supports_transactions=False`` rules."""
 
     supports_transactions = False
-    connection_type = Any
-    driver_type = Any
+    connection_type = object
+    driver_type = object
 
     def create_connection(self) -> Any:
         return object()
 
     @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
         yield object()
 
     @contextmanager
-    def provide_session(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+    def provide_session(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
         yield object()
 
 
@@ -97,8 +98,8 @@ class _FailingSyncConfig(SyncDatabaseConfig[Any, Any, Any]):
 
     supports_connection_pooling = False
     supports_transactions = True
-    connection_type = Any
-    driver_type = Any
+    connection_type = object
+    driver_type = object
 
     def __init__(self, session: _FailingSyncSession) -> None:
         super().__init__(bind_key="failing_sync")
@@ -116,7 +117,7 @@ class _FailingSyncConfig(SyncDatabaseConfig[Any, Any, Any]):
         return self.session.connection
 
     @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
         yield self.session.connection
 
     def provide_session(self, *args: Any, **kwargs: Any) -> Any:
@@ -162,8 +163,8 @@ class _FailingAsyncConfig(AsyncDatabaseConfig[Any, Any, Any]):
 
     supports_connection_pooling = False
     supports_transactions = True
-    connection_type = Any
-    driver_type = Any
+    connection_type = object
+    driver_type = object
 
     def __init__(self, session: _FailingAsyncSession) -> None:
         super().__init__(bind_key="failing_async")
@@ -181,7 +182,7 @@ class _FailingAsyncConfig(AsyncDatabaseConfig[Any, Any, Any]):
         return self.session.connection
 
     @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
         yield self.session.connection
 
     def provide_session(self, *args: Any, **kwargs: Any) -> Any:
@@ -253,11 +254,21 @@ class _RecordingConfigMixin:
 
     supports_connection_pooling = False
     supports_transactions = True
-    connection_type = Any
-    driver_type = Any
+    connection_type = object
+    driver_type = object
 
-    def __init__(self, *, routing_commit_exc: Exception | None = None) -> None:
-        cast("Any", super()).__init__(extension_config={"vertebra": {"routing_session_key": "db_routing"}})
+    def __init__(
+        self,
+        *,
+        routing_commit_exc: Exception | None = None,
+        bind_key: str | None = None,
+        **options: Any,
+    ) -> None:
+        routing_key = f"{bind_key}_routing" if bind_key else "db_routing"
+        cast("Any", super()).__init__(
+            bind_key=bind_key,
+            extension_config={"vertebra": {"routing_session_key": routing_key, **options}},
+        )
         self.events: list[str] = []
         self.routing_commit_exc = routing_commit_exc
 
@@ -284,7 +295,7 @@ class _RecordingSyncConfig(_RecordingConfigMixin, SyncDatabaseConfig[Any, Any, A
         return object()
 
     @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
         yield object()
 
 
@@ -301,15 +312,8 @@ class _RecordingAsyncConfig(_RecordingConfigMixin, AsyncDatabaseConfig[Any, Any,
         return object()
 
     @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
         yield object()
-
-
-class _ReqStub:
-    """Request stand-in carrying only ``request_id`` for seeding HTTP-mode providers and calling hooks."""
-
-    def __init__(self, request_id: int) -> None:
-        self.request_id = request_id
 
 
 def test_plugin_protocols_and_construction_modes() -> None:
@@ -479,7 +483,7 @@ def test_extension_config_vertebra_overrides_litestar_per_key() -> None:
 
 
 @pytest.mark.anyio
-async def test_distinct_async_driver_types_inject_by_type(tmp_path: Path) -> None:
+async def test_distinct_async_driver_types_inject_by_type(tmp_path: "Path") -> None:
     """Verify two async configs with distinct driver types both inject by type and commit on HTTP 200."""
     primary_cfg = SQLiteAsyncConfig(path=str(tmp_path / "primary.db"), share_pool=False, bind_key="primary")
     analytics_cfg = AiosqliteConfig(
@@ -563,7 +567,7 @@ def test_sync_and_async_driver_types_inject_by_type() -> None:
 
 
 @pytest.mark.anyio
-async def test_replica_session_reads_without_commit_or_rollback(tmp_path: Path) -> None:
+async def test_replica_session_reads_without_commit_or_rollback(tmp_path: "Path") -> None:
     """Verify a replica read beside a primary write commits the write and only exits the replica session."""
     cfg = SQLiteAsyncConfig(path=str(tmp_path / "app.db"), replicas=True)
     app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
@@ -631,7 +635,7 @@ async def test_secondary_only_request_finalizes_at_response(
 
 
 @pytest.mark.anyio
-async def test_replica_connection_key_exposes_replica_session_connection(tmp_path: Path) -> None:
+async def test_replica_connection_key_exposes_replica_session_connection(tmp_path: "Path") -> None:
     """Verify ``db_replica_connection`` resolves to the replica session's connection."""
     cfg = SQLiteAsyncConfig(path=str(tmp_path / "app.db"), replicas=True)
     app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
@@ -675,7 +679,7 @@ def test_replica_keys_follow_session_key_naming() -> None:
 
 
 @pytest.mark.anyio
-async def test_routing_session_commits_and_rolls_back_with_commit_mode(tmp_path: Path) -> None:
+async def test_routing_session_commits_and_rolls_back_with_commit_mode(tmp_path: "Path") -> None:
     """Verify a routing session commits on HTTP 200 and rolls back when the handler raises."""
     cfg = SQLiteAsyncConfig(
         path=str(tmp_path / "app.db"),
@@ -773,25 +777,14 @@ async def test_secondary_handle_failure_still_finalizes_primary(
     commit_err = RuntimeError("routing commit failed")
     cfg = config_cls(routing_commit_exc=commit_err)
     app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
-    await app.startup()
-    req = _ReqStub(201)
-    async with DIContext(
-        app.dependency_registry,
-        "request",
-        parent=app.dependency_context,
-        seeds={Request: req},
-        allow_lazy_seeds=True,
-    ) as req_ctx:
-        await req_ctx.solve("db_session")
-        await req_ctx.solve("db_routing")
 
-    with pytest.raises(RuntimeError, match="routing commit failed") as exc_info:
-        for hook in app._before_send:
-            res = hook(Response(status=200, body=b"", headers=[]), req)
-            if inspect.isawaitable(res):
-                await res
-    await app.shutdown()
+    @app.get("/write")
+    async def write(db_session: NamedDependency[Any], db_routing: NamedDependency[Any]) -> str:
+        return "ok"
 
+    async with AsyncTestClient(app, raise_server_exceptions=True) as client:
+        with pytest.raises(RuntimeError, match="routing commit failed") as exc_info:
+            await client.get("/write")
     assert exc_info.value is commit_err
     assert cfg.events == [
         "routing:commit",
@@ -834,35 +827,6 @@ async def test_handler_exception_rolls_back_routing_and_exits_replica_with_excep
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
-async def test_after_exception_hook_finalizes_primary_and_secondary_handles(
-    config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
-) -> None:
-    """Verify ``after_exception`` finalizes routing, replica, and primary handles newest first with the error."""
-    cfg = config_cls()
-    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
-    await app.startup()
-    req = _ReqStub(401)
-    async with DIContext(
-        app.dependency_registry,
-        "request",
-        parent=app.dependency_context,
-        seeds={Request: req},
-        allow_lazy_seeds=True,
-    ) as req_ctx:
-        await req_ctx.solve("db_session")
-        await req_ctx.solve("db_replica_session")
-        await req_ctx.solve("db_routing")
-
-    for hook in app._after_exception:
-        res = hook(RuntimeError("post-di failure"), req)
-        if inspect.isawaitable(res):
-            await res
-    await app.shutdown()
-    assert cfg.events == _EXCEPTION_EVENTS
-
-
-@pytest.mark.anyio
 async def test_proxy_async_config_delegates_replica_and_routing_sessions() -> None:
     """Verify an unbrokered ``ProxyAsyncConfig`` serves replica and routing sessions from the wrapped config."""
     inner = _RecordingAsyncConfig()
@@ -900,27 +864,6 @@ async def test_non_http_dicontext_replica_and_routing_lifecycle(
         await app.shutdown()
 
 
-@pytest.mark.anyio
-async def test_shutdown_drains_lingering_secondary_sessions() -> None:
-    """Verify shutdown finalizes replica and routing handles left open without committing either."""
-    cfg = _RecordingAsyncConfig()
-    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
-    await app.startup()
-    async with DIContext(
-        app.dependency_registry,
-        "request",
-        parent=app.dependency_context,
-        seeds={Request: _ReqStub(301)},
-        allow_lazy_seeds=True,
-    ) as req_ctx:
-        await req_ctx.solve("db_replica_session")
-        await req_ctx.solve("db_routing")
-
-    assert cfg.events == []
-    await app.shutdown()
-    assert cfg.events == ["routing:rollback", "routing:exit:None", "replica:exit:None"]
-
-
 @pytest.mark.parametrize("use_native_driver", [True, False])
 def test_sync_http_di_transactions_direct_submit_and_shutdown(use_native_driver: bool) -> None:
     """Verify sync HTTP DI, commit/rollback semantics, direct submit, and pool shutdown across native and upstream SQLite."""
@@ -934,9 +877,6 @@ def test_sync_http_di_transactions_direct_submit_and_shutdown(use_native_driver:
 
     assert app.state["sqlspec"] is plugin.sqlspec
     assert app.state["sqlspec_plugin"] is plugin
-
-    direct_hooks = [getattr(hook, "on_direct_submit", None) for hook in app._before_send]
-    assert any(callable(fn) and not inspect.iscoroutinefunction(fn) for fn in direct_hooks)
 
     @app.get("/check-di")
     def check_di(
@@ -1026,7 +966,6 @@ def test_sync_http_di_transactions_direct_submit_and_shutdown(use_native_driver:
         listed = client.get("/items")
         assert listed.status_code == 200
         assert listed.json() == ["committed", "direct_200"]
-        assert not any(bucket for bucket in plugin._active_sessions)
 
     assert "db_pool" not in app.state
     assert cfg.connection_instance is None
@@ -1042,9 +981,6 @@ async def test_async_http_di_transactions_direct_submit_and_shutdown(use_native_
     driver_cls: type[Any] = SQLiteAsyncDriver if use_native_driver else AiosqliteDriver
     plugin = SQLSpecPlugin(cfg)
     app = Vertebra(plugins=[plugin])
-
-    direct_hooks = [getattr(hook, "on_direct_submit", None) for hook in app._before_send]
-    assert any(inspect.iscoroutinefunction(fn) for fn in direct_hooks)
 
     @app.get("/check-di")
     async def check_di(
@@ -1133,7 +1069,6 @@ async def test_async_http_di_transactions_direct_submit_and_shutdown(use_native_
         listed = await client.get("/items")
         assert listed.status_code == 200
         assert listed.json() == ["committed", "direct_200"]
-        assert not any(bucket for bucket in plugin._active_sessions)
 
     assert "db_pool" not in app.state
     assert cfg.connection_instance is None
@@ -1281,7 +1216,6 @@ async def test_non_http_dicontext_sync_and_async_lifecycle() -> None:
             assert [row["body"] for row in await s.select("SELECT body FROM notes")] == ["async_ok"]
         with sync_cfg.provide_session() as s:
             assert [row["body"] for row in s.select("SELECT body FROM notes")] == ["sync_ok"]
-        assert not any(bucket for bucket in plugin._active_sessions)
     finally:
         await app.shutdown()
 
@@ -1362,63 +1296,236 @@ async def test_commit_failure_logs_secondary_rollback_error_and_exits_context(
         await app.shutdown()
 
 
+def test_plugin_registers_no_app_hooks_and_holds_no_lock() -> None:
+    """An app using SQLSpec keeps the default response and exception pipelines."""
+    plugin = SQLSpecPlugin(_RecordingSyncConfig())
+    config = plugin.on_app_init(AppConfig())
+    assert not config.before_send
+    assert not config.after_exception
+    assert {"_active_sessions", "_secondary_sessions", "_lock"}.isdisjoint(plugin.__slots__)
+
+
+def test_route_requires_session_teardown() -> None:
+    """Detect named, typed, transitive and dynamic session access at compilation."""
+    plugin = SQLSpecPlugin(SQLiteSyncConfig(path=":memory:", share_pool=False))
+
+    def service(db_session: NamedDependency[Any]) -> Any:
+        return db_session
+
+    def dynamic(ctx: DIContext) -> Any:
+        return ctx.solve_sync("db_session")
+
+    app = Vertebra(
+        plugins=[plugin],
+        dependencies={"service": Provider(service, scope="request"), "dynamic": Provider(dynamic, scope="request")},
+    )
+    registry = app.dependency_registry
+    for key in (
+        "db_session",
+        "db_connection",
+        "db_replica_session",
+        "db_replica_connection",
+        SQLiteSyncDriver,
+        SyncSQLiteDriver,
+        "service",
+        "dynamic",
+    ):
+        assert plugin.route_requires_session_teardown(registry, [key])
+    assert plugin.route_requires_session_teardown(registry, (), has_di_context=True)
+    assert not plugin.route_requires_session_teardown(registry, ("db_pool", "sqlspec", "absent"))
+    assert not plugin.route_requires_session_teardown(None, ())
+
+
 @pytest.mark.anyio
-async def test_after_exception_and_shutdown_lingering_session_cleanup() -> None:
-    """Verify ``after_exception`` and ``_shutdown`` roll back and exit un-finalized request sessions."""
-    sync_cfg = SqliteConfig(bind_key="sync_cleanup")
-    async_cfg = AiosqliteConfig(bind_key="async_cleanup")
-    plugin = SQLSpecPlugin([sync_cfg, async_cfg])
-    app = Vertebra(plugins=[plugin])
-    await app.startup()
+@pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
+@pytest.mark.parametrize("guarded", [False, True])
+@pytest.mark.parametrize(
+    ("options", "response", "status", "action"),
+    [
+        ({}, {"ok": True}, 200, "commit"),
+        ({}, (302, [], b""), 302, "rollback"),
+        ({"commit_mode": "autocommit_include_redirect"}, (302, [], b""), 302, "commit"),
+        ({}, Response(status=400), 400, "rollback"),
+        ({}, RawJsonResponse(b"{}", status=409), 409, "rollback"),
+        ({}, RawMsgPackResponse(b"\x80", status=201), 201, "commit"),
+        ({}, StreamingStorageResponse(signed_url="https://example.test/file"), 307, "rollback"),
+        (
+            {"commit_mode": "autocommit_include_redirect"},
+            StreamingStorageResponse(signed_url="https://example.test/file"),
+            307,
+            "commit",
+        ),
+        (
+            {"extra_rollback_statuses": [206]},
+            StreamingStorageResponse(data=b"x", content_range="bytes 0-0/2"),
+            206,
+            "rollback",
+        ),
+        ({}, BackgroundResponse(content=Response(status=400), background=()), 400, "rollback"),
+        ({"extra_commit_statuses": [409]}, Response(status=409), 409, "commit"),
+        ({"extra_rollback_statuses": [202]}, Response(status=202), 202, "rollback"),
+        ({"commit_mode": "manual"}, {"ok": True}, 200, "rollback"),
+    ],
+)
+async def test_route_commit_and_rollback_by_status(
+    config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
+    guarded: bool,
+    options: dict[str, Any],
+    response: Any,
+    status: int,
+    action: str,
+) -> None:
+    """Apply the same transaction policy when only a guard checks out a session."""
+    cfg = config_cls(**options)
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
 
-    with sync_cfg.provide_session() as sync_setup:
-        sync_setup.execute("CREATE TABLE items (name TEXT NOT NULL)")
-        sync_setup.commit()
-    async with async_cfg.provide_session() as async_setup:
-        await async_setup.execute("CREATE TABLE items (name TEXT NOT NULL)")
-        await async_setup.commit()
+    def guard(db_session: NamedDependency[_RecordingSession]) -> bool:
+        return db_session.name == "primary"
 
-    sync_req = _ReqStub(101)
-    async_req = _ReqStub(102)
+    @app.get("/guarded", guards=(guard,))
+    def guarded_handler() -> Any:
+        return response
 
-    async with DIContext(
-        app.dependency_registry,
-        "request",
-        parent=app.dependency_context,
-        seeds={Request: sync_req},
-        allow_lazy_seeds=True,
-    ) as req_ctx:
-        s_session = await req_ctx.solve("sync_cleanup_session")
-        s_session.execute("INSERT INTO items (name) VALUES (?)", ("rolled_by_after_exc",))
+    @app.get("/direct")
+    def direct_handler(db_session: NamedDependency[Any]) -> Any:
+        return response
 
-    assert 101 in plugin._active_sessions[0]
-    for hook in app._after_exception:
-        res = hook(RuntimeError("post-di failure"), sync_req)
-        if inspect.isawaitable(res):
-            await res
-    assert 101 not in plugin._active_sessions[0]
-    with sync_cfg.provide_session() as s:
-        assert s.select("SELECT name FROM items") == []
+    async with AsyncTestClient(app) as client:
+        result = await client.get("/guarded" if guarded else "/direct")
+    assert result.status_code == status
+    assert cfg.events == [f"primary:{action}", "primary:exit:None"]
 
-    async with DIContext(
-        app.dependency_registry,
-        "request",
-        parent=app.dependency_context,
-        seeds={Request: async_req},
-        allow_lazy_seeds=True,
-    ) as req_ctx:
-        a_session = await req_ctx.solve("async_cleanup_session")
-        await a_session.execute("INSERT INTO items (name) VALUES (?)", ("rolled_by_shutdown",))
 
-    assert 102 in plugin._active_sessions[1]
-    await app.shutdown()
-    assert not any(bucket for bucket in plugin._active_sessions)
+@pytest.mark.anyio
+async def test_handler_exception_rolls_back_even_when_handler_maps_to_200() -> None:
+    """The application error handler runs after SQLSpec has rolled back."""
+    cfg = _RecordingAsyncConfig()
+
+    def recover(request: Request, exc: Exception) -> Response:
+        cfg.events.append("recover")
+        return Response(status=200, body=b"recovered")
+
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)], exception_handlers={ValueError: recover})
+
+    @app.get("/fail")
+    async def fail(db_session: NamedDependency[Any]) -> str:
+        raise ValueError("failed")
+
+    async with AsyncTestClient(app, raise_server_exceptions=False) as client:
+        response = await client.get("/fail")
+    assert response.status_code == 200
+    assert response.content == b"recovered"
+    assert cfg.events == ["primary:rollback", "primary:exit:ValueError", "recover"]
+
+
+@pytest.mark.anyio
+async def test_multiple_commit_failures_preserve_each_exception() -> None:
+    """Every failed transaction rolls back and exits even if another commit fails."""
+    sync_error = ValueError("sync failure")
+    async_error = RuntimeError("async failure")
+    sync = _RecordingSyncConfig(routing_commit_exc=sync_error)
+    other = _RecordingAsyncConfig(bind_key="analytics", routing_commit_exc=async_error)
+    other.events = sync.events
+    app = Vertebra(plugins=[SQLSpecPlugin([sync, other])])
+    assert app.dependency_context is not None
+    with pytest.raises(ExceptionGroup) as failures:
+        async with app.dependency_context.enter_nested(allow_lazy_seeds=True) as scope:
+            first = scope.solve_sync("db_routing")
+            first.name = "first"
+            second = await scope.solve("analytics_routing")
+            second.name = "second"
+    assert failures.value.exceptions == (async_error, sync_error)
+    assert sync.events == [
+        "second:commit",
+        "second:rollback",
+        "second:exit:RuntimeError",
+        "first:commit",
+        "first:rollback",
+        "first:exit:ValueError",
+    ]
+
+
+@pytest.mark.anyio
+async def test_dynamic_session_and_mixed_bindings_share_lifo_cleanup() -> None:
+    """Dynamically acquired sync and async sessions unwind in global checkout order."""
+    sync = _RecordingSyncConfig()
+    other = _RecordingAsyncConfig(bind_key="analytics")
+    other.events = sync.events
+
+    async def load(ctx: DIContext) -> str:
+        first = ctx.solve_sync("db_session")
+        first.name = "first"
+        second = await ctx.solve("analytics_session")
+        second.name = "second"
+        ctx.solve_sync("db_replica_session")
+        return "ok"
+
+    app = Vertebra(
+        plugins=[SQLSpecPlugin([sync, other])],
+        dependencies={"load": Provider(load, scope="request")},
+    )
+
+    @app.get("/mixed")
+    async def mixed(load: NamedDependency[str]) -> Response:
+        return Response(status=409, body=load.encode())
+
+    async with AsyncTestClient(app) as client:
+        assert (await client.get("/mixed")).status_code == 409
+    assert sync.events == [
+        "replica:exit:None",
+        "second:rollback",
+        "second:exit:None",
+        "first:rollback",
+        "first:exit:None",
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
+async def test_checkout_losing_scope_close_exits_manager(
+    config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request that closes during checkout leaves no unregistered session."""
+    cfg = config_cls()
+    factory = cfg.provide_session
+
+    def close_during_checkout() -> _RecordingCtx:
+        scope.close()
+        return factory()
+
+    monkeypatch.setattr(cfg, "provide_session", close_during_checkout)
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+    assert app.dependency_context is not None
+    scope = app.dependency_context.enter_nested(allow_lazy_seeds=True)
+    with pytest.raises(DIContextClosedError):
+        await scope.solve("db_session")
+    assert cfg.events == ["primary:rollback", "primary:exit:DIContextClosedError"]
+
+
+@pytest.mark.anyio
+async def test_concurrent_requests_keep_handles_separate() -> None:
+    """Overlapping requests with different outcomes each finalize their own session."""
+    cfg = _RecordingAsyncConfig()
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+    ready = asyncio.Barrier(2)
+
+    @app.get("/write/{status:int}")
+    async def write(status: int, db_session: NamedDependency[Any]) -> Response:
+        db_session.name = str(status)
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        return Response(status=status)
+
+    async with AsyncTestClient(app) as client:
+        results = await asyncio.gather(client.get("/write/201"), client.get("/write/400"))
+    assert [result.status_code for result in results] == [201, 400]
+    assert sorted(cfg.events) == ["201:commit", "201:exit:None", "400:exit:None", "400:rollback"]
 
 
 @pytest.mark.parametrize("make_plugin", [SQLSpecPlugin, create_sqlspec_plugin], ids=["class", "factory-default"])
 def test_plugin_boots_and_serves_with_litestar_blocked(
     monkeypatch: pytest.MonkeyPatch,
-    make_plugin: Callable[[SQLiteSyncConfig], SQLSpecPlugin],
+    make_plugin: "Callable[[SQLiteSyncConfig], SQLSpecPlugin]",
 ) -> None:
     """Verify construction, a request, CLI registration, and shutdown with every Litestar module blocked.
 
@@ -1557,7 +1664,7 @@ def test_vtb_cli_coexistence_between_alchemy_and_sqlspec_plugins(
 
 def test_standalone_sqlspec_cli_config_flag_and_pyproject_discovery(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    tmp_path: "Path",
 ) -> None:
     """Verify standalone ``--config``, comma/sequence config resolution, and ``pyproject.toml`` discovery."""
     primary_cfg = SQLiteSyncConfig(
@@ -1615,8 +1722,8 @@ class _LifecycleSyncPoolConfig(SyncDatabaseConfig[Any, Any, Any]):
 
     supports_connection_pooling = True
     supports_transactions = True
-    connection_type = Any
-    driver_type = Any
+    connection_type = object
+    driver_type = object
 
     def __init__(
         self,
@@ -1647,11 +1754,11 @@ class _LifecycleSyncPoolConfig(SyncDatabaseConfig[Any, Any, Any]):
         return object()
 
     @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
         yield object()
 
     @contextmanager
-    def provide_session(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+    def provide_session(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
         yield object()
 
 
@@ -1660,8 +1767,8 @@ class _LifecycleAsyncPoolConfig(AsyncDatabaseConfig[Any, Any, Any]):
 
     supports_connection_pooling = True
     supports_transactions = True
-    connection_type = Any
-    driver_type = Any
+    connection_type = object
+    driver_type = object
 
     def __init__(
         self,
@@ -1692,11 +1799,11 @@ class _LifecycleAsyncPoolConfig(AsyncDatabaseConfig[Any, Any, Any]):
         return object()
 
     @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
         yield object()
 
     @asynccontextmanager
-    async def provide_session(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+    async def provide_session(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
         yield object()
 
 

@@ -1,7 +1,5 @@
 """Reusable type-converter builders for Decimal, UUID, and ISO 8601 time values."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, time
 from decimal import Decimal

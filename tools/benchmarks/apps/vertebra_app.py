@@ -6,8 +6,6 @@ Provides three exports:
     wsgi_app   - Vertebra mounting the pure WSGI app under "/"
 """
 
-from __future__ import annotations
-
 import asyncio
 
 from tools.benchmarks.apps.asgi import (
@@ -22,7 +20,7 @@ from tools.benchmarks.apps.asgi import (
     app as raw_asgi_app,
 )
 from tools.benchmarks.apps.wsgi import app as raw_wsgi_app
-from vertebra.framework._app import Vertebra
+from vertebra import Vertebra
 from vertebra.framework.params import RequestBody
 
 native_app = Vertebra()

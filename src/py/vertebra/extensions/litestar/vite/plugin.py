@@ -1,7 +1,5 @@
 """Integration for litestar-vite with wheel-native @vertebra/client asset resolution and static hooks."""
 
-from __future__ import annotations
-
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -62,13 +60,13 @@ __all__ = (
 
 
 def create_vite_plugin(
-    config: LitestarViteConfig | None = None,
+    config: "LitestarViteConfig | None" = None,
     *,
     bundle_dir: str | Path = "public",
     resource_dir: str | Path = "resources",
     include_client_alias: bool = True,
     **kwargs: Any,
-) -> BundlerVitePlugin:
+) -> "BundlerVitePlugin":
     """Create a slotted BundlerVitePlugin configured with @vertebra/client asset paths."""
     plugin_cls = cast("type[BundlerVitePlugin]", __getattr__("BundlerVitePlugin"))
     aliases = get_vertebra_client_vite_aliases() if include_client_alias else {}
@@ -100,7 +98,7 @@ class _BundlerVitePluginImpl:
 
     def __init__(
         self,
-        config: LitestarViteConfig | None = None,
+        config: "LitestarViteConfig | None" = None,
         *,
         client_aliases: dict[str, str] | None = None,
     ) -> None:

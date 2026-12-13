@@ -1,7 +1,5 @@
 """SQLAlchemy connection pools backed by Vertebra SHM lease brokers."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import threading
@@ -215,7 +213,7 @@ class SyncBrokerPool(Pool):
         acquire_timeout_ms: int | None = None,
         on_rollback: Callable[[Any], None] | None = None,
         on_dispose: Callable[[Any], None] | None = None,
-    ) -> type[SyncBrokerPool]:
+    ) -> "type[SyncBrokerPool]":
         """Bind broker parameters onto a subclass compatible with SQLAlchemy's ``poolclass`` API."""
         if broker is None:
             raise ImproperConfigurationError("SyncBrokerPool.bind_class requires a non-None broker")
@@ -246,7 +244,7 @@ class SyncBrokerPool(Pool):
             idle = len(self._idle_entries)
         return f"{type(self).__name__}(partition={self._partition_key!r}, active_leases={leased}, idle={idle})"
 
-    def recreate(self) -> SyncBrokerPool:
+    def recreate(self) -> "SyncBrokerPool":
         """Return a freshly initialized copy of this pool preserving broker configuration."""
         return self.__class__(
             self._creator,
@@ -569,7 +567,7 @@ class SyncBrokerPool(Pool):
 class AsyncBrokerPool(SyncBrokerPool):
     """Asynchronous SQLAlchemy ``Pool`` coordinating async greenlet checkouts with SHM broker leases."""
 
-    _dialect: _ConnDialect | Dialect = _AsyncConnDialect()
+    _dialect: "_ConnDialect | Dialect" = _AsyncConnDialect()
 
     def __init__(
         self,

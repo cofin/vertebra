@@ -1,7 +1,5 @@
 """Compile-time parameter planning, seed resolution, and handler argument assemblers."""
 
-from __future__ import annotations
-
 import types
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
@@ -10,9 +8,9 @@ from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework._app import State, Vertebra
 from vertebra.framework._router import WEBSOCKET_METHOD, Route
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import State, Vertebra
 from vertebra.framework.di import (
     DependencyKey,
     DIContext,
@@ -53,7 +51,7 @@ _FRAMEWORK_SEED_TYPES: frozenset[type[Any]] = frozenset(
 )
 _EMPTY_PARAM_MAP: MappingProxyType[str, Any] = MappingProxyType({})
 _EMPTY_VALIDATED_PARAMS: MappingProxyType[ParamKey, Any] = MappingProxyType({})
-_EMPTY_SEED_MAP: MappingProxyType[DependencyKey, Any] = MappingProxyType({})
+_EMPTY_SEED_MAP: dict[DependencyKey, Any] = {}
 type _ParamExtractor = Callable[[Any], Mapping[ParamKey, Any]]
 type _PreGuardReader = Callable[[Any], tuple[Mapping[ParamKey, Any], Mapping[str, Any] | None]]
 type _PostGuardReader = Callable[
@@ -62,7 +60,7 @@ type _PostGuardReader = Callable[
 ]
 
 
-class _ParamPlan(msgspec.Struct, frozen=True, gc=False):
+class _ParamPlan(msgspec.Struct, frozen=True):
     """Pre-compiled extraction plan for a single handler parameter."""
 
     name: str
@@ -214,7 +212,7 @@ def _build_request_seeds(
     seed_request: bool,
     bound_route: Route | None,
     seed_route: bool,
-) -> Mapping[DependencyKey, Any]:
+) -> dict[DependencyKey, Any]:
     """Build the per-request DI seed mapping for Request and Route seeds."""
     if seed_request and seed_route and bound_route is not None:
         return {Request: request, Route: bound_route}
@@ -265,7 +263,12 @@ def _can_solve_subgraph_sync_fast(
 ) -> bool:
     """Return True when ``root_key`` and its transitive dependencies can resolve via ``solve_sync_fast``."""
     root_plan = route_registry.get_plan(root_key)
-    if root_plan.is_subgraph_async or root_plan.is_subgraph_generator or root_plan.requires_thread:
+    if (
+        root_plan.is_subgraph_async
+        or root_plan.is_subgraph_generator
+        or root_plan.is_subgraph_context_aware
+        or root_plan.requires_thread
+    ):
         return False
     target_scope_index = root_plan.scope_index
     if target_scope_index == app_scope_index:
@@ -574,7 +577,7 @@ def _compile_handler_param_plans(
                 handler_di_keys.append(dep_key)
                 has_di_params = True
                 has_async_di = has_async_di or plan.is_subgraph_async or plan.requires_thread
-                has_gen_di = has_gen_di or plan.is_subgraph_generator
+                has_gen_di = has_gen_di or plan.is_subgraph_generator or plan.is_subgraph_context_aware
                 param_plans.append(
                     _ParamPlan(
                         name=binding.name,
@@ -634,7 +637,7 @@ def _compile_handler_param_plans(
                 handler_di_keys.append(seed_type)
                 has_di_params = True
                 has_async_di = has_async_di or plan.is_subgraph_async or plan.requires_thread
-                has_gen_di = has_gen_di or plan.is_subgraph_generator
+                has_gen_di = has_gen_di or plan.is_subgraph_generator or plan.is_subgraph_context_aware
                 param_plans.append(
                     _ParamPlan(
                         name=binding.name,
@@ -700,7 +703,7 @@ def _compile_handler_param_plans(
     )
 
 
-def _build_sync_arg_resolver(plan: _CompiledHandlerPlan) -> Callable[[Any], tuple[Any, ...]] | None:
+def _build_sync_arg_resolver(plan: "_CompiledHandlerPlan") -> Callable[[Any], tuple[Any, ...]] | None:
     """Build a pre-compiled positional argument resolver for synchronous DI/parameter routes."""
     if plan.has_async_di or plan.has_gen_di:
         return None
@@ -756,7 +759,7 @@ def _build_sync_arg_resolver(plan: _CompiledHandlerPlan) -> Callable[[Any], tupl
 
 
 def _build_scoped_sync_arg_resolver(
-    plan: _CompiledHandlerPlan,
+    plan: "_CompiledHandlerPlan",
     extract: _ParamExtractor,
     registry: DIRegistry,
 ) -> Callable[[Any], tuple[Any, ...]]:
@@ -792,18 +795,15 @@ def _build_scoped_sync_arg_resolver(
                     seed_route=_seed_route,
                 )
                 with (
-                    DIContext(
+                    DIContext._create_fast(
                         _reg,
                         "request",
+                        _req_idx,
                         parent=_app_ctx,
                         seeds=seeds,
                         request_params=validated,
-                        scope_index=_req_idx,
-                        allow_lazy_seeds=True,
                     ) as req_ctx,
-                    DIContext(
-                        _reg, "handler", parent=req_ctx, scope_index=_h_idx, allow_lazy_seeds=True
-                    ) as handler_ctx,
+                    DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx,
                 ):
                     return tuple(_assemble_sync_args(_plans, request, validated, handler_ctx))
 
@@ -827,14 +827,13 @@ def _build_scoped_sync_arg_resolver(
                 bound_route=_bound_route,
                 seed_route=_seed_route,
             )
-            with DIContext(
+            with DIContext._create_fast(
                 _reg,
                 "request",
+                _req_idx,
                 parent=_app_ctx,
                 seeds=seeds,
                 request_params=validated,
-                scope_index=_req_idx,
-                allow_lazy_seeds=True,
             ) as req_ctx:
                 return tuple(_assemble_sync_args(_plans, request, validated, req_ctx))
 
@@ -851,8 +850,8 @@ def _build_scoped_sync_arg_resolver(
             _h_idx: int = handler_idx,
         ) -> tuple[Any, ...]:
             validated = _extract(request)
-            with DIContext(
-                _reg, "handler", parent=_app_ctx, request_params=validated, scope_index=_h_idx, allow_lazy_seeds=True
+            with DIContext._create_fast(
+                _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
             ) as handler_ctx:
                 return tuple(_assemble_sync_args(_plans, request, validated, handler_ctx))
 
@@ -869,7 +868,7 @@ def _build_scoped_sync_arg_resolver(
     return _name_invoker(_resolve_unscoped, "_resolve_sync_args")
 
 
-def _build_no_di_flat_invoker(plan: _CompiledHandlerPlan, invoker_name: str) -> Callable[[Any], Any]:
+def _build_no_di_flat_invoker(plan: "_CompiledHandlerPlan", invoker_name: str) -> Callable[[Any], Any]:
     """Build a zero-branch invoker for unguarded handlers with no DI dependencies."""
     handler = plan.handler
     compiled_plans = plan.compiled_plans

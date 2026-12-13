@@ -1,7 +1,5 @@
 """SQLAlchemy 2.1 synchronous and asynchronous dialects for SQLite (+vtb / +vertebra)."""
 
-from __future__ import annotations
-
 from typing import Any, cast
 
 from sqlalchemy.dialects.sqlite.base import SQLiteDialect as BaseSQLiteDialect

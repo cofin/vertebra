@@ -2,7 +2,7 @@
 //!
 //! Provides [`SyncDuckDBClient`] (executed on the calling thread with the GIL released) and
 //! [`AsyncDuckDBClient`] (bridged through [`AsyncCompletionQueue`] + [`Notifier`]
-//! via `vertebra_db::py_async::spawn_rust_db_task_with_attr` with
+//! via `vertebra_db::py_async::spawn_blocking_completion_with_cancel` with
 //! `"_vertebra_duckdb_completion_drainer"`), zero-copy `VTBARROW` shared-memory
 //! Arrow IPC cursors, and native `duckdb::Appender` bulk ingestion.
 
@@ -14,6 +14,7 @@ mod exec;
 mod inner;
 mod sql;
 mod values;
+pub(crate) mod wire_encode;
 
 use pyo3::prelude::*;
 pub use vertebra_db::py_broker::FREE_THREADED;

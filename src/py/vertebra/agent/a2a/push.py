@@ -1,7 +1,5 @@
 """Signed A2A push notification webhook dispatcher with SSRF validation."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import hashlib
@@ -54,7 +52,7 @@ class PushNotificationDispatcher:
         self,
         allow_insecure_webhooks: bool = False,
         *,
-        http_client: AsyncHttpRequester | None = None,
+        http_client: "AsyncHttpRequester | None" = None,
         store: SyncCacheStore | None = None,
         cache_url: str | None = None,
         key_prefix: str = "vtb:a2a:push:",
@@ -398,7 +396,7 @@ class PushNotificationDispatcher:
         stored_owner = str(parsed.get("owner_id", ""))
         return config, stored_owner
 
-    def _resolve_target(self, url: str) -> _WebhookTarget:
+    def _resolve_target(self, url: str) -> "_WebhookTarget":
         """Validate a webhook URL through the DNS validation cache.
 
         A validated target is kept for `dns_ttl_seconds` and a rejection for 10 seconds, in a
@@ -419,7 +417,7 @@ class PushNotificationDispatcher:
         self._remember_target(key, self.dns_ttl_seconds, target)
         return target
 
-    def _cached_target(self, url: str) -> _WebhookTarget | None:
+    def _cached_target(self, url: str) -> "_WebhookTarget | None":
         """Return the cached validated target, or None when the URL needs resolving.
 
         Raises:
@@ -439,7 +437,7 @@ class PushNotificationDispatcher:
             raise ValueError(str(value))
         return value
 
-    def _remember_target(self, key: tuple[str, bool], lifetime: float, value: _WebhookTarget | ValueError) -> None:
+    def _remember_target(self, key: tuple[str, bool], lifetime: float, value: "_WebhookTarget | ValueError") -> None:
         if lifetime <= 0:
             return
         with self._target_lock:
@@ -464,7 +462,7 @@ class PushNotificationDispatcher:
                 return {}
             return dict(configs)
         raw = self._store.get(key)
-        return msgspec.convert(decode_json(raw), dict[str, PushNotificationConfig]) if raw is not None else {}
+        return decode_json(raw, type=dict[str, PushNotificationConfig]) if raw is not None else {}
 
     def _save_named_configs(self, task_id: str, owner_id: str, configs: dict[str, PushNotificationConfig]) -> None:
         key = self._named_key(task_id, owner_id)
@@ -492,7 +490,7 @@ class PushNotificationDispatcher:
         single = entry[0] if entry is not None and (owner_id is None or entry[1] == owner_id) else None
         return single, self.named_configs(task_id, owner_id) if owner_id is not None else ()
 
-    def _delivery_state(self, loop: asyncio.AbstractEventLoop) -> _LoopDelivery:
+    def _delivery_state(self, loop: asyncio.AbstractEventLoop) -> "_LoopDelivery":
         """Return this loop's queue state, dropping the state of closed loops; call under the lock."""
         state = self._deliveries.get(loop)
         if state is None:
@@ -501,7 +499,7 @@ class PushNotificationDispatcher:
             state = self._deliveries[loop] = _LoopDelivery(loop, self.delivery_shards)
         return state
 
-    async def _drain_shard(self, state: _LoopDelivery, index: int) -> None:
+    async def _drain_shard(self, state: "_LoopDelivery", index: int) -> None:
         queue = state.shards[index]
         while True:
             with self._delivery_lock:
@@ -515,7 +513,7 @@ class PushNotificationDispatcher:
             except Exception:
                 _LOGGER.exception("A2A webhook delivery failed for task %s", task_id)
 
-    def _client(self) -> AsyncHttpRequester:
+    def _client(self) -> "AsyncHttpRequester":
         """Return the injected requester, or the one pooled client this dispatcher owns.
 
         The owned client refuses redirects, ignores proxy environment variables, and checks every

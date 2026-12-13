@@ -1,25 +1,16 @@
 //! Shared synthetic batch builder for standalone request proxies and protocol scopes.
 
 use std::sync::Arc;
-use vertebra_core::transport::{BatchSnapshot, TransportNode};
+use vertebra_core::transport::{
+    BatchSnapshot, MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, TransportNode, method_tag_from_str,
+};
 
 pub struct SyntheticRequest;
 
 impl SyntheticRequest {
     #[inline]
     pub fn method_tag(method: &str) -> u8 {
-        match method {
-            "GET" => 0,
-            "POST" => 1,
-            "PUT" => 2,
-            "DELETE" => 3,
-            "PATCH" => 4,
-            "HEAD" => 5,
-            "OPTIONS" => 6,
-            "TRACE" => 7,
-            "CONNECT" => 8,
-            _ => 255,
-        }
+        method_tag_from_str(method)
     }
 
     #[inline]
@@ -77,12 +68,20 @@ impl SyntheticRequest {
         };
         let path_bytes = clean_path.as_bytes();
         let query_bytes = clean_query.as_bytes();
+        let method_tag = Self::method_tag(method);
+        let custom_method_bytes: &[u8] = if method_tag == METHOD_TAG_CUSTOM {
+            let raw = method.as_bytes();
+            &raw[..raw.len().min(MAX_CUSTOM_METHOD_LEN)]
+        } else {
+            b""
+        };
         let mut slab = Vec::with_capacity(
             path_bytes.len()
                 + query_bytes.len()
                 + headers_raw.len()
                 + body.len()
-                + path_params_raw.len(),
+                + path_params_raw.len()
+                + custom_method_bytes.len(),
         );
 
         let path_offset = 0u32;
@@ -101,9 +100,10 @@ impl SyntheticRequest {
         let body_len = body.len() as u32;
         slab.extend_from_slice(body);
         slab.extend_from_slice(path_params_raw);
+        slab.extend_from_slice(custom_method_bytes);
 
         let node = TransportNode {
-            method_tag: Self::method_tag(method),
+            method_tag,
             http_version_tag: Self::http_version_tag(http_version),
             request_flags,
             peer_addr_len: 0,
@@ -118,8 +118,48 @@ impl SyntheticRequest {
             headers_len,
             body_offset,
             body_len,
+            custom_method_len: custom_method_bytes.len() as u8,
+            _reserved: [0; 7],
         };
 
         Arc::new(BatchSnapshot::new(slab, vec![node]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_request_encodes_custom_method() {
+        let snap = SyntheticRequest::build("PROPFIND", "/dav/doc", None, b"", b"", 1, 7, "1.1");
+        let node = snap.node(0);
+        assert_eq!(node.method_tag, METHOD_TAG_CUSTOM);
+        assert_eq!(node.custom_method_len, 8);
+        assert_eq!(node._reserved, [0; 7]);
+        assert_eq!(snap.method(0), "PROPFIND");
+    }
+
+    #[test]
+    fn synthetic_request_preserves_standard_trace_and_connect_tags() {
+        let trace = SyntheticRequest::build("TRACE", "/diag", None, b"", b"", 1, 1, "1.1");
+        assert_eq!(trace.node(0).method_tag, 7);
+        assert_eq!(trace.node(0).custom_method_len, 0);
+        assert_eq!(trace.method(0), "TRACE");
+
+        let connect = SyntheticRequest::build("CONNECT", "/tunnel", None, b"", b"", 2, 1, "1.1");
+        assert_eq!(connect.node(0).method_tag, 8);
+        assert_eq!(connect.node(0).custom_method_len, 0);
+        assert_eq!(connect.method(0), "CONNECT");
+    }
+
+    #[test]
+    fn synthetic_request_clamps_overlong_custom_method() {
+        let long_method = "X".repeat(MAX_CUSTOM_METHOD_LEN + 1);
+        let snap = SyntheticRequest::build(&long_method, "/dav", None, b"", b"", 3, 1, "1.1");
+        let node = snap.node(0);
+        assert_eq!(node.method_tag, METHOD_TAG_CUSTOM);
+        assert_eq!(node.custom_method_len as usize, MAX_CUSTOM_METHOD_LEN);
+        assert_eq!(snap.method(0).len(), MAX_CUSTOM_METHOD_LEN);
     }
 }

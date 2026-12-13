@@ -43,7 +43,7 @@ _STREAMING_FIXTURE_MODULE = textwrap.dedent(
     from typing import Any
 
     from vertebra._vertebra import RsgiHttpProtocol, RsgiScope
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
     from vertebra.server._asgi._sse import SseEvent, SseResponse
 
 

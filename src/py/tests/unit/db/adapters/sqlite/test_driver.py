@@ -1,7 +1,5 @@
 """Unit tests for SQLite sync and async drivers, RETURNING transactions, hydration, and Arrow loads."""
 
-from __future__ import annotations
-
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -19,6 +17,8 @@ from vertebra._vertebra import (
     LeaseBroker,
     NotFoundError,
     ProgrammingError,
+    RawJsonResponse,
+    RawMsgPackResponse,
 )
 from vertebra.db.adapters.sqlite import (
     AsyncSQLiteDriver,
@@ -33,7 +33,119 @@ if TYPE_CHECKING:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_execute_returning_commits_affected_rows(mode: Literal["sync", "async"], tmp_path: Path) -> None:
+async def test_sqlite_wire_rows_and_json_markers(mode: Literal["sync", "async"]) -> None:
+    """Declared JSON and JSON expressions retain structure while plain TEXT retains its spelling."""
+    client = SyncSQLiteClient() if mode == "sync" else AsyncSQLiteClient()
+    try:
+        await settle(mode, client.execute("CREATE TABLE docs (payload JSON, json_name TEXT, raw BLOB)"))
+        for value in ({"id": 1}, [2, 3]):
+            await settle(mode, client.execute("INSERT INTO docs VALUES (?, ?, ?)", (value, "[4]", b"abcd")))
+        sql = (
+            "SELECT payload, json_name, raw, json_object('v', 1), json_array(2) AS json_arr, "
+            "json_array(3) AS ordinary FROM docs ORDER BY rowid"
+        )
+        response = await settle(mode, client.fetch_json_bytes(sql, status=201))
+        assert isinstance(response, RawJsonResponse)
+        assert response.status == 201
+        expected = [
+            {
+                "payload": value,
+                "json_name": "[4]",
+                "raw": "YWJjZA==",
+                "json_object('v', 1)": {"v": 1},
+                "json_arr": [2],
+                "ordinary": "[3]",
+            }
+            for value in ({"id": 1}, [2, 3])
+        ]
+        assert msgspec.json.decode(response.buffer_view()) == expected
+        packed = await settle(mode, client.fetch_msgpack_bytes(sql))
+        assert isinstance(packed, RawMsgPackResponse)
+        assert msgspec.msgpack.decode(packed.buffer_view()) == [{**item, "raw": b"abcd"} for item in expected]
+        rows, names = await settle(mode, client.fetch_rows(sql, json_decode_mode="raw"))
+        assert names == tuple(expected[0])
+        assert isinstance(rows[0][0], msgspec.Raw)
+        assert bytes(rows[0][0]) == b'{"id":1}'
+        assert bytes(rows[1][0]) == b"[2,3]"
+        assert rows[0][1:3] == ("[4]", b"abcd")
+        assert bytes(rows[0][3]) == b'{"v":1}'
+        assert bytes(rows[0][4]) == b"[2]"
+        assert rows[0][5] == "[3]"
+        assert (await settle(mode, client.fetch_rows("SELECT payload FROM docs ORDER BY rowid")))[0] == [
+            ('{"id":1}',),
+            ("[2,3]",),
+        ]
+    finally:
+        await settle(mode, client.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_raw_json_scalar_and_validation(mode: Literal["sync", "async"]) -> None:
+    """A scalar response distinguishes SQL NULL, no rows, and invalid JSON."""
+    client = SyncSQLiteClient() if mode == "sync" else AsyncSQLiteClient()
+    try:
+        response = await settle(mode, client.fetch_raw_json_value("SELECT json_object('a', :v)", {"v": 1}))
+        assert isinstance(response, RawJsonResponse)
+        assert bytes(response.buffer_view()) == b'{"a":1}'
+        assert await settle(mode, client.fetch_raw_json_value("SELECT 1 WHERE 0")) is None
+        null = await settle(mode, client.fetch_raw_json_value("SELECT NULL"))
+        assert isinstance(null, RawJsonResponse)
+        assert bytes(null.buffer_view()) == b"null"
+        for query in ("SELECT 1, 2", "SELECT 1, 2 WHERE 0", "SELECT NULL UNION ALL SELECT NULL", "SELECT '1,2'"):
+            with pytest.raises(ValueError):
+                await settle(mode, client.fetch_raw_json_value(query))
+        await settle(mode, client.execute("CREATE TABLE docs (payload JSON)"))
+        insert = "INSERT INTO docs VALUES ('1,2')"
+        for fetch in (client.fetch_json_bytes, client.fetch_msgpack_bytes, client.fetch_raw_json_value):
+            with pytest.raises(ValueError, match="status"):
+                await settle(mode, fetch(insert, status=600))
+        invalid_mode: Any = "bad"
+        with pytest.raises(ValueError, match="json_decode_mode"):
+            await settle(mode, client.fetch_rows(insert, json_decode_mode=invalid_mode))
+        assert await settle(mode, client.fetch_value("SELECT count(*) FROM docs")) == 0
+        await settle(mode, client.execute(insert))
+        with pytest.raises(ValueError, match="JSON"):
+            await settle(mode, client.fetch_rows("SELECT payload FROM docs", json_decode_mode="raw"))
+        for fetch in (client.fetch_json_bytes, client.fetch_msgpack_bytes):
+            with pytest.raises(ValueError, match="JSON"):
+                await settle(mode, fetch("SELECT payload FROM docs"))
+    finally:
+        await settle(mode, client.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_fetch_structs(mode: Literal["sync", "async"]) -> None:
+    """The shared hydration plan supports permutations, keyword-only fields and default gaps."""
+
+    class Item(msgspec.Struct, frozen=True, gc=False):
+        a: int
+        b: int = 0
+        c: int = 0
+
+    class Document(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+        value: int
+        json_data: msgspec.Raw
+
+    client = SyncSQLiteClient() if mode == "sync" else AsyncSQLiteClient()
+    try:
+        assert await settle(mode, client.fetch_structs("SELECT 2 AS b, ? AS a", (1,), Item)) == [Item(1, 2)]
+        assert await settle(mode, client.fetch_structs("SELECT 3 AS c, 1 AS a", None, Item)) == [Item(1, c=3)]
+        with pytest.raises(TypeError, match="uplicate"):
+            await settle(mode, client.fetch_structs("SELECT 2 AS a, 1 AS a", None, Item))
+        sql = "SELECT json_array(1, 2) AS json_data, 3 AS value"
+        docs = await settle(mode, client.fetch_structs(sql, None, Document, json_decode_mode="raw"))
+        assert docs[0].value == 3
+        assert isinstance(docs[0].json_data, msgspec.Raw)
+        assert bytes(docs[0].json_data) == b"[1,2]"
+    finally:
+        await settle(mode, client.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_execute_returning_commits_affected_rows(mode: Literal["sync", "async"], tmp_path: "Path") -> None:
     """Complete RETURNING statements before committing and report their affected counts."""
     driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
     config = SQLiteConfig(database=tmp_path / f"returning_{mode}.db")
@@ -62,7 +174,7 @@ async def test_execute_returning_commits_affected_rows(mode: Literal["sync", "as
 @pytest.mark.parametrize("commit_transaction", [False, True], ids=["rollback", "commit"])
 async def test_execute_returning_respects_transaction(
     mode: Literal["sync", "async"],
-    tmp_path: Path,
+    tmp_path: "Path",
     commit_transaction: bool,
 ) -> None:
     """RETURNING reports counts while the transaction retains control of persistence."""
@@ -98,7 +210,7 @@ async def test_execute_returning_respects_transaction(
         await settle(mode, driver.close())
 
 
-def test_sync_sqlite_driver_connect_reopens_closed_connection_and_reapplies_pragmas(tmp_path: Path) -> None:
+def test_sync_sqlite_driver_connect_reopens_closed_connection_and_reapplies_pragmas(tmp_path: "Path") -> None:
     """Reopening a closed SyncSQLiteDriver restores connectivity, persisted rows, and initialization pragmas."""
     db_file = tmp_path / "reopen.db"
     config = SQLiteConfig(path=str(db_file), busy_timeout_ms=2500, foreign_keys=True)
@@ -117,7 +229,7 @@ def test_sync_sqlite_driver_connect_reopens_closed_connection_and_reapplies_prag
         driver.close()
 
 
-def test_sync_sqlite_driver_serializes_concurrent_multithreaded_operations(tmp_path: Path) -> None:
+def test_sync_sqlite_driver_serializes_concurrent_multithreaded_operations(tmp_path: "Path") -> None:
     """Concurrent multi-threaded SyncSQLiteDriver writes and reads serialize cleanly without corruption."""
     config = SQLiteConfig(path=str(tmp_path / "concurrent.db"), busy_timeout_ms=5000)
     driver = SyncSQLiteDriver(config)
@@ -146,7 +258,7 @@ def test_sync_sqlite_driver_serializes_concurrent_multithreaded_operations(tmp_p
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_driver_queries_take_no_lease_or_statement_cache_entry(
     mode: Literal["sync", "async"],
-    tmp_path: Path,
+    tmp_path: "Path",
 ) -> None:
     """Sync and async SQLite driver query methods leave broker lease and statement-cache counters untouched."""
     driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
@@ -280,7 +392,7 @@ async def test_sqlite_driver_cursor_lazy_begin_opens_transaction(mode: Literal["
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_execute_tuples_returning_autocommits_without_implicit_transaction(
     mode: Literal["sync", "async"],
-    tmp_path: Path,
+    tmp_path: "Path",
 ) -> None:
     """Sync and async execute_tuples with RETURNING run in autocommit outside an explicit transaction."""
     driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
@@ -321,7 +433,7 @@ async def test_execute_tuples_returning_autocommits_without_implicit_transaction
 @pytest.mark.parametrize("commit_transaction", [False, True], ids=["rollback", "commit"])
 async def test_execute_tuples_returning_respects_explicit_transaction(
     mode: Literal["sync", "async"],
-    tmp_path: Path,
+    tmp_path: "Path",
     commit_transaction: bool,
 ) -> None:
     """Sync and async execute_tuples preserve active caller transaction scope until commit or rollback."""
@@ -629,7 +741,7 @@ def test_sqlite_driver_base_mro_slots_and_direct_bound_methods() -> None:
 class _MockLeaseGrant:
     __slots__ = ("_broker", "generation", "slot_index")
 
-    def __init__(self, broker: _MockBroker | None = None, slot_index: int = 0, generation: int = 1) -> None:
+    def __init__(self, broker: "_MockBroker | None" = None, slot_index: int = 0, generation: int = 1) -> None:
         self._broker = broker
         self.slot_index = slot_index
         self.generation = generation
@@ -708,7 +820,7 @@ class _MockBroker:
         return self._statement_cache
 
 
-def test_sqlite_initialization_pragmas_and_no_broker_lease(tmp_path: Path) -> None:
+def test_sqlite_initialization_pragmas_and_no_broker_lease(tmp_path: "Path") -> None:
     """Verify SQLite WAL initialization pragmas, zero broker leases on the query path, and the Arrow SHM threshold."""
     db_file = tmp_path / "test_shm.sqlite3"
     cfg = SQLiteConfig(path=str(db_file), mmap_size=67_108_864, busy_timeout_ms=3000)
@@ -756,3 +868,36 @@ async def test_sqlite_plain_tuple_fetching_for_sqlalchemy_21() -> None:
     assert rows == [(1, "alpha")]
     assert type(rows[0]) is tuple
     await driver.close()
+
+
+@pytest.mark.anyio
+async def test_async_sqlite_cancelled_query_interrupts_and_recovers() -> None:
+    """A cancelled query releases the only connection for the next statement."""
+    driver = AsyncSQLiteDriver()
+    try:
+        task = asyncio.create_task(
+            driver.execute_tuples(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c"
+            )
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.wait_for(driver.execute_tuples("SELECT 1"), 5) == [(1,)]
+    finally:
+        await driver.close()
+
+
+@pytest.mark.anyio
+async def test_async_sqlite_unawaited_call_does_not_block_later_queries() -> None:
+    """Dropping a native awaitable interrupts its worker even without an asyncio task."""
+    client = AsyncSQLiteClient(":memory:")
+    try:
+        pending = client.fetch_value(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c"
+        )
+        del pending
+        assert await asyncio.wait_for(client.fetch_value("SELECT 1"), 5) == 1
+    finally:
+        await client.close()

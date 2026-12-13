@@ -1,7 +1,5 @@
 """Unit tests for DI v3 integration across Route, Router, Controller, and ProcedureRouter."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Generator
 from typing import Any, cast

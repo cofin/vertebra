@@ -1,7 +1,5 @@
 """HTTP and WebSocket exception hierarchy, handler lookup, and error response builders."""
 
-from __future__ import annotations
-
 import http
 import traceback
 from collections.abc import Callable, Mapping
@@ -12,7 +10,7 @@ from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
-    from vertebra.server._responses import _AsyncErrorStub
+    from vertebra.server.responses import _AsyncErrorStub
 
 __all__ = (
     "AfterExceptionHookHandler",
@@ -263,6 +261,16 @@ class RouteNameCollisionError(ImproperConfigurationError):
     """Raised when two routes are registered with the same explicit route name."""
 
 
+class _UnrenderableMediaTypeError(ImproperConfigurationError):
+    """Raised when a handler result cannot be encoded under the route's declared media type."""
+
+    response_content_type: str
+
+    def __init__(self, detail: str, *, response_content_type: str) -> None:
+        super().__init__(detail)
+        self.response_content_type = response_content_type
+
+
 class NoRouteMatchFoundException(VertebraError):
     """Raised when reverse URL resolution fails for an unknown route name or invalid path parameters."""
 
@@ -289,7 +297,7 @@ def get_exception_handler(
 
 
 def create_exception_response(
-    request: Request | _AsyncErrorStub | None,
+    request: "Request | _AsyncErrorStub | None",
     exc: Exception,
     *,
     debug: bool = False,
@@ -316,17 +324,22 @@ def create_exception_response(
         )
     if debug:
         return create_debug_response(request, exc)
+    content_type = "application/json"
+    if isinstance(exc, _UnrenderableMediaTypeError):
+        base_media_type = exc.response_content_type.split(";", 1)[0].strip().lower()
+        if base_media_type in {"text/plain", "application/json"} or base_media_type.endswith("+json"):
+            content_type = exc.response_content_type
     body = encode_json_bytes({"status_code": 500, "detail": "Internal Server Error"})
     return Response(
         status=500,
         body=body,
-        headers=[("content-type", "application/json")],
+        headers=[("content-type", content_type)],
         request_id=req_id,
     )
 
 
 def create_debug_response(
-    request: Request | _AsyncErrorStub | None,
+    request: "Request | _AsyncErrorStub | None",
     exc: Exception,
 ) -> Response:
     """Build a plain-traceback debug response formatted as text/plain or application/json."""
@@ -376,7 +389,7 @@ def _default_status_phrase(status_code: int) -> str:
         return ""
 
 
-def _extract_request_id(request: Request | _AsyncErrorStub | None) -> int:
+def _extract_request_id(request: "Request | _AsyncErrorStub | None") -> int:
     """Extract an integer request identifier from request, defaulting to 0 when absent."""
     return request.request_id if request is not None else 0
 

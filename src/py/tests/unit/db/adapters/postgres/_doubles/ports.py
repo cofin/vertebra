@@ -1,7 +1,5 @@
 """Protocol-faithful in-memory native PostgreSQL test doubles matching ``vertebra._postgres``."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import json
@@ -138,7 +136,7 @@ def _make_col(name: str, *, type_oid: int = 25, attribute_number: int = 0) -> Po
 
 def _encode_arrow_ipc(
     columns: Sequence[str], rows: Sequence[tuple[Any, ...]], *, use_shm: bool
-) -> bytes | FakeNativeArrowCursor:
+) -> "bytes | FakeNativeArrowCursor":
     """Serialize query rows into Arrow IPC bytes or a ``VTBARROW``-framed SHM cursor."""
     pydict: dict[str, list[Any]] = {
         col: [row[idx] if idx < len(row) else None for row in rows] for idx, col in enumerate(columns)
@@ -519,7 +517,7 @@ class FakeSyncPostgresCopyOut:
         self._idx = 0
         self.closed = False
 
-    def __iter__(self) -> FakeSyncPostgresCopyOut:
+    def __iter__(self) -> "FakeSyncPostgresCopyOut":
         return self
 
     def __next__(self) -> tuple[bytes | None, ...]:
@@ -532,7 +530,7 @@ class FakeSyncPostgresCopyOut:
     def close(self) -> None:
         self.closed = True
 
-    def __enter__(self) -> FakeSyncPostgresCopyOut:
+    def __enter__(self) -> "FakeSyncPostgresCopyOut":
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Literal[False]:
@@ -641,7 +639,7 @@ class FakeSyncPostgresCopyIn:
             self._pending_rows.clear()
         self.closed = True
 
-    def __enter__(self) -> FakeSyncPostgresCopyIn:
+    def __enter__(self) -> "FakeSyncPostgresCopyIn":
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Literal[False]:
@@ -664,7 +662,7 @@ class FakeSyncPostgresArrowStream:
         self._idx = 0
         self.closed = False
 
-    def __iter__(self) -> FakeSyncPostgresArrowStream:
+    def __iter__(self) -> "FakeSyncPostgresArrowStream":
         return self
 
     def __next__(self) -> FakeNativeArrowCursor:
@@ -677,7 +675,7 @@ class FakeSyncPostgresArrowStream:
     def close(self) -> None:
         self.closed = True
 
-    def __enter__(self) -> FakeSyncPostgresArrowStream:
+    def __enter__(self) -> "FakeSyncPostgresArrowStream":
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Literal[False]:
@@ -786,7 +784,7 @@ class FakeSyncPostgresCursor(_BaseFakePostgresCursor):
         *,
         parameter_oids: Sequence[int] | None = None,
         timeout: float | None = None,
-    ) -> FakeSyncPostgresCursor:
+    ) -> "FakeSyncPostgresCursor":
         self._ensure_open()
         compiled = compile_postgres_binds(sql, params)
         compiled_params = compiled.params or None
@@ -811,7 +809,7 @@ class FakeSyncPostgresCursor(_BaseFakePostgresCursor):
         self,
         sql: str,
         seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
-    ) -> FakeSyncPostgresCursor:
+    ) -> "FakeSyncPostgresCursor":
         self._ensure_open()
         total = 0
         for item in seq_of_params:
@@ -929,7 +927,7 @@ class FakeSyncPostgresClient(_BaseFakeSession):
         with contextlib.suppress(Exception):
             self.release_lease()
 
-    def connect(self) -> FakeSyncPostgresClient:
+    def connect(self) -> "FakeSyncPostgresClient":
         self.closed = False
         return self
 
@@ -1211,7 +1209,7 @@ class FakeSyncPostgresPool(_BaseFakePostgresPool):
 class FakeAsyncPostgresCopyOut(FakeSyncPostgresCopyOut):
     """Asynchronous wrapper over ``FakeSyncPostgresCopyOut``."""
 
-    def __aiter__(self) -> FakeAsyncPostgresCopyOut:
+    def __aiter__(self) -> "FakeAsyncPostgresCopyOut":
         return self
 
     async def __anext__(self) -> tuple[bytes | None, ...]:
@@ -1223,7 +1221,7 @@ class FakeAsyncPostgresCopyOut(FakeSyncPostgresCopyOut):
     async def aclose(self) -> None:
         self.close()
 
-    async def __aenter__(self) -> FakeAsyncPostgresCopyOut:
+    async def __aenter__(self) -> "FakeAsyncPostgresCopyOut":
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
@@ -1268,7 +1266,7 @@ class FakeAsyncPostgresCopyIn:
     async def aclose(self) -> None:
         self._inner.close()
 
-    async def __aenter__(self) -> FakeAsyncPostgresCopyIn:
+    async def __aenter__(self) -> "FakeAsyncPostgresCopyIn":
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Literal[False]:
@@ -1280,7 +1278,7 @@ class FakeAsyncPostgresCopyIn:
 class FakeAsyncPostgresArrowStream(FakeSyncPostgresArrowStream):
     """Asynchronous wrapper over ``FakeSyncPostgresArrowStream``."""
 
-    def __aiter__(self) -> FakeAsyncPostgresArrowStream:
+    def __aiter__(self) -> "FakeAsyncPostgresArrowStream":
         return self
 
     async def __anext__(self) -> FakeNativeArrowCursor:
@@ -1292,7 +1290,7 @@ class FakeAsyncPostgresArrowStream(FakeSyncPostgresArrowStream):
     async def aclose(self) -> None:
         self.close()
 
-    async def __aenter__(self) -> FakeAsyncPostgresArrowStream:
+    async def __aenter__(self) -> "FakeAsyncPostgresArrowStream":
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
@@ -1350,7 +1348,7 @@ class FakeAsyncPostgresListener:
         with contextlib.suppress(asyncio.QueueFull):
             self._queue.put_nowait(None)
 
-    async def __aenter__(self) -> FakeAsyncPostgresListener:
+    async def __aenter__(self) -> "FakeAsyncPostgresListener":
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -1390,7 +1388,7 @@ class FakeAsyncPostgresReplication:
         await asyncio.sleep(0)
         return None
 
-    def __aiter__(self) -> FakeAsyncPostgresReplication:
+    def __aiter__(self) -> "FakeAsyncPostgresReplication":
         return self
 
     async def __anext__(self) -> PostgresReplicationRecord:
@@ -1407,7 +1405,7 @@ class FakeAsyncPostgresReplication:
     async def aclose(self) -> None:
         self.closed = True
 
-    async def __aenter__(self) -> FakeAsyncPostgresReplication:
+    async def __aenter__(self) -> "FakeAsyncPostgresReplication":
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -1425,7 +1423,7 @@ class FakeAsyncPostgresCursor(_BaseFakePostgresCursor):
         *,
         parameter_oids: Sequence[int] | None = None,
         timeout: float | None = None,
-    ) -> FakeAsyncPostgresCursor:
+    ) -> "FakeAsyncPostgresCursor":
         self._ensure_open()
         compiled = compile_postgres_binds(sql, params)
         compiled_params = compiled.params or None
@@ -1452,7 +1450,7 @@ class FakeAsyncPostgresCursor(_BaseFakePostgresCursor):
         self,
         sql: str,
         seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
-    ) -> FakeAsyncPostgresCursor:
+    ) -> "FakeAsyncPostgresCursor":
         self._ensure_open()
         total = 0
         for item in seq_of_params:
@@ -1580,7 +1578,7 @@ class FakeAsyncPostgresClient(_BaseFakeSession):
         with contextlib.suppress(Exception):
             self.release_lease()
 
-    async def connect(self) -> FakeAsyncPostgresClient:
+    async def connect(self) -> "FakeAsyncPostgresClient":
         self.closed = False
         return self
 

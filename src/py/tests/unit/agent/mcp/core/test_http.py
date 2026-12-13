@@ -19,7 +19,7 @@ from vertebra.agent.core.guards import (
     RequireRoles,
     authorize,
 )
-from vertebra.agent.core.schema import SchemaDigestCache, tool
+from vertebra.agent.core.schema import SchemaDigestCache, ToolSpec, tool
 from vertebra.agent.mcp import (
     HEADER_MISMATCH,
     UNSUPPORTED_PROTOCOL_VERSION,
@@ -220,20 +220,27 @@ class _RecordingDigestCache:
         return self.inner.combined_etag()
 
 
+class _RecordingRegistry(ToolRegistry):
+    """Track tool projections so tests can distinguish page reads from rebuilds."""
+
+    __slots__ = ("projected",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.projected: list[str] = []
+
+    def project_mcp_tool(self, spec: ToolSpec, *, apps_enabled: bool, a2ui_enabled: bool = False) -> dict[str, Any]:
+        self.projected.append(spec.name)
+        return super().project_mcp_tool(spec, apps_enabled=apps_enabled, a2ui_enabled=a2ui_enabled)
+
+
 def _catalog_core(tool_count: int = 3) -> tuple[MCPCore, list[str]]:
-    """Build a core with ``tool_count`` tools and a spy on tool projection."""
-    core = MCPCore()
+    """Build a core and expose the names projected by its registry."""
+    registry = _RecordingRegistry()
+    core = MCPCore(registry=registry)
     for index in range(tool_count):
-        core.registry.register_tool(_registry_tool(f"tool_{index:02}"))
-    projected: list[str] = []
-    original = core.registry.project_mcp_tool
-
-    def spy(spec: Any, *, apps_enabled: bool) -> dict[str, Any]:
-        projected.append(spec.name)
-        return original(spec, apps_enabled=apps_enabled)
-
-    cast("Any", core.registry).project_mcp_tool = spy
-    return core, projected
+        registry.register_tool(_registry_tool(f"tool_{index:02}"))
+    return core, registry.projected
 
 
 @pytest.mark.anyio

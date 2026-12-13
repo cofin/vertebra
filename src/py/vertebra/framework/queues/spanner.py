@@ -1,7 +1,5 @@
 """Google Cloud Spanner distributed queue backend over SyncSpannerQueueStore and AsyncSpannerQueueStore."""
 
-from __future__ import annotations
-
 import asyncio
 import urllib.parse
 from typing import TYPE_CHECKING, Final, Literal
@@ -272,7 +270,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
 
     async def dequeue(
         self,
-        lanes: Sequence[TaskLane] = ("io",),
+        lanes: "Sequence[TaskLane]" = ("io",),
         *,
         batch_size: int = 1,
         timeout_seconds: float = 0.0,
@@ -481,7 +479,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
         return 0, "", 1
 
     @staticmethod
-    def _entry_to_envelope(entry: QueueEntry, shard_count: int) -> TaskEnvelope:
+    def _entry_to_envelope(entry: "QueueEntry", shard_count: int) -> TaskEnvelope:
         shard_id = compute_spanner_shard_id(entry.job_id, shard_count)
         handle = format_spanner_receipt_handle(shard_id, entry.job_id, entry.attempt)
         return decode_entry_envelope(entry, receipt_handle=handle)

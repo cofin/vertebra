@@ -1345,6 +1345,38 @@ async def test_closure_local_di_type_dependency_stripped_from_schema_and_resolve
         await core.aclose()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_instance", [False, True], ids=["unresolved-return", "callable-instance"])
+async def test_tool_preserves_resolvable_dependency_hints(use_instance: bool) -> None:
+    """A forward reference to an injected parameter stays private and resolves at dispatch."""
+
+    class Service:
+        def format(self, text: str) -> str:
+            return f"bound:{text}"
+
+    def handler(text: str, svc: "TypeDependency[Service]") -> str:
+        return svc.format(text)
+
+    handler.__annotations__["return"] = "MissingReturnType"
+
+    class Handler:
+        def __call__(self, text: str, svc: "TypeDependency[Service]") -> str:
+            return svc.format(text)
+
+    target = Tool(Handler() if use_instance else handler, name="format")
+    assert target.input_schema["properties"] == {"text": {"type": "string"}}
+    assert target.input_schema["required"] == ["text"]
+
+    core = MCPCore()
+    core.bind_di(DIRegistry({Service: Provider(Service, key=Service, scope="app")}))
+    core.registry.register_tool(target)
+    try:
+        response = await _rpc_payload(core, "tools/call", {"name": "format", "arguments": {"text": "ok"}})
+        assert response["result"]["content"][0]["text"] == "bound:ok"
+    finally:
+        await core.aclose()
+
+
 def test_freeze_request_meta_handles_tuples_sets_dags_and_rejects_cycles() -> None:
     """freeze_request_meta deeply freezes tuples and sets, allows shared DAG nodes, and rejects cyclic graphs."""
     shared = {"flag": [1, 2]}

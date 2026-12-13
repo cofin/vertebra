@@ -1,7 +1,5 @@
 """Standard input/output (stdio) transport and server runner for Agent Client Protocol (ACP)."""
 
-from __future__ import annotations
-
 import sys
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
@@ -75,7 +73,7 @@ class StdioACPTransport:
 
 
 async def run_acp_stdio_server(
-    service: ACPService,
+    service: "ACPService",
     *,
     stdin: AsyncIterable[bytes] | None = None,
     stdout: Callable[[bytes], Awaitable[None]] | None = None,

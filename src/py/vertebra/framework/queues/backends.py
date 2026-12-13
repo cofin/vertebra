@@ -1,7 +1,5 @@
 """Aggregated queue backend exports and first-party shared-memory queue implementation."""
 
-from __future__ import annotations
-
 import asyncio
 import time
 import urllib.parse
@@ -9,6 +7,12 @@ import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra._vertebra import SharedQueue
+from vertebra.framework.queues._shm_ops import (
+    cas_delete_fenced_record,
+    cas_record_update,
+    drain_ring_wakeups,
+    emit_ring_wakeup,
+)
 from vertebra.framework.queues.base import (
     TERMINAL_STATUSES,
     CronLease,
@@ -122,7 +126,7 @@ class SharedQueueBackend:
 
     async def dequeue(
         self,
-        lanes: Sequence[TaskLane],
+        lanes: "Sequence[TaskLane]",
         *,
         batch_size: int = 1,
         timeout_seconds: float = 0.0,
@@ -220,36 +224,35 @@ class SharedQueueBackend:
         """Extend visibility lease in SHM when receipt_handle still owns the task."""
         if not envelope.receipt_handle:
             return False
-        ring = self.ring
-        rec_key = f"task:{envelope.task_id}"
-        for _ in range(4):
-            raw = ring.get_record(rec_key)
-            if raw is None:
+        ttl = self._visibility_timeout_seconds if lease_seconds is None else lease_seconds
+
+        def extend(data: object) -> bool:
+            if (
+                not isinstance(data, dict)
+                or data.get("status") != "in_flight"
+                or data.get("receipt_handle") != envelope.receipt_handle
+            ):
                 return False
-            data = decode_json(raw)
-            if not isinstance(data, dict):
-                return False
-            if data.get("status") != "in_flight" or data.get("receipt_handle") != envelope.receipt_handle:
-                return False
-            ttl = self._visibility_timeout_seconds if lease_seconds is None else lease_seconds
             data["locked_until"] = time.time() + ttl
-            if ring.cas_record(rec_key, raw, encode_json_bytes(data)):
-                return True
-        return False
+            return True
+
+        return (
+            cas_record_update(
+                self.ring, f"task:{envelope.task_id}", decode=decode_json, encode=encode_json_bytes, mutate=extend
+            )
+            is not None
+        )
 
     async def ack(self, envelope: TaskEnvelope) -> bool:
         """Acknowledge completed task by fenced CAS deletion of in-flight SHM record."""
         if not envelope.receipt_handle:
             return False
-        ring = self.ring
-        rec_key = f"task:{envelope.task_id}"
-        raw = ring.get_record(rec_key)
-        if raw is None:
-            return False
-        data = decode_json(raw)
-        if isinstance(data, dict) and data.get("receipt_handle") == envelope.receipt_handle:
-            return bool(ring.cas_record(rec_key, raw, None))
-        return False
+
+        def owns_task(raw: bytes) -> bool:
+            data = decode_json(raw)
+            return isinstance(data, dict) and data.get("receipt_handle") == envelope.receipt_handle
+
+        return cas_delete_fenced_record(self.ring, f"task:{envelope.task_id}", matches=owns_task)
 
     async def release(
         self,
@@ -493,40 +496,16 @@ class SharedQueueBackend:
         for _ in range(4):
             now = time.time()
             raw = ring.get_record(rec_key)
-            if raw is None:
-                lease = CronLease(
-                    lease_key=lease_key,
-                    owner_id=owner_id,
-                    expires_at=now + ttl_seconds,
-                    last_slot=slot,
-                )
-                payload = {
-                    "lease_key": lease.lease_key,
-                    "owner_id": lease.owner_id,
-                    "expires_at": lease.expires_at,
-                    "last_slot": lease.last_slot,
-                }
-                if ring.cas_record(rec_key, None, encode_json_bytes(payload)):
-                    return lease
-                continue
-            existing = decode_json(raw)
-            if not isinstance(existing, dict):
-                return None
-            if float(existing.get("expires_at", 0.0)) > now and existing.get("owner_id") != owner_id:
-                return None
-            lease = CronLease(
-                lease_key=lease_key,
-                owner_id=owner_id,
-                expires_at=now + ttl_seconds,
-                last_slot=slot or existing.get("last_slot"),
-            )
-            payload = {
-                "lease_key": lease.lease_key,
-                "owner_id": lease.owner_id,
-                "expires_at": lease.expires_at,
-                "last_slot": lease.last_slot,
-            }
-            if ring.cas_record(rec_key, raw, encode_json_bytes(payload)):
+            last_slot = slot
+            if raw is not None:
+                existing = decode_json(raw)
+                if not isinstance(existing, dict):
+                    return None
+                if float(existing.get("expires_at", 0.0)) > now and existing.get("owner_id") != owner_id:
+                    return None
+                last_slot = slot or existing.get("last_slot")
+            lease = CronLease(lease_key=lease_key, owner_id=owner_id, expires_at=now + ttl_seconds, last_slot=last_slot)
+            if ring.cas_record(rec_key, raw, encode_json_bytes(lease)):
                 return lease
         return None
 
@@ -539,31 +518,22 @@ class SharedQueueBackend:
         slot: str | None = None,
     ) -> CronLease | None:
         """Atomically renew a held lease when owner_id matches the current holder."""
-        ring = self.ring
-        rec_key = f"lease:{lease_key}"
-        for _ in range(4):
-            now = time.time()
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            existing = decode_json(raw)
-            if not isinstance(existing, dict) or existing.get("owner_id") != owner_id:
-                return None
-            lease = CronLease(
-                lease_key=lease_key,
-                owner_id=owner_id,
-                expires_at=now + ttl_seconds,
-                last_slot=slot or existing.get("last_slot"),
-            )
-            payload = {
-                "lease_key": lease.lease_key,
-                "owner_id": lease.owner_id,
-                "expires_at": lease.expires_at,
-                "last_slot": lease.last_slot,
-            }
-            if ring.cas_record(rec_key, raw, encode_json_bytes(payload)):
-                return lease
-        return None
+
+        def renew(data: Any) -> bool:
+            if not isinstance(data, dict) or data.get("owner_id") != owner_id:
+                return False
+            data["expires_at"] = time.time() + ttl_seconds
+            data["last_slot"] = slot or data.get("last_slot")
+            return True
+
+        record = cas_record_update(
+            self.ring, f"lease:{lease_key}", decode=decode_json, encode=encode_json_bytes, mutate=renew
+        )
+        if record is None:
+            return None
+        return CronLease(
+            lease_key=lease_key, owner_id=owner_id, expires_at=record["expires_at"], last_slot=record["last_slot"]
+        )
 
     async def reserve_identity(self, key: str, owner_id: str, *, ttl_seconds: float | None = None) -> bool:
         """Atomically reserve an identity key in SHM across OS processes."""
@@ -589,16 +559,14 @@ class SharedQueueBackend:
 
     async def release_identity(self, key: str, *, owner_id: str | None = None) -> bool:
         """Release a held identity reservation in SHM, optionally fenced by owner_id."""
-        ring = self.ring
-        rec_key = f"ident:{key}"
-        raw = ring.get_record(rec_key)
-        if raw is None:
-            return False
-        if owner_id is not None:
-            existing = decode_json(raw)
-            if not isinstance(existing, dict) or existing.get("owner_id") != owner_id:
-                return False
-        return ring.cas_record(rec_key, raw, None)
+
+        def owns_identity(raw: bytes) -> bool:
+            data = decode_json(raw)
+            return isinstance(data, dict) and data.get("owner_id") == owner_id
+
+        return cas_delete_fenced_record(
+            self.ring, f"ident:{key}", matches=owns_identity if owner_id is not None else None
+        )
 
     async def has_identity(self, key: str) -> bool:
         """Return True if an active non-expired identity reservation exists in SHM."""
@@ -614,14 +582,11 @@ class SharedQueueBackend:
     async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
         """Release a held identity reservation and matching idempotency key in SHM."""
         released = await self.release_identity(key, owner_id=expected_task_id)
-        idem_raw = self.ring.get_record(f"idem:{key}")
-        if (
-            idem_raw is not None
-            and (expected_task_id is None or idem_raw.decode("utf-8", errors="ignore") == expected_task_id)
-            and self.ring.cas_record(f"idem:{key}", idem_raw, None)
-        ):
-            released = True
-        return released
+        expected = expected_task_id.encode() if expected_task_id is not None else None
+        cleared = cas_delete_fenced_record(
+            self.ring, f"idem:{key}", matches=None if expected is None else lambda raw: raw == expected
+        )
+        return released or cleared
 
     async def get_task(self, task_id: str) -> TaskRecord | None:
         """Retrieve a ``TaskRecord`` snapshot for ``task_id`` from active, DLQ, or result SHM records."""
@@ -832,16 +797,10 @@ class SharedQueueBackend:
             self._ring = None
 
     def _emit_wakeup(self) -> None:
-        ring = self.ring
-        try:
-            ring.push(b"\x01")
-        except OverflowError:
-            ring.wake(False)
+        emit_ring_wakeup(self.ring)
 
     def _drain_wakeups(self) -> None:
-        ring = self.ring
-        while ring.pop() is not None:
-            pass
+        drain_ring_wakeups(self.ring)
 
     @staticmethod
     def _resolve_ring_name(config: QueueConfig | QueueBackendSettings, ring_name: str | None) -> str:

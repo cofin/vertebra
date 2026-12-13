@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_array::RecordBatch;
@@ -16,12 +16,14 @@ use crate::exec::{
     stream_arrow_shm_batches_on_conn,
 };
 use crate::sql::{
-    is_mutating_sql, is_read_only_sql, leading_sql_keyword, normalize_named_sql, sql_returns_rows,
-    validate_sql_identifier,
+    cacheable_single_statement, is_mutating_sql, leading_sql_keyword, normalize_named_sql,
+    sql_returns_rows, validate_sql_identifier,
 };
 
 /// Maximum number of distinct SQL texts whose facts a pool caches before the cache is cleared.
 pub const STATEMENT_FACTS_CAPACITY: usize = 256;
+/// Number of prepared statements retained on each connection by default.
+pub const DEFAULT_STATEMENT_CACHE_SIZE: usize = 256;
 
 /// Parameter collection accepted by DuckDB statement execution.
 #[derive(Clone, Debug, Default)]
@@ -36,6 +38,13 @@ pub enum BoundParams {
 }
 
 impl BoundParams {
+    fn effective_sql<'a>(&self, sql: &'a str, named_sql: &'a str) -> &'a str {
+        match self {
+            Self::Named(_) => named_sql,
+            _ => sql,
+        }
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         match self {
@@ -51,6 +60,8 @@ impl BoundParams {
 pub struct QueryResultSet {
     /// Ordered column names.
     pub columns: Vec<String>,
+    /// Logical JSON columns. Empty for results without JSON.
+    pub json_col_flags: Vec<bool>,
     /// Row values aligned with `columns`.
     pub rows: Vec<Vec<DuckValue>>,
 }
@@ -58,6 +69,10 @@ pub struct QueryResultSet {
 /// Facts derived from one SQL text, scanned once and cached per pool.
 #[derive(Clone, Debug)]
 pub struct StatementFacts {
+    /// The statement can reuse a prepared handle on its connection.
+    pub cacheable: bool,
+    /// The statement can change the catalog or session settings.
+    pub invalidates_schema: bool,
     /// The statement only reads and may run on a reader worker.
     pub read_only: bool,
     /// The statement changes data or catalog state.
@@ -72,13 +87,31 @@ pub struct StatementFacts {
 
 impl StatementFacts {
     fn scan(sql: &str) -> Self {
+        let keyword = leading_sql_keyword(sql);
         let maybe_tx_control = matches!(
-            leading_sql_keyword(sql).as_str(),
+            keyword.as_str(),
             "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE"
         );
+        let mutating = is_mutating_sql(sql);
+        let cacheable = cacheable_single_statement(sql).is_some();
+        let invalidates_schema = !cacheable && !sql.trim().is_empty();
         Self {
-            read_only: is_read_only_sql(sql),
-            mutating: is_mutating_sql(sql),
+            cacheable,
+            invalidates_schema,
+            read_only: !invalidates_schema
+                && !mutating
+                && matches!(
+                    keyword.as_str(),
+                    "SELECT"
+                        | "WITH"
+                        | "SHOW"
+                        | "DESCRIBE"
+                        | "DESC"
+                        | "EXPLAIN"
+                        | "SUMMARIZE"
+                        | "VALUES"
+                ),
+            mutating,
             returns_rows: sql_returns_rows(sql),
             maybe_tx_control,
             named_sql: Arc::from(normalize_named_sql(sql)),
@@ -91,6 +124,8 @@ impl StatementFacts {
 pub struct StatementOutcome {
     /// Ordered column names, or `None` when the statement produces no result set.
     pub columns: Option<Vec<String>>,
+    /// Logical JSON columns. Empty for results without JSON.
+    pub json_col_flags: Vec<bool>,
     /// Row values aligned with `columns`.
     pub rows: Vec<Vec<DuckValue>>,
     /// Changed-row count, or `-1` for a non-mutating result set.
@@ -156,6 +191,7 @@ pub(crate) enum TxBulkLoadSource {
 struct WorkerSlot {
     conn: Mutex<Option<Connection>>,
     interrupt_handle: Arc<InterruptHandle>,
+    observed_epoch: AtomicU64,
     busy: AtomicBool,
     active_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
@@ -166,18 +202,20 @@ impl WorkerSlot {
         Self {
             conn: Mutex::new(Some(conn)),
             interrupt_handle,
+            observed_epoch: AtomicU64::new(0),
             busy: AtomicBool::new(false),
             active_cancel: Mutex::new(None),
         }
     }
 
     fn interrupt_if_matching(&self, cancel_flag: &Arc<AtomicBool>) -> bool {
-        let matches = self
+        let active = self
             .active_cancel
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches = active
             .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, cancel_flag));
+            .is_some_and(|flag| Arc::ptr_eq(flag, cancel_flag));
         if matches {
             self.interrupt_handle.interrupt();
         }
@@ -197,7 +235,13 @@ impl WorkerSlot {
         }
     }
 
-    fn execute<T, F>(&self, cancel_flag: &Arc<AtomicBool>, f: F) -> Result<T, DuckDBClientError>
+    fn execute<T, F>(
+        &self,
+        cancel_flag: &Arc<AtomicBool>,
+        schema_epoch: &AtomicU64,
+        invalidates: bool,
+        f: F,
+    ) -> Result<T, DuckDBClientError>
     where
         F: FnOnce(&mut Connection) -> Result<T, DuckDBClientError>,
     {
@@ -215,17 +259,29 @@ impl WorkerSlot {
                 "DuckDB worker connection is closed".to_string(),
             ));
         };
-        if cancel_flag.load(Ordering::Acquire) {
-            return Err(DuckDBClientError::QueryTimeout(
-                "DuckDB query interrupted".to_string(),
-            ));
+        {
+            let mut active = self
+                .active_cancel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err(DuckDBClientError::QueryTimeout(
+                    "DuckDB query interrupted".into(),
+                ));
+            }
+            *active = Some(Arc::clone(cancel_flag));
+        }
+        let epoch = schema_epoch.load(Ordering::Acquire);
+        if epoch != self.observed_epoch.load(Ordering::Relaxed) {
+            conn.flush_prepared_statement_cache();
+            self.observed_epoch.store(epoch, Ordering::Relaxed);
         }
         self.busy.store(true, Ordering::Release);
-        *self
-            .active_cancel
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(cancel_flag));
         let outcome = f(conn);
+        // A batch or savepoint replay can change the catalog before failing.
+        if invalidates {
+            schema_epoch.fetch_add(1, Ordering::Release);
+        }
         self.clear_active_cancel(cancel_flag);
         self.busy.store(false, Ordering::Release);
         if outcome.is_err() && cancel_flag.load(Ordering::Acquire) {
@@ -283,6 +339,8 @@ pub struct DuckDBInner {
     pub(crate) closed: AtomicBool,
     active_cancels: Mutex<Vec<Arc<AtomicBool>>>,
     tx_journal: Mutex<TxJournal>,
+    pub(crate) statement_cache_size: usize,
+    schema_epoch: AtomicU64,
     statement_facts: RwLock<HashMap<Box<str>, StatementFacts>>,
 }
 
@@ -316,6 +374,38 @@ impl DuckDBInner {
         custom_config: Option<HashMap<String, String>>,
         extensions: Option<Vec<String>>,
         init_statements: Option<Vec<String>>,
+    ) -> Result<Arc<Self>, DuckDBClientError> {
+        Self::open_with_statement_cache_size(
+            database,
+            read_only,
+            max_connections,
+            max_memory_bytes,
+            threads,
+            temp_directory,
+            parquet_metadata_cache,
+            httpfs_connection_caching,
+            enable_http_metadata_cache,
+            custom_config,
+            extensions,
+            init_statements,
+            DEFAULT_STATEMENT_CACHE_SIZE,
+        )
+    }
+
+    pub fn open_with_statement_cache_size(
+        database: &str,
+        read_only: bool,
+        max_connections: usize,
+        max_memory_bytes: Option<u64>,
+        threads: Option<usize>,
+        temp_directory: Option<String>,
+        parquet_metadata_cache: bool,
+        httpfs_connection_caching: bool,
+        enable_http_metadata_cache: bool,
+        custom_config: Option<HashMap<String, String>>,
+        extensions: Option<Vec<String>>,
+        init_statements: Option<Vec<String>>,
+        statement_cache_size: usize,
     ) -> Result<Arc<Self>, DuckDBClientError> {
         if database.contains('\0') {
             return Err(DuckDBClientError::InvalidInput(
@@ -439,6 +529,7 @@ impl DuckDBInner {
                 extensions.as_deref(),
                 init_statements.as_deref(),
             )?;
+            conn.set_prepared_statement_cache_capacity(statement_cache_size);
         }
 
         let workers = connections
@@ -458,6 +549,8 @@ impl DuckDBInner {
             closed: AtomicBool::new(false),
             active_cancels: Mutex::new(Vec::new()),
             tx_journal: Mutex::new(TxJournal::default()),
+            statement_cache_size,
+            schema_epoch: AtomicU64::new(0),
             statement_facts: RwLock::new(HashMap::new()),
         }))
     }
@@ -568,7 +661,7 @@ impl DuckDBInner {
     {
         self.ensure_open()?;
         let worker = self.select_worker(is_read_only_query);
-        worker.execute(cancel_flag, f)
+        worker.execute(cancel_flag, &self.schema_epoch, !is_read_only_query, f)
     }
 
     /// Return the cached facts for `sql`, scanning the text only on a cache miss.
@@ -609,16 +702,17 @@ impl DuckDBInner {
         params: BoundParams,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<StatementOutcome, DuckDBClientError> {
-        let facts = self.statement_facts(&sql);
+        let facts = self.checked_statement_facts(&sql)?;
         if !facts.returns_rows {
-            let changed = self.execute_sql(sql, params, cancel_flag)?;
+            let changed = self.execute_with_facts(sql, params, cancel_flag, &facts)?;
             return Ok(StatementOutcome {
                 columns: None,
+                json_col_flags: Vec::new(),
                 rows: Vec::new(),
                 rowcount: changed,
             });
         }
-        let result = self.query_sql(sql, params, cancel_flag)?;
+        let result = self.query_with_facts(sql, params, cancel_flag, &facts)?;
         let rowcount = if facts.mutating {
             i64::try_from(result.rows.len()).unwrap_or(i64::MAX)
         } else {
@@ -626,6 +720,7 @@ impl DuckDBInner {
         };
         Ok(StatementOutcome {
             columns: Some(result.columns),
+            json_col_flags: result.json_col_flags,
             rows: result.rows,
             rowcount,
         })
@@ -641,9 +736,66 @@ impl DuckDBInner {
         let total = self.execute_many_sql(sql, param_sets, cancel_flag)?;
         Ok(StatementOutcome {
             columns: None,
+            json_col_flags: Vec::new(),
             rows: Vec::new(),
             rowcount: total,
         })
+    }
+
+    fn checked_statement_facts(&self, sql: &str) -> Result<StatementFacts, DuckDBClientError> {
+        self.ensure_open()?;
+        if sql.contains('\0') {
+            return Err(DuckDBClientError::InvalidInput(
+                "SQL statement must not contain NUL bytes".to_string(),
+            ));
+        }
+        let facts = self.statement_facts(sql);
+        if self.read_only && facts.mutating {
+            return Err(DuckDBClientError::Programming(
+                "Cannot execute mutating SQL statement in read-only mode".to_string(),
+            ));
+        }
+        Ok(facts)
+    }
+
+    fn with_statement<T>(
+        &self,
+        sql: String,
+        params: BoundParams,
+        cancel_flag: &Arc<AtomicBool>,
+        facts: &StatementFacts,
+        run: impl FnOnce(&mut Connection, &str, &BoundParams, bool) -> Result<T, DuckDBClientError>,
+    ) -> Result<T, DuckDBClientError> {
+        let result = self.select_worker(facts.read_only).execute(
+            cancel_flag,
+            &self.schema_epoch,
+            facts.invalidates_schema,
+            |conn| {
+                run(
+                    conn,
+                    params.effective_sql(&sql, &facts.named_sql),
+                    &params,
+                    self.statement_cache_size > 0 && facts.cacheable,
+                )
+            },
+        )?;
+        if facts.mutating || !facts.read_only {
+            self.record_tx_op(TxLogOp::Execute { sql, params });
+        }
+        Ok(result)
+    }
+
+    fn execute_with_facts(
+        &self,
+        sql: String,
+        params: BoundParams,
+        cancel_flag: &Arc<AtomicBool>,
+        facts: &StatementFacts,
+    ) -> Result<i64, DuckDBClientError> {
+        if facts.maybe_tx_control && self.run_tx_control(&sql, cancel_flag)? {
+            return Ok(0);
+        }
+        self.with_statement(sql, params, cancel_flag, facts, execute_statement_on_conn)
     }
 
     pub fn execute_sql(
@@ -652,41 +804,8 @@ impl DuckDBInner {
         params: BoundParams,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<i64, DuckDBClientError> {
-        self.ensure_open()?;
-        if sql.contains('\0') {
-            return Err(DuckDBClientError::InvalidInput(
-                "SQL statement must not contain NUL bytes".to_string(),
-            ));
-        }
-        let facts = self.statement_facts(&sql);
-        if self.read_only && facts.mutating {
-            return Err(DuckDBClientError::Programming(
-                "Cannot execute mutating SQL statement in read-only mode".to_string(),
-            ));
-        }
-        if facts.maybe_tx_control && self.run_tx_control(&sql, cancel_flag)? {
-            return Ok(0);
-        }
-
-        let is_read = facts.read_only;
-        let is_mut = facts.mutating;
-        let named_sql = facts.named_sql;
-        let needs_tx_log = (is_mut || !is_read) && self.in_transaction.load(Ordering::Acquire);
-        let log_payload = if needs_tx_log {
-            Some((sql.clone(), params.clone()))
-        } else {
-            None
-        };
-        let changed = self.run_on_pool(is_read, cancel_flag, move |conn| {
-            execute_statement_on_conn(conn, &sql, &named_sql, &params)
-        })?;
-        if let Some((log_sql, log_params)) = log_payload {
-            self.record_tx_op(TxLogOp::Execute {
-                sql: log_sql,
-                params: log_params,
-            });
-        }
-        Ok(changed)
+        let facts = self.checked_statement_facts(&sql)?;
+        self.execute_with_facts(sql, params, cancel_flag, &facts)
     }
 
     /// Handle `sql` as a transaction-control statement, returning whether it was one.
@@ -746,42 +865,54 @@ impl DuckDBInner {
         param_sets: Vec<BoundParams>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<i64, DuckDBClientError> {
-        self.ensure_open()?;
-        if sql.contains('\0') {
-            return Err(DuckDBClientError::InvalidInput(
-                "SQL statement must not contain NUL bytes".to_string(),
-            ));
-        }
-        let facts = self.statement_facts(&sql);
-        if self.read_only && facts.mutating {
-            return Err(DuckDBClientError::Programming(
-                "Cannot execute mutating SQL statement in read-only mode".to_string(),
-            ));
-        }
+        let facts = self.checked_statement_facts(&sql)?;
         if param_sets.is_empty() {
             return Ok(0);
         }
         let named_sql = facts.named_sql;
-        let log_sql = sql.clone();
-        let log_sets = param_sets.clone();
-        let flag_for_worker = Arc::clone(cancel_flag);
-        let total = self.run_on_pool(false, cancel_flag, move |conn| {
-            let mut total: i64 = 0;
-            for params in &param_sets {
-                if flag_for_worker.load(Ordering::Acquire) {
-                    return Err(DuckDBClientError::QueryTimeout(
-                        "DuckDB execute_many interrupted".to_string(),
-                    ));
+        let use_cache = self.statement_cache_size > 0 && facts.cacheable;
+        let total = self.select_worker(false).execute(
+            cancel_flag,
+            &self.schema_epoch,
+            facts.invalidates_schema,
+            |conn| {
+                let mut total: i64 = 0;
+                for params in &param_sets {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Err(DuckDBClientError::QueryTimeout(
+                            "DuckDB execute_many interrupted".to_string(),
+                        ));
+                    }
+                    total += execute_statement_on_conn(
+                        conn,
+                        params.effective_sql(&sql, &named_sql),
+                        params,
+                        use_cache,
+                    )?;
                 }
-                total += execute_statement_on_conn(conn, &sql, &named_sql, params)?;
-            }
-            Ok(total)
-        })?;
-        self.record_tx_op(TxLogOp::ExecuteMany {
-            sql: log_sql,
-            param_sets: log_sets,
-        });
+                Ok(total)
+            },
+        )?;
+        self.record_tx_op(TxLogOp::ExecuteMany { sql, param_sets });
         Ok(total)
+    }
+
+    fn query_with_facts(
+        &self,
+        sql: String,
+        params: BoundParams,
+        cancel_flag: &Arc<AtomicBool>,
+        facts: &StatementFacts,
+    ) -> Result<QueryResultSet, DuckDBClientError> {
+        self.with_statement(
+            sql,
+            params,
+            cancel_flag,
+            facts,
+            |conn, sql, params, use_cache| {
+                query_rows_on_conn(conn, sql, params, cancel_flag, use_cache)
+            },
+        )
     }
 
     pub fn query_sql(
@@ -790,38 +921,8 @@ impl DuckDBInner {
         params: BoundParams,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<QueryResultSet, DuckDBClientError> {
-        self.ensure_open()?;
-        if sql.contains('\0') {
-            return Err(DuckDBClientError::InvalidInput(
-                "SQL statement must not contain NUL bytes".to_string(),
-            ));
-        }
-        let facts = self.statement_facts(&sql);
-        if self.read_only && facts.mutating {
-            return Err(DuckDBClientError::Programming(
-                "Cannot execute mutating SQL statement in read-only mode".to_string(),
-            ));
-        }
-        let is_read = facts.read_only;
-        let is_mut = facts.mutating;
-        let named_sql = facts.named_sql;
-        let needs_tx_log = is_mut && self.in_transaction.load(Ordering::Acquire);
-        let log_payload = if needs_tx_log {
-            Some((sql.clone(), params.clone()))
-        } else {
-            None
-        };
-        let flag_for_worker = Arc::clone(cancel_flag);
-        let res = self.run_on_pool(is_read, cancel_flag, move |conn| {
-            query_rows_on_conn(conn, &sql, &named_sql, &params, &flag_for_worker)
-        })?;
-        if let Some((log_sql, log_params)) = log_payload {
-            self.record_tx_op(TxLogOp::Execute {
-                sql: log_sql,
-                params: log_params,
-            });
-        }
-        Ok(res)
+        let facts = self.checked_statement_facts(&sql)?;
+        self.query_with_facts(sql, params, cancel_flag, &facts)
     }
 
     pub fn query_arrow_payload(
@@ -832,39 +933,24 @@ impl DuckDBInner {
         threshold_rows: usize,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<ArrowResultPayload, DuckDBClientError> {
-        self.ensure_open()?;
-        if sql.contains('\0') {
-            return Err(DuckDBClientError::InvalidInput(
-                "SQL statement must not contain NUL bytes".to_string(),
-            ));
-        }
-        let is_mut = is_mutating_sql(&sql);
-        if self.read_only && is_mut {
-            return Err(DuckDBClientError::Programming(
-                "Cannot execute mutating SQL statement in read-only mode".to_string(),
-            ));
-        }
-        let is_read = is_read_only_sql(&sql);
-        let log_sql = sql.clone();
-        let log_params = params.clone();
-        let flag_for_worker = Arc::clone(cancel_flag);
-        let payload = self.run_on_pool(is_read, cancel_flag, move |conn| {
-            query_arrow_payload_on_conn(
-                conn,
-                &sql,
-                &params,
-                batch_size,
-                threshold_rows,
-                &flag_for_worker,
-            )
-        })?;
-        if is_mut {
-            self.record_tx_op(TxLogOp::Execute {
-                sql: log_sql,
-                params: log_params,
-            });
-        }
-        Ok(payload)
+        let facts = self.checked_statement_facts(&sql)?;
+        self.with_statement(
+            sql,
+            params,
+            cancel_flag,
+            &facts,
+            |conn, sql, params, use_cache| {
+                query_arrow_payload_on_conn(
+                    conn,
+                    sql,
+                    params,
+                    batch_size,
+                    threshold_rows,
+                    cancel_flag,
+                    use_cache,
+                )
+            },
+        )
     }
 
     pub fn query_arrow_shm(
@@ -899,32 +985,23 @@ impl DuckDBInner {
         batch_size: usize,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<Vec<ShmArrowPayload>, DuckDBClientError> {
-        self.ensure_open()?;
-        if sql.contains('\0') {
-            return Err(DuckDBClientError::InvalidInput(
-                "SQL statement must not contain NUL bytes".to_string(),
-            ));
-        }
-        let is_mut = is_mutating_sql(&sql);
-        if self.read_only && is_mut {
-            return Err(DuckDBClientError::Programming(
-                "Cannot execute mutating SQL statement in read-only mode".to_string(),
-            ));
-        }
-        let is_read = is_read_only_sql(&sql);
-        let log_sql = sql.clone();
-        let log_params = params.clone();
-        let flag_for_worker = Arc::clone(cancel_flag);
-        let payloads = self.run_on_pool(is_read, cancel_flag, move |conn| {
-            stream_arrow_shm_batches_on_conn(conn, &sql, &params, batch_size, &flag_for_worker)
-        })?;
-        if is_mut {
-            self.record_tx_op(TxLogOp::Execute {
-                sql: log_sql,
-                params: log_params,
-            });
-        }
-        Ok(payloads)
+        let facts = self.checked_statement_facts(&sql)?;
+        self.with_statement(
+            sql,
+            params,
+            cancel_flag,
+            &facts,
+            |conn, sql, params, use_cache| {
+                stream_arrow_shm_batches_on_conn(
+                    conn,
+                    sql,
+                    params,
+                    batch_size,
+                    cancel_flag,
+                    use_cache,
+                )
+            },
+        )
     }
 
     pub fn load_arrow_bulk(
@@ -949,18 +1026,18 @@ impl DuckDBInner {
         let record_tx = self.in_transaction.load(Ordering::Acquire);
         let log_table = if record_tx { Some(table.clone()) } else { None };
         let log_cols = if record_tx { columns.clone() } else { None };
-        let flag_for_worker = Arc::clone(cancel_flag);
-        let (loaded, tx_source) = self.run_on_pool(false, cancel_flag, move |conn| {
-            load_arrow_on_conn(
-                conn,
-                &table,
-                source,
-                columns.as_deref(),
-                create_if_missing,
-                record_tx,
-                &flag_for_worker,
-            )
-        })?;
+        let (loaded, tx_source) =
+            self.workers[0].execute(cancel_flag, &self.schema_epoch, true, |conn| {
+                load_arrow_on_conn(
+                    conn,
+                    &table,
+                    source,
+                    columns.as_deref(),
+                    create_if_missing,
+                    record_tx,
+                    cancel_flag,
+                )
+            })?;
         if let (Some(table_for_log), Some(source_for_log)) = (log_table, tx_source) {
             self.record_tx_op(TxLogOp::LoadArrow {
                 table: table_for_log,
@@ -979,7 +1056,7 @@ impl DuckDBInner {
                 "Cannot start a transaction within an active transaction".to_string(),
             ));
         }
-        self.workers[0].execute(cancel_flag, |conn| {
+        self.workers[0].execute(cancel_flag, &self.schema_epoch, false, |conn| {
             conn.execute_batch("BEGIN TRANSACTION")
                 .map_err(DuckDBClientError::from_duckdb)
         })?;
@@ -990,7 +1067,7 @@ impl DuckDBInner {
 
     pub fn commit_tx(&self, cancel_flag: &Arc<AtomicBool>) -> Result<(), DuckDBClientError> {
         self.ensure_open()?;
-        let res = self.workers[0].execute(cancel_flag, |conn| {
+        let res = self.workers[0].execute(cancel_flag, &self.schema_epoch, true, |conn| {
             conn.execute_batch("COMMIT")
                 .map_err(DuckDBClientError::from_duckdb)
         });
@@ -1010,7 +1087,7 @@ impl DuckDBInner {
 
     pub fn rollback_tx(&self, cancel_flag: &Arc<AtomicBool>) -> Result<(), DuckDBClientError> {
         self.ensure_open()?;
-        let res = self.workers[0].execute(cancel_flag, |conn| {
+        let res = self.workers[0].execute(cancel_flag, &self.schema_epoch, true, |conn| {
             conn.execute_batch("ROLLBACK")
                 .map_err(DuckDBClientError::from_duckdb)
         });
@@ -1116,19 +1193,28 @@ impl DuckDBInner {
                 (op, named_sql)
             })
             .collect();
-        let flag_for_worker = Arc::clone(cancel_flag);
-        self.workers[0].execute(cancel_flag, move |conn| {
+        self.workers[0].execute(cancel_flag, &self.schema_epoch, true, move |conn| {
             conn.execute_batch("ROLLBACK; BEGIN TRANSACTION")
                 .map_err(DuckDBClientError::from_duckdb)?;
             for (op, named_sql) in replay_ops {
                 let named_sql = named_sql.as_deref().unwrap_or_default();
                 match op {
                     TxLogOp::Execute { sql, params } => {
-                        execute_statement_on_conn(conn, &sql, named_sql, &params)?;
+                        execute_statement_on_conn(
+                            conn,
+                            params.effective_sql(&sql, named_sql),
+                            &params,
+                            false,
+                        )?;
                     }
                     TxLogOp::ExecuteMany { sql, param_sets } => {
                         for params in &param_sets {
-                            execute_statement_on_conn(conn, &sql, named_sql, params)?;
+                            execute_statement_on_conn(
+                                conn,
+                                params.effective_sql(&sql, named_sql),
+                                params,
+                                false,
+                            )?;
                         }
                     }
                     TxLogOp::LoadArrow {
@@ -1160,7 +1246,7 @@ impl DuckDBInner {
                             columns.as_deref(),
                             create_if_missing,
                             false,
-                            &flag_for_worker,
+                            cancel_flag,
                         )?;
                     }
                 }
@@ -1183,16 +1269,8 @@ fn apply_session_bootstrap(
     init_statements: Option<&[String]>,
 ) -> Result<(), DuckDBClientError> {
     for stmt in bootstrap_stmts {
-        let lower = stmt.trim().to_ascii_lowercase();
-        if lower.contains("memory_limit")
-            || lower.contains("threads")
-            || lower.contains("temp_directory")
-        {
-            conn.execute_batch(stmt)
-                .map_err(DuckDBClientError::from_duckdb)?;
-        } else {
-            let _ = conn.execute_batch(stmt);
-        }
+        conn.execute_batch(stmt)
+            .map_err(DuckDBClientError::from_duckdb)?;
     }
     if let Some(exts) = extensions {
         for ext in exts {
@@ -1228,34 +1306,6 @@ fn apply_session_bootstrap(
     Ok(())
 }
 
-pub(crate) struct CancelOnDropGuard {
-    inner: Arc<DuckDBInner>,
-    cancel_flag: Arc<AtomicBool>,
-    completed: bool,
-}
-
-impl CancelOnDropGuard {
-    pub(crate) fn new(inner: Arc<DuckDBInner>, cancel_flag: Arc<AtomicBool>) -> Self {
-        Self {
-            inner,
-            cancel_flag,
-            completed: false,
-        }
-    }
-
-    pub(crate) fn mark_completed(&mut self) {
-        self.completed = true;
-    }
-}
-
-impl Drop for CancelOnDropGuard {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.inner.interrupt_matching(&self.cancel_flag);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,14 +1321,192 @@ mod tests {
             Some(256 * 1024 * 1024),
             Some(2),
             None,
-            true,
-            true,
-            true,
+            false,
+            false,
+            false,
             None,
             None,
             None,
         )
         .expect("in-memory pool should open")
+    }
+
+    #[test]
+    fn test_cacheable_single_statement_classification() {
+        for (sql, expected) in [
+            ("SELECT 1", Some("SELECT 1")),
+            ("  SELECT ?  ", Some("SELECT ?")),
+            ("SELECT 'a;b'", Some("SELECT 'a;b'")),
+            ("SELECT 1; SELECT 2", None),
+            ("", None),
+            ("   ", None),
+            ("-- note\nALTER TABLE t ADD COLUMN c INT", None),
+            ("/* x */ DROP TABLE t", None),
+            ("SET schema = 'alt'", None),
+            ("create table t(a int)", None),
+        ] {
+            assert_eq!(cacheable_single_statement(sql), expected, "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn test_named_parameters_preserve_quoted_utf8_and_comments() {
+        let sql = r#"SELECT 'café :v', "α:β", $tag$:v;$tag$, :v::INT /* 外 /* :v */ :v */ -- Å"#;
+        assert_eq!(
+            normalize_named_sql(sql),
+            r#"SELECT 'café :v', "α:β", $tag$:v;$tag$, $v::INT /* 外 /* :v */ :v */ -- Å"#
+        );
+        assert_eq!(cacheable_single_statement(sql), Some(sql));
+    }
+
+    #[test]
+    fn escape_literals_only_consume_backslashes_after_an_e_prefix() {
+        for literal in [
+            r"E'it\'s ; :inside'",
+            r"e'it\'s \\'",
+            r"'plain\'",
+            r"name'plain\'",
+        ] {
+            let sql = format!("SELECT {literal}, :v");
+            assert_eq!(normalize_named_sql(&sql), format!("SELECT {literal}, $v"));
+            assert_eq!(cacheable_single_statement(&sql), Some(sql.as_str()));
+            assert_eq!(
+                cacheable_single_statement(&format!("{sql}; DROP TABLE t")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn test_statement_facts_report_cacheable_and_schema_flags() {
+        let pool = make_pool(1);
+        assert!(pool.statement_facts("SELECT 1").cacheable);
+        for sql in ["DROP TABLE t", "SELECT 1; DROP TABLE t"] {
+            let facts = pool.statement_facts(sql);
+            assert!(facts.invalidates_schema);
+            assert!(!facts.cacheable);
+        }
+    }
+
+    #[test]
+    fn test_cached_statements_survive_schema_changes_across_workers() {
+        let pool = make_pool(2);
+        let flag = Arc::new(AtomicBool::new(false));
+        let execute = |sql: &str| {
+            pool.execute_sql(sql.into(), BoundParams::Empty, &flag)
+                .unwrap()
+        };
+        let read = || {
+            // Hold the writer while routing the read through the other connection.
+            pool.workers[0]
+                .execute(&flag, &pool.schema_epoch, false, |_| {
+                    pool.query_sql("SELECT * FROM t".into(), BoundParams::Empty, &flag)
+                })
+                .unwrap()
+        };
+        execute("CREATE TABLE t(a INT)");
+        execute("INSERT INTO t VALUES (1)");
+        for _ in 0..3 {
+            assert_eq!(read().rows[0], [DuckValue::Int(1)]);
+        }
+        execute("ALTER TABLE t ADD COLUMN extra INTEGER");
+        assert_eq!(read().columns, ["a", "extra"]);
+        execute("DROP TABLE t");
+        execute("CREATE TABLE t(a VARCHAR)");
+        execute("INSERT INTO t VALUES ('new')");
+        assert_eq!(read().rows[0], [DuckValue::Text("new".into())]);
+        assert_eq!(
+            pool.workers[1].observed_epoch.load(Ordering::Relaxed),
+            pool.schema_epoch.load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn test_cached_statement_rollback_and_savepoint_invalidation() {
+        let pool = make_pool(2);
+        let flag = Arc::new(AtomicBool::new(false));
+        let read = || pool.query_sql("SELECT count(*) FROM r".into(), BoundParams::Empty, &flag);
+        for savepoint in [false, true] {
+            pool.begin_tx(&flag).unwrap();
+            if savepoint {
+                pool.savepoint_tx("sp").unwrap();
+            }
+            pool.execute_sql("CREATE TABLE r(a INT)".into(), BoundParams::Empty, &flag)
+                .unwrap();
+            assert_eq!(read().unwrap().rows[0], [DuckValue::BigInt(0)]);
+            if savepoint {
+                pool.rollback_to_savepoint_tx("sp", &flag).unwrap();
+            } else {
+                pool.rollback_tx(&flag).unwrap();
+            }
+            assert!(matches!(read(), Err(DuckDBClientError::Programming(_))));
+        }
+        pool.rollback_tx(&flag).unwrap();
+    }
+
+    #[test]
+    fn test_failed_cached_statement_is_discarded() {
+        let pool = make_pool(1);
+        let flag = Arc::new(AtomicBool::new(false));
+        let cast = |s: &str| {
+            pool.query_sql(
+                "SELECT CAST(? AS INTEGER)".into(),
+                BoundParams::Positional(vec![DuckValue::Text(s.into())]),
+                &flag,
+            )
+        };
+        assert!(matches!(cast("x"), Err(DuckDBClientError::Data(_))));
+        assert_eq!(cast("7").unwrap().rows[0], [DuckValue::Int(7)]);
+    }
+
+    #[test]
+    fn test_statement_cache_disabled_with_zero_capacity() {
+        let pool = DuckDBInner::open_with_statement_cache_size(
+            ":memory:",
+            false,
+            1,
+            None,
+            Some(2),
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(pool.statement_cache_size, 0);
+        let flag = Arc::new(AtomicBool::new(false));
+        pool.execute_sql(
+            "CREATE TABLE t AS SELECT 1 AS a".into(),
+            BoundParams::Empty,
+            &flag,
+        )
+        .unwrap();
+        let read = || {
+            pool.query_sql(
+                "SELECT * FROM t WHERE a = ?".into(),
+                BoundParams::Positional(vec![DuckValue::Int(1)]),
+                &flag,
+            )
+            .unwrap()
+        };
+        assert_eq!(read().columns, ["a"]);
+        assert_eq!(read().rows[0], [DuckValue::Int(1)]);
+        pool.execute_sql(
+            "ALTER TABLE t RENAME COLUMN a TO b".into(),
+            BoundParams::Empty,
+            &flag,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.query_sql("SELECT * FROM t".into(), BoundParams::Empty, &flag)
+                .unwrap()
+                .columns,
+            ["b"]
+        );
     }
 
     #[test]
@@ -1667,7 +1895,7 @@ mod tests {
         let path_str = path.to_str().expect("tempdir path should be UTF-8");
         let open = |read_only: bool| {
             DuckDBInner::open(
-                path_str, read_only, 1, None, None, None, true, true, true, None, None, None,
+                path_str, read_only, 1, None, None, None, false, false, false, None, None, None,
             )
             .expect("file-backed pool should open")
         };
@@ -1735,7 +1963,7 @@ mod tests {
         let path = dir.path().join("ro_secret.duckdb");
         let path_str = path.to_str().expect("tempdir path should be UTF-8");
         let writer = DuckDBInner::open(
-            path_str, false, 1, None, None, None, true, true, true, None, None, None,
+            path_str, false, 1, None, None, None, false, false, false, None, None, None,
         )
         .expect("writer pool should open");
         run(
@@ -1747,7 +1975,7 @@ mod tests {
         drop(writer);
 
         let reader = DuckDBInner::open(
-            path_str, true, 1, None, None, None, true, true, true, None, None, None,
+            path_str, true, 1, None, None, None, false, false, false, None, None, None,
         )
         .expect("read-only pool should open");
         let flag = reader.register_cancel_flag();

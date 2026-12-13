@@ -1,7 +1,5 @@
 """First-party authenticated session records, binding cookies, session stores, and SessionAuthMechanism."""
 
-from __future__ import annotations
-
 import base64
 import hashlib
 import hmac
@@ -31,7 +29,6 @@ from vertebra.framework.security._principal import (
 )
 from vertebra.framework.security._surface import _find_cookie
 from vertebra.framework.security.events import SecurityEvent, SecurityEventSink, emit_security_event
-from vertebra.framework.stores import KeyValueStoreProtocol
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -41,6 +38,7 @@ if TYPE_CHECKING:
     from vertebra._vertebra import Request, Response
     from vertebra.extensions.sqlspec.store import SQLSpecStore
     from vertebra.framework.security.revocation import SecurityEpochStore
+    from vertebra.framework.stores import KeyValueStoreProtocol
 
 __all__ = (
     "AuthSession",
@@ -281,7 +279,7 @@ class SessionAuthentication(msgspec.Struct, frozen=True, kw_only=True):
         }
 
     @classmethod
-    def from_payload(cls, payload: Any) -> SessionAuthentication | None:
+    def from_payload(cls, payload: Any) -> "SessionAuthentication | None":
         """Parse a ``SessionAuthentication`` from stored session mapping data, returning None if malformed."""
         if not isinstance(payload, Mapping) or payload.get("version") != 1:
             return None
@@ -549,7 +547,7 @@ class KVSessionStore:
 
     def __init__(
         self,
-        store: KeyValueStoreProtocol,
+        store: "KeyValueStoreProtocol",
         *,
         key_prefix: str = "vertebra:auth_session",
         clock: Callable[[], datetime] | None = None,
@@ -563,7 +561,7 @@ class KVSessionStore:
         self._clock: Callable[[], datetime] = clock or _utc_now
 
     @property
-    def store(self) -> KeyValueStoreProtocol:
+    def store(self) -> "KeyValueStoreProtocol":
         """Underlying key-value store backing session persistence."""
         return self._store
 
@@ -750,7 +748,7 @@ class SQLSpecSessionStore(KVSessionStore):
     """``SessionStore`` backed by a SQLSpec database table via lazy ``SQLSpecStore`` resolution."""
 
     __slots__ = ()
-    _store: SQLSpecStore
+    _store: "SQLSpecStore"
 
     def __init__(
         self,
@@ -800,9 +798,8 @@ class SessionAuthMechanism:
         store: SessionStore,
         *,
         binding: SessionBindingConfig | None = None,
-        epoch_store: SecurityEpochStore | None = None,
-        principal_resolver: Callable[[AuthSession, Request], Awaitable[Principal[Any] | None] | Principal[Any] | None]
-        | None = None,
+        epoch_store: "SecurityEpochStore | None" = None,
+        principal_resolver: "Callable[[AuthSession, Request], Awaitable[Principal[Any] | None] | Principal[Any] | None] | None" = None,
         name: str = "session",
         session_cookie: str = "__Host-session",
         max_age: int = 14 * 24 * 3600,
@@ -904,7 +901,7 @@ class SessionAuthMechanism:
 
     async def authenticate(
         self,
-        request: Request,
+        request: "Request",
     ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials | VerificationUnavailable:
         """Verify session state, optional binding cookie, backing store record, and security epoch."""
         session = _get_request_session(request)
@@ -1014,7 +1011,7 @@ class SessionAuthMechanism:
 
     async def establish(
         self,
-        request: Request,
+        request: "Request",
         *,
         account_id: str,
         security_epoch: int | None = None,
@@ -1022,7 +1019,7 @@ class SessionAuthMechanism:
         traits: Iterable[str] = (),
         amr: tuple[str, ...] = ("pwd",),
         display_metadata: Mapping[str, str] | None = None,
-        response: Response | None = None,
+        response: "Response | None" = None,
     ) -> tuple[AuthSession, str | None]:
         """Establish or rebind an authenticated session, rotating the transport session ID to prevent fixation."""
         session = _require_request_session(request)
@@ -1085,7 +1082,7 @@ class SessionAuthMechanism:
 
     async def rebind(
         self,
-        request: Request,
+        request: "Request",
         *,
         account_id: str | None = None,
         security_epoch: int | None = None,
@@ -1093,7 +1090,7 @@ class SessionAuthMechanism:
         traits: Iterable[str] | None = None,
         amr: tuple[str, ...] | None = None,
         display_metadata: Mapping[str, str] | None = None,
-        response: Response | None = None,
+        response: "Response | None" = None,
     ) -> tuple[AuthSession, str | None]:
         """Rotate session ID and binding cookie atomically after privilege change or credential update."""
         session = _require_request_session(request)
@@ -1117,9 +1114,9 @@ class SessionAuthMechanism:
 
     async def logout(
         self,
-        request: Request,
+        request: "Request",
         *,
-        response: Response | None = None,
+        response: "Response | None" = None,
     ) -> bool:
         """Revoke the active session in the store, clear session state, and expire any binding cookie."""
         session = _get_request_session(request)
@@ -1310,12 +1307,12 @@ def _decode_auth_session(raw: bytes) -> AuthSession | None:
         return None
 
 
-def _get_request_session(request: Request) -> MutableMapping[str, Any] | None:
+def _get_request_session(request: "Request") -> MutableMapping[str, Any] | None:
     candidate = request.state.get("session")
     return candidate if isinstance(candidate, MutableMapping) else None
 
 
-def _require_request_session(request: Request) -> MutableMapping[str, Any]:
+def _require_request_session(request: "Request") -> MutableMapping[str, Any]:
     session = _get_request_session(request)
     if session is None:
         msg = "Active server-side session missing from request.state['session']; install SessionPlugin"
@@ -1328,7 +1325,7 @@ def _clear_auth_key(session: MutableMapping[str, Any] | None) -> None:
         del session[SESSION_AUTH_KEY]
 
 
-def _emit_set_cookie(request: Request, response: Response | None, header_value: str) -> None:
+def _emit_set_cookie(request: "Request", response: "Response | None", header_value: str) -> None:
     if response is not None:
         response.append_header("set-cookie", header_value)
         return

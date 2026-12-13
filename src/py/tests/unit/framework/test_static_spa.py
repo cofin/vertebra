@@ -1,7 +1,5 @@
 """Unit tests for native StaticFilesPlugin, SPAPlugin, Rust offload specs, and Python fallback serving."""
 
-from __future__ import annotations
-
 import inspect
 import json
 import os

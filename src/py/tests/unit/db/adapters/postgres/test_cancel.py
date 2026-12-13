@@ -1,7 +1,5 @@
 """Unit and loopback wire tests for SyncPostgresClient and AsyncPostgresClient cancellation (`ch16:t03`)."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import socket
@@ -524,5 +522,32 @@ def test_ambient_begin_cancel_on_query_and_pipeline_blocks_until_rollback() -> N
             sync_client.query("SELECT pg_backend_pid() AS pid")
         sync_client.rollback()
         assert sync_client.closed
+    finally:
+        srv.stop()
+
+
+def test_ambient_begin_cancel_allows_immediate_rollback_without_query_polling() -> None:
+    """Verify direct rollback() immediately after an ambient query timeout waits for drain and retires cleanly."""
+    srv = _CancelAwareServer()
+
+    async def _run() -> None:
+        client = AsyncPostgresClient(
+            user="postgres",
+            database="appdb",
+            host="127.0.0.1",
+            port=srv.port,
+            sslmode="disable",
+            channel_binding="disable",
+        )
+        await client.connect()
+        await client.begin()
+        srv.slow_started.clear()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(client.query("SELECT pg_sleep(10)"), timeout=0.05)
+        await client.rollback()
+        assert client.closed
+
+    try:
+        asyncio.run(_run())
     finally:
         srv.stop()

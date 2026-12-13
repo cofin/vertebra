@@ -1,7 +1,5 @@
 """Oracle 26ai TxEventQ and DBMS_AQ notification transport with ChangeFeed and reconnect backoff."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import time
@@ -229,7 +227,7 @@ class _OracleNotificationSourceBase[
             self._config.reconnect_initial_delay * (2.0 ** (attempt - 1)),
         )
 
-    def _frame_to_event(self, logical_channel: str, raw_frame: OracleNotification) -> NotificationEvent:
+    def _frame_to_event(self, logical_channel: str, raw_frame: "OracleNotification") -> NotificationEvent:
         raw_payload = bytes(raw_frame.payload)
         raw_msg_id = bytes(raw_frame.msg_id)
         msg_id_str = raw_msg_id.decode("ascii", errors="replace")
@@ -419,7 +417,7 @@ class AsyncOracleNotificationSource(
         )
         return bytes(res)
 
-    async def _get_or_open_listener(self, queue_name: str, consumer_name: str | None) -> AsyncOracleListener:
+    async def _get_or_open_listener(self, queue_name: str, consumer_name: str | None) -> "AsyncOracleListener":
         existing = self._active_listeners.get(queue_name)
         if existing is not None and not existing.is_closed:
             return existing
@@ -580,7 +578,7 @@ class SyncOracleNotificationSource(
         )
         return bytes(res)
 
-    def _get_or_open_listener(self, queue_name: str, consumer_name: str | None) -> SyncOracleListener:
+    def _get_or_open_listener(self, queue_name: str, consumer_name: str | None) -> "SyncOracleListener":
         existing = self._active_listeners.get(queue_name)
         if existing is not None and not existing.is_closed:
             return existing

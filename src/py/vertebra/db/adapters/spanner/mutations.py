@@ -1,7 +1,5 @@
 """Consistency bounds, table mutations, and mutation groups for Cloud Spanner."""
 
-from __future__ import annotations
-
 import base64
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
@@ -154,7 +152,7 @@ class Mutation(FrozenBaseStruct, frozen=True, gc=True):
         )
 
     @classmethod
-    def coerce(cls, item: Mutation | Mapping[str, Any]) -> Mutation:
+    def coerce(cls, item: "Mutation | Mapping[str, Any]") -> "Mutation":
         """Coerce a `Mutation` or dictionary representation into a typed `Mutation` struct."""
         if isinstance(item, Mutation):
             return item
@@ -181,10 +179,10 @@ class Mutation(FrozenBaseStruct, frozen=True, gc=True):
 
     @staticmethod
     def chunk_by_cell_limit(
-        mutations: Sequence[Mutation],
+        mutations: "Sequence[Mutation]",
         *,
         max_cells: int = _MAX_MUTATION_CELLS_PER_BATCH,
-    ) -> list[list[Mutation]]:
+    ) -> "list[list[Mutation]]":
         """Partition `mutations` into batches that respect Spanner's per-commit cell limit."""
         batches: list[list[Mutation]] = []
         current: list[Mutation] = []
@@ -264,8 +262,8 @@ class MutationGroup(FrozenBaseStruct, frozen=True, gc=True):
     @classmethod
     def coerce(
         cls,
-        group: MutationGroup | Sequence[Mutation | Mapping[str, Any]],
-    ) -> MutationGroup:
+        group: "MutationGroup | Sequence[Mutation | Mapping[str, Any]]",
+    ) -> "MutationGroup":
         """Coerce a `MutationGroup` or sequence of mutations into a `MutationGroup` struct."""
         if isinstance(group, MutationGroup):
             return group

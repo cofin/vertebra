@@ -1,7 +1,5 @@
 """OpenAPI 3.1.0 schema extraction and configurable Scalar/Swagger/AsyncAPI docs for Django."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from vertebra._vertebra import Response

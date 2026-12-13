@@ -1,12 +1,10 @@
 """Oracle synchronous and asynchronous SQLSpec drivers over Vertebra native Oracle."""
 
-from __future__ import annotations
-
 import functools
 import inspect
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from sqlspec import SQLResult
 from sqlspec.core import SQL, ParameterStyle, StatementConfig
@@ -14,9 +12,11 @@ from sqlspec.driver import validate_savepoint_name
 from sqlspec.exceptions import DialectNotSupportedError
 from sqlspec.storage import StorageBridgeJob
 
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.oracle.core import OracleCore
 from vertebra.db.rls import TenantPredicate
 from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
+from vertebra.extensions.sqlspec._driver.projection import JsonMode, WireFormat, raw_result, validate_projection
 from vertebra.extensions.sqlspec.adapters.oracle._typing import (
     OracleAsyncSessionlessTransactionContext,
     OracleSyncSessionlessTransactionContext,
@@ -32,9 +32,14 @@ from vertebra.extensions.sqlspec.adapters.oracle.data_dictionary import (
     OracleAsyncDataDictionary,
     OracleSyncDataDictionary,
 )
+from vertebra.utils.module_loader import import_optional_attr
 
 if TYPE_CHECKING:
+    from sqlspec.builder import QueryBuilder
+    from sqlspec.core import StatementFilter
+    from sqlspec.core.statement import Statement
     from sqlspec.driver import ExecutionResult
+    from sqlspec.typing import StatementParameters
 
 __all__ = ("OracleAsyncDriver", "OracleSyncDriver")
 
@@ -224,6 +229,44 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
             raise
         self._sessionless_transaction_id = None
 
+    @overload
+    def execute(
+        self,
+        statement: "Statement | QueryBuilder",
+        /,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: StatementConfig | None = None,
+        suspend_on_success: bool = False,
+        return_format: None = None,
+        json_decode_mode: JsonMode = "decode",
+        **kwargs: Any,
+    ) -> SQLResult: ...
+    @overload
+    def execute(
+        self,
+        statement: "Statement | QueryBuilder",
+        /,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: StatementConfig | None = None,
+        suspend_on_success: bool = False,
+        return_format: Literal["json_bytes"],
+        response_status: int = 200,
+        json_decode_mode: JsonMode = "decode",
+        **kwargs: Any,
+    ) -> RawJsonResponse: ...
+    @overload
+    def execute(
+        self,
+        statement: "Statement | QueryBuilder",
+        /,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: StatementConfig | None = None,
+        suspend_on_success: bool = False,
+        return_format: Literal["msgpack_bytes"],
+        response_status: int = 200,
+        json_decode_mode: JsonMode = "decode",
+        **kwargs: Any,
+    ) -> RawMsgPackResponse: ...
     def execute(
         self,
         statement: Any,
@@ -231,12 +274,25 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         *parameters: Any,
         statement_config: StatementConfig | None = None,
         suspend_on_success: bool = False,
+        return_format: WireFormat | None = None,
+        json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
-    ) -> SQLResult:
-        """Execute a statement with optional Oracle 26ai `suspend_on_success` sessionless detachment."""
+    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
+        """Execute a statement and optionally suspend a sessionless transaction on success."""
         validate_sessionless_execution_options(suspend_on_success=suspend_on_success)
         if not suspend_on_success:
-            return super().execute(statement, *parameters, statement_config=statement_config, **kwargs)
+            return super().execute(
+                statement,
+                *parameters,
+                statement_config=statement_config,
+                return_format=return_format,
+                json_decode_mode=json_decode_mode,
+                **kwargs,
+            )
+        if return_format is not None:
+            msg = "return_format cannot be combined with suspend_on_success=True"
+            raise ValueError(msg)
+        validate_projection(None, json_decode_mode)
         accepts_native = _execute_accepts_suspend_on_success(self.connection)
         suspend_fn = getattr(self.connection, "suspend_sessionless_transaction", None)
         if not accepts_native and not callable(suspend_fn):
@@ -252,7 +308,7 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
             self.suspend_sessionless_transaction()
         else:
             self._sessionless_transaction_id = None
-        return result
+        return raw_result(result) if json_decode_mode == "raw" else result
 
     @contextmanager
     def with_cursor(self, connection: Any) -> Generator[Any]:
@@ -260,7 +316,7 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         with connection.checkout_cursor() as cursor:
             yield cursor
 
-    def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
+    def dispatch_execute(self, cursor: Any, statement: SQL) -> "ExecutionResult":
         """Execute a single compiled Oracle statement on the native cursor or sessionless connection."""
         effective_config = getattr(statement, "statement_config", None) or self.statement_config
         exec_args = getattr(effective_config, "execution_args", None) or {}
@@ -283,8 +339,7 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
             cursor.execute(sql, params or (), out_binds=out_binds)
         else:
             cursor.execute(sql, params or ())
-        if hasattr(self.connection, "_last_out_binds"):
-            self.connection._last_out_binds = cursor.out_binds
+        self._record_out_binds(cursor)
         description = cursor.description
         if description is not None:
             rows = cursor.fetchall()
@@ -388,12 +443,8 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         return OracleSyncDriver
 
     def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
-        """Return the cursor-checkout callables the cache-hit executor calls, or `None` to register no executor."""
-        if self.statement_config.execution_args:
-            return None
-        if not callable(getattr(self.native_driver, "checkout_cursor", None)):
-            return None
-        return self._cached_fetch_rows, self._cached_run_dml
+        """Use one native call per cached statement unless OUT descriptors need a cursor."""
+        return _oracle_cache_hit_callables(self)
 
     def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Run a cached row-returning statement on one checked-out cursor and return `(rows, names)`."""
@@ -572,6 +623,44 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
             raise
         self._sessionless_transaction_id = None
 
+    @overload
+    async def execute(
+        self,
+        statement: "Statement | QueryBuilder",
+        /,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: StatementConfig | None = None,
+        suspend_on_success: bool = False,
+        return_format: None = None,
+        json_decode_mode: JsonMode = "decode",
+        **kwargs: Any,
+    ) -> SQLResult: ...
+    @overload
+    async def execute(
+        self,
+        statement: "Statement | QueryBuilder",
+        /,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: StatementConfig | None = None,
+        suspend_on_success: bool = False,
+        return_format: Literal["json_bytes"],
+        response_status: int = 200,
+        json_decode_mode: JsonMode = "decode",
+        **kwargs: Any,
+    ) -> RawJsonResponse: ...
+    @overload
+    async def execute(
+        self,
+        statement: "Statement | QueryBuilder",
+        /,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: StatementConfig | None = None,
+        suspend_on_success: bool = False,
+        return_format: Literal["msgpack_bytes"],
+        response_status: int = 200,
+        json_decode_mode: JsonMode = "decode",
+        **kwargs: Any,
+    ) -> RawMsgPackResponse: ...
     async def execute(
         self,
         statement: Any,
@@ -579,12 +668,25 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         *parameters: Any,
         statement_config: StatementConfig | None = None,
         suspend_on_success: bool = False,
+        return_format: WireFormat | None = None,
+        json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
-    ) -> SQLResult:
-        """Asynchronously execute a statement with optional Oracle 26ai `suspend_on_success`."""
+    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
+        """Execute a statement and optionally suspend a sessionless transaction on success."""
         validate_sessionless_execution_options(suspend_on_success=suspend_on_success)
         if not suspend_on_success:
-            return await super().execute(statement, *parameters, statement_config=statement_config, **kwargs)
+            return await super().execute(
+                statement,
+                *parameters,
+                statement_config=statement_config,
+                return_format=return_format,
+                json_decode_mode=json_decode_mode,
+                **kwargs,
+            )
+        if return_format is not None:
+            msg = "return_format cannot be combined with suspend_on_success=True"
+            raise ValueError(msg)
+        validate_projection(None, json_decode_mode)
         accepts_native = _execute_accepts_suspend_on_success(self.connection)
         suspend_fn = getattr(self.connection, "suspend_sessionless_transaction", None)
         if not accepts_native and not callable(suspend_fn):
@@ -600,7 +702,7 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
             await self.suspend_sessionless_transaction()
         else:
             self._sessionless_transaction_id = None
-        return result
+        return raw_result(result) if json_decode_mode == "raw" else result
 
     @asynccontextmanager
     async def with_cursor(self, connection: Any) -> AsyncGenerator[Any]:
@@ -608,7 +710,7 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         async with connection.checkout_cursor() as cursor:
             yield cursor
 
-    async def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
+    async def dispatch_execute(self, cursor: Any, statement: SQL) -> "ExecutionResult":
         """Asynchronously execute a compiled Oracle statement on the native cursor or sessionless connection."""
         effective_config = getattr(statement, "statement_config", None) or self.statement_config
         exec_args = getattr(effective_config, "execution_args", None) or {}
@@ -631,8 +733,7 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
             await cursor.execute(sql, params or (), out_binds=out_binds)
         else:
             await cursor.execute(sql, params or ())
-        if hasattr(self.connection, "_last_out_binds"):
-            self.connection._last_out_binds = cursor.out_binds
+        self._record_out_binds(cursor)
         description = cursor.description
         if description is not None:
             rows = await cursor.fetchall()
@@ -736,12 +837,8 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         return OracleAsyncDriver
 
     def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
-        """Return the cursor-checkout callables the cache-hit executor awaits, or `None` to register no executor."""
-        if self.statement_config.execution_args:
-            return None
-        if not callable(getattr(self.native_driver, "checkout_cursor", None)):
-            return None
-        return self._cached_fetch_rows, self._cached_run_dml
+        """Use one native call per cached statement unless OUT descriptors need a cursor."""
+        return _oracle_cache_hit_callables(self)
 
     async def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Run a cached row-returning statement on one checked-out async cursor and return `(rows, names)`."""
@@ -761,6 +858,38 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
             return BaseSyncDriver._normalize_rowcount(cursor.rowcount), BaseSyncDriver._normalize_last_inserted_id(
                 cursor.lastrowid
             )
+
+
+def _oracle_cache_hit_callables(
+    driver: OracleSyncDriver | OracleAsyncDriver,
+) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
+    """Route each cache hit according to its binds, keeping async calls awaitable."""
+    if driver.statement_config.execution_args:
+        return None
+    connection = driver.native_driver
+    pair = BaseSyncDriver._single_call_pair(connection, "execute_with_description", "execute_dml")
+    if pair is None:
+        if not callable(getattr(connection, "checkout_cursor", None)):
+            return None
+        return driver._cached_fetch_rows, driver._cached_run_dml
+
+    out_var = import_optional_attr("vertebra._oracle", "OracleOutBindVar", ())
+    tracks_out_binds = hasattr(connection, "_last_out_binds")
+
+    def bind(native: Callable[..., Any], cursor: Callable[..., Any]) -> Callable[..., Any]:
+        def run(sql: str, params: Any = ()) -> Any:
+            if params:
+                values = params.values() if isinstance(params, Mapping) else params
+                for value in values:
+                    if isinstance(value, out_var):
+                        return cursor(sql, params)
+            if tracks_out_binds:
+                connection._last_out_binds = None
+            return native(sql, params)
+
+        return run
+
+    return bind(pair[0], driver._cached_fetch_rows), bind(pair[1], driver._cached_run_dml)
 
 
 _SESSIONLESS_UNSUPPORTED_MSG = (

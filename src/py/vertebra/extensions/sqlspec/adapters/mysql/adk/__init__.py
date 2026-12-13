@@ -1,7 +1,5 @@
 """MySQL and MariaDB ADK session, event, memory (`FULLTEXT`/native `VECTOR`), and artifact metadata stores."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, NotRequired
 
 from sqlspec.config import ADKConfig

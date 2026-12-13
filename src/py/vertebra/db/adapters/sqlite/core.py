@@ -1,7 +1,5 @@
 """SQLite WAL pragma builder and core helpers."""
 
-from __future__ import annotations
-
 __all__ = (
     "VALID_SQLITE_SYNCHRONOUS",
     "SQLiteCore",

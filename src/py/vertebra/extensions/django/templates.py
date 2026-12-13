@@ -1,7 +1,5 @@
 """Template rendering bridge for Django DTL and Jinja2."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from vertebra._vertebra import Response

@@ -1,7 +1,5 @@
 """Native msgspec wire models, protocol constants, and configuration for Agent Client Protocol (ACP)."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 import msgspec
@@ -237,7 +235,7 @@ class ACPAvailableCommand(msgspec.Struct, frozen=True, gc=False, kw_only=True, o
     input_hint: str | None = None
 
 
-class ACPMCPServerConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
+class ACPMCPServerConfig(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     """Client-supplied MCP server descriptor passed in ``session/new`` or ``session/load``."""
 
     name: str
@@ -314,8 +312,8 @@ class ACPConfig(msgspec.Struct, frozen=True, kw_only=True):
     mcp_server_policy: ACPMCPServerPolicy = msgspec.field(default_factory=ACPMCPServerPolicy)
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
-    ws_security: WebSocketSecurityConfig | None = None
-    identity_source: IdentitySource | None = None
+    ws_security: "WebSocketSecurityConfig | None" = None
+    identity_source: "IdentitySource | None" = None
     available_models: tuple[str, ...] = ()
     auth_methods: tuple[ACPAuthMethod, ...] = ()
     require_authentication: bool = False

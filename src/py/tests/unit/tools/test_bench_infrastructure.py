@@ -1,7 +1,6 @@
 """Unit tests for benchmark infrastructure."""
 
-from __future__ import annotations
-
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -140,6 +139,20 @@ def test_ft_env_prefers_315t_before_314t(monkeypatch: pytest.MonkeyPatch) -> Non
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 
 
+def test_bench_check_uses_checked_in_baseline_and_static_serving(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NAME", raising=False)
+    monkeypatch.delenv("BASELINE", raising=False)
+    command = subprocess.run(
+        ["make", "-n", "bench-check", "bench-baseline"], cwd=_REPO_ROOT, capture_output=True, text=True, check=True
+    )
+    args = shlex.split(command.stdout)
+    name = args[args.index("--baseline") + 1]
+    assert args[args.index("--name") + 1] == name == "pre-refactor"
+    assert (_REPO_ROOT / "tools" / "benchmarks" / "baselines" / f"{name}.json").is_file()
+    benches = {args[i + 1] for i, token in enumerate(args) if token == "--bench"}
+    assert {"server_throughput", "static_serving", "sse_hub"} <= benches
+
+
 @pytest.mark.parametrize(
     ("engine", "version", "expected_tokens", "forbidden_tokens"),
     [
@@ -272,6 +285,20 @@ def test_ci_matrix_jobs_restore_the_uv_cache_that_build_native_saves(job: str) -
     assert restored["save-cache"] is False
 
 
+@pytest.mark.parametrize("job", ["test-rust", "test-rust-macos"])
+def test_ci_rust_test_jobs_provision_embedded_pyo3_python_dependencies(job: str) -> None:
+    """Rust test jobs provision msgspec, anyio, and pydantic for embedded PyO3 tests."""
+    step = next(
+        step
+        for step in _ci_jobs()[job]["steps"]
+        if step.get("name") == "Provision Python runtime for embedded PyO3 tests"
+    )
+    run_cmd = str(step["run"])
+    assert '"msgspec>=0.23.0"' in run_cmd
+    assert '"anyio>=4.0"' in run_cmd
+    assert '"pydantic>=2.9.0"' in run_cmd
+
+
 @cache
 def _extract_release_manifest_script() -> str:
     release_data = yaml.safe_load((_REPO_ROOT / ".github" / "workflows" / "release.yaml").read_text(encoding="utf-8"))
@@ -295,6 +322,8 @@ def test_release_workflow_guards_sdist_pypi_and_git_pins() -> None:
     assert "valkey" in sdist_runs
     assert jobs["upload_pypi"]["if"] == "github.event_name == 'release'"
     assert jobs["approve_release"]["environment"] == "release"
+    smoke_runs = "\n".join(str(step.get("run", "")) for step in jobs["test_wheels"]["steps"])
+    assert '--with "msgspec>=0.23.0"' in smoke_runs
     assert jobs["approve_release"]["if"] == "github.event_name == 'release'"
     assert "verify_dists" in jobs["approve_release"]["needs"]
     assert "approve_release" in jobs["upload_release"]["needs"]

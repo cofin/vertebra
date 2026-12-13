@@ -1,7 +1,5 @@
 """Server-side HTTP sessions with HMAC-signed cookies, key-value store persistence, and DI."""
 
-from __future__ import annotations
-
 import hmac
 import secrets
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
@@ -24,8 +22,8 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.app import Vertebra
     from vertebra.framework.security._surface import _NormalizedExcludePatterns
 
 __all__ = (
@@ -113,10 +111,12 @@ class Session(MutableMapping[str, Any]):
         return f"Session(session_id={self._session_id!r}, keys={list(self._data)!r}, modified={self._modified!r})"
 
     def clear(self) -> None:
-        """Remove all session entries and mark the session cleared and modified."""
+        """Remove all session entries, mark cleared, and schedule ID rotation if a session ID is active."""
         self._data.clear()
         self._modified = True
         self._cleared = True
+        if self._session_id is not None:
+            self._rotated = True
 
     def rotate_id(self) -> None:
         """Request session ID rotation on response to prevent session fixation after privilege changes."""
@@ -136,7 +136,7 @@ class Session(MutableMapping[str, Any]):
         self._session_id = session_id
 
 
-class ServerSideSessionConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ServerSideSessionConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Immutable configuration for HMAC-signed server-side HTTP sessions."""
 
     secret: str | bytes
@@ -245,7 +245,7 @@ class ServerSideSessionConfig(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
     def middleware(
         self,
         store_resolver: Callable[[], KeyValueStoreProtocol] | None = None,
-    ) -> ServerSideSessionMiddleware:
+    ) -> "ServerSideSessionMiddleware":
         """Build a ``ServerSideSessionMiddleware`` bound to this configuration and optional store resolver."""
         return ServerSideSessionMiddleware(self, store_resolver=store_resolver)
 
@@ -480,7 +480,7 @@ class SessionPlugin(InitPlugin):
         """Immutable ``ServerSideSessionConfig`` owned by this plugin."""
         return self._config
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register session middleware, deferred store binding, and request-scoped Session DI providers."""
         resolved_store: list[KeyValueStoreProtocol] = []
         if not isinstance(self._config.store, str):
@@ -512,7 +512,7 @@ class SessionPlugin(InitPlugin):
         if isinstance(self._config.store, str):
             store_alias = self._config.store
 
-            def _bind_store(app: Vertebra) -> None:
+            def _bind_store(app: "Vertebra") -> None:
                 stores = app.stores
                 if store_alias not in stores:
                     available = ", ".join(sorted(stores)) or "none"

@@ -27,7 +27,7 @@ from webauthn.helpers.structs import (
 
 from vertebra._vertebra import Request
 from vertebra.framework import Vertebra
-from vertebra.framework._app import _make_handler_id
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.auth import PasskeyPlugin, PasskeySignupResult
 from vertebra.framework.auth.passkeys import (
     MemoryPasskeyStore,

@@ -1,7 +1,5 @@
 """Unit tests for Vertebra litestar-queues integration."""
 
-from __future__ import annotations
-
 import asyncio
 import multiprocessing
 import subprocess

@@ -1,7 +1,5 @@
 """Vite asset manifest and Jinja2 template context processor for Flask applications."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.framework.vite import (
@@ -92,7 +90,7 @@ class ViteAssetBridge:
 
 
 def attach_vite(
-    app: Flask | Any,
+    app: "Flask | Any",
     config: ViteConfig | None = None,
     *,
     attribute: str = "vite",

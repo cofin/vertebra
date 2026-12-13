@@ -1,7 +1,5 @@
 """Stateless subscriptions/listen, authorization, and list-changed emitter mixin for ``MCPCore``."""
 
-from __future__ import annotations
-
 import secrets
 from collections.abc import Mapping
 from typing import Any
@@ -303,7 +301,7 @@ class SubscriptionHandlers(CoreBase):
             self.stream_broker.close_session(stream_id)
 
 
-class ListenRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ListenRegistration(msgspec.Struct, frozen=True, kw_only=True):
     """Active 2026-07-28 stateless subscriptions/listen SSE registration."""
 
     subscription_id: str | int | None

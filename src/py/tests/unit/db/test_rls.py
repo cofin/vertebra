@@ -1,7 +1,5 @@
 """Unit tests for tenant isolation predicates, RLS session GUC helpers, and SQLSpec adapter bindings."""
 
-from __future__ import annotations
-
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -115,7 +113,7 @@ def test_postgres_sync_rls_predicate_propagates_session_setter_failure() -> None
 class _MockLeaseGrant:
     __slots__ = ("_broker", "generation", "slot_index")
 
-    def __init__(self, broker: _MockBroker | None = None, slot_index: int = 0, generation: int = 1) -> None:
+    def __init__(self, broker: "_MockBroker | None" = None, slot_index: int = 0, generation: int = 1) -> None:
         self._broker = broker
         self.slot_index = slot_index
         self.generation = generation
@@ -230,7 +228,7 @@ async def test_tenant_predicate_raises_when_guc_set_fails(mode: Literal["sync", 
     """A failing tenant GUC SET propagates instead of returning an unenforced predicate."""
 
     @asynccontextmanager
-    async def _sync_cm(cm: Any) -> AsyncIterator[Any]:
+    async def _sync_cm(cm: Any) -> "AsyncIterator[Any]":
         with cm as value:
             yield value
 

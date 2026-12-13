@@ -1,7 +1,5 @@
 """Remote cluster gRPC embedder and GrpcServiceRegistry factory."""
 
-from __future__ import annotations
-
 import asyncio
 import urllib.error
 import urllib.parse
@@ -69,7 +67,7 @@ class RemoteEmbedder(Embedder):
         id_token_cache: SyncGcpIdTokenCache | AsyncGcpIdTokenCache | None = None,
         audience: str | None = None,
         cache: VectorCache | None = None,
-        transport: GrpcTransportCallable | None = None,
+        transport: "GrpcTransportCallable | None" = None,
     ) -> None:
         """Initialize the remote cluster gRPC embedder."""
         if bearer_token is not None and id_token_cache is not None:

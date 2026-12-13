@@ -1,7 +1,5 @@
 """Advanced Alchemy StorageBackend implementation backed by SyncObjectStore and AsyncObjectStore."""
 
-from __future__ import annotations
-
 import builtins
 import datetime as dt
 import inspect
@@ -171,46 +169,46 @@ class ObjectStoreBackend(AAStorageBackend):
         """Return True when presigned URL generation is configured on the underlying store."""
         return self._sync_store.supports_signing
 
-    def get_content(self, path: PathLike, *, options: Mapping[str, object] | None = None) -> bytes:
+    def get_content(self, path: "PathLike", *, options: Mapping[str, object] | None = None) -> bytes:
         """Read full object bytes synchronously."""
         _ = options
         return self._sync_store.get(self._qualify(path))
 
-    async def get_content_async(self, path: PathLike, *, options: Mapping[str, object] | None = None) -> bytes:
+    async def get_content_async(self, path: "PathLike", *, options: Mapping[str, object] | None = None) -> bytes:
         """Read full object bytes asynchronously."""
         _ = options
         return await self._async_store.get(self._qualify(path))
 
-    def get_range(self, path: PathLike, start: int, end: int) -> bytes:
+    def get_range(self, path: "PathLike", start: int, end: int) -> bytes:
         """Read a byte range [start, end) synchronously."""
         length = max(0, end - start)
         return self._sync_store.get_range(self._qualify(path), start, length)
 
-    async def get_range_async(self, path: PathLike, start: int, end: int) -> bytes:
+    async def get_range_async(self, path: "PathLike", start: int, end: int) -> bytes:
         """Read a byte range [start, end) asynchronously."""
         length = max(0, end - start)
         return await self._async_store.get_range(self._qualify(path), start, length)
 
-    def get_metadata(self, path: PathLike) -> ObjectMeta:
+    def get_metadata(self, path: "PathLike") -> ObjectMeta:
         """Read stored object metadata synchronously."""
         return self._sync_store.head(self._qualify(path))
 
-    async def get_metadata_async(self, path: PathLike) -> ObjectMeta:
+    async def get_metadata_async(self, path: "PathLike") -> ObjectMeta:
         """Read stored object metadata asynchronously."""
         return await self._async_store.head(self._qualify(path))
 
-    def exists(self, path: PathLike) -> bool:
+    def exists(self, path: "PathLike") -> bool:
         """Return True if the object path exists synchronously."""
         return self._sync_store.exists(self._qualify(path))
 
-    async def exists_async(self, path: PathLike) -> bool:
+    async def exists_async(self, path: "PathLike") -> bool:
         """Return True if the object path exists asynchronously."""
         return await self._async_store.exists(self._qualify(path))
 
     def save_object(
         self,
-        file_object: FileObject,
-        data: DataLike,
+        file_object: "FileObject",
+        data: "DataLike",
         *,
         use_multipart: bool | None = None,
         chunk_size: int = 5 * 1024 * 1024,
@@ -219,7 +217,7 @@ class ObjectStoreBackend(AAStorageBackend):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
-    ) -> FileObject:
+    ) -> "FileObject":
         """Persist a FileObject payload synchronously and populate size, etag, and last_modified."""
         _ = max_concurrency
         if chunk_size < 1:
@@ -277,8 +275,8 @@ class ObjectStoreBackend(AAStorageBackend):
 
     async def save_object_async(
         self,
-        file_object: FileObject,
-        data: AsyncDataLike,
+        file_object: "FileObject",
+        data: "AsyncDataLike",
         *,
         use_multipart: bool | None = None,
         chunk_size: int = 5 * 1024 * 1024,
@@ -287,7 +285,7 @@ class ObjectStoreBackend(AAStorageBackend):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
-    ) -> FileObject:
+    ) -> "FileObject":
         """Persist a FileObject payload asynchronously and populate size, etag, and last_modified."""
         _ = max_concurrency
         if chunk_size < 1:
@@ -345,7 +343,7 @@ class ObjectStoreBackend(AAStorageBackend):
 
     def save_arrow(
         self,
-        path: PathLike,
+        path: "PathLike",
         data: object,
         *,
         format: str | None = None,
@@ -383,7 +381,7 @@ class ObjectStoreBackend(AAStorageBackend):
 
     async def save_arrow_async(
         self,
-        path: PathLike,
+        path: "PathLike",
         data: object,
         *,
         format: str | None = None,
@@ -419,25 +417,25 @@ class ObjectStoreBackend(AAStorageBackend):
             expected_md5=expected_md5,
         )
 
-    def copy_object(self, src: PathLike, dst: PathLike) -> None:
+    def copy_object(self, src: "PathLike", dst: "PathLike") -> None:
         """Copy an object synchronously within the storage backend."""
         self._sync_store.copy(self._qualify(src), self._qualify(dst))
 
-    async def copy_object_async(self, src: PathLike, dst: PathLike) -> None:
+    async def copy_object_async(self, src: "PathLike", dst: "PathLike") -> None:
         """Copy an object asynchronously within the storage backend."""
         await self._async_store.copy(self._qualify(src), self._qualify(dst))
 
-    def list_objects(self, prefix: PathLike = "") -> builtins.list[ObjectMeta]:
+    def list_objects(self, prefix: "PathLike" = "") -> builtins.list[ObjectMeta]:
         """List stored object metadata under the given prefix synchronously."""
         qualified_prefix = self._qualify(prefix) if prefix else self._prefix
         return self._sync_store.list(qualified_prefix)
 
-    async def list_objects_async(self, prefix: PathLike = "") -> builtins.list[ObjectMeta]:
+    async def list_objects_async(self, prefix: "PathLike" = "") -> builtins.list[ObjectMeta]:
         """List stored object metadata under the given prefix asynchronously."""
         qualified_prefix = self._qualify(prefix) if prefix else self._prefix
         return await self._async_store.list(qualified_prefix)
 
-    def delete_object(self, paths: PathLike | Sequence[PathLike]) -> None:
+    def delete_object(self, paths: "PathLike | Sequence[PathLike]") -> None:
         """Delete one or more stored objects synchronously."""
         if isinstance(paths, (str, Path, os.PathLike)):
             self._sync_store.delete(self._qualify(paths))
@@ -446,7 +444,7 @@ class ObjectStoreBackend(AAStorageBackend):
         if qualified:
             self._sync_store.delete_many(qualified)
 
-    async def delete_object_async(self, paths: PathLike | Sequence[PathLike]) -> None:
+    async def delete_object_async(self, paths: "PathLike | Sequence[PathLike]") -> None:
         """Delete one or more stored objects asynchronously."""
         if isinstance(paths, (str, Path, os.PathLike)):
             await self._async_store.delete(self._qualify(paths))
@@ -457,7 +455,7 @@ class ObjectStoreBackend(AAStorageBackend):
 
     def sign(
         self,
-        paths: PathLike | Sequence[PathLike],
+        paths: "PathLike | Sequence[PathLike]",
         *,
         expires_in: int | None = None,
         for_upload: bool = False,
@@ -475,7 +473,7 @@ class ObjectStoreBackend(AAStorageBackend):
 
     async def sign_async(
         self,
-        paths: PathLike | Sequence[PathLike],
+        paths: "PathLike | Sequence[PathLike]",
         *,
         expires_in: int | None = None,
         for_upload: bool = False,
@@ -493,7 +491,7 @@ class ObjectStoreBackend(AAStorageBackend):
 
     def _prepare_arrow_write(
         self,
-        path: PathLike,
+        path: "PathLike",
         *,
         file_format: str | None,
         format: str | None,
@@ -513,7 +511,7 @@ class ObjectStoreBackend(AAStorageBackend):
             msg = f"URL signing is not configured for backend {self.key!r}: no SigningConfig is attached"
             raise NotImplementedError(msg)
 
-    def _sign_one(self, path: PathLike, *, expires_in: int, for_upload: bool) -> str:
+    def _sign_one(self, path: "PathLike", *, expires_in: int, for_upload: bool) -> str:
         """Sign a single path using the underlying SyncObjectStore presigner."""
         qualified = self._qualify(path)
         self._require_signing()
@@ -521,7 +519,7 @@ class ObjectStoreBackend(AAStorageBackend):
             return self._sync_store.presign_put(qualified, expires_in_secs=expires_in)
         return self._sync_store.presign_get(qualified, expires_in_secs=expires_in)
 
-    async def _sign_one_async(self, path: PathLike, *, expires_in: int, for_upload: bool) -> str:
+    async def _sign_one_async(self, path: "PathLike", *, expires_in: int, for_upload: bool) -> str:
         """Sign a single path using the underlying AsyncObjectStore presigner."""
         qualified = self._qualify(path)
         self._require_signing()
@@ -529,7 +527,7 @@ class ObjectStoreBackend(AAStorageBackend):
             return await self._async_store.presign_put(qualified, expires_in_secs=expires_in)
         return await self._async_store.presign_get(qualified, expires_in_secs=expires_in)
 
-    def _qualify(self, path: PathLike) -> str:
+    def _qualify(self, path: "PathLike") -> str:
         """Normalize a PathLike key and prepend any configured namespace prefix."""
         cleaned = self._clean_key(path)
         if not self._prefix:
@@ -539,7 +537,7 @@ class ObjectStoreBackend(AAStorageBackend):
         return f"{self._prefix}/{cleaned}" if cleaned else self._prefix
 
     @staticmethod
-    def _clean_key(path: PathLike) -> str:
+    def _clean_key(path: "PathLike") -> str:
         """Reject parent traversal before a key reaches native storage."""
         cleaned = os.fspath(path).replace("\\", "/").strip().lstrip("/")
         if ".." in cleaned.split("/"):
@@ -562,7 +560,7 @@ class ObjectStoreBackend(AAStorageBackend):
         return lowered
 
     @staticmethod
-    def _resolve_upload_headers(file_object: FileObject) -> tuple[str | None, dict[str, str] | None]:
+    def _resolve_upload_headers(file_object: "FileObject") -> tuple[str | None, dict[str, str] | None]:
         """Extract normalized content type and string attributes from a FileObject."""
         content_type = file_object.content_type
         raw_metadata = file_object.metadata
@@ -583,7 +581,7 @@ class ObjectStoreBackend(AAStorageBackend):
             yield chunk
 
     @staticmethod
-    def _apply_put_metadata(file_object: FileObject, size: int, etag: str | None) -> None:
+    def _apply_put_metadata(file_object: "FileObject", size: int, etag: str | None) -> None:
         """Populate size, etag, and UTC last_modified timestamp on a saved FileObject."""
         file_object.size = size
         file_object.last_modified = dt.datetime.now(tz=dt.UTC).timestamp()
@@ -591,7 +589,7 @@ class ObjectStoreBackend(AAStorageBackend):
             file_object.etag = etag
 
     @classmethod
-    def _iter_sync_data(cls, data: DataLike, chunk_size: int) -> Iterator[Buffer]:
+    def _iter_sync_data(cls, data: "DataLike", chunk_size: int) -> Iterator[Buffer]:
         """Yield buffers or bounded file reads without collecting the source."""
         if isinstance(data, Buffer):
             view = memoryview(data).cast("B")
@@ -604,7 +602,7 @@ class ObjectStoreBackend(AAStorageBackend):
             yield from cast("Iterable[Buffer]", data)
 
     @classmethod
-    async def _iter_async_data(cls, data: AsyncDataLike, chunk_size: int) -> AsyncIterator[Buffer]:
+    async def _iter_async_data(cls, data: "AsyncDataLike", chunk_size: int) -> AsyncIterator[Buffer]:
         """Yield async chunks and bounded reads, retaining legacy one-read objects."""
         if isinstance(data, Buffer):
             for chunk in cls._iter_sync_data(data, chunk_size):
@@ -652,7 +650,7 @@ def register_storage_backend(
     key: str = "default",
     prefix: str = "",
     set_default: bool = False,
-    registry: StorageRegistry | None = None,
+    registry: "StorageRegistry | None" = None,
     signing: SigningConfig | None = None,
     token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
 ) -> ObjectStoreBackend:

@@ -1,11 +1,7 @@
 """Shared JSON type detection, index reconciliation, and DDL helpers for MSSQL ADK stores."""
 
-from __future__ import annotations
-
 import logging
 from typing import TYPE_CHECKING, Any, Final
-
-from sqlspec.utils.serializers import from_json, to_json
 
 from vertebra.extensions.sqlspec._adk import adk_settings, resolve_json_codecs
 from vertebra.extensions.sqlspec.adapters.mssql.core import (
@@ -16,12 +12,16 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
     split_schema_and_table,
 )
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
+
 __all__ = (
     "JSON_FALLBACK_TYPE",
+    "MSSQL_ADK_DIALECT",
     "MSSQL_ADK_EXTENSION_OPTIONS",
     "detect_json_type_async",
     "detect_json_type_sync",
@@ -32,6 +32,8 @@ __all__ = (
     "resolve_json_init",
     "resolve_mssql_json_codecs",
 )
+
+MSSQL_ADK_DIALECT: Final = ADKSQLDialect("qmark", limit_style="tsql_offset_fetch", metadata_key_column="[key]")
 
 JSON_FALLBACK_TYPE: Final[str] = "NVARCHAR(MAX)"
 _logger = logging.getLogger(__name__)
@@ -66,16 +68,16 @@ def resolve_mssql_json_codecs(config: Any) -> tuple[Any, Any]:
     """Resolve JSON serializer and deserializer callables for MSSQL ADK stores."""
     serializer, deserializer = resolve_json_codecs(config)
     if serializer is not None or deserializer is not None:
-        return serializer or to_json, deserializer or from_json
+        return serializer or encode_json, deserializer or decode_json
     statement_config = getattr(config, "statement_config", None)
     param_cfg = getattr(statement_config, "parameter_config", None)
     return (
-        getattr(param_cfg, "json_serializer", None) or to_json,
-        getattr(param_cfg, "json_deserializer", None) or from_json,
+        getattr(param_cfg, "json_serializer", None) or encode_json,
+        getattr(param_cfg, "json_deserializer", None) or decode_json,
     )
 
 
-def missing_index_ddls(index_specs: Sequence[tuple[str, str, str]], existing: set[str]) -> list[str]:
+def missing_index_ddls(index_specs: "Sequence[tuple[str, str, str]]", existing: set[str]) -> list[str]:
     """Return ``CREATE INDEX`` statements for index specs not present in ``existing``."""
     return [
         _create_index_sql(idx_table, idx_name, cols)
@@ -170,11 +172,11 @@ def _bare_index_name(name: str) -> str:
     return name.rsplit(".", 1)[-1].casefold()
 
 
-def _index_schemas(index_specs: Sequence[tuple[str, str, str]]) -> set[str]:
+def _index_schemas(index_specs: "Sequence[tuple[str, str, str]]") -> set[str]:
     return {split_schema_and_table(tbl)[0] for _, tbl, _ in index_specs} or {_MSSQL_DEFAULT_SCHEMA}
 
 
-def _collect_index_names(rows: Sequence[Any], existing: set[str]) -> None:
+def _collect_index_names(rows: "Sequence[Any]", existing: set[str]) -> None:
     for row in rows:
         idx_name = mssql_row_value(row, "index_name")
         if idx_name:

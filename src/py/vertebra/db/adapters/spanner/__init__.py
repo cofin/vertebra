@@ -1,7 +1,5 @@
 """Pure-Rust Google Cloud Spanner v1 sync and async drivers across GoogleSQL and Spangres dialects."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

@@ -1,7 +1,5 @@
 """HTMX request detection, HX-* response header builders, HTML fragment responses, and DI plugin."""
 
-from __future__ import annotations
-
 import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
@@ -53,8 +51,8 @@ class HTMXRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     @classmethod
     def from_headers(
         cls,
-        headers: Mapping[str, str] | Sequence[tuple[str | bytes | bytearray, str | bytes | bytearray]],
-    ) -> HTMXRequest:
+        headers: "Mapping[str, str] | Sequence[tuple[str | bytes | bytearray, str | bytes | bytearray]]",
+    ) -> "HTMXRequest":
         """Construct an HTMXRequest from case-insensitive HTTP request headers or raw wire tuples."""
         if not isinstance(headers, Mapping):
             raw_map: dict[str, str] = {}
@@ -104,7 +102,7 @@ class HTMXRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return None
 
 
-class HTMXResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class HTMXResponse(msgspec.Struct, frozen=True, kw_only=True):
     """HTML fragment response with typed HX-* response headers."""
 
     html: str
@@ -235,7 +233,7 @@ class HTMXPlugin(InitPlugin):
         """Initialize the HTMX plugin with an optional named dependency key."""
         self._dependency_key = dependency_key
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register request-scoped HTMXRequest providers by type and named key."""
         app_config.state["htmx_plugin"] = self
         app_config.dependencies.setdefault(

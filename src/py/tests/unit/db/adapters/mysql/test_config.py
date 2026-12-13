@@ -1,7 +1,5 @@
 """Unit tests for MySQL configuration, URLs, TLS profiles, and cloud IAM authentication."""
 
-from __future__ import annotations
-
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock

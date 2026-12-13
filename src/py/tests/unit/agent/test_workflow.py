@@ -1,14 +1,32 @@
 """Unit tests for Workflow DAG execution, LiveState deltas, and checkpoint resumption."""
 
+from datetime import UTC, datetime
+from enum import Enum
+from typing import Any
+
+import msgspec
 import pytest
 
 from vertebra.agent import (
+    AgentContext,
+    CallerIdentity,
+    ConfirmationGate,
+    Tool,
     Workflow,
+    WorkflowAction,
     WorkflowCheckpoint,
     WorkflowContext,
     WorkflowEngine,
     WorkflowLiveState,
+    WorkflowOutputBinding,
+    WorkflowPlan,
+    WorkflowPlanCheckpoint,
+    WorkflowPlanStep,
+    WorkflowReservation,
+    WorkflowStep,
+    WorkflowStepResult,
 )
+from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore
 from vertebra.framework.live import LiveStateRoom
 
 
@@ -109,3 +127,183 @@ async def test_workflow_engine_resume_skips_terminal_checkpoints(terminal_status
     ctx = await engine.resume_run(wf, checkpoint)
     assert ran == []
     assert ctx.run_id == "r1"
+
+
+class _WorkflowOutcomeKind(Enum):
+    READY = "ready"
+
+
+class _WorkflowPayload(msgspec.Struct, frozen=True):
+    kind: _WorkflowOutcomeKind
+    recorded_at: datetime
+    nested: dict[str, list[int]]
+
+
+@pytest.mark.parametrize(
+    ("struct_type", "expected_gc"),
+    [
+        (WorkflowStepResult, True),
+        (WorkflowCheckpoint, True),
+        (WorkflowAction, True),
+        (WorkflowPlanStep, True),
+        (WorkflowPlan, True),
+        (WorkflowPlanCheckpoint, True),
+        (WorkflowStep, True),
+        (WorkflowOutputBinding, False),
+        (WorkflowReservation, False),
+    ],
+)
+def test_workflow_struct_gc_configuration(struct_type: type[msgspec.Struct], expected_gc: bool) -> None:
+    """Cyclic-capable workflow structs enable GC while strictly acyclic structs keep gc=False."""
+    assert struct_type.__struct_config__.gc is expected_gc
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("output_factory", "expected"),
+    [
+        (
+            lambda: _WorkflowPayload(
+                kind=_WorkflowOutcomeKind.READY,
+                recorded_at=datetime(2026, 4, 5, 6, 7, 8, tzinfo=UTC),
+                nested={"values": [1, 2]},
+            ),
+            {
+                "kind": "ready",
+                "recorded_at": "2026-04-05T06:07:08Z",
+                "nested": {"values": [1, 2]},
+            },
+        ),
+        (
+            lambda: datetime(2026, 4, 5, 6, 7, 8, tzinfo=UTC),
+            "2026-04-05T06:07:08Z",
+        ),
+        (
+            lambda: _WorkflowOutcomeKind.READY,
+            "ready",
+        ),
+    ],
+    ids=["struct", "datetime", "enum"],
+)
+async def test_workflow_plan_step_output_normalization_uses_json_builtins(
+    output_factory: Any,
+    expected: Any,
+) -> None:
+    """WorkflowEngine.run_plan normalizes step outputs into detached JSON-compatible builtins."""
+    source_output = output_factory()
+
+    async def produce() -> Any:
+        return source_output
+
+    store = MemoryWorkflowCheckpointStore()
+    context = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {
+        "produce": WorkflowAction(tool=Tool(produce, name="produce"), version="1", side_effecting=False),
+    }
+    plan = WorkflowPlan(
+        name="normalize_outputs",
+        steps=(WorkflowPlanStep(id="step1", action="produce"),),
+    )
+
+    checkpoint = await WorkflowEngine().run_plan(
+        plan,
+        actions=actions,
+        store=store,
+        context=context,
+        run_id="run-normalize",
+    )
+    assert checkpoint.status == "completed"
+    normalized = checkpoint.node_outputs["step1"]
+    assert normalized == expected
+    if isinstance(source_output, _WorkflowPayload):
+        normalized["nested"]["values"].append(99)
+        assert source_output.nested["values"] == [1, 2]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("recovery_factory", "expected"),
+    [
+        (
+            lambda: _WorkflowPayload(
+                kind=_WorkflowOutcomeKind.READY,
+                recorded_at=datetime(2026, 4, 5, 6, 7, 8, tzinfo=UTC),
+                nested={"items": [3, 4]},
+            ),
+            {
+                "kind": "ready",
+                "recorded_at": "2026-04-05T06:07:08Z",
+                "nested": {"items": [3, 4]},
+            },
+        ),
+        (
+            lambda: datetime(2026, 4, 5, 6, 7, 8, tzinfo=UTC),
+            "2026-04-05T06:07:08Z",
+        ),
+        (
+            lambda: _WorkflowOutcomeKind.READY,
+            "ready",
+        ),
+    ],
+    ids=["struct", "datetime", "enum"],
+)
+async def test_workflow_reconcile_plan_normalizes_recovered_outputs(
+    recovery_factory: Any,
+    expected: Any,
+) -> None:
+    """Blocked-reservation recovery converts recovered outputs to detached JSON-compatible builtins."""
+
+    async def unstable_submit() -> dict[str, Any]:
+        raise RuntimeError("upstream timeout")
+
+    store = MemoryWorkflowCheckpointStore()
+    gate = ConfirmationGate()
+    context = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {
+        "submit": WorkflowAction(tool=Tool(unstable_submit, name="submit"), version="1", side_effecting=True),
+    }
+    plan = WorkflowPlan(
+        name="recover_outputs",
+        steps=(WorkflowPlanStep(id="send", action="submit"),),
+    )
+
+    engine = WorkflowEngine()
+    pending = await engine.run_plan(
+        plan,
+        actions=actions,
+        store=store,
+        context=context,
+        confirmation_gate=gate,
+        run_id="run-recover",
+    )
+    assert pending.status == "approval_required"
+    ticket_token = pending.reservations["send"].confirmation_token
+    assert ticket_token is not None
+    assert gate.approve(ticket_token, owner_id="acme:alice") is True
+
+    blocked = await engine.resume_plan(
+        "run-recover",
+        actions=actions,
+        store=store,
+        context=context,
+        confirmation_gate=gate,
+    )
+    assert blocked.status == "reconciliation_required"
+    idempotency_key = blocked.reservations["send"].idempotency_key
+
+    source_output = recovery_factory()
+    recovered = await engine.reconcile_plan(
+        "run-recover",
+        "send",
+        idempotency_key=idempotency_key,
+        outcome="completed",
+        output=source_output,
+        store=store,
+        context=context,
+    )
+    assert recovered.status == "completed"
+    normalized = recovered.node_outputs["send"]
+    assert normalized == expected
+    if isinstance(source_output, _WorkflowPayload):
+        normalized["nested"]["items"].append(99)
+        assert source_output.nested["items"] == [3, 4]

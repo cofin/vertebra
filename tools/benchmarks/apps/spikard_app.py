@@ -3,8 +3,6 @@
 Mirrors the ASGI benchmark endpoints using Spikard's native API.
 """
 
-from __future__ import annotations
-
 import asyncio
 import os
 from collections.abc import Awaitable, Callable

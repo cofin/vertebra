@@ -1,7 +1,5 @@
 """Cloud Spanner change-stream readers, record parsing, and partition scheduling."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
@@ -40,7 +38,7 @@ class SpannerChildPartition(FrozenBaseStruct, frozen=True, gc=False, kw_only=Tru
     """Record sequence string ordering the split or merge record."""
 
 
-class SpannerChangeStreamRecord(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
+class SpannerChangeStreamRecord(FrozenBaseStruct, frozen=True, kw_only=True):
     """Typed Cloud Spanner Change Stream record covering data changes, heartbeats, and child partitions."""
 
     record_type: Literal["data_change", "heartbeat", "child_partitions"]
@@ -103,7 +101,7 @@ class _BaseSpannerChangeStreamSource[DriverT]:
         *,
         dialect: Literal["googlesql", "spangres"] | None = None,
         change_feed: ChangeFeed | None = None,
-        store: SyncObjectStore | None = None,
+        store: "SyncObjectStore | None" = None,
         channel: str = "spanner_cdc",
         heartbeat_milliseconds: int = 10_000,
         start_timestamp: str | None = None,
@@ -500,7 +498,7 @@ class AsyncSpannerChangeStreamSource(_BaseSpannerChangeStreamSource["_AsyncSelec
 
     def __init__(
         self,
-        driver: _AsyncSelectDriver,
+        driver: "_AsyncSelectDriver",
         stream_name: str,
         *,
         dialect: Literal["googlesql", "spangres"] | None = None,
@@ -510,7 +508,7 @@ class AsyncSpannerChangeStreamSource(_BaseSpannerChangeStreamSource["_AsyncSelec
         heartbeat_milliseconds: int = 10_000,
         poll_interval_seconds: float = 0.5,
         change_feed: ChangeFeed | None = None,
-        store: SyncObjectStore | None = None,
+        store: "SyncObjectStore | None" = None,
         channel: str = "spanner_cdc",
         spill_threshold_bytes: int = 7500,
     ) -> None:

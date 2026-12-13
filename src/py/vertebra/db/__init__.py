@@ -1,7 +1,5 @@
 """Database drivers, Cloud SQL, AlloyDB, AWS, and Azure dialers, CDC, RLS, and Arrow IPC cursors."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

@@ -38,7 +38,7 @@ SERVICE_PATH = "/lf.a2a.v1.A2AService/"
 """Path prefix shared by every A2A gRPC method."""
 
 
-class CallMetadata(msgspec.Struct, frozen=True, gc=False):
+class CallMetadata(msgspec.Struct, frozen=True):
     """A2A facts read from gRPC metadata, shared by both gRPC bindings."""
 
     headers: dict[str, str]

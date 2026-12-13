@@ -1,5 +1,6 @@
 //! Zero-GIL HTTP response compression negotiation and encoding (`compression.rs`).
 
+use std::cell::RefCell;
 use std::io::Write;
 
 use bytes::Bytes;
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Supported HTTP response `Content-Encoding` codecs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResponseCodec {
+pub(crate) enum ResponseCodec {
     Zstd,
     Brotli,
     Gzip,
@@ -22,42 +23,6 @@ impl ResponseCodec {
             Self::Gzip => 1,
         }
     }
-}
-
-/// Configuration for automatic HTTP response compression in Rust.
-#[derive(Debug, Clone)]
-pub struct CompressionConfig {
-    /// Minimum uncompressed body length in bytes before compressing (default: 512).
-    pub minimum_size: usize,
-    /// Zstd compression level (1..=22, default: 3).
-    pub zstd_level: i32,
-    /// Brotli quality level (0..=11, default: 4).
-    pub brotli_quality: u32,
-    /// Gzip compression level (0..=9, default: 6).
-    pub gzip_level: u32,
-}
-
-impl Default for CompressionConfig {
-    fn default() -> Self {
-        Self {
-            minimum_size: 512,
-            zstd_level: 3,
-            brotli_quality: 4,
-            gzip_level: 6,
-        }
-    }
-}
-
-/// Negotiate the preferred `ResponseCodec` from an `Accept-Encoding` header value.
-pub fn negotiate_response_codec(accept_encoding: &str) -> Option<ResponseCodec> {
-    negotiate_response_codec_for(
-        accept_encoding,
-        &[
-            ResponseCodec::Zstd,
-            ResponseCodec::Brotli,
-            ResponseCodec::Gzip,
-        ],
-    )
 }
 
 fn negotiate_response_codec_for(
@@ -153,39 +118,64 @@ fn weaken_strong_etag(headers: &mut HeaderMap) {
     }
 }
 
-/// Compress a response body in Rust if it meets the size threshold and compressible media type.
-pub fn compress_response_body(
+thread_local! {
+    static ZSTD: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> = const { RefCell::new(None) };
+    static DEFLATE: RefCell<Option<(u32, flate2::write::DeflateEncoder<Vec<u8>>)>> = const { RefCell::new(None) };
+}
+
+fn encode(
+    codec: ResponseCodec,
     body: &[u8],
-    accept_encoding: Option<&str>,
-    content_type: &str,
-    config: &CompressionConfig,
-) -> Option<(ResponseCodec, Bytes)> {
-    if body.len() < config.minimum_size || !is_compressible_content_type(content_type) {
-        return None;
-    }
-    let codec = negotiate_response_codec(accept_encoding?)?;
+    zstd_level: i32,
+    gzip_level: u32,
+    brotli_quality: u32,
+) -> Option<Bytes> {
     match codec {
-        ResponseCodec::Zstd => {
-            let encoded = zstd::stream::encode_all(body, config.zstd_level).ok()?;
-            Some((codec, Bytes::from(encoded)))
-        }
-        ResponseCodec::Brotli => {
-            let mut out = Vec::new();
-            {
-                let mut writer =
-                    brotli::CompressorWriter::new(&mut out, 4096, config.brotli_quality, 22);
-                writer.write_all(body).ok()?;
+        ResponseCodec::Zstd => ZSTD.with_borrow_mut(|slot| {
+            if slot.as_ref().is_none_or(|(level, _)| *level != zstd_level) {
+                *slot = Some((zstd_level, zstd::bulk::Compressor::new(zstd_level).ok()?));
             }
-            Some((codec, Bytes::from(out)))
-        }
-        ResponseCodec::Gzip => {
-            let mut encoder = flate2::write::GzEncoder::new(
-                Vec::new(),
-                flate2::Compression::new(config.gzip_level),
-            );
-            encoder.write_all(body).ok()?;
-            let encoded = encoder.finish().ok()?;
-            Some((codec, Bytes::from(encoded)))
+            let Ok(mut out) = slot.as_mut()?.1.compress(body) else {
+                *slot = None;
+                return None;
+            };
+            // Bulk compression reserves the worst-case size even for highly repetitive input.
+            if out.capacity() > 256 * 1024 && out.len() < out.capacity() / 2 {
+                out.shrink_to_fit();
+            }
+            Some(Bytes::from(out))
+        }),
+        ResponseCodec::Gzip => DEFLATE.with_borrow_mut(|slot| {
+            if slot.as_ref().is_none_or(|(level, _)| *level != gzip_level) {
+                let encoder = flate2::write::DeflateEncoder::new(
+                    Vec::new(),
+                    flate2::Compression::new(gzip_level),
+                );
+                *slot = Some((gzip_level, encoder));
+            }
+            let encoder = &mut slot.as_mut()?.1;
+            // RFC 1952 member with no optional fields. reset transfers the entire
+            // allocation to the response and retains only the deflate compressor.
+            encoder
+                .get_mut()
+                .extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
+            let Ok(mut out) = encoder
+                .write_all(body)
+                .and_then(|()| encoder.reset(Vec::new()))
+            else {
+                *slot = None;
+                return None;
+            };
+            let mut crc = flate2::Crc::new();
+            crc.update(body);
+            out.extend_from_slice(&crc.sum().to_le_bytes());
+            out.extend_from_slice(&crc.amount().to_le_bytes());
+            Some(Bytes::from(out))
+        }),
+        ResponseCodec::Brotli => {
+            let mut writer = brotli::CompressorWriter::new(Vec::new(), 4096, brotli_quality, 22);
+            writer.write_all(body).ok()?;
+            Some(Bytes::from(writer.into_inner()))
         }
     }
 }
@@ -288,50 +278,72 @@ impl CompressionOffloadConfig {
             return body;
         };
 
-        match negotiated {
-            ResponseCodec::Zstd => {
-                if let Ok(compressed) = zstd::stream::encode_all(body.as_ref(), self.zstd_level) {
-                    headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
-                    weaken_strong_etag(headers);
-                    headers.remove(header::CONTENT_LENGTH);
-                    return Bytes::from(compressed);
-                }
-                body
-            }
-            ResponseCodec::Gzip => {
-                let mut encoder = flate2::write::GzEncoder::new(
-                    Vec::new(),
-                    flate2::Compression::new(self.gzip_compress_level),
-                );
-                if encoder.write_all(body.as_ref()).is_ok()
-                    && let Ok(compressed) = encoder.finish()
-                {
-                    headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-                    weaken_strong_etag(headers);
-                    headers.remove(header::CONTENT_LENGTH);
-                    return Bytes::from(compressed);
-                }
-                body
-            }
-            ResponseCodec::Brotli => {
-                let mut writer =
-                    brotli::CompressorWriter::new(Vec::new(), 4096, self.brotli_quality, 22);
-                if writer.write_all(body.as_ref()).is_ok() {
-                    let compressed = writer.into_inner();
-                    headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
-                    weaken_strong_etag(headers);
-                    headers.remove(header::CONTENT_LENGTH);
-                    return Bytes::from(compressed);
-                }
-                body
-            }
-        }
+        let Some(compressed) = encode(
+            negotiated,
+            &body,
+            self.zstd_level,
+            self.gzip_compress_level,
+            self.brotli_quality,
+        ) else {
+            return body;
+        };
+        let encoding = match negotiated {
+            ResponseCodec::Zstd => "zstd",
+            ResponseCodec::Gzip => "gzip",
+            ResponseCodec::Brotli => "br",
+        };
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
+        weaken_strong_etag(headers);
+        headers.remove(header::CONTENT_LENGTH);
+        compressed
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressors_reset_between_independent_responses_and_level_changes() {
+        use std::io::Read;
+        for level in [1, 1, 4, 4, 1] {
+            for size in [0, 79, 512 * 1024] {
+                let input: Vec<_> = (0..size).map(|i| (i * 31 + level) as u8).collect();
+                for backend in [CompressionBackend::Gzip, CompressionBackend::Zstd] {
+                    let gzip = backend == CompressionBackend::Gzip;
+                    let config = CompressionOffloadConfig {
+                        backend,
+                        gzip_compress_level: level,
+                        zstd_level: level as i32,
+                        minimum_size: 0,
+                        ..Default::default()
+                    };
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+                    let output = config.compress_if_eligible(
+                        "/",
+                        Some("gzip, zstd"),
+                        &mut headers,
+                        Bytes::copy_from_slice(&input),
+                    );
+                    assert!(!headers.contains_key(header::CONTENT_LENGTH));
+                    let mut decoded = Vec::new();
+                    if gzip {
+                        flate2::read::GzDecoder::new(&output[..])
+                            .read_to_end(&mut decoded)
+                            .unwrap();
+                    } else {
+                        decoded = zstd::stream::decode_all(&output[..]).unwrap();
+                    }
+                    assert_eq!(input, decoded);
+                }
+            }
+        }
+    }
 
     #[test]
     fn offload_compresses_zstd_gzip_and_brotli() {

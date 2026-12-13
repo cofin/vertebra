@@ -1,7 +1,5 @@
 """Native ``vtb db`` Click command group wrapping Advanced Alchemy migrations and shell."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
@@ -29,7 +27,7 @@ __all__ = (
 )
 
 
-def get_alchemy_plugin(app: Any) -> AlchemyPlugin | None:
+def get_alchemy_plugin(app: Any) -> "AlchemyPlugin | None":
     """Return the registered ``AlchemyPlugin`` attached to ``app``, or ``None`` if absent."""
     if app is None:
         return None

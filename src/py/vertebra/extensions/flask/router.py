@@ -1,7 +1,5 @@
 """Flask / Werkzeug URLMap to Vertebra CompiledRouter compiler."""
 
-from __future__ import annotations
-
 import ast
 import re
 from typing import TYPE_CHECKING, Any
@@ -60,7 +58,7 @@ def convert_werkzeug_rule(rule_str: str) -> tuple[str, tuple[tuple[str, str], ..
     return converted, tuple(converters)
 
 
-class RouteEntry(msgspec.Struct, frozen=True, gc=False):
+class RouteEntry(msgspec.Struct, frozen=True):
     """Metadata for a compiled Flask route rule."""
 
     rule: str
@@ -78,7 +76,7 @@ class RouteEntry(msgspec.Struct, frozen=True, gc=False):
     handler_id: int
     """Stable uint64 handler identifier."""
 
-    view_func: Callable[..., Any]
+    view_func: "Callable[..., Any]"
     """Target Flask view callable."""
 
     regex_pattern: re.Pattern[str]
@@ -189,7 +187,7 @@ class RouteCompiler:
         rule_str: str,
         endpoint: str,
         methods: tuple[str, ...],
-        view_func: Callable[..., Any],
+        view_func: "Callable[..., Any]",
     ) -> None:
         """Register a single Werkzeug rule and view function into the route table."""
         matchit_path, converters = convert_werkzeug_rule(rule_str)

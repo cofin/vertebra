@@ -14,6 +14,12 @@ generated:
   at: "2026-11-06T18:28:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-12-13T16:56:52Z"
+    commit: d64def3b
+  - by: agent:flow-executor
+    at: "2026-12-13T15:43:21Z"
+    commit: 73515656
+  - by: agent:flow-executor
     at: "2026-12-09T23:50:00Z"
     commit: ecf49a73
   - by: agent:flow-setup
@@ -29,6 +35,9 @@ verified:
     at: "2026-11-14T22:49:00Z"
     commit: ff9f78cb
 sources:
+  - id: review-index
+    resource: repo:tools/scripts/review_setup/_loaders.py::_get_tracked_files
+    title: Git inventory for review scope checks
   - id: src-makefile
     resource: repo:Makefile
     title: "Canonical polyglot build, test, lint, docs, and benchmark targets"
@@ -50,7 +59,7 @@ sources:
 
 <!-- truth: start -->
 - Specifications (`specs/<flow_id>/spec.md`), chapter specs (`chapters/<ch_id>/spec.md`), and task worksheets (`tasks/<id>-<slug>.md`) are the sole authority for Flow state and commits.
-- Batch edits across the active chapter (`1..4` tasks) in one pass, then validate once with the **Fast Chapter Gate** (`< 60s`, scoped to touched languages: Ruff and Mypy on touched Python files, `cargo clippy -p <crate>` on touched crates, `make lint-ts` when `src/ts/` changed, plus targeted unit tests); reserve **Full Release Gate** runs (`make lint-all`, `make stubtest`, `make check`, `> 60s`, or Docker-backed suites) for `/flow:finish` or CI.
+- Batch edits across the active chapter (`1..4` tasks) in one pass, then validate once with the **Fast Chapter Gate** (`< 60s`, scoped to touched languages: Ruff and Mypy on touched Python files, `cargo clippy -p <crate>` on touched crates, `make lint-ts` when `src/ts/` changed, plus targeted unit tests); reserve the **Full Release Gate** (tier 4 below, anything over 60 seconds, and Docker-backed suites) for `/flow:finish` or CI.
 - Rebuild touched PyO3 extensions via `make dev` (or `uv run --no-sync maturin develop --uv -m src/rs/<crate>/Cargo.toml`) after any Rust edit before running `pytest` or `stubtest`.
 - Test through public seams in canonical module test files; never mock the system under test, write tautological assertions, or create standalone `test_*remediation*.py` / `test_*audit*.py` files.
 - In linked `git worktree` checkouts, reuse the symlinked `.venv` via `uv run --no-sync` without running `make install`; edit worktree `.agents/` directly when `ignore_policy` is `shared`.
@@ -63,60 +72,109 @@ sources:
 
 ```bash
 # 1. Bootstrap & Native PyO3 Extension Rebuild (primary checkout; symlinked in linked worktrees)
-make setup-env                                                        # Configure public registries where needed; no-op elsewhere
-make install                                                          # destroy + clean + setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc --group polars, ts-install/build, dev
-make dev                                                              # cargo build non-extension crates + maturin develop across all 17 PyO3 extensions
-make dev-ext EXT=postgres                                             # Rebuild one native extension in debug mode (core|bundler|storage|mysql|bigquery|databricks|db2|mssql|spanner|duckdb|mongodb|oracle|postgres|sqlite|redis|valkey|sybase)
-make upgrade                                                          # uv lock --upgrade + uv sync, cargo update, bun update
-make clean                                                            # Remove Python/Rust/TS build artifacts and caches (keeps .venv)
-make release bump=patch                                               # Non-main branch only: check metadata, bump version, relock uv/cargo, build docs
-make release                                                          # Finalize the current X.Y.Z-(alpha|beta|rc).N pre-release as X.Y.Z
-make pre-release version=0.12.0-alpha.1                               # Start or advance a pre-release
+# Configure public registries where needed; no-op elsewhere
+make setup-env
+# destroy + clean + setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc --group polars, ts-install/build, dev
+make install
+# cargo build non-extension crates + maturin develop across all 17 PyO3 extensions
+make dev
+# Rebuild one native extension in debug mode (core|bundler|storage|mysql|bigquery|databricks|db2|mssql|spanner|duckdb|mongodb|oracle|postgres|sqlite|redis|valkey|sybase)
+make dev-ext EXT=postgres
+# uv lock --upgrade + uv sync, cargo update, bun update
+make upgrade
+# Remove Python/Rust/TS build artifacts and caches (keeps .venv)
+make clean
+# Non-main branch only: check metadata, bump version, relock uv/cargo, build docs
+make release bump=patch
+# Finalize the current X.Y.Z-(alpha|beta|rc).N pre-release as X.Y.Z
+make release
+# Start or advance a pre-release
+make pre-release version=0.12.0-alpha.1
 
 # 2. Fast Chapter Gate (< 60s — run once per chapter batch, only for the languages the chapter touched)
-uv run --no-sync ruff check <files> && uv run --no-sync ruff format --check <files>        # Python lint and format on touched files
-uv run --no-sync mypy <files>                                                              # Python types on touched files
-uv run --no-sync pytest src/py/tests/unit/server/test_dispatch.py -q                       # Targeted Python unit test file
-(cd src/rs && cargo fmt --all -- --check && cargo clippy -p vertebra-core --all-targets -- -D warnings)  # Rust fmt + Clippy on the touched crate
-cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core                              # Targeted Rust crate test suite
-make lint-ts && make ts-test                                                               # TypeScript Biome + tsc and Vitest, only when src/ts/ changed
-make review-check                                                                          # Review manifests, skills, agents, and OKF bundle, only when .agents/ changed
-make review-route                                                                          # Route changed files to owning review areas and shards (BASE=origin/main)
+# Python lint and format on touched files
+uv run --no-sync ruff check <files> && uv run --no-sync ruff format --check <files>
+# Python types on touched files
+uv run --no-sync mypy <files>
+# Targeted Python unit test file
+uv run --no-sync pytest src/py/tests/unit/server/test_dispatch.py -q
+# Rust fmt + Clippy on the touched crate
+(cd src/rs && cargo fmt --all -- --check && cargo clippy -p vertebra-core --all-targets -- -D warnings)
+# Targeted Rust crate test suite
+cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core
+# TypeScript Biome + tsc and Vitest, only when src/ts/ changed
+make lint-ts && make ts-test
+# Check review manifests, skills, agents and relative Markdown links in every bundle index, including specs/index.md
+make review-check
+# Route changed files to owning review areas and shards (BASE=origin/main)
+make review-route
 
 # 3. Scoped Engine, Wheel & Documentation Gates
-make sqlite-test     # vertebra-sqlite Rust tests, stubtest, and Python suites (make sqlite-wheel-check for wheel isolation)
-make duckdb-test     # vertebra-duckdb Rust tests, stubtest, and Python suites (make duckdb-wheel-check)
-make mysql-test      # vertebra-mysql Rust tests, stubtest, and Python suites (make mysql-wheel-check)
-make mssql-test      # vertebra-mssql Rust tests, stubtest, and Python suites (make mssql-wheel-check)
-make oracle-test     # vertebra-oracle Rust tests, stubtest, and Python Oracle suites (make oracle-wheel-check)
-make postgres-test   # vertebra-postgres Rust tests and _postgres stubtest (make postgres-wheel-check)
-make redis-test      # vertebra-redis Rust tests, stubtest, and Python Redis/queue suites (make redis-wheel-check)
-make valkey-test     # vertebra-valkey Rust tests, stubtest, and Python Valkey/queue suites (make valkey-wheel-check)
-make databricks-test # vertebra-databricks Rust tests, stubtest, and Python unit tests (make databricks-wheel-check)
-make db2-test        # vertebra-db2 Rust tests, stubtest, and Python unit tests (make db2-wheel-check)
-make mongodb-test    # vertebra-mongodb Rust tests, stubtest, and Python unit/conformance suites (make mongodb-wheel-check)
-make sybase-test     # vertebra-sybase Rust tests, stubtest, and Python unit/conformance suites (make sybase-wheel-check)
-make core-wheel-check # Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run (plus make <pkg>-wheel-check via verify_wheels.py for all 16 companion crates)
-make db-conformance  # Live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2|sybase> [VERSION=<v>])
-make postgres-bench-check # Criterion postgres_native test mode + comparator tests (make postgres-bench for live run)
-make docs            # Scan public docstrings (.pyi-only --check-overloads), check diagrams and CLI docs, build Zensical site, run postbuild, and verify artifacts
-make docs-check      # make docs + live zensical serve HTTP 200 check (make docs-serve, make docs-clean, make docs-rust)
+# vertebra-sqlite Rust tests, stubtest, and Python suites (make sqlite-wheel-check for wheel isolation)
+make sqlite-test
+# vertebra-duckdb Rust tests, stubtest, and Python suites (make duckdb-wheel-check)
+make duckdb-test
+# vertebra-mysql Rust tests, stubtest, and Python suites (make mysql-wheel-check)
+make mysql-test
+# vertebra-mssql Rust tests, stubtest, and Python suites (make mssql-wheel-check)
+make mssql-test
+# vertebra-oracle Rust tests, stubtest, and Python Oracle suites (make oracle-wheel-check)
+make oracle-test
+# vertebra-postgres Rust tests and _postgres stubtest (make postgres-wheel-check)
+make postgres-test
+# vertebra-redis Rust tests, stubtest, and Python Redis/queue suites (make redis-wheel-check)
+make redis-test
+# vertebra-valkey Rust tests, stubtest, and Python Valkey/queue suites (make valkey-wheel-check)
+make valkey-test
+# vertebra-databricks Rust tests, stubtest, and Python unit tests (make databricks-wheel-check)
+make databricks-test
+# vertebra-db2 Rust tests, stubtest, and Python unit tests (make db2-wheel-check)
+make db2-test
+# vertebra-mongodb Rust tests, stubtest, and Python unit/conformance suites (make mongodb-wheel-check)
+make mongodb-test
+# vertebra-sybase Rust tests, stubtest, and Python unit/conformance suites (make sybase-wheel-check)
+make sybase-test
+# Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run (plus make <pkg>-wheel-check via verify_wheels.py for all 16 companion crates)
+make core-wheel-check
+# Live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2|sybase> [VERSION=<v>])
+make db-conformance
+# Criterion postgres_native test mode + comparator tests (make postgres-bench for live run)
+make postgres-bench-check
+# Scan public docstrings (.pyi-only --check-overloads), check diagrams and CLI docs, build Zensical site, run postbuild, and verify artifacts
+make docs
+# make docs + live zensical serve HTTP 200 check (make docs-serve, make docs-clean, make docs-rust)
+make docs-check
 
 # 4. Full Release Gate (run once at /flow:finish or CI, never per-step) & Benchmarks
-make lint-all                                                         # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs), including workspace Clippy with --features tls,http3,compression,gcp,vertebra-mysql/test-server and Pyright
-make lint                                                             # Auto-fix Biome, Ruff, rustfmt + Clippy, then TS typecheck, Mypy, bare Pyright, check_extras, check_package_metadata, 17-ext stubtest, and review-check
-make stubtest                                                         # 17-extension fail-loud mypy.stubtest against already-built extensions (run make dev first after Rust or .pyi changes)
-make rs-test                                                          # Clean /dev/shm/{test-*,*vertebra*}, then cargo test --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
-make py-test                                                          # Run pytest src/py/tests against already-built native extensions (no rebuild or stubtest; run make dev after Rust changes)
-make test                                                             # rs-test + py-test + ts-test
-make coverage                                                         # pytest --cov -> coverage.xml + htmlcov/
-make check                                                            # dev + lint + rs-test + ts-test + coverage (single stubtest and single pytest run)
-make build                                                            # ts-build, release cargo build, maturin develop -r across extensions, uv build (make build-pgo for PGO)
-make bench-tools                                                      # Check and install missing benchmark load drivers (oha, h2load, ghz, k6)
-make bench                                                            # make build + bench-run (also bench-run, bench-all, bench-all-run, bench-ft, rs-bench, bench-micro, bench-baseline [NAME=pre-cleanup], bench-check [BASELINE=pre-cleanup], bench-report)
+# Composed read-only CI gate (lint-ts lint-py stubtest lint-rs), including workspace Clippy with --features tls,http3,compression,gcp,vertebra-mysql/test-server and Pyright
+make lint-all
+# Auto-fix Biome, Ruff, rustfmt + Clippy, then TS typecheck, Mypy, bare Pyright, check_extras, check_package_metadata, 17-ext stubtest, and review-check
+make lint
+# 17-extension fail-loud mypy.stubtest against already-built extensions (run make dev first after Rust or .pyi changes)
+make stubtest
+# Clean /dev/shm/{test-*,*vertebra*}, then cargo test --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
+make rs-test
+# Run pytest src/py/tests against already-built native extensions (no rebuild or stubtest; run make dev after Rust changes)
+make py-test
+# rs-test + py-test + ts-test
+make test
+# pytest --cov -> coverage.xml + htmlcov/
+make coverage
+# dev + lint + rs-test + ts-test + coverage (single stubtest and single pytest run)
+make check
+# ts-build, release cargo build, maturin develop -r across extensions, uv build (make build-pgo for PGO)
+make build
+# Check and install missing benchmark load drivers (oha, h2load, ghz, k6)
+make bench-tools
+# make build + bench-run (also bench-run, bench-all, bench-all-run, bench-ft, rs-bench, bench-micro, bench-baseline [NAME=pre-refactor], bench-check [BASELINE=pre-refactor], bench-report)
+make bench
+# Run the core, HTTP (including static_serving) and PostgreSQL Criterion suites
+make rs-bench
 ```
 
 ## Enabled Static Lint & Type Enforcement
+
+Use native Python annotations. Quote individual forward references and types imported under `TYPE_CHECKING`. Omit `from __future__ import annotations` in application code, tools, tests and examples.
 
 `make lint-all` composes `lint-ts`, `lint-py`, `stubtest`, and `lint-rs` ([`Makefile`](../../../Makefile)[^src-makefile]):
 
@@ -140,10 +198,14 @@ make bench                                                            # make bui
 ## GitHub Actions CI Tiers & Caching
 
 - **Single Native Build per Python Version**: `.github/workflows/ci.yml` builds wheels once in `build-native` via `tools/scripts/build_ci_wheels.py build` (`maturin build --strip --auditwheel skip --profile dev`) and shares them (`retention-days: 1`) across `test-python` (`-n auto --dist loadscope`), `verify-wheels`, and database conformance jobs (`uv sync --frozen --no-install-local`).
-- **Reusable Actions & Profiles**: `.github/actions/setup-rust-build` configures fast linkers, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, optional remote `sccache`, and `Swatinem/rust-cache@v2` (`save-if` on `main`); `.github/actions/setup-python-env` handles Python setup. `src/rs/Cargo.toml` defines `[profile.ci]` (`opt-level = 2`, `lto = false`, `codegen-units = 16`, `strip = "symbols"`) and `[profile.release]` (`lto = "thin"`, `codegen-units = 4`).
+- **Reusable Actions & Profiles**: `.github/actions/setup-rust-build` configures fast linkers, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, optional remote `sccache`, and `Swatinem/rust-cache@v2` (`save-if` on `main`); `.github/actions/setup-python-env` handles Python setup. `src/rs/Cargo.toml` sets `[profile.release]` to full LTO, one codegen unit, optimization level 3 and `panic = "unwind"`.
 - **PR vs. Full Matrix**: Lightweight lint, TypeScript, docs, and cleanup jobs run on `ubuntu-slim`. Pull requests run a lean tier (`3.12`, `3.14t`, `3.15t`; PostgreSQL `14` and `18`; representative DB rows). Add label `full-ci` for the full Python/database/macOS matrix or `macos` for macOS Rust tests (`push` to `main` and nightly runs execute the full matrix). `.github/workflows/cache-cleanup.yml` prunes closed-PR caches.
 
 ## Direct Markdown Continuity & Chapter-Batch Loop
+
+Quote commit hashes in YAML frontmatter. A short SHA such as `"298148e2"` becomes a number in some YAML parsers if left unquoted. Check `missing_commits` and `problems` in `flow sync --dry-run --flow <flow_id> --json` before closeout.
+
+Use a checkout with a populated Git index for review checks. The validator uses `git ls-files` to resolve suppression scopes. A bare archive of the sources can falsely report that no files match a scope [^review-index].
 
 1. Resolve `.agents/setup-state.json` (`bundle_root: ".agents/bundles"`, `ignore_policy: "shared"`), read [`.agents/bundles/index.md`](../index.md), and load only the active chapter's `spec.md` and `tasks/*.md`.
 2. Run preflight checks (`chapter_dependencies_closed_and_reviewed`, `chapter_planning_status_complete`, `dependencies_closed`, `worksheet_complete`, `verification_strategy_declared`, `plan_identity_matches`, `target_symbols_exist`).
@@ -158,3 +220,4 @@ Provenance sources: [`Makefile`](../../../Makefile)[^src-makefile], [`src/rs/Car
 [^src-pyproject-toml]: `pyproject.toml` — Python package metadata, dependencies, and tool configuration.
 [^src-cargo-toml]: `src/rs/Cargo.toml` — Rust crate manifest (src/rs/Cargo.toml).
 [^src-package-json]: `src/ts/vertebra-client/package.json` — TypeScript package manifest (src/ts/vertebra-client/package.json).
+[^review-index]: `tools/scripts/review_setup/_loaders.py::_get_tracked_files` — Git inventory for review scope checks.

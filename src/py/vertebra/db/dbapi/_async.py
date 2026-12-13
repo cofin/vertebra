@@ -1,7 +1,5 @@
 """Standalone asynchronous PEP 249 DB-API 2.0 connection and module."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 

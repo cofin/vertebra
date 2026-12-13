@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use vertebra_db::py_async::{
-    ReadyAwaitable, TaskAwaitable, ready_ok, spawn_rust_db_task_with_attr_and_cancel,
+    ReadyAwaitable, TaskAwaitable, ready_ok, spawn_blocking_completion_with_cancel,
 };
 
 use crate::client::{SQLITE_COMPLETION_DRAINER_ATTR, extract_params_sequence};
@@ -27,7 +27,7 @@ enum CursorStateError {
 /// Buffered result and PEP 249 attributes shared by the sync and async cursors.
 struct CursorState {
     closed: bool,
-    columns: Option<Vec<String>>,
+    columns: Option<Arc<[String]>>,
     description: Option<Py<PyTuple>>,
     rows: VecDeque<Vec<SqliteValue>>,
     rowcount: i64,
@@ -270,7 +270,7 @@ impl SyncSQLiteCursor {
         if let Some(cached) = &state.description {
             return Ok(Some(cached.clone_ref(py)));
         }
-        if state.columns.as_deref() == Some(columns.as_slice()) {
+        if state.columns.as_deref() == Some(&*columns) {
             state.description = Some(built.clone_ref(py));
         }
         Ok(Some(built))
@@ -375,25 +375,26 @@ impl SyncSQLiteCursor {
 struct ExecutingGuard {
     state: Arc<Mutex<CursorState>>,
     executing: Arc<AtomicBool>,
-    settled: Arc<AtomicBool>,
+    settled: AtomicBool,
 }
 
 impl ExecutingGuard {
-    fn settle_with(self, apply: impl FnOnce(&mut CursorState)) {
+    fn settle_with(&self, apply: impl FnOnce(&mut CursorState)) {
         let mut state = self.state.lock();
-        apply(&mut state);
-        self.settled.store(true, Ordering::Release);
+        // Cancellation and completion race to settle one statement. A late completion
+        // must never overwrite a result from a subsequent execute on the same cursor.
+        if !self.settled.swap(true, Ordering::AcqRel) {
+            apply(&mut state);
+            self.executing.store(false, Ordering::Release);
+        }
     }
 }
 
 impl Drop for ExecutingGuard {
     fn drop(&mut self) {
         if !self.settled.load(Ordering::Acquire) {
-            let mut state = self.state.lock();
-            state.clear_result();
-            self.settled.store(true, Ordering::Release);
+            self.settle_with(CursorState::clear_result);
         }
-        self.executing.store(false, Ordering::Release);
     }
 }
 
@@ -435,7 +436,7 @@ impl AsyncSQLiteCursor {
         Ok(ExecutingGuard {
             state: Arc::clone(&self.state),
             executing: Arc::clone(&self.executing),
-            settled: Arc::new(AtomicBool::new(false)),
+            settled: AtomicBool::new(false),
         })
     }
 
@@ -454,30 +455,34 @@ impl AsyncSQLiteCursor {
     {
         let this = slf.get();
         let pool = Arc::clone(&this.pool);
+        // BEGIN and the statement each claim a worker slot. Keep the statement
+        // cancellable across the handoff even when BEGIN has already returned.
+        let begin_id = begin.then(|| pool.next_op_id());
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
-        let cancel_state = Arc::clone(&this.state);
-        let cancel_settled = Arc::clone(&guard.settled);
         let cursor = slf.clone().unbind();
-
-        spawn_rust_db_task_with_attr_and_cancel(
+        let guard = Arc::new(guard);
+        let cancel_guard = Arc::clone(&guard);
+        spawn_blocking_completion_with_cancel(
             slf.py(),
-            async move {
-                let joined = tokio::task::spawn_blocking(move || {
-                    if begin && !pool.in_transaction() {
-                        pool.begin_with_op_id(op_id, "IMMEDIATE".to_string())?;
+            move || {
+                let result = (|| {
+                    if let Some(id) = begin_id {
+                        if pool.in_transaction() {
+                            pool.discard_op(id);
+                        } else {
+                            pool.begin_with_op_id(id, "IMMEDIATE".to_string())
+                                .inspect_err(|_| pool.discard_op(op_id))?;
+                        }
                     }
                     run(&pool, op_id)
-                })
-                .await;
-                let result =
-                    joined.unwrap_or_else(|e| Err(SqliteClientError::operational(e.to_string())));
+                })();
                 match result {
                     Ok(outcome) => Ok((outcome, guard)),
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |_py, (outcome, guard): (StatementOutcome, ExecutingGuard)| {
+            move |_py, (outcome, guard): (StatementOutcome, Arc<ExecutingGuard>)| {
                 guard.settle_with(|state| {
                     if state.closed {
                         state.clear_result();
@@ -487,19 +492,25 @@ impl AsyncSQLiteCursor {
                 });
                 Ok(cursor.into_any())
             },
-            |py, (err, guard): (SqliteClientError, ExecutingGuard)| {
+            |py, (err, guard): (SqliteClientError, Arc<ExecutingGuard>)| {
                 guard.settle_with(CursorState::clear_result);
                 err.into_py_err(py)
             },
             move || {
                 cancel_pool.cancel_operation(op_id);
-                let mut state = cancel_state.lock();
-                if !cancel_settled.load(Ordering::Acquire) {
-                    state.clear_result();
+                if let Some(id) = begin_id {
+                    cancel_pool.cancel_operation(id);
                 }
+                cancel_guard.settle_with(CursorState::clear_result);
             },
             SQLITE_COMPLETION_DRAINER_ATTR,
         )
+        .inspect_err(|_| {
+            this.pool.discard_op(op_id);
+            if let Some(id) = begin_id {
+                this.pool.discard_op(id);
+            }
+        })
     }
 }
 
@@ -522,7 +533,7 @@ impl AsyncSQLiteCursor {
         if let Some(cached) = &state.description {
             return Ok(Some(cached.clone_ref(py)));
         }
-        if state.columns.as_deref() == Some(columns.as_slice()) {
+        if state.columns.as_deref() == Some(&*columns) {
             state.description = Some(built.clone_ref(py));
         }
         Ok(Some(built))

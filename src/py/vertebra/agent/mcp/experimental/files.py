@@ -104,7 +104,7 @@ class DownloadFile(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     name: str | None = None
 
 
-class UploadRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class UploadRecord(msgspec.Struct, frozen=True, kw_only=True):
     """Bind a staged grant to the original and effective arguments and caller."""
 
     identifier: str

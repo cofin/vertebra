@@ -1,7 +1,5 @@
 """PostgreSQL event queue store and LISTEN/NOTIFY event backends over native notifications."""
 
-from __future__ import annotations
-
 import asyncio
 import collections
 import contextlib
@@ -102,7 +100,7 @@ class PostgresEventQueueStore(BaseEventQueueStore["PostgresSyncConfig | Postgres
         """Return PostgreSQL partial pending-index DDL for the event queue table."""
         return self._index_ddl()
 
-    def get_companion_indexes(self) -> list[CompanionIndex]:
+    def get_companion_indexes(self) -> "list[CompanionIndex]":
         """Return companion partial index descriptors for the PostgreSQL event queue table."""
         schema_name, bare_table = self._split_table_name()
         return [
@@ -207,7 +205,7 @@ class PostgresSyncEventsBackend(SyncEventBackendProtocol):
 
     def __init__(
         self,
-        config: PostgresSyncConfig,
+        config: "PostgresSyncConfig",
         *,
         source: SyncPostgresNotificationSource | None = None,
         queue: PostgresEventQueueStore | None = None,
@@ -453,7 +451,7 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
 
     def __init__(
         self,
-        config: PostgresAsyncConfig,
+        config: "PostgresAsyncConfig",
         *,
         source: AsyncPostgresNotificationSource | None = None,
         queue: PostgresEventQueueStore | None = None,

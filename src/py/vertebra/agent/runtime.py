@@ -4,8 +4,6 @@ This module provides the core execution harness for autonomous agents and agent 
 managing model generation, parallel tool execution, retry backoff, and human-in-the-loop gates.
 """
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import math
@@ -60,7 +58,7 @@ type ToolApprovalHandler = Callable[
 ]
 
 
-class ModelDelta(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
+class ModelDelta(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     """Incremental chunk produced by a model provider during chat streaming."""
 
     event_type: Literal["delta", "thought", "tool_call", "usage"]
@@ -119,7 +117,7 @@ class BatchedModelProvider(Protocol):
         ...
 
 
-class AgentStreamFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
+class AgentStreamFrame(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     """Wire frame streamed to subscribers during an active agent turn."""
 
     turn_id: str
@@ -188,7 +186,7 @@ class RetryPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return float(max(0.0, delay + random.uniform(-jitter, jitter)))
 
 
-class TurnRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class TurnRequest(msgspec.Struct, frozen=True, kw_only=True):
     """Input payload initiating a conversation turn."""
 
     prompt: str = ""
@@ -225,7 +223,7 @@ class TurnRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return self.history or self.messages
 
 
-class TurnResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class TurnResponse(msgspec.Struct, frozen=True, kw_only=True):
     """Result of completing or pausing an agent conversation turn."""
 
     turn_id: str
@@ -353,7 +351,7 @@ class AgentRuntime:
         self,
         request: TurnRequest,
         context: AgentContext | None,
-        relay: _TurnRelay | None,
+        relay: "_TurnRelay | None",
         *,
         extra_tools: tuple[Tool, ...] = (),
         approval_handler: ToolApprovalHandler | None = None,
@@ -411,11 +409,11 @@ class AgentRuntime:
         self,
         request: TurnRequest,
         context: AgentContext | None,
-        relay: _TurnRelay | None,
+        relay: "_TurnRelay | None",
         *,
         extra_tools: tuple[Tool, ...] = (),
         approval_handler: ToolApprovalHandler | None = None,
-    ) -> _TurnState:
+    ) -> "_TurnState":
         resolved_context = context or AgentContext.current()
         cancellation = resolved_context.cancellation_token if resolved_context is not None else None
         turn_id = request.turn_id or f"turn-{secrets.token_hex(6)}"
@@ -450,7 +448,7 @@ class AgentRuntime:
             approval_handler=approval_handler,
         )
 
-    async def _model_step(self, state: _TurnState, tools: list[Tool]) -> list[ToolCall]:
+    async def _model_step(self, state: "_TurnState", tools: list[Tool]) -> list[ToolCall]:
         if self.compaction_hook is not None:
             state.messages = list(self.compaction_hook(state.messages))
         provider = self.model_providers.get(state.active_agent.name, self.model_provider)
@@ -512,7 +510,7 @@ class AgentRuntime:
 
     async def _execute_step_calls(
         self,
-        state: _TurnState,
+        state: "_TurnState",
         tools: list[Tool],
         step_calls: list[ToolCall],
     ) -> bool:
@@ -581,7 +579,7 @@ class AgentRuntime:
 
     async def _authorize_step_calls(
         self,
-        state: _TurnState,
+        state: "_TurnState",
         tools: Sequence[Tool],
         step_calls: list[ToolCall],
     ) -> str | None:
@@ -668,7 +666,7 @@ class AgentRuntime:
             state.status = "confirmation_required"
         return None
 
-    def _apply_agent_transfer(self, state: _TurnState, step_results: Sequence[ToolResult]) -> None:
+    def _apply_agent_transfer(self, state: "_TurnState", step_results: Sequence[ToolResult]) -> None:
         if not (isinstance(self.agent, AgentGroup) and state.active_agent.name == self.agent.default_agent):
             return
         for result in step_results:
@@ -694,7 +692,7 @@ class AgentRuntime:
                     break
 
     @staticmethod
-    def _finish_turn(state: _TurnState) -> TurnResponse:
+    def _finish_turn(state: "_TurnState") -> TurnResponse:
         return TurnResponse(
             turn_id=state.turn_id,
             session_id=state.session_id,
@@ -712,7 +710,7 @@ class AgentRuntime:
         )
 
     @staticmethod
-    def _budget_exceeded(state: _TurnState, step_calls: Sequence[ToolCall]) -> bool:
+    def _budget_exceeded(state: "_TurnState", step_calls: Sequence[ToolCall]) -> bool:
         budget = state.budget
         usage = state.usage
         return (
@@ -728,7 +726,7 @@ class AgentRuntime:
         )
 
     @staticmethod
-    async def _emit_tool_calls(state: _TurnState, step_calls: Sequence[ToolCall]) -> None:
+    async def _emit_tool_calls(state: "_TurnState", step_calls: Sequence[ToolCall]) -> None:
         relay = state.relay
         if relay is None:
             return
@@ -747,7 +745,7 @@ class AgentRuntime:
             await relay.wait_drained()
 
     @staticmethod
-    async def _emit_tool_results(state: _TurnState, step_results: Sequence[ToolResult]) -> None:
+    async def _emit_tool_results(state: "_TurnState", step_results: Sequence[ToolResult]) -> None:
         relay = state.relay
         if relay is None:
             return
@@ -775,7 +773,7 @@ class AgentRuntime:
         deadline: float,
         observation: dict[str, Any],
         on_delta: Callable[[ModelDelta], None],
-        relay: _TurnRelay | None,
+        relay: "_TurnRelay | None",
     ) -> list[ModelDelta]:
         """Drive one model step with retries and return its validated tool calls."""
         start_batches: Callable[..., AsyncIterator[Sequence[ModelDelta]]] | None = getattr(
@@ -826,10 +824,10 @@ class AgentRuntime:
         instruction: str,
         context: AgentContext | None,
         start: float,
-        attempt: _ModelAttempt,
+        attempt: "_ModelAttempt",
         observation: dict[str, Any],
         on_delta: Callable[[ModelDelta], None],
-        relay: _TurnRelay | None,
+        relay: "_TurnRelay | None",
     ) -> None:
         stream: AsyncIterator[Any] = (
             cast("ModelProvider", provider).stream_chat(messages, tools, instruction, context=context)
@@ -862,7 +860,7 @@ class AgentRuntime:
     def _accept_model_delta(
         cls,
         delta: ModelDelta,
-        attempt: _ModelAttempt,
+        attempt: "_ModelAttempt",
         observation: dict[str, Any],
         on_delta: Callable[[ModelDelta], None],
     ) -> None:

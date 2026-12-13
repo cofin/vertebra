@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-archive
+    at: "2026-12-13T16:44:29Z"
+    commit: 4e918cc9
   - by: agent:flow-learn
     at: "2026-12-12T01:56:52Z"
     commit: 565e5a797
@@ -29,12 +32,18 @@ verified:
     at: "2026-11-04T04:33:00Z"
     commit: f741701
 sources:
+  - id: py-router
+    resource: repo:src/rs/vertebra-py/src/router.rs::PyRouter
+    title: Python binding to the shared Rust router
+  - id: handler-id
+    resource: repo:src/py/vertebra/server/_routing.py::make_handler_id
+    title: FNV-1a handler identity
   - id: src-vertebra-core-src-bridge-rs
-    resource: repo:src/rs/vertebra-core/src/bridge.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/bridge.rs)"
+    resource: repo:src/rs/vertebra-core/src/bridge/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs)"
   - id: src-vertebra-core-src-channel-rs
-    resource: repo:src/rs/vertebra-core/src/channel.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/channel.rs)"
+    resource: repo:src/rs/vertebra-core/src/channel/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs)"
   - id: src-vertebra-core-src-ipc-rs
     resource: repo:src/rs/vertebra-core/src/ipc.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/ipc.rs)"
@@ -83,13 +92,15 @@ sources:
 
 <!-- truth: start -->
 - Never block Tokio worker threads on bounded `BatchBridge` channels, release `SlotView` borrows before polling again, and maintain `Ordering::SeqCst` barriers across Dekker sleep/wake handshakes.
-- Keep `shm_open` names within macOS's 31-byte `PSHMNAMLEN` limit, use `UL_COMPARE_AND_WAIT_SHARED` for every macOS `__ulock` wait and wake, clear `FD_CLOEXEC` on inherited worker ring/pipe descriptors, and keep `matchit 0.9` and Python `_router.py` FNV-1a normalization identical.
+- Keep `shm_open` names within macOS's 31-byte `PSHMNAMLEN` limit, use `UL_COMPARE_AND_WAIT_SHARED` for every macOS `__ulock` wait and wake, and clear `FD_CLOEXEC` on inherited worker ring and pipe descriptors.
+- Unary and streaming responses share the 24-byte `VRE2` header. Upgrade workers and ingress together [^src-vertebra-core-src-transport-ring-pair-rs].
+- Both ingress and the Python `Router` binding use Rust path matching. Typed mount prefixes capture single segments [^src-vertebra-core-src-router-rs][^py-router].
 <!-- truth: end -->
 
 ## 1. `BatchBridge` Deadlock Prevention, `SlotView` Borrow Flag & Dekker `SeqCst` Barriers
 
-- **Never Block Tokio Worker Threads on Bounded `BatchBridge` Channels**: In [`bridge.rs`](../../../../src/rs/vertebra-core/src/bridge.rs)[^src-vertebra-core-src-bridge-rs], `batch_tx` and fallback `resp_tx` must remain **unbounded** (`crossbeam_channel::unbounded` / `tokio::sync::mpsc::unbounded_channel`), with unary completions delivered inline through `BatchResponseSink` / `ResponseSink` and concurrency bounded at ingress by [`BackpressureController`](../../../../src/rs/vertebra-http/src/backpressure.rs)[^src-vertebra-http-src-backpressure-rs]. Bounding `batch_tx` and `resp_tx` causes an ABBA deadlock whenever Tokio worker threads block in `batch_tx.send` while Python blocks in `resp_tx.blocking_send`.
-- **Single Active `SlotView` Borrow & Fast-Empty Check**: [`SpscRing::try_recv_view()`](../../../../src/rs/vertebra-core/src/channel.rs)[^src-vertebra-core-src-channel-rs] borrows the SHM slot in place (`slot_borrowed` flag; `try_recv_view` checks `read_head == write_head` *before* the `slot_borrowed` CAS so empty tier polls never dirty cache lines). Never hold a `SlotView` or `MpmcSlotView` across `await` points or long Python calls.
+- **Never Block Tokio Worker Threads on Bounded `BatchBridge` Channels**: In [`bridge.rs`](../../../../src/rs/vertebra-core/src/bridge/mod.rs)[^src-vertebra-core-src-bridge-rs], `batch_tx` and fallback `resp_tx` must remain **unbounded** (`crossbeam_channel::unbounded` / `tokio::sync::mpsc::unbounded_channel`), with unary completions delivered inline through `BatchResponseSink` / `ResponseSink` and concurrency bounded at ingress by [`BackpressureController`](../../../../src/rs/vertebra-http/src/backpressure.rs)[^src-vertebra-http-src-backpressure-rs]. Bounding `batch_tx` and `resp_tx` causes an ABBA deadlock whenever Tokio worker threads block in `batch_tx.send` while Python blocks in `resp_tx.blocking_send`.
+- **Single Active `SlotView` Borrow & Fast-Empty Check**: [`SpscRing::try_recv_view()`](../../../../src/rs/vertebra-core/src/channel/mod.rs)[^src-vertebra-core-src-channel-rs] borrows the SHM slot in place (`slot_borrowed` flag; `try_recv_view` checks `read_head == write_head` *before* the `slot_borrowed` CAS so empty tier polls never dirty cache lines). Never hold a `SlotView` or `MpmcSlotView` across `await` points or long Python calls.
 - **Store-Load `SeqCst` Barriers (`send_waiters`, `consumer_sleeping`, `active_flags`, `BackpressureController`)**:
   - In `SlotView::release()`, `wait_read_ptr().fetch_add(1, Ordering::SeqCst)` must execute unconditionally before `send_waiters().load(Ordering::SeqCst)`.
   - In [`TieredRingSet`](../../../../src/rs/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs], the producer must call `mark_tier_active(bit)` *before* publishing `write_head` in `try_send_with` and test-and-clear `TieredRingSet::should_notify_and_clear()` (`ShmHeader::consumer_sleeping`) with `SeqCst` *after* `write_head` is visible; otherwise a waking consumer can miss a medium/large/xlarge response when `has_non_small_data()` reads `0`.
@@ -99,7 +110,7 @@ sources:
 
 ## 2. `MpmcRing::has_capacity()` Sequence Check & Padded Sequence Array (`channel.rs`)
 
-- Never use SPSC capacity arithmetic (`write_head - read_head < capacity`) on [`MpmcRing`](../../../../src/rs/vertebra-core/src/channel.rs). In Vyukov's bounded MPMC queue, a slot at `tail = write_head` is available for writing if and only if `(slot.sequence.load(Acquire) as i64) - (tail as i64) >= 0`, and each sequence slot is `CacheLine<AtomicU64>`-padded to eliminate false sharing.
+- Never use SPSC capacity arithmetic (`write_head - read_head < capacity`) on [`MpmcRing`](../../../../src/rs/vertebra-core/src/channel/mod.rs). In Vyukov's bounded MPMC queue, a slot at `tail = write_head` is available for writing if and only if `(slot.sequence.load(Acquire) as i64) - (tail as i64) >= 0`, and each sequence slot is `CacheLine<AtomicU64>`-padded to eliminate false sharing.
 
 ## 3. macOS XNU `shm_open`, `pipe` FDs, `__ulock_wait`, Cache Lines & gVisor `SO_REUSEPORT`
 
@@ -113,17 +124,18 @@ sources:
 
 - **Container `/dev/shm` (`64 MiB` Default) vs `memfd_create` and `/tmp/vtb-*` Overflow**: Docker and Kubernetes default `/dev/shm` to `64 MiB`, whereas Cloud Run and AWS Lambda size in-memory filesystems proportionally to instance memory. On Linux, primary `RingPair` rings use `memfd_create` (`ShmRegion::create`, backed by general cgroup anonymous RAM rather than `/dev/shm`), and [`RingPairConfig::for_environment(worker_count)`](../../../../src/rs/vertebra-core/src/transport/ring_pair.rs) automatically selects `RingPairConfig::default()` (`46 MiB/worker`: `16 MiB` request ring + `30 MiB` `TieredRingConfig::default()`) or `RingPairConfig::compact()` (`12 MiB/worker`: `4 MiB` request ring + `8 MiB` `TieredRingConfig::compact()`) based on `VERTEBRA_SHM_PROFILE`, cgroup `memory.max`, or `/dev/shm` capacity. For oversized single requests (`> 64 KiB`, `VQOV`) and responses (`> 2 MiB`, `VROV`), [`ShmRegion::create_overflow_region`](../../../../src/rs/vertebra-core/src/shm.rs) probes `/dev/shm` free capacity (`statvfs` >= `2 × size + 8 MiB` headroom) and automatically falls back to `/tmp/vtb-*` (`create_file_backed`, or immediately when `VERTEBRA_OVERFLOW_BACKEND=tmp`).
 - **Right-Sized Default Tiers (`>= BatchLimit`) & Dynamic `from_env` Slot Calculation**: [`TieredRingConfig::default()`](../../../../src/rs/vertebra-core/src/tiered_ring.rs)[^src-vertebra-core-src-tiered-ring-rs] allocates `small` `4 KiB × 512` (`511` usable slots, well above `BatchLimit = 64` so a full 64-response batch never parks mid-flush), `medium` `32 KiB × 128`, `large` `256 KiB × 32`, and `xlarge` `2 MiB × 8` (`30 MiB` per direction). `RingPair::from_env` reconstructs `request_slots` and each response tier's `slot_count` from `VERTEBRA_REQ_RING_SIZE` and `VERTEBRA_RESP_RING_{SMALL,MEDIUM,LARGE,XLARGE}_SIZE` via `RingLayout::slots_from_total_size` so child workers attach to both `default` and `compact` ring geometries.
-- **`VRES` / `VRSF` Framing & `ipc.rs` Helpers**: [`ring_pair.rs`](../../../../src/rs/vertebra-core/src/transport/ring_pair.rs) frames SHM responses with a 20-byte `VRES` unary header and a 22-byte `VRSF` stream header (`drain_with` / `drain_frames_with` zero-copy drain), while [`ipc.rs`](../../../../src/rs/vertebra-core/src/ipc.rs)[^src-vertebra-core-src-ipc-rs] provides the `u16` `FLAG_*` stream-frame flag constants (`FLAG_STREAMING`..`FLAG_SSE_ATTACH`) and pub/sub framing helpers (`PUBSUB_STREAM_ID`, `encode_pubsub_message`, `decode_pubsub_message`).
-- **Compression Codec vs Streaming Flag Bits**: [`CompressionCodec`](../../../../src/rs/vertebra-core/src/protocol/codec.rs)[^src-vertebra-core-src-protocol-codec-rs] encodes the batch-slab codec in `CODEC_MASK = 0b11 << 6` (bits 6–7) gated on `flags::COMPRESSED` (bit 1), while `response_flags` (`STREAMING = 1 << 6`, `FINAL = 1 << 7`, `HEADERS_SENT = 1 << 8`, `TRAILERS = 1 << 9`) in [`protocol/mod.rs`](../../../../src/rs/vertebra-core/src/protocol/mod.rs)[^src-vertebra-core-src-protocol-mod-rs] occupy bits 6–9 on `VRSF` / `protocol::response_flags` streaming response frames; always check `flags & flags::COMPRESSED != 0` via `CompressionCodec::from_flags` before reading bits 6–7 as a codec.
+- A `VRE2` frame stores its `u16` flags at byte offset 14. The same 24-byte header travels on every response tier and inside the region named by a `VROV` overflow descriptor. `ResponseData::parse_frame` rejects legacy `VRES` and `VRSF` frames [^src-vertebra-core-src-transport-ring-pair-rs].
+- Decode response flags with `ipc::FLAG_*`. Bits 6 and 7 denote `FLAG_SSE_PUBLISH` and `FLAG_SSE_ATTACH` [^src-vertebra-core-src-ipc-rs]. In the separate `u32` request batch flags, `CompressionCodec::from_flags` reads those bits only when `flags::COMPRESSED` is set [^src-vertebra-core-src-protocol-mod-rs][^src-vertebra-core-src-protocol-codec-rs].
 
-## 5. `matchit 0.9` Catch-All Syntax (`routing.rs`)
+## 5. Route matching and mount precedence
 
-- `matchit 0.9` uses `{name}` for single segments and `{*name}` for catch-all parameters. Always register routes through [`vertebra_core::router::normalize_typed_path()`](../../../../src/rs/vertebra-core/src/router.rs)[^src-vertebra-core-src-router-rs] (called by `Router::from_table` in [`vertebra-http/src/routing.rs`](../../../../src/rs/vertebra-http/src/routing.rs)[^src-vertebra-http-src-routing-rs]), which rewrites `:name`, `*name`, `{name:type}`, and `{name:path}` into `{name}` / `{*name}`. Never call `matchit::Router::insert` directly with unnormalized paths. Mount prefixes never enter matchit: `Router::from_table` keeps them in a longest-first list and rejects a prefix with a path parameter.
+- Ingress re-exports the core router and `PyRouter.resolve` calls `Router::resolve_str`. `normalize_request_path` collapses repeated slashes and folds trailing slashes for lookup. `make_handler_id` uses FNV-1a for handler identity [^src-vertebra-http-src-routing-rs][^py-router][^handler-id].
+- `normalize_typed_path` converts `:name`, `*name`, `{name:type}` and `{name:path}` into `matchit` segment or catch-all syntax. Mount prefixes have separate rules. `/tenants/{tenant_id:int}` captures an integer segment. `compile_mount` rejects catch-alls such as `{rest:path}` and `{*rest}`. `sort_mounts` prioritizes static segment count, depth, static prefixes and static byte length, then registration order [^src-vertebra-core-src-router-rs].
 
 Provenance sources: [^src-vertebra-http-src-dispatcher-shm-rs].
 
-[^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge.rs).
-[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel.rs` — Rust implementation module (src/rs/vertebra-core/src/channel.rs).
+[^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs).
+[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs).
 [^src-vertebra-core-src-ipc-rs]: `src/rs/vertebra-core/src/ipc.rs` — Rust implementation module (src/rs/vertebra-core/src/ipc.rs).
 [^src-vertebra-core-src-shm-rs]: `src/rs/vertebra-core/src/shm.rs` — Rust implementation module (src/rs/vertebra-core/src/shm.rs).
 [^src-vertebra-core-src-notify-rs]: `src/rs/vertebra-core/src/notify.rs` — Rust implementation module (src/rs/vertebra-core/src/notify.rs).
@@ -138,3 +150,5 @@ Provenance sources: [^src-vertebra-http-src-dispatcher-shm-rs].
 [^src-vertebra-http-src-server-rs]: `src/rs/vertebra-http/src/server.rs` — Rust implementation module (src/rs/vertebra-http/src/server.rs).
 [^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-http/src/routing.rs` — Rust implementation module (src/rs/vertebra-http/src/routing.rs).
 [^src-vertebra-http-src-dispatcher-shm-rs]: `src/rs/vertebra-http/src/dispatcher/shm.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm.rs).
+[^py-router]: `src/rs/vertebra-py/src/router.rs::PyRouter` — Python binding to the shared Rust router.
+[^handler-id]: `src/py/vertebra/server/_routing.py::make_handler_id` — FNV-1a handler identity.

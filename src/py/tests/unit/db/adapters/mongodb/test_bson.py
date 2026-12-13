@@ -1,7 +1,5 @@
 """Runtime tests for vertebra._mongodb module flags, exports, BSON wrappers, and codec functions."""
 
-from __future__ import annotations
-
 import datetime
 import decimal
 import re

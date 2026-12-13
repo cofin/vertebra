@@ -181,7 +181,7 @@ impl<'py> PyArrowDecodeHelpers<'py> {
     }
 }
 
-fn arrow_array_value_to_py<'py>(
+pub(super) fn arrow_array_value_to_py<'py>(
     py: Python<'py>,
     arr: &dyn Array,
     row: usize,

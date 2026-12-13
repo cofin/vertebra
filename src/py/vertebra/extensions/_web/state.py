@@ -1,7 +1,5 @@
 """Shared application state and mount-path helpers for ASGI web extensions."""
 
-from __future__ import annotations
-
 import contextlib
 from types import SimpleNamespace
 from typing import Any

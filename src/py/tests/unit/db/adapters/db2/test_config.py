@@ -1,7 +1,5 @@
 """Unit tests for ``DB2_DIALECT_TAG``, ``DB2Config``, and Db2 registry URL dispatch."""
 
-from __future__ import annotations
-
 from typing import Any, cast
 
 import pytest

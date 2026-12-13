@@ -1,7 +1,5 @@
 """Live PostgreSQL wal_level=logical CDC acceptance tests for AsyncPostgresChangeStreamSource."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import os

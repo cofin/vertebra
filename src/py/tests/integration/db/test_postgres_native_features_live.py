@@ -1,7 +1,5 @@
 """Live PostgreSQL acceptance tests for binary COPY, VTBARROW SHM, LISTEN/NOTIFY, pgvector, and PgBouncer."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import os
@@ -10,9 +8,12 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Literal
 
+import msgspec
 import pyarrow as pa
 import pytest
 
+from tests.unit.db._doubles import settle
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.postgres import (
     ARROW_SHM_THRESHOLD_ROWS,
     AsyncPostgresNotificationSource,
@@ -30,6 +31,7 @@ from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 
 _DOCKER_ENV = "VERTEBRA_CONFORMANCE_DOCKER"
+_POSTGRES_DSN_ENV = "VERTEBRA_CONFORMANCE_POSTGRES_DSN"
 _PGVECTOR_DSN_ENV = "VERTEBRA_CONFORMANCE_PGVECTOR_DSN"
 _PGBOUNCER_DSN_ENV = "VERTEBRA_CONFORMANCE_PGBOUNCER_DSN"
 
@@ -45,18 +47,22 @@ def _ensure_postgres_extension_for_live() -> None:
         pytest.skip(reason)
 
 
-@pytest.fixture
-def pgvector_config(request: pytest.FixtureRequest) -> PostgreSQLConfig:
-    """Resolve a live pgvector PostgreSQL config from env or Docker fixture."""
+def _live_postgres_config(request: pytest.FixtureRequest, dsn_env: str, fixture: str) -> PostgreSQLConfig:
     _ensure_postgres_extension_for_live()
-    env_dsn = os.environ.get(_PGVECTOR_DSN_ENV, "").strip()
+    env_dsn = os.environ.get(dsn_env, "").strip()
     if env_dsn:
         return PostgreSQLConfig.from_url(env_dsn)
     if os.environ.get(_DOCKER_ENV) == "1":
-        cfg = request.getfixturevalue("vtb_pgvector_config")
+        cfg = request.getfixturevalue(fixture)
         assert isinstance(cfg, PostgreSQLConfig)
         return cfg
-    pytest.skip(f"Live pgvector tests require {_PGVECTOR_DSN_ENV} or {_DOCKER_ENV}=1")
+    pytest.skip(f"Live PostgreSQL tests require {dsn_env} or {_DOCKER_ENV}=1")
+
+
+@pytest.fixture
+def pgvector_config(request: pytest.FixtureRequest) -> PostgreSQLConfig:
+    """Resolve a live pgvector PostgreSQL config from env or Docker fixture."""
+    return _live_postgres_config(request, _PGVECTOR_DSN_ENV, "vtb_pgvector_config")
 
 
 def _resolve_pgbouncer_config_pair(
@@ -230,3 +236,53 @@ async def test_live_pgbouncer_unnamed_statement_and_capability_guards(
             with pytest.raises(InterfaceError, match="Statement"):
                 async with driver.transaction():
                     await driver.select_value("SELECT 1")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_live_postgres_wire_projection(request: pytest.FixtureRequest, mode: Literal["sync", "async"]) -> None:
+    """Project JSONB and UUID values through the pool and a transaction-local table."""
+
+    class Record(msgspec.Struct, kw_only=True):
+        doc: msgspec.Raw
+        id: uuid.UUID
+
+    config = _live_postgres_config(request, _POSTGRES_DSN_ENV, "vtb_postgres_18_config")
+    driver = (SyncPostgreSQLDriver if mode == "sync" else AsyncPostgreSQLDriver)(config)
+    key = uuid.uuid4()
+    doc = {"nested": [True, None, 3]}
+    expected = [{"id": str(key), "doc": doc}]
+    sql = """SELECT $1::uuid AS id, '{"nested":[true,null,3]}'::jsonb AS doc"""
+    try:
+        response = await settle(mode, driver.fetch_json_bytes(sql, (key,), status=201))
+        assert isinstance(response, RawJsonResponse)
+        assert response.status == 201
+        assert msgspec.json.decode(response) == expected
+        packed = await settle(mode, driver.fetch_msgpack_bytes(sql, (key,)))
+        assert isinstance(packed, RawMsgPackResponse)
+        assert msgspec.msgpack.decode(packed) == expected
+        await settle(mode, driver.begin())
+        await settle(mode, driver.execute(f"CREATE TEMP TABLE wire_docs ON COMMIT DROP AS {sql}", (key,)))
+        query = "SELECT id, doc FROM wire_docs"
+        assert await settle(mode, driver.execute_tuples(query)) == [(key, doc)]
+        if isinstance(driver, AsyncPostgreSQLDriver):
+            rows, names = await driver.execute_with_description(query, json_decode_mode="raw")
+        else:
+            rows, names = driver.execute_with_description(query, json_decode_mode="raw")
+        assert names == ("id", "doc")
+        assert isinstance(rows[0][1], msgspec.Raw)
+        assert msgspec.json.decode(rows[0][1]) == doc
+        structs = await settle(mode, driver.fetch_structs(query, None, Record, json_decode_mode="raw"))
+        assert structs == [Record(id=key, doc=rows[0][1])]
+        raw = await settle(mode, driver.fetch_raw_json_value("SELECT doc FROM wire_docs"))
+        assert isinstance(raw, RawJsonResponse)
+        assert bytes(raw) == bytes(structs[0].doc)
+        null = await settle(mode, driver.fetch_raw_json_value("SELECT NULL::jsonb"))
+        assert isinstance(null, RawJsonResponse)
+        assert bytes(null) == b"null"
+        assert await settle(mode, driver.fetch_raw_json_value("SELECT doc FROM wire_docs WHERE false")) is None
+        assert msgspec.json.decode(await settle(mode, driver.fetch_json_bytes(query))) == expected
+        assert msgspec.msgpack.decode(await settle(mode, driver.fetch_msgpack_bytes(query))) == expected
+        await settle(mode, driver.commit())
+    finally:
+        await settle(mode, driver.close())

@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import threading
 import traceback
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +18,6 @@ from vertebra._vertebra import (
     STREAM_FLAG_STREAMING,
     Headers,
     Request,
-    Response,
     RsgiHttpProtocol,
     RsgiScope,
     RsgiTransport,
@@ -27,6 +25,7 @@ from vertebra._vertebra import (
     drive_rsgi_batch,
     init_transport,
 )
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.cli import cli
 from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, BatchDispatchPlan, dispatch_batch
 from vertebra.server._loops import EventLoopPool
@@ -317,13 +316,6 @@ def test_native_worker_mount_dispatch_for_rsgi() -> None:
     app = SampleRsgiApp()
     assert detect_interface(app) == "rsgi"
 
-    done = threading.Event()
-    submitted: list[Response] = []
-
-    def on_submit(resp: Response) -> None:
-        submitted.append(resp)
-        done.set()
-
     pool = EventLoopPool(size=1)
     try:
         mounts = _instantiate_mount_runners([("", app, "rsgi")], pool)
@@ -333,13 +325,9 @@ def test_native_worker_mount_dispatch_for_rsgi() -> None:
 
         req = Request.from_parts("POST", "/str", b"", request_id=77, handler_id=_MOUNT_HANDLER_MASK | 0)
         plan = BatchDispatchPlan(mounts={"": [(0, req)]})
-        dispatch_batch(
-            plan,
-            mounts,
-            pool,
-            submit=on_submit,
-        )
-        assert done.wait(timeout=2.0)
+        with NativeSink() as sink:
+            dispatch_batch(plan, mounts, pool)
+            submitted = sink.wait_for(1)
         assert len(submitted) == 1
         assert submitted[0].status == 200
         assert submitted[0].body == b"hello:POST"
@@ -755,3 +743,13 @@ async def test_rsgi_adapter_run_single_keeps_bytes_responses() -> None:
     resp = await RsgiAdapter(bytes_app).run_single(Request.from_parts("GET", "/", request_id=89))
     assert (resp.status, bytes(resp.body), resp.request_id) == (201, b"payload", 89)
     assert (b"x-kind", b"bytes") in resp.headers
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["PROPFIND", "PURGE", "TRACE"])
+async def test_rsgi_custom_method_round_trip(method: str) -> None:
+    """Custom HTTP methods round-trip through RsgiScope and RsgiAdapter."""
+    app = SampleRsgiApp()
+    resp = await RsgiAdapter(cast("Any", app)).run_single(Request.from_parts(method, "/str", request_id=90))
+    assert resp.status == 200
+    assert bytes(resp.body) == f"hello:{method}".encode("ascii")

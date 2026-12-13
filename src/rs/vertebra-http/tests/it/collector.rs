@@ -21,7 +21,7 @@ use vertebra_http::{
 
 /// Ensure the global bridge is initialized (idempotent across tests).
 fn ensure_bridge() {
-    let _ = BatchBridge::init(256, 1_048_576, 4, 1);
+    let _ = BatchBridge::init(1);
 }
 
 /// Drain any stale batches from the bridge.
@@ -43,6 +43,7 @@ fn dummy_request(handler_id: u64) -> (PendingRequest, oneshot::Receiver<PendingR
         body: bytes::Bytes::new(),
         path_params: bytes::Bytes::new(),
         peer_addr: None,
+        custom_method: bytes::Bytes::new(),
         reply: tx,
     };
     (req, rx)

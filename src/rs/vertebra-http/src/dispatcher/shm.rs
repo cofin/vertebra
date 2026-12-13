@@ -12,8 +12,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use vertebra_core::buffer::CacheLine;
+use vertebra_core::layout::CacheLine as LayoutCacheLine;
 use vertebra_core::transport::ring_pair::RingPair;
-use vertebra_core::transport::{ShmBatchWriter, TransportNode};
+use vertebra_core::transport::{
+    MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, ShmBatchWriter, TransportNode,
+};
 
 use super::streams::ResponseStreamRegistry;
 use super::types::{
@@ -78,6 +81,7 @@ struct StagedShmRequest {
     body: bytes::Bytes,
     path_params: bytes::Bytes,
     peer_addr_raw: [u8; vertebra_core::transport::PEER_ADDR_V6_LEN],
+    custom_method: bytes::Bytes,
 }
 
 /// Reusable per-batcher scratch storage for `ShmDispatcher` to avoid per-batch heap allocations.
@@ -132,7 +136,7 @@ pub struct ShmDispatcher {
     next_worker: AtomicUsize,
     next_batch: AtomicUsize,
     active_requests: CacheLine<AtomicUsize>,
-    correlation_shards: [Mutex<InFlightRequests>; SHM_CORRELATION_SHARDS],
+    correlation_shards: [LayoutCacheLine<Mutex<InFlightRequests>>; SHM_CORRELATION_SHARDS],
     streams: ResponseStreamRegistry,
     closed_backlog: ClosedStreamBacklog,
     lease_table: Mutex<Option<Arc<vertebra_core::broker::ShmLeaseTable>>>,
@@ -169,8 +173,9 @@ impl ShmDispatcher {
         }));
 
         let shard_capacity = max_inflight / SHM_CORRELATION_SHARDS;
-        let correlation_shards =
-            std::array::from_fn(|_| Mutex::new(InFlightRequests::new(shard_capacity)));
+        let correlation_shards = std::array::from_fn(|_| {
+            LayoutCacheLine::new(Mutex::new(InFlightRequests::new(shard_capacity)))
+        });
 
         Arc::new(Self {
             workers,
@@ -253,10 +258,16 @@ impl ShmDispatcher {
             body,
             path_params,
             peer_addr,
+            custom_method,
             reply,
         } = req;
 
         let (peer_addr_raw, peer_addr_len) = vertebra_core::transport::encode_peer_addr(peer_addr);
+        let custom_method_len = if method_tag == METHOD_TAG_CUSTOM {
+            custom_method.len().min(MAX_CUSTOM_METHOD_LEN)
+        } else {
+            0
+        };
         let path_str = path_and_query.path();
         let query_str = path_and_query.query();
         let req_slab_bytes = request_slab_size(&TransportRequestView {
@@ -266,6 +277,7 @@ impl ShmDispatcher {
             body: &body,
             path_params: &path_params,
             peer_addr_len: peer_addr_len as usize,
+            custom_method_len,
         });
         let max_payload = worker.ring_pair.request_ring.payload_capacity();
         if batch_snapshot_serialized_size(1, req_slab_bytes) > max_payload {
@@ -316,9 +328,11 @@ impl ShmDispatcher {
             headers_len: headers_mp.len() as u32,
             body_offset: 0,
             body_len: body.len() as u32,
+            custom_method_len: custom_method_len as u8,
+            _reserved: [0; 7],
         };
 
-        let mut components = Vec::with_capacity(6);
+        let mut components = Vec::with_capacity(7);
         components.push(path_str.as_bytes());
         if let Some(q) = query_str {
             components.push(q.as_bytes());
@@ -330,6 +344,9 @@ impl ShmDispatcher {
         }
         if peer_addr_len > 0 {
             components.push(&peer_addr_raw[..peer_addr_len as usize]);
+        }
+        if custom_method_len > 0 {
+            components.push(&custom_method[..custom_method_len]);
         }
 
         let mut writer = ShmBatchWriter {
@@ -617,11 +634,17 @@ impl ShmDispatcher {
                     body,
                     path_params,
                     peer_addr,
+                    custom_method,
                     reply,
                 } = req;
 
                 let (peer_addr_raw, peer_addr_len) =
                     vertebra_core::transport::encode_peer_addr(peer_addr);
+                let custom_method_len = if method_tag == METHOD_TAG_CUSTOM {
+                    custom_method.len().min(MAX_CUSTOM_METHOD_LEN)
+                } else {
+                    0
+                };
                 let path_str = path_and_query.path();
                 let query_str = path_and_query.query();
                 let req_slab_bytes = request_slab_size(&TransportRequestView {
@@ -631,6 +654,7 @@ impl ShmDispatcher {
                     body: &body,
                     path_params: &path_params,
                     peer_addr_len: peer_addr_len as usize,
+                    custom_method_len,
                 });
 
                 let is_fnf = (req_flags & flags::FIRE_AND_FORGET) != 0;
@@ -700,6 +724,8 @@ impl ShmDispatcher {
                     headers_len: headers_mp.len() as u32,
                     body_offset: 0,
                     body_len: body.len() as u32,
+                    custom_method_len: custom_method_len as u8,
+                    _reserved: [0; 7],
                 };
                 scratch.staged.push(StagedShmRequest {
                     node,
@@ -710,6 +736,7 @@ impl ShmDispatcher {
                     body,
                     path_params,
                     peer_addr_raw,
+                    custom_method,
                 });
             }
         }
@@ -776,6 +803,9 @@ impl ShmDispatcher {
                 }
                 if item.node.peer_addr_len > 0 {
                     components.push(&item.peer_addr_raw[..item.node.peer_addr_len as usize]);
+                }
+                if item.node.custom_method_len > 0 {
+                    components.push(&item.custom_method[..item.node.custom_method_len as usize]);
                 }
             }
             let mut writer = ShmBatchWriter {
@@ -1130,6 +1160,7 @@ mod tests {
                 body: Bytes::from_static(b"payload"),
                 path_params: bytes::Bytes::new(),
                 peer_addr: None,
+                custom_method: Bytes::new(),
                 reply: tx,
             },
             rx,

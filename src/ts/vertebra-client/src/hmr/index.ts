@@ -1,14 +1,9 @@
 import { ReconnectScheduler } from "../internal/reconnect";
 
 /**
- * Vertebra HMR Client
- *
- * Provides WebSocket-based hot-reloading for CSS and full-page reload for other assets.
- * Integrated with the Vertebra Python dev server.
- *
- * When imported as a script tag, auto-connects and exposes `window.__vertebra_hmr`.
+ * Importing this module leaves the page unchanged. The development server's
+ * /__vertebra/hmr-boot.js calls initHotReload() to connect explicitly.
  */
-
 export type ServerMessage =
   | { type: "connected"; timestamp: number }
   | {
@@ -16,6 +11,7 @@ export type ServerMessage =
       updates: Array<{ path: string; timestamp: number }>;
       timestamp: number;
     }
+  | { type: "css-update"; path: string; timestamp: number }
   | { type: "full-reload"; reason: string; timestamp: number }
   | { type: "ping"; timestamp: number }
   | { type: "types-update"; version: string; timestamp: number };
@@ -25,10 +21,6 @@ const RECONNECT_MAX_ATTEMPTS = 20;
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 30_000;
 const PING_TIMEOUT_MS = 45_000;
-
-// ---------------------------------------------------------------------------
-// Error Overlay
-// ---------------------------------------------------------------------------
 
 let overlayElement: HTMLDivElement | null = null;
 
@@ -87,10 +79,6 @@ function hideErrorOverlay(): void {
   }
 }
 
-// ---------------------------------------------------------------------------
-// HMR Client
-// ---------------------------------------------------------------------------
-
 export interface HotReloadOptions {
   /**
    * Enable verbose HMR console logging.
@@ -103,8 +91,8 @@ class HotReloadClient {
   private ws: WebSocket | null = null;
   private readonly reconnect = new ReconnectScheduler(RECONNECT_MAX_ATTEMPTS, RECONNECT_BASE_MS, RECONNECT_MAX_MS);
   private pingTimer: ReturnType<typeof setTimeout> | null = null;
-  private _connected = false;
-  private hmrPath: string;
+
+  private readonly hmrPath: string;
   private readonly debug: boolean;
 
   constructor(hmrPath = DEFAULT_HMR_PATH, options: HotReloadOptions = {}) {
@@ -120,16 +108,12 @@ class HotReloadClient {
 
   /** Whether the WebSocket is currently connected. */
   isConnected(): boolean {
-    return this._connected;
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
   }
 
   /** Open the WebSocket connection. */
   connect(): void {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      return;
-    }
-
-    if (typeof window === "undefined") return;
+    if (this.ws || typeof window === "undefined") return;
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${protocol}//${window.location.host}${this.hmrPath}`;
@@ -139,7 +123,6 @@ class HotReloadClient {
       this.ws.onopen = this.onOpen.bind(this);
       this.ws.onmessage = this.onMessage.bind(this);
       this.ws.onclose = this.onClose.bind(this);
-      this.ws.onerror = this.onError.bind(this);
     } catch {
       this.scheduleReconnect();
     }
@@ -148,18 +131,25 @@ class HotReloadClient {
   /** Close the WebSocket connection and stop reconnection. */
   destroy(): void {
     this.reconnect.cancel();
-    this.clearPingTimer();
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
+    this.disconnect();
+    if (typeof window !== "undefined" && window.__vertebra_hmr === this) {
+      delete window.__vertebra_hmr;
     }
-    this._connected = false;
+  }
+
+  private disconnect(): void {
+    this.clearPingTimer();
+    if (!this.ws) return;
+    this.ws.onopen = null;
+    this.ws.onmessage = null;
+    this.ws.onclose = null;
+    this.ws.close();
+    this.ws = null;
   }
 
   private onOpen(): void {
     this.log("[vertebra] HMR connected");
     this.reconnect.opened();
-    this._connected = true;
     this.resetPingTimer();
   }
 
@@ -226,7 +216,6 @@ class HotReloadClient {
 
   private onClose(event: CloseEvent): void {
     this.ws = null;
-    this._connected = false;
     this.reconnect.closed();
     this.clearPingTimer();
     if (event.code !== 1000) {
@@ -234,14 +223,10 @@ class HotReloadClient {
     }
   }
 
-  private onError(): void {
-    // onclose will handle reconnect
-  }
-
   private handleUpdate(updates: Array<{ path: string; timestamp: number }>): void {
     for (const { path } of updates) {
       try {
-        if (path.endsWith(".css")) {
+        if (path.toLowerCase().endsWith(".css")) {
           this.hotSwapCss(path);
         } else {
           this.log(`[vertebra] file changed: ${path}`);
@@ -275,7 +260,8 @@ class HotReloadClient {
     this.clearPingTimer();
     this.pingTimer = setTimeout(() => {
       this.log("[vertebra] ping timeout, reconnecting");
-      this.ws?.close();
+      this.disconnect();
+      this.scheduleReconnect();
     }, PING_TIMEOUT_MS);
   }
 
@@ -295,10 +281,6 @@ class HotReloadClient {
 
 export { HotReloadClient };
 
-// ---------------------------------------------------------------------------
-// Window global + manual init
-// ---------------------------------------------------------------------------
-
 declare global {
   interface Window {
     __vertebra_hmr?: HotReloadClient;
@@ -306,6 +288,7 @@ declare global {
 }
 
 export function initHotReload(hmrPath?: string, options?: HotReloadOptions): HotReloadClient {
+  if (typeof window !== "undefined") window.__vertebra_hmr?.destroy();
   const client = new HotReloadClient(hmrPath, options);
   client.connect();
   if (typeof window !== "undefined") {

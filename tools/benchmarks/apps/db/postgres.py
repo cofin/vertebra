@@ -1,7 +1,5 @@
 """PostgreSQL ``WorldDriver`` implementations (Vertebra native and ``psycopg``/``asyncpg``)."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import threading

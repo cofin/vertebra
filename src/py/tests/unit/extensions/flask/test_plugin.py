@@ -1,7 +1,5 @@
 """Unit tests for the standalone Flask Vertebra extension."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import collections
@@ -160,7 +158,7 @@ class _MockFlaskApp:
         self.static_url_path = "/static"
         self.context_processors: list[Callable[[], dict[str, Any]]] = []
 
-        def _base_wsgi(environ: Any, start_response: Callable[..., Any]) -> list[bytes]:
+        def _base_wsgi(environ: Any, start_response: "Callable[..., Any]") -> list[bytes]:
             start_response("404 Not Found", [("content-type", "text/plain")])
             return [b"fallback-404"]
 
@@ -170,7 +168,7 @@ class _MockFlaskApp:
         self,
         rule: str,
         endpoint: str | None = None,
-        view_func: Callable[..., Any] | None = None,
+        view_func: "Callable[..., Any] | None" = None,
         methods: list[str] | None = None,
     ) -> None:
         ep = endpoint or (view_func.__name__ if view_func is not None else "index")
@@ -178,7 +176,7 @@ class _MockFlaskApp:
         if view_func is not None:
             self.view_functions[ep] = view_func
 
-    def context_processor(self, fn: Callable[[], dict[str, Any]]) -> Callable[[], dict[str, Any]]:
+    def context_processor(self, fn: "Callable[[], dict[str, Any]]") -> "Callable[[], dict[str, Any]]":
         self.context_processors.append(fn)
         return fn
 
@@ -686,14 +684,14 @@ async def test_flask_channels_sync_notification_source_local_and_remote_fanin() 
             raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
             self.events.put(NotificationEvent(channel=channel, payload=raw, sender_id=None, metadata={}))
 
-        def subscribe(self, channels: Sequence[str]) -> None:
+        def subscribe(self, channels: "Sequence[str]") -> None:
             self.subscribed.update(channels)
 
-        def unsubscribe(self, channels: Sequence[str] = ()) -> None:
+        def unsubscribe(self, channels: "Sequence[str]" = ()) -> None:
             for ch in channels:
                 self.subscribed.discard(ch)
 
-        def listen(self) -> Iterator[NotificationEvent]:
+        def listen(self) -> "Iterator[NotificationEvent]":
             while not self.closed:
                 item = self.events.get()
                 if item is None:
@@ -804,7 +802,7 @@ async def test_flask_queue_backend_delegates_to_durable_backend_without_lanes_at
 
         async def dequeue(
             self,
-            lanes: Sequence[TaskLane],
+            lanes: "Sequence[TaskLane]",
             *,
             batch_size: int = 1,
             timeout_seconds: float = 0.0,
@@ -1095,7 +1093,7 @@ def test_flask_subprocess_import_isolation_and_missing_dependencies(blocked_modu
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
-def test_flask_feature_adapters_neutral_roundtrips(tmp_path: Path) -> None:
+def test_flask_feature_adapters_neutral_roundtrips(tmp_path: "Path") -> None:
     """Verify Flask Vite, security, storage, and channels adapters delegate cleanly to neutral modules."""
     clear_vite_bridges()
     app = Flask(__name__)
@@ -1270,7 +1268,7 @@ def test_flask_json_provider_and_session_interface() -> None:
 
 
 def test_flask_offload_static_root_blueprints_config_and_hook_stripping(
-    tmp_path: Path,
+    tmp_path: "Path",
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Offload preserves static_url_path='', extracts Blueprint statics, reads Compress/CORS config, and strips hooks only under Rust."""
@@ -1337,7 +1335,7 @@ def test_flask_offload_static_root_blueprints_config_and_hook_stripping(
     assert app.after_request_funcs[None] == [user_hook]
 
 
-def test_flask_router_converter_args_specificity_and_blueprint_static_skip(tmp_path: Path) -> None:
+def test_flask_router_converter_args_specificity_and_blueprint_static_skip(tmp_path: "Path") -> None:
     """Flask RouteCompiler parses converter arguments, orders typed rules before generic, and skips blueprint static."""
     bp_static = tmp_path / "bp_static"
     bp_static.mkdir()
@@ -1387,7 +1385,7 @@ def test_flask_mail_cache_storage_and_channels_hardening(monkeypatch: pytest.Mon
         def __init__(self, _host: str, _port: int) -> None:
             pass
 
-        def __enter__(self) -> _FakeSMTP:
+        def __enter__(self) -> "_FakeSMTP":
             return self
 
         def __exit__(self, *_args: Any) -> None:

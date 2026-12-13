@@ -1,7 +1,5 @@
 """Oracle event queue store and AQ / TxEventQ backends over native notification sources."""
 
-from __future__ import annotations
-
 import asyncio
 import collections
 import contextlib
@@ -148,7 +146,7 @@ class OracleEventQueueStore(BaseEventQueueStore["OracleSyncConfig | OracleAsyncC
         """Return PL/SQL-guarded companion index DDL for the Oracle event queue table."""
         return self._wrap_create_statement(self._index_ddl(), "index")
 
-    def get_companion_indexes(self) -> list[CompanionIndex]:
+    def get_companion_indexes(self) -> "list[CompanionIndex]":
         """Return companion index descriptors for the Oracle event queue table."""
         schema_name, bare_table = self._split_table_name()
         return [
@@ -541,7 +539,7 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
 
     def __init__(
         self,
-        config: OracleSyncConfig,
+        config: "OracleSyncConfig",
         *,
         source: SyncOracleNotificationSource | None = None,
         queue: OracleEventQueueStore | None = None,
@@ -780,7 +778,7 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
 
     def __init__(
         self,
-        config: OracleAsyncConfig,
+        config: "OracleAsyncConfig",
         *,
         source: AsyncOracleNotificationSource | None = None,
         queue: OracleEventQueueStore | None = None,

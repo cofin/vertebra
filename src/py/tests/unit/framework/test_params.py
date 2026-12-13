@@ -1,7 +1,5 @@
 """Unit tests for unified parameter/body markers, one-shot msgspec compiler, and codegen unification."""
 
-from __future__ import annotations
-
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -16,7 +14,7 @@ from vertebra._vertebra import Request
 from vertebra.build.codegen._ir import AnnotatedType, PrimitiveType
 from vertebra.build.codegen._json_schema import resolve_parameter_node
 from vertebra.framework import Vertebra
-from vertebra.framework._app import _make_handler_id
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import Dependency, NamedDependency, TypeDependency
 from vertebra.framework.params import (
     Body,
@@ -28,6 +26,7 @@ from vertebra.framework.params import (
     FromQuery,
     HeaderParameter,
     JSONBody,
+    KwargDefinition,
     LayerParameters,
     MsgPackBody,
     ParamConflictError,
@@ -1136,3 +1135,45 @@ def test_compile_positional_extractor_returns_none_when_ineligible(case: str) ->
     else:
         compiled = compile_request_params([q_decl])
         assert compiled.compile_positional_extractor((("query", "absent"),)) is None
+
+
+@pytest.mark.parametrize(
+    "struct_cls",
+    [
+        ParamDeclaration,
+        KwargDefinition,
+        ParameterKwarg,
+        QueryParameter,
+        HeaderParameter,
+        CookieParameter,
+        PathParameter,
+        BodyKwarg,
+    ],
+    ids=lambda cls: cls.__name__,
+)
+def test_param_marker_and_declaration_structs_enable_gc(struct_cls: type[msgspec.Struct]) -> None:
+    """Parameter declarations and marker descriptors enable GC tracking."""
+    assert struct_cls.__struct_config__.gc is True
+
+
+def test_compiled_request_params_struct_enables_gc() -> None:
+    """Dynamically defined RequestParamsStruct enables GC tracking."""
+    decl = extract_param_declaration("limit", FromQuery[int])
+    assert decl is not None
+    compiled = compile_request_params([decl])
+    assert compiled.validation_struct is not None
+    assert compiled.validation_struct.__struct_config__.gc is True
+
+
+@pytest.mark.parametrize("qs", ["", "&&", "?a=1&a=&=b&debug&&a=b=c&", "a=+&a=%2b&b=%20&c=%ZZ", "é=東京&b=1"])
+def test_query_parser_matches_url_decoding(qs: str) -> None:
+    from urllib.parse import parse_qsl
+
+    from vertebra.framework.params._request import _parse_query_dict, _parse_query_multi_dict
+
+    pairs = parse_qsl(qs.lstrip("?"), keep_blank_values=True)
+    expected: dict[str, list[str]] = {}
+    for key, value in pairs:
+        expected.setdefault(key, []).append(value)
+    assert _parse_query_dict(qs) == dict(pairs)
+    assert _parse_query_multi_dict(qs) == expected

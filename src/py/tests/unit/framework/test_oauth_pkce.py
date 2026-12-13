@@ -1,7 +1,5 @@
 """Authorization-code, OIDC and native OAuth handoff tests."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import hashlib
@@ -21,7 +19,7 @@ from jwt.algorithms import RSAAlgorithm
 
 from vertebra._vertebra import HttpResponse, Request
 from vertebra.framework import Vertebra
-from vertebra.framework._app import _make_handler_id
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.auth import OAuthPlugin, oauth
 from vertebra.framework.auth.oauth import (
     MemoryOAuthTransactionStore,
@@ -107,7 +105,7 @@ def _json_response(status: int, document: Any) -> HttpResponse:
 class _FixtureRequester:
     """In-process `AsyncHttpRequester` that routes requests to an issuer fixture."""
 
-    def __init__(self, fixture: _IssuerFixture) -> None:
+    def __init__(self, fixture: "_IssuerFixture") -> None:
         self.fixture = fixture
 
     async def request(
@@ -115,8 +113,8 @@ class _FixtureRequester:
         method: str,
         url: str,
         *,
-        headers: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
-        body: Buffer | None = None,
+        headers: "Mapping[str, str] | Sequence[tuple[str, str]] | None" = None,
+        body: "Buffer | None" = None,
         timeout_s: float | None = None,
     ) -> HttpResponse:
         pairs = headers.items() if isinstance(headers, Mapping) else (headers or ())

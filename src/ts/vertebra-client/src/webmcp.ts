@@ -1,12 +1,13 @@
 import { MCPClient, MCPClientError, type MCPClientOptions } from "./agent/index";
+import { MCP_CONFIRMATION_REQUIRED_CODE, MCP_CONFIRMATION_TOKEN_META_KEY } from "./agent/mcp_protocol";
+import { type CsrfFetchOptions, csrfFetch } from "./csrf";
 import {
   assertNotAborted,
+  combineSignals,
+  forwardAbort,
   isRequestCompatibleSignal,
-  MCP_CONFIRMATION_REQUIRED_CODE,
-  MCP_CONFIRMATION_TOKEN_META_KEY,
   raceWithAbort,
-} from "./agent/mcp_protocol";
-import { type CsrfFetchOptions, csrfFetch } from "./csrf";
+} from "./internal/abort";
 import { isSingleSlashRelative } from "./internal/url";
 
 export type WebMCPConfirmationMode = "auto" | "client" | "server";
@@ -143,20 +144,6 @@ function getBrowserModelContext(explicit?: BrowserModelContext | null): BrowserM
     return (navigator as unknown as { modelContext?: BrowserModelContext }).modelContext ?? null;
   }
   return null;
-}
-
-function forwardAbort(source: AbortSignal, target: AbortController): () => void {
-  if (source.aborted) {
-    target.abort(source.reason ?? new Error("The operation was aborted"));
-    return () => undefined;
-  }
-  const onAbort = (): void => {
-    target.abort(source.reason ?? new Error("The operation was aborted"));
-  };
-  source.addEventListener("abort", onAbort, { once: true });
-  return () => {
-    source.removeEventListener("abort", onAbort);
-  };
 }
 
 async function fetchWithCrossRealmSignal(
@@ -540,39 +527,13 @@ async function handleConfirmationChallenge(
   });
 }
 
-function combineCallSignals(
-  toolSignal: AbortSignal,
-  callerSignal?: AbortSignal,
-): { readonly signal: AbortSignal; readonly cleanup?: () => void } {
-  if (!callerSignal) {
-    return { signal: toolSignal };
-  }
-  if (
-    isRequestCompatibleSignal(callerSignal) &&
-    typeof AbortSignal !== "undefined" &&
-    typeof AbortSignal.any === "function"
-  ) {
-    return { signal: AbortSignal.any([toolSignal, callerSignal]) };
-  }
-  const callController = new AbortController();
-  const cleanupToolAbort = forwardAbort(toolSignal, callController);
-  const cleanupCallerAbort = forwardAbort(callerSignal, callController);
-  return {
-    signal: callController.signal,
-    cleanup: () => {
-      cleanupToolAbort();
-      cleanupCallerAbort();
-    },
-  };
-}
-
 async function executeCandidateTool(
   ctx: ExecuteToolContext,
   args: Record<string, unknown>,
   execOptions?: BrowserModelContextExecuteOptions,
 ): Promise<unknown> {
   const normalizedArgs = args ?? {};
-  const { signal: callSignal, cleanup } = combineCallSignals(ctx.toolSignal, execOptions?.signal);
+  const { signal: callSignal, cleanup } = combineSignals(ctx.toolSignal, execOptions?.signal);
 
   try {
     assertNotAborted(callSignal);

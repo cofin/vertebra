@@ -1,7 +1,5 @@
 """Shared offline Oracle client, pool, driver, and notification test doubles."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import io
@@ -256,7 +254,7 @@ class _StubSyncOracleCursor:
 
     def __init__(
         self,
-        client: _StubSyncOracleClient,
+        client: "_StubSyncOracleClient",
         *,
         enable_uuid_binary: bool = True,
         fetch_decimals: bool = False,
@@ -304,7 +302,7 @@ class _StubSyncOracleCursor:
         params: Sequence[Any] | Mapping[str, Any] | None = (),
         *,
         out_binds: Mapping[str, str] | Sequence[str] | None = None,
-    ) -> _StubSyncOracleCursor:
+    ) -> "_StubSyncOracleCursor":
         """Execute SQL against the owning stub client and populate cursor state."""
         if self.closed:
             raise InterfaceError("Oracle cursor is closed")
@@ -351,7 +349,7 @@ class _StubSyncOracleCursor:
         self,
         sql: str,
         seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
-    ) -> _StubSyncOracleCursor:
+    ) -> "_StubSyncOracleCursor":
         """Execute a DML batch against the owning stub client."""
         if self.closed:
             raise InterfaceError("Oracle cursor is closed")
@@ -398,7 +396,7 @@ class _StubSyncOracleCursor:
         self.closed = True
         self._rows = []
 
-    def __enter__(self) -> _StubSyncOracleCursor:
+    def __enter__(self) -> "_StubSyncOracleCursor":
         """Enter the cursor context manager."""
         return self
 
@@ -1829,7 +1827,7 @@ class _FakeSyncOracleDriver:
         return False
 
     @contextlib.contextmanager
-    def transaction(self) -> Generator[_FakeSyncOracleDriver]:
+    def transaction(self) -> "Generator[_FakeSyncOracleDriver]":
         yield self
 
 
@@ -1857,7 +1855,7 @@ class _FakeAsyncOracleDriver:
         return False
 
     @contextlib.asynccontextmanager
-    async def transaction(self) -> AsyncGenerator[_FakeAsyncOracleDriver]:
+    async def transaction(self) -> "AsyncGenerator[_FakeAsyncOracleDriver]":
         yield self
 
 

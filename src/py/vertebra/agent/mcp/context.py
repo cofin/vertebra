@@ -1,7 +1,5 @@
 """Ergonomic MCP request context with back-channel logging, progress, resources, elicitation, sampling, and roots."""
 
-from __future__ import annotations
-
 import itertools
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -52,7 +50,7 @@ class MCPContext(AgentContext):
         trace_context: Any = None,
         metadata: dict[str, Any] | None = None,
         meta: Mapping[str, Any] | None = None,
-        core: MCPCore | None = None,
+        core: "MCPCore | None" = None,
         lifespan_state: Any = None,
     ) -> None:
         super().__init__(
@@ -94,7 +92,7 @@ class MCPContext(AgentContext):
         return None
 
     @classmethod
-    def current(cls) -> MCPContext | None:
+    def current(cls) -> "MCPContext | None":
         """Return the currently bound ``MCPContext`` for this task, or ``None``."""
         active = current_agent_context()
         return active if isinstance(active, cls) else None
@@ -104,9 +102,9 @@ class MCPContext(AgentContext):
         cls,
         ctx: AgentContext | None,
         *,
-        core: MCPCore | None = None,
+        core: "MCPCore | None" = None,
         lifespan_state: Any = None,
-    ) -> MCPContext:
+    ) -> "MCPContext":
         """Upgrade an existing ``AgentContext`` into an ``MCPContext`` bound to ``core``."""
         if isinstance(ctx, cls):
             if core is not None and ctx._core is None:
@@ -130,7 +128,7 @@ class MCPContext(AgentContext):
             lifespan_state=lifespan_state,
         )
 
-    def fork(self) -> MCPContext:
+    def fork(self) -> "MCPContext":
         """Copy request state with independent cancellation and shallow-copied metadata and state."""
         copied_meta = dict(self.metadata)
         existing_state = copied_meta.get(_MCP_CONTEXT_STATE_KEY)
@@ -327,7 +325,7 @@ class MCPContext(AgentContext):
         roots = response.get("roots")
         return list(roots) if isinstance(roots, list) else []
 
-    def _require_core(self) -> MCPCore:
+    def _require_core(self) -> "MCPCore":
         if self._core is None:
             msg = "MCPContext is not bound to an active MCPCore"
             raise RuntimeError(msg)

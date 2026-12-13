@@ -6,8 +6,6 @@ dependencies, strict Unicode UAX #31 component identifier validation, A2UI v1.0 
 message projection, and self-contained SEP-1865 HTML fallback rendering.
 """
 
-from __future__ import annotations
-
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, cast
@@ -193,7 +191,7 @@ class Table(msgspec.Struct, frozen=True):
             msgspec.structs.force_setattr(self, "rows", tuple(frozen_rows))
 
 
-class FormField(msgspec.Struct, frozen=True, gc=False):
+class FormField(msgspec.Struct, frozen=True):
     """Declarative input field descriptor nested inside ``Form``."""
 
     name: str
@@ -229,7 +227,7 @@ class FormField(msgspec.Struct, frozen=True, gc=False):
 class Form(msgspec.Struct, frozen=True):
     """Interactive form container dispatching an A2UI action on submission."""
 
-    children: Sequence[UIComponent] = ()
+    children: "Sequence[UIComponent]" = ()
     """Nested child components rendered inside the form."""
     id: str | None = None
     """Optional explicit UAX #31 component identifier."""
@@ -255,7 +253,7 @@ class TabItem(msgspec.Struct, frozen=True):
 
     label: BindableText
     """Tab header label or data-model binding."""
-    content: UIComponent
+    content: "UIComponent"
     """Root component rendered inside this tab panel."""
     id: str | None = None
     """Optional explicit UAX #31 identifier for this tab entry."""
@@ -288,7 +286,7 @@ class Tabs(msgspec.Struct, frozen=True):
 class Card(msgspec.Struct, frozen=True):
     """Titled container card grouping related UI components."""
 
-    children: Sequence[UIComponent] = ()
+    children: "Sequence[UIComponent]" = ()
     """Nested child components rendered inside the card body."""
     id: str | None = None
     """Optional explicit UAX #31 component identifier."""
@@ -309,7 +307,7 @@ class Card(msgspec.Struct, frozen=True):
 class Row(msgspec.Struct, frozen=True):
     """Horizontal flex layout container."""
 
-    children: Sequence[UIComponent] = ()
+    children: "Sequence[UIComponent]" = ()
     """Child components laid out horizontally."""
     id: str | None = None
     """Optional explicit UAX #31 component identifier."""
@@ -332,7 +330,7 @@ class Row(msgspec.Struct, frozen=True):
 class Column(msgspec.Struct, frozen=True):
     """Vertical flex layout container."""
 
-    children: Sequence[UIComponent] = ()
+    children: "Sequence[UIComponent]" = ()
     """Child components stacked vertically."""
     id: str | None = None
     """Optional explicit UAX #31 component identifier."""
@@ -388,7 +386,7 @@ class Surface(msgspec.Struct, frozen=True):
     def template(
         cls,
         uri: str,
-        root: UIComponent | Surface,
+        root: "UIComponent | Surface",
         *,
         surface_id: str | None = None,
         catalog_id: str = A2UI_DEFAULT_CATALOG_ID,
@@ -399,7 +397,7 @@ class Surface(msgspec.Struct, frozen=True):
         description: str = "",
         fallback_uri: str | None = None,
         visibility: Sequence[str] | None = None,
-    ) -> SurfaceTemplate:
+    ) -> "SurfaceTemplate":
         """Bind a declarative ``Surface`` to an ``a2ui://`` URI and derived ``ui://`` fallback URI."""
         if not uri.startswith(A2UI_URI_PREFIX) or uri == A2UI_URI_PREFIX:
             msg = f"Surface.template uri must start with {A2UI_URI_PREFIX!r} and include a path: {uri!r}"

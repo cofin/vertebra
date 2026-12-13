@@ -5,8 +5,6 @@ This module provides msgspec-backed schema derivation (`typing.get_type_hints` -
 immutable `ToolSpec` and `ToolAnnotations` structs, and `msgspec.convert` argument coercion.
 """
 
-from __future__ import annotations
-
 import copy
 import inspect
 import logging
@@ -14,6 +12,7 @@ import re
 import types
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext, suppress
+from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args, get_origin, get_type_hints
 from urllib.parse import unquote
 
@@ -165,10 +164,10 @@ class ToolAnnotations(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=Tr
     @classmethod
     def from_value(
         cls,
-        raw: ToolAnnotations | Mapping[str, Any] | None = None,
+        raw: "ToolAnnotations | Mapping[str, Any] | None" = None,
         *,
         requires_confirmation: bool = False,
-    ) -> ToolAnnotations:
+    ) -> "ToolAnnotations":
         """Construct normalized `ToolAnnotations` from a mapping or existing instance."""
         if isinstance(raw, ToolAnnotations):
             if requires_confirmation and not raw.consequential:
@@ -361,9 +360,13 @@ class SchemaBuilder:
         return False
 
     @staticmethod
-    def resolve_callable_hints(fn: Callable[..., Any]) -> dict[str, Any]:
-        """Resolve type hints for a callable using typing.get_type_hints with include_extras=True."""
+    def resolve_callable_hints(fn: Callable[..., Any], *, signature: inspect.Signature | None = None) -> dict[str, Any]:
+        """Resolve callable annotations while preserving metadata and unresolved forward references."""
         target: Any = inspect.unwrap(fn)
+        if isinstance(target, partial):
+            target = inspect.unwrap(target.func)
+        if not inspect.isroutine(target) and not inspect.isclass(target):
+            target = inspect.unwrap(target.__call__)
         globalns: dict[str, Any] = dict(getattr(target, "__globals__", {}) or {})
         globalns.setdefault("Annotated", Annotated)
         globalns.setdefault("Literal", Literal)
@@ -392,15 +395,12 @@ class SchemaBuilder:
             finally:
                 del frame
             merged_localns = {**caller_locals, **localns}
-            try:
-                hints = dict(get_type_hints(target, globalns=globalns, localns=merged_localns, include_extras=True))
-            except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
-                hints = {}
-                raw_annotations = getattr(target, "__annotations__", None) or {}
-                for name, val in raw_annotations.items():
-                    if not isinstance(val, str):
-                        hints[name] = val
-        sig = inspect.signature(fn)
+            hints = {}
+            for name, annotation in inspect.get_annotations(target).items():
+                single = types.SimpleNamespace(__annotations__={name: annotation})
+                with suppress(NameError, TypeError, AttributeError, ValueError, SyntaxError):
+                    hints.update(get_type_hints(single, globalns=globalns, localns=merged_localns, include_extras=True))
+        sig = signature if signature is not None else inspect.signature(fn)
         for param_name, param in sig.parameters.items():
             if param_name not in hints and param.annotation is not inspect.Parameter.empty:
                 hints[param_name] = param.annotation
@@ -417,7 +417,14 @@ class SchemaBuilder:
     ) -> dict[str, Any]:
         """Return resolved parameter annotations for non-stripped callable parameters."""
         sig = inspect.signature(fn)
-        hints = cls.resolve_callable_hints(fn)
+        hints = cls.resolve_callable_hints(fn, signature=sig)
+        return cls._parameter_hints(sig, hints, strip_types)
+
+    @classmethod
+    def _parameter_hints(
+        cls, sig: inspect.Signature, hints: Mapping[str, Any], strip_types: Sequence[type | str] = ()
+    ) -> dict[str, Any]:
+        """Select public tool parameters from a resolved signature."""
         strip_names = cls._build_strip_names(strip_types)
         resolved: dict[str, Any] = {}
         for param_name, param in sig.parameters.items():
@@ -441,7 +448,17 @@ class SchemaBuilder:
     ) -> dict[str, Any]:
         """Derive an input JSON Schema for a callable via msgspec.defstruct and schema_components."""
         sig = inspect.signature(fn)
-        hints = self.resolve_callable_hints(fn)
+        hints = self.resolve_callable_hints(fn, signature=sig)
+        return self._input_schema(fn, sig, hints, strip_types)
+
+    def _input_schema(
+        self,
+        fn: Callable[..., Any],
+        sig: inspect.Signature,
+        hints: Mapping[str, Any],
+        strip_types: Sequence[type | str] = (),
+    ) -> dict[str, Any]:
+        """Build the input schema from the same annotations used for dependency injection."""
         strip_names = self._build_strip_names(strip_types)
 
         fields: list[tuple[str, Any] | tuple[str, Any, Any]] = []
@@ -486,7 +503,7 @@ class SchemaBuilder:
                     fields.append((param_name, field_type, default_val))
 
         struct_name = f"_{getattr(fn, '__name__', 'Tool').lstrip('_') or 'Tool'}Input"
-        param_struct = msgspec.defstruct(struct_name, fields, kw_only=True, gc=False)
+        param_struct = msgspec.defstruct(struct_name, fields, kw_only=True)
         (_,), component_defs = schema_components(
             (param_struct,),
             schema_hook=self._fallback_schema_hook,
@@ -515,7 +532,10 @@ class SchemaBuilder:
     def build_output_schema(self, fn: Callable[..., Any]) -> dict[str, Any] | None:
         """Derive an output JSON Schema for a callable's return annotation via schema_components."""
         hints = self.resolve_callable_hints(fn)
-        return_ann = hints.get("return", inspect.Signature.empty)
+        return self._output_schema(hints.get("return", inspect.Signature.empty))
+
+    def _output_schema(self, return_ann: Any) -> dict[str, Any] | None:
+        """Build a JSON Schema when the return annotation is available."""
         return_ann = self._unwrap_awaitable_return(return_ann)
         if return_ann in (inspect.Signature.empty, None, types.NoneType, Any) or isinstance(return_ann, str):
             return None
@@ -677,8 +697,8 @@ class Tool:
         self._sync_to_thread = bool(sync_to_thread)
         self._is_async = _is_async_callable(fn)
         self._signature = inspect.signature(fn)
-        self._all_hints = SchemaBuilder.resolve_callable_hints(fn)
-        self._param_hints = SchemaBuilder.resolve_parameter_hints(fn)
+        self._all_hints = types.MappingProxyType(SchemaBuilder.resolve_callable_hints(fn, signature=self._signature))
+        self._param_hints = SchemaBuilder._parameter_hints(self._signature, self._all_hints)
         self._injected_params: frozenset[str] = frozenset(
             param_name
             for param_name, param in self._signature.parameters.items()
@@ -785,9 +805,11 @@ class Tool:
         resolved_meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else None
 
         builder = SchemaBuilder()
-        resolved_input_schema = builder.build_callable_schema(fn) if input_schema is None else dict(input_schema)
+        resolved_input_schema = (
+            builder._input_schema(fn, self._signature, self._all_hints) if input_schema is None else dict(input_schema)
+        )
         resolved_output_schema = (
-            builder.build_output_schema(fn)
+            builder._output_schema(self._all_hints.get("return", inspect.Signature.empty))
             if output_schema is None and "output_schema" not in meta_dict
             else (output_schema if output_schema is not None else meta_dict.get("output_schema"))
         )
@@ -822,7 +844,17 @@ class Tool:
         self.icons = self.spec.icons
         self.meta = self.spec.meta
 
-    def __get__(self, instance: Any, owner: Any = None) -> Tool:
+    @property
+    def signature(self) -> inspect.Signature:
+        """Return the callable signature captured at tool registration."""
+        return self._signature
+
+    @property
+    def resolved_hints(self) -> Mapping[str, Any]:
+        """Return the tool's annotations, including injected parameters omitted from the input schema."""
+        return self._all_hints
+
+    def __get__(self, instance: Any, owner: Any = None) -> "Tool":
         """Bind tool to an instance when accessed as an attribute on an object."""
         if instance is None:
             return self

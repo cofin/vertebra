@@ -1,7 +1,5 @@
 """Unit tests for DuckDB GCS bearer secret providers and token generation rotation."""
 
-from __future__ import annotations
-
 import json
 from pathlib import Path
 from typing import Any, cast
@@ -258,6 +256,9 @@ async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers
             self._inner = inner
             self.fail_select = True
 
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
         def _maybe_raise_fault(self) -> None:
             if self.fail_select:
                 msg = f"HTTP Error: GCS request rejected (HTTP {http_code})"
@@ -311,6 +312,9 @@ async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers
         def __init__(self, inner: Any) -> None:
             self._inner = inner
             self.fail_select = True
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
 
         def _maybe_raise_fault(self) -> None:
             if self.fail_select:

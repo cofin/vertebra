@@ -187,6 +187,8 @@ impl SessionHandle {
             if let Some(target) = fenced_generation {
                 if guard.reserved_generations.remove(&target.0) {
                     guard.pre_cancelled_generations.insert(target.0);
+                    drop(guard);
+                    shared.inflight_done_notify.notify_waiters();
                     return super::cancel::SessionCancelClaim::CancelledBeforeSend;
                 }
                 if guard.pre_cancelled_generations.contains(&target.0) {
@@ -360,7 +362,11 @@ impl SessionHandle {
         }
     }
 
-    async fn wait_portal_drop_cleanup_if_needed(&self) {
+    async fn wait_cleanup_if_needed(
+        &self,
+        wait_cancelling_inflight: bool,
+        pre_cancel_gen: Option<OperationGeneration>,
+    ) {
         let deadline = Instant::now() + self.cleanup_wait_budget();
         loop {
             if Instant::now() >= deadline {
@@ -369,16 +375,30 @@ impl SessionHandle {
             let wait_fut = {
                 let notify_arc = Arc::clone(&self.shared.inflight_done_notify);
                 let guard = self.lock_inner();
-                if !guard.portal_cleanup_inflight
-                    && !guard.has_copy_cleanup()
-                    && !guard.closing_inflight
+                if let Some(op_gen) = pre_cancel_gen
+                    && guard.pre_cancelled_generations.contains(&op_gen.0)
                 {
                     None
                 } else {
-                    let notified = notify_arc.notified_owned();
-                    let mut pinned = Box::pin(notified);
-                    pinned.as_mut().enable();
-                    Some(pinned)
+                    let cancelling_inflight = wait_cancelling_inflight
+                        && !guard.active_copy
+                        && guard.active_portal.is_none()
+                        && matches!(guard.state, SessionState::InFlight { .. })
+                        && (guard.retire_pending
+                            || guard.ambient_cancel_failed
+                            || guard.active_op.as_ref().is_some_and(|op| op.cancel_claimed));
+                    if !guard.portal_cleanup_inflight
+                        && !guard.has_copy_cleanup()
+                        && !guard.closing_inflight
+                        && !cancelling_inflight
+                    {
+                        None
+                    } else {
+                        let notified = notify_arc.notified_owned();
+                        let mut pinned = Box::pin(notified);
+                        pinned.as_mut().enable();
+                        Some(pinned)
+                    }
                 }
             };
             let Some(pinned) = wait_fut else {
@@ -853,7 +873,11 @@ impl SessionHandle {
         )
             -> vertebra_db::connection::BoxFuture<'c, Result<T, PostgresError>>,
     {
-        self.wait_portal_drop_cleanup_if_needed().await;
+        self.wait_cleanup_if_needed(
+            matches!(access, SessionAccess::RollbackAllowed),
+            Some(op_gen),
+        )
+        .await;
         let (backing, mut meta, cancel_notify) = {
             let mut guard = self.lock_inner();
             guard.reserved_generations.remove(&op_gen.0);
@@ -879,6 +903,11 @@ impl SessionHandle {
                         return Err(PostgresError::Interface(
                             "cannot execute ordinary session operation while a pipeline scope is active"
                                 .to_string(),
+                        ));
+                    }
+                    if matches!(guard.state, SessionState::InFlight { .. }) {
+                        return Err(PostgresError::Interface(
+                            "another operation is already in flight on this session".to_string(),
                         ));
                     }
                     if guard.ambient_cancel_failed {
@@ -1260,7 +1289,7 @@ impl SessionHandle {
         &self,
         owner: Option<TransactionOwner>,
     ) -> Result<SessionOperationGuard<'_>, PostgresError> {
-        self.wait_portal_drop_cleanup_if_needed().await;
+        self.wait_cleanup_if_needed(false, None).await;
         let mut guard = self.lock_inner();
         if guard.active_portal.is_some() {
             return Err(PostgresError::Interface(
@@ -1277,6 +1306,11 @@ impl SessionHandle {
             return Err(PostgresError::Interface(
                 "cannot execute ordinary session operation while a pipeline scope is active"
                     .to_string(),
+            ));
+        }
+        if matches!(guard.state, SessionState::InFlight { .. }) {
+            return Err(PostgresError::Interface(
+                "another operation is already in flight on this session".to_string(),
             ));
         }
         if guard.ambient_cancel_failed {
@@ -2311,7 +2345,7 @@ impl SessionHandle {
         op_gen: OperationGeneration,
         owner: Option<TransactionOwner>,
     ) -> Result<CopySessionLease, PostgresError> {
-        self.wait_portal_drop_cleanup_if_needed().await;
+        self.wait_cleanup_if_needed(false, Some(op_gen)).await;
         let mut guard = self.lock_inner();
         guard.reserved_generations.remove(&op_gen.0);
         if guard.pre_cancelled_generations.remove(&op_gen.0) {
@@ -2332,6 +2366,11 @@ impl SessionHandle {
         if guard.active_copy {
             return Err(PostgresError::Interface(
                 "another COPY stream is already active on this session".to_string(),
+            ));
+        }
+        if matches!(guard.state, SessionState::InFlight { .. }) {
+            return Err(PostgresError::Interface(
+                "another operation is already in flight on this session".to_string(),
             ));
         }
         if guard.ambient_cancel_failed {

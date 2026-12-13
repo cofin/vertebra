@@ -1,7 +1,5 @@
 """Unit tests for shared-memory VectorSlab, VectorCache, SIMD kernels, and PEP 3118 VectorView/VectorBatchView."""
 
-from __future__ import annotations
-
 import math
 
 import pytest

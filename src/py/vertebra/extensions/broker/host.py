@@ -1,7 +1,5 @@
 """Broker host supervision, session cleanup, and Click CLI commands."""
 
-from __future__ import annotations
-
 import logging
 import queue
 import threading
@@ -55,7 +53,7 @@ class BrokerHost:
         socket_path: str | None = None,
         secret: bytes | str | None = None,
         transport: SyncBrokerTransport | None = None,
-        on_disposal_error: Callable[[ReclaimedLease, Exception], None] | None = None,
+        on_disposal_error: "Callable[[ReclaimedLease, Exception], None] | None" = None,
     ) -> None:
         base_cfg = config or BrokerConfig()
         if transport is None and base_cfg.role != "owner":
@@ -201,9 +199,9 @@ class BrokerHost:
     def register_session_hooks(
         self,
         *,
-        on_rollback: Callable[[ReclaimedLease], None] | None = None,
-        on_dispose: Callable[[ReclaimedLease], None] | None = None,
-        on_disposal_error: Callable[[ReclaimedLease, Exception], None] | None = None,
+        on_rollback: "Callable[[ReclaimedLease], None] | None" = None,
+        on_dispose: "Callable[[ReclaimedLease], None] | None" = None,
+        on_disposal_error: "Callable[[ReclaimedLease, Exception], None] | None" = None,
     ) -> None:
         """Register default rollback, disposal, and error callbacks invoked on crashed-worker recovery."""
         with self._lock:
@@ -220,9 +218,9 @@ class BrokerHost:
         dialect_tag: int = 0,
         engine_pool_id: int | None = None,
         session_id: int = 0,
-        on_rollback: Callable[[ReclaimedLease], None] | None = None,
-        on_dispose: Callable[[ReclaimedLease], None] | None = None,
-        on_disposal_error: Callable[[ReclaimedLease, Exception], None] | None = None,
+        on_rollback: "Callable[[ReclaimedLease], None] | None" = None,
+        on_dispose: "Callable[[ReclaimedLease], None] | None" = None,
+        on_disposal_error: "Callable[[ReclaimedLease, Exception], None] | None" = None,
     ) -> None:
         """Attach explicit rollback/disposal hooks or engine pool metadata to a leased slot."""
         with self._lock:
@@ -289,7 +287,7 @@ class BrokerHost:
                 elapsed_ms=elapsed_ms,
             )
 
-    def __enter__(self) -> BrokerHost:
+    def __enter__(self) -> "BrokerHost":
         self.start()
         return self
 
@@ -297,7 +295,7 @@ class BrokerHost:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> None:
         self.stop()
 
@@ -315,7 +313,7 @@ class BrokerHost:
         lease: ReclaimedLease,
         stage: str,
         exc: Exception,
-        callback: Callable[[ReclaimedLease, Exception], None] | None,
+        callback: "Callable[[ReclaimedLease, Exception], None] | None",
     ) -> None:
         detail = (
             f"{stage} failed for slot={lease.slot_index} generation={lease.generation}: {type(exc).__name__}: {exc}"
@@ -475,9 +473,9 @@ class _SessionRegistration(msgspec.Struct, frozen=True):
     dialect_tag: int = 0
     engine_pool_id: int | None = None
     session_id: int = 0
-    on_rollback: Callable[[ReclaimedLease], None] | None = None
-    on_dispose: Callable[[ReclaimedLease], None] | None = None
-    on_disposal_error: Callable[[ReclaimedLease, Exception], None] | None = None
+    on_rollback: "Callable[[ReclaimedLease], None] | None" = None
+    on_dispose: "Callable[[ReclaimedLease], None] | None" = None
+    on_disposal_error: "Callable[[ReclaimedLease, Exception], None] | None" = None
 
 
 class _HostExecutor:
@@ -512,7 +510,7 @@ class _HostExecutor:
             self._thread.start()
         self._ready.wait(timeout=5.0)
 
-    def submit(self, fn: Callable[[], Any], *, timeout: float | None = 10.0) -> Any:
+    def submit(self, fn: "Callable[[], Any]", *, timeout: float | None = 10.0) -> Any:
         """Execute ``fn`` synchronously on the owning executor thread."""
         self.start()
         done = threading.Event()

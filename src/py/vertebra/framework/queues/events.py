@@ -1,7 +1,5 @@
 """Task execution context, structured lifecycle events, bounded event log, and SSE formatting."""
 
-from __future__ import annotations
-
 import asyncio
 import collections
 import contextlib
@@ -41,7 +39,7 @@ _TERMINAL_EVENT_TYPES: Final[frozenset[str]] = frozenset(
     {"completed", "failed", "dead_lettered", "cancelled", "expired"}
 )
 
-_CURRENT_TASK_CONTEXT: contextvars.ContextVar[TaskExecutionContext | None] = contextvars.ContextVar(
+_CURRENT_TASK_CONTEXT: "contextvars.ContextVar[TaskExecutionContext | None]" = contextvars.ContextVar(
     "vertebra_task_execution_context",
     default=None,
 )
@@ -92,8 +90,8 @@ class TaskExecutionContext:
         worker_id: str = "worker-0",
         attempt: int = 1,
         max_retries: int = 3,
-        event_log: QueueEventLog | None = None,
-        on_beat: Callable[[str | None], None] | None = None,
+        event_log: "QueueEventLog | None" = None,
+        on_beat: "Callable[[str | None], None] | None" = None,
     ) -> None:
         self._task_id = task_id
         self._task_name = task_name
@@ -452,7 +450,7 @@ class QueueEventLog:
         replay: bool = True,
         stop_on_terminal: bool = False,
         max_events: int | None = None,
-    ) -> AsyncIterator[QueueEvent]:
+    ) -> "AsyncIterator[QueueEvent]":
         """Yield matching historical and live ``QueueEvent`` objects as an async stream."""
         subscriber_queue: asyncio.Queue[QueueEvent | None] = asyncio.Queue(maxsize=256)
         entry = (subscriber_queue, task_id, event_type)
@@ -523,7 +521,7 @@ def require_current_task_context() -> TaskExecutionContext:
 
 
 @contextlib.contextmanager
-def bind_task_context(context: TaskExecutionContext) -> Iterator[TaskExecutionContext]:
+def bind_task_context(context: TaskExecutionContext) -> "Iterator[TaskExecutionContext]":
     """Bind ``context`` as the active ``TaskExecutionContext`` for the duration of the block."""
     token = _CURRENT_TASK_CONTEXT.set(context)
     try:

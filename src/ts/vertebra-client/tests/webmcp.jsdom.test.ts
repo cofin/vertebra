@@ -1,11 +1,9 @@
 // @vitest-environment jsdom
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MCP_PROTOCOL_VERSION } from "../src/agent/index";
-import {
-  isRequestCompatibleSignal,
-  MCP_CONFIRMATION_REQUIRED_CODE,
-  MCP_CONFIRMATION_TOKEN_META_KEY,
-} from "../src/agent/mcp_protocol";
+import { MCP_CONFIRMATION_REQUIRED_CODE, MCP_CONFIRMATION_TOKEN_META_KEY } from "../src/agent/mcp_protocol";
+import { isRequestCompatibleSignal } from "../src/internal/abort";
 import {
   type RegisterWebMCPOptions,
   registerWebMCPTools,

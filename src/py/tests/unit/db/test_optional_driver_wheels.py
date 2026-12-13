@@ -1,7 +1,5 @@
 """Unit tests for optional database driver wheel isolation and `MissingDependencyError` contracts."""
 
-from __future__ import annotations
-
 import asyncio
 import subprocess
 import sys

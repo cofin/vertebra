@@ -1,7 +1,5 @@
 """Tests for the js CLI command group."""
 
-from __future__ import annotations
-
 import os
 import tomllib
 from pathlib import Path
@@ -133,7 +131,7 @@ def test_js_generate_types_respects_pyproject_targets_and_cli_override(
     (tmp_path / "cli_codegen_app.py").write_text(
         (
             "import msgspec\n"
-            "from vertebra.framework._app import Vertebra\n\n"
+            "from vertebra.framework.app import Vertebra\n\n"
             "class Book(msgspec.Struct):\n"
             "    id: int\n"
             "    title: str\n\n"

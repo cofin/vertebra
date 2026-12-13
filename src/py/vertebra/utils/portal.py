@@ -4,8 +4,6 @@ Provides a persistent background thread with an event loop to execute async
 operations from synchronous contexts with a single thread-safe wakeup per call.
 """
 
-from __future__ import annotations
-
 import asyncio
 import atexit
 import concurrent.futures
@@ -24,7 +22,7 @@ logger = logging.getLogger("vertebra.utils.portal")
 class PortalProvider:
     """Manage a background thread with an event loop for async operations."""
 
-    _default_provider: ClassVar[PortalProvider | None] = None
+    _default_provider: "ClassVar[PortalProvider | None]" = None
     _lock: ClassVar[threading.Lock] = threading.Lock()
 
     def __init__(self) -> None:
@@ -36,7 +34,7 @@ class PortalProvider:
         self._portal: Portal | None = None
 
     @classmethod
-    def default(cls) -> Portal:
+    def default(cls) -> "Portal":
         """Return the default process-global Portal instance, creating it if needed."""
         current_pid = os.getpid()
         provider = cls._default_provider
@@ -54,7 +52,7 @@ class PortalProvider:
         return provider.portal
 
     @property
-    def portal(self) -> Portal:
+    def portal(self) -> "Portal":
         """Return the portal instance for calling async functions."""
         if self._portal is None:
             self._portal = Portal(self)
@@ -111,7 +109,7 @@ class PortalProvider:
         self._ready_event.clear()
         self._pid = None
 
-    def __enter__(self) -> Portal:
+    def __enter__(self) -> "Portal":
         """Start the portal provider and return its Portal instance."""
         self.start()
         return self.portal

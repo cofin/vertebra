@@ -1,7 +1,5 @@
 """Middleware and static-files extraction from Django settings into Rust OffloadPlan."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 import os

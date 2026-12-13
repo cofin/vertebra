@@ -1,7 +1,5 @@
 """Unit tests for Google-first zero-weight embedders, gRPC packed-float framing, and SQL pushdown."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import json

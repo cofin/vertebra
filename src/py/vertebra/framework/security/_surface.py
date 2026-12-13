@@ -1,7 +1,5 @@
 """MCP ASGI surface allowlist middleware and request path/header parsing helpers."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -31,10 +29,10 @@ class MCPSurfaceMiddleware:
 
     def __init__(
         self,
-        app: _AsgiApp,
+        app: "_AsgiApp",
         *,
         mcp_base_path: str = "/mcp",
-        allowed_prefixes: Sequence[str] | None = None,
+        allowed_prefixes: "Sequence[str] | None" = None,
         include_oauth_metadata: bool = False,
     ) -> None:
         """Initialize the surface middleware around an ASGI application.
@@ -75,7 +73,7 @@ class MCPSurfaceMiddleware:
                 return True
         return False
 
-    async def __call__(self, scope: _AsgiScope, receive: _AsgiReceive, send: _AsgiSend) -> None:
+    async def __call__(self, scope: "_AsgiScope", receive: "_AsgiReceive", send: "_AsgiSend") -> None:
         """Forward allowed requests, reply 404 to disallowed HTTP paths, and close disallowed WebSockets with 1008."""
         scope_type = scope.get("type")
         if scope_type not in {"http", "websocket"}:
@@ -119,7 +117,7 @@ type _AsgiApp = Callable[[_AsgiScope, _AsgiReceive, _AsgiSend], Awaitable[None]]
 type _NormalizedExcludePatterns = tuple[frozenset[str], tuple[str, ...]]
 
 
-def _normalize_exclude_patterns(patterns: Iterable[str]) -> _NormalizedExcludePatterns:
+def _normalize_exclude_patterns(patterns: "Iterable[str]") -> _NormalizedExcludePatterns:
     """Pre-normalize exact and ``*``-wildcard exclude paths into an O(1) lookup set and prefix tuple."""
     exact: set[str] = set()
     prefixes: list[str] = []
@@ -162,7 +160,7 @@ def _normalize_request_path(path: str) -> str:
     return f"{joined}/" if trailing_slash else joined
 
 
-def _decode_request_raw_path(request: Request) -> str | None:
+def _decode_request_raw_path(request: "Request") -> str | None:
     """Extract ASCII ``raw_path`` from a native ``Request``, falling back to ``None`` if non-ASCII."""
     try:
         return request.raw_path.decode("ascii")

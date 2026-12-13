@@ -1,7 +1,5 @@
 """Azure Entra ID database token provider and response parsers."""
 
-from __future__ import annotations
-
 import inspect
 import math
 import os
@@ -156,7 +154,7 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
             f"refresh_margin_seconds={self.refresh_margin_seconds!r})"
         )
 
-    def with_default_scope(self, scope: str) -> AzureEntraTokenProvider:
+    def with_default_scope(self, scope: str) -> "AzureEntraTokenProvider":
         """Return a provider copy with `scope` populated when `self.scope` is unset."""
         normalized_scope = scope.strip()
         if not normalized_scope:

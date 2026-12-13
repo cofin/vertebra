@@ -1,7 +1,5 @@
 """Unit tests for Google Cloud Spanner sync and async drivers, Arrow scans, embedders, and DataFusion."""
 
-from __future__ import annotations
-
 from typing import Any, Literal
 
 import pyarrow as pa

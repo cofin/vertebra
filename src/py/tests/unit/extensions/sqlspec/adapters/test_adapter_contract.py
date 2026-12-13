@@ -1,7 +1,5 @@
 """Engine-parametrized contract tests for Vertebra SQLSpec adapters."""
 
-from __future__ import annotations
-
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -9,6 +7,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from sqlspec.core import ParameterStyle
 from sqlspec.exceptions import (
     CheckViolationError,
     ConnectionTimeoutError,
@@ -44,6 +43,7 @@ from vertebra._vertebra import (
     SpannerAbortedError,
     SpannerError,
 )
+from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -226,7 +226,7 @@ class ReconcileVariantExpectation:
     """Declarative expectations for one events/Litestar store reconcile hook variant."""
 
     config_class: str | None = None
-    extension_config: Mapping[str, Any] = field(default_factory=dict)
+    extension_config: "Mapping[str, Any]" = field(default_factory=dict)
     expected_events_schema: str | None = None
     expected_events_table: str | None = None
     expected_litestar_schema: str | None = None
@@ -258,9 +258,9 @@ class AdapterContractCase:
     adapter_name: str
     dialect: str
     wrong_adapter_engine: str
-    sync_config_kwargs: Mapping[str, Any]
-    async_config_kwargs: Mapping[str, Any]
-    exception_cases_factory: Callable[[], tuple[tuple[BaseException, type[Exception] | None], ...]]
+    sync_config_kwargs: "Mapping[str, Any]"
+    async_config_kwargs: "Mapping[str, Any]"
+    exception_cases_factory: "Callable[[], tuple[tuple[BaseException, type[Exception] | None], ...]]"
     adk_stores: ADKStoreContract
     reconcile_variants: tuple[ReconcileVariantExpectation, ...]
     reconcile_module_hooks: tuple[str, ...] = ("reconcile", "downgrade", "down")
@@ -351,11 +351,11 @@ class AdapterContractCase:
         driver_cls = self.load_symbol("driver", f"{self.prefix}AsyncDriver")
         return driver_cls(connection)
 
-    def load_reconcile_module(self) -> ModuleType:
+    def load_reconcile_module(self) -> "ModuleType":
         """Import and return the engine's ``reconcile`` module."""
         return import_module(f"{self.module_path}.reconcile")
 
-    def load_exception_mapper(self) -> Callable[[BaseException], Exception | None]:
+    def load_exception_mapper(self) -> "Callable[[BaseException], Exception | None]":
         """Import and return the engine's native exception mapper."""
         mapper: Callable[[BaseException], Exception | None] = self.load_symbol(
             "core",
@@ -726,6 +726,36 @@ def _get_case(engine: str) -> AdapterContractCase:
     return case
 
 
+@pytest.mark.parametrize(
+    ("engine", "dialect", "style"),
+    [
+        ("mysql", "mysql", ParameterStyle.QMARK),
+        ("mssql", "tsql", ParameterStyle.QMARK),
+        ("bigquery", "bigquery", ParameterStyle.NAMED_AT),
+    ],
+)
+def test_adapter_statement_config_isolates_codecs(engine: str, dialect: str, style: ParameterStyle) -> None:
+    """A driver can customize its codecs without mutating the next driver's defaults."""
+    core = import_module(f"vertebra.extensions.sqlspec.adapters.{engine}.core")
+    first = core.default_statement_config()
+    assert first.dialect == dialect
+    assert first.parameter_config.default_execution_parameter_style == style
+    assert first.parameter_config.json_serializer is encode_json
+    assert first.parameter_config.json_deserializer is decode_json
+    custom = core.build_statement_config(json_serializer=repr, json_deserializer=str)
+    assert custom.parameter_config.json_serializer is repr
+    assert custom.parameter_config.json_deserializer is str
+    first.parameter_config.type_coercion_map[bytes] = repr
+    first.parameter_config.json_serializer = str
+    second = core.default_statement_config()
+    assert bytes not in second.parameter_config.type_coercion_map
+    assert second.parameter_config.json_serializer is encode_json
+    if engine == "bigquery":
+        assert core.BIGQUERY_STATEMENT_CONFIG.parameter_config.json_serializer is encode_json
+        assert second.parameter_config.allow_mixed_parameter_styles
+        assert not second.parameter_config.strict_named_parameters
+
+
 @pytest.mark.parametrize("engine", ENGINES)
 def test_adapter_registration_and_lazy_exports(engine: str) -> None:
     """Verify PEP 562 lazy exports, adapter registration, dialect, and core extension store wiring."""
@@ -948,7 +978,7 @@ def test_adapter_reconcile_hooks(engine: str) -> None:
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_adapter_migrations_discovery(engine: str, tmp_path: Path) -> None:
+def test_adapter_migrations_discovery(engine: str, tmp_path: "Path") -> None:
     """Verify ``add_extension_migrations`` discovery and reconciler ``MigrationContext`` error contracts."""
     case = _get_case(engine)
     migrations_dir = tmp_path / f"{engine}_migrations"

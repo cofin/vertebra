@@ -1,7 +1,5 @@
 """Shared object-store normalization and resolution helpers for ORM/SQLSpec storage adapters."""
 
-from __future__ import annotations
-
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote, unquote, urlparse
@@ -162,8 +160,8 @@ def resolve_object_store_pair(
     target: str | Path | SyncObjectStore | AsyncObjectStore | StorageConfig | None,
     *,
     options: dict[str, str] | None = None,
-    signing: SigningConfig | None = None,
-    token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
+    signing: "SigningConfig | None" = None,
+    token_cache: "SyncGcpTokenCache | AsyncGcpTokenCache | None" = None,
     missing_message: str = "An explicit object store, storage config, or URI is required",
     strict_uri_type: bool = False,
     already_normalized: bool = False,

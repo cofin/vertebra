@@ -1,7 +1,5 @@
 """Unit tests for multi-transport MCPClient, CallToolResult, InMemory, Stdio, StreamableHTTP, and MultiServer transports."""
 
-from __future__ import annotations
-
 import sys
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager

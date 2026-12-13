@@ -1,7 +1,5 @@
 """In-memory reference queue backend supporting visibility timeout, scheduling, leases, introspection, and DLQ."""
 
-from __future__ import annotations
-
 import collections
 import time
 import uuid
@@ -101,7 +99,7 @@ class MemoryQueueBackend:
 
     async def dequeue(
         self,
-        lanes: Sequence[TaskLane],
+        lanes: "Sequence[TaskLane]",
         *,
         batch_size: int = 1,
         timeout_seconds: float = 0.0,
@@ -536,10 +534,6 @@ class MemoryQueueBackend:
                 removed = True
         return removed
 
-    async def release_identity(self, key: str, *, owner_id: str | None = None) -> bool:
-        """Alias for ``reset_identity`` compatible with SHM identity naming."""
-        return await self.reset_identity(key, expected_task_id=owner_id)
-
     async def acquire_lease(
         self,
         lease_key: str,
@@ -600,7 +594,7 @@ class MemoryQueueBackend:
         self._records.clear()
         self._results.clear()
 
-    def _insert_lane_envelope(self, lane: TaskLane, envelope: TaskEnvelope) -> None:
+    def _insert_lane_envelope(self, lane: "TaskLane", envelope: TaskEnvelope) -> None:
         lane_queue = self._lanes[lane]
         if not lane_queue or envelope.priority <= lane_queue[-1].priority:
             lane_queue.append(envelope)

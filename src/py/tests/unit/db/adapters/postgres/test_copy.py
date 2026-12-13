@@ -1,7 +1,5 @@
 """Unit tests for PostgreSQL native COPY protocol, Arrow loading, cancellation, and buffers."""
 
-from __future__ import annotations
-
 import asyncio
 import struct
 import sys
@@ -130,7 +128,7 @@ def test_load_arrow_second_batch_streaming_barrier_and_reader_close(shape: str) 
     schema, batches = _three_arrow_batches()
 
     def _make_barrier_source(wire_evt: threading.Event, closed_evt: threading.Event) -> object:
-        def _gen() -> Iterator[pa.RecordBatch]:
+        def _gen() -> "Iterator[pa.RecordBatch]":
             try:
                 yield batches[0]
                 assert wire_evt.wait(timeout=3.0), "batch 1 did not arrive over TCP before batch 2 pull"
@@ -511,7 +509,7 @@ def test_load_arrow_producer_exception_aborts_and_recovers_pool(is_async: bool) 
     schema, batches = _three_arrow_batches()
     closed_evt = threading.Event()
 
-    def _failing_gen() -> Iterator[pa.RecordBatch]:
+    def _failing_gen() -> "Iterator[pa.RecordBatch]":
         try:
             yield batches[0]
             msg = "boom"
@@ -550,7 +548,7 @@ def test_load_arrow_producer_exception_aborts_and_recovers_pool(is_async: bool) 
                 pool.close()
         else:
 
-            async def _failing_async_gen() -> AsyncIterator[pa.RecordBatch]:
+            async def _failing_async_gen() -> "AsyncIterator[pa.RecordBatch]":
                 try:
                     yield batches[0]
                     msg = "boom"
@@ -562,7 +560,7 @@ def test_load_arrow_producer_exception_aborts_and_recovers_pool(is_async: bool) 
                 def __init__(self) -> None:
                     self.schema = schema
 
-                def __aiter__(self) -> AsyncIterator[pa.RecordBatch]:
+                def __aiter__(self) -> "AsyncIterator[pa.RecordBatch]":
                     return _failing_async_gen()
 
             async def _run_async() -> None:

@@ -1,7 +1,5 @@
 """Pure-Rust Databricks SQL sync and async drivers, token providers, and zero-copy Arrow cursors."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

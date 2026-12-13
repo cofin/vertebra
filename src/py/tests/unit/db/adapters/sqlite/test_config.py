@@ -1,7 +1,5 @@
 """Unit tests for SQLite adapter configuration coercion and module import parity."""
 
-from __future__ import annotations
-
 from types import SimpleNamespace
 from typing import Any, cast
 

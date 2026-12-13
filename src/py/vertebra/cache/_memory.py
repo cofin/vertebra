@@ -1,7 +1,5 @@
 """Thread-safe bounded in-memory LRU state and capped logs for ``vertebra.cache``."""
 
-from __future__ import annotations
-
 import collections
 import threading
 from typing import TYPE_CHECKING
@@ -55,7 +53,7 @@ class _MemoryState:
         "misses",
     )
 
-    def __init__(self, capacity: int, clock: Callable[[], float]) -> None:
+    def __init__(self, capacity: int, clock: "Callable[[], float]") -> None:
         self.capacity = capacity
         self.clock = clock
         self.entries: collections.OrderedDict[str, _MemoryEntry] = collections.OrderedDict()
@@ -65,6 +63,12 @@ class _MemoryState:
         self.misses = 0
         self.evictions = 0
         self.expirations = 0
+
+    def snapshot_entries(self, *, key_prefix: str = "") -> dict[str, tuple[bytes, float | None]]:
+        """Copy live entries in least-to-most recently used order."""
+        with self.lock:
+            self._purge_expired_locked(self.clock())
+            return {f"{key_prefix}{key}": (entry.value, entry.expires_at) for key, entry in self.entries.items()}
 
     def record_hit(self) -> None:
         """Increment hit counter under lock."""
@@ -99,7 +103,7 @@ class _MemoryState:
     def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
         """Store ``key`` and ``value`` with optional TTL, evicting LRU entries if full."""
         with self.lock:
-            if effective_ttl is not None and effective_ttl <= 0:
+            if not self.capacity or (effective_ttl is not None and effective_ttl <= 0):
                 self.entries.pop(key, None)
                 return
             now: float | None = None
@@ -133,7 +137,7 @@ class _MemoryState:
                         return False
                 else:
                     return False
-            if effective_ttl is not None and effective_ttl <= 0:
+            if not self.capacity or (effective_ttl is not None and effective_ttl <= 0):
                 return True
             if effective_ttl is not None:
                 if now is None:

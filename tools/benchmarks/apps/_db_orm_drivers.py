@@ -5,8 +5,6 @@ Supports both ``vertebra`` (Vertebra SQLSpec adapters and SQLAlchemy ``+vtb`` /
 (upstream ``sqlspec`` and vanilla SQLAlchemy) flavors across SQLite and PostgreSQL.
 """
 
-from __future__ import annotations
-
 import asyncio
 import threading
 import weakref

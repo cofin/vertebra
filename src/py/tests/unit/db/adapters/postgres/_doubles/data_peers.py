@@ -1,7 +1,5 @@
 """Shared scripted PostgreSQL Protocol 3.0 wire peers and Arrow/COPY helpers for unit tests."""
 
-from __future__ import annotations
-
 import contextlib
 import os
 import select
@@ -89,7 +87,7 @@ def _pg_error(sqlstate: str, msg: str) -> bytes:
     return _pg_frame(b"E", body)
 
 
-def _pg_row_desc_with_formats(cols: Sequence[tuple[str, int]], fmts: Sequence[int]) -> bytes:
+def _pg_row_desc_with_formats(cols: "Sequence[tuple[str, int]]", fmts: "Sequence[int]") -> bytes:
     """Encode a RowDescription ('T') frame with per-column format codes."""
     parts = [struct.pack("!h", len(cols))]
     for (name, oid), fmt in zip(cols, fmts, strict=True):
@@ -116,9 +114,9 @@ def _encode_wire_cell(val: str | None, oid: int, fmt: int) -> bytes:
 
 
 def _pg_data_row_formatted(
-    values: Sequence[str | None],
-    cols: Sequence[tuple[str, int]],
-    fmts: Sequence[int],
+    values: "Sequence[str | None]",
+    cols: "Sequence[tuple[str, int]]",
+    fmts: "Sequence[int]",
 ) -> bytes:
     """Encode a DataRow ('D') frame matching per-column text/binary format codes."""
     parts = [struct.pack("!h", len(values))]
@@ -137,7 +135,7 @@ def _pg_copy_out_binary(ncols: int) -> bytes:
     return _pg_frame(b"H", b"\x01" + struct.pack("!h", ncols) + (struct.pack("!h", 1) * ncols))
 
 
-def _encode_binary_tuple(fields: Sequence[bytes | None]) -> bytes:
+def _encode_binary_tuple(fields: "Sequence[bytes | None]") -> bytes:
     """Encode a single PGCOPY binary row tuple without header or trailer."""
     parts = [struct.pack("!h", len(fields))]
     for cell in fields:
@@ -229,7 +227,7 @@ def _bind_frame_stmt_params_and_formats(body: bytes) -> tuple[str, list[str], li
     return stmt_name, params, res_fmts
 
 
-def _resolve_portal_formats(ncols: int, requested: Sequence[int]) -> list[int]:
+def _resolve_portal_formats(ncols: int, requested: "Sequence[int]") -> list[int]:
     """Expand Bind result format codes for ncols columns per PostgreSQL Protocol 3.0 rules."""
     if not requested:
         return [0] * ncols
@@ -239,13 +237,13 @@ def _resolve_portal_formats(ncols: int, requested: Sequence[int]) -> list[int]:
 
 
 def _reply_extended_query(
-    grp: Sequence[tuple[bytes, bytes]],
-    param_oids: Sequence[int],
-    cols: Sequence[tuple[str, int]],
-    rows: Sequence[Sequence[str | None]],
+    grp: "Sequence[tuple[bytes, bytes]]",
+    param_oids: "Sequence[int]",
+    cols: "Sequence[tuple[str, int]]",
+    rows: "Sequence[Sequence[str | None]]",
     command_tag: str,
     tx_status: bytes,
-    result_fmts: Sequence[int],
+    result_fmts: "Sequence[int]",
 ) -> bytes:
     """Build exact extended-protocol reply frames matching cached or uncached batches."""
     stmt_desc = _pg_row_desc_with_formats(cols, [0] * len(cols))
@@ -658,7 +656,7 @@ def _serve_copy_connection(
 
 
 @contextlib.contextmanager
-def _running_copy_peer(state: _CopyPeerState | None = None) -> Generator[tuple[int, _CopyPeerState]]:
+def _running_copy_peer(state: _CopyPeerState | None = None) -> "Generator[tuple[int, _CopyPeerState]]":
     """Run a multi-connection loopback PostgreSQL v3 peer returning (port, state)."""
     peer_state = state if state is not None else _CopyPeerState()
     pipe = os.pipe()
@@ -715,7 +713,7 @@ def _running_copy_peer(state: _CopyPeerState | None = None) -> Generator[tuple[i
                 os.close(fd)
 
 
-async def _as_coro(awaitable: Awaitable[Any], started: asyncio.Event | None = None) -> Any:
+async def _as_coro(awaitable: "Awaitable[Any]", started: "asyncio.Event | None" = None) -> Any:
     """Wrap a native TaskAwaitable inside a Python coroutine for asyncio.create_task."""
     if started is not None:
         started.set()
@@ -725,7 +723,7 @@ async def _as_coro(awaitable: Awaitable[Any], started: asyncio.Event | None = No
 class _CStreamProvider:
     """Minimal Arrow PyCapsule stream wrapper forwarding __arrow_c_stream__ and tracking closure."""
 
-    def __init__(self, reader_factory: Callable[[], pa.RecordBatchReader]) -> None:
+    def __init__(self, reader_factory: "Callable[[], pa.RecordBatchReader]") -> None:
         self._reader_factory = reader_factory
 
     def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
@@ -736,13 +734,13 @@ class _CStreamProvider:
 class _AsyncBatchStream:
     """Async RecordBatch stream recording aclose calls."""
 
-    def __init__(self, schema: pa.Schema, batches: Sequence[pa.RecordBatch]) -> None:
+    def __init__(self, schema: pa.Schema, batches: "Sequence[pa.RecordBatch]") -> None:
         self.schema = schema
         self._batches = list(batches)
         self.closed = False
 
-    def __aiter__(self) -> AsyncIterator[pa.RecordBatch]:
-        async def _gen() -> AsyncIterator[pa.RecordBatch]:
+    def __aiter__(self) -> "AsyncIterator[pa.RecordBatch]":
+        async def _gen() -> "AsyncIterator[pa.RecordBatch]":
             try:
                 for batch in self._batches:
                     yield batch
@@ -786,7 +784,7 @@ def _build_arrow_source(shape: str) -> Any:
 
 
 @contextlib.contextmanager
-def _forbid_row_materialization(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+def _forbid_row_materialization(monkeypatch: "pytest.MonkeyPatch") -> "Generator[None]":
     """Intercept pyarrow C-extension and ArrowCursor row/dict conversion methods and fail if called."""
 
     def _boom(*_args: Any, **_kwargs: Any) -> Any:
@@ -821,8 +819,8 @@ def _expected_six_binary_tuples() -> list[tuple[bytes | None, ...]]:
 
 
 def _pg_row_desc_typed(
-    cols: Sequence[tuple[str, int, int]],
-    fmts: Sequence[int],
+    cols: "Sequence[tuple[str, int, int]]",
+    fmts: "Sequence[int]",
 ) -> bytes:
     """Encode a RowDescription ('T') frame with explicit `(name, oid, typmod)` and format codes."""
     parts = [struct.pack("!h", len(cols))]
@@ -831,7 +829,7 @@ def _pg_row_desc_typed(
     return _pg_frame(b"T", b"".join(parts))
 
 
-def _pg_raw_data_row(cells: Sequence[bytes | None]) -> bytes:
+def _pg_raw_data_row(cells: "Sequence[bytes | None]") -> bytes:
     """Encode a DataRow ('D') frame from pre-encoded raw byte cells."""
     parts = [struct.pack("!h", len(cells))]
     for cell in cells:
@@ -842,7 +840,7 @@ def _pg_raw_data_row(cells: Sequence[bytes | None]) -> bytes:
     return _pg_frame(b"D", b"".join(parts))
 
 
-def _encode_pgvector_binary(vals: Sequence[float]) -> bytes:
+def _encode_pgvector_binary(vals: "Sequence[float]") -> bytes:
     """Encode a binary pgvector (`uint16 dim + uint16 unused=0 + big-endian float32[]`)."""
     return struct.pack("!HH", len(vals), 0) + b"".join(struct.pack("!f", v) for v in vals)
 
@@ -931,7 +929,7 @@ def _pg_auth_ready_with_params(pid: int, secret: int, date_tz: tuple[str, str] |
     )
 
 
-def _encode_returning_row(idx: int, fmts: Sequence[int]) -> list[bytes | None]:
+def _encode_returning_row(idx: int, fmts: "Sequence[int]") -> list[bytes | None]:
     """Encode one mixed binary/text custom-OID RETURNING row matching negotiated formats."""
     row_id = 100 + idx
     id_cell = struct.pack("!i", row_id) if fmts[0] == 1 else str(row_id).encode("ascii")
@@ -1340,7 +1338,7 @@ def _serve_sync_arrow_conn(conn: socket.socket, conn_id: int, state: _SyncArrowP
 @contextlib.contextmanager
 def _running_sync_arrow_peer(
     state: _SyncArrowPeerState | None = None,
-) -> Generator[tuple[int, _SyncArrowPeerState]]:
+) -> "Generator[tuple[int, _SyncArrowPeerState]]":
     """Run a multi-connection loopback PostgreSQL v3 peer for SyncPostgresClient Arrow tests."""
     peer = state or _SyncArrowPeerState()
     stop = threading.Event()
@@ -1435,7 +1433,7 @@ def _process_arrow_shm_files() -> set[str]:
     return _ARROW_SHM_PROBE.linked_names()
 
 
-def _find_loop_drainer_fd(loop: asyncio.AbstractEventLoop, drainer: Any) -> int:
+def _find_loop_drainer_fd(loop: "asyncio.AbstractEventLoop", drainer: Any) -> int:
     """Locate the file descriptor registered with `loop.add_reader` for `drainer`."""
     selector = getattr(loop, "_selector", None)
     assert selector is not None

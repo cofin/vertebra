@@ -1,7 +1,5 @@
 """AsyncAPI 3.0.0 normalization, specification generation, and typed ``channels.ts`` codegen."""
 
-from __future__ import annotations
-
 import copy
 import inspect
 import re

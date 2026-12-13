@@ -10,6 +10,7 @@
 //!   cd src/rs && cargo bench --package vertebra-http --bench server_throughput
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use std::hint::black_box;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,16 +20,16 @@ fn bench_router_lookup(c: &mut Criterion) {
 
     let mut table = RouteTable::new();
     for i in 0..100 {
-        table.insert("GET", &format!("/api/v1/resource/{}", i));
+        table.insert("GET", &format!("/api/v1/resource/{i}"));
     }
-    let router = Arc::new(Router::from_table(table).unwrap());
+    let router = Router::from_table(table).unwrap();
 
     let mut group = c.benchmark_group("router");
     group.throughput(Throughput::Elements(1));
 
     group.bench_function("lookup_static_100_routes", |b| {
         b.iter(|| {
-            let _ = router.lookup("GET", "/api/v1/resource/50");
+            black_box(router.resolve_method(&http::Method::GET, black_box("/api/v1/resource/50")))
         });
     });
 
@@ -178,7 +179,7 @@ async fn setup_bridge_server(limit: vertebra_http::batcher::BatchLimit) -> Socke
     table.insert("GET", "/hello");
     let router = Arc::new(Router::from_table(table).unwrap());
 
-    let _ = BatchBridge::init(512, 1_048_576, 4, 1);
+    let _ = BatchBridge::init(1);
     let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let (collector, collector_tx) = RequestBatcher::new(Arc::clone(&dispatcher), limit, 4096);
 

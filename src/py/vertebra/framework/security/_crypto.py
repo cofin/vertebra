@@ -1,7 +1,5 @@
 """Cryptographic primitives for security key derivation, key rings, and AES-256-GCM secret protection."""
 
-from __future__ import annotations
-
 import hashlib
 import hmac
 import os
@@ -105,7 +103,7 @@ class KeyRing:
         """Primary key followed by all retained fallback keys."""
         return (self._primary, *self._fallback_keys)
 
-    def derive(self, info: bytes, *, salt: bytes = b"", length: int = 32) -> KeyRing:
+    def derive(self, info: bytes, *, salt: bytes = b"", length: int = 32) -> "KeyRing":
         """Derive a domain-separated child ``KeyRing`` using RFC 5869 HKDF-SHA256.
 
         Args:

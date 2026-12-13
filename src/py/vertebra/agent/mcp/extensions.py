@@ -1,7 +1,5 @@
 """Immutable, request-scoped registration and negotiation of MCP extensions."""
 
-from __future__ import annotations
-
 import math
 import re
 from collections.abc import Awaitable, Callable, Mapping
@@ -83,7 +81,7 @@ _CORE_METHODS = frozenset(
 _UNPINNED_REVISIONS = frozenset({"beta", "draft", "head", "latest", "main", "master", "stable"})
 
 
-class ExtensionToolStep(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ExtensionToolStep(msgspec.Struct, frozen=True, kw_only=True):
     """Report an extension prerequisite or admit a verified continuation."""
 
     result: dict[str, Any] | None = None
@@ -92,14 +90,14 @@ class ExtensionToolStep(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     allow_continuation: bool = True
 
 
-class ExtensionCatalogScope(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ExtensionCatalogScope(msgspec.Struct, frozen=True, kw_only=True):
     """Narrow an existing catalog and optionally describe its selected tools."""
 
     tools: Mapping[str, str | None]
     resources: frozenset[str]
 
 
-class ExtensionBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ExtensionBinding(msgspec.Struct, frozen=True, kw_only=True):
     """Bind one pinned extension to explicit server-owned operations and policy.
 
     Handlers and hooks receive the verified request context supplied by the host.
@@ -117,13 +115,13 @@ class ExtensionBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     require_peer_opt_in: bool = True
     peer_validator: ExtensionPeerValidator | None = None
     routing_targets: Mapping[str, str] = msgspec.field(default_factory=dict)
-    parameter_headers: Callable[[str, str], MCPParameterHeaders] | None = None
+    parameter_headers: "Callable[[str, str], MCPParameterHeaders] | None" = None
     before_tool_call: ExtensionToolHook | None = None
     prepare_tool_call: ExtensionToolPrerequisite | None = None
     project_tool: ExtensionToolProjector | None = None
     project_tool_result: ExtensionResultProjector | None = None
     catalog_scope: ExtensionCatalogSelector | None = None
-    format_task: Callable[[TaskRecord], dict[str, Any]] | None = None
+    format_task: "Callable[[TaskRecord], dict[str, Any]] | None" = None
     capability_only: bool = False
     experimental: bool = False
 
@@ -221,7 +219,7 @@ class ExtensionBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return self.peer_validator(frozen_settings)
 
 
-class MCPExtensionRegistry(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class MCPExtensionRegistry(msgspec.Struct, frozen=True, kw_only=True):
     """An immutable collection of complete extension bindings in registration order."""
 
     bindings: tuple[ExtensionBinding, ...] = ()
@@ -243,7 +241,7 @@ class MCPExtensionRegistry(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             methods.update(binding.methods)
         msgspec.structs.force_setattr(self, "bindings", bindings)
 
-    def with_binding(self, binding: ExtensionBinding) -> MCPExtensionRegistry:
+    def with_binding(self, binding: ExtensionBinding) -> "MCPExtensionRegistry":
         """Return a registry with an additional explicitly configured implementation."""
         return type(self)(bindings=(*self.bindings, binding))
 

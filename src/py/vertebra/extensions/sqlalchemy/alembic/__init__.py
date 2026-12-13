@@ -1,7 +1,5 @@
 """Alembic DefaultImpl subclasses, Vector/StructuredJSON autogenerate hooks, and view/index DDL operations."""
 
-from __future__ import annotations
-
 from vertebra.extensions.sqlalchemy.alembic.hooks import (
     compare_column_types,
     compare_table_options,

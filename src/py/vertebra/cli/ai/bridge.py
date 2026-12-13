@@ -1,7 +1,5 @@
 """Unified stdio bridge command for remote MCP (HTTP/SSE) and ACP (WebSocket) endpoints."""
 
-from __future__ import annotations
-
 import sys
 from collections.abc import Awaitable, Callable
 from typing import Any, TextIO

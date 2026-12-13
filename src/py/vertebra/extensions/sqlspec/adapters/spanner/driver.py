@@ -1,7 +1,5 @@
 """Cloud Spanner synchronous and asynchronous SQLSpec drivers over pure-Rust Vertebra drivers."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -69,13 +67,22 @@ class _DriverDialectDescriptor:
         instance._dialect_value = str(value)
 
 
+def _native_calls(connection: Any) -> tuple[Callable[..., Any] | None, Callable[..., Any] | None]:
+    """Bind available native operations once while leaving session options dynamic."""
+    fetch = getattr(connection, "execute_with_description", None)
+    dml = getattr(connection, "execute_dml", None)
+    if not callable(dml):
+        dml = getattr(connection, "execute", None)
+    return fetch if callable(fetch) else None, dml if callable(dml) else None
+
+
 class _SpannerDriverMixin:
     """Shared dialect helpers inherited by synchronous and asynchronous drivers."""
 
     __slots__ = ()
 
     if TYPE_CHECKING:
-        native_driver: Any
+        connection: Any
         driver_features: dict[str, Any]
         _staleness: StalenessBound | None
         _active_snapshot: Any
@@ -84,6 +91,8 @@ class _SpannerDriverMixin:
         _spanner_dialect: Literal["googlesql", "spangres"]
         _cached_fetch_rows: Callable[..., Any]
         _cached_run_dml: Callable[..., Any]
+        _native_fetch: Callable[..., Any] | None
+        _native_dml: Callable[..., Any] | None
 
     @property
     def in_transaction(self) -> bool:
@@ -116,7 +125,9 @@ class _SpannerDriverMixin:
 
     def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
         """Return the session-aware callables the cache-hit executor calls, or `None` to register no executor."""
-        if not callable(getattr(self.native_driver, "cursor", None)):
+        if (self._native_fetch is None or self._native_dml is None) and not callable(
+            getattr(self.connection, "cursor", None)
+        ):
             return None
         return self._cached_fetch_rows, self._cached_run_dml
 
@@ -153,6 +164,8 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         "_data_dictionary",
         "_dialect_value",
         "_in_transaction",
+        "_native_dml",
+        "_native_fetch",
         "_read_only",
         "_session_managed_tx",
         "_spanner_dialect",
@@ -173,7 +186,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: SpannerDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "SpannerDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,
@@ -190,6 +203,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         resolved_stmt = statement_config or default_statement_config(inferred)
         if normalize_spanner_dialect(resolved_stmt.dialect) != inferred:
             resolved_stmt = default_statement_config(inferred)
+        self._native_fetch, self._native_dml = _native_calls(connection)
         super().__init__(
             connection,
             resolved_stmt,
@@ -531,13 +545,13 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
     def select_to_storage(
         self,
         statement: SQL | str,
-        destination: StorageDestination,
+        destination: "StorageDestination",
         /,
         *parameters: Any,
         statement_config: StatementConfig | None = None,
         partitioner: dict[str, object] | None = None,
-        format_hint: StorageFormat | None = None,
-        telemetry: StorageTelemetry | None = None,
+        format_hint: "StorageFormat | None" = None,
+        telemetry: "StorageTelemetry | None" = None,
         **kwargs: Any,
     ) -> StorageBridgeJob:
         """Stream a Spanner SELECT query directly into object storage via Arrow."""
@@ -629,10 +643,14 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         return SpannerSyncDriver
 
     def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Run a cached row-returning statement on a session-configured cursor and return `(rows, names)`."""
+        """Fetch cached rows directly unless the session needs a configured cursor."""
         if self._read_only and not _is_read_sql(sql):
             self._require_writable("DML/DDL")
-        cursor = self.connection.cursor(**self._cursor_kwargs())
+        options = self._cursor_kwargs()
+        if not options and self._native_fetch is not None:
+            result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._native_fetch(sql, params)
+            return result
+        cursor = self.connection.cursor(**options)
         try:
             cursor.execute(sql, params)
             description = cursor.description
@@ -643,10 +661,15 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
             cursor.close()
 
     def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
-        """Run a cached statement without rows on a session-configured cursor and return `(rowcount, None)`."""
+        """Run a cached write after checking snapshot access and session options."""
         if self._read_only and not _is_read_sql(sql):
             self._require_writable("DML/DDL")
-        cursor = self.connection.cursor(**self._cursor_kwargs())
+        options = self._cursor_kwargs()
+        if not options and self._native_dml is not None:
+            result = self._native_dml(sql, params)
+            count = result[0] if isinstance(result, tuple) else result
+            return BaseSyncDriver._normalize_rowcount(count), None
+        cursor = self.connection.cursor(**options)
         try:
             cursor.execute(sql, params)
             return BaseSyncDriver._normalize_rowcount(cursor.rowcount), None
@@ -662,6 +685,8 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         "_data_dictionary",
         "_dialect_value",
         "_in_transaction",
+        "_native_dml",
+        "_native_fetch",
         "_read_only",
         "_session_managed_tx",
         "_spanner_dialect",
@@ -682,7 +707,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: SpannerDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "SpannerDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,
@@ -699,6 +724,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         resolved_stmt = statement_config or default_statement_config(inferred)
         if normalize_spanner_dialect(resolved_stmt.dialect) != inferred:
             resolved_stmt = default_statement_config(inferred)
+        self._native_fetch, self._native_dml = _native_calls(connection)
         super().__init__(
             connection,
             resolved_stmt,
@@ -1049,13 +1075,13 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
     async def select_to_storage(
         self,
         statement: SQL | str,
-        destination: StorageDestination,
+        destination: "StorageDestination",
         /,
         *parameters: Any,
         statement_config: StatementConfig | None = None,
         partitioner: dict[str, object] | None = None,
-        format_hint: StorageFormat | None = None,
-        telemetry: StorageTelemetry | None = None,
+        format_hint: "StorageFormat | None" = None,
+        telemetry: "StorageTelemetry | None" = None,
         **kwargs: Any,
     ) -> StorageBridgeJob:
         """Asynchronously stream a Spanner SELECT query directly into object storage via Arrow."""
@@ -1149,10 +1175,14 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         return SpannerAsyncDriver
 
     async def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Run a cached row-returning statement on a session-configured cursor and return `(rows, names)`."""
+        """Fetch cached rows directly unless the session needs a configured cursor."""
         if self._read_only and not _is_read_sql(sql):
             self._require_writable("DML/DDL")
-        cursor = self.connection.cursor(**self._cursor_kwargs())
+        options = self._cursor_kwargs()
+        if not options and self._native_fetch is not None:
+            result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = await self._native_fetch(sql, params)
+            return result
+        cursor = self.connection.cursor(**options)
         try:
             await cursor.execute(sql, params)
             description = cursor.description
@@ -1163,10 +1193,15 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
             await cursor.close()
 
     async def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
-        """Run a cached statement without rows on a session-configured cursor and return `(rowcount, None)`."""
+        """Run a cached write after checking snapshot access and session options."""
         if self._read_only and not _is_read_sql(sql):
             self._require_writable("DML/DDL")
-        cursor = self.connection.cursor(**self._cursor_kwargs())
+        options = self._cursor_kwargs()
+        if not options and self._native_dml is not None:
+            result = await self._native_dml(sql, params)
+            count = result[0] if isinstance(result, tuple) else result
+            return BaseSyncDriver._normalize_rowcount(count), None
+        cursor = self.connection.cursor(**options)
         try:
             await cursor.execute(sql, params)
             return BaseSyncDriver._normalize_rowcount(cursor.rowcount), None

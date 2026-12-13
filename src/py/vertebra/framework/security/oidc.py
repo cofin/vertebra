@@ -1,7 +1,5 @@
 """OIDC push-delivery route guard backed by JWKSVerifier."""
 
-from __future__ import annotations
-
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -40,7 +38,7 @@ class OidcInvokerGuard:
         issuers: Sequence[str] = _DEFAULT_GOOGLE_OIDC_ISSUERS,
         jwks_url: str = _DEFAULT_GOOGLE_OIDC_JWKS_URL,
         verifier: JWKSVerifier | None = None,
-        async_client: AsyncHttpRequester | None = None,
+        async_client: "AsyncHttpRequester | None" = None,
         allow_loopback_http: bool = False,
         leeway_seconds: float = 0.0,
         cache_ttl_seconds: float = 300.0,

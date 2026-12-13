@@ -1,7 +1,5 @@
 """BigQuery synchronous and asynchronous SQLSpec adapter configuration classes."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast

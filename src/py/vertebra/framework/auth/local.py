@@ -1,7 +1,5 @@
 """Local password authentication, Scrypt/Argon2 hashers, HS256 local access tokens, and DI plugin."""
 
-from __future__ import annotations
-
 import base64
 import binascii
 import hashlib
@@ -19,6 +17,16 @@ import anyio
 import msgspec
 
 from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.auth._common import (
+    ASCII_CONTROL_LIMIT,
+    ASCII_DELETE,
+    MAX_SECURITY_EPOCH,
+    aware_utc,
+    decode_b64url,
+    encode_b64url,
+    utc_now,
+    valid_security_epoch,
+)
 from vertebra.framework.auth.accounts import (
     DEFAULT_REAUTHENTICATION_TTL,
     AccountLookup,
@@ -225,7 +233,7 @@ class ScryptPasswordHasher:
             f"salt_len={self._salt_len}, dklen={self._dklen})"
         )
 
-    def _matches_params(self, parsed: _ParsedScryptHash) -> bool:
+    def _matches_params(self, parsed: "_ParsedScryptHash") -> bool:
         return (
             parsed.n == self._n
             and parsed.r == self._r
@@ -424,7 +432,7 @@ class LocalAccessToken(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             msg = "LocalAccessToken requires a compact JWT and expires_in between 30 and 3600 seconds"
             raise ValueError(msg)
         if self.expires_at is not None:
-            utc_expiry = _aware_utc(self.expires_at)
+            utc_expiry = aware_utc(self.expires_at)
             if utc_expiry is not self.expires_at:
                 msgspec.structs.force_setattr(self, "expires_at", utc_expiry)
 
@@ -473,7 +481,7 @@ class LocalAccessTokenIssuer:
         self._audience = audience
         self._client_id = client_id
         self._lifetime = lifetime
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._token_ids: Callable[[], str] = token_ids or _new_token_id
 
     @property
@@ -508,7 +516,7 @@ class LocalAccessTokenIssuer:
                 effective_epoch = security_epoch
             else:
                 raw_epoch = account.claims.get("se")
-                effective_epoch = raw_epoch if type(raw_epoch) is int and 0 <= raw_epoch <= _MAX_SECURITY_EPOCH else 0
+                effective_epoch = raw_epoch if valid_security_epoch(raw_epoch) else 0
             effective_scopes = scopes or account.scopes
             extra_claims: dict[str, Any] = {}
             if account.email:
@@ -592,7 +600,7 @@ class LocalAccessTokenIssuer:
         now: datetime | None,
     ) -> LocalAccessToken | VerificationUnavailable:
         try:
-            issued_at = _aware_utc(self._clock() if now is None else now)
+            issued_at = aware_utc(self._clock() if now is None else now)
             jti = self._token_ids()
         except Exception:
             _logger.exception("Clock or token ID generator failed during access-token issuance")
@@ -638,9 +646,9 @@ class LocalAccessTokenIssuer:
         if not _is_compact_jwt(token):
             return None
         header_b64, payload_b64, sig_b64 = token.split(".")
-        header_bytes = _decode_b64url_any(header_b64)
-        payload_bytes = _decode_b64url_any(payload_b64)
-        sig_bytes = _decode_b64url_any(sig_b64)
+        header_bytes = decode_b64url(header_b64)
+        payload_bytes = decode_b64url(payload_b64)
+        sig_bytes = decode_b64url(sig_b64)
         if header_bytes is None or payload_bytes is None or sig_bytes is None or len(sig_bytes) != 32:
             return None
         signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
@@ -660,7 +668,7 @@ class LocalAccessTokenIssuer:
             return None
         if not isinstance(claims, dict):
             return None
-        current_ts = int(_aware_utc(self._clock() if now is None else now).timestamp())
+        current_ts = int(aware_utc(self._clock() if now is None else now).timestamp())
         exp = claims.get("exp")
         iat = claims.get("iat")
         se = claims.get("se")
@@ -682,11 +690,11 @@ class LocalAccessTokenIssuer:
     def _sign_hs256(self, payload: dict[str, Any]) -> str:
         header_bytes = encode_json_sorted({"alg": "HS256", "typ": "at+jwt"})
         payload_bytes = encode_json_sorted(payload)
-        header_b64 = _encode_b64url(header_bytes)
-        payload_b64 = _encode_b64url(payload_bytes)
+        header_b64 = encode_b64url(header_bytes)
+        payload_b64 = encode_b64url(payload_bytes)
         signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
         signature = hmac.digest(self._key_ring.primary, signing_input, hashlib.sha256)
-        return f"{header_b64}.{payload_b64}.{_encode_b64url(signature)}"
+        return f"{header_b64}.{payload_b64}.{encode_b64url(signature)}"
 
 
 class LocalBearerIdentityResolver:
@@ -710,7 +718,7 @@ class LocalBearerIdentityResolver:
             epoch_store if epoch_store is not None else (accounts if isinstance(accounts, SecurityEpochStore) else None)
         )
         self._revocation_store = revocation_store
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
 
     async def resolve(
         self,
@@ -719,7 +727,7 @@ class LocalBearerIdentityResolver:
         now: datetime | None = None,
     ) -> Authenticated[Principal[Any]] | InvalidCredentials | VerificationUnavailable:
         """Verify ``token`` and resolve an active principal matching exact security epoch and revocation status."""
-        current = _aware_utc(self._clock() if now is None else now)
+        current = aware_utc(self._clock() if now is None else now)
         claims = self._issuer.verify_token(token, now=current)
         if claims is None:
             return InvalidCredentials()
@@ -790,7 +798,7 @@ class LocalBearerIdentityResolver:
         return Authenticated(principal=principal, evidence=evidence)
 
 
-class LocalAuthConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class LocalAuthConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Aggregate configuration for first-party local authentication."""
 
     issuer: str = "vertebra"
@@ -876,7 +884,7 @@ class LocalAuthService:
         self._recovery = recovery
         self._password_changes = password_changes
         self._on_logout_session = on_logout_session
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._normalizer = normalizer
         self._event_ids: Callable[[], str] = event_ids or _new_token_id
 
@@ -904,7 +912,7 @@ class LocalAuthService:
         | VerificationUnavailable
     ):
         """Verify local password credentials using constant-work dummy hashing on unknown accounts."""
-        occurred_at = _aware_utc(self._clock() if now is None else now)
+        occurred_at = aware_utc(self._clock() if now is None else now)
         try:
             normalized = self._normalizer(identifier)
         except (TypeError, UnicodeError, ValueError):
@@ -1025,7 +1033,7 @@ class LocalAuthService:
         now: datetime | None = None,
     ) -> PasswordReauthenticationProof | InvalidCredentials | RateLimited | VerificationUnavailable:
         """Verify the current password for ``account_id`` and issue a short-lived reauthentication proof."""
-        occurred_at = _aware_utc(self._clock() if now is None else now)
+        occurred_at = aware_utc(self._clock() if now is None else now)
         limited = await _check_rate_limit(
             self._rate_limits, PASSWORD_VERIFY, client_key=client_key, identifier=account_id
         )
@@ -1140,7 +1148,7 @@ class LocalAuthService:
         now: datetime | None = None,
     ) -> None:
         """Revoke an active access token and/or invoke session revocation on logout."""
-        occurred_at = _aware_utc(self._clock() if now is None else now)
+        occurred_at = aware_utc(self._clock() if now is None else now)
         if access_token_jti is not None and self._revocation_store is not None:
             revoke_fn = getattr(self._revocation_store, "revoke", None)
             if callable(revoke_fn):
@@ -1189,7 +1197,7 @@ class LocalAuthPlugin(InitPlugin):
         """Managed ``LocalAuthService`` instance."""
         return self._service
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register ``LocalAuthService``, ``LocalAuthConfig``, and ``PasswordHasher`` in app state and DI."""
         app_config.state[self._state_key] = self._service
         app_config.state[f"{self._state_key}_config"] = self._service.config
@@ -1226,7 +1234,6 @@ _SCRYPT_MAX_MEMORY_BYTES = 256 * 1024 * 1024
 _SCRYPT_MIN_MAXMEM = 32 * 1024 * 1024
 _MIN_TOKEN_LIFETIME_SECONDS = 30
 _MAX_TOKEN_LIFETIME_SECONDS = 3600
-_MAX_SECURITY_EPOCH = 9_223_372_036_854_775_807
 _RESERVED_ACCESS_TOKEN_CLAIMS: frozenset[str] = frozenset(
     {
         "iss",
@@ -1244,8 +1251,6 @@ _RESERVED_ACCESS_TOKEN_CLAIMS: frozenset[str] = frozenset(
         "security_traits",
     }
 )
-_ASCII_CONTROL_LIMIT = 32
-_ASCII_DELETE = 127
 _logger = logging.getLogger(__name__)
 
 
@@ -1257,19 +1262,8 @@ class _ParsedScryptHash(msgspec.Struct, frozen=True, gc=False):
     digest: bytes
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 def _new_token_id() -> str:
     return uuid.uuid4().hex
-
-
-def _aware_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        msg = "Timestamp must be timezone-aware"
-        raise ValueError(msg)
-    return value.astimezone(UTC)
 
 
 def _is_strict_claim_text(value: object) -> bool:
@@ -1277,7 +1271,7 @@ def _is_strict_claim_text(value: object) -> bool:
         type(value) is str
         and bool(value)
         and value == value.strip()
-        and all(not ch.isspace() and ord(ch) >= _ASCII_CONTROL_LIMIT and ord(ch) != _ASCII_DELETE for ch in value)
+        and all(not ch.isspace() and ord(ch) >= ASCII_CONTROL_LIMIT and ord(ch) != ASCII_DELETE for ch in value)
     )
 
 
@@ -1294,8 +1288,8 @@ def _validate_access_token_lifetime(lifetime: timedelta) -> None:
 
 
 def _validate_security_epoch(value: int) -> None:
-    if type(value) is not int or not 0 <= value <= _MAX_SECURITY_EPOCH:
-        msg = f"security_epoch must be an integer between 0 and {_MAX_SECURITY_EPOCH}"
+    if not valid_security_epoch(value):
+        msg = f"security_epoch must be an integer between 0 and {MAX_SECURITY_EPOCH}"
         raise ValueError(msg)
 
 
@@ -1465,21 +1459,6 @@ def _parse_scrypt_hash(encoded: str) -> _ParsedScryptHash | None:
     return _ParsedScryptHash(n=n, r=r, p=p, salt=salt, digest=digest)
 
 
-def _encode_b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def _decode_b64url_any(segment: str) -> bytes | None:
-    if not segment:
-        return None
-    try:
-        raw = segment.encode("ascii")
-        decoded = base64.urlsafe_b64decode(raw + b"=" * (-len(raw) % 4))
-    except (binascii.Error, UnicodeError, ValueError):
-        return None
-    return decoded if _encode_b64url(decoded) == segment else None
-
-
 def _is_compact_jwt(value: object) -> bool:
     if type(value) is not str or not value or len(value) > 8192:
         return False
@@ -1491,7 +1470,7 @@ def _resolve_auth_time(evidence: AuthenticationEvidence | None, *, fallback: dat
     if evidence is None or evidence.authenticated_at is None:
         return fallback
     if isinstance(evidence.authenticated_at, datetime):
-        return _aware_utc(evidence.authenticated_at)
+        return aware_utc(evidence.authenticated_at)
     return datetime.fromtimestamp(float(evidence.authenticated_at), tz=UTC)
 
 

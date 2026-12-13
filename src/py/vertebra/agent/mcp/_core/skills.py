@@ -1,7 +1,5 @@
 """Skills catalog and directory read handler mixin for ``MCPCore``."""
 
-from __future__ import annotations
-
 import base64
 import mimetypes
 from collections.abc import Sequence
@@ -30,7 +28,7 @@ class SkillHandlers(CoreBase):
 
     async def _slug_skills(
         self,
-        context: AgentContext,
+        context: "AgentContext",
         *,
         tags: Sequence[str] | None = None,
         query: str | None = None,
@@ -43,7 +41,7 @@ class SkillHandlers(CoreBase):
             return skills
         return [skill for skill in skills if await binding.can_view_slug_skill(skill, context)]
 
-    async def _handle_skills_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _handle_skills_list(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         """List discovered skills from the configured skill catalog with filtering and pagination."""
         if self.skill_catalog is None:
             return self._with_meta("skills/list", {"skills": []}, cacheable=True, context=context)
@@ -97,7 +95,7 @@ class SkillHandlers(CoreBase):
             payload["nextCursor"] = page.next_cursor
         return self._with_meta("skills/list", payload, cacheable=True, context=context)
 
-    async def _handle_skills_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _handle_skills_get(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         """Retrieve complete skill package details by name or uri."""
         if params is None:
             msg = "Missing required parameters in skills/get"
@@ -136,7 +134,7 @@ class SkillHandlers(CoreBase):
             skill_payload["_meta"] = dict(skill.meta)
         return self._with_meta("skills/get", {"skill": skill_payload}, context=context)
 
-    async def _handle_skills_read_file(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _handle_skills_read_file(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         """Read a verified file inside a configured skill package (SEP-2640 ``skills/read_file``)."""
         if params is None:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing parameters in skills/read_file"))
@@ -235,7 +233,7 @@ class SkillHandlers(CoreBase):
         return self._with_meta("skills/read_file", {"contents": [content_item]}, context=context)
 
     async def _handle_resources_directory_read(
-        self, params: dict[str, Any] | None, context: AgentContext
+        self, params: dict[str, Any] | None, context: "AgentContext"
     ) -> dict[str, Any]:
         """Read directory listing for a skill package URI."""
         if params is None or "uri" not in params:

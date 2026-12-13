@@ -15,8 +15,12 @@ async fn pubsub_broker_fans_out_to_websocket_and_sse_subscribers_in_o1() {
 
     let mut raw_rx1 = broker.subscribe_raw("orders");
     let mut raw_rx2 = broker.subscribe_raw("orders");
-    let mut pattern_rx = broker.subscribe_pattern("orders.*");
-    let sse_resp = sse_hub.subscribe_response("orders", None);
+    let mut pattern_rx = broker
+        .try_subscribe_pattern("orders.*")
+        .expect("pattern subscription");
+    let sse_resp = sse_hub
+        .try_subscribe_response_with_guard("orders", None, None)
+        .expect("subscribe");
 
     let event_id = broker
         .pubsub_publish("orders", Bytes::from_static(b"{\"order_id\":101}"), None)
@@ -66,7 +70,9 @@ fn pubsub_broker_replays_missed_events_after_last_event_id() {
         broker.pubsub_publish("metrics", Bytes::from(format!("val-{i}")), None);
     }
 
-    let (replayed, _rx) = broker.subscribe_with_replay("metrics", Some(5));
+    let (replayed, _rx) = broker
+        .try_subscribe_with_replay("metrics", Some(5))
+        .expect("replay subscription");
     let ids: Vec<u64> = replayed.iter().map(|env| env.event_id).collect();
     assert_eq!(ids, vec![6, 7, 8, 9, 10]);
 }
@@ -157,7 +163,9 @@ async fn pubsub_broker_forwards_shm_lease_table_channel_frames_to_subscribers() 
     let broker = Arc::new(PubSubBroker::new(0, 32, Some(Arc::clone(&sse_hub)), None));
 
     let mut raw_rx = broker.subscribe_raw("orders");
-    let sse_resp = sse_hub.subscribe_response("orders", None);
+    let sse_resp = sse_hub
+        .try_subscribe_response_with_guard("orders", None, None)
+        .expect("subscribe");
     let shutdown = CancellationToken::new();
     let forwarder = broker.spawn_shm_channel_forwarder(Arc::clone(&lease_table), shutdown.clone());
 
@@ -216,19 +224,35 @@ async fn private_topics_skip_pattern_and_sse_fanout() {
     assert!(is_private_topic(&room));
     assert!(!is_private_topic("rt:/live:room-1"));
 
-    let mut all_rx = broker.subscribe_pattern("*");
-    let mut prefix_rx = broker.subscribe_pattern(&format!("{PRIVATE_TOPIC_PREFIX}*"));
-    let mut exact_rx = broker.subscribe_pattern(&room);
+    let mut all_rx = broker
+        .try_subscribe_pattern("*")
+        .expect("pattern subscription");
+    let mut prefix_rx = broker
+        .try_subscribe_pattern(&format!("{PRIVATE_TOPIC_PREFIX}*"))
+        .expect("pattern subscription");
+    let mut exact_rx = broker
+        .try_subscribe_pattern(&room)
+        .expect("pattern subscription");
     let mut raw_rx = broker.subscribe_raw(&room);
-    let (_, mut envelope_rx) = broker.subscribe_with_replay(&room, None);
-    let mut private_sse = sse_hub.subscribe_response(&room, None).into_body();
-    let mut public_sse = sse_hub.subscribe_response("orders", None).into_body();
+    let (_, mut envelope_rx) = broker
+        .try_subscribe_with_replay(&room, None)
+        .expect("replay subscription");
+    let mut private_sse = sse_hub
+        .try_subscribe_response_with_guard(&room, None, None)
+        .expect("subscribe")
+        .into_body();
+    let mut public_sse = sse_hub
+        .try_subscribe_response_with_guard("orders", None, None)
+        .expect("subscribe")
+        .into_body();
 
     let frame = Bytes::from_static(&[0x92, 0x03, 0xff, 0xfe]);
     assert_eq!(broker.pubsub_publish(&room, frame.clone(), None), Some(1));
     assert_eq!(raw_rx.recv().await.unwrap(), frame);
     assert_eq!(envelope_rx.recv().await.unwrap().payload, frame);
-    let (replayed, _rx) = broker.subscribe_with_replay(&room, Some(0));
+    let (replayed, _rx) = broker
+        .try_subscribe_with_replay(&room, Some(0))
+        .expect("replay subscription");
     assert_eq!(replayed.len(), 1);
 
     broker

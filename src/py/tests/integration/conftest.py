@@ -1,7 +1,5 @@
 """Clientless pytest-databases Docker harnesses for database, cache, and storage integration tests."""
 
-from __future__ import annotations
-
 import os
 import platform
 import socket
@@ -96,7 +94,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
-def _postgres_config_from_service(service: PostgresService) -> PostgreSQLConfig:
+def _postgres_config_from_service(service: "PostgresService") -> PostgreSQLConfig:
     """Build a ``PostgreSQLConfig`` from a ``pytest-databases`` PostgreSQL service."""
     dsn = f"postgresql://{service.user}:{service.password}@{service.host}:{service.port}/{service.database}"
     return PostgreSQLConfig(dsn=dsn)
@@ -182,50 +180,50 @@ def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: pyte
 
 
 @pytest.fixture
-def vtb_postgres_config(postgres_service: PostgresService) -> PostgreSQLConfig:
+def vtb_postgres_config(postgres_service: "PostgresService") -> PostgreSQLConfig:
     """Return a PostgreSQLConfig wired to the pytest-databases PostgresService container."""
     return _postgres_config_from_service(postgres_service)
 
 
 @pytest.fixture
-def vtb_postgres_14_config(postgres_14_service: PostgresService) -> PostgreSQLConfig:
+def vtb_postgres_14_config(postgres_14_service: "PostgresService") -> PostgreSQLConfig:
     """Return a PostgreSQLConfig wired to PostgreSQL 14."""
     return _postgres_config_from_service(postgres_14_service)
 
 
 @pytest.fixture
-def vtb_postgres_15_config(postgres_15_service: PostgresService) -> PostgreSQLConfig:
+def vtb_postgres_15_config(postgres_15_service: "PostgresService") -> PostgreSQLConfig:
     """Return a PostgreSQLConfig wired to PostgreSQL 15."""
     return _postgres_config_from_service(postgres_15_service)
 
 
 @pytest.fixture
-def vtb_postgres_16_config(postgres_16_service: PostgresService) -> PostgreSQLConfig:
+def vtb_postgres_16_config(postgres_16_service: "PostgresService") -> PostgreSQLConfig:
     """Return a PostgreSQLConfig wired to PostgreSQL 16."""
     return _postgres_config_from_service(postgres_16_service)
 
 
 @pytest.fixture
-def vtb_postgres_17_config(postgres_17_service: PostgresService) -> PostgreSQLConfig:
+def vtb_postgres_17_config(postgres_17_service: "PostgresService") -> PostgreSQLConfig:
     """Return a PostgreSQLConfig wired to PostgreSQL 17."""
     return _postgres_config_from_service(postgres_17_service)
 
 
 @pytest.fixture
-def vtb_postgres_18_config(postgres_18_service: PostgresService) -> PostgreSQLConfig:
+def vtb_postgres_18_config(postgres_18_service: "PostgresService") -> PostgreSQLConfig:
     """Return a PostgreSQLConfig wired to PostgreSQL 18."""
     return _postgres_config_from_service(postgres_18_service)
 
 
 @pytest.fixture
-def vtb_pgvector_config(pgvector_18_service: PostgresService) -> PostgreSQLConfig:
+def vtb_pgvector_config(pgvector_18_service: "PostgresService") -> PostgreSQLConfig:
     """Return a PostgreSQLConfig wired to the pgvector PostgreSQL 18 container."""
     return _postgres_config_from_service(pgvector_18_service)
 
 
 @pytest.fixture(scope="session")
 def vtb_postgres_logical_config(
-    docker_service: DockerService,
+    docker_service: "DockerService",
     postgres_host: str,
     postgres_user: str,
     postgres_password: str,
@@ -242,7 +240,7 @@ def vtb_postgres_logical_config(
     image = os.environ.get("VERTEBRA_CONFORMANCE_POSTGRES_LOGICAL_IMAGE", "postgres:18")
     database = "vertebra_logical"
 
-    def _ready(service: ServiceContainer) -> bool:
+    def _ready(service: "ServiceContainer") -> bool:
         exit_code, output = exec_psql(
             service.container,
             user=postgres_user,
@@ -286,7 +284,7 @@ def vtb_postgres_logical_config(
         yield PostgreSQLConfig(dsn=dsn)
 
 
-def _container_bridge_host_and_port(service: PostgresService) -> tuple[str, int]:
+def _container_bridge_host_and_port(service: "PostgresService") -> tuple[str, int]:
     """Resolve an internal container bridge address when available, else host and port."""
     container = getattr(service, "container", None)
     attrs = getattr(container, "attrs", None)
@@ -308,8 +306,8 @@ def _container_bridge_host_and_port(service: PostgresService) -> tuple[str, int]
 
 def _run_pgbouncer_service(
     pool_mode: PoolerMode,
-    docker_service: DockerService,
-    postgres_18_service: PostgresService,
+    docker_service: "DockerService",
+    postgres_18_service: "PostgresService",
 ) -> Iterator[tuple[PostgreSQLConfig, PostgreSQLConfig]]:
     """Start a PgBouncer container in the requested mode fronting ``postgres_18_service``."""
     net_helpers = import_optional("pytest_databases.helpers")
@@ -321,7 +319,7 @@ def _run_pgbouncer_service(
     direct_config = _postgres_config_from_service(postgres_18_service)
     pg_host, pg_port = _container_bridge_host_and_port(postgres_18_service)
 
-    def _pgbouncer_ready(service: ServiceContainer) -> bool:
+    def _pgbouncer_ready(service: "ServiceContainer") -> bool:
         if not tcp_port_open(service.host, service.port):
             return False
         try:
@@ -369,8 +367,8 @@ def _run_pgbouncer_service(
 
 @pytest.fixture
 def vtb_pgbouncer_transaction_config(
-    docker_service: DockerService,
-    postgres_18_service: PostgresService,
+    docker_service: "DockerService",
+    postgres_18_service: "PostgresService",
 ) -> Iterator[tuple[PostgreSQLConfig, PostgreSQLConfig]]:
     """Start a PgBouncer transaction-pooling container fronting ``postgres_18_service``."""
     yield from _run_pgbouncer_service("transaction", docker_service, postgres_18_service)
@@ -378,8 +376,8 @@ def vtb_pgbouncer_transaction_config(
 
 @pytest.fixture
 def vtb_pgbouncer_statement_config(
-    docker_service: DockerService,
-    postgres_18_service: PostgresService,
+    docker_service: "DockerService",
+    postgres_18_service: "PostgresService",
 ) -> Iterator[tuple[PostgreSQLConfig, PostgreSQLConfig]]:
     """Start a PgBouncer statement-pooling container fronting ``postgres_18_service``."""
     yield from _run_pgbouncer_service("statement", docker_service, postgres_18_service)
@@ -487,7 +485,7 @@ def vtb_db2_config(request: pytest.FixtureRequest) -> DB2Config:
 
 
 @pytest.fixture
-def vtb_sybase_config(sybase_service: SybaseService) -> SybaseConfig:
+def vtb_sybase_config(sybase_service: "SybaseService") -> SybaseConfig:
     """Return a SybaseConfig wired to the pytest-databases SybaseService container."""
     return SybaseConfig(
         host=sybase_service.host,
@@ -499,7 +497,7 @@ def vtb_sybase_config(sybase_service: SybaseService) -> SybaseConfig:
 
 
 @pytest.fixture
-def vtb_redis_config(redis_service: RedisService) -> RedisConfig:
+def vtb_redis_config(redis_service: "RedisService") -> RedisConfig:
     """Return a RedisConfig wired to the pytest-databases RedisService container."""
     return RedisConfig.from_url(f"redis://{redis_service.host}:{redis_service.port}/0")
 
@@ -511,7 +509,7 @@ def vtb_redis_driver(vtb_redis_config: RedisConfig) -> SyncRedisDriver:
 
 
 @pytest.fixture
-def vtb_valkey_config(valkey_service: ValkeyService) -> ValkeyConfig:
+def vtb_valkey_config(valkey_service: "ValkeyService") -> ValkeyConfig:
     """Return a ValkeyConfig wired to the pytest-databases ValkeyService container."""
     return ValkeyConfig.from_url(f"valkey://{valkey_service.host}:{valkey_service.port}/0")
 
@@ -523,7 +521,7 @@ def vtb_valkey_driver(vtb_valkey_config: ValkeyConfig) -> SyncValkeyDriver:
 
 
 @pytest.fixture
-def vtb_mongodb_config(mongodb_service: MongoDBService) -> MongoDBConfig:
+def vtb_mongodb_config(mongodb_service: "MongoDBService") -> MongoDBConfig:
     """Return a MongoDBConfig wired to the pytest-databases MongoDBService container."""
     return MongoDBConfig.from_url(mongodb_service.uri, database=mongodb_service.database)
 

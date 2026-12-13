@@ -1,7 +1,5 @@
 """CLI-sourced bearer token execution and output parsing for Databricks."""
 
-from __future__ import annotations
-
 import contextlib
 import math
 import os
@@ -78,7 +76,7 @@ def cli_argv(provider: DatabricksCliProvider, host_url: str) -> list[str]:
     return ["gcloud", "auth", "print-access-token"]
 
 
-def run_cli_token_command(argv: Sequence[str], *, timeout_s: float) -> str:
+def run_cli_token_command(argv: "Sequence[str]", *, timeout_s: float) -> str:
     """Execute a CLI token command with ``shell=False`` and a hard process-group timeout.
 
     On POSIX systems, the child runs in a new session so a timeout terminates the entire

@@ -1,9 +1,9 @@
 """Type stubs for the vertebra._duckdb native extension module."""
 
 from collections.abc import Awaitable, Mapping, Sequence
-from typing import Any, final
+from typing import Any, Literal, final
 
-from vertebra._vertebra import ArrowCursor, DatabaseError
+from vertebra._vertebra import ArrowCursor, DatabaseError, RawJsonResponse, RawMsgPackResponse
 
 __version__: str
 FREE_THREADED: bool
@@ -36,12 +36,13 @@ class SyncDuckDBClient:
         max_memory_bytes: int | None = None,
         threads: int | None = None,
         temp_directory: str | None = None,
-        parquet_metadata_cache: bool = True,
-        httpfs_connection_caching: bool = True,
-        enable_http_metadata_cache: bool = True,
+        parquet_metadata_cache: bool = False,
+        httpfs_connection_caching: bool = False,
+        enable_http_metadata_cache: bool = False,
         config: Mapping[str, str] | None = None,
         extensions: Sequence[str] | None = None,
         init_statements: Sequence[str] | None = None,
+        statement_cache_size: int = 256,
     ) -> SyncDuckDBClient:
         """Initialize a synchronous DuckDB worker pool handle."""
     @property
@@ -53,6 +54,9 @@ class SyncDuckDBClient:
     @property
     def max_connections(self) -> int:
         """Return the configured number of pooled DuckDB worker connections."""
+    @property
+    def statement_cache_size(self) -> int:
+        """Return the prepared-statement cache capacity of each pooled connection."""
     @property
     def is_in_memory(self) -> bool:
         """Return whether the client targets an in-memory DuckDB catalog."""
@@ -128,9 +132,44 @@ class SyncDuckDBClient:
     def fetch_rows(
         self,
         sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Run one statement and return its rows and column names."""
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse:
+        """Encode the result as a JSON array of records."""
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawMsgPackResponse:
+        """Encode the result as a MessagePack array of records."""
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse | None:
+        """Return a single JSON value, or `None` when the query returns no row."""
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+    ) -> list[T]:
+        """Construct schema instances directly from DuckDB rows."""
     def fetch_dicts(
         self,
         sql: str,
@@ -207,12 +246,13 @@ class AsyncDuckDBClient:
         max_memory_bytes: int | None = None,
         threads: int | None = None,
         temp_directory: str | None = None,
-        parquet_metadata_cache: bool = True,
-        httpfs_connection_caching: bool = True,
-        enable_http_metadata_cache: bool = True,
+        parquet_metadata_cache: bool = False,
+        httpfs_connection_caching: bool = False,
+        enable_http_metadata_cache: bool = False,
         config: Mapping[str, str] | None = None,
         extensions: Sequence[str] | None = None,
         init_statements: Sequence[str] | None = None,
+        statement_cache_size: int = 256,
     ) -> AsyncDuckDBClient:
         """Initialize an asynchronous DuckDB worker pool handle."""
     @property
@@ -224,6 +264,9 @@ class AsyncDuckDBClient:
     @property
     def max_connections(self) -> int:
         """Return the configured number of pooled DuckDB worker connections."""
+    @property
+    def statement_cache_size(self) -> int:
+        """Return the prepared-statement cache capacity of each pooled connection."""
     @property
     def is_in_memory(self) -> bool:
         """Return whether the client targets an in-memory DuckDB catalog."""
@@ -299,9 +342,44 @@ class AsyncDuckDBClient:
     def fetch_rows(
         self,
         sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
     ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]:
         """Run one statement asynchronously and return the rows alongside their column names."""
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse]:
+        """Encode the result as a JSON array of records."""
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawMsgPackResponse]:
+        """Encode the result as a MessagePack array of records."""
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse | None]:
+        """Return a single JSON value, or `None` when the query returns no row."""
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+    ) -> Awaitable[list[T]]:
+        """Construct schema instances directly from DuckDB rows."""
     def fetch_dicts(
         self,
         sql: str,

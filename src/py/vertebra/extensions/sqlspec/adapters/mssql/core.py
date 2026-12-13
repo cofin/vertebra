@@ -1,7 +1,5 @@
 """SQL Server (T-SQL) SQLSpec core statement compilation, coercion, and error helpers."""
 
-from __future__ import annotations
-
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -12,7 +10,6 @@ from sqlspec.core import (
     DriverParameterProfile,
     ParameterStyle,
     StatementConfig,
-    build_statement_config_from_profile,
 )
 from sqlspec.exceptions import (
     CheckViolationError,
@@ -33,13 +30,14 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 from sqlspec.utils.config_tools import parse_odbc_connection_string
-from sqlspec.utils.serializers import from_json, to_json
 from sqlspec.utils.text import split_qualified_identifier
 from sqlspec.utils.type_converters import build_uuid_coercions
 
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mssql.core import MSSQLCore
+from vertebra.extensions.sqlspec._statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
     "MSSQL_TABLE_NOT_FOUND_ERROR",
@@ -70,13 +68,6 @@ MSSQL_TABLE_NOT_FOUND_ERROR: Final[int] = 208
 
 def driver_profile() -> DriverParameterProfile:
     """Build the SQL Server parameter profile targeting `ParameterStyle.QMARK` for `@P1..@Pn` rewrite."""
-    coercions: dict[type, Callable[[Any], Any]] = {
-        bool: _identity,
-        int: _identity,
-        float: _identity,
-        bytes: _identity,
-        **build_uuid_coercions(native=False),
-    }
     return DriverParameterProfile(
         name="vertebra_mssql",
         default_style=ParameterStyle.QMARK,
@@ -89,9 +80,9 @@ def driver_profile() -> DriverParameterProfile:
         allow_mixed_parameter_styles=False,
         preserve_original_params_for_many=False,
         json_serializer_strategy="helper",
-        custom_type_coercions=coercions,
+        custom_type_coercions=build_uuid_coercions(native=False),
         default_dialect="tsql",
-        extras={"json_serializer": to_json, "json_deserializer": from_json},
+        extras={"json_serializer": encode_json, "json_deserializer": decode_json},
     )
 
 
@@ -100,12 +91,12 @@ def build_statement_config(
     json_serializer: Callable[[Any], str] | None = None,
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
-    """Build a SQL Server (`tsql`) `StatementConfig` targeting `ParameterStyle.QMARK` `?` placeholders."""
-    return build_statement_config_from_profile(
-        driver_profile(),
-        statement_overrides={"dialect": "tsql"},
-        json_serializer=json_serializer or to_json,
-        json_deserializer=json_deserializer or from_json,
+    """Build a ``tsql`` statement configuration with optional JSON codecs."""
+    return build_cached_statement_config(
+        "tsql",
+        driver_profile,
+        json_serializer=json_serializer,
+        json_deserializer=json_deserializer,
     )
 
 
@@ -176,7 +167,7 @@ def mssql_row_value(row: Any, key: str, index: int = 0) -> Any:
     return getattr(row, key, None)
 
 
-def mssql_json_dict(value: Any, *, deserializer: Callable[[str], Any] = from_json) -> dict[str, Any]:
+def mssql_json_dict(value: Any, *, deserializer: Callable[[str], Any] = decode_json) -> dict[str, Any]:
     """Decode a JSON string, bytes, or dict payload from SQL Server into a `dict[str, Any]`."""
     if value is None:
         return {}
@@ -469,10 +460,6 @@ _MSSQL_ALIAS_MAP: Final[tuple[tuple[str, str], ...]] = (
     ("min_size", "pool_min_size"),
     ("max_size", "pool_max_size"),
 )
-
-
-def _identity(value: Any) -> Any:
-    return value
 
 
 def _parse_bool_option(value: Any) -> bool | None:

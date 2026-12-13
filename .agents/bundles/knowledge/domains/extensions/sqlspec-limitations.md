@@ -1,7 +1,7 @@
 ---
 type: Knowledge
 title: SQLSpec Adapter, Proxy & Store Limitations
-description: Operational boundaries for SQLSpec 0.75.0+ cached statement executor registration, nested schema mapping, shared dialect data dictionary bases, native Oracle sessionless hooks, session reset semantics, custom storage backend/instance aliases, ADK extras, and TxEventQ acknowledgment.
+description: Operational boundaries for SQLSpec 0.75.1+ cached statement executor registration, nested schema mapping, shared dialect data dictionary bases, native Oracle sessionless hooks, session reset semantics, custom storage backend/instance aliases, ADK extras, and TxEventQ acknowledgment.
 status: stable
 tags:
   - domains
@@ -16,6 +16,18 @@ generated:
   at: "2026-11-17T06:55:00Z"
 x-last_reviewed_commit: 8be11953
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T17:03:29Z"
+    commit: e74575a5
+  - by: agent:flow-executor
+    at: "2026-12-13T16:48:28Z"
+    commit: d64def3b
+  - by: agent:flow-executor
+    at: "2026-12-13T16:35:13Z"
+    commit: 58b4975c
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 30416beb
   - by: agent:coordinator
     at: "2026-12-08T02:15:00Z"
     commit: 8be11953
@@ -32,12 +44,39 @@ verified:
     at: "2026-11-18T14:25:00Z"
     commit: 7ae5ae50
 sources:
+  - id: sqlspec-fix
+    resource: https://github.com/litestar-org/sqlspec/commit/2181f9a6f9e4dd54cdfaa2195c8c4ac862531ad5
+    title: Runtime aliases and compiled wheel probes
+  - id: async-throw
+    resource: https://github.com/litestar-org/sqlspec/issues/1021
+    title: Compiled async exception propagation
+  - id: alias-runtime
+    resource: https://github.com/litestar-org/sqlspec/issues/1020
+    title: SQLSpec runtime parameter unions
+  - id: plan-status
+    resource: repo:src/py/vertebra/server/_handler_spec.py::_route_captures_response_status
+    title: Route status capture at compilation
+  - id: sql-native
+    resource: repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin
+    title: Session acquisition, commit policy and teardown
+  - id: scope-lifecycle
+    resource: repo:src/py/vertebra/framework/di/_context.py::DIContext
+    title: Request-scoped cleanup and error handling
+  - id: duck-reuse
+    resource: repo:src/rs/vertebra-duckdb/src/exec.rs::prepare_cached
+    title: DuckDB cached statements
+  - id: duck-options
+    resource: repo:src/py/vertebra/db/adapters/duckdb/config.py
+    title: DuckDB extension and statement-cache defaults
+  - id: sql-storage
+    resource: repo:src/py/vertebra/extensions/sqlspec/storage.py::_qualify
+    title: Storage key normalization
   - id: src-sqlspec-driver
     resource: repo:src/py/vertebra/extensions/sqlspec/_driver/base.py
     title: BaseSyncDriver and BaseAsyncDriver native cursor dispatch and statement config pass-through
   - id: src-pyproject
     resource: repo:pyproject.toml
-    title: SQLSpec >=0.75.0 PyPI dependency floor without upstream git pins
+    title: SQLSpec >=0.75.1 PyPI dependency floor without upstream git pins
   - id: src-sqlspec-mysql-dict
     resource: repo:src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py
     title: MySQL data dictionary subclassing upstream sqlspec.data_dictionary.dialects.mysql.dictionary
@@ -107,16 +146,26 @@ sources:
 
 <!-- truth: start -->
 - **Native Cursor & Cache-Hit Seam**: `BaseSyncDriver.with_cursor` and `BaseAsyncDriver.with_cursor` yield the engine's native cursor so a SQLSpec cache hit performs one native `execute`; SQL and parameters pass through unchanged, and extra value conversions live in statement-config type converters [^src-sqlspec-driver].
-- **Dependency Floor & Schema Normalization**: `pyproject.toml` pins `"sqlspec>=0.75.0"` from PyPI with no git sources. Driver `to_schema` and tabular row hydrators default to `normalize_nested=True`, whereas standalone `sqlspec.utils.schema.to_schema` and `vertebra.utils.schema.to_schema` default to `normalize_nested=False` [^src-pyproject].
+- **Dependency Floor & Schema Normalization**: `pyproject.toml` pins `"sqlspec>=0.75.1"` from PyPI with no git sources. Driver `to_schema` and tabular row hydrators default to `normalize_nested=True`, whereas standalone `sqlspec.utils.schema.to_schema` and `vertebra.utils.schema.to_schema` default to `normalize_nested=False` [^src-pyproject].
 - **Data Dictionaries & ADK**: All eight adapters subclass both sync and async upstream `sqlspec.data_dictionary.dialects.<dialect>.dictionary` classes [^src-sqlspec-mysql-dict] [^src-sqlspec-pg-dict]. Shared ADK bases in `_adk/` and adapter `adk/` packages provide no fallback stores and require the app-installed `google-adk` via `ensure_module` [^src-sqlspec-adk] [^src-sqlspec-postgres-adk].
 - **Oracle Sessionless Gap & TxEventQ**: `vertebra._oracle` lacks native sessionless transaction FFI hooks, so `OracleSyncDriver` / `OracleAsyncDriver` raise `DialectNotSupportedError` on sessionless calls against `vertebra._oracle` [^src-sqlspec-oracle-driver]. `Oracle*EventsBackend` commits `DBMS_AQ.DEQUEUE` on dequeue and re-publishes on `nack()` [^src-sqlspec-oracle-events].
 - **Session Reset Bounds (`reset_session_on_release=True`)**: BigQuery skips stateless REST connections and calls `BQ.ABORT_SESSION` only when a `session_id` exists; Spanner clears only local transaction flags; DuckDB drops temporary objects/non-baseline catalogs and restores pragmas; MSSQL executes `EXEC sp_reset_connection` as a T-SQL batch rather than setting a TDS packet flag [^src-sqlspec-bigquery-typing] [^src-sqlspec-spanner-typing] [^src-sqlspec-duckdb-typing] [^src-sqlspec-mssql-typing].
-- **Storage Aliases, Direct Arrow Writes, Tenant Guards & Replica Cloud Auth**: `register_storage_alias` preserves pre-configured store instances across `clear_cache()` (rejecting extra kwargs on pre-configured `ObjectStoreBackend`) [^src-sqlspec-storage]. Under `sqlspec>=0.75.0`, `ObjectStoreBackend` implements `DirectStreamWriteProtocol` (`supports_direct_arrow_write`, `open_write_stream_sync`, `open_write_stream_async`) and direct `write_arrow_sync`/`write_arrow_async` streaming across `parquet`, `arrow-ipc`, and `csv` (`overwrite=False` -> `if_not_exists=True`) [^src-sqlspec-storage]. BigQuery and Spanner reject `tenant_predicate` / `tenant_id` with `NotSupportedError` [^src-sqlspec-bigquery-driver] [^src-sqlspec-spanner-driver]. `derive_pool` preserves `token_provider` and CA bundles across PostgreSQL/MySQL replicas, though AWS SigV4 providers bind one `endpoint_host` and need per-replica overrides [^src-sqlspec-postgres-config] [^src-sqlspec-mysql-config] [^src-dbapi-sync].
+- **Storage Aliases, Direct Arrow Writes, Tenant Guards & Replica Cloud Auth**: `register_storage_alias` preserves pre-configured store instances across `clear_cache()` (rejecting extra kwargs on pre-configured `ObjectStoreBackend`) [^src-sqlspec-storage]. Under `sqlspec>=0.75.1`, `ObjectStoreBackend` implements `DirectStreamWriteProtocol` (`supports_direct_arrow_write`, `open_write_stream_sync`, `open_write_stream_async`) and direct `write_arrow_sync`/`write_arrow_async` streaming across `parquet`, `arrow-ipc`, and `csv` (`overwrite=False` -> `if_not_exists=True`) [^src-sqlspec-storage]. BigQuery and Spanner reject `tenant_predicate` / `tenant_id` with `NotSupportedError` [^src-sqlspec-bigquery-driver] [^src-sqlspec-spanner-driver]. `derive_pool` preserves `token_provider` and CA bundles across PostgreSQL/MySQL replicas, though AWS SigV4 providers bind one `endpoint_host` and need per-replica overrides [^src-sqlspec-postgres-config] [^src-sqlspec-mysql-config] [^src-dbapi-sync].
 - **Store & Event DDL Bounds**: Standalone `SQLSpecStore` emits SQLite schema-qualified indexes using `CREATE INDEX IF NOT EXISTS schema.idx ON bare_table` [^src-sqlspec-store]. `SpannerEventQueueStore._normalize_ddl_options` validates `table_options`/`index_options` string types on GoogleSQL and silently omits `OPTIONS` clauses on PostgreSQL-dialect Spanner (`spangres`) [^src-spanner-events].
 - **Native Plugin Read Routing Bounds**: The native `SQLSpecPlugin` registers replica and routing session keys but no routing middleware (routing headers, primary-pin cookies), no replica pool key, and no type keys for replica or routing sessions. A brokered `ProxyAsyncConfig` reports the wrapped config's `driver_type` while its sessions are `ProxyAsyncDriver` instances. [^src-sqlspec-native-plugin] [^src-sqlspec-proxy-config].
+- At freeze time the route compiler determines which handlers need transaction status. `SQLSpecPlugin` adds teardown callbacks to the request’s `DIContext` when a session is acquired. Scopes own their cleanup independently [^plan-status][^sql-native][^scope-lifecycle].
+- DuckDB uses `Connection::prepare_cached` for eligible statements. `statement_cache_size` defaults to 256 per connection and zero disables reuse. Plain `:memory:` connections start without loading `parquet` or `httpfs` [^duck-reuse][^duck-options].
 <!-- truth: end -->
 
 ## Operational Boundaries
+
+### Checking SQLSpec upgrades
+
+SQLSpec `2181f9a6` fixes the runtime aliases and compiled async exception propagation [^sqlspec-fix]. Verify the installed wheel with its `statement_parameters_typing` and `aiosqlite_strict_deprecation_error` smoke checks. The latter starts Python with `-I`, which ignores `PYTHONPATH`. Use an isolated interpreter with the candidate wheel installed and confirm `sqlspec.driver._async.__file__` points to the compiled extension. A source import in the parent process can otherwise test a different revision from the child.
+
+Compare the installed wheel with the same revision from source. SQLSpec 0.76.0 and the 0.76.1 source at `774d279` expose `StatementParameters` as a string. Quote the entire union in annotations, such as `"StatementParameters | StatementFilter"`. This avoids an import-time `TypeError`. Runtime consumers using `get_type_hints()` still need a resolvable alias [^alias-runtime].
+
+On the compiled async path, mypyc’s `CPy_YieldFromErrorHandle` calls the deprecated three-argument form of `throw()`. Promoting deprecations to errors can mask the original `OperationalError`. Recheck the compiled wheel under strict warnings when upgrading and compare the exception with the pure Python path [^async-throw].
 
 ### Native `SQLSpecPlugin` Read Routing
 
@@ -126,9 +175,13 @@ sources:
 - **Third-Party Import Gap**: The Litestar isolation gate covers module-level imports within the `vertebra` package, plus construction, a request, CLI registration, and shutdown with every `litestar` and `sqlspec.extensions.litestar` module blocked. The in-process check imports `native.py` before it blocks anything, so a `sqlspec` release that imports `sqlspec.extensions.litestar` at module level would not fail it.
 - **Proxy Driver Type**: A brokered [`ProxyAsyncConfig`](../../../../../src/py/vertebra/extensions/sqlspec/plugin.py)[^src-sqlspec-proxy-config] forwards the wrapped config's `driver_type`, so the plugin keys its type provider by that driver class while the injected sessions are `ProxyAsyncDriver` instances. Inject brokered sessions by name when the concrete class matters.
 
-### Cached-Statement Executor & Reconnect Caveats
+### Cached statements and projections
 
-- **Executor Registration**: [`BaseSyncDriver`](../../../../../src/py/vertebra/extensions/sqlspec/_driver/base.py)[^src-sqlspec-driver] and `BaseAsyncDriver` register `_run_cached_statement` via `set_cached_statement_executor(..., owner=self._cache_hit_owner())` across all eight adapters. Subclasses overriding any of SQLSpec's eight watched hooks fall back to the cursor path.
+SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `select_stream()`. Session cleanup tests register their stream doubles with `_register_open_stream()` so both eager and lazy registries see them. The driver checks for custom dispatch and result builders before enabling native projections [^src-sqlspec-driver].
+
+- [`BaseSyncDriver`](../../../../../src/py/vertebra/extensions/sqlspec/_driver/base.py)[^src-sqlspec-driver] and `BaseAsyncDriver` register cached executors for compatible hooks. SQLSpec can use cursor dispatch for parameter rebinding. Session exit invalidates the connection for projection calls too.
+- The registry caches sync and async storage pipelines but resolves destination aliases on each lookup. `ObjectStoreBackend._qualify` reuses the resolved local root and checks each absolute candidate against it [^sql-storage].
+- `select_raw_json_value` requires one row and one column. SQL `NULL` becomes JSON `null`. An empty result raises `NotFoundError`. Multiple rows raise `ValueError` in the native encoders and `MultipleResultsFoundError` in the SQLSpec fallback [^src-sqlspec-driver]. Native struct hydration assumes the caller controls column types. Adapters without type metadata recognize valid JSON arrays and objects in text on explicit raw reads.
 - **SQLite & DuckDB Reconnect Caveat**: `SQLite*Driver` and `DuckDB*Driver` bind the native client's `_fetch_rows` and `_run_dml` callables once at construction when no dynamic DuckDB secrets are configured. Reconnecting the native driver under an existing adapter leaves cached statements bound to the closed client until a new session adapter is constructed. With dynamic DuckDB secrets, cache hits route through `execute_with_description` / `execute_dml` so secret refresh still runs.
 - **Insert IDs & Cancellation**: Both executor and cursor cache-hit paths preserve `last_inserted_id` on `INSERT` when rows change, normalize empty-string `lastrowid` to `None`, and reject `bool` sentinels (`BigQuery*`, `Spanner*`, and `Proxy*` override `resolve_last_inserted_id()` to return `None`). In `BaseAsyncDriver._run_cached_statement`, `asyncio.CancelledError` propagates unmapped.
 
@@ -150,12 +203,12 @@ sources:
 
 ### Storage Aliases & Cloud Auth Inheritance
 
-- **Storage Aliases & Direct Arrow Write Dispatch**: [`sqlspec/storage.py`](../../../../../src/py/vertebra/extensions/sqlspec/storage.py)[^src-sqlspec-storage] registers `"vertebra"` via `ObjectStoreRegistry._register_native_backend` (`StorageRegistry.register_backend()`). Passing a live store or `ObjectStoreBackend` to `register_storage_alias` registers an instance alias surviving `clear_cache()`; passing `base_path` or extra kwargs with a pre-configured `ObjectStoreBackend` raises `ImproperConfigurationError`. `sqlspec>=0.75.0` ships `DirectStreamWriteProtocol`, and `ObjectStoreBackend` implements `supports_direct_arrow_write(file_format, *, overwrite=True)`, `open_write_stream_sync`, and `open_write_stream_async` across `parquet`, `arrow`, `ipc`, `arrow-ipc`, `feather`, and `csv` without whole-table buffering (forwarding `overwrite=False` as `if_not_exists=True` conditional multipart writes, raising `FileExistsError` on destination conflicts).
+- **Storage Aliases & Direct Arrow Write Dispatch**: [`sqlspec/storage.py`](../../../../../src/py/vertebra/extensions/sqlspec/storage.py)[^src-sqlspec-storage] registers `"vertebra"` via `ObjectStoreRegistry._register_native_backend` (`StorageRegistry.register_backend()`). Passing a live store or `ObjectStoreBackend` to `register_storage_alias` registers an instance alias surviving `clear_cache()`; passing `base_path` or extra kwargs with a pre-configured `ObjectStoreBackend` raises `ImproperConfigurationError`. `sqlspec>=0.75.1` ships `DirectStreamWriteProtocol`, and `ObjectStoreBackend` implements `supports_direct_arrow_write(file_format, *, overwrite=True)`, `open_write_stream_sync`, and `open_write_stream_async` across `parquet`, `arrow`, `ipc`, `arrow-ipc`, `feather`, and `csv` without whole-table buffering (forwarding `overwrite=False` as `if_not_exists=True` conditional multipart writes, raising `FileExistsError` on destination conflicts).
 - **SQLite Store Index DDL & Spanner Event Options**: [`SQLSpecStore`](../../../../../src/py/vertebra/extensions/sqlspec/store.py)[^src-sqlspec-store] qualifies the SQLite index name rather than the `ON` table name when a schema is configured, matching SQLite `CREATE INDEX` syntax. [`SpannerEventQueueStore._normalize_ddl_options`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/spanner/events.py)[^src-spanner-events] rejects non-string `table_options`/`index_options` values and omits `OPTIONS` clauses on `spangres` databases.
 - **Connector Retries & Replica Cloud Auth**: PostgreSQL ([`postgres/config.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py)[^src-sqlspec-postgres-config]), MySQL ([`mysql/config.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/mysql/config.py)[^src-sqlspec-mysql-config]), and MSSQL configs forward `connector_retry_*` into Python Cloud SQL/AlloyDB dialers (Rust `vertebra-postgres` `CloudConnector` issues a single bounded request within the connect deadline). `derive_pool` preserves `token_provider` and CA bundles (`ca_pem` on PG, `ssl_ca` on MySQL unless overridden in the replica URL). Distinct AWS replica endpoints require explicit SigV4 `token_provider` overrides because SigV4 binds one `endpoint_host:port`. In PEP 249 `connect_args` ([`dbapi/_sync.py`](../../../../../src/py/vertebra/db/dbapi/_sync.py)[^src-dbapi-sync]), PG `ca_pem` and MySQL `ssl_ca` accept `str`, while MSSQL `ca_pem` requires `bytes`.
 
 [^src-sqlspec-driver]: `src/py/vertebra/extensions/sqlspec/_driver/base.py` — `BaseSyncDriver` and `BaseAsyncDriver` native cursor dispatch and statement config pass-through.
-[^src-pyproject]: `pyproject.toml` — SQLSpec `>=0.75.0` PyPI dependency floor without upstream git pins.
+[^src-pyproject]: `pyproject.toml` — SQLSpec `>=0.75.1` PyPI dependency floor without upstream git pins.
 [^src-sqlspec-mysql-dict]: `src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py` — MySQL data dictionary subclassing `sqlspec.data_dictionary.dialects.mysql.dictionary`.
 [^src-sqlspec-pg-dict]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/data_dictionary.py` — PostgreSQL data dictionary subclassing `sqlspec.data_dictionary.dialects.postgres.dictionary`.
 [^src-sqlspec-oracle-driver]: `src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py` — Oracle SQLSpec driver sessionless transaction FFI checks.
@@ -177,3 +230,12 @@ sources:
 [^src-spanner-events]: `src/py/vertebra/extensions/sqlspec/adapters/spanner/events.py` — `SpannerEventQueueStore` DDL `OPTIONS` normalization across GoogleSQL and `spangres`.
 [^src-sqlspec-native-plugin]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Native `SQLSpecPlugin` replica and routing session keys without routing middleware.
 [^src-sqlspec-proxy-config]: `src/py/vertebra/extensions/sqlspec/plugin.py::ProxyAsyncConfig` — Brokered proxy config forwarding the wrapped config's `driver_type`.
+[^plan-status]: `src/py/vertebra/server/_handler_spec.py::_route_captures_response_status` — Route status capture at compilation.
+[^sql-native]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Session acquisition, commit policy and teardown.
+[^scope-lifecycle]: `src/py/vertebra/framework/di/_context.py::DIContext` — Request-scoped cleanup and error handling.
+[^duck-reuse]: `src/rs/vertebra-duckdb/src/exec.rs::prepare_cached` — DuckDB cached statements.
+[^duck-options]: `src/py/vertebra/db/adapters/duckdb/config.py` — DuckDB extension and statement-cache defaults.
+[^sql-storage]: `src/py/vertebra/extensions/sqlspec/storage.py::_qualify` — Storage key normalization.
+[^alias-runtime]: [Upstream issue](https://github.com/litestar-org/sqlspec/issues/1020) — SQLSpec runtime parameter unions.
+[^async-throw]: [Upstream issue](https://github.com/litestar-org/sqlspec/issues/1021) — Compiled async exception propagation.
+[^sqlspec-fix]: [Upstream fix](https://github.com/litestar-org/sqlspec/commit/2181f9a6f9e4dd54cdfaa2195c8c4ac862531ad5) — Runtime aliases and compiled wheel probes.

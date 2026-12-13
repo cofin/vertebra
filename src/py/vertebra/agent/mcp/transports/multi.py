@@ -1,7 +1,5 @@
 """Multi-server MCP transport aggregating ``mcpServers`` configurations with fail-closed security policies."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import logging

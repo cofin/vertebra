@@ -1,7 +1,5 @@
 """Ergonomic callable @task decorator, Task[P, T], TaskResult[T], ScheduleConfig, and task discovery."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import contextvars
@@ -55,14 +53,14 @@ __all__ = (
 
 _UNSET: Final[Any] = object()
 
-_TASK_REGISTRY: dict[str, Task[Any, Any]] = {}
+_TASK_REGISTRY: "dict[str, Task[Any, Any]]" = {}
 _TASK_REGISTRY_LOCK = threading.RLock()
 
-_DEFAULT_QUEUE_SERVICE_VAR: contextvars.ContextVar[QueueService | None] = contextvars.ContextVar(
+_DEFAULT_QUEUE_SERVICE_VAR: "contextvars.ContextVar[QueueService | None]" = contextvars.ContextVar(
     "vertebra_default_queue_service",
     default=None,
 )
-_PROCESS_DEFAULT_QUEUE_SERVICE: QueueService | None = None
+_PROCESS_DEFAULT_QUEUE_SERVICE: "QueueService | None" = None
 _DEFAULT_SERVICE_LOCK = threading.Lock()
 
 
@@ -99,7 +97,7 @@ class TaskResult[T]:
     def __init__(
         self,
         envelope: TaskEnvelope,
-        service: QueueService,
+        service: "QueueService",
         *,
         record: TaskRecord | None = None,
     ) -> None:
@@ -252,7 +250,7 @@ class Task[**P, T]:
         scheduled_at: float | None = None,
         expires_at: float | None = None,
         idempotency_key: str | None = None,
-        bound_service: QueueService | None = None,
+        bound_service: "QueueService | None" = None,
     ) -> None:
         self._definition = definition
         self._fn = definition.fn
@@ -380,7 +378,7 @@ class Task[**P, T]:
         return self._signature.replace(parameters=params)
 
     @property
-    def bound_service(self) -> QueueService | None:
+    def bound_service(self) -> "QueueService | None":
         """Explicitly bound ``QueueService`` on this task clone, if set."""
         return self._bound_service
 
@@ -421,8 +419,8 @@ class Task[**P, T]:
         unique_until: UniqueUntil = _UNSET,
         timeout_seconds: float = _UNSET,
         sync_to_thread: bool | None = _UNSET,
-        service: QueueService | None = _UNSET,
-    ) -> Task[P, T]:
+        service: "QueueService | None" = _UNSET,
+    ) -> "Task[P, T]":
         """Return an immutable clone of this task with per-call enqueue or execution overrides."""
         cur = self._definition
         new_retry_policy = cur.retry_policy if retry_policy is _UNSET else retry_policy
@@ -508,7 +506,7 @@ class Task[**P, T]:
     def defer(
         self,
         *args: Any,
-        service: QueueService | None = None,
+        service: "QueueService | None" = None,
         **kwargs: Any,
     ) -> QueuedBackgroundTask:
         """Create a ``QueuedBackgroundTask`` that enqueues this task after an HTTP response completes."""
@@ -520,7 +518,7 @@ class Task[**P, T]:
             **kwargs,
         )
 
-    def _resolve_service(self) -> QueueService:
+    def _resolve_service(self) -> "QueueService":
         if self._bound_service is not None:
             return self._bound_service
         default_svc = get_default_queue_service()
@@ -817,10 +815,10 @@ def discover_tasks(
 
 
 def set_default_queue_service(
-    service: QueueService | None,
+    service: "QueueService | None",
     *,
     process_default: bool = True,
-) -> contextvars.Token[QueueService | None]:
+) -> "contextvars.Token[QueueService | None]":
     """Bind the default ``QueueService`` in the current ContextVar and optional process fallback."""
     global _PROCESS_DEFAULT_QUEUE_SERVICE
     token = _DEFAULT_QUEUE_SERVICE_VAR.set(service)
@@ -831,7 +829,7 @@ def set_default_queue_service(
 
 
 def reset_default_queue_service(
-    token: contextvars.Token[QueueService | None],
+    token: "contextvars.Token[QueueService | None]",
     *,
     clear_process_default: bool = False,
 ) -> None:
@@ -843,7 +841,7 @@ def reset_default_queue_service(
             _PROCESS_DEFAULT_QUEUE_SERVICE = None
 
 
-def get_default_queue_service() -> QueueService | None:
+def get_default_queue_service() -> "QueueService | None":
     """Return the active ContextVar or process-level default ``QueueService``, if bound."""
     ctx_service = _DEFAULT_QUEUE_SERVICE_VAR.get()
     if ctx_service is not None:

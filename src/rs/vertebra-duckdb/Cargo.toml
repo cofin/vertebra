@@ -20,10 +20,9 @@ arrow-array = { version = "=60.2.0", default-features = false }
 arrow-buffer = { version = "=60.2.0", default-features = false }
 arrow-ipc = { version = "=60.2.0", default-features = false }
 arrow-schema = { version = "=60.2.0", default-features = false }
-duckdb = { version = "=1.20001.0", default-features = false, features = ["bundled", "appender-arrow"] }
+duckdb = { version = "=1.20001.0", default-features = false, features = ["bundled", "appender-arrow", "json"] }
 pyo3 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "codecs-duckdb", "pyo3"] }
 

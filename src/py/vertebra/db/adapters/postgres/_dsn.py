@@ -1,7 +1,5 @@
 """Libpq-compatible PostgreSQL URI and conninfo DSN parsers."""
 
-from __future__ import annotations
-
 import posixpath
 from typing import Any
 from urllib.parse import unquote

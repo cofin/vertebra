@@ -15,7 +15,7 @@ use vertebra_http::{
 
 /// Ensure the global bridge is initialized (idempotent).
 fn ensure_bridge() {
-    let _ = BatchBridge::init(256, 1_048_576, 4, 1);
+    let _ = BatchBridge::init(1);
 }
 
 /// Drain stale batches from the bridge.
@@ -41,6 +41,7 @@ fn make_batch(count: usize) -> (Batch, Vec<oneshot::Receiver<PendingResponse>>) 
             body: bytes::Bytes::new(),
             path_params: bytes::Bytes::new(),
             peer_addr: None,
+            custom_method: bytes::Bytes::new(),
             reply: tx,
         });
         receivers.push(rx);
@@ -309,7 +310,7 @@ async fn shm_worker_crash_sweeps_inflight_with_502_and_reclaims_rings() {
     assert!(len > 0);
 
     // Simulate worker 0 crash via Supervisor
-    Supervisor::handle_worker_exit(&factory, &shm, 0);
+    Supervisor::handle_worker_exit_with_readers(&factory, &shm, None, 0).await;
 
     // Caller must receive 502 Bad Gateway within 50 ms
     let rx = receivers.pop().unwrap();
@@ -517,6 +518,7 @@ async fn test_bridge_256_concurrent_requests_complete_via_direct_response_sink_w
                 body: bytes::Bytes::from(vec![b'x'; 4096]),
                 path_params: bytes::Bytes::new(),
                 peer_addr: None,
+                custom_method: bytes::Bytes::new(),
                 reply: tx,
             });
             all_receivers.push((seq, rx));
@@ -611,6 +613,7 @@ async fn shm_dispatcher_handles_oversized_request_and_skips_unhealthy_worker() {
             body: big_body.clone(),
             path_params: bytes::Bytes::new(),
             peer_addr: None,
+            custom_method: bytes::Bytes::new(),
             reply: tx,
         }];
         assert_eq!(dispatcher.dispatch_requests(&mut requests), 1);
@@ -624,5 +627,108 @@ async fn shm_dispatcher_handles_oversized_request_and_skips_unhealthy_worker() {
         assert_eq!(snap.len(), 1);
         assert_eq!(snap.body(0).len(), 256 * 1024);
         assert_eq!(snap.body(0), big_body.as_ref());
+    }
+}
+
+#[tokio::test]
+async fn test_custom_methods_round_trip_bridge_and_shm() {
+    use vertebra_core::transport::{METHOD_TAG_CUSTOM, TransportNode, method_tag_from_str};
+
+    let _guard = crate::lock_bridge();
+    ensure_bridge();
+    drain_stale();
+
+    let bridge_dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
+    let (tx_propfind, _rx_propfind) = oneshot::channel();
+    let mut bridge_reqs = vec![PendingRequest {
+        handler_id: 1,
+        method_tag: method_tag_from_str("PROPFIND"),
+        http_version_tag: 1,
+        flags: 0,
+        path_and_query: http::uri::PathAndQuery::from_static("/webdav"),
+        headers_mp: bytes::Bytes::new(),
+        body: bytes::Bytes::new(),
+        path_params: bytes::Bytes::new(),
+        peer_addr: None,
+        custom_method: bytes::Bytes::from_static(b"PROPFIND"),
+        reply: tx_propfind,
+    }];
+    assert_eq!(bridge_dispatcher.dispatch_requests(&mut bridge_reqs), 1);
+
+    let bridge = BatchBridge::get().unwrap();
+    let bridge_snap = bridge
+        .poll_batch(Duration::from_millis(100))
+        .expect("bridge batch with PROPFIND");
+    assert_eq!(bridge_snap.len(), 1);
+    assert_eq!(bridge_snap.node(0).method_tag, METHOD_TAG_CUSTOM);
+    assert_eq!(bridge_snap.node(0).custom_method_len, 8);
+    assert_eq!(bridge_snap.method(0), "PROPFIND");
+
+    let pair = Arc::new(RingPair::create(RingPairConfig::default()).expect("ring pair"));
+    let shm_dispatcher =
+        Dispatcher::new_shm(vec![Arc::clone(&pair)], 64, DEFAULT_STREAM_QUEUE_DEPTH);
+
+    let (tx_purge, _rx_purge) = oneshot::channel();
+    let mut shm_custom = vec![PendingRequest {
+        handler_id: 2,
+        method_tag: method_tag_from_str("PURGE"),
+        http_version_tag: 1,
+        flags: 0,
+        path_and_query: http::uri::PathAndQuery::from_static("/purge"),
+        headers_mp: bytes::Bytes::new(),
+        body: bytes::Bytes::new(),
+        path_params: bytes::Bytes::new(),
+        peer_addr: None,
+        custom_method: bytes::Bytes::from_static(b"PURGE"),
+        reply: tx_purge,
+    }];
+    assert_eq!(shm_dispatcher.dispatch_requests(&mut shm_custom), 1);
+
+    let mut buf = vec![0u8; pair.request_ring.payload_capacity()];
+    let len = pair.request_ring.try_recv(&mut buf).expect("shm PURGE");
+    assert_eq!(
+        len,
+        16 + std::mem::size_of::<TransportNode>() + "/purge".len() + 5
+    );
+    let shm_snap = BatchSnapshot::deserialize_from(&buf[..len]).expect("deserialize PURGE");
+    assert_eq!(shm_snap.len(), 1);
+    assert_eq!(shm_snap.node(0).method_tag, METHOD_TAG_CUSTOM);
+    assert_eq!(shm_snap.node(0).custom_method_len, 5);
+    assert_eq!(shm_snap.method(0), "PURGE");
+
+    let standard_cases = [("GET", 0u8), ("TRACE", 7u8), ("CONNECT", 8u8)];
+    let mut shm_std = Vec::with_capacity(standard_cases.len());
+    let mut _std_rxs = Vec::with_capacity(standard_cases.len());
+    for (idx, &(method, expected_tag)) in standard_cases.iter().enumerate() {
+        let (tx, rx) = oneshot::channel();
+        let tag = method_tag_from_str(method);
+        assert_eq!(tag, expected_tag);
+        shm_std.push(PendingRequest {
+            handler_id: 10 + idx as u64,
+            method_tag: tag,
+            http_version_tag: 1,
+            flags: 0,
+            path_and_query: http::uri::PathAndQuery::from_static("/s"),
+            headers_mp: bytes::Bytes::new(),
+            body: bytes::Bytes::new(),
+            path_params: bytes::Bytes::new(),
+            peer_addr: None,
+            custom_method: bytes::Bytes::new(),
+            reply: tx,
+        });
+        _std_rxs.push(rx);
+    }
+    assert_eq!(shm_dispatcher.dispatch_requests(&mut shm_std), 3);
+
+    let std_len = pair.request_ring.try_recv(&mut buf).expect("shm standard");
+    assert_eq!(
+        std_len,
+        16 + 3 * std::mem::size_of::<TransportNode>() + 3 * 2
+    );
+    let std_snap = BatchSnapshot::deserialize_from(&buf[..std_len]).expect("deserialize standard");
+    for (idx, &(method, expected_tag)) in standard_cases.iter().enumerate() {
+        assert_eq!(std_snap.node(idx).method_tag, expected_tag);
+        assert_eq!(std_snap.node(idx).custom_method_len, 0);
+        assert_eq!(std_snap.method(idx), method);
     }
 }

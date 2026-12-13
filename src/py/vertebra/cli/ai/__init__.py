@@ -1,7 +1,5 @@
 """Consolidated ``vtb ai`` CLI group for embedding models, MCP, A2A, ACP, export, and stdio bridging."""
 
-from __future__ import annotations
-
 import click
 
 from vertebra.cli.ai.a2a import a2a, a2a_card, a2a_send

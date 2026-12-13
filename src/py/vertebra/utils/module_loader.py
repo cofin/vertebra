@@ -1,7 +1,5 @@
 """Module loading, optional attribute resolution, and lazy export utilities for Vertebra."""
 
-from __future__ import annotations
-
 import functools
 import importlib
 import importlib.util

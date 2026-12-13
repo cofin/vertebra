@@ -1,7 +1,5 @@
 """Adapter-owned Spanner operations and execution policies for tool consumers."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -24,9 +22,9 @@ class SpannerToolProvider(ToolProvider):
 
     def __init__(
         self,
-        driver: AsyncSpannerDriver | SyncSpannerDriver | None = None,
+        driver: "AsyncSpannerDriver | SyncSpannerDriver | None" = None,
         *,
-        config: SpannerConfig | str | None = None,
+        config: "SpannerConfig | str | None" = None,
         registry: DatabaseRegistry | None = None,
         read_only_staleness_seconds: float | None = None,
     ) -> None:
@@ -176,7 +174,7 @@ class SpannerToolProvider(ToolProvider):
             "columns": list(columns),
         }
 
-    def _resolve_driver(self) -> AsyncSpannerDriver | SyncSpannerDriver:
+    def _resolve_driver(self) -> "AsyncSpannerDriver | SyncSpannerDriver":
         if self._driver is not None:
             return self._driver
         return cast(

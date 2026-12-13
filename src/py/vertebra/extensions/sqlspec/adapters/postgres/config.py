@@ -1,7 +1,5 @@
 """PostgreSQL synchronous and asynchronous SQLSpec adapter configuration classes."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 from urllib.parse import quote
@@ -89,7 +87,7 @@ class _PostgresConfigMixin(_AdapterLifecycleMixin):
         broker: Any = None,
         share_pool: bool = True,
         arrow_threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
-        statement_config: StatementConfig | None = None,
+        statement_config: "StatementConfig | None" = None,
         connection_config: PostgresPoolParams | PostgresConnectionParams | dict[str, Any] | None = None,
         pool_config: PostgresPoolParams | dict[str, Any] | None = None,
         connection_instance: Any = None,
@@ -99,7 +97,7 @@ class _PostgresConfigMixin(_AdapterLifecycleMixin):
         observability_config: Any | None = None,
         replicas: Any | None = None,
         is_replica: bool = False,
-        token_provider: DatabaseTokenProvider | None = _UNSET,
+        token_provider: "DatabaseTokenProvider | None" = _UNSET,
         ca_pem: str | None = _UNSET,
         **kwargs: Any,
     ) -> None:

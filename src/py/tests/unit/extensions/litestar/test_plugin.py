@@ -1,7 +1,5 @@
 """Unit tests for VertebraPlugin, anyio-compatible AsgiRunner, and BuildOrchestrator ecosystem export."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import os
@@ -9,7 +7,7 @@ import subprocess
 import sys
 import threading
 import warnings
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import AsyncIterator, Callable, Generator, Iterator
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -51,7 +49,7 @@ from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._channels import ChannelBus
 from vertebra.server._fastpath_core import get_attached_fastpath
 from vertebra.server._loops import EventLoopPool
-from vertebra.server._responses import _schedule_coros
+from vertebra.server.responses import _schedule_coros
 from vertebra.storage import AsyncObjectStore, LocalConfig, MemoryConfig, StreamingStorageResponse
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_msgpack_bytes
@@ -793,7 +791,7 @@ async def test_static_object_store_explicit_range_handler() -> None:
             storage, "app.js", range_header=request.headers.get("range")
         )
 
-        async def chunks() -> Any:
+        async def chunks() -> AsyncIterator[bytes]:
             async for chunk in response.aiter_chunks():
                 yield bytes(chunk)
 
@@ -872,7 +870,7 @@ def test_litestar_plugin_never_mutates_litestar_class_attribute() -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize("store_kind", ["valkey", "redis"])
 async def test_valkey_and_redis_store_operations_isolation_and_invalidation(
-    resp3_server: Resp3FakeServer,
+    resp3_server: "Resp3FakeServer",
     store_kind: str,
 ) -> None:
     """Verify ValkeyStore and RedisStore satisfy Litestar Store protocol, prefix isolation, and L1 invalidation."""
@@ -911,10 +909,10 @@ async def test_valkey_and_redis_store_operations_isolation_and_invalidation(
             assert cmd[0].upper() != b"FLUSHDB"
 
         await store2.set("user:1", b"alice", expires_in=60)
-        assert store2._cache._l1 is not None
-        assert await store2._cache._l1.has("user:1")
+        assert await store2.get("user:1") == b"alice"
+        assert "tenant2:user:1" in store2._cache.l1_snapshot()
         store2.driver.handle_invalidation_push(["tenant2:user:1"])
-        assert not await store2._cache._l1.has("user:1")
+        assert "tenant2:user:1" not in store2._cache.l1_snapshot()
     finally:
         await store1.close()
         await store2.close()
@@ -1079,3 +1077,28 @@ def test_core_litestar_modules_import_with_litestar_blocked(module_name: str) ->
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tier", ["url", "l1_url"])
+async def test_response_cache_preserves_shared_tier_within_namespaces(tier: str) -> None:
+    from uuid import uuid4
+
+    from vertebra._vertebra import SharedCache
+
+    name = f"vtb-litestar-{uuid4().hex[:12]}"
+    url = f"shm://{name}"
+    parent = ResponseCacheStore(url=url) if tier == "url" else ResponseCacheStore(l1_url=url)
+    child = parent.with_namespace("items")
+    peer = parent.with_namespace("items")
+    try:
+        await child.set("id", b"child")
+        assert await peer.get("id") == b"child"
+        assert await parent.get("id") is None
+    finally:
+        await child.close()
+        await peer.close()
+        await parent.close()
+        handle = SharedCache(name, capacity_bytes=65536, max_entries=16)
+        handle.close()
+        handle.unlink()

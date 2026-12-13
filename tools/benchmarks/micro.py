@@ -1,7 +1,5 @@
 """Micro-benchmarks for Vertebra hot-path primitives and imports."""
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import math
@@ -10,7 +8,6 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import tracemalloc
 from collections.abc import Awaitable, Callable, Coroutine
@@ -20,11 +17,11 @@ from typing import Annotated, Any
 import msgspec
 
 from tools.benchmarks.provider_stream import benchmark_provider_stream
-from vertebra._vertebra import LeaseBroker, Request, Response, init_transport
+from vertebra._vertebra import LeaseBroker, Request, Response, TestResponseSink, init_transport
 from vertebra.cache import SyncCacheStore
 from vertebra.extensions.starlette.fastpath import DirectRouteDispatcher as StarletteDirectRouteDispatcher
-from vertebra.framework._app import Vertebra
 from vertebra.framework._router import get
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Dependency, Provider
 from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.framework.params import HeaderParameter, PathParameter, QueryParameter
@@ -327,7 +324,7 @@ def benchmark_dispatch_compiled_batch(iterations: int = 2000) -> MicroBenchSampl
 
 
 def benchmark_dispatch_compiled_async_batch(iterations: int = 2000) -> MicroBenchSample:
-    """Benchmark async batch dispatch driving _invoke_compiled_async and _await_async_item over 8 requests."""
+    """Measure dispatch and native response collection for eight guarded async requests."""
 
     def allow_guard(_request: Request) -> bool:
         return True
@@ -354,47 +351,17 @@ def benchmark_dispatch_compiled_async_batch(iterations: int = 2000) -> MicroBenc
         )
         for i in range(8)
     ]
-    batch_size = len(requests)
-    remaining = 0
-    batch_done = threading.Event()
-
-    def on_submit(_response: Any) -> None:
-        nonlocal remaining
-        remaining -= 1
-        if remaining == 0:
-            batch_done.set()
-
-    def on_submit_raw(
-        _request_id: int,
-        _status: int,
-        _body: Any,
-        _headers: bytes | None = None,
-    ) -> None:
-        nonlocal remaining
-        remaining -= 1
-        if remaining == 0:
-            batch_done.set()
-
     pool = EventLoopPool(size=1)
     try:
+        with TestResponseSink() as sink:
 
-        def run() -> None:
-            nonlocal remaining
-            remaining = batch_size
-            batch_done.clear()
-            plan = partition_batch(requests, compiled_handlers, ())
-            dispatch_batch(
-                plan,
-                (),
-                pool,
-                submit=on_submit,
-                submit_raw=on_submit_raw,
-            )
-            if not batch_done.wait(timeout=5.0):
-                msg = "Timed out waiting for async batch completion"
-                raise TimeoutError(msg)
+            def run() -> None:
+                sink.clear()
+                plan = partition_batch(requests, compiled_handlers, ())
+                dispatch_batch(plan, (), pool)
+                sink.wait_for(len(requests), timeout=5.0)
 
-        median_ns, p99_ns, ops_per_sec = _time_callable(run, iterations=iterations)
+            median_ns, p99_ns, ops_per_sec = _time_callable(run, iterations=iterations)
     finally:
         pool.stop()
 

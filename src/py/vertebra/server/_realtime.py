@@ -6,8 +6,6 @@ Python. It sends four operations under ``REALTIME_HANDLER_ID``: ``open`` once pe
 the end. This module answers them through the ``LiveStateTicketMount`` that owns the path.
 """
 
-from __future__ import annotations
-
 import asyncio
 import heapq
 import logging
@@ -19,7 +17,7 @@ from typing import Any
 
 import msgspec
 
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.realtime_auth import LiveStateTicketMount, RoomSocket
 from vertebra.utils.serializers import decode_json
 
@@ -48,10 +46,10 @@ _PRUNE_BATCH = 64
 _EMPTY = b""
 
 _SHARED_LOCK = threading.Lock()
-_SHARED: dict[tuple[tuple[str, int], ...], RealtimeConnections] = {}
+_SHARED: "dict[tuple[tuple[str, int], ...], RealtimeConnections]" = {}
 
 
-class RealtimeRequest(msgspec.Struct, frozen=True, gc=False):
+class RealtimeRequest(msgspec.Struct, frozen=True):
     """A realtime operation copied out of its worker request batch."""
 
     path: str
@@ -279,14 +277,14 @@ class RealtimeConnections:
             return 409, _EMPTY
         return 200, encode_reply(topic=mount.room_topic(result), expires_at_ms=int(expires_at * 1000))
 
-    async def _frame(self, entry: _Entry, payload: bytes) -> tuple[int, bytes]:
+    async def _frame(self, entry: "_Entry", payload: bytes) -> tuple[int, bytes]:
         try:
             direct, publications = await entry.mount.socket_frame(entry.socket, payload)
         except ValueError:
             return 400, _EMPTY
         return 200, encode_reply(direct=direct, publications=publications)
 
-    async def _recheck(self, entry: _Entry) -> tuple[int, bytes]:
+    async def _recheck(self, entry: "_Entry") -> tuple[int, bytes]:
         return (204 if await entry.mount.recheck_socket(entry.socket) else 403), _EMPTY
 
 
@@ -304,7 +302,7 @@ def shared_connections(mounts: Sequence[tuple[str, LiveStateTicketMount]]) -> Re
         return connections
 
 
-class _Entry(msgspec.Struct, frozen=True, gc=False):
+class _Entry(msgspec.Struct, frozen=True):
     mount: LiveStateTicketMount
     socket: RoomSocket
     loop: asyncio.AbstractEventLoop

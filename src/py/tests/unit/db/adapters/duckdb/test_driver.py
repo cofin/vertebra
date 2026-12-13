@@ -1,7 +1,6 @@
 """Unit tests for DuckDB sync and async drivers, dynamic secret rotation, Arrow streams, and dispatch."""
 
-from __future__ import annotations
-
+import asyncio
 import datetime
 import decimal
 import sys
@@ -38,6 +37,7 @@ from vertebra.typing import (
     MissingDependencyError,
     reset_dependency_cache,
 )
+from vertebra.utils.serializers import decode_json, decode_msgpack
 
 
 @pytest.mark.anyio
@@ -193,7 +193,7 @@ async def test_duckdb_arrow_c_stream_ipc_bytes_and_dynamic_secret_provider_rotat
 class _FaultInjectingSyncCursor:
     """Real SyncDuckDBCursor proxy raising the owning client's injected error on `execute`."""
 
-    def __init__(self, owner: _FaultInjectingSyncClient, inner: Any) -> None:
+    def __init__(self, owner: "_FaultInjectingSyncClient", inner: Any) -> None:
         self._owner = owner
         self._inner = inner
 
@@ -216,32 +216,21 @@ class _FaultInjectingSyncClient:
         self.close_calls = 0
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+        method = getattr(self._inner, name)
+        if not name.startswith("fetch_") and name not in {"execute_dml", "execute_many"}:
+            return method
+
+        def query(*args: Any, **kwargs: Any) -> Any:
+            if self._query_error is not None:
+                raise self._query_error
+            return method(*args, **kwargs)
+
+        return query
 
     def execute(self, sql: str, params: Any = None) -> int:
         if self._query_error is not None and "CREATE" not in sql.upper():
             raise self._query_error
         return int(self._inner.execute(sql, params))
-
-    def fetch_rows(self, sql: str, params: Any = None) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        if self._query_error is not None:
-            raise self._query_error
-        return self._inner.fetch_rows(sql, params)
-
-    def fetch_dicts(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
-        if self._query_error is not None:
-            raise self._query_error
-        return self._inner.fetch_dicts(sql, params)
-
-    def fetch_value(self, sql: str, params: Any = None) -> Any:
-        if self._query_error is not None:
-            raise self._query_error
-        return self._inner.fetch_value(sql, params)
-
-    def execute_dml(self, sql: str, params: Any = None) -> tuple[int, int | None]:
-        if self._query_error is not None:
-            raise self._query_error
-        return self._inner.execute_dml(sql, params)
 
     def cursor(self, *, lazy_begin: bool = False) -> _FaultInjectingSyncCursor:
         return _FaultInjectingSyncCursor(self, self._inner.cursor(lazy_begin=lazy_begin))
@@ -254,7 +243,7 @@ class _FaultInjectingSyncClient:
 class _FaultInjectingAsyncCursor:
     """Real AsyncDuckDBCursor proxy raising the owning client's injected error on `execute`."""
 
-    def __init__(self, owner: _FaultInjectingAsyncClient, inner: Any) -> None:
+    def __init__(self, owner: "_FaultInjectingAsyncClient", inner: Any) -> None:
         self._owner = owner
         self._inner = inner
 
@@ -277,32 +266,21 @@ class _FaultInjectingAsyncClient:
         self.close_calls = 0
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+        method = getattr(self._inner, name)
+        if not name.startswith("fetch_") and name not in {"execute_dml", "execute_many"}:
+            return method
+
+        async def query(*args: Any, **kwargs: Any) -> Any:
+            if self._query_error is not None:
+                raise self._query_error
+            return await method(*args, **kwargs)
+
+        return query
 
     async def execute(self, sql: str, params: Any = None) -> int:
         if self._query_error is not None and "CREATE" not in sql.upper():
             raise self._query_error
         return int(await self._inner.execute(sql, params))
-
-    async def fetch_rows(self, sql: str, params: Any = None) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        if self._query_error is not None:
-            raise self._query_error
-        return await self._inner.fetch_rows(sql, params)
-
-    async def fetch_dicts(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
-        if self._query_error is not None:
-            raise self._query_error
-        return await self._inner.fetch_dicts(sql, params)
-
-    async def fetch_value(self, sql: str, params: Any = None) -> Any:
-        if self._query_error is not None:
-            raise self._query_error
-        return await self._inner.fetch_value(sql, params)
-
-    async def execute_dml(self, sql: str, params: Any = None) -> tuple[int, int | None]:
-        if self._query_error is not None:
-            raise self._query_error
-        return await self._inner.execute_dml(sql, params)
 
     def cursor(self, *, lazy_begin: bool = False) -> _FaultInjectingAsyncCursor:
         return _FaultInjectingAsyncCursor(self, self._inner.cursor(lazy_begin=lazy_begin))
@@ -508,7 +486,7 @@ def test_duckdb_sync_driver_returns_native_cursor_and_drops_python_cursor() -> N
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_duckdb_driver_queries_take_no_lease_and_cache_no_statement(mode: Literal["sync", "async"]) -> None:
+async def test_duckdb_driver_queries_bypass_broker_leases_and_plans(mode: Literal["sync", "async"]) -> None:
     """Queries through a broker-configured driver acquire no lease and register no statement plan."""
     driver_cls: Any = {"sync": SyncDuckDBDriver, "async": AsyncDuckDBDriver}[mode]
     broker = native_core_mod.LeaseBroker(pool_size=2, max_overflow=0, stmt_capacity=16)
@@ -758,6 +736,13 @@ async def test_duckdb_driver_single_call_counts_and_schema_hydration(mode: Liter
         assert counter.calls == ["execute_dml"]
 
         counter.calls.clear()
+        assert (
+            await settle(mode, driver.execute_many("UPDATE sc_drv SET name = ? WHERE id = ?", [("a", 1), ("b", 2)]))
+            == 2
+        )
+        assert counter.calls == ["execute_many"]
+
+        counter.calls.clear()
         assert await settle(mode, driver.select("SELECT id, name FROM sc_drv ORDER BY id")) == [
             {"id": 1, "name": "a"},
             {"id": 2, "name": "b"},
@@ -871,6 +856,11 @@ async def test_duckdb_driver_single_call_counts_and_schema_hydration(mode: Liter
         "execute_with_description",
         "execute_tuples",
         "execute",
+        "fetch_json_bytes",
+        "fetch_msgpack_bytes",
+        "fetch_raw_json_value",
+        "fetch_structs",
+        "execute_many",
         "execute_dml",
     ],
 )
@@ -890,8 +880,9 @@ async def test_duckdb_driver_rejection_refreshes_across_all_single_call_methods(
     try:
         await settle(mode, driver.connect())
         assert provider.calls == 1
+        args = {"fetch_structs": (None, _SingleCallRow), "execute_many": ([(1,)],)}.get(method_name, ())
         with pytest.raises(RuntimeError) as excinfo:
-            await settle(mode, getattr(driver, method_name)("SELECT 1 AS ok"))
+            await settle(mode, getattr(driver, method_name)("SELECT 1 AS ok", *args))
         assert excinfo.value is rejection
         assert provider.invalidated == [1]
         assert provider.calls == 2
@@ -1288,7 +1279,7 @@ _DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
 class _MockLeaseGrant:
     __slots__ = ("_broker", "generation", "slot_index")
 
-    def __init__(self, broker: _MockBroker | None = None, slot_index: int = 0, generation: int = 1) -> None:
+    def __init__(self, broker: "_MockBroker | None" = None, slot_index: int = 0, generation: int = 1) -> None:
         self._broker = broker
         self.slot_index = slot_index
         self.generation = generation
@@ -1394,6 +1385,129 @@ async def test_duckdb_execute_many_reports_affected_rows() -> None:
         await async_driver.close()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_default_extensions_and_explicit_cache(mode: Literal["sync", "async"]) -> None:
+    """An in-memory client starts with the network and parquet caches disabled."""
+    client_type = SyncDuckDBClient if mode == "sync" else AsyncDuckDBClient
+    client = client_type(":memory:")
+    try:
+        rows, _ = await settle(
+            mode,
+            client.fetch_rows(
+                "SELECT extension_name, loaded FROM duckdb_extensions() "
+                "WHERE extension_name IN ('parquet', 'httpfs') ORDER BY extension_name"
+            ),
+        )
+        assert rows == [("httpfs", False), ("parquet", False)]
+        assert not any("cache" in sql or "http_keep_alive" in sql for sql in client.bootstrap_statements)
+    finally:
+        await settle(mode, client.close())
+
+    with pytest.raises(DatabaseError, match="parquet"):
+        client_type(
+            ":memory:",
+            parquet_metadata_cache=True,
+            config={"autoload_known_extensions": "false", "autoinstall_known_extensions": "false"},
+        )
+
+    client = client_type(":memory:", parquet_metadata_cache=True)
+    try:
+        assert "SET parquet_metadata_cache = true" in client.bootstrap_statements
+        assert await settle(mode, client.fetch_value("SELECT current_setting('parquet_metadata_cache')")) is True
+    finally:
+        await settle(mode, client.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_native_wire_projection(mode: Literal["sync", "async"]) -> None:
+    """JSON columns carry their logical type even when aliased beside identical VARCHAR values."""
+    client = SyncDuckDBClient() if mode == "sync" else AsyncDuckDBClient()
+    text = '{"value" : [1.00]}'
+    sql = "SELECT ?::JSON AS j, ?::VARCHAR AS txt, NULL::JSON AS missing"
+    params = (text, text)
+    expected = [{"j": {"value": [1]}, "txt": text, "missing": None}]
+    try:
+        json = await settle(mode, client.fetch_json_bytes(sql, params, status=201))
+        packed = await settle(mode, client.fetch_msgpack_bytes(sql, params, status=202))
+        assert isinstance(json, native_core_mod.RawJsonResponse)
+        assert isinstance(packed, native_core_mod.RawMsgPackResponse)
+        assert json.status == 201
+        assert packed.status == 202
+        assert text.encode() in bytes(json)
+        assert decode_json(json) == decode_msgpack(packed) == expected
+        decoded, names = await settle(mode, client.fetch_rows(sql, params))
+        assert names == ("j", "txt", "missing")
+        assert decoded == [({"value": [1]}, text, None)]
+        rows, _ = await settle(mode, client.fetch_rows(sql, params, json_decode_mode="raw"))
+        raw, txt, missing = rows[0]
+        assert isinstance(raw, msgspec.Raw)
+        assert bytes(raw) == text.encode()
+        assert txt == text
+        assert missing is None
+    finally:
+        await settle(mode, client.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_native_raw_json_value(mode: Literal["sync", "async"]) -> None:
+    """Single-value responses distinguish an absent row from SQL NULL and reject malformed JSON."""
+    client = SyncDuckDBClient() if mode == "sync" else AsyncDuckDBClient()
+    try:
+        response = await settle(mode, client.fetch_raw_json_value("SELECT ?", (" [1.00] ",), status=203))
+        assert response is not None
+        assert response.status == 203
+        assert bytes(response) == b" [1.00] "
+        assert await settle(mode, client.fetch_raw_json_value("SELECT 1 WHERE FALSE")) is None
+        null = await settle(mode, client.fetch_raw_json_value("SELECT NULL"))
+        assert null is not None
+        assert bytes(null) == b"null"
+        for sql in ("SELECT 'false, true'", "SELECT 1, 2", "SELECT * FROM range(2)"):
+            with pytest.raises(ValueError, match="JSON"):
+                await settle(mode, client.fetch_raw_json_value(sql))
+    finally:
+        await settle(mode, client.close())
+    with pytest.raises(ValueError, match="status"):
+        await settle(mode, client.fetch_msgpack_bytes("invalid SQL", status=600))
+    with pytest.raises(ValueError, match="json_decode_mode"):
+        await settle(mode, client.fetch_rows("invalid SQL", json_decode_mode=cast("Any", "bad")))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_native_struct_hydration(mode: Literal["sync", "async"]) -> None:
+    """Struct hydration maps projections by name and respects defaults and keyword-only fields."""
+
+    class Record(msgspec.Struct):
+        a: int
+        b: int = 0
+        c: int = 0
+
+    class Document(msgspec.Struct, kw_only=True):
+        key: int
+        data: msgspec.Raw
+
+    client = SyncDuckDBClient() if mode == "sync" else AsyncDuckDBClient()
+    try:
+        assert await settle(mode, client.fetch_structs("SELECT 3 AS c, 1 AS a", None, Record)) == [Record(1, 0, 3)]
+        assert await settle(mode, client.fetch_structs("SELECT 2 AS b, 1 AS a", None, Record)) == [Record(1, 2)]
+        documents = await settle(
+            mode,
+            client.fetch_structs("SELECT ?::JSON AS data, 7 AS key", ('{"k": 1}',), Document, json_decode_mode="raw"),
+        )
+        assert documents[0].key == 7
+        assert isinstance(documents[0].data, msgspec.Raw)
+        assert bytes(documents[0].data) == b'{"k": 1}'
+        with pytest.raises(TypeError, match="duplicate"):
+            await settle(mode, client.fetch_structs("SELECT 1 AS a, 2 AS a", None, Record))
+        with pytest.raises(TypeError, match="extra"):
+            await settle(mode, client.fetch_structs("SELECT 1 AS a, 2 AS extra", None, Record))
+    finally:
+        await settle(mode, client.close())
+
+
 def test_duckdb_post_init_bootstrap_and_arrow_shm_streaming() -> None:
     """Verify DuckDB post-init SET statements (`parquet_metadata_cache`) and zero-copy Arrow SHM streaming."""
     pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
@@ -1466,3 +1580,112 @@ def test_duckdb_driver_executes_on_duckdb_engine() -> None:
         driver.rollback()
     finally:
         driver.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_repeated_statements_return_identical_results(mode: Literal["sync", "async"]) -> None:
+    """A reused handle binds fresh parameters for each insert and query."""
+    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
+    try:
+        await settle(mode, driver.execute("CREATE TABLE cache_items (id INTEGER)"))
+        for value in range(5):
+            assert await settle(mode, driver.execute("INSERT INTO cache_items VALUES (?)", (value,))) == 1
+            assert await settle(mode, driver.select_value("SELECT id FROM cache_items WHERE id = ?", (value,))) == value
+            assert await settle(mode, driver.select_value("  SELECT ?::INTEGER  ", (value,))) == value
+            assert await settle(mode, driver.select("SELECT 'café' AS label, :v AS n", {"v": value})) == [
+                {"label": "café", "n": value}
+            ]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    "statements",
+    [
+        ("ALTER TABLE cache_items ADD COLUMN extra INTEGER",),
+        ("DROP TABLE cache_items", "CREATE TABLE cache_items (id VARCHAR, name VARCHAR, extra INTEGER)"),
+        ("DROP TABLE cache_items; CREATE TABLE cache_items (id VARCHAR, name VARCHAR, extra INTEGER)",),
+    ],
+)
+async def test_duckdb_schema_changes_invalidate_cached_statements(
+    mode: Literal["sync", "async"], statements: tuple[str, ...]
+) -> None:
+    """A cached SELECT sees the new result shape after DDL or a batch."""
+    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
+    try:
+        await settle(mode, driver.execute("CREATE TABLE cache_items (id BIGINT, name VARCHAR)"))
+        for _ in range(2):
+            assert await settle(mode, driver.select("SELECT * FROM cache_items")) == []
+        for statement in statements:
+            await settle(mode, driver.execute(statement))
+        await settle(mode, driver.execute("INSERT INTO cache_items VALUES (1, 'one', 7)"))
+        rows = await settle(mode, driver.select("SELECT * FROM cache_items"))
+        assert rows == [{"id": 1 if statements[0].startswith("ALTER") else "1", "name": "one", "extra": 7}]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("savepoint", [False, True])
+async def test_duckdb_rollback_invalidates_cached_statements(mode: Literal["sync", "async"], savepoint: bool) -> None:
+    """Statements prepared against a rolled-back table fail with a catalog error."""
+    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
+    try:
+        await settle(mode, driver.begin())
+        if savepoint:
+            await settle(mode, driver.savepoint("sp"))
+        await settle(mode, driver.execute("CREATE TABLE cache_items (id BIGINT)"))
+        assert await settle(mode, driver.select_value("SELECT count(*) FROM cache_items")) == 0
+        if savepoint:
+            await settle(mode, driver.rollback_to_savepoint("sp"))
+        else:
+            await settle(mode, driver.rollback())
+        with pytest.raises(ProgrammingError, match="cache_items"):
+            await settle(mode, driver.select_value("SELECT count(*) FROM cache_items"))
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_arrow_load_invalidates_cached_statements(mode: Literal["sync", "async"]) -> None:
+    """The next query sees a table created by the Arrow loader."""
+    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
+    try:
+        if isinstance(driver, AsyncDuckDBDriver):
+            assert await driver.connect() is driver
+        else:
+            assert driver.connect() is driver
+        table = pa.table({"id": [1, 2]})
+        assert await settle(mode, driver.load_from_arrow("cache_items", table, create_if_missing=True)) == 2
+        assert await settle(mode, driver.select("SELECT * FROM cache_items ORDER BY id")) == table.to_pylist()
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+async def test_async_duckdb_cancelled_query_interrupts_and_recovers() -> None:
+    """A cancelled query releases the only connection for the next statement."""
+    driver = AsyncDuckDBDriver(DuckDBConfig(pool_max_size=1))
+    try:
+        task = asyncio.create_task(driver.execute_tuples("SELECT max(random() * i) FROM range(100000000000) t(i)"))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.wait_for(driver.execute_tuples("SELECT 1"), 10) == [(1,)]
+    finally:
+        await driver.close()
+
+
+@pytest.mark.anyio
+async def test_async_duckdb_unawaited_call_does_not_block_later_queries() -> None:
+    """Dropping a native awaitable interrupts its worker even without an asyncio task."""
+    async with AsyncDuckDBClient(":memory:", max_connections=1) as client:
+        pending = client.fetch_value("SELECT max(random() * i) FROM range(100000000000) t(i)")
+        del pending
+        assert await asyncio.wait_for(client.fetch_value("SELECT 1"), 10) == 1

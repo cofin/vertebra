@@ -740,7 +740,9 @@ class _ObservedArrowStore:
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
-async def test_storage_arrow_writer_demand_and_abort(file_format: str, asynchronous: bool, fail: bool) -> None:
+async def test_storage_arrow_writer_demand_and_abort(
+    file_format: str, asynchronous: bool, fail: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The first batch finishes native writes before the producer advances or fails."""
     pa = pytest.importorskip("pyarrow")
     batch = pa.record_batch({"id": [1, 2]})
@@ -760,20 +762,16 @@ async def test_storage_arrow_writer_demand_and_abort(file_format: str, asynchron
         finally:
             closed.append(True)
 
-    async def write() -> Any:
-        if asynchronous:
-            async_store = AsyncObjectStore("memory://", _native_instance=native)
-            return await (
-                async_store.write_parquet("output", batches())
-                if file_format == "parquet"
-                else async_store.write_arrow("output", batches())
-            )
-        sync_store = SyncObjectStore("memory://", _native_instance=native)
-        return (
-            sync_store.write_parquet("output", batches())
-            if file_format == "parquet"
-            else sync_store.write_arrow("output", batches())
-        )
+    monkeypatch.setattr(paired, "_native", native)
+
+    async def write() -> PutResult:
+        if isinstance(paired, AsyncObjectStore):
+            if file_format == "parquet":
+                return await paired.write_parquet("output", batches())
+            return await paired.write_arrow("output", batches())
+        if file_format == "parquet":
+            return paired.write_parquet("output", batches())
+        return paired.write_arrow("output", batches())
 
     if fail:
         with pytest.raises(ValueError, match="producer failed"):
@@ -873,7 +871,9 @@ async def test_storage_arrow_writer_rejections(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
-async def test_storage_arrow_writer_native_network_cancellation(file_format: str) -> None:
+async def test_storage_arrow_writer_native_network_cancellation(
+    file_format: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Cancel an actual native multipart request and observe abort before returning."""
     pa = pytest.importorskip("pyarrow")
     batch = pa.record_batch({"payload": [b"x" * (9 * 1024 * 1024)]})
@@ -926,9 +926,9 @@ async def test_storage_arrow_writer_native_network_cancellation(file_format: str
         secret_access_key="test",
         allow_http=True,
     )
-    native_store = AsyncObjectStore(config)
+    store = AsyncObjectStore(config)
     events: list[tuple[str, int]] = []
-    store = AsyncObjectStore(config, _native_instance=_ObservedArrowStore(native_store._require_native(), events, True))
+    monkeypatch.setattr(store, "_native", _ObservedArrowStore(store._require_native(), events, True))
 
     def batches() -> Iterator[Any]:
         try:
@@ -1087,34 +1087,34 @@ class _RecordingNative:
         return _RecordingUpload(upload, self.parts, self.payloads)
 
 
-def _recording_store(asynchronous: bool) -> tuple[Any, SyncObjectStore, _RecordingNative]:
+def _recording_store(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> tuple[SyncObjectStore | AsyncObjectStore, SyncObjectStore, _RecordingNative]:
     """Build a store whose native backend records forwarded payloads, plus a sync verifier.
 
     The recording native wraps the verifier's own backend, or the handle derived from it through
     `to_async()`, so the verifier reads exactly what the recording store wrote.
     """
     base = SyncObjectStore(MemoryConfig())
-    paired = base.to_async() if asynchronous else base
+    paired = base.to_async() if asynchronous else base.to_async().to_sync()
     native = _RecordingNative(paired._require_native(), asynchronous)
-    store: Any = (
-        AsyncObjectStore(MemoryConfig(), _native_instance=native)
-        if asynchronous
-        else SyncObjectStore(MemoryConfig(), _native_instance=native)
-    )
-    return store, base, native
+    monkeypatch.setattr(paired, "_native", native)
+    return paired, base, native
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
-async def test_put_forwards_buffers_without_memoryview_wrapping(asynchronous: bool) -> None:
+async def test_put_forwards_buffers_without_memoryview_wrapping(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """put and put_multipart hand caller buffers straight to native so bytes stay zero-copy."""
-    store, base, native = _recording_store(asynchronous)
+    store, base, native = _recording_store(asynchronous, monkeypatch)
     payload = b"immutable-payload"
     mutable = bytearray(b"mutable-payload")
-    parts = [b"part-a:", bytearray(b"part-b")]
+    parts: list[bytes | bytearray] = [b"part-a:", bytearray(b"part-b")]
     typed = array.array("I", [1, 2, 3])
 
-    if asynchronous:
+    if isinstance(store, AsyncObjectStore):
         first = await store.put("imm.bin", payload)
         await store.put("mut.bin", mutable)
         mutable.clear()
@@ -1260,11 +1260,14 @@ def _writer_chunk(index: int) -> bytes:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
-async def test_open_writer_streams_multipart_parts_from_reusable_bytearray(asynchronous: bool) -> None:
+async def test_open_writer_streams_multipart_parts_from_reusable_bytearray(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A 20 MiB stream flushes 8 MiB parts, completes with an etag, and never pins the caller's bytearray."""
-    store, base, native = _recording_store(asynchronous)
+    store, base, native = _recording_store(asynchronous, monkeypatch)
     scratch = bytearray()
-    if asynchronous:
+    wf: AsyncWritableFile | SyncWritableFile
+    if isinstance(store, AsyncObjectStore):
         async with store.open_writer("big.bin", part_size=8_388_608, content_type="application/octet-stream") as wf:
             assert isinstance(wf, AsyncWritableFile)
             assert native.uploads == 0
@@ -1313,12 +1316,14 @@ def test_sync_writer_supports_gzip_and_buffered_writer() -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("part_size", [8_388_608, 4])
-async def test_open_writer_aborts_on_exception(asynchronous: bool, part_size: int) -> None:
+async def test_open_writer_aborts_on_exception(
+    asynchronous: bool, part_size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An exception inside the writer context propagates and leaves no object behind."""
-    store, base, native = _recording_store(asynchronous)
+    store, base, native = _recording_store(asynchronous, monkeypatch)
     wf = store.open_writer("aborted.bin", part_size=part_size)
     with pytest.raises(ValueError, match="boom"):
-        if asynchronous:
+        if isinstance(wf, AsyncWritableFile):
             async with wf:
                 await wf.write(b"partial-payload")
                 raise ValueError("boom")
@@ -1334,11 +1339,13 @@ async def test_open_writer_aborts_on_exception(asynchronous: bool, part_size: in
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
-async def test_open_writer_explicit_abort_and_closed_writes(asynchronous: bool) -> None:
+async def test_open_writer_explicit_abort_and_closed_writes(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """abort() discards the upload and later writes fail as closed-file errors."""
-    store, base, _native = _recording_store(asynchronous)
+    store, base, _native = _recording_store(asynchronous, monkeypatch)
     wf = store.open_writer("dropped.bin", part_size=4)
-    if asynchronous:
+    if isinstance(wf, AsyncWritableFile):
         await wf.write(b"0123456789")
         await wf.abort()
         with pytest.raises(ValueError, match="closed"):
@@ -1357,10 +1364,11 @@ async def test_open_writer_explicit_abort_and_closed_writes(asynchronous: bool) 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
-async def test_open_writer_zero_bytes_creates_empty_object(asynchronous: bool) -> None:
+async def test_open_writer_zero_bytes_creates_empty_object(asynchronous: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """Closing a writer that received no bytes completes a valid zero-byte object."""
-    store, base, _native = _recording_store(asynchronous)
-    if asynchronous:
+    store, base, _native = _recording_store(asynchronous, monkeypatch)
+    wf: AsyncWritableFile | SyncWritableFile
+    if isinstance(store, AsyncObjectStore):
         async with store.open_writer("empty.bin") as wf:
             assert await wf.write(b"") == 0
     else:
@@ -1373,13 +1381,15 @@ async def test_open_writer_zero_bytes_creates_empty_object(asynchronous: bool) -
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
-async def test_open_writer_if_not_exists_preserves_existing_object(asynchronous: bool) -> None:
+async def test_open_writer_if_not_exists_preserves_existing_object(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """if_not_exists rejects completion over an existing key and keeps the original payload."""
-    store, base, _native = _recording_store(asynchronous)
+    store, base, _native = _recording_store(asynchronous, monkeypatch)
     base.put("taken.bin", b"original")
     wf = store.open_writer("taken.bin", if_not_exists=True)
     with pytest.raises(FileExistsError):
-        if asynchronous:
+        if isinstance(wf, AsyncWritableFile):
             async with wf:
                 await wf.write(b"replacement")
         else:
@@ -1453,24 +1463,23 @@ class _FailingNative:
         pytest.param(True, asyncio.CancelledError(), id="async-cancelled"),
     ],
 )
-async def test_writer_part_failure_aborts_and_blocks_later_commit(asynchronous: bool, error: BaseException) -> None:
+async def test_writer_part_failure_aborts_and_blocks_later_commit(
+    asynchronous: bool, error: BaseException, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A failed or cancelled part write aborts the upload so a later close cannot commit a gapped object."""
     base = SyncObjectStore(MemoryConfig())
     upload = _FailingUpload(error, asynchronous)
     native = _FailingNative(upload)
-    store: Any = (
-        AsyncObjectStore(MemoryConfig(), _native_instance=native)
-        if asynchronous
-        else SyncObjectStore(MemoryConfig(), _native_instance=native)
-    )
+    store = base.to_async() if asynchronous else base.to_async().to_sync()
+    monkeypatch.setattr(store, "_native", native)
     wf = store.open_writer("failed.bin", part_size=4)
     with pytest.raises(type(error)):
-        if asynchronous:
+        if isinstance(wf, AsyncWritableFile):
             await wf.write(b"0123456789")
         else:
             wf.write(b"0123456789")
     assert wf.closed
-    if asynchronous:
+    if isinstance(wf, AsyncWritableFile):
         assert await wf.aclose() is None
     else:
         wf.close()
@@ -1501,11 +1510,11 @@ async def test_async_writer_flush_and_aclose_return_put_result() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
-async def test_put_stream_normalizes_typed_buffer_chunks(asynchronous: bool) -> None:
+async def test_put_stream_normalizes_typed_buffer_chunks(asynchronous: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """put_stream uploads typed array chunks as raw bytes, matching put."""
-    store, base, native = _recording_store(asynchronous)
+    store, base, native = _recording_store(asynchronous, monkeypatch)
     chunks = [array.array("I", [1, 2, 3]), array.array("I", [4, 5])]
-    if asynchronous:
+    if isinstance(store, AsyncObjectStore):
         meta = await store.put_stream("typed.bin", chunks)
     else:
         meta = store.put_stream("typed.bin", chunks)

@@ -271,8 +271,10 @@ mod tests {
     #[test]
     fn test_provider_install_allows_client_config_builder() {
         install_rustls_provider();
-        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
-        let _cfg = rustls::ClientConfig::builder()
+        let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+        let _cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
     }

@@ -1,7 +1,5 @@
 """Shared template-method ADK artifact and cloud artifact store bases for SQLSpec adapters."""
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime

@@ -1,7 +1,5 @@
 """Shared zero-closure ASGI/WSGI fastpath wrappers, direct raw send, and multi-framework mount attachment."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Awaitable, Buffer, Callable, Sequence
 from contextlib import suppress

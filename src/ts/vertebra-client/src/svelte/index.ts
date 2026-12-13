@@ -30,6 +30,17 @@ export interface SvelteMutationResult<TInput, TOutput> extends Readable<SvelteMu
   mutate: (input?: TInput) => Promise<TOutput>;
 }
 
+function selectField<TState, TValue>(source: Readable<TState>, selector: (state: TState) => TValue): Readable<TValue> {
+  let current: TValue;
+  return derived(source, (state, set) => {
+    const next = selector(state);
+    if (!Object.is(current, next)) {
+      current = next;
+      set(next);
+    }
+  });
+}
+
 export function setClient(config: ClientConfig): HttpClient {
   const client = new HttpClient(config);
   setContext(VERTEBRA_KEY, client);
@@ -77,9 +88,9 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
 
   return {
     subscribe: state.subscribe,
-    data: derived(state, (current) => current.data),
-    loading: derived(state, (current) => current.loading),
-    error: derived(state, (current) => current.error),
+    data: selectField(state, (current) => current.data),
+    loading: selectField(state, (current) => current.loading),
+    error: selectField(state, (current) => current.error),
     refresh,
   };
 }
@@ -105,8 +116,8 @@ export function createMutation<TInput = unknown, TOutput = unknown>(
 
   return {
     subscribe: state.subscribe,
-    loading: derived(state, (current) => current.loading),
-    error: derived(state, (current) => current.error),
+    loading: selectField(state, (current) => current.loading),
+    error: selectField(state, (current) => current.error),
     mutate,
   };
 }

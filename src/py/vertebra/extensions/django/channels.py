@@ -1,7 +1,5 @@
 """Django Channels ChannelLayer backed by Vertebra pub/sub rings and native drivers."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import threading
@@ -59,8 +57,8 @@ class ChannelLayer:
         capacity: int = 100,
         prefix: str = "vtb:asgi:",
         backend: str = "memory",
-        notification_source: AsyncNotificationSource | None = None,
-        sync_notification_source: SyncNotificationSource | None = None,
+        notification_source: "AsyncNotificationSource | None" = None,
+        sync_notification_source: "SyncNotificationSource | None" = None,
         bus: ChannelBus | None = None,
         node_id: str | None = None,
         **kwargs: Any,
@@ -190,7 +188,7 @@ class ChannelLayer:
             self._groups.clear()
             self._subscribed.clear()
 
-    def _get_or_create_slot(self, channel: str) -> _ChannelSlot:
+    def _get_or_create_slot(self, channel: str) -> "_ChannelSlot":
         """Return or allocate the bounded queue slot for ``channel`` under lock."""
         current_loop = _running_loop_or_none()
         now = time.monotonic()

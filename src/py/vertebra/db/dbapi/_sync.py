@@ -4,8 +4,6 @@ The PEP 249 exception names are the ``vertebra._vertebra`` classes, so ``Interfa
 ``DatabaseError`` and ``Error`` is ``DatabaseError``.
 """
 
-from __future__ import annotations
-
 import datetime
 import inspect
 import sqlite3

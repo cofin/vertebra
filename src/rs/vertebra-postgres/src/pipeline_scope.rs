@@ -27,8 +27,9 @@ pub(crate) struct ActivePipelineScope {
 }
 
 impl SessionHandle {
-    /// Open a retained pipeline transaction (`BEGIN` at `'I'`) or savepoint (`SAVEPOINT vtb_sp_<n>` at `'T'`)
-    /// outside the measured single-`Sync` data batch and pin exclusive [`SessionAccess::Pipeline`] ownership.
+    /// Reserve the session for the pipeline before sending the single-`Sync` data batch.
+    /// An idle session opens a transaction with `BEGIN`. A session already in a transaction
+    /// creates a savepoint with `SAVEPOINT vtb_sp_<n>`.
     pub async fn pipeline_begin(&self) -> Result<PipelineScopeToken, PostgresError> {
         self.pipeline_begin_as(None).await
     }

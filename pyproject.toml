@@ -11,7 +11,7 @@ requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
     "anyio>=4.0",
-    "msgspec>=0.18",
+    "msgspec>=0.23.0",
     "pyyaml>=6.0",
     "rich>=13.0",
     "rich-click>=1.7",
@@ -126,6 +126,9 @@ uuid-utils = [
 wasmtime = [
     "wasmtime>=25.0",
 ]
+brotli = [
+    "brotli>=1.1",
+]
 zstandard = [
     "zstandard>=0.23",
 ]
@@ -199,7 +202,7 @@ dev = [
 doc = [
     "anyio>=4.0",
     "mkdocstrings-python>=2.0.3",
-    "msgspec>=0.18",
+    "msgspec>=0.23.0",
     "pymdown-extensions>=10.16",
     "rich>=13.0",
     "rich-click>=1.7",
@@ -416,7 +419,7 @@ max-returns = 28
 "src/py/vertebra/utils/serializers/_schema.py" = ["TID251"]
 "src/py/vertebra/framework/di/_core.py" = ["S307"]
 "src/py/vertebra/server/_dispatch.py" = ["BLE001"]
-"src/py/vertebra/server/_responses.py" = ["BLE001"]
+"src/py/vertebra/server/responses/*.py" = ["BLE001"]
 "src/py/vertebra/server/_vertebra_mount.py" = ["BLE001"]
 "src/py/tests/**" = ["TID251", "S307", "PLC0415", "C901", "PLR0911", "PLR0912", "PLR0915"]
 "tools/**" = ["TID251"]

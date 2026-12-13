@@ -64,7 +64,7 @@ _OUTPUT = (
 )
 
 
-class StoredCheckpoint(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class StoredCheckpoint(msgspec.Struct, frozen=True, kw_only=True):
     """One consistent revision of a run: its state document, per-step outputs, and plan document."""
 
     revision: int

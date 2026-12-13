@@ -1,7 +1,5 @@
 """Asynchronous native Valkey driver powered by vertebra._valkey."""
 
-from __future__ import annotations
-
 import contextlib
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -50,8 +48,8 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
     _plain_scheme: ClassVar[str] = "valkey"
     _tls_scheme: ClassVar[str] = "valkeys"
 
-    _active_listener: AsyncValkeyListener | None
-    _client: AsyncValkeyClient
+    _active_listener: "AsyncValkeyListener | None"
+    _client: "AsyncValkeyClient"
 
     @property
     def cached_keys(self) -> tuple[str, ...]:
@@ -83,7 +81,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         """Encode arbitrary command parts into a RESP3 array of bulk strings."""
         return ValkeyCore.encode_resp_command(*parts)
 
-    def handle_invalidation_push(self, keys: Sequence[str | bytes] | None) -> int:
+    def handle_invalidation_push(self, keys: "Sequence[str | bytes] | None") -> int:
         """Process an invalidation push frame."""
         invalidated = self._client.invalidate_keys(keys)
         self._dispatch_invalidations()
@@ -100,8 +98,8 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
     async def eval_script(
         self,
         script: str,
-        keys: Sequence[str | bytes] = (),
-        args: Sequence[bytes | str | int | float] = (),
+        keys: "Sequence[str | bytes]" = (),
+        args: "Sequence[bytes | str | int | float]" = (),
     ) -> Any:
         """Execute a Lua script via EVALSHA with automatic EVAL fallback."""
         key_seq = [k.encode("utf-8") if isinstance(k, str) else k for k in keys]
@@ -114,14 +112,14 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         self._dispatch_invalidations()
         return res
 
-    def pipeline(self, atomic: bool = False) -> AsyncValkeyPipeline:
+    def pipeline(self, atomic: bool = False) -> "AsyncValkeyPipeline":
         """Create a new asynchronous command pipeline."""
         return self._client.pipeline(transaction=atomic)
 
-    async def execute_pipeline(self, commands: Sequence[Sequence[bytes | str | int]]) -> list[Any]:
+    async def execute_pipeline(self, commands: "Sequence[Sequence[bytes | str | int]]") -> list[Any]:
         """Execute a batch of commands in a single asynchronous pipeline."""
 
-        async def _op(client: AsyncValkeyClient) -> list[Any]:
+        async def _op(client: "AsyncValkeyClient") -> list[Any]:
             pipe = client.pipeline(transaction=False)
             for cmd in commands:
                 pipe.execute_command(*cmd)
@@ -133,7 +131,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         self,
         key: str | bytes,
         ttl_seconds: int,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
         condition: str | None = None,
     ) -> list[int]:
         """Set relative expiration in seconds for specific hash fields asynchronously."""
@@ -145,7 +143,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         self,
         key: str | bytes,
         ttl_ms: int,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
         condition: str | None = None,
     ) -> list[int]:
         """Set relative expiration in milliseconds for specific hash fields asynchronously."""
@@ -155,7 +153,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         self,
         key: str | bytes,
         unix_time_seconds: int,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
         condition: str | None = None,
     ) -> list[int]:
         """Set absolute expiration at Unix timestamp in seconds for specific hash fields asynchronously."""
@@ -167,7 +165,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         self,
         key: str | bytes,
         unix_time_ms: int,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
         condition: str | None = None,
     ) -> list[int]:
         """Set absolute expiration at Unix timestamp in milliseconds for specific hash fields asynchronously."""
@@ -178,7 +176,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
     async def httl(
         self,
         key: str | bytes,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
     ) -> list[int]:
         """Return remaining time to live in seconds for specific hash fields asynchronously."""
         return await self._run_with_client(lambda client: client.httl(key, *fields))
@@ -186,7 +184,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
     async def hpttl(
         self,
         key: str | bytes,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
     ) -> list[int]:
         """Return remaining time to live in milliseconds for specific hash fields asynchronously."""
         return await self._run_with_client(lambda client: client.hpttl(key, *fields))
@@ -194,7 +192,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
     async def hpersist(
         self,
         key: str | bytes,
-        *fields: str | bytes | Sequence[str | bytes],
+        *fields: "str | bytes | Sequence[str | bytes]",
     ) -> list[int]:
         """Remove expiration on specific hash fields asynchronously."""
         return await self._run_with_client(lambda client: client.hpersist(key, *fields))
@@ -205,15 +203,15 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
             await self._run_with_client(lambda client: client.execute_command("SPUBLISH", shard_channel, message))
         )
 
-    def subscribe(self, *channels: str) -> _AsyncValkeySubscriptionStream:
+    def subscribe(self, *channels: str) -> "_AsyncValkeySubscriptionStream":
         """Subscribe to channels asynchronously."""
         return _AsyncValkeySubscriptionStream(self, "SUBSCRIBE", channels)
 
-    def psubscribe(self, *patterns: str) -> _AsyncValkeySubscriptionStream:
+    def psubscribe(self, *patterns: str) -> "_AsyncValkeySubscriptionStream":
         """Subscribe to channel patterns asynchronously."""
         return _AsyncValkeySubscriptionStream(self, "PSUBSCRIBE", patterns)
 
-    def ssubscribe(self, *shard_channels: str) -> _AsyncValkeySubscriptionStream:
+    def ssubscribe(self, *shard_channels: str) -> "_AsyncValkeySubscriptionStream":
         """Subscribe to cluster shard channels asynchronously."""
         return _AsyncValkeySubscriptionStream(self, "SSUBSCRIBE", shard_channels)
 
@@ -315,7 +313,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         config: ValkeyConfig,
         *,
         resolved_password: str | None = None,
-    ) -> AsyncValkeyClient:
+    ) -> "AsyncValkeyClient":
         """Create a native AsyncValkeyClient from ValkeyConfig."""
         mod = ensure_module("vertebra._valkey", package="vertebra-core[valkey]", extra="valkey")
         effective_config = config
@@ -327,12 +325,12 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         return cast("AsyncValkeyClient", mod.AsyncValkeyClient(client_config))
 
     @classmethod
-    async def _query_sentinel_master(cls, client: AsyncValkeyClient, name: str) -> Any:
+    async def _query_sentinel_master(cls, client: "AsyncValkeyClient", name: str) -> Any:
         """Query a Sentinel probe client asynchronously for the primary address of `name`."""
         return await client.execute_command("SENTINEL", "get-master-addr-by-name", name)
 
     @classmethod
-    async def _close_client(cls, client: AsyncValkeyClient) -> None:
+    async def _close_client(cls, client: "AsyncValkeyClient") -> None:
         """Close an asynchronous Valkey client handle."""
         await client.close()
 
@@ -342,15 +340,15 @@ class _AsyncValkeySubscriptionStream:
 
     __slots__ = ("_channels", "_command", "_driver")
 
-    def __init__(self, driver: AsyncValkeyDriver, command: str, channels: Sequence[str]) -> None:
+    def __init__(self, driver: AsyncValkeyDriver, command: str, channels: "Sequence[str]") -> None:
         self._driver = driver
         self._command = command
         self._channels = tuple(channels)
 
-    def __await__(self) -> Generator[Any, None, _AsyncValkeySubscriptionStream]:
+    def __await__(self) -> "Generator[Any, None, _AsyncValkeySubscriptionStream]":
         return self._execute_subscribe().__await__()
 
-    def __aiter__(self) -> AsyncGenerator[tuple[str, bytes], None]:
+    def __aiter__(self) -> "AsyncGenerator[tuple[str, bytes], None]":
         return self._stream()
 
     async def aclose(self) -> None:
@@ -359,7 +357,7 @@ class _AsyncValkeySubscriptionStream:
             await self._driver._active_listener.close()
             self._driver._active_listener = None
 
-    async def _execute_subscribe(self) -> _AsyncValkeySubscriptionStream:
+    async def _execute_subscribe(self) -> "_AsyncValkeySubscriptionStream":
         if self._driver._active_listener is None:
             await self._driver._ensure_token()
             self._driver._active_listener = self._driver._client.listener()
@@ -372,7 +370,7 @@ class _AsyncValkeySubscriptionStream:
                 await self._driver._active_listener.ssubscribe(*self._channels)
         return self
 
-    async def _stream(self) -> AsyncGenerator[tuple[str, bytes], None]:
+    async def _stream(self) -> "AsyncGenerator[tuple[str, bytes], None]":
         await self._execute_subscribe()
         listener = self._driver._active_listener
         if listener is None:

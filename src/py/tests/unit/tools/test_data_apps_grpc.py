@@ -1,7 +1,5 @@
 """Unit tests for the Vertebra gRPC ASGI and native H2C benchmark apps."""
 
-from __future__ import annotations
-
 import asyncio
 import sys
 from typing import Any

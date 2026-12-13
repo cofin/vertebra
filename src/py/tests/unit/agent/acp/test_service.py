@@ -1,22 +1,31 @@
 """Unit tests for ACPService lifecycle, streaming updates, permissions, modes, MCP policy, and client tools."""
 
-from __future__ import annotations
-
+import datetime
+import enum
 import socket
+import uuid
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 import anyio
+import msgspec
 import pytest
 
+import vertebra.agent.acp.service as acp_service_mod
+import vertebra.utils.serializers as serializers_mod
 from vertebra.agent.acp.client import ACPClient
 from vertebra.agent.acp.connection import ACPProtocolError, create_memory_acp_pair
 from vertebra.agent.acp.models import (
     ACP_RESOURCE_NOT_FOUND,
     ACP_UNSUPPORTED_PROTOCOL_VERSION,
+    ACPAgentCapabilities,
     ACPConfig,
+    ACPConfigOption,
+    ACPConfigOptionValue,
+    ACPContentBlock,
     ACPMCPServerConfig,
     ACPMCPServerPolicy,
+    ACPPermissionOption,
     ACPPermissionOutcome,
     ACPPermissionRequest,
     ACPSessionUpdate,
@@ -31,7 +40,7 @@ from vertebra.agent.planning import PlanNode, PlanTree
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.agent.sessions import MemorySessionStore
 from vertebra.telemetry.genai import GenAiUsage
-from vertebra.utils.serializers import decode_json
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
 class _ScriptedProvider:
@@ -679,3 +688,79 @@ async def test_kv_acp_session_index_prunes_expired_ids_on_list_and_put() -> None
     store.data.pop("test:acp:entry:alice:s2")
     await index.put(ACPSessionMetadata(session_id="s3", owner="alice", cwd="/c", updated_at="2026-01-01T00:00:03Z"))
     assert decode_json(store.data["test:acp:owner:alice"]) == ["s3"]
+
+
+class _ServiceWireStatus(enum.StrEnum):
+    READY = "ready"
+
+
+class _ServiceWirePayload(msgspec.Struct, frozen=True, kw_only=True, rename="camel", omit_defaults=True):
+    trace_id: uuid.UUID
+    emitted_at: datetime.datetime
+    status: _ServiceWireStatus
+    extra_detail: str | None = None
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_keys", "omitted_keys"),
+    [
+        (
+            ACPSessionUpdate(
+                session_update="agent_message_chunk",
+                content=ACPContentBlock(type="text", text="chunk"),
+            ),
+            {"sessionUpdate", "content"},
+            {"toolCallId", "title", "kind", "status", "rawInput", "rawOutput", "locations", "entries"},
+        ),
+        (
+            ACPAgentCapabilities(),
+            {"loadSession", "promptCapabilities", "mcpCapabilities", "sessionCapabilities"},
+            set(),
+        ),
+        (
+            ACPConfigOption(
+                id="model",
+                name="Model",
+                type="select",
+                current_value="fast",
+                options=(ACPConfigOptionValue(value="fast", name="Fast"),),
+            ),
+            {"id", "name", "type", "currentValue", "options"},
+            {"category", "description"},
+        ),
+        (
+            ACPPermissionOption(option_id="allow-1", name="Allow", kind="allow_once"),
+            {"optionId", "name", "kind"},
+            set(),
+        ),
+        (
+            _ServiceWirePayload(
+                trace_id=uuid.UUID("87654321-4321-8765-4321-876543218765"),
+                emitted_at=datetime.datetime(2026, 6, 7, 8, 9, 10, tzinfo=datetime.UTC),
+                status=_ServiceWireStatus.READY,
+            ),
+            {"traceId", "emittedAt", "status"},
+            {"extraDetail"},
+        ),
+    ],
+    ids=["session-update", "agent-capabilities", "config-option", "permission-option", "camel-datetime-uuid-enum"],
+)
+def test_service_to_wire_dict_omits_defaults_and_preserves_camel_case_without_json_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+    payload: Any,
+    expected_keys: set[str],
+    omitted_keys: set[str],
+) -> None:
+    """Service _to_wire_dict uses to_json_builtins directly and matches JSON roundtrip bytes."""
+    expected_bytes = encode_json_bytes(payload)
+
+    def _fail_roundtrip(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("JSON encode/decode roundtrip must not be called")
+
+    monkeypatch.setattr(serializers_mod, "encode_json_bytes", _fail_roundtrip)
+    monkeypatch.setattr(serializers_mod, "decode_json", _fail_roundtrip)
+
+    result = acp_service_mod._to_wire_dict(payload)
+    assert expected_keys <= set(result)
+    assert omitted_keys.isdisjoint(result)
+    assert encode_json_bytes(result) == expected_bytes

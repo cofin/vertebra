@@ -1,9 +1,11 @@
 import type React from "react";
-import { createContext, use, useCallback, useContext, useMemo, useState, useSyncExternalStore } from "react";
+import { createContext, use, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { HttpClient } from "../client/client";
 import type { ClientConfig } from "../client/types";
 import { runTrackedMutation } from "../internal/async_runner";
 import { QueryCache, queryCache } from "./cache";
+
+const noopUnsubscribe = (): void => undefined;
 
 export const ClientContext = createContext<HttpClient | null>(null);
 export const QueryCacheContext = createContext<QueryCache>(queryCache);
@@ -54,24 +56,24 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
   const staleTime = options?.staleTime ?? 0;
   const timeout = options?.timeout;
 
-  const version = useSyncExternalStore(
-    useCallback((onStoreChange) => cache.onChange(onStoreChange), [cache]),
-    () => cache.version,
-    () => cache.version,
+  const key = enabled ? QueryCache.stableKey(method, path, input) : "";
+  const inputRef = useRef(input);
+  inputRef.current = input;
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => (enabled ? cache.onKeyChange(key, onStoreChange) : noopUnsubscribe),
+    [cache, enabled, key],
   );
-
-  const promise = useMemo((): Promise<TOutput | null> => {
-    if (!enabled) return Promise.resolve(null);
-    const key = QueryCache.stableKey(method, path, input);
+  const getSnapshot = useCallback(() => (enabled ? cache.versionOf(key) : 0), [cache, enabled, key]);
+  const version = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const promise = useMemo(() => {
+    if (!enabled) return null;
     const callOptions = timeout !== undefined ? { timeout } : undefined;
     return cache.getOrCreate<TOutput>(key, staleTime, () =>
-      client.call<TInput, TOutput>(method, path, input, callOptions),
+      client.call<TInput, TOutput>(method, path, inputRef.current, callOptions),
     );
-  }, [client, cache, method, path, enabled, staleTime, timeout, input, version]);
-
-  const data = use(promise);
-
-  return { data };
+  }, [client, cache, method, path, enabled, staleTime, timeout, key, version]);
+  const data = promise ? use(promise) : null;
+  return useMemo(() => ({ data }), [data]);
 }
 
 /**
@@ -86,17 +88,20 @@ export function useMutation<TInput = unknown, TOutput = unknown>(method: string,
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
 
-  const mutate = (input?: TInput) =>
-    runTrackedMutation(
-      () => client.call<TInput, TOutput>(method, path, input),
-      (isLoading, err) => {
-        setLoading(isLoading);
-        setError(err);
-      },
-      () => cache.invalidate(),
-    );
+  const mutate = useCallback(
+    (input?: TInput) =>
+      runTrackedMutation(
+        () => client.call<TInput, TOutput>(method, path, input),
+        (isLoading, err) => {
+          setLoading(isLoading);
+          setError(err);
+        },
+        () => cache.invalidate(),
+      ),
+    [client, cache, method, path],
+  );
 
-  return { mutate, loading, error };
+  return useMemo(() => ({ mutate, loading, error }), [mutate, loading, error]);
 }
 
 /**

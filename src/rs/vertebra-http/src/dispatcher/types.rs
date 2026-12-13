@@ -25,6 +25,7 @@ pub(super) struct TransportRequestView<'a> {
     pub(super) body: &'a bytes::Bytes,
     pub(super) path_params: &'a bytes::Bytes,
     pub(super) peer_addr_len: usize,
+    pub(super) custom_method_len: usize,
 }
 
 #[inline]
@@ -35,6 +36,7 @@ pub(super) fn request_slab_size(req: &TransportRequestView<'_>) -> usize {
         + req.body.len()
         + req.path_params.len()
         + req.peer_addr_len
+        + req.custom_method_len
 }
 
 #[inline]

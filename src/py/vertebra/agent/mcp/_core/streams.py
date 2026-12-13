@@ -1,7 +1,5 @@
 """SSE framing, session streams, POST progress streams, and server-initiated requests for ``MCPCore``."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import logging
@@ -76,7 +74,7 @@ class StreamHandlers(CoreBase):
         context: AgentContext,
         negotiated: NegotiatedProtocol,
         progress_token: str | int,
-        session: MCPSession | None,
+        session: "MCPSession | None",
         frame_method: str | None,
         current_etag: str | None,
     ) -> MCPHttpResponse:
@@ -213,7 +211,7 @@ class StreamHandlers(CoreBase):
         decoded_body: Any,
         context: AgentContext,
         negotiated: NegotiatedProtocol,
-        session: MCPSession,
+        session: "MCPSession",
         current_etag: str | None,
     ) -> MCPHttpResponse:
         """Dispatch a stateful POST, upgrading to an SSE stream only when a server-initiated request fires."""

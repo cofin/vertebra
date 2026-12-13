@@ -701,6 +701,18 @@ impl MySQLClientCore {
         Ok(rs)
     }
 
+    async fn execute_dml(
+        &self,
+        sql: String,
+        params: Params,
+    ) -> Result<(u64, Option<u64>), MySQLError> {
+        let result = self.execute_result_set(sql, params).await?;
+        Ok((
+            result.affected_rows,
+            result.last_insert_id.filter(|&id| id > 0),
+        ))
+    }
+
     pub async fn execute_all_sets(
         &self,
         sql: String,
@@ -1685,12 +1697,22 @@ impl_mysql_client_pymethods!(
             sql: &str,
             parameters: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<u64> {
+            self.execute_dml(py, sql, parameters)
+                .map(|(count, _)| count)
+        }
+
+        /// Return the insert ID from this statement, independent of the pool's last insert.
+        #[pyo3(signature = (sql, parameters=None))]
+        pub fn execute_dml(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<(u64, Option<u64>)> {
             let (norm_sql, params) = prepare_sql_and_params(sql, parameters)?;
             let core = Arc::clone(&self.core);
-            let rs = py.detach(|| {
-                block_on_db(async move { core.execute_result_set(norm_sql, params).await })
-            })?;
-            Ok(rs.affected_rows)
+            py.detach(|| block_on_db(async move { core.execute_dml(norm_sql, params).await }))
+                .map_err(Into::into)
         }
 
         pub fn execute_many(
@@ -1903,11 +1925,25 @@ impl_mysql_client_pymethods!(
             let core = Arc::clone(&self.core);
             spawn_mysql_task(
                 py,
-                async move {
-                    let rs = core.execute_result_set(norm_sql, params).await?;
-                    Ok(rs.affected_rows)
-                },
-                |py, n: u64| Ok(n.into_pyobject(py)?.into_any().unbind()),
+                async move { core.execute_dml(norm_sql, params).await },
+                |py, (count, _)| Ok(count.into_pyobject(py)?.into_any().unbind()),
+            )
+        }
+
+        /// Return the insert ID from this statement, independent of the pool's last insert.
+        #[pyo3(signature = (sql, parameters=None))]
+        pub fn execute_dml(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<TaskAwaitable> {
+            let (norm_sql, params) = prepare_sql_and_params(sql, parameters)?;
+            let core = Arc::clone(&self.core);
+            spawn_mysql_task(
+                py,
+                async move { core.execute_dml(norm_sql, params).await },
+                |py, result| Ok(result.into_pyobject(py)?.into_any().unbind()),
             )
         }
 

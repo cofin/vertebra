@@ -1,7 +1,5 @@
 """Unit and loopback tests for native PostgreSQL single-call query APIs."""
 
-from __future__ import annotations
-
 import asyncio
 import socket
 import struct
@@ -499,3 +497,81 @@ async def test_async_single_call_cancellation() -> None:
         server_future.result(timeout=5.0)
 
     assert cancel_payload == [struct.pack("!iiii", 16, 80877102, 101, 202)]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_wire_options_fail_before_connecting(mode: Literal["sync", "async"]) -> None:
+    client = CLIENT_FACTORIES[mode](5432)
+    for fetch in (client.fetch_json_bytes, client.fetch_msgpack_bytes, client.fetch_raw_json_value):
+        for status in (-1, 99, 600):
+            with pytest.raises(ValueError, match="status"):
+                fetch("SELECT 1", status=status)
+    with pytest.raises(ValueError, match="json_decode_mode"):
+        client.fetch_rows("SELECT 1", json_decode_mode="other")
+    with pytest.raises(ValueError, match="json_decode_mode"):
+        client.fetch_structs("SELECT 1", None, dict, json_decode_mode="other")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_wire_responses_and_struct_projection(mode: Literal["sync", "async"]) -> None:
+    """Run raw, decoded, and typed projections over one real protocol connection."""
+    import msgspec
+
+    from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
+
+    class Record(msgspec.Struct, kw_only=True):
+        doc: Any
+        id: int
+
+    document = '{"n" : 2}'
+    select = "SELECT 1 AS id, doc FROM records"
+    scalar = "SELECT doc FROM records"
+    cases: dict[str, tuple[Sequence[tuple[str, int]], Sequence[Sequence[str | None]]]] = {
+        select: ((("id", 23), ("doc", 114)), [("1", document)]),
+        scalar: ((("doc", 114),), [(document,)]),
+        "SELECT NULL": ((("doc", 114),), [(None,)]),
+        "SELECT 'bad'": ((("doc", 25),), [("bad",)]),
+        "SELECT doc FROM empty": ((("doc", 114),), []),
+    }
+
+    def serve(conn: socket.socket) -> None:
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
+        prepared: dict[str, str] = {}
+        while True:
+            frames = read_until_sync_or_query(conn)
+            if any(tag == b"X" for tag, _ in frames):
+                return
+            sql = _resolve_batch_sql(frames, prepared)
+            columns, rows = cases[sql]
+            conn.sendall(_reply_per_frame_extended(frames, (), columns, rows, f"SELECT {len(rows)}"))
+
+    port, thread, errors, _ = run_loopback_pg(serve)
+    client = CLIENT_FACTORIES[mode](port)
+    await settle(mode, client.connect())
+    try:
+        response = await settle(mode, client.fetch_json_bytes(select, status=201))
+        assert isinstance(response, RawJsonResponse)
+        assert response.status == 201
+        assert bytes(response) == b'[{"id":1,"doc":{"n" : 2}}]'
+        packed = await settle(mode, client.fetch_msgpack_bytes(select))
+        assert isinstance(packed, RawMsgPackResponse)
+        assert msgspec.msgpack.decode(packed) == [{"id": 1, "doc": {"n": 2}}]
+        raw = await settle(mode, client.fetch_raw_json_value(scalar))
+        assert bytes(raw) == document.encode()
+        assert bytes(await settle(mode, client.fetch_raw_json_value("SELECT NULL"))) == b"null"
+        assert await settle(mode, client.fetch_raw_json_value("SELECT doc FROM empty")) is None
+        with pytest.raises(ValueError, match="JSON"):
+            await settle(mode, client.fetch_raw_json_value("SELECT 'bad'"))
+        rows, names = await settle(mode, client.fetch_rows(select, json_decode_mode="raw"))
+        assert names == ("id", "doc")
+        assert rows == [(1, msgspec.Raw(document.encode()))]
+        structs = await settle(mode, client.fetch_structs(select, None, Record, json_decode_mode="raw"))
+        assert structs == [Record(doc=msgspec.Raw(document.encode()), id=1)]
+        decoded = await settle(mode, client.fetch_structs(select, None, Record))
+        assert decoded == [Record(doc={"n": 2}, id=1)]
+    finally:
+        await settle(mode, client.close())
+        thread.join(timeout=5.0)
+    assert not errors

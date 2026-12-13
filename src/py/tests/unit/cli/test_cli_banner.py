@@ -1,7 +1,5 @@
 """Tests for the Vertebra CLI banner."""
 
-from __future__ import annotations
-
 import io
 from typing import TYPE_CHECKING, Any
 
@@ -260,7 +258,7 @@ def test_launch_env_logging_vars(fields: dict[str, Any], base: dict[str, str], e
         pytest.param('[tool.vertebra.logging]\nlevel = ""\naccess_log_format = ""\n', {}, id="empty-strings-omitted"),
     ],
 )
-def test_load_logging_pyproject_config(tmp_path: Path, body: str | None, expected: dict[str, Any]) -> None:
+def test_load_logging_pyproject_config(tmp_path: "Path", body: str | None, expected: dict[str, Any]) -> None:
     """Verify ``load_logging_pyproject_config()`` returns only explicitly declared keys."""
     if body is not None:
         (tmp_path / "pyproject.toml").write_text(body, encoding="utf-8")

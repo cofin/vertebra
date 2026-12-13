@@ -54,7 +54,9 @@ app = create_app()
 With both files in the same directory, run `vtb run app:app` and request
 `GET /api/v1/items/42`. The response is `{"id":42,"sku":"VTB-100"}`. A
 trailing slash matches the same route, so `GET /api/v1/items/42/` returns the
-same response without a redirect.
+same response without a redirect. For that request, `request.path` is
+`"/api/v1/items/42"` and `request.raw_path` is `b"/api/v1/items/42/"`.
+Repeated slashes also collapse in `request.path`.
 
 Use `app.register(target)` to add handlers, controllers, and routers during
 assembly. `@app.get` and the other app-bound decorators register immediately.
@@ -87,13 +89,34 @@ subclasses `PermissionDeniedException`, so an exception handler registered for
 `PermissionDeniedException` or for status `403` also formats a rejection that a
 guard raises.
 
-Vertebra compiles each guard's argument bindings once at startup, so dispatch
-does no signature inspection per request. A callable guard receives `request`
-and `route` as its first two unmarked parameters. It can also declare explicit
-parameter markers such as `FromHeader[str]` and dependencies from `app`-scoped
-or `request`-scoped providers. A guard and its handler share one
-`request`-scoped instance. A guard that asks for a provider in any other scope
-fails at startup with `DIScopeError`.
+Vertebra binds guard arguments at startup. Declare `Request` and `Route` by
+type, or accept them as the first two unannotated positional arguments.
+Use explicit markers for other inputs. For example, a guard can require
+a keyword-only header.
+
+```python
+from vertebra import FromHeader, Vertebra, get
+
+
+def accepts_revision(*, x_revision: FromHeader[int]) -> bool:
+    return x_revision >= 3
+
+
+@get("/inventory", guards=[accepts_revision])
+def inventory() -> list[str]:
+    return ["VTB-100"]
+
+
+app = Vertebra(route_handlers=[inventory])
+```
+
+Send `X-Revision: 3` to reach the handler. A value of `2` returns HTTP 403.
+OpenAPI lists the header once, even if the handler or a guard dependency
+also declares it.
+
+Guards can use app-scoped and request-scoped providers. The guard and
+handler share the same request-scoped instance. Asking for a provider in
+another scope raises `DIScopeError` at startup.
 
 Native role and scope guards evaluate the authenticated `Principal` supplied by
 the request or by a dependency. The guarded inventory example registers a

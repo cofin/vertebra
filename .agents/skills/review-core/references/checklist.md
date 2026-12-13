@@ -7,16 +7,16 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 ## RT: Rust runtime and IPC
 
 - **RT-01**: Every new or modified `unsafe` block or `unsafe impl` carries a `// SAFETY:` comment naming the invariant it relies on. Verify: diff hunks containing `unsafe`; baseline count is a ratchet, not a failure.
-- **RT-02**: Every slice built from SHM (`std::slice::from_raw_parts[_mut]`) is preceded by checked bounds validation (`offset.checked_add(len)` <= `data_len`, `slot_len <= max_payload`). Verify: grep `from_raw_parts` in `channel.rs`, `ipc.rs`, `tiered_ring.rs`, `buffer.rs`, and `transport/`.
+- **RT-02**: Every slice built from SHM (`std::slice::from_raw_parts[_mut]`) is preceded by checked bounds validation (`offset.checked_add(len)` <= `data_len`, `slot_len <= max_payload`). Verify: grep `from_raw_parts` in `channel/`, `ipc.rs`, `tiered_ring.rs`, `buffer.rs`, and `transport/`.
 - **RT-03**: Sleeper/waker handshakes keep the order: publish cursor (`Release`) -> unconditional `SeqCst` RMW on the wait word -> `SeqCst` load of `send_waiters`/`recv_waiters` -> `futex_wake`. Verify: `SlotView::release` and `wait_read_ptr`/`wait_write_ptr` call sites.
 - **RT-04**: Each atomic ordering is justified by its pairing; `Relaxed` only for statistics or values never used to publish data. Verify: every changed `Ordering::` has a matching acquire/release partner.
 - **RT-05**: Borrowed ring slots (`SlotView`, `try_send_with` closures) are released on every path, including early return and error; no double release. Verify: `?` and `return` inside slot scopes; `Drop` impl behavior.
-- **RT-06**: `MpmcRing` capacity checks use the slot sequence (`seq as i64 - tail as i64 >= 0`), never SPSC index arithmetic. Verify: `channel.rs` `has_capacity`.
+- **RT-06**: `MpmcRing` capacity checks use the slot sequence (`seq as i64 - tail as i64 >= 0`), never SPSC index arithmetic. Verify: `channel/mpmc.rs` `has_capacity`.
 - **RT-07**: SHM header layout stays `#[repr(C)]`; producer cursor, consumer cursor, and waiter words sit on separate cache lines (`align(64)` / `align(128)`); layout changes update a version/magic constant and carry a `const` size/offset assertion. Verify: `buffer.rs` `ShmHeader`.
 - **RT-08**: Platform code honors OS contracts: macOS `shm_open` names <= 31 bytes; `__ulock_wait` with `ULF_NO_ERRNO` treats `rc >= 0` as success; Linux futex handles `EAGAIN`/`EINTR`/`ETIMEDOUT`; non-Linux notifiers inherit both pipe ends. Verify: `platform/macos.rs`, `platform/linux.rs`, and `transport/ring_pair.rs`.
 - **RT-09**: SHM segment lifecycle: names unique per pid/seq/attempt, unlinked on drop and on supervisor recovery, no leaked fds across `fork`/spawn beyond the inherited set. Verify: `shm.rs`, `cleanup.rs`, and `process.rs`.
 - **RT-10**: No blocking syscall, futex wait, or `std::sync::Mutex` guard held across `.await`; spin waits are bounded and back off (`spin_wait`). Verify: async fns touching `sync.rs` or `notify.rs`.
-- **RT-11**: `BufferPool` / `BatchBufferPool` acquire/release pairs are balanced and free-list claims are race-free. Verify: `buffer.rs` and `transport/mod.rs` tests.
+- **RT-11**: Every acquired ring slot has one owner until publication or release. Check error and cancellation paths in `channel/` and `transport/ring_pair.rs`.
 - **RT-12**: Sharded structures use power-of-two masks only when `is_power_of_two()` holds, with a fallback; no new single global lock on the per-request path. Verify: mask calculations in ring and transport modules.
 
 ## HTTP: HTTP ingress
@@ -44,15 +44,15 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 - **FFI-06**: No `unwrap`/`expect` on caller-controlled data in `#[pyfunction]`/`#[pymethods]`; errors map to typed `PyErr`. Verify: grep `unwrap()` in `vertebra-py/src`.
 - **FFI-07**: Long-lived `Py<T>` held in Rust structs have a defined drop path; `clone_ref` is deliberate; no reference leak in loops. Verify: `sys.getrefcount` assertions in tests.
 - **FFI-08**: Hot attribute/key names use `intern!`; no per-call `PyString::new` inside per-request loops. Verify: `asgi/scope.rs`, `rsgi/scope.rs`, and `request.rs`.
-- **FFI-09**: `{_vertebra,_bundler,_storage,_mysql,_bigquery,_mssql,_spanner,_duckdb,_oracle,_postgres,_sqlite,_redis,_valkey}.pyi` match every added or changed `#[pyfunction]`/`#[pymethods]` signature and return type across every PyO3 extension. Verify: diff Rust signatures vs stubs; `uv run --no-sync python -m mypy.stubtest vertebra._vertebra vertebra._bundler vertebra._storage vertebra._mysql vertebra._bigquery vertebra._mssql vertebra._spanner vertebra._duckdb vertebra._oracle vertebra._postgres vertebra._sqlite vertebra._redis vertebra._valkey` and `uv run --no-sync mypy src/py/vertebra`.
+- **FFI-09**: Check PyO3 signatures and return types against the `.pyi` files for `_vertebra`, `_bundler`, `_storage`, `_mysql`, `_bigquery`, `_databricks`, `_db2`, `_mongodb`, `_mssql`, `_spanner`, `_duckdb`, `_oracle`, `_postgres`, `_sqlite`, `_redis`, `_valkey` and `_sybase`. Run `make stubtest` for all 17 modules.
 - **FFI-10**: Embedding registers `_vertebra` via `append_to_inittab!(pymodule_init)` (`use _vertebra::pymodule_init`) before Tokio/Python worker initialization. Verify: `src/rs/vertebra-http/src/main.rs`.
 
 ## PY: Python framework and server
 
 - **PY-01**: Module layout: docstring -> grouped top-level imports -> `if TYPE_CHECKING:` -> `__all__` -> public classes/functions -> module-scoped `_...` helpers only when shared by several definitions. Verify: ruff and file layout inspection.
 - **PY-02**: Zero inline `#` comments in `.py`; intent lives in Google-style docstrings. Verify: `tokenize` COMMENT tokens in changed files (shebang/encoding excluded).
-- **PY-03**: PEP 695/604/585 typing, no `typing_extensions`; `uv run mypy src/py/vertebra` (strict) passes. Verify: `uv run mypy src/py/vertebra`.
-- **PY-04**: Config, metadata, spec, and frame value objects are `msgspec.Struct(..., frozen=True, gc=False)` (or subclass `BaseStruct`/`CamelizedBaseStruct`/`FrozenBaseStruct`/`FrozenCamelizedStruct`), not `@dataclass`; `cache_hash=True` on hashable lookup/key structs; `array_like=True` strictly on internal binary/ring-buffer frames (`ChannelMessage`, `StateDeltaFrame`, `TaskEnvelope`, `DeadLetterEntry`), never on HTTP/SSE/JSON payloads. Verify: struct declarations.
+- **PY-03**: Use PEP 695 generics, PEP 604 unions and PEP 585 containers. Keep `typing_extensions` imports under `TYPE_CHECKING`. Quote `"TypeForm[T]"` for PEP 747 on supported interpreters. Run `uv run --no-sync mypy`.
+- **PY-04**: Use frozen msgspec structs for immutable values. `BaseStruct` and `FrozenBaseStruct` default to `gc=True`. Reserve `gc=False` for audited, immutable records with acyclic primitive fields. Use `array_like=True` only for internal binary frames and `cache_hash=True` only on hashable keys.
 - **PY-05**: JSON encode/decode goes through `vertebra.utils.serializers` (`encode_json`, `encode_json_bytes`, `encode_json_into`, `format_json`, `decode_json`); no direct `msgspec.json.*`, `json.dumps/loads` elsewhere. Verify: `rg 'msgspec\.json\.|json\.(dumps|loads)' src/py/vertebra`.
 - **PY-06**: Package `__init__.py` files use PEP 562 lazy `__getattr__`; no eager submodule imports; `__all__` and `TYPE_CHECKING` imports list every lazy export. Verify: `uv run python -X importtime -c "import vertebra"`.
 - **PY-07**: Canonical domain names; no brand-prefixed or implementation-leaking names, aliases, re-export shims, or compatibility wrappers. Verify: module naming inspection.
@@ -85,7 +85,7 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 - **PERF-06**: Benchmark-only packages stay in `[dependency-groups].bench` (or `[dependency-groups].postgres-bench` for PostgreSQL reference comparators); every `make bench*` passes `--group bench` (and `make postgres-bench*` passes `--group postgres-bench`). Verify: `pyproject.toml` dependency groups.
 - **PERF-07**: Free-threaded mode: changes to dispatch, locks, or shared state are checked with `make bench-ft` or reasoned explicitly for 3.14t contention. Verify: `make bench-ft` execution.
 - **PERF-08**: Benchmarks are valid: warmup, fixed iterations or duration, results recorded with machine/commit metadata under `tools/benchmarks/results/`, no cross-machine comparisons. Verify: benchmark results schema.
-- **PERF-09**: Release profile (`lto = true`, `codegen-units = 1`, `opt-level = 3`) and PGO tooling are not regressed. Verify: `src/rs/Cargo.toml`.
+- **PERF-09**: Check `[profile.release]` in `src/rs/Cargo.toml` for `lto = true`, `codegen-units = 1`, `opt-level = 3` and `panic = "unwind"`. Verify PGO tooling when changing release builds.
 
 ## TEST: Tests
 

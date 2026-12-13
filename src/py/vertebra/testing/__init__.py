@@ -6,15 +6,9 @@ exception handlers, ``before_send`` hooks, cookies, streaming/SSE responses, and
 lifespan hooks without opening network sockets.
 """
 
-from __future__ import annotations
-
-from vertebra.testing._client import (
-    AsyncTestClient,
-    SyncTestClient,
-    create_async_test_client,
-    create_test_client,
-)
+from vertebra.testing._async import AsyncTestClient, create_async_test_client
 from vertebra.testing._response import TestResponse
+from vertebra.testing._sync import SyncTestClient, create_test_client
 from vertebra.testing._websocket import (
     AsyncWebSocketTestSession,
     SyncWebSocketTestSession,

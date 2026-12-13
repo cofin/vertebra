@@ -1,7 +1,5 @@
 """Unit tests for hierarchical exception_handlers and hook metadata across routing and Vertebra."""
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -9,9 +7,9 @@ import pytest
 
 from vertebra import AppConfig, InitPlugin, Vertebra
 from vertebra._vertebra import Response
-from vertebra.framework._app import _make_handler_id
 from vertebra.framework._exceptions import ExceptionHandler
 from vertebra.framework._router import Controller, Route, Router, delete, get, patch, post, put
+from vertebra.framework.app import _make_handler_id
 
 
 def _make_handler(label: str) -> ExceptionHandler:

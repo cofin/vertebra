@@ -1,7 +1,5 @@
 """Shared no-I/O base class for synchronous and asynchronous Cloud Spanner v1 drivers."""
 
-from __future__ import annotations
-
 from typing import Any, ClassVar, Literal, Protocol
 
 import msgspec

@@ -1,14 +1,16 @@
 """Tests for vertebra.server._handler_spec compilation, argument resolution, DI, and guards."""
 
-from collections.abc import AsyncIterator, Callable, Iterator
+import gc
+import weakref
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from dataclasses import dataclass
 from typing import Annotated, Any, cast
 
 import msgspec
 import pytest
 
 from tests.unit.server._server_doubles import _dispatch_collect, _make_request
-from vertebra._vertebra import Request
-from vertebra.framework._app import Vertebra
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._router import (
     Controller,
@@ -19,9 +21,13 @@ from vertebra.framework._router import (
     handler_id,
     post,
 )
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import (
     Dependency,
+    DependencyKey,
+    DIContext,
     DIRegistrationError,
+    DIRegistry,
     MissingProviderError,
     Provider,
     TypeDependency,
@@ -40,9 +46,41 @@ from vertebra.framework.params import (
     RequestBody,
     SkipValidation,
 )
+from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.framework.security import Principal, SecurityContext, requires_role
-from vertebra.server._dispatch import partition_batch
-from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
+from vertebra.server._args import _ParamPlan
+from vertebra.server._asgi._queues import AsgiResponse
+from vertebra.server._asgi._websocket import WebSocketHandshakeResult
+from vertebra.server._dispatch import BatchDispatchPlan, partition_batch
+from vertebra.server._exception_policy import ExceptionDispatchContext, _PreparedExceptionDispatch
+from vertebra.server._fastpath_core import (
+    CompiledHandlerPlan,
+    CompiledRoute,
+    CompiledRouteBase,
+    QueryParamSpec,
+    serialize_fastpath_special_result,
+)
+from vertebra.server._guards import _GuardArg, _GuardPlan
+from vertebra.server._handler_spec import (
+    HandlerSpec,
+    _CompiledHandlerPlan,
+    _ResolvedHandlerContext,
+    compile_handler_spec,
+    compile_handler_table,
+)
+from vertebra.server._offload import (
+    AllowedHostsOffloadSpec,
+    CompressionOffloadSpec,
+    CorsOffloadSpec,
+    OffloadPlan,
+    OpenApiOffloadSpec,
+    ProxyHeadersOffloadSpec,
+    RequestLoggingOffloadSpec,
+)
+from vertebra.server._realtime import RealtimeRequest, _Entry
+from vertebra.server._routing import ExtractedRoute
+from vertebra.server._websocket_routes import WebSocketRouteMatch
+from vertebra.server.responses import ResponseContentType, _AsyncErrorStub
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
 
 
@@ -888,3 +926,268 @@ def test_compile_path_extractor_untyped_reuses_path_params_and_falls_back(
     bad_req = _make_request(path="/wrong/prefix")
     with pytest.raises(NotFoundException):
         extractor(bad_req)
+
+
+class _CycleCarrier:
+    """Weakref-capable callable used to form reference cycles through compiled server structs."""
+
+    def __init__(self) -> None:
+        self.target: Any = None
+
+    def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
+        return self.target
+
+
+class _FastpathTupleStruct(msgspec.Struct, frozen=True):
+    """Struct exposing ``to_fastpath_tuple`` for fastpath special-result dispatch tests."""
+
+    payload: bytes
+
+    def to_fastpath_tuple(self) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+        return (201, [(b"content-type", b"text/plain")], self.payload)
+
+
+class _PlainStruct(msgspec.Struct, frozen=True):
+    """Plain struct without ``to_fastpath_tuple``."""
+
+    value: str
+
+
+@pytest.mark.parametrize(
+    ("struct_cls", "expected_gc"),
+    [
+        pytest.param(_ParamPlan, True, id="param_plan"),
+        pytest.param(AsgiResponse, True, id="asgi_response"),
+        pytest.param(WebSocketHandshakeResult, True, id="websocket_handshake_result"),
+        pytest.param(BatchDispatchPlan, True, id="batch_dispatch_plan"),
+        pytest.param(ExceptionDispatchContext, True, id="exception_dispatch_context"),
+        pytest.param(_PreparedExceptionDispatch, True, id="prepared_exception_dispatch"),
+        pytest.param(CompiledRouteBase, True, id="compiled_route_base"),
+        pytest.param(CompiledRoute, True, id="compiled_route"),
+        pytest.param(QueryParamSpec, True, id="query_param_spec"),
+        pytest.param(CompiledHandlerPlan, True, id="compiled_handler_plan"),
+        pytest.param(_GuardArg, True, id="guard_arg"),
+        pytest.param(_GuardPlan, True, id="guard_plan"),
+        pytest.param(HandlerSpec, True, id="handler_spec"),
+        pytest.param(_ResolvedHandlerContext, True, id="resolved_handler_context"),
+        pytest.param(_CompiledHandlerPlan, True, id="compiled_handler_plan_internal"),
+        pytest.param(OffloadPlan, True, id="offload_plan"),
+        pytest.param(RealtimeRequest, True, id="realtime_request"),
+        pytest.param(_Entry, True, id="realtime_entry"),
+        pytest.param(ResponseContentType, True, id="response_content_type"),
+        pytest.param(ExtractedRoute, True, id="extracted_route"),
+        pytest.param(WebSocketRouteMatch, True, id="websocket_route_match"),
+        pytest.param(CompressionOffloadSpec, False, id="compression_offload_spec_acyclic"),
+        pytest.param(CorsOffloadSpec, False, id="cors_offload_spec_acyclic"),
+        pytest.param(OpenApiOffloadSpec, False, id="openapi_offload_spec_acyclic"),
+        pytest.param(ProxyHeadersOffloadSpec, False, id="proxy_headers_offload_spec_acyclic"),
+        pytest.param(AllowedHostsOffloadSpec, False, id="allowed_hosts_offload_spec_acyclic"),
+        pytest.param(RequestLoggingOffloadSpec, False, id="request_logging_offload_spec_acyclic"),
+        pytest.param(_AsyncErrorStub, False, id="async_error_stub_acyclic"),
+    ],
+)
+def test_server_struct_gc_configuration(struct_cls: type[msgspec.Struct], expected_gc: bool) -> None:
+    """Cyclic-capable server structs enable cyclic GC while verified acyclic structs keep gc=False."""
+    assert struct_cls.__struct_config__.gc is expected_gc
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        pytest.param(
+            lambda carrier: CompiledHandlerPlan(
+                fn=carrier,
+                is_async=False,
+                status_code=200,
+                media_type="application/json",
+                path_param_names=(),
+                query_params=(),
+                body_param=None,
+                body_type=Any,
+                json_headers=(),
+                text_headers=(),
+                raw_bytes_headers=(),
+            ),
+            id="compiled_handler_plan_cycle",
+        ),
+        pytest.param(
+            lambda carrier: HandlerSpec(
+                has_params=False,
+                is_async=False,
+                param_names=(),
+                invoker=carrier,
+            ),
+            id="handler_spec_cycle",
+        ),
+    ],
+)
+def test_server_struct_reference_cycle_is_collected(factory: Callable[[_CycleCarrier], Any]) -> None:
+    """Reference cycles passing through CompiledHandlerPlan or HandlerSpec are collected by gc.collect()."""
+    carrier = _CycleCarrier()
+    holder = factory(carrier)
+    carrier.target = holder
+    ref = weakref.ref(carrier)
+    del holder
+    del carrier
+    gc.collect()
+    assert ref() is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(
+            _FastpathTupleStruct(payload=b"ok"),
+            (201, [(b"content-type", b"text/plain")], b"ok"),
+            id="struct_with_fastpath_tuple",
+        ),
+        pytest.param(_PlainStruct(value="plain"), None, id="plain_struct"),
+        pytest.param({"value": "plain"}, None, id="dict_non_struct"),
+        pytest.param(None, None, id="none"),
+    ],
+)
+def test_serialize_fastpath_special_result_uses_is_struct(
+    value: Any,
+    expected: tuple[int, list[tuple[bytes, bytes]], bytes] | None,
+) -> None:
+    """serialize_fastpath_special_result identifies fastpath structs via msgspec.inspect.is_struct."""
+    assert serialize_fastpath_special_result(value) == expected
+
+
+class _SessionProbe:
+    """Expose request teardown results without opening a database connection."""
+
+    def __init__(self, *, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self.observed: list[tuple[int | None, BaseException | None]] = []
+
+    def route_requires_session_teardown(
+        self, registry: DIRegistry | None, direct_keys: Sequence[DependencyKey], *, has_di_context: bool = False
+    ) -> bool:
+        return self.enabled and (has_di_context or "session" in direct_keys)
+
+    def session(self, ctx: DIContext) -> str:
+        ctx.add_teardown(self.record)
+        return ctx.scope
+
+    def record(self, ctx: DIContext, exc: BaseException | None) -> None:
+        self.observed.append((ctx.response_status, exc))
+
+
+class _StatusPayload(msgspec.Struct, frozen=True, gc=False):
+    status: int
+
+
+@dataclass(frozen=True)
+class _StatusCodePayload:
+    status_code: int
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ({"ok": True}, 201),
+        (_StatusPayload(status=500), 201),
+        (_StatusCodePayload(status_code=404), 201),
+        (Response(status=400, body=b"bad"), 400),
+        (BackgroundResponse(content=Response(status=400), background=()), 400),
+        ((409, [], b"conflict"), 409),
+        (RawJsonResponse(b"{}"), 201),
+        (RawMsgPackResponse(b"\x80", status=202), 202),
+    ],
+)
+def test_flagged_route_records_response_status_before_request_scope_exit(
+    is_async: bool, result: Any, expected: int
+) -> None:
+    """Teardown sees the status sent to the client, including route defaults."""
+    probe = _SessionProbe()
+
+    def sync_handler(session: Annotated[str, Dependency("session")]) -> Any:
+        return result
+
+    async def async_handler(session: Annotated[str, Dependency("session")]) -> Any:
+        return result
+
+    handler = get("/", status_code=201)(async_handler if is_async else sync_handler)
+    app = Vertebra(
+        route_handlers=[handler],
+        state={"sqlspec_plugin": probe},
+        dependencies={"session": Provider(probe.session, scope="request")},
+    )
+    compiled = compile_handler_table(app._handlers)
+    hid = handler_id("GET", "/")
+    assert compiled[hid].arg_resolver is None
+    (response,) = _dispatch_collect(partition_batch([_make_request(handler_id=hid)], compiled, []))
+    assert response.status == expected
+    assert probe.observed == [(expected, None)]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("guarded", [False, True])
+@pytest.mark.parametrize("scope", ["request", "handler"])
+def test_scoped_route_records_response_status_for_dynamic_session(is_async: bool, guarded: bool, scope: str) -> None:
+    """A provider solving a session dynamically needs status even across nested scopes."""
+    probe = _SessionProbe()
+
+    def service(ctx: DIContext) -> str:
+        session = ctx.solve_sync("session")
+        assert isinstance(session, str)
+        return session
+
+    def guard() -> bool:
+        return True
+
+    def sync_handler(value: Annotated[str, Dependency("service")], count: FromQuery[int] = 1) -> str:
+        return value * count
+
+    async def async_handler(value: Annotated[str, Dependency("service")], count: FromQuery[int] = 1) -> str:
+        return value * count
+
+    handler = get("/", guards=(guard,) if guarded else (), status_code=202)(async_handler if is_async else sync_handler)
+    app = Vertebra(
+        route_handlers=[handler],
+        state={"sqlspec_plugin": probe},
+        dependencies={"service": Provider(service, scope=scope), "session": Provider(probe.session, scope="request")},
+    )
+    compiled = compile_handler_table(app._handlers)
+    req = _make_request(handler_id=handler_id("GET", "/"), query="count=2")
+    (response,) = _dispatch_collect(partition_batch([req], compiled, []))
+    assert (response.status, response.body) == (202, b"requestrequest")
+    assert probe.observed == [(202, None)]
+
+
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("mode", ["ok", "disabled", "denied", "error"])
+def test_context_aware_guard_owns_a_live_request_scope(direct: bool, mode: str) -> None:
+    """A guard may be the only consumer of a session, before a rejection or handler error."""
+    probe = _SessionProbe(enabled=mode != "disabled")
+    called = False
+
+    def context_guard(ctx: DIContext) -> bool:
+        return ctx.solve_sync("session") == "request" and mode != "denied"
+
+    def dependent_guard(session: Annotated[str, Dependency("session")]) -> bool:
+        return session == "request" and mode != "denied"
+
+    @get("/", guards=(context_guard if direct else dependent_guard,), status_code=202)
+    def handler() -> str:
+        nonlocal called
+        called = True
+        if mode == "error":
+            raise NotFoundException()
+        return "ok"
+
+    app = Vertebra(
+        route_handlers=[handler],
+        state={"sqlspec_plugin": probe},
+        dependencies={"session": Provider(probe.session, scope="request")},
+    )
+    compiled = compile_handler_table(app._handlers)
+    req = _make_request(handler_id=handler_id("GET", "/"))
+    (response,) = _dispatch_collect(partition_batch([req], compiled, []))
+    assert called is (mode != "denied")
+    assert response.status == {"denied": 403, "error": 404}.get(mode, 202)
+    ((observed, error),) = probe.observed
+    assert observed == (202 if mode == "ok" else None)
+    assert (error is not None) is (mode in {"denied", "error"})

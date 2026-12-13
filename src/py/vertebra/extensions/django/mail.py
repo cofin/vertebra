@@ -1,7 +1,5 @@
 """Django EMAIL_BACKEND implementation with synchronous and asynchronous delivery."""
 
-from __future__ import annotations
-
 import asyncio
 import concurrent.futures
 from collections.abc import Iterable, Mapping
@@ -291,7 +289,7 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(msg)
 
 
-def _run_sync[T](coro: Coroutine[Any, Any, T]) -> T:
+def _run_sync[T](coro: "Coroutine[Any, Any, T]") -> T:
     """Execute an async email coroutine synchronously even inside an active event loop."""
     try:
         asyncio.get_running_loop()

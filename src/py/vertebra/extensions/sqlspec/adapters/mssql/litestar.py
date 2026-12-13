@@ -1,7 +1,5 @@
 """SQL Server (MSSQL) Litestar session store backed by `VARBINARY(MAX)` and `MERGE ... WITH (HOLDLOCK)`."""
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any, ClassVar, Final
 

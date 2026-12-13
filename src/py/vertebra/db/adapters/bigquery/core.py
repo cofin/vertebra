@@ -1,7 +1,5 @@
 """Core protocol encoding, identifier parsing, and Arrow/ObjectStore helpers for BigQuery."""
 
-from __future__ import annotations
-
 import base64
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time
@@ -47,7 +45,7 @@ class BigQueryCore:
     }
 
     @classmethod
-    def create_sync_rust_client(cls, config: BigQueryConfig) -> _RustSyncBigQueryClient:
+    def create_sync_rust_client(cls, config: BigQueryConfig) -> "_RustSyncBigQueryClient":
         """Instantiate the native Rust `SyncBigQueryClient` from `config`."""
         bq_mod = ensure_module("vertebra._bigquery", package="vertebra-core[bigquery]", extra="bigquery")
         project_id = config.effective_project_id()
@@ -73,7 +71,7 @@ class BigQueryCore:
         return client
 
     @classmethod
-    def create_async_rust_client(cls, config: BigQueryConfig) -> _RustAsyncBigQueryClient:
+    def create_async_rust_client(cls, config: BigQueryConfig) -> "_RustAsyncBigQueryClient":
         """Instantiate the native Rust `AsyncBigQueryClient` from `config`."""
         bq_mod = ensure_module("vertebra._bigquery", package="vertebra-core[bigquery]", extra="bigquery")
         project_id = config.effective_project_id()

@@ -1,7 +1,5 @@
 """Protocol-neutral Agent Client Protocol (ACP) server service wired to AgentRuntime."""
 
-from __future__ import annotations
-
 import contextlib
 import ipaddress
 import logging
@@ -63,7 +61,7 @@ from vertebra.agent.runtime import AgentRuntime, AgentStreamFrame, TurnRequest, 
 from vertebra.agent.sessions import AgentSessionStore, MemorySessionStore
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.utils.http_client import AsyncHttpClient
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import to_json_builtins
 
 __all__ = (
     "ACPAuthHandler",
@@ -257,7 +255,7 @@ class ACPService:
     async def _dispatch_request(
         self,
         connection: ACPConnection,
-        conn_state: _ConnectionState,
+        conn_state: "_ConnectionState",
         method: str,
         params: dict[str, Any],
     ) -> Any:
@@ -299,7 +297,7 @@ class ACPService:
     async def _dispatch_notification(
         self,
         connection: ACPConnection,
-        conn_state: _ConnectionState,
+        conn_state: "_ConnectionState",
         method: str,
         params: dict[str, Any],
     ) -> None:
@@ -308,7 +306,7 @@ class ACPService:
             if isinstance(session_id, str) and session_id:
                 await self._cancel_session_turn(connection, conn_state, session_id)
 
-    def _handle_initialize(self, conn_state: _ConnectionState, params: Mapping[str, Any]) -> dict[str, Any]:
+    def _handle_initialize(self, conn_state: "_ConnectionState", params: Mapping[str, Any]) -> dict[str, Any]:
         raw_version = params.get("protocolVersion")
         if not isinstance(raw_version, int) or isinstance(raw_version, bool) or raw_version < 1:
             raise ACPProtocolError(
@@ -344,7 +342,7 @@ class ACPService:
             "authMethods": [_to_wire_dict(method) for method in self.config.auth_methods],
         }
 
-    async def _handle_authenticate(self, conn_state: _ConnectionState, params: Mapping[str, Any]) -> dict[str, Any]:
+    async def _handle_authenticate(self, conn_state: "_ConnectionState", params: Mapping[str, Any]) -> dict[str, Any]:
         method_id = str(params.get("methodId") or "")
         if self.auth_handler is not None:
             identity = await self.auth_handler.authenticate(method_id, params, conn_state.context)
@@ -364,27 +362,27 @@ class ACPService:
             return {"authenticated": True}
         raise ACPProtocolError(ACP_AUTH_REQUIRED, "Authentication required")
 
-    def _handle_auth_status(self, conn_state: _ConnectionState) -> dict[str, Any]:
+    def _handle_auth_status(self, conn_state: "_ConnectionState") -> dict[str, Any]:
         authenticated = conn_state.authenticated or conn_state.context.identity.is_authenticated
         return {
             "authenticated": authenticated,
             "userId": conn_state.context.identity.user_id,
         }
 
-    def _require_authenticated(self, conn_state: _ConnectionState) -> None:
+    def _require_authenticated(self, conn_state: "_ConnectionState") -> None:
         if not self.config.require_authentication:
             return
         if conn_state.authenticated or conn_state.context.identity.is_authenticated:
             return
         raise ACPProtocolError(ACP_AUTH_REQUIRED, "Authentication required")
 
-    def _owner_key(self, conn_state: _ConnectionState) -> str:
+    def _owner_key(self, conn_state: "_ConnectionState") -> str:
         return conn_state.context.identity.owner_key() or f"anon:{conn_state.connection_id}"
 
     async def _handle_session_new(
         self,
         connection: ACPConnection,
-        conn_state: _ConnectionState,
+        conn_state: "_ConnectionState",
         params: Mapping[str, Any],
     ) -> dict[str, Any]:
         cwd = _require_cwd(params)
@@ -434,7 +432,7 @@ class ACPService:
     async def _handle_session_load(
         self,
         connection: ACPConnection,
-        conn_state: _ConnectionState,
+        conn_state: "_ConnectionState",
         params: Mapping[str, Any],
     ) -> dict[str, Any]:
         return await self._attach_existing_session(connection, conn_state, params, replay_history=True)
@@ -442,7 +440,7 @@ class ACPService:
     async def _handle_session_resume(
         self,
         connection: ACPConnection,
-        conn_state: _ConnectionState,
+        conn_state: "_ConnectionState",
         params: Mapping[str, Any],
     ) -> dict[str, Any]:
         return await self._attach_existing_session(connection, conn_state, params, replay_history=False)
@@ -450,7 +448,7 @@ class ACPService:
     async def _attach_existing_session(
         self,
         connection: ACPConnection,
-        conn_state: _ConnectionState,
+        conn_state: "_ConnectionState",
         params: Mapping[str, Any],
         *,
         replay_history: bool,
@@ -516,7 +514,7 @@ class ACPService:
         mode_id = metadata.mode_id or self._default_mode_id()
         return self._session_response_payload(session_id, mode_id, metadata.config_values)
 
-    async def _handle_session_list(self, conn_state: _ConnectionState, params: Mapping[str, Any]) -> dict[str, Any]:
+    async def _handle_session_list(self, conn_state: "_ConnectionState", params: Mapping[str, Any]) -> dict[str, Any]:
         owner = self._owner_key(conn_state)
         cwd = params.get("cwd")
         cursor = params.get("cursor")
@@ -540,7 +538,7 @@ class ACPService:
     async def _handle_session_fork(
         self,
         connection: ACPConnection,
-        conn_state: _ConnectionState,
+        conn_state: "_ConnectionState",
         params: Mapping[str, Any],
     ) -> dict[str, Any]:
         source_id = _require_session_id(params)
@@ -584,7 +582,7 @@ class ACPService:
             forked_meta.config_values,
         )
 
-    async def _handle_session_close(self, conn_state: _ConnectionState, params: Mapping[str, Any]) -> dict[str, Any]:
+    async def _handle_session_close(self, conn_state: "_ConnectionState", params: Mapping[str, Any]) -> dict[str, Any]:
         session_id = _require_session_id(params)
         owner = self._owner_key(conn_state)
         session_state: _SessionState | None = None
@@ -613,7 +611,7 @@ class ACPService:
     async def _handle_session_set_mode(
         self,
         connection: ACPConnection,
-        conn_state: _ConnectionState,
+        conn_state: "_ConnectionState",
         params: Mapping[str, Any],
     ) -> dict[str, Any]:
         session_id = _require_session_id(params)
@@ -644,7 +642,7 @@ class ACPService:
     async def _handle_session_set_config_option(
         self,
         connection: ACPConnection,
-        conn_state: _ConnectionState,
+        conn_state: "_ConnectionState",
         params: Mapping[str, Any],
     ) -> dict[str, Any]:
         session_id = _require_session_id(params)
@@ -685,7 +683,7 @@ class ACPService:
     async def _handle_session_prompt(
         self,
         connection: ACPConnection,
-        conn_state: _ConnectionState,
+        conn_state: "_ConnectionState",
         params: Mapping[str, Any],
     ) -> dict[str, Any]:
         session_id = _require_session_id(params)
@@ -812,7 +810,7 @@ class ACPService:
     async def _cancel_session_turn(
         self,
         connection: ACPConnection,
-        conn_state: _ConnectionState,
+        conn_state: "_ConnectionState",
         session_id: str,
     ) -> None:
         owner = self._owner_key(conn_state)
@@ -827,7 +825,7 @@ class ACPService:
     async def _request_client_permission(
         self,
         connection: ACPConnection,
-        session_state: _SessionState,
+        session_state: "_SessionState",
         ticket: ConfirmationTicket,
         target_tool: Tool,
         call: ToolCall,
@@ -958,8 +956,8 @@ class ACPService:
     def _build_session_extra_tools(
         self,
         connection: ACPConnection,
-        conn_state: _ConnectionState,
-        session_state: _SessionState,
+        conn_state: "_ConnectionState",
+        session_state: "_SessionState",
     ) -> tuple[Tool, ...]:
         tools: list[Tool] = []
         for discovered in session_state.mcp_attachments:
@@ -1301,7 +1299,7 @@ class _OwnedDiscoveredMCP(DiscoveredMCPTools):
 
 
 def _to_wire_dict(value: Any) -> dict[str, Any]:
-    return cast("dict[str, Any]", decode_json(encode_json_bytes(value)))
+    return cast("dict[str, Any]", to_json_builtins(value))
 
 
 async def _send_session_update(connection: ACPConnection, session_id: str, update: ACPSessionUpdate) -> None:

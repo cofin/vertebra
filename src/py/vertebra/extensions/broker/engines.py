@@ -1,7 +1,5 @@
 """Discovery and registration of installed native database engine capsules."""
 
-from __future__ import annotations
-
 from typing import Final
 
 from vertebra._vertebra import BrokerEngineRegistry

@@ -1,7 +1,5 @@
 """SAP ASE / Sybase (TDS 5.0) configuration."""
 
-from __future__ import annotations
-
 import hashlib
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Self
 from urllib.parse import parse_qsl, quote, unquote, urlparse, urlunparse
@@ -20,7 +18,7 @@ __all__ = (
 )
 
 
-class SybaseConfig(BaseDatabaseConfig, frozen=True, gc=False):
+class SybaseConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for the native SAP ASE / Sybase (TDS 5.0) driver."""
 
     dialect: ClassVar[str] = "sybase"
@@ -68,7 +66,7 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True, gc=False):
     """Per-statement execution timeout in milliseconds."""
     statement_cache_capacity: int = 128
     """Maximum number of prepared statements cached per session."""
-    broker: DriverBroker | None = None
+    broker: "DriverBroker | None" = None
     """Optional shared-memory ``LeaseBroker``, transport, or typed broker lease source."""
 
     def __post_init__(self) -> None:
@@ -350,9 +348,9 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True, gc=False):
     @classmethod
     def _resolve_driver_config(
         cls,
-        config: SybaseConfig | str | None,
+        config: "SybaseConfig | str | None",
         overrides: dict[str, Any],
-    ) -> SybaseConfig:
+    ) -> "SybaseConfig":
         """Resolve ``config`` and keyword ``overrides`` into a validated ``SybaseConfig``."""
         if isinstance(config, str):
             return cls.from_url(config, **overrides)

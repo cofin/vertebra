@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec MySQL adapter."""
 
-from __future__ import annotations
-
 import importlib.util
 import sqlite3
 import sys
@@ -131,6 +129,7 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
     raw.execute("INSERT INTO items (id, name, payload, flag, ts) VALUES (7, 'alpha', '{\"k\": 1}', 1, '2026-01-01')")
     raw.commit()
     cfg = MySQLConfig(dsn="mysql://localhost:3306/app")
+    direct_writes: list[tuple[Any, ...]] = []
     counts = {"execute": 0, "fetchall": 0}
 
     def _adapt_param(val: Any) -> Any:
@@ -178,6 +177,10 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
         in_transaction: bool = False
         is_closed: bool = False
 
+        def execute_dml(self, sql: str, params: tuple[Any, ...]) -> tuple[int, int | None]:
+            direct_writes.append(params)
+            return raw.execute(sql, params).rowcount, None
+
         def cursor(self, *, lazy_begin: bool = False) -> _SyncCountingMySQLCursor:
             _ = lazy_begin
             return _SyncCountingMySQLCursor()
@@ -219,6 +222,10 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
         in_transaction: bool = False
         is_closed: bool = False
 
+        async def execute_dml(self, sql: str, params: tuple[Any, ...]) -> tuple[int, int | None]:
+            direct_writes.append(params)
+            return raw.execute(sql, params).rowcount, None
+
         def cursor(self, *, lazy_begin: bool = False) -> _AsyncCountingMySQLCursor:
             _ = lazy_begin
             return _AsyncCountingMySQLCursor()
@@ -245,6 +252,17 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
 
             upd = await adapter_async.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
             assert upd.rows_affected == 1
+            assert adapter_async._cache_hit_callables() == (
+                native_async.execute_with_description,
+                native_async.execute_dml,
+            )
+            assert not direct_writes
+            counts["execute"] = 0
+            cached = await adapter_async.execute("UPDATE items SET name = ? WHERE id = ?", ("gamma", 7))
+            assert cached.rows_affected == 1
+            assert direct_writes == [("gamma", 7)]
+            assert counts["execute"] == 0
+            assert raw.execute("SELECT name FROM items WHERE id = 7").fetchone() == ("gamma",)
 
             empty_many = await adapter_async.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", [])
             assert empty_many.rows_affected == 0
@@ -293,6 +311,14 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
 
         upd = adapter_sync.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
         assert upd.rows_affected == 1
+        assert adapter_sync._cache_hit_callables() == (native_sync.execute_with_description, native_sync.execute_dml)
+        assert not direct_writes
+        counts["execute"] = 0
+        cached = adapter_sync.execute("UPDATE items SET name = ? WHERE id = ?", ("gamma", 7))
+        assert cached.rows_affected == 1
+        assert direct_writes == [("gamma", 7)]
+        assert counts["execute"] == 0
+        assert raw.execute("SELECT name FROM items WHERE id = 7").fetchone() == ("gamma",)
 
         empty_many = adapter_sync.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", [])
         assert empty_many.rows_affected == 0
@@ -495,7 +521,7 @@ async def test_mysql_session_exit_closes_streams_when_rollback_raises_and_chains
     )
     sync_stream = TrackingStream()
     with pytest.raises(ValueError, match="body boom") as sync_exc_info, sync_cfg.provide_session() as s_drv:
-        s_drv._open_streams.append(sync_stream)
+        s_drv._register_open_stream(sync_stream)
         s_drv.begin()
         raise ValueError("body boom")
     assert sync_stream.closed is True
@@ -513,7 +539,7 @@ async def test_mysql_session_exit_closes_streams_when_rollback_raises_and_chains
     async_stream = TrackingStream()
     with pytest.raises(ValueError, match="async body boom") as async_exc_info:
         async with async_cfg.provide_session() as a_drv:
-            a_drv._open_streams.append(async_stream)
+            a_drv._register_open_stream(async_stream)
             await a_drv.begin()
             raise ValueError("async body boom")
     assert async_stream.closed is True

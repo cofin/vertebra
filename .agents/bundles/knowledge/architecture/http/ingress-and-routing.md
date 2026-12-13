@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 30416beb
   - by: agent:flow-learn
     at: "2026-12-12T01:56:52Z"
     commit: 565e5a797
@@ -35,6 +38,33 @@ verified:
     at: "2026-11-04T04:33:00Z"
     commit: f741701
 sources:
+  - id: router-core
+    resource: repo:src/rs/vertebra-core/src/router.rs::Router
+    title: Request path and mount matching
+  - id: router-ffi
+    resource: repo:src/rs/vertebra-py/src/router.rs::PyRouter
+    title: Python binding to the native router
+  - id: flat-routing
+    resource: repo:src/py/vertebra/framework/app/routing.py::build_ingress_route_table
+    title: Flattened routes and fallback mounts
+  - id: cache-discovery
+    resource: repo:src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache
+    title: Ingress discovery cache
+  - id: fallback-discovery
+    resource: repo:src/rs/vertebra-http/src/response/mod.rs::DISCOVERY_HANDLER_ID
+    title: Discovery fallback to workers
+  - id: client-cert
+    resource: repo:src/rs/vertebra-http/src/tls.rs
+    title: Peer certificates and trusted forwarding
+  - id: ws-state
+    resource: repo:src/rs/vertebra-http/src/server.rs::ServerState
+    title: Native WebSocket mount table
+  - id: ws-mount
+    resource: repo:src/rs/vertebra-http/src/ws_mount.rs::WsConfig
+    title: WebSocket mount selection
+  - id: hmr-ingress
+    resource: repo:src/rs/vertebra-http/src/hmr.rs
+    title: Development hot reload
   - id: src-vertebra-http-src-main-rs
     resource: repo:src/rs/vertebra-http/src/main.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
@@ -42,11 +72,11 @@ sources:
     resource: repo:src/rs/vertebra-http/src/server.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/server.rs)"
   - id: src-vertebra-http-src-response-rs
-    resource: repo:src/rs/vertebra-http/src/response.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/response.rs)"
+    resource: repo:src/rs/vertebra-http/src/response/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/response/mod.rs)"
   - id: src-vertebra-http-src-config-rs
-    resource: repo:src/rs/vertebra-http/src/config.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/config.rs)"
+    resource: repo:src/rs/vertebra-http/src/config/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/config/mod.rs)"
   - id: src-vertebra-http-src-routing-rs
     resource: repo:src/rs/vertebra-http/src/routing.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/routing.rs)"
@@ -57,8 +87,8 @@ sources:
     resource: repo:src/rs/vertebra-http/src/compression.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/compression.rs)"
   - id: src-vertebra-http-src-assets-rs
-    resource: repo:src/rs/vertebra-http/src/assets.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/assets.rs)"
+    resource: repo:src/rs/vertebra-http/src/assets/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/assets/mod.rs)"
   - id: src-vertebra-http-src-tls-rs
     resource: repo:src/rs/vertebra-http/src/tls.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/tls.rs)"
@@ -108,13 +138,17 @@ sources:
 <!-- truth: start -->
 - `vertebra-server` loads `ServerConfig::from_env`, validates HTTP/3 prerequisites (`validate_http3`), terminates TCP/TLS and optional UDP HTTP/3 QUIC (`--features http3`), and runs a fixed-order ingress pipeline across `response::handle_with_peer_shard` and `response::handle_buffered`.
 - `Alt-Svc` is emitted only when `ServerState::http3_port` holds a live bound QUIC port; `Topology::Embedded` registers `_vertebra` via `pyo3::append_to_inittab!(pymodule_init)` before CPython startup so Rust and Python share `BRIDGE`.
+- Rust ingress and Python use `vertebra_core::router` through the native router and PyO3 `Router`. Matching collapses repeated slashes and folds trailing slashes while `raw_path` retains the original bytes [^router-core][^router-ffi].
+- `build_ingress_route_table` flattens isolated eager Vertebra mounts. Overlaps and lazy targets retain worker routing. Parameterized prefixes populate `scope["path_params"]` [^flat-routing].
+- `WellKnownDiscoveryCache` honors explicit ETags and otherwise quotes the SHA-256 digest. `DISCOVERY_HANDLER_ID` routes worker-owned documents to Python [^cache-discovery][^fallback-discovery].
+- TLS exposes the DER client certificate. Forwarded XFCC identity requires a trusted proxy [^client-cert]. `WsMountConfig` entries compile to `ServerState.ws_mounts: Vec<WsMount>` with per-mount `WsConfig` [^ws-mount][^ws-state].
 <!-- truth: end -->
 
 The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/src/main.rs)[^src-vertebra-http-src-main-rs]) terminates TCP/TLS/QUIC, runs zero-GIL Rust offloads, matches routes in Rust, and dispatches matched requests through [Request Batching, Dispatch & Backpressure](batching-dispatch-and-backpressure.md). See [Protocol and Offload Modules](protocol-and-offload-modules.md) for the full module inventory.
 
 ## Startup Sequence (`main.rs`)
 
-`vertebra-server` reads `VERTEBRA_*` env vars via [`ServerConfig::from_env`](../../../../../src/rs/vertebra-http/src/config.rs)[^src-vertebra-http-src-config-rs] (default app `app:app`) and executes in order:
+`vertebra-server` reads `VERTEBRA_*` env vars via [`ServerConfig::from_env`](../../../../../src/rs/vertebra-http/src/config/mod.rs)[^src-vertebra-http-src-config-rs] (default app `app:app`) and executes in order:
 
 1. **Tokio Runtime**: `build_tokio_runtime(worker_threads)` builds a current-thread runtime when `<= 1`, else a multi-thread runtime.
 2. **Multi-Process Embedded Supervision**: On Unix when `Topology::Embedded`, `workers.count > 1`, and `VERTEBRA_EMBEDDED_WORKER` is unset, starts `EmbeddedSupervisor` to pre-allocate SHM broker/pubsub FDs and supervise `W` `SO_REUSEPORT` child `vertebra-server` processes.
@@ -132,11 +166,11 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 - **HTTP/3 & WebTransport**: Under `--features http3` + TLS, binds UDP with `quinn::Endpoint`, records `state.http3_port`, and serves `http3::serve_http3_with_bridge` (body pre-buffering, RFC 9114 hop-by-hop header stripping, `response::handle_buffered`, and extended `CONNECT` WebTransport sessions via [`webtransport.rs`](../../../../../src/rs/vertebra-http/src/webtransport.rs)[^src-vertebra-http-src-webtransport-rs] in `Embedded` mode; `501` in `Shm`).
 - **Graceful Drain**: `GracefulShutdown` watches TLS/h2c/AutoBuilder tasks while `h1_drain_tx` drains upgradeable HTTP/1.1 connections up to `drain_timeout` (15 s), then closes SSE/WS registries, shuts down QUIC, and flushes `AccessLogger` (2 s).
 
-## Per-Request Pipeline (`response.rs`)
+## Per-Request Pipeline (`response/mod.rs`)
 
-[`response::handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs] and `handle_buffered` share `dispatch_request_inner` in fixed order:
+[`response::handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response/mod.rs)[^src-vertebra-http-src-response-rs] and `handle_buffered` share `dispatch_request_inner` in fixed order:
 
-1. **Dev HMR**: `/__vertebra/hmr` and `/__vertebra/hmr/signal` when `VERTEBRA_DEV=1` ([`hmr.rs`](../../../../../src/rs/vertebra-http/src/hmr.rs)[^src-vertebra-http-src-hmr-rs]).
+1. In development the browser loads `/__vertebra/hmr-boot.js`, connects to `/__vertebra/hmr` and receives updates from the `/__vertebra/hmr/signal` endpoint via that socket [^hmr-ingress].
 2. **Health Probes**: `/healthz`, `/livez`, `/readyz`, and `/__vertebra/health` (with live `BackpressureMetricsSnapshot`).
 3. **CPU Profiling**: `/debug/pprof/profile` when `VERTEBRA_PPROF_ENABLED=1` and Bearer token matches (`spawn_blocking` under `--features profiling`; `404` otherwise).
 4. **Z-Pages Diagnostics**: `/taskz`, `/debug/zpages/tasks`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, and `/debug/zpages/broker` when `VERTEBRA_ZPAGES_ENABLED=1` ([`zpages.rs`](../../../../../src/rs/vertebra-http/src/zpages.rs)[^src-vertebra-http-src-zpages-rs]; authorized via constant-time `VERTEBRA_ZPAGES_TOKEN` Bearer secret or loopback bind, dispatched via `ZPAGES_HANDLER_ID` with a `2 s` timeout).
@@ -154,10 +188,10 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 
 - [`RouteTable`](../../../../../src/rs/vertebra-http/src/routing.rs) builds static startup route entries (dev reload restarts the server rather than hot-swapping `Router`).
 - `routing::handler_id` hashes uppercased method + `' '` + path with FNV-1a, matching [`_router.py`](../../../../../src/py/vertebra/framework/_router.py)[^src-framework-router-py] byte-for-byte.
-- `Router::from_table` is the only constructor (`RouteEntry` is crate-private). It normalizes typed and wildcard segments via [`vertebra_core::router::normalize_typed_path`](../../../../../src/rs/vertebra-core/src/router.rs)[^src-vertebra-core-src-router-rs] into per-method matchit trees, rejects a mount prefix with a path parameter, and keeps mount prefixes in a separate list sorted longest first.
+- `Router::from_table` compiles per-method matchit trees and parses static and typed mount prefixes. Mounts sort by static segment count, depth, static prefix preference, static byte length and registration order [^router-core].
 - Mount prefixes are not matchit catch-alls. A mount covers its prefix and every path below it at a segment boundary, for every HTTP method. A parent route without a catch-all wins; a parent catch-all wins only when its fixed part has more segments than the mount prefix. A request target without a leading slash, such as an authority-form `CONNECT` or `OPTIONS *`, reaches no mount. An app without mounts never scans the mount list.
 
-## Environment Configuration (`config.rs`)
+## Environment Configuration (`config/mod.rs`)
 
 | Variable | Field | Default |
 |---|---|---|
@@ -182,12 +216,12 @@ Provenance sources: [^src-vertebra-http-src-cors-rs], [^src-vertebra-http-src-co
 
 [^src-vertebra-http-src-main-rs]: `src/rs/vertebra-http/src/main.rs` — Rust implementation module (src/rs/vertebra-http/src/main.rs).
 [^src-vertebra-http-src-server-rs]: `src/rs/vertebra-http/src/server.rs` — Rust implementation module (src/rs/vertebra-http/src/server.rs).
-[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response.rs` — Rust implementation module (src/rs/vertebra-http/src/response.rs).
-[^src-vertebra-http-src-config-rs]: `src/rs/vertebra-http/src/config.rs` — Rust implementation module (src/rs/vertebra-http/src/config.rs).
+[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/response/mod.rs).
+[^src-vertebra-http-src-config-rs]: `src/rs/vertebra-http/src/config/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/config/mod.rs).
 [^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-http/src/routing.rs` — Rust implementation module (src/rs/vertebra-http/src/routing.rs).
 [^src-vertebra-http-src-cors-rs]: `src/rs/vertebra-http/src/cors.rs` — Rust implementation module (src/rs/vertebra-http/src/cors.rs).
 [^src-vertebra-http-src-compression-rs]: `src/rs/vertebra-http/src/compression.rs` — Rust implementation module (src/rs/vertebra-http/src/compression.rs).
-[^src-vertebra-http-src-assets-rs]: `src/rs/vertebra-http/src/assets.rs` — Rust implementation module (src/rs/vertebra-http/src/assets.rs).
+[^src-vertebra-http-src-assets-rs]: `src/rs/vertebra-http/src/assets/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/assets/mod.rs).
 [^src-vertebra-http-src-tls-rs]: `src/rs/vertebra-http/src/tls.rs` — Rust implementation module (src/rs/vertebra-http/src/tls.rs).
 [^src-vertebra-http-src-hmr-rs]: `src/rs/vertebra-http/src/hmr.rs` — Rust implementation module (src/rs/vertebra-http/src/hmr.rs).
 [^src-vertebra-http-src-health-rs]: `src/rs/vertebra-http/src/health.rs` — Rust implementation module (src/rs/vertebra-http/src/health.rs).
@@ -202,3 +236,12 @@ Provenance sources: [^src-vertebra-http-src-cors-rs], [^src-vertebra-http-src-co
 [^src-vertebra-http-src-pubsub-rs]: `src/rs/vertebra-http/src/pubsub.rs` — Rust implementation module (src/rs/vertebra-http/src/pubsub.rs).
 [^src-vertebra-http-src-webtransport-rs]: `src/rs/vertebra-http/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-http/src/webtransport.rs).
 [^src-vertebra-http-src-zpages-rs]: `src/rs/vertebra-http/src/zpages.rs` — Rust implementation module (src/rs/vertebra-http/src/zpages.rs).
+[^router-core]: `src/rs/vertebra-core/src/router.rs::Router` — Request path and mount matching.
+[^router-ffi]: `src/rs/vertebra-py/src/router.rs::PyRouter` — Python binding to the native router.
+[^flat-routing]: `src/py/vertebra/framework/app/routing.py::build_ingress_route_table` — Flattened routes and fallback mounts.
+[^cache-discovery]: `src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache` — Ingress discovery cache.
+[^fallback-discovery]: `src/rs/vertebra-http/src/response/mod.rs::DISCOVERY_HANDLER_ID` — Discovery fallback to workers.
+[^client-cert]: `src/rs/vertebra-http/src/tls.rs` — Peer certificates and trusted forwarding.
+[^ws-state]: `src/rs/vertebra-http/src/server.rs::ServerState` — Native WebSocket mount table.
+[^ws-mount]: `src/rs/vertebra-http/src/ws_mount.rs::WsConfig` — WebSocket mount selection.
+[^hmr-ingress]: `src/rs/vertebra-http/src/hmr.rs` — Development hot reload.

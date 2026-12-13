@@ -1,10 +1,22 @@
 """Tests for agent lifecycle spans, metrics, cost tracking, W3C trace links, and audit records."""
 
+import gc
 import re
+import weakref
 from typing import Any
 
+import msgspec
 import pytest
 
+from vertebra.agent.a2a.wire import MessageJson, PartJson
+from vertebra.agent.core.cursor import CursorPage
+from vertebra.agent.core.sse import SseFrame
+from vertebra.agent.mcp._core.subscriptions import ListenRegistration
+from vertebra.agent.mcp.experimental.interceptors import Interceptor
+from vertebra.agent.mcp.extensions import ExtensionBinding
+from vertebra.agent.mcp.mrtr import MCPContinuationRecord
+from vertebra.agent.planning import PlanNode
+from vertebra.agent.runtime import TurnRequest
 from vertebra.agent.telemetry import AgentAuditEvent, AgentTelemetryRecorder
 from vertebra.telemetry.genai import CostTable, GenAiUsage, ModelPricing, parse_w3c_trace_context
 from vertebra.telemetry.logger import LogSink
@@ -464,3 +476,58 @@ def test_agent_telemetry_export_links_w3c_and_omits_unknown_metrics() -> None:
         for data_points in metrics.values()
         for point in data_points
     )
+
+
+@pytest.mark.parametrize(
+    ("struct_cls", "expected_gc"),
+    [
+        (AgentAuditEvent, True),
+        (CursorPage, True),
+        (PlanNode, True),
+        (TurnRequest, True),
+        (ExtensionBinding, True),
+        (Interceptor, True),
+        (PartJson, True),
+        (MessageJson, True),
+        (ListenRegistration, True),
+        (MCPContinuationRecord, True),
+        (SseFrame, False),
+    ],
+    ids=[
+        "AgentAuditEvent",
+        "CursorPage",
+        "PlanNode",
+        "TurnRequest",
+        "ExtensionBinding",
+        "Interceptor",
+        "PartJson",
+        "MessageJson",
+        "ListenRegistration",
+        "MCPContinuationRecord",
+        "SseFrame",
+    ],
+)
+def test_agent_struct_gc_configuration(struct_cls: type[msgspec.Struct], expected_gc: bool) -> None:
+    """Cyclic-capable agent structs enable GC while strictly acyclic structs keep gc=False."""
+    assert struct_cls.__struct_config__.gc is expected_gc
+
+
+def test_cyclic_agent_audit_event_is_collected_by_gc() -> None:
+    """Self-referential AgentAuditEvent attributes are reclaimed by cyclic garbage collection."""
+
+    class _Sentinel:
+        pass
+
+    sentinel = _Sentinel()
+    sentinel_ref = weakref.ref(sentinel)
+    attributes: dict[str, Any] = {"sentinel": sentinel}
+    event = AgentAuditEvent(
+        event_type="gen_ai.tool.gc_probe",
+        trace_id="4bf92f3577b34da6a3ce929d0e0e4736",
+        span_id="00f067aa0ba902b7",
+        attributes=attributes,
+    )
+    attributes["self"] = event
+    del sentinel, attributes, event
+    gc.collect()
+    assert sentinel_ref() is None

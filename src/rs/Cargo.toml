@@ -116,17 +116,8 @@ opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3
 
-[profile.ci]
-inherits = "release"
-opt-level = 2
-lto = false
-codegen-units = 16
-debug = 0
-strip = "symbols"
-incremental = false
-
 [profile.release]
-lto = "thin"
-codegen-units = 4
+lto = true
+codegen-units = 1
 opt-level = 3
 panic = "unwind"

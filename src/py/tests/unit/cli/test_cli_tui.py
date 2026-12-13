@@ -1,7 +1,5 @@
 """Tests for the Vertebra dev TUI components."""
 
-from __future__ import annotations
-
 import pytest
 
 from vertebra.cli.tui import DevLogFormatter, LogBuffer, LogLine

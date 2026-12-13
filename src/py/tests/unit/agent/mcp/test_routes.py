@@ -303,7 +303,7 @@ def test_django_mcp_mount_keeps_streams_off_the_ingress_hub(monkeypatch: pytest.
     else:
         registry = ToolRegistry()
         dispatch_django_mcp(registry, b"{}")
-    app = getattr(registry, "_mcp_app", None)
+    app = registry._mcp_app
     assert isinstance(app, WsgiMCPApp)
     app.core.mark_native_mount()
     assert not isinstance(app.core.stream_broker, HubStreamBroker)
@@ -490,7 +490,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     django_reg = ToolRegistry()
     django_core = MCPCore(config=MCPConfig(server_name="dj-sse"), registry=django_reg)
     dj_sid = await _init_session(django_core)
-    cast("Any", django_reg)._mcp_app = WsgiMCPApp(django_core)
+    django_reg._mcp_app = WsgiMCPApp(django_core)
     dj_inner = django_core.stream_broker.open_stream(dj_sid, owner_id=None, heartbeat_seconds=5.0)
     dj_tracking, django_stream_closed = _wrap_tracking_stream(dj_inner)
 

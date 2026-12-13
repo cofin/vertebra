@@ -1,7 +1,5 @@
 """Unit tests for Oracle sync and async queue stores, fencing, and extra columns."""
 
-from __future__ import annotations
-
 from typing import Any, Literal, cast
 
 import pytest
@@ -122,6 +120,30 @@ async def test_oracle_queue_store_lifecycle(mode: Literal["sync", "async"]) -> N
     await settle(mode, store.release_unique_key("ora-key-1"))
     assert await settle(mode, store.acquire_lease("ora-lease-1", owner_id="ora-w1", ttl_seconds=60.0)) is True
     await settle(mode, store.release_lease("ora-lease-1", owner_id="ora-w1"))
+
+
+def test_bounded_maintenance_rechecks_eligibility_on_write() -> None:
+    """A worker can change a candidate between the read-consistent subquery and the write."""
+    driver = _FakeSyncOracleDriver()
+    store = SyncOracleQueueStore(cast("Any", driver))
+    store.promote_scheduled(now_ms=10, limit=1)
+    store.expire_overdue(now_ms=20, limit=2)
+    store.cleanup_terminal(before_ms=30, limit=3)
+    expected = (
+        ("status = 'ready'", "scheduled_at_ms <= :now_ms", {"now_ms": 10, "limit_val": 1}),
+        ("status IN ('ready', 'claimed')", "expires_at_ms <= :now_ms", {"now_ms": 20, "limit_val": 2}),
+        (
+            "status IN ('completed', 'cancelled', 'dead_letter', 'expired')",
+            "COALESCE(completed_at_ms, updated_at_ms) < :before_ms",
+            {"before_ms": 30, "limit_val": 3},
+        ),
+    )
+    for (sql, params), (status, deadline, binds) in zip(driver.executed[:3], expected, strict=True):
+        outer, _, candidates = sql.partition("job_id IN (SELECT")
+        assert status in outer and deadline in outer
+        assert status in candidates and deadline in candidates
+        assert "FETCH FIRST :limit_val ROWS ONLY" in candidates
+        assert params == binds
 
 
 def test_sync_oracle_queue_store_extended_capabilities() -> None:

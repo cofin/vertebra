@@ -6,7 +6,7 @@ from typing import Any
 import msgspec
 import pytest
 
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware._config import ProxyHeadersConfig
 from vertebra.testing import SyncTestClient
 

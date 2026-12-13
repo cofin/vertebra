@@ -1,7 +1,5 @@
 """Shared non-I/O base class for synchronous and asynchronous MongoDB drivers."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from vertebra._vertebra import DataError, InterfaceError
@@ -30,7 +28,7 @@ class _MongoDBDriverBase(CommonDriverMixin[MongoDBConfig]):
         self,
         config: MongoDBConfig | None = None,
         *,
-        broker: DriverBroker | None = None,
+        broker: "DriverBroker | None" = None,
     ) -> None:
         """Initialize shared MongoDB driver state without opening network connections."""
         super().__init__(config if config is not None else MongoDBConfig(), broker=broker)
@@ -40,7 +38,7 @@ class _MongoDBDriverBase(CommonDriverMixin[MongoDBConfig]):
         """Return ``True`` when the driver has been closed."""
         return self._closed
 
-    def encode_bson(self, document: Mapping[str, Any]) -> bytes:
+    def encode_bson(self, document: "Mapping[str, Any]") -> bytes:
         """Encode ``document`` to BSON wire bytes."""
         return encode_bson(document)
 
@@ -53,7 +51,7 @@ class _MongoDBDriverBase(CommonDriverMixin[MongoDBConfig]):
             uuid_representation=self.config.uuid_representation,
         )
 
-    def bson_size(self, document: Mapping[str, Any]) -> int:
+    def bson_size(self, document: "Mapping[str, Any]") -> int:
         """Compute the exact BSON wire byte length of ``document``."""
         return bson_size(document)
 

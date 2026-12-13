@@ -1,7 +1,5 @@
 """Spanner synchronous and asynchronous SQLSpec data dictionaries over GoogleSQL and Spangres catalog SQL."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
@@ -61,7 +59,7 @@ class _SpannerDataDictionaryMixin:
 
     if TYPE_CHECKING:
 
-        def get_dialect_config(self) -> DialectConfig: ...
+        def get_dialect_config(self) -> "DialectConfig": ...
 
         def get_query_text(self, domain: str, operation: str, *, mode: str | None = None) -> str: ...
 
@@ -135,11 +133,11 @@ class SpannerSyncDataDictionary(_SpannerDataDictionaryMixin, _UpstreamSpannerSyn
         super().__init__(mode=initial_mode)
         self._configured_dialect: str | None = dialect
 
-    def get_feature_flag(self, driver: SyncDriverAdapterBase | None = None, feature: str = "") -> bool:
+    def get_feature_flag(self, driver: "SyncDriverAdapterBase | None" = None, feature: str = "") -> bool:
         """Return whether ``feature`` is supported by the active Spanner dialect."""
         return self._feature_flag_for_mode(_resolve_driver_mode(driver, self._configured_dialect), feature)
 
-    def get_optimal_type(self, driver: SyncDriverAdapterBase | None = None, type_category: str = "") -> str:
+    def get_optimal_type(self, driver: "SyncDriverAdapterBase | None" = None, type_category: str = "") -> str:
         """Return the canonical Spanner GoogleSQL or Spangres SQL type name for ``type_category``."""
         return self._optimal_type_for_mode(_resolve_driver_mode(driver, self._configured_dialect), type_category)
 
@@ -154,41 +152,41 @@ class SpannerSyncDataDictionary(_SpannerDataDictionaryMixin, _UpstreamSpannerSyn
         resolved_mode = _resolve_driver_mode(driver, mode if mode is not None else self._configured_dialect)
         return _spanner_capabilities(domains, resolved_mode, type(self).__name__)
 
-    def get_tables(self, driver: SyncDriverAdapterBase, schema: str | None = None) -> list[TableMetadata]:
+    def get_tables(self, driver: "SyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
         """List Cloud Spanner tables including interleaved parent metadata when available."""
         sql, params, default_schema = self._prepare_scoped_query(driver, "tables", schema=schema)
         return _table_metadata_from_rows([dict(row) for row in driver.select(sql, params)], default_schema)
 
     def get_columns(
-        self, driver: SyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ColumnMetadata]:
         """Retrieve column metadata for a Cloud Spanner table or schema."""
         sql, params, default_schema = self._prepare_scoped_query(driver, "columns", table=table, schema=schema)
         return _column_metadata_from_rows([dict(row) for row in driver.select(sql, params)], table, default_schema)
 
     def get_indexes(
-        self, driver: SyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[IndexMetadata]:
         """Retrieve secondary, null-filtered, vector, and search indexes."""
         sql, params, default_schema = self._prepare_scoped_query(driver, "indexes", table=table, schema=schema)
         return _index_metadata_from_rows([dict(row) for row in driver.select(sql, params)], default_schema)
 
     def get_foreign_keys(
-        self, driver: SyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ForeignKeyMetadata]:
         """Retrieve referential foreign key constraints."""
         sql, params, default_schema = self._prepare_scoped_query(driver, "foreign_keys", table=table, schema=schema)
         return _foreign_key_metadata_from_rows([dict(row) for row in driver.select(sql, params)], default_schema)
 
     def get_interleaved_tables(
-        self, driver: SyncDriverAdapterBase, parent_table: str | None = None, schema: str | None = None
+        self, driver: "SyncDriverAdapterBase", parent_table: str | None = None, schema: str | None = None
     ) -> list[dict[str, Any]]:
         """List interleaved child tables and their ``on_delete_action``."""
         sql, params, _ = self._prepare_scoped_query(driver, "tables", schema=schema)
         return self._filter_interleaved_rows([dict(row) for row in driver.select(sql, params)], parent_table)
 
     def get_change_streams(
-        self, driver: SyncDriverAdapterBase, schema: str | None = None, stream_name: str | None = None
+        self, driver: "SyncDriverAdapterBase", schema: str | None = None, stream_name: str | None = None
     ) -> MetadataResult:
         """List Cloud Spanner change streams registered in ``INFORMATION_SCHEMA``."""
         mode = _resolve_driver_mode(driver, self._configured_dialect)
@@ -197,7 +195,7 @@ class SpannerSyncDataDictionary(_SpannerDataDictionaryMixin, _UpstreamSpannerSyn
         return self._build_change_streams_result(rows)
 
     def get_property_graphs(
-        self, driver: SyncDriverAdapterBase, property_graph_name: str | None = None, schema: str | None = None
+        self, driver: "SyncDriverAdapterBase", property_graph_name: str | None = None, schema: str | None = None
     ) -> list[dict[str, Any]]:
         """List Spanner Graph property graph definitions in GoogleSQL databases."""
         mode = _resolve_driver_mode(driver, self._configured_dialect)
@@ -219,11 +217,11 @@ class SpannerAsyncDataDictionary(_SpannerDataDictionaryMixin, _UpstreamSpannerAs
         super().__init__(mode=initial_mode)
         self._configured_dialect: str | None = dialect
 
-    async def get_feature_flag(self, driver: AsyncDriverAdapterBase | None = None, feature: str = "") -> bool:
+    async def get_feature_flag(self, driver: "AsyncDriverAdapterBase | None" = None, feature: str = "") -> bool:
         """Return whether ``feature`` is supported by the active Spanner dialect."""
         return self._feature_flag_for_mode(_resolve_driver_mode(driver, self._configured_dialect), feature)
 
-    async def get_optimal_type(self, driver: AsyncDriverAdapterBase | None = None, type_category: str = "") -> str:
+    async def get_optimal_type(self, driver: "AsyncDriverAdapterBase | None" = None, type_category: str = "") -> str:
         """Return the canonical Spanner GoogleSQL or Spangres SQL type name for ``type_category``."""
         return self._optimal_type_for_mode(_resolve_driver_mode(driver, self._configured_dialect), type_category)
 
@@ -238,13 +236,13 @@ class SpannerAsyncDataDictionary(_SpannerDataDictionaryMixin, _UpstreamSpannerAs
         resolved_mode = _resolve_driver_mode(driver, mode if mode is not None else self._configured_dialect)
         return _spanner_capabilities(domains, resolved_mode, type(self).__name__)
 
-    async def get_tables(self, driver: AsyncDriverAdapterBase, schema: str | None = None) -> list[TableMetadata]:
+    async def get_tables(self, driver: "AsyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
         """Asynchronously list Cloud Spanner tables."""
         sql, params, default_schema = self._prepare_scoped_query(driver, "tables", schema=schema)
         return _table_metadata_from_rows([dict(row) for row in await driver.select(sql, params)], default_schema)
 
     async def get_columns(
-        self, driver: AsyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ColumnMetadata]:
         """Asynchronously retrieve column metadata for a Cloud Spanner table or schema."""
         sql, params, default_schema = self._prepare_scoped_query(driver, "columns", table=table, schema=schema)
@@ -253,28 +251,28 @@ class SpannerAsyncDataDictionary(_SpannerDataDictionaryMixin, _UpstreamSpannerAs
         )
 
     async def get_indexes(
-        self, driver: AsyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[IndexMetadata]:
         """Asynchronously retrieve secondary, null-filtered, vector, and search indexes."""
         sql, params, default_schema = self._prepare_scoped_query(driver, "indexes", table=table, schema=schema)
         return _index_metadata_from_rows([dict(row) for row in await driver.select(sql, params)], default_schema)
 
     async def get_foreign_keys(
-        self, driver: AsyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ForeignKeyMetadata]:
         """Asynchronously retrieve referential foreign key constraints."""
         sql, params, default_schema = self._prepare_scoped_query(driver, "foreign_keys", table=table, schema=schema)
         return _foreign_key_metadata_from_rows([dict(row) for row in await driver.select(sql, params)], default_schema)
 
     async def get_interleaved_tables(
-        self, driver: AsyncDriverAdapterBase, parent_table: str | None = None, schema: str | None = None
+        self, driver: "AsyncDriverAdapterBase", parent_table: str | None = None, schema: str | None = None
     ) -> list[dict[str, Any]]:
         """Asynchronously list interleaved child tables and their ``on_delete_action``."""
         sql, params, _ = self._prepare_scoped_query(driver, "tables", schema=schema)
         return self._filter_interleaved_rows([dict(row) for row in await driver.select(sql, params)], parent_table)
 
     async def get_change_streams(
-        self, driver: AsyncDriverAdapterBase, schema: str | None = None, stream_name: str | None = None
+        self, driver: "AsyncDriverAdapterBase", schema: str | None = None, stream_name: str | None = None
     ) -> MetadataResult:
         """Asynchronously list Cloud Spanner change streams registered in ``INFORMATION_SCHEMA``."""
         mode = _resolve_driver_mode(driver, self._configured_dialect)
@@ -285,7 +283,7 @@ class SpannerAsyncDataDictionary(_SpannerDataDictionaryMixin, _UpstreamSpannerAs
         return self._build_change_streams_result(rows)
 
     async def get_property_graphs(
-        self, driver: AsyncDriverAdapterBase, property_graph_name: str | None = None, schema: str | None = None
+        self, driver: "AsyncDriverAdapterBase", property_graph_name: str | None = None, schema: str | None = None
     ) -> list[dict[str, Any]]:
         """Asynchronously list Spanner Graph property graph definitions in GoogleSQL databases."""
         mode = _resolve_driver_mode(driver, self._configured_dialect)

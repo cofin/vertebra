@@ -1,7 +1,5 @@
 """Configurable OpenAPI 3.1/3.2 and AsyncAPI 3.0/3.1 portal routes for FastAPI."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from vertebra.extensions._web.docs import mount_starlette_docs_routes

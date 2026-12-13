@@ -1,16 +1,14 @@
 """Native synchronous PostgreSQL driver backed by ``vertebra._postgres``."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import logging
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from vertebra._vertebra import InterfaceError
+from vertebra._vertebra import InterfaceError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.postgres._base import _PostgresDriverBase
 from vertebra.db.adapters.postgres.arrow import load_arrow_sync
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
@@ -73,7 +71,7 @@ class SyncPostgreSQLDriver(
         "_tx_owns_conn",
     )
 
-    def connect(self) -> SyncPostgreSQLDriver:
+    def connect(self) -> "SyncPostgreSQLDriver":
         """Initialize or reopen the synchronous connection pool."""
         self._closed = False
         self._ensure_pool()
@@ -278,7 +276,7 @@ class SyncPostgreSQLDriver(
         if first_error is not None:
             raise first_error
 
-    def cursor(self, *, lazy_begin: bool = False) -> SyncPostgresCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "SyncPostgresCursor":
         """Return a native synchronous cursor on the pinned session or pool without acquiring a lease."""
         self._ensure_open()
         if self._tx_conn is not None:
@@ -317,21 +315,84 @@ class SyncPostgreSQLDriver(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute a query returning projected tuple rows and ordered column names."""
-        result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._single_call(_FETCH_ROWS, sql, parameters, kwargs)
+        options = {"json_decode_mode": json_decode_mode} if json_decode_mode != "decode" else None
+        result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._single_call(
+            _FETCH_ROWS, sql, parameters, kwargs, options
+        )
         return result
 
     def execute_tuples(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         **kwargs: Any,
     ) -> list[tuple[Any, ...]]:
         """Execute a query and return unboxed tuple rows."""
-        rows: list[tuple[Any, ...]] = self._single_call(_FETCH_ROWS, sql, parameters, kwargs)[0]
+        options = {"json_decode_mode": json_decode_mode} if json_decode_mode != "decode" else None
+        rows: list[tuple[Any, ...]] = self._single_call(_FETCH_ROWS, sql, parameters, kwargs, options)[0]
         return rows
+
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        **kwargs: Any,
+    ) -> RawJsonResponse:
+        """Return a JSON array of row objects encoded by PostgreSQL's native driver."""
+        result: RawJsonResponse = self._single_call(_FETCH_JSON_BYTES, sql, parameters, kwargs, {"status": status})
+        return result
+
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        **kwargs: Any,
+    ) -> RawMsgPackResponse:
+        """Return a MessagePack array of row maps encoded by the native driver."""
+        result: RawMsgPackResponse = self._single_call(
+            _FETCH_MSGPACK_BYTES, sql, parameters, kwargs, {"status": status}
+        )
+        return result
+
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        **kwargs: Any,
+    ) -> RawJsonResponse | None:
+        """Return the sole JSON value, or None for an empty result. SQL NULL yields JSON null."""
+        result: RawJsonResponse | None = self._single_call(
+            _FETCH_RAW_JSON_VALUE, sql, parameters, kwargs, {"status": status}
+        )
+        return result
+
+    def fetch_structs[T](
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        **kwargs: Any,
+    ) -> list[T]:
+        """Hydrate msgspec structs directly from the projected PostgreSQL rows."""
+        result: list[T] = self._single_call(
+            _FETCH_STRUCTS, sql, parameters, kwargs, {"schema_type": schema_type, "json_decode_mode": json_decode_mode}
+        )
+        return result
 
     def select(
         self,
@@ -544,7 +605,7 @@ class SyncPostgreSQLDriver(
             return inserted
 
     @contextmanager
-    def copy_to(self, sql: str) -> Generator[SyncPostgresCopyOut]:
+    def copy_to(self, sql: str) -> "Generator[SyncPostgresCopyOut]":
         """Open a synchronous binary ``COPY ... TO STDOUT`` row stream over a pinned lease."""
         self._ensure_open()
         client, owns_client = self._acquire_session_client()
@@ -567,7 +628,7 @@ class SyncPostgreSQLDriver(
     def copy_from(
         self,
         sql: str,
-        rows: Iterable[Sequence[PostgresValue]],
+        rows: "Iterable[Sequence[PostgresValue]]",
         column_oids: Sequence[int] = (),
         *,
         batch_size: int = 1024,
@@ -596,7 +657,7 @@ class SyncPostgreSQLDriver(
         self,
         config: PostgresNotifyConfig | None = None,
         *,
-        change_feed: ChangeFeed | None = None,
+        change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
         reconnect: bool = False,
     ) -> SyncPostgresNotificationSource:
@@ -615,7 +676,7 @@ class SyncPostgreSQLDriver(
         self,
         config: PostgresNotifyConfig | None = None,
         *,
-        change_feed: ChangeFeed | None = None,
+        change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
         reconnect: bool = False,
     ) -> SyncPostgresNotificationSource:
@@ -627,7 +688,7 @@ class SyncPostgreSQLDriver(
             reconnect=reconnect,
         )
 
-    def _ensure_pool(self, *, force_refresh: bool = False) -> SyncPostgresPool:
+    def _ensure_pool(self, *, force_refresh: bool = False) -> "SyncPostgresPool":
         """Lazily construct and cache the native ``SyncPostgresPool``, rotating IAM tokens on expiry."""
         if self._pool is not None:
             if not callable(getattr(self._pool, "acquire", None)):
@@ -663,7 +724,7 @@ class SyncPostgreSQLDriver(
         self._publish_fast_pool()
         return pool
 
-    def _acquire_pool_client(self) -> SyncPostgresClient:
+    def _acquire_pool_client(self) -> "SyncPostgresClient":
         """Acquire a pooled client, refreshing IAM tokens once on authentication rejection."""
         pool = self._ensure_pool()
         try:
@@ -689,7 +750,7 @@ class SyncPostgreSQLDriver(
                 raise
         return client
 
-    def _acquire_session_client(self) -> tuple[SyncPostgresClient, bool]:
+    def _acquire_session_client(self) -> "tuple[SyncPostgresClient, bool]":
         """Return ``(client, owns_lease)`` pinning active transaction or tenant sessions."""
         self._ensure_open()
         if self._tx_conn is not None:
@@ -698,7 +759,7 @@ class SyncPostgreSQLDriver(
             return self._tenant_conn, False
         return self._acquire_pool_client(), True
 
-    def _release_pooled_client(self, client: SyncPostgresClient, *, evict: bool = False) -> None:
+    def _release_pooled_client(self, client: "SyncPostgresClient", *, evict: bool = False) -> None:
         """Return ``client`` to the pool or evict it when state cannot be trusted."""
         with contextlib.suppress(Exception):
             client.release_lease()
@@ -742,6 +803,7 @@ class SyncPostgreSQLDriver(
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None,
         kwargs: dict[str, Any],
+        options: dict[str, Any] | None = None,
     ) -> Any:
         """Run one statement through one native single-call method and return its result."""
         timeout = kwargs.pop("timeout", None)
@@ -749,17 +811,22 @@ class SyncPostgreSQLDriver(
         annotated_sql = self._annotate_sql(sql, **kwargs)
         params: Sequence[Any] | Mapping[str, Any] = parameters or ()
         target = self._tx_conn or self._tenant_conn or self._fast_pool
-        if target is not None:
+        if target is not None and options is None:
             return pick(target)(annotated_sql, params, parameter_oids=parameter_oids, timeout=timeout)
-        return self._single_call_checked(pick, annotated_sql, params, parameter_oids, timeout)
+        if options is None:
+            options = {}
+        options["parameter_oids"] = parameter_oids
+        options["timeout"] = timeout
+        if target is not None:
+            return pick(target)(annotated_sql, params, **options)
+        return self._single_call_checked(pick, annotated_sql, params, options)
 
     def _single_call_checked(
         self,
         pick: Callable[[Any], Callable[..., Any]],
         sql: str,
         params: Sequence[Any] | Mapping[str, Any],
-        parameter_oids: Any,
-        timeout: Any,
+        options: dict[str, Any],
     ) -> Any:
         """Run one statement on a custom client, or on the pool with optional broker lease and IAM token refresh."""
         self._ensure_open()
@@ -772,7 +839,7 @@ class SyncPostgreSQLDriver(
                 prev_active = self._active_client
                 self._active_client = client
                 try:
-                    return pick(client)(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+                    return pick(client)(sql, params, **options)
                 finally:
                     self._active_client = prev_active
             except BaseException:
@@ -793,7 +860,7 @@ class SyncPostgreSQLDriver(
                 else self._ensure_pool()
             )
             try:
-                return pick(pool)(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+                return pick(pool)(sql, params, **options)
             except Exception as exc:
                 if self.config.token_provider is None or not is_postgres_auth_rejection(exc):
                     raise
@@ -805,12 +872,12 @@ class SyncPostgreSQLDriver(
                 else:
                     self.config.resolve_iam_password_sync(force_refresh=True)
                     pool = self._ensure_pool()
-                return pick(pool)(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+                return pick(pool)(sql, params, **options)
         finally:
             if lease is not None:
                 self._release_pid_lease(lease)
 
-    def _open_direct_sync_client(self, feature: str = "operation") -> SyncPostgresClient:
+    def _open_direct_sync_client(self, feature: str = "operation") -> "SyncPostgresClient":
         """Open a dedicated non-pooled direct sync client."""
         self._ensure_open()
         direct_cfg = PostgreSQLCore.validate_direct_session_config(self.config, feature=feature)
@@ -846,7 +913,7 @@ class SyncPostgreSQLDriver(
         *,
         queue_capacity: int = 1024,
         reconnect: bool = False,
-    ) -> SyncPostgresListener:
+    ) -> "SyncPostgresListener":
         """Open a dedicated non-pooled listener synchronously and register it for cleanup."""
         client = self._open_direct_sync_client(feature="LISTEN/NOTIFY")
         try:
@@ -871,6 +938,10 @@ class SyncPostgreSQLDriver(
         await asyncio.to_thread(self.execute, "SELECT pg_notify($1, $2)", (channel, payload))
 
 
+_FETCH_JSON_BYTES = attrgetter("fetch_json_bytes")
+_FETCH_MSGPACK_BYTES = attrgetter("fetch_msgpack_bytes")
+_FETCH_RAW_JSON_VALUE = attrgetter("fetch_raw_json_value")
+_FETCH_STRUCTS = attrgetter("fetch_structs")
 _FETCH_ROWS = attrgetter("fetch_rows")
 _FETCH_DICTS = attrgetter("fetch_dicts")
 _FETCH_VALUE = attrgetter("fetch_value")
@@ -884,8 +955,8 @@ class _SyncPipelineLease:
 
     def __init__(
         self,
-        acquire: Callable[[], SyncPostgresClient],
-        release: Callable[[SyncPostgresClient, bool], None],
+        acquire: "Callable[[], SyncPostgresClient]",
+        release: "Callable[[SyncPostgresClient, bool], None]",
     ) -> None:
         self._acquire = acquire
         self._release = release
@@ -904,8 +975,8 @@ class _SyncPipelineLease:
     def pipeline_results(
         self,
         scope_id: int,
-        operations: Sequence[PostgresPipelineOperation],
-    ) -> tuple[PostgresPipelineOutcome, ...]:
+        operations: "Sequence[PostgresPipelineOperation]",
+    ) -> "tuple[PostgresPipelineOutcome, ...]":
         """Submit batched pipeline operations on the leased client."""
         client = self._client
         if client is None:

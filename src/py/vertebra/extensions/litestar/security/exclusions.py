@@ -1,7 +1,5 @@
 """Safe route exclusion helpers for litestar-security."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.utils.module_loader import ensure_module
@@ -14,11 +12,11 @@ if TYPE_CHECKING:
 
 
 def configure_vertebra_exclusions(
-    security_config: SecurityConfig[Any],
+    security_config: "SecurityConfig[Any]",
     *,
     has_vertebra_routes: bool = False,
-    routes: Sequence[Any] | None = None,
-) -> SecurityConfig[Any]:
+    routes: "Sequence[Any] | None" = None,
+) -> "SecurityConfig[Any]":
     """Safely configure /__vertebra route exclusions without triggering unmatched-exclusion warnings."""
     ensure_module("litestar_security", package="litestar-security")
     should_exclude = has_vertebra_routes
@@ -43,7 +41,7 @@ def configure_vertebra_exclusions(
     return security_config
 
 
-def exempt_vertebra_routes(app_config: AppConfig) -> AppConfig:
+def exempt_vertebra_routes(app_config: "AppConfig") -> "AppConfig":
     """Exempt all registered /__vertebra routes from authentication via route opt."""
     ensure_module("litestar_security", package="litestar-security")
     for handler in getattr(app_config, "route_handlers", ()):

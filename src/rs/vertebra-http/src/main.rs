@@ -223,7 +223,7 @@ fn build_route_table_from_app(py: Python<'_>, app: &Bound<'_, PyAny>) -> PyResul
 
     let app_obj = if app.getattr("handler_index").is_err() && app.is_callable() {
         info!("wrapping raw callable app in ASGI adapter");
-        let app_mod = py.import("vertebra.framework._app")?;
+        let app_mod = py.import("vertebra.framework.app")?;
         let wrapped = app_mod.getattr("Vertebra")?.call0()?;
         wrapped.getattr("mount")?.call1(("/", app))?;
         wrapped
@@ -233,6 +233,27 @@ fn build_route_table_from_app(py: Python<'_>, app: &Bound<'_, PyAny>) -> PyResul
 
     if let Ok(ensure_fn) = app_obj.getattr("ensure_dev_welcome_route") {
         let _ = ensure_fn.call0()?;
+    }
+
+    if app_obj.hasattr("ingress_route_table")? {
+        type IngressRouteSpec = (String, String, u64);
+        type IngressMountSpec = (String, usize);
+
+        let table_tuple = app_obj.call_method0("ingress_route_table")?;
+        let routes: Vec<IngressRouteSpec> = table_tuple.get_item(0)?.extract()?;
+        let mounts: Vec<IngressMountSpec> = table_tuple.get_item(1)?.extract()?;
+
+        for (method, path, handler_id) in routes {
+            table.insert_with_id(&method, &path, handler_id);
+            info!(method = %method, path = %path, handler_id, "registered route");
+        }
+
+        for (prefix, mount_idx) in mounts {
+            table.insert_mount_prefix_indexed(&prefix, mount_idx);
+            info!(prefix = %prefix, mount_idx, "registered mount prefix");
+        }
+
+        return Ok(table);
     }
 
     let handler_index = app_obj.getattr("handler_index")?;
@@ -475,7 +496,7 @@ fn spawn_python_workers(
         let app = preloaded_app.into_bound(py);
 
         let app_obj = if app.getattr("handler_index").is_err() && app.is_callable() {
-            let app_mod = py.import("vertebra.framework._app")?;
+            let app_mod = py.import("vertebra.framework.app")?;
             let wrapped = app_mod.getattr("Vertebra")?.call0()?;
             wrapped.getattr("mount")?.call1(("/", &app))?;
             wrapped
@@ -831,7 +852,7 @@ async fn run_server(
     let shm_startup_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     if config.topology == Topology::Embedded {
-        BatchBridge::init(256, 1_048_576, 16, config.thread_count.max(1))
+        BatchBridge::init(config.thread_count.max(1))
             .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
     }
 
@@ -989,7 +1010,7 @@ async fn run_server(
 
             #[cfg(not(unix))]
             {
-                BatchBridge::init(256, 1_048_576, 16, config.thread_count.max(1))
+                BatchBridge::init(config.thread_count.max(1))
                     .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
                 dispatcher = Arc::new(
                     Dispatcher::new(config.stream_queue_depth)
@@ -1029,7 +1050,7 @@ async fn run_server(
     #[cfg(not(feature = "python"))]
     {
         if config.topology != Topology::Embedded {
-            BatchBridge::init(256, 1_048_576, 16, config.thread_count.max(1))
+            BatchBridge::init(config.thread_count.max(1))
                 .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
         }
         dispatcher = Arc::new(

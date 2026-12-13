@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use tokio::sync::Notify;
-use vertebra_db::py_async::{TaskAwaitable, db_runtime_handle, spawn_rust_db_task_with_attr};
+use vertebra_db::py_async::{
+    TaskAwaitable, db_runtime_handle, spawn_blocking_completion, spawn_rust_db_task_with_attr,
+};
 
 use crate::client::{
     AsyncOracleClient, ORACLE_COMPLETION_DRAINER_ATTR, OracleWorkerHandle, SyncOracleClient,
@@ -1333,17 +1335,9 @@ impl_oracle_pool_pymethods!(
         ) -> PyResult<TaskAwaitable> {
             let inner = Arc::clone(&self.inner);
             let worker = Arc::clone(client.worker());
-            spawn_rust_db_task_with_attr(
+            spawn_blocking_completion(
                 py,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        inner.release_sync(&worker, connection_tag, discard)
-                    })
-                    .await
-                    .map_err(|e| {
-                        OracleError::Interface(format!("pool release task panicked: {e}"))
-                    })?
-                },
+                move || inner.release_sync(&worker, connection_tag, discard),
                 |py, ()| Ok(py.None()),
                 |py, err| err.to_py_err(py),
                 ORACLE_COMPLETION_DRAINER_ATTR,
@@ -1357,15 +1351,9 @@ impl_oracle_pool_pymethods!(
         ) -> PyResult<TaskAwaitable> {
             let inner = Arc::clone(&self.inner);
             let worker = Arc::clone(client.worker());
-            spawn_rust_db_task_with_attr(
+            spawn_blocking_completion(
                 py,
-                async move {
-                    tokio::task::spawn_blocking(move || inner.evict_sync(&worker))
-                        .await
-                        .map_err(|e| {
-                            OracleError::Interface(format!("pool evict task panicked: {e}"))
-                        })?
-                },
+                move || inner.evict_sync(&worker),
                 |py, ()| Ok(py.None()),
                 |py, err| err.to_py_err(py),
                 ORACLE_COMPLETION_DRAINER_ATTR,
@@ -1374,15 +1362,9 @@ impl_oracle_pool_pymethods!(
 
         pub fn close(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
             let inner = Arc::clone(&self.inner);
-            spawn_rust_db_task_with_attr(
+            spawn_blocking_completion(
                 py,
-                async move {
-                    tokio::task::spawn_blocking(move || inner.close_sync())
-                        .await
-                        .map_err(|e| {
-                            OracleError::Interface(format!("pool close task panicked: {e}"))
-                        })?
-                },
+                move || inner.close_sync(),
                 |py, ()| Ok(py.None()),
                 |py, err| err.to_py_err(py),
                 ORACLE_COMPLETION_DRAINER_ATTR,

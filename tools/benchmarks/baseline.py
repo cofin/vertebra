@@ -1,7 +1,5 @@
 """Performance baseline record and regression comparator."""
 
-from __future__ import annotations
-
 import argparse
 import json
 import os

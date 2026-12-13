@@ -1,7 +1,5 @@
 """SHA-256 refresh-token models, store protocol, and Memory, KV, and SQLSpec backends."""
 
-from __future__ import annotations
-
 import hashlib
 import math
 import threading
@@ -732,12 +730,9 @@ class KVRefreshTokenStore:
         if raw is None:
             return None
         try:
-            decoded = decode_json(raw, type=RefreshTokenRecord)
+            return decode_json(raw, type=RefreshTokenRecord)
         except (msgspec.DecodeError, ValueError):
             return None
-        if not isinstance(decoded, RefreshTokenRecord):
-            return None
-        return decoded
 
     async def _load_index(self, key: str) -> dict[str, float]:
         raw = await self._store.get(key)
@@ -867,7 +862,7 @@ class SQLSpecRefreshTokenStore(KVRefreshTokenStore):
     """``RefreshTokenStore`` backed by a SQLSpec database table via lazy ``SQLSpecStore`` resolution."""
 
     __slots__ = ()
-    _store: SQLSpecStore
+    _store: "SQLSpecStore"
 
     def __init__(
         self,

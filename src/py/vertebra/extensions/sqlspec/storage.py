@@ -1,8 +1,7 @@
 """SQLSpec ObjectStoreProtocol backend and Arrow Flight codec."""
 
-from __future__ import annotations
-
 import contextlib
+import threading
 from collections.abc import AsyncIterable, AsyncIterator, Buffer, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, overload
@@ -39,6 +38,7 @@ try:
     from sqlspec.exceptions import MissingDependencyError as SQLSpecMissingDependencyError
     from sqlspec.protocols import ObjectStoreProtocol
     from sqlspec.storage.backends.base import ObjectStoreBase
+    from sqlspec.storage.pipeline import AsyncStoragePipeline, SyncStoragePipeline
     from sqlspec.storage.registry import StorageRegistry
 except ImportError as exc:
     raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
@@ -81,7 +81,18 @@ class ArrowFlightSerializer:
 class ObjectStoreBackend(ObjectStoreBase):
     """SQLSpec ObjectStoreBase implementation backed by Vertebra's native ObjectStore."""
 
-    __slots__ = ("_async_store", "_base_path", "_closed", "_owns_store", "_sync_store", "protocol", "store_uri")
+    __slots__ = (
+        "_async_store",
+        "_base_path",
+        "_closed",
+        "_local_root",
+        "_owns_store",
+        "_parsed_store_uri",
+        "_store_prefix",
+        "_sync_store",
+        "protocol",
+        "store_uri",
+    )
 
     backend_type: ClassVar[str] = "vertebra"
 
@@ -152,13 +163,14 @@ class ObjectStoreBackend(ObjectStoreBase):
         self._base_path = combined_prefix
         self._owns_store = not isinstance(target, (SyncObjectStore, AsyncObjectStore))
         self._closed = False
-        if store is not None and isinstance(uri, str) and uri.strip():
-            self.store_uri = uri
-            parsed_scheme = urlparse(uri).scheme
-            self.protocol = self._normalize_protocol(parsed_scheme or sync_store.scheme)
-        else:
-            self.store_uri = sync_store.url
-            self.protocol = self._normalize_protocol(sync_store.scheme)
+        self.store_uri = uri if store is not None and isinstance(uri, str) and uri.strip() else sync_store.url
+        parsed = self._parsed_store_uri = urlparse(self.store_uri)
+        self.protocol = self._normalize_protocol(parsed.scheme or sync_store.scheme)
+        self._store_prefix = parsed.path.strip("/")
+        self._local_root: Path | None = None
+        if self.protocol == "file":
+            authority = parsed.netloc if parsed.netloc.lower() != "localhost" else ""
+            self._local_root = Path(unquote(authority + parsed.path)).resolve()
 
     @property
     def closed(self) -> bool:
@@ -222,22 +234,20 @@ class ObjectStoreBackend(ObjectStoreBase):
     def resolve_uri(self, path: str | Path) -> str:
         """Resolve a backend-relative path to its unsigned canonical address."""
         resolved = self._qualify(path)
-        parsed = urlparse(self.store_uri)
-        if self.protocol == "file":
-            raw_root = (
-                unquote(parsed.netloc + parsed.path)
-                if parsed.netloc and parsed.netloc.lower() != "localhost"
-                else unquote(parsed.path)
-            )
-            root = Path(raw_root)
-            return str((root / resolved).resolve()) if resolved else str(root.resolve())
-        joined = "/".join(part.strip("/") for part in (parsed.path, resolved) if part.strip("/"))
+        parsed = self._parsed_store_uri
+        if self._local_root is not None:
+            candidate = (self._local_root / resolved).resolve()
+            if not candidate.is_relative_to(self._local_root):
+                msg = f"Path traversal outside storage root rejected: {path}"
+                raise ValueError(msg)
+            return str(candidate)
+        joined = "/".join(part for part in (self._store_prefix, resolved.strip("/")) if part)
         authority = f"{parsed.scheme}://{parsed.netloc}"
         if parsed.netloc:
             return f"{authority}/{joined}" if joined else authority
         return f"{authority}{joined}"
 
-    def supports_direct_arrow_write(self, file_format: StorageFormat, *, overwrite: bool = True) -> bool:
+    def supports_direct_arrow_write(self, file_format: "StorageFormat", *, overwrite: bool = True) -> bool:
         """Return True when the backend supports direct streaming writes for `file_format`."""
         lowered = str(file_format).strip().lower()
         return lowered in {"parquet", "arrow", "ipc", "arrow-ipc", "feather", "csv"}
@@ -330,19 +340,19 @@ class ObjectStoreBackend(ObjectStoreBase):
             "version": meta.version,
         }
 
-    def read_arrow_sync(self, path: str | Path, **kwargs: Any) -> ArrowTable:
+    def read_arrow_sync(self, path: str | Path, **kwargs: Any) -> "ArrowTable":
         """Read a Parquet, Arrow IPC, or CSV object into a `pyarrow.Table` synchronously."""
         file_format = self._resolve_arrow_format(path, kwargs)
         return read_table_sync(self._sync_store, self._qualify(path), file_format=file_format, options=kwargs)
 
-    def write_arrow_sync(self, path: str | Path, table: ArrowTable, **kwargs: Any) -> None:
+    def write_arrow_sync(self, path: str | Path, table: "ArrowTable", **kwargs: Any) -> None:
         """Write a Table through bounded native multipart codec output."""
         qualified, file_format, integrity, codec_options = self._prepare_arrow_write(path, kwargs)
         write_batches_sync(
             self._sync_store, qualified, table, file_format=file_format, options=codec_options, **integrity
         )
 
-    def write_arrow_cursor_sync(self, path: str | Path, cursor: ArrowCursor | Any, **kwargs: Any) -> None:
+    def write_arrow_cursor_sync(self, path: str | Path, cursor: "ArrowCursor | Any", **kwargs: Any) -> None:
         """Write IPC cursor buffers through a persistent batch codec reader."""
         qualified, file_format, integrity, codec_options = self._prepare_arrow_write(path, kwargs)
         write_batches_sync(
@@ -356,7 +366,7 @@ class ObjectStoreBackend(ObjectStoreBase):
         file_format: str = "parquet",
         batch_size: int = 65_536,
         **kwargs: Any,
-    ) -> Iterator[ArrowRecordBatch]:
+    ) -> "Iterator[ArrowRecordBatch]":
         """Yield projected batches on demand from each matching native object."""
         resolved_format = normalize_arrow_format(file_format, pattern)
         for rel_path in self._resolve_pattern_matches_sync(pattern):
@@ -379,7 +389,7 @@ class ObjectStoreBackend(ObjectStoreBase):
         for chunk in self.get_stream_sync(path, chunk_size=step):
             yield bytes(chunk)
 
-    def get_stream_sync(self, path: str | Path, *, chunk_size: int | None = None) -> Iterator[StorageBuffer]:
+    def get_stream_sync(self, path: str | Path, *, chunk_size: int | None = None) -> "Iterator[StorageBuffer]":
         """Return native buffer chunks without buffering the object."""
         return self._sync_store.get_stream(self._qualify(path), chunk_size=chunk_size)
 
@@ -389,7 +399,7 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     def open_write_stream_sync(
         self, path: str | Path, *, overwrite: bool = True, **kwargs: Any
-    ) -> AbstractContextManager[Any]:
+    ) -> "AbstractContextManager[Any]":
         """Open a synchronous streaming byte writer backed by native multipart uploads."""
         return self._sync_store.open_writer(
             self._qualify(path),
@@ -531,19 +541,19 @@ class ObjectStoreBackend(ObjectStoreBase):
             "version": meta.version,
         }
 
-    async def read_arrow_async(self, path: str | Path, **kwargs: Any) -> ArrowTable:
+    async def read_arrow_async(self, path: str | Path, **kwargs: Any) -> "ArrowTable":
         """Read a Parquet, Arrow IPC, or CSV object into a `pyarrow.Table` asynchronously."""
         file_format = self._resolve_arrow_format(path, kwargs)
         return await read_table_async(self._async_store, self._qualify(path), file_format=file_format, options=kwargs)
 
-    async def write_arrow_async(self, path: str | Path, table: ArrowTable, **kwargs: Any) -> None:
+    async def write_arrow_async(self, path: str | Path, table: "ArrowTable", **kwargs: Any) -> None:
         """Encode off-loop and upload incrementally using native asynchronous I/O."""
         qualified, file_format, integrity, codec_options = self._prepare_arrow_write(path, kwargs)
         await write_batches_async(
             self._async_store, qualified, table, file_format=file_format, options=codec_options, **integrity
         )
 
-    async def write_arrow_cursor_async(self, path: str | Path, cursor: ArrowCursor | Any, **kwargs: Any) -> None:
+    async def write_arrow_cursor_async(self, path: str | Path, cursor: "ArrowCursor | Any", **kwargs: Any) -> None:
         """Write cursor or buffer IPC through the shared off-loop batch encoder."""
         qualified, file_format, integrity, codec_options = self._prepare_arrow_write(path, kwargs)
         await write_batches_async(
@@ -557,7 +567,7 @@ class ObjectStoreBackend(ObjectStoreBase):
         file_format: str = "parquet",
         batch_size: int = 65_536,
         **kwargs: Any,
-    ) -> AsyncIterator[ArrowRecordBatch]:
+    ) -> "AsyncIterator[ArrowRecordBatch]":
         """Return an `AsyncIterator[ArrowRecordBatch]` streaming matching Parquet, IPC, or CSV objects."""
         resolved_format = normalize_arrow_format(file_format, pattern)
         return self._iter_arrow_async(
@@ -577,7 +587,7 @@ class ObjectStoreBackend(ObjectStoreBase):
             return []
         return [self._unqualify(meta.path) for meta in await self._async_store.glob(self._qualify(pattern))]
 
-    def get_stream_async(self, path: str | Path, *, chunk_size: int | None = None) -> AsyncIterator[StorageBuffer]:
+    def get_stream_async(self, path: str | Path, *, chunk_size: int | None = None) -> "AsyncIterator[StorageBuffer]":
         """Return an asynchronous native buffer iterator."""
         return self._async_store.get_stream(self._qualify(path), chunk_size=chunk_size)
 
@@ -589,7 +599,7 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     def open_write_stream_async(
         self, path: str | Path, *, overwrite: bool = True, **kwargs: Any
-    ) -> AbstractAsyncContextManager[Any]:
+    ) -> "AbstractAsyncContextManager[Any]":
         """Open an asynchronous streaming byte writer backed by native multipart uploads."""
         return self._async_store.open_writer(
             self._qualify(path),
@@ -641,7 +651,7 @@ class ObjectStoreBackend(ObjectStoreBase):
         file_format: str = "parquet",
         batch_size: int = 65_536,
         **kwargs: Any,
-    ) -> AsyncIterator[ArrowRecordBatch]:
+    ) -> "AsyncIterator[ArrowRecordBatch]":
         """Yield Arrow record batches asynchronously."""
         for rel_path in await self._resolve_pattern_matches_async(pattern):
             batches = iter_batches_async(
@@ -684,16 +694,16 @@ class ObjectStoreBackend(ObjectStoreBase):
         if "://" not in stripped:
             return stripped
         parsed_in = urlparse(stripped)
-        parsed_store = urlparse(self.store_uri)
+        parsed_store = self._parsed_store_uri
         in_proto = self._normalize_protocol(parsed_in.scheme)
-        store_proto = self._normalize_protocol(parsed_store.scheme or self.protocol)
-        if in_proto != store_proto:
+        if in_proto != self.protocol:
             msg = f"URI scheme {parsed_in.scheme!r} does not match store URI {self.store_uri!r}"
             raise ValueError(msg)
         if in_proto == "file":
-            if parsed_in.netloc and parsed_in.netloc.lower() != "localhost":
-                return unquote(parsed_in.netloc + parsed_in.path)
-            return unquote(parsed_in.path)
+            authority = parsed_in.netloc if parsed_in.netloc.lower() != "localhost" else ""
+            local_path = unquote(authority + parsed_in.path)
+            self._reject_traversal(local_path)
+            return local_path
         if in_proto == "memory":
             if parsed_store.netloc and parsed_in.netloc and parsed_in.netloc != parsed_store.netloc:
                 msg = f"Memory store authority {parsed_in.netloc!r} does not match {self.store_uri!r}"
@@ -703,7 +713,7 @@ class ObjectStoreBackend(ObjectStoreBase):
             msg = f"URI bucket {parsed_in.netloc!r} does not match store URI {self.store_uri!r}"
             raise ValueError(msg)
         rel_path = parsed_in.path.lstrip("/")
-        store_prefix = parsed_store.path.strip("/")
+        store_prefix = self._store_prefix
         if store_prefix and rel_path.startswith(f"{store_prefix}/"):
             rel_path = rel_path[len(store_prefix) + 1 :]
         elif store_prefix and rel_path == store_prefix:
@@ -728,14 +738,8 @@ class ObjectStoreBackend(ObjectStoreBase):
         """Normalize a relative, URI-qualified, or local-root-qualified path into an ObjectStore key."""
         raw_str = path.as_posix() if isinstance(path, Path) else str(path)
         raw_str = self._strip_matching_uri_prefix(raw_str)
-        if self.protocol == "file":
-            parsed = urlparse(self.store_uri)
-            raw_root = (
-                unquote(parsed.netloc + parsed.path)
-                if parsed.netloc and parsed.netloc.lower() != "localhost"
-                else unquote(parsed.path)
-            )
-            local_root = Path(raw_root).resolve()
+        local_root = self._local_root
+        if local_root is not None:
             candidate = Path(raw_str)
             if candidate.is_absolute():
                 resolved_candidate = candidate.resolve()
@@ -882,15 +886,47 @@ class ObjectStoreBackend(ObjectStoreBase):
         return lowered
 
 
+class _DestinationCache(dict[str, Any]):
+    """Leave destination caching to the registry so alias changes take effect immediately."""
+
+    __slots__ = ()
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        return
+
+
+_REGISTRY_LOCK = threading.Lock()
+
+
 class ObjectStoreRegistry(StorageRegistry):
     """SQLSpec `StorageRegistry` resolving `memory://` and cloud URIs through `ObjectStoreBackend`."""
 
-    __slots__ = ("_fallback_registry",)
+    __slots__ = ("_fallback_registry", "_sync_pipeline", "_async_pipeline")
 
     def __init__(self, *, fallback_registry: StorageRegistry | None = None) -> None:
         super().__init__()
+        self._sync_pipeline: SyncStoragePipeline | None = None
+        self._async_pipeline: AsyncStoragePipeline | None = None
         self._fallback_registry = fallback_registry
         self._register_native_backend(self)
+
+    def async_pipeline(self) -> AsyncStoragePipeline:
+        """Reuse a pipeline for the lifetime of this registry."""
+        with _REGISTRY_LOCK:
+            if self._async_pipeline is None:
+                pipeline = AsyncStoragePipeline(registry=self)
+                pipeline._resolved_backend_cache = _DestinationCache()
+                self._async_pipeline = pipeline
+            return self._async_pipeline
+
+    def sync_pipeline(self) -> SyncStoragePipeline:
+        """Reuse a pipeline for the lifetime of this registry."""
+        with _REGISTRY_LOCK:
+            if self._sync_pipeline is None:
+                pipeline = SyncStoragePipeline(registry=self)
+                pipeline._resolved_backend_cache = _DestinationCache()
+                self._sync_pipeline = pipeline
+            return self._sync_pipeline
 
     def clear(self) -> None:
         """Clear registered aliases, cached instances, and custom backends, keeping `"vertebra"`."""
@@ -901,7 +937,7 @@ class ObjectStoreRegistry(StorageRegistry):
         self,
         uri_or_alias: str | Path,
         *,
-        backend: str | type[ObjectStoreProtocol] | StorageBackendFactory | None = None,
+        backend: "str | type[ObjectStoreProtocol] | StorageBackendFactory | None" = None,
         **kwargs: Any,
     ) -> ObjectStoreProtocol:
         """Resolve a storage URI or named alias using native `ObjectStoreBackend` fallback."""
@@ -931,7 +967,7 @@ class ObjectStoreRegistry(StorageRegistry):
         self,
         uri: str,
         *,
-        backend_override: str | type[ObjectStoreProtocol] | StorageBackendFactory | None = None,
+        backend_override: "str | type[ObjectStoreProtocol] | StorageBackendFactory | None" = None,
         **kwargs: Any,
     ) -> ObjectStoreProtocol:
         """Instantiate a backend for `uri`, preferring `ObjectStoreBackend` when third-party stores are absent."""
@@ -943,7 +979,7 @@ class ObjectStoreRegistry(StorageRegistry):
         except SQLSpecMissingDependencyError:
             return cast("ObjectStoreProtocol", ObjectStoreBackend(uri, **kwargs))
 
-    def _determine_backend_class(self, uri: str) -> StorageBackendFactory:
+    def _determine_backend_class(self, uri: str) -> "StorageBackendFactory":
         """Select the backend factory for `uri`, falling back to `ObjectStoreBackend`."""
         scheme = self._scheme(uri)
         if scheme in _NATIVE_ONLY_SCHEMES:
@@ -958,10 +994,11 @@ def get_object_store_registry() -> ObjectStoreRegistry:
     """Return the shared `ObjectStoreRegistry` delegating global aliases to SQLSpec's `storage_registry`."""
     global _OBJECT_STORE_REGISTRY
     reg_mod = ensure_module("sqlspec.storage.registry", package="sqlspec")
-    ObjectStoreRegistry._register_native_backend(reg_mod.storage_registry)
-    if _OBJECT_STORE_REGISTRY is None:
-        _OBJECT_STORE_REGISTRY = ObjectStoreRegistry(fallback_registry=reg_mod.storage_registry)
-    return _OBJECT_STORE_REGISTRY
+    with _REGISTRY_LOCK:
+        ObjectStoreRegistry._register_native_backend(reg_mod.storage_registry)
+        if _OBJECT_STORE_REGISTRY is None:
+            _OBJECT_STORE_REGISTRY = ObjectStoreRegistry(fallback_registry=reg_mod.storage_registry)
+        return _OBJECT_STORE_REGISTRY
 
 
 def register_storage_alias(
@@ -969,7 +1006,7 @@ def register_storage_alias(
     uri_or_store: str | SyncObjectStore | AsyncObjectStore | ObjectStoreBackend,
     *,
     registry: StorageRegistry | None = None,
-    backend: str | type[ObjectStoreProtocol] | StorageBackendFactory | ObjectStoreProtocol | None = None,
+    backend: "str | type[ObjectStoreProtocol] | StorageBackendFactory | ObjectStoreProtocol | None" = None,
     base_path: str = "",
     **kwargs: Any,
 ) -> None:

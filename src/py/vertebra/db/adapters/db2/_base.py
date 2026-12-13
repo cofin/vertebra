@@ -1,7 +1,5 @@
 """Shared no-I/O base class for synchronous and asynchronous IBM Db2 LUW drivers."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from vertebra._vertebra import InterfaceError
@@ -93,7 +91,7 @@ class _DB2DriverBase[ClientT: _DB2ClientShape](CommonDriverMixin[DB2Config]):
         self,
         config: DB2Config,
         *,
-        broker: DriverBroker | None = None,
+        broker: "DriverBroker | None" = None,
         client: ClientT | None = None,
         pool: _DB2PoolShape | None = None,
         owns_pool: bool = False,

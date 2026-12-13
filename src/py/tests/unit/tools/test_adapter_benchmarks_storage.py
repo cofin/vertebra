@@ -1,7 +1,5 @@
 """Unit tests for multicloud ObjectStore standalone benchmark comparators."""
 
-from __future__ import annotations
-
 import asyncio
 from pathlib import Path
 

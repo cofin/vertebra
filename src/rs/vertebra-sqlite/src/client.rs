@@ -3,21 +3,24 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySequence, PyString, PyTuple};
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
 use vertebra_db::py_async::{
-    TaskAwaitable, construct_py_arrow_cursor, spawn_rust_db_task_with_attr_and_cancel,
+    TaskAwaitable, WireResult, construct_py_arrow_cursor, raw_status,
+    spawn_blocking_completion_with_cancel,
 };
 use vertebra_db::py_broker::next_shm_name;
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
+use vertebra_db::wire_encode::{RowWireEncoder, WireOutputFormat, encode_rows};
 
 use crate::arrow_bridge::{ArrowResultPayload, decode_arrow_ipc_or_vtbarrow};
 use crate::config::{SqliteClientConfig, SqliteSynchronous};
 use crate::cursor::{AsyncSQLiteCursor, SyncSQLiteCursor, rows_to_py_list};
 use crate::errors::SqliteClientError;
-use crate::value::{BoundParams, StatementOutcome};
+use crate::value::{BoundParams, PipelineResultItem, SqliteRowsWireEncoder, StatementOutcome};
 use crate::worker::SqlitePool;
 
 pub(crate) const SQLITE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_sqlite_completion_drainer";
@@ -152,6 +155,14 @@ fn arrow_payload_to_py_cursor(py: Python<'_>, payload: ArrowResultPayload) -> Py
     }
 }
 
+fn pipeline_to_py(py: Python<'_>, results: Vec<PipelineResultItem>) -> PyResult<Py<PyList>> {
+    let mut items = Vec::with_capacity(results.len());
+    for result in results {
+        items.push(result.into_py(py)?);
+    }
+    Ok(PyList::new(py, items)?.unbind())
+}
+
 fn names_to_py_tuple<'py>(py: Python<'py>, columns: &[String]) -> PyResult<Bound<'py, PyTuple>> {
     PyTuple::new(
         py,
@@ -161,16 +172,74 @@ fn names_to_py_tuple<'py>(py: Python<'py>, columns: &[String]) -> PyResult<Bound
     )
 }
 
+fn raw_json_mode(mode: &str) -> PyResult<bool> {
+    match mode {
+        "decode" => Ok(false),
+        "raw" => Ok(true),
+        _ => Err(PyValueError::new_err(
+            "json_decode_mode must be 'decode' or 'raw'",
+        )),
+    }
+}
+
 fn outcome_to_rows<'py>(
     py: Python<'py>,
-    outcome: StatementOutcome,
+    result: SqliteRowsWireEncoder,
 ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyTuple>)> {
-    let Some(columns) = outcome.columns else {
-        return Ok((PyList::empty(py), PyTuple::empty(py)));
+    let names = names_to_py_tuple(py, result.column_names())?;
+    let rows = if result.json_columns.is_empty() {
+        rows_to_py_list(py, result.outcome.rows)?
+    } else {
+        result.to_raw_rows(py)?
     };
-    let names = names_to_py_tuple(py, &columns)?;
-    let rows = rows_to_py_list(py, outcome.rows)?;
     Ok((rows, names))
+}
+
+/// Project the result after releasing the SQLite connection, while Python is detached.
+fn query_projected<T>(
+    pool: &SqlitePool,
+    op_id: u64,
+    sql: &str,
+    params: BoundParams,
+    track_json: bool,
+    project: impl FnOnce(SqliteRowsWireEncoder) -> T,
+) -> Result<(i64, T), SqliteClientError> {
+    let mut json_columns = Vec::new();
+    let outcome =
+        pool.run_with_json_columns(op_id, sql, params, track_json.then_some(&mut json_columns))?;
+    let rowid = outcome.lastrowid.unwrap_or(0);
+    Ok((
+        rowid,
+        project(SqliteRowsWireEncoder {
+            outcome,
+            json_columns,
+        }),
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum WireQuery {
+    Rows(WireOutputFormat),
+    JsonValue,
+}
+
+impl WireQuery {
+    fn encode(self, rows: SqliteRowsWireEncoder) -> WireResult {
+        let row_count = if rows.outcome.columns.is_none() {
+            rows.outcome.rowcount.max(0) as u64
+        } else {
+            rows.row_count() as u64
+        };
+        let (format, payload) = match self {
+            Self::Rows(format) => (format, encode_rows(&rows, format).map(Some)),
+            Self::JsonValue => (WireOutputFormat::JsonBytes, rows.into_raw_json_value()),
+        };
+        WireResult {
+            payload,
+            format,
+            row_count,
+        }
+    }
 }
 
 fn outcome_to_dicts<'py>(
@@ -235,14 +304,43 @@ impl SyncSQLiteClient {
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<StatementOutcome> {
+        self.run_projected(py, sql, params, false, |rows| rows.outcome)
+    }
+
+    fn run_projected<T: Send>(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        track_json: bool,
+        project: impl FnOnce(SqliteRowsWireEncoder) -> T + Send,
+    ) -> PyResult<T> {
         let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
         let pool = &self.pool;
-        let outcome = py
-            .detach(|| pool.run(sql, bound))
+        let (rowid, value) = py
+            .detach(|| query_projected(pool, pool.sync_op_id(), sql, bound, track_json, project))
             .map_err(|e| e.into_py_err(py))?;
-        self.last_statement_rowid
-            .store(outcome.lastrowid.unwrap_or(0), Ordering::Release);
-        Ok(outcome)
+        self.last_statement_rowid.store(rowid, Ordering::Release);
+        Ok(value)
+    }
+
+    fn fetch_response(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        let encoded = self.run_projected(
+            py,
+            sql,
+            params,
+            matches!(query, WireQuery::Rows(_)),
+            |rows| query.encode(rows),
+        )?;
+        encoded.into_response(py, status)
     }
 }
 
@@ -367,11 +465,7 @@ impl SyncSQLiteClient {
             .detach(move || pool.execute_pipeline(ops, use_savepoint))
             .map_err(|e| e.into_py_err(py))?;
 
-        let py_list = PyList::empty(py);
-        for item in results {
-            py_list.append(item.into_py(py)?)?;
-        }
-        Ok(py_list.unbind())
+        pipeline_to_py(py, results)
     }
 
     #[pyo3(signature = (sql, params = None, *, batch_size = 8192))]
@@ -477,15 +571,76 @@ impl SyncSQLiteClient {
         SyncSQLiteCursor::new(Arc::clone(&self.pool), lazy_begin)
     }
 
-    #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
+    #[pyo3(signature = (sql, params = None, *, json_decode_mode="decode"), text_signature = "($self, sql, params=(), *, json_decode_mode='decode')")]
     pub fn fetch_rows<'py>(
         &self,
         py: Python<'py>,
         sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
+        params: Option<&Bound<'_, PyAny>>,
+        json_decode_mode: &str,
     ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyTuple>)> {
-        let outcome = self.run_once(py, sql, params)?;
-        outcome_to_rows(py, outcome)
+        let raw = raw_json_mode(json_decode_mode)?;
+        let rows = self.run_projected(py, sql, params, raw, std::convert::identity)?;
+        outcome_to_rows(py, rows)
+    }
+
+    #[pyo3(signature = (sql, params, schema_type, *, json_decode_mode="decode"))]
+    pub fn fetch_structs<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        schema_type: &Bound<'py, PyAny>,
+        json_decode_mode: &str,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let raw = raw_json_mode(json_decode_mode)?;
+        let rows = self.run_projected(py, sql, params, raw, std::convert::identity)?;
+        rows.to_structs(py, schema_type)
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    pub fn fetch_json_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_response(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    pub fn fetch_msgpack_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_response(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    pub fn fetch_raw_json_value<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_response(py, sql, params, status, WireQuery::JsonValue)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
@@ -540,29 +695,73 @@ impl AsyncSQLiteClient {
     where
         M: FnOnce(Python<'_>, StatementOutcome) -> PyResult<Py<PyAny>> + Send + 'static,
     {
-        let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
-        let pool = Arc::clone(&self.pool);
-        let sql_owned = sql.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
-        let last_rowid = Arc::clone(&self.last_statement_rowid);
+        self.spawn_projected(py, sql, params, false, |rows| rows.outcome, map_ok)
+    }
 
-        spawn_rust_db_task_with_attr_and_cancel(
+    fn fetch_response<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        let status = raw_status(status)?;
+        self.spawn_projected(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || pool.run_with_op_id(op_id, &sql_owned, bound))
-                    .await
-                    .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
-            move |py, outcome| {
-                last_rowid.store(outcome.lastrowid.unwrap_or(0), Ordering::Release);
-                map_ok(py, outcome)
-            },
+            sql,
+            params,
+            matches!(query, WireQuery::Rows(_)),
+            move |rows| query.encode(rows),
+            move |py, encoded| encoded.into_response(py, status),
+        )
+    }
+
+    fn spawn_operation<'py, T: Send + 'static>(
+        &self,
+        py: Python<'py>,
+        run: impl FnOnce(&SqlitePool, u64) -> Result<T, SqliteClientError> + Send + 'static,
+        map_ok: impl FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        let pool = Arc::clone(&self.pool);
+        let cancel_pool = Arc::clone(&self.pool);
+        let op_id = pool.next_op_id();
+        spawn_blocking_completion_with_cancel(
+            py,
+            move || run(&pool, op_id),
+            map_ok,
             |py, err| err.into_py_err(py),
             move || {
                 cancel_pool.cancel_operation(op_id);
             },
             SQLITE_COMPLETION_DRAINER_ATTR,
+        )
+        .inspect_err(|_| self.pool.discard_op(op_id))
+    }
+
+    fn spawn_projected<'py, T: Send + 'static, M>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        track_json: bool,
+        project: impl FnOnce(SqliteRowsWireEncoder) -> T + Send + 'static,
+        map_ok: M,
+    ) -> PyResult<Bound<'py, TaskAwaitable>>
+    where
+        M: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
+    {
+        let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
+        let sql_owned = sql.to_string();
+        let last_rowid = Arc::clone(&self.last_statement_rowid);
+
+        self.spawn_operation(
+            py,
+            move |pool, op_id| query_projected(pool, op_id, &sql_owned, bound, track_json, project),
+            move |py, (rowid, value)| {
+                last_rowid.store(rowid, Ordering::Release);
+                map_ok(py, value)
+            },
         )
     }
 }
@@ -654,26 +853,12 @@ impl AsyncSQLiteClient {
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
-        let pool = Arc::clone(&self.pool);
         let sql_owned = sql.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        self.spawn_operation(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.execute_with_op_id(op_id, sql_owned, bound)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move |pool, op_id| pool.execute_with_op_id(op_id, sql_owned, bound),
             |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
@@ -684,26 +869,12 @@ impl AsyncSQLiteClient {
         params_seq: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let seq = extract_params_sequence(params_seq).map_err(|e| e.into_py_err(py))?;
-        let pool = Arc::clone(&self.pool);
         let sql_owned = sql.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        self.spawn_operation(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.execute_many_with_op_id(op_id, sql_owned, seq)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move |pool, op_id| pool.execute_many_with_op_id(op_id, sql_owned, seq),
             |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
@@ -712,26 +883,12 @@ impl AsyncSQLiteClient {
         py: Python<'py>,
         sql_script: &str,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let pool = Arc::clone(&self.pool);
         let script_owned = sql_script.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        self.spawn_operation(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.execute_script_with_op_id(op_id, script_owned)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move |pool, op_id| pool.execute_script_with_op_id(op_id, script_owned),
             |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
@@ -743,31 +900,11 @@ impl AsyncSQLiteClient {
         use_savepoint: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let ops = extract_operations(operations).map_err(|e| e.into_py_err(py))?;
-        let pool = Arc::clone(&self.pool);
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        self.spawn_operation(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.execute_pipeline_with_op_id(op_id, ops, use_savepoint)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
-            |py, results| {
-                let py_list = PyList::empty(py);
-                for item in results {
-                    py_list.append(item.into_py(py)?)?;
-                }
-                Ok(py_list.unbind().into_any())
-            },
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
+            move |pool, op_id| pool.execute_pipeline_with_op_id(op_id, ops, use_savepoint),
+            |py, results| pipeline_to_py(py, results).map(Py::into_any),
         )
     }
 
@@ -780,26 +917,12 @@ impl AsyncSQLiteClient {
         batch_size: usize,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
-        let pool = Arc::clone(&self.pool);
         let sql_owned = sql.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        self.spawn_operation(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.select_to_arrow_with_op_id(op_id, sql_owned, bound, batch_size)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move |pool, op_id| pool.select_to_arrow_with_op_id(op_id, sql_owned, bound, batch_size),
             arrow_payload_to_py_cursor,
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
@@ -812,26 +935,14 @@ impl AsyncSQLiteClient {
         columns: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let input = extract_sqlite_arrow_input(py, source).map_err(|e| e.into_py_err(py))?;
-        let pool = Arc::clone(&self.pool);
         let tbl_owned = table_name.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        self.spawn_operation(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.load_from_arrow_input_with_op_id(op_id, tbl_owned, input, columns)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
+            move |pool, op_id| {
+                pool.load_from_arrow_input_with_op_id(op_id, tbl_owned, input, columns)
             },
             |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
@@ -843,26 +954,14 @@ impl AsyncSQLiteClient {
         pages_per_step: i32,
         sleep_ms: u64,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let pool = Arc::clone(&self.pool);
         let target_owned = target_path.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        self.spawn_operation(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.backup_to_with_op_id(op_id, target_owned, pages_per_step, sleep_ms)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
+            move |pool, op_id| {
+                pool.backup_to_with_op_id(op_id, target_owned, pages_per_step, sleep_ms)
             },
             |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
@@ -874,114 +973,48 @@ impl AsyncSQLiteClient {
         pages_per_step: i32,
         sleep_ms: u64,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let pool = Arc::clone(&self.pool);
         let source_owned = source_path.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        self.spawn_operation(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.restore_from_with_op_id(op_id, source_owned, pages_per_step, sleep_ms)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
+            move |pool, op_id| {
+                pool.restore_from_with_op_id(op_id, source_owned, pages_per_step, sleep_ms)
             },
             |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
     #[pyo3(signature = (mode = "IMMEDIATE"))]
     pub fn begin<'py>(&self, py: Python<'py>, mode: &str) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let pool = Arc::clone(&self.pool);
         let mode_owned = mode.to_string();
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        self.spawn_operation(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || pool.begin_with_op_id(op_id, mode_owned))
-                    .await
-                    .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move |pool, op_id| pool.begin_with_op_id(op_id, mode_owned),
             |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
 
     pub fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let pool = Arc::clone(&self.pool);
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
-
-        spawn_rust_db_task_with_attr_and_cancel(
-            py,
-            async move {
-                tokio::task::spawn_blocking(move || pool.commit_with_op_id(op_id))
-                    .await
-                    .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
-            |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
-        )
+        self.spawn_operation(py, SqlitePool::commit_with_op_id, |py, ()| Ok(py.None()))
     }
 
     pub fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let pool = Arc::clone(&self.pool);
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
-
-        spawn_rust_db_task_with_attr_and_cancel(
-            py,
-            async move {
-                tokio::task::spawn_blocking(move || pool.rollback_with_op_id(op_id))
-                    .await
-                    .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
-            |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
-            SQLITE_COMPLETION_DRAINER_ATTR,
-        )
+        self.spawn_operation(py, SqlitePool::rollback_with_op_id, |py, ()| Ok(py.None()))
     }
 
     pub fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
         let pool = Arc::clone(&self.pool);
-        let op_id = pool.next_op_id();
-        let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.close();
-                    Ok::<(), SqliteClientError>(())
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
+            move || {
+                pool.close();
+                Ok::<(), SqliteClientError>(())
             },
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
-            move || {
-                cancel_pool.cancel_operation(op_id);
-            },
+            || {},
             SQLITE_COMPLETION_DRAINER_ATTR,
         )
     }
@@ -998,17 +1031,91 @@ impl AsyncSQLiteClient {
         AsyncSQLiteCursor::new(Arc::clone(&self.pool), lazy_begin)
     }
 
-    #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
+    #[pyo3(signature = (sql, params = None, *, json_decode_mode="decode"), text_signature = "($self, sql, params=(), *, json_decode_mode='decode')")]
     pub fn fetch_rows<'py>(
         &self,
         py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
+        json_decode_mode: &str,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        self.spawn_single_call(py, sql, params, |py, outcome| {
-            let (rows, names) = outcome_to_rows(py, outcome)?;
-            Ok((rows, names).into_pyobject(py)?.into_any().unbind())
+        let raw = raw_json_mode(json_decode_mode)?;
+        self.spawn_projected(py, sql, params, raw, std::convert::identity, |py, rows| {
+            Ok(outcome_to_rows(py, rows)?
+                .into_pyobject(py)?
+                .into_any()
+                .unbind())
         })
+    }
+
+    #[pyo3(signature = (sql, params, schema_type, *, json_decode_mode="decode"))]
+    pub fn fetch_structs<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        schema_type: Py<PyAny>,
+        json_decode_mode: &str,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        let raw = raw_json_mode(json_decode_mode)?;
+        self.spawn_projected(
+            py,
+            sql,
+            params,
+            raw,
+            std::convert::identity,
+            move |py, rows| {
+                Ok(rows
+                    .to_structs(py, schema_type.bind(py))?
+                    .into_any()
+                    .unbind())
+            },
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    pub fn fetch_json_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        self.fetch_response(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    pub fn fetch_msgpack_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        self.fetch_response(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    pub fn fetch_raw_json_value<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        self.fetch_response(py, sql, params, status, WireQuery::JsonValue)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]

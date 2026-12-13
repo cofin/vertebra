@@ -1,7 +1,5 @@
 """Offline unit tests for benchmark load drivers and Docker command builders."""
 
-from __future__ import annotations
-
 import json
 import subprocess
 from pathlib import Path
@@ -111,6 +109,47 @@ def test_oha_driver_closed_loop_and_open_loop_commands_and_parse(monkeypatch: py
     closed_parsed = driver.parse_output(sample_json, closed_cfg)
     assert closed_parsed["load_mode"] == "closed_loop"
     assert closed_parsed["target_rps"] is None
+
+
+def test_h2load_reports_measured_percentiles() -> None:
+    stdout = """finished in 1.00s, 1424.00 req/s, 100.23KB/s
+requests: 1424 total, 1425 started, 1424 done, 1424 succeeded, 0 failed, 0 errored, 0 timeout
+                 min         max         median      p95         p99         mean        sd         +/- sd
+request     :      167us     11.07ms       552us      1.36ms      3.58ms       689us       677us    95.08%
+"""
+    parsed = H2LoadDriver().parse_output(stdout, LoadConfig(url="http://127.0.0.1:8023/"))
+    assert parsed["latency_mean_s"] == pytest.approx(0.000689)
+    assert parsed["latency_p50_s"] == pytest.approx(0.000552)
+    assert parsed["latency_p95_s"] == pytest.approx(0.00136)
+    assert parsed["latency_p99_s"] == pytest.approx(0.00358)
+    assert parsed["latency_max_s"] == pytest.approx(0.01107)
+    failed = stdout.replace("1424 succeeded, 0 failed", "0 succeeded, 1424 failed")
+    with pytest.raises(ValueError, match="no successful requests"):
+        H2LoadDriver().parse_output(failed, LoadConfig(url="http://127.0.0.1:8023/"))
+
+
+def test_h2load_sends_scenario_body_and_removes_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = LoadConfig(url="http://127.0.0.1:8023/echo", method="POST", body="echo" * 256)
+    sent: list[Path] = []
+
+    def capture(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        payload = Path(args[args.index("-d") + 1])
+        sent.append(payload)
+        assert payload.read_text(encoding="utf-8") == config.body
+        assert args[-1] == config.url
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr("tools.benchmarks.drivers.shutil.which", lambda _: "/bin/h2load")
+    monkeypatch.setattr("tools.benchmarks.drivers.subprocess.run", capture)
+    with pytest.raises(subprocess.CalledProcessError):
+        H2LoadDriver().run(config)
+    assert len(sent) == 1
+    assert not sent[0].exists()
+
+
+def test_h2load_preserves_method_without_body() -> None:
+    cmd = H2LoadDriver().build_command(LoadConfig(url="https://localhost/echo", method="POST"))
+    assert cmd[cmd.index("-H") + 1] == ":method: POST"
 
 
 @pytest.mark.parametrize(

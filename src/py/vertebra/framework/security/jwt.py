@@ -1,7 +1,5 @@
 """HMAC JWT authentication guard, asymmetric JWKS verifier, and Bearer token parser."""
 
-from __future__ import annotations
-
 import math
 import threading
 import time
@@ -93,7 +91,7 @@ class JWTAuthGuard:
         *,
         issuer: str | None = None,
         audience: str | tuple[str, ...] | None = None,
-    ) -> AuthenticatedPrincipal:
+    ) -> "AuthenticatedPrincipal":
         """Validate an HMAC JWT string synchronously and return an ``AuthenticatedPrincipal``.
 
         ``issuer`` and ``audience`` set the expected values for this call and
@@ -114,7 +112,7 @@ class JWTAuthGuard:
         issuer: str | None = None,
         audience: str | tuple[str, ...] | None = None,
         revocation: AccessTokenRevocationStore | None = None,
-    ) -> AuthenticatedPrincipal:
+    ) -> "AuthenticatedPrincipal":
         """Validate an HMAC JWT string asynchronously, enforcing ``jti`` presence and fail-closed revocation."""
         claims = self._verify_claims_sync(token, issuer=issuer, audience=audience)
         effective_revocation = revocation if revocation is not None else self._revocation
@@ -132,7 +130,7 @@ class JWTAuthGuard:
         *,
         issuer: str | None = None,
         audience: str | tuple[str, ...] | None = None,
-    ) -> AuthenticatedPrincipal | None:
+    ) -> "AuthenticatedPrincipal | None":
         """Validate an Authorization header synchronously, returning None when absent/non-Bearer or raising ValueError.
 
         ``issuer`` and ``audience`` are passed to ``verify_token``.
@@ -152,7 +150,7 @@ class JWTAuthGuard:
         issuer: str | None = None,
         audience: str | tuple[str, ...] | None = None,
         revocation: AccessTokenRevocationStore | None = None,
-    ) -> AuthenticatedPrincipal | None:
+    ) -> "AuthenticatedPrincipal | None":
         """Validate an Authorization header asynchronously with optional access-token JTI revocation."""
         token = _extract_bearer_token(header_value, scheme=self._scheme)
         if token is None:
@@ -224,11 +222,11 @@ class JWKSVerifier:
 
     def __init__(
         self,
-        config: JWKSConfig,
+        config: "JWKSConfig",
         *,
-        async_client: AsyncHttpRequester | None = None,
-        sync_client: SyncHttpRequester | None = None,
-        clock: Callable[[], float] | None = None,
+        async_client: "AsyncHttpRequester | None" = None,
+        sync_client: "SyncHttpRequester | None" = None,
+        clock: "Callable[[], float] | None" = None,
         revocation: AccessTokenRevocationStore | None = None,
         require_jti: bool = False,
     ) -> None:
@@ -270,7 +268,7 @@ class JWKSVerifier:
         self._sync_lock = threading.Lock()
 
     @property
-    def config(self) -> JWKSConfig:
+    def config(self) -> "JWKSConfig":
         """Active ``JWKSConfig`` governing key caching and claim validation."""
         return self._config
 
@@ -291,7 +289,7 @@ class JWKSVerifier:
         issuer: str | None = None,
         audience: str | tuple[str, ...] | None = None,
         revocation: AccessTokenRevocationStore | None = None,
-    ) -> AuthenticatedPrincipal:
+    ) -> "AuthenticatedPrincipal":
         """Asynchronously verify a JWT against cached or refreshed JWKS keys and optional revocation store.
 
         ``issuer`` and ``audience`` set the expected values for this call and
@@ -324,7 +322,7 @@ class JWKSVerifier:
         *,
         issuer: str | None = None,
         audience: str | tuple[str, ...] | None = None,
-    ) -> AuthenticatedPrincipal:
+    ) -> "AuthenticatedPrincipal":
         """Synchronously verify a JWT against cached or refreshed JWKS keys.
 
         ``issuer`` and ``audience`` set the expected values for this call and
@@ -356,7 +354,7 @@ class JWKSVerifier:
         issuer: str | None = None,
         audience: str | tuple[str, ...] | None = None,
         revocation: AccessTokenRevocationStore | None = None,
-    ) -> AuthenticatedPrincipal | None:
+    ) -> "AuthenticatedPrincipal | None":
         """Verify an Authorization Bearer header, returning None when absent or non-Bearer.
 
         ``issuer``, ``audience``, and ``revocation`` are passed to ``verify_token``.
@@ -503,7 +501,7 @@ class JWKSVerifier:
         kid: str | None,
         issuer: str | None,
         audience: str | tuple[str, ...] | None,
-    ) -> AuthenticatedPrincipal:
+    ) -> "AuthenticatedPrincipal":
         """Decode a token, checking key presence, audience, optional lifetime ceiling, and subject presence."""
         if signing_key is None:
             msg = f"Unrecognized JWKS key id: {kid!r}"
@@ -584,7 +582,7 @@ def _is_finite_numeric(value: Any) -> TypeGuard[int | float]:
     return type(value) is int or (isinstance(value, float) and math.isfinite(value))
 
 
-def _require_jti_claim(claims: Mapping[str, Any]) -> str:
+def _require_jti_claim(claims: "Mapping[str, Any]") -> str:
     """Validate and return a non-empty string ``jti`` claim or raise 401 ``NotAuthorizedException``."""
     raw_jti = claims.get("jti")
     if not isinstance(raw_jti, str) or not raw_jti.strip():
@@ -594,7 +592,7 @@ def _require_jti_claim(claims: Mapping[str, Any]) -> str:
 
 
 async def _check_revocation_async(
-    claims: Mapping[str, Any],
+    claims: "Mapping[str, Any]",
     *,
     revocation: AccessTokenRevocationStore | None,
     require_jti: bool,

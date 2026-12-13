@@ -1,0 +1,112 @@
+type AbortSignalCtor = abstract new (...args: never[]) => unknown;
+let cachedRequestSignalCtor: AbortSignalCtor | null | undefined;
+
+export function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new Error("The operation was aborted");
+}
+
+export function assertNotAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw abortReason(signal);
+  }
+}
+
+export function isRequestCompatibleSignal(signal: AbortSignal): boolean {
+  if (typeof Request === "undefined") {
+    return true;
+  }
+  if (cachedRequestSignalCtor === undefined) {
+    try {
+      const probe = new Request("http://localhost");
+      const ctor = probe.signal?.constructor;
+      cachedRequestSignalCtor = typeof ctor === "function" ? (ctor as AbortSignalCtor) : null;
+    } catch {
+      cachedRequestSignalCtor = null;
+    }
+  }
+  return cachedRequestSignalCtor === null ? true : signal instanceof cachedRequestSignalCtor;
+}
+
+export async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    throw abortReason(signal);
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      reject(abortReason(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+export function forwardAbort(source: AbortSignal, target: AbortController): () => void {
+  const onAbort = () => target.abort(abortReason(source));
+  if (source.aborted) {
+    onAbort();
+    return () => undefined;
+  }
+  source.addEventListener("abort", onAbort, { once: true });
+  return () => source.removeEventListener("abort", onAbort);
+}
+
+/** Combine signals from different realms without passing incompatible signals to AbortSignal.any. */
+export function combineSignals(
+  primary: AbortSignal,
+  secondary?: AbortSignal,
+): { readonly signal: AbortSignal; readonly cleanup?: () => void } {
+  if (!secondary) return { signal: primary };
+  if (
+    typeof AbortSignal !== "undefined" &&
+    typeof AbortSignal.any === "function" &&
+    isRequestCompatibleSignal(primary) &&
+    isRequestCompatibleSignal(secondary)
+  ) {
+    return { signal: AbortSignal.any([primary, secondary]) };
+  }
+
+  const controller = new AbortController();
+  if (primary.aborted || secondary.aborted) {
+    controller.abort(abortReason(primary.aborted ? primary : secondary));
+    return { signal: controller.signal };
+  }
+  const detachPrimary = forwardAbort(primary, controller);
+  const detachSecondary = forwardAbort(secondary, controller);
+  function cleanup(): void {
+    detachPrimary();
+    detachSecondary();
+    controller.signal.removeEventListener("abort", cleanup);
+  }
+  controller.signal.addEventListener("abort", cleanup, { once: true });
+  return { signal: controller.signal, cleanup };
+}
+
+export function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (!signal) {
+      setTimeout(resolve, ms);
+      return;
+    }
+    assertNotAborted(signal);
+    const abort = () => {
+      clearTimeout(timer);
+      reject(abortReason(signal));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}

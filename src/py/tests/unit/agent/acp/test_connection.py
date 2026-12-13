@@ -1,7 +1,5 @@
 """Unit tests for bidirectional ACPConnection framing, cancellation, and error bounds."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import anyio

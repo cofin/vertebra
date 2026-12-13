@@ -1,7 +1,5 @@
 """Synchronous native MySQL 8.4/9 and MariaDB driver backed by `vertebra._mysql`."""
 
-from __future__ import annotations
-
 import contextlib
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -36,14 +34,14 @@ __all__ = (
 class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[MySQLConfig]):
     """Synchronous MySQL 8.4/9 and MariaDB driver backed by `vertebra._mysql.SyncMySQLClient`."""
 
-    _client: SyncMySQLClient | None
+    _client: "SyncMySQLClient | None"
 
     @property
-    def raw_client(self) -> SyncMySQLClient:
+    def raw_client(self) -> "SyncMySQLClient":
         """Return the underlying native MySQL client instance."""
         return self._get_client()
 
-    def cursor(self, *, lazy_begin: bool = False) -> SyncMySQLCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "SyncMySQLCursor":
         """Return a native `SyncMySQLCursor` bound to this driver's client."""
         self._ensure_open()
         return self._get_client().cursor(lazy_begin=lazy_begin)
@@ -76,7 +74,7 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
     ) -> None:
         """Start an explicit transaction on a pinned connection."""
 
-        def _op(client: SyncMySQLClient) -> None:
+        def _op(client: "SyncMySQLClient") -> None:
             try:
                 client.begin(isolation_level, readonly)
             except TypeError:
@@ -174,6 +172,17 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         """Execute a DML or DDL statement and return the affected row count."""
         cur = self._execute_cursor(sql, parameters)
         return max(int(cur.rowcount), 0)
+
+    def execute_dml(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[int, int | None]:
+        """Return the affected row count and this statement's generated ID, if any."""
+        result = self._run_with_client(lambda client: client.execute_dml(sql, parameters or ()), map_errors=False)
+        self._lastrowid = result[1]
+        return result
 
     def execute_many(
         self,
@@ -425,7 +434,7 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> SyncMySQLCursor:
+    ) -> "SyncMySQLCursor":
         self._ensure_open()
         bound = parameters or ()
         cur = self._run_with_client(
@@ -445,7 +454,7 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
                 client.release_lease()
             client.close()
 
-    def _get_client(self, *, force_refresh: bool = False) -> SyncMySQLClient:
+    def _get_client(self, *, force_refresh: bool = False) -> "SyncMySQLClient":
         self._ensure_open()
         token: str | None = None
         if self._client is not None:
@@ -488,7 +497,7 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
 
     def _run_with_client[T](
         self,
-        op: Callable[[SyncMySQLClient], T],
+        op: "Callable[[SyncMySQLClient], T]",
         *,
         map_errors: bool = True,
     ) -> T:

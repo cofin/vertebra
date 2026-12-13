@@ -1,7 +1,5 @@
 """Unit tests for PostgreSQL native LISTEN/NOTIFY, event hooks, and notification sources."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import gc

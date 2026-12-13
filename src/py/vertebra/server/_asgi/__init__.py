@@ -1,13 +1,11 @@
 """ASGI 3.0 server package for Vertebra."""
 
-from vertebra._vertebra import AsgiScope
+from vertebra._vertebra import AsgiScope, AsgiStreamChannel
 from vertebra.server._asgi._queues import (
     AsgiProtocolError,
     AsgiReceive,
     AsgiResponse,
     AsgiSend,
-    AsgiStreamReceive,
-    AsgiStreamSend,
     ChunkCallback,
 )
 from vertebra.server._asgi._runner import (
@@ -56,8 +54,7 @@ __all__ = (
     "AsgiRunner",
     "AsgiScope",
     "AsgiSend",
-    "AsgiStreamReceive",
-    "AsgiStreamSend",
+    "AsgiStreamChannel",
     "AsgiWebSocketRegistry",
     "AsgiWebSocketRequest",
     "AsgiWebSocketTarget",

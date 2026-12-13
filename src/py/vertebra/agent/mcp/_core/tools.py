@@ -1,7 +1,5 @@
 """Tool listing, invocation, confirmation, continuation, and output formatting mixin for ``MCPCore``."""
 
-from __future__ import annotations
-
 import dataclasses
 import functools
 import hashlib
@@ -13,6 +11,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, NoReturn, Union, cast, 
 
 import anyio.to_thread
 import msgspec
+from msgspec.inspect import is_struct
 
 from vertebra.agent.core.context import (
     AgentContext,
@@ -120,7 +119,7 @@ class ToolHandlers(CoreBase):
 
     @staticmethod
     async def _project_tool_result(
-        bindings: tuple[ExtensionBinding, ...], name: str, result: dict[str, Any], caller: AgentContext
+        bindings: "tuple[ExtensionBinding, ...]", name: str, result: dict[str, Any], caller: AgentContext
     ) -> dict[str, Any]:
         for binding in bindings:
             if binding.project_tool_result is not None:
@@ -172,7 +171,7 @@ class ToolHandlers(CoreBase):
         params: Mapping[str, Any],
         caller: AgentContext | None,
         exposure: ToolExposure,
-    ) -> tuple[dict[str, Any], tuple[ExtensionBinding, ...], bool, bool, bool, dict[str, Any] | None]:
+    ) -> "tuple[dict[str, Any], tuple[ExtensionBinding, ...], bool, bool, bool, dict[str, Any] | None]":
         active_bindings = self._active_tool_bindings(caller) if exposure == "mcp" else ()
         for binding in active_bindings:
             if binding.before_tool_call is not None and caller is not None:
@@ -211,7 +210,7 @@ class ToolHandlers(CoreBase):
 
     async def _enforce_tool_confirmation(
         self,
-        target_tool: Tool,
+        target_tool: "Tool",
         tool_name: str,
         call_id: str,
         arguments: dict[str, Any],
@@ -245,12 +244,12 @@ class ToolHandlers(CoreBase):
 
     async def _maybe_promote_tool_task(
         self,
-        target_tool: Tool,
+        target_tool: "Tool",
         spec: ToolSpec,
         arguments: dict[str, Any],
         meta: Any,
         caller: AgentContext | None,
-        active_bindings: tuple[ExtensionBinding, ...],
+        active_bindings: "tuple[ExtensionBinding, ...]",
         *,
         stateless: bool,
         allow_background: bool,
@@ -588,7 +587,7 @@ class ToolHandlers(CoreBase):
 
     async def _invoke_tool_with_di(
         self,
-        target_tool: Tool,
+        target_tool: "Tool",
         arguments: dict[str, Any],
         exec_ctx: AgentContext | None,
         caller: AgentContext | None,
@@ -599,7 +598,9 @@ class ToolHandlers(CoreBase):
             return await self._invoke_with_context(target_tool.call, exec_ctx, caller, arguments, context=exec_ctx)
 
         mcp_registry = self._get_mcp_di_registry(eff_registry)
-        bindings = mcp_registry.resolve_callable_bindings(target_tool.fn)
+        bindings = mcp_registry.resolve_callable_bindings(
+            target_tool.fn, signature=target_tool.signature, hints=target_tool.resolved_hints
+        )
         di_bindings = [
             binding
             for binding in bindings
@@ -778,7 +779,7 @@ class ToolHandlers(CoreBase):
 
     async def _resolve_declarative_elicitations(
         self,
-        target_tool: Tool,
+        target_tool: "Tool",
         arguments: dict[str, Any],
         params: Mapping[str, Any],
         caller: AgentContext | None,
@@ -1159,7 +1160,7 @@ class ToolHandlers(CoreBase):
         if isinstance(raw_result, (TextContent, BlobContent, ResourceLinkContent, EmbeddedResourceContent)):
             return {"content": [self._format_content(raw_result)], "isError": is_error}
 
-        if isinstance(raw_result, msgspec.Struct):
+        if is_struct(raw_result):
             encoded = encode_json_bytes(raw_result)
             structured = decode_json(encoded)
             content.append({"type": "text", "text": encoded.decode("utf-8")})
@@ -1247,11 +1248,11 @@ class ToolHandlers(CoreBase):
 _MCP_CONTENT_BLOCK_TYPES: Final[frozenset[str]] = frozenset({"text", "image", "audio", "resource", "resource_link"})
 
 
-def _tool_elicit_parameters(target_tool: Tool) -> tuple[ElicitParameter, ...]:
+def _tool_elicit_parameters(target_tool: "Tool") -> tuple[ElicitParameter, ...]:
     cached = target_tool._cached_elicit_parameters
     if cached is not None:
         return cast("tuple[ElicitParameter, ...]", cached)
-    extracted = extract_elicit_parameters(target_tool.fn, target_tool._all_hints)
+    extracted = extract_elicit_parameters(target_tool.fn, target_tool.resolved_hints)
     target_tool._cached_elicit_parameters = extracted
     return extracted
 

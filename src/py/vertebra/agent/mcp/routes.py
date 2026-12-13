@@ -5,8 +5,6 @@ request validation, Origin checking, ETag 304 Not Modified caching, and JSON-RPC
 dispatch to MCPCore.
 """
 
-from __future__ import annotations
-
 import contextlib
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
@@ -51,7 +49,7 @@ if TYPE_CHECKING:
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.mcp.auth import MCPAuthPolicy
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
 
 __all__ = [
     "CACHEABLE_METHODS",
@@ -68,11 +66,11 @@ __all__ = [
 _logger = logging.getLogger(__name__)
 
 
-class MCPBindingsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class MCPBindingsConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Opt into public static discovery, HTTP bearer authorization, and per-tool scope step-up."""
 
     server_card: MCPServerCard | None = None
-    authorization: MCPAuthPolicy | None = None
+    authorization: "MCPAuthPolicy | None" = None
     tool_scopes: Mapping[str, Sequence[str]] | None = None
     resource_metadata_url: str | None = None
 
@@ -251,7 +249,7 @@ class MCPHttpHandler:
         return MCPHttpResponse(status=status, headers=headers, body=body)
 
     async def request_context(
-        self, scope: Mapping[str, Any], headers: Mapping[str, str], identity_source: IdentitySource | None
+        self, scope: Mapping[str, Any], headers: Mapping[str, str], identity_source: "IdentitySource | None"
     ) -> AgentContext:
         """Build one request-local context from native connection metadata and the application resolver.
 
@@ -276,13 +274,13 @@ class MCPHttpHandler:
             metadata=transport_metadata,
         )
 
-    def mount(self, app: Vertebra, *, identity_source: IdentitySource | None = None) -> None:
+    def mount(self, app: "Vertebra", *, identity_source: "IdentitySource | None" = None) -> None:
         """Mount Streamable HTTP, optional static metadata, and independent public manifests."""
         self.service.validate()
         self.service.mark_native_mount()
         identity_source = self.config.identity_source or identity_source
 
-        async def transport(request: Request) -> _HttpResponse:
+        async def transport(request: Request) -> "_HttpResponse":
             method, path = request.method, request.path
             lower = LoweredHeaders.from_pairs(cast("Mapping[str, str]", request.headers).items(), lowered=True)
             context = None
@@ -418,7 +416,7 @@ class MCPHttpHandler:
         headers: Mapping[str, str],
         body: bytes,
         context: AgentContext | None = None,
-    ) -> tuple[int, dict[str, str], bytes | StreamBody]:
+    ) -> "tuple[int, dict[str, str], bytes | StreamBody]":
         """Process an incoming HTTP request through MCPCore.handle."""
         response = await self.dispatch(method, path, headers, body, context)
         payload: bytes | StreamBody = response.stream if response.stream is not None else response.body
@@ -439,7 +437,7 @@ class MCPHttpHandler:
         self,
         body: bytes,
         context: AgentContext | None,
-        policy: MCPAuthPolicy | None,
+        policy: "MCPAuthPolicy | None",
         resolved_origin: str | None,
     ) -> MCPHttpResponse | None:
         if b"tools/call" not in body:
@@ -489,7 +487,7 @@ class MCPHttpHandler:
         self,
         response: MCPHttpResponse,
         context: AgentContext | None,
-        policy: MCPAuthPolicy | None,
+        policy: "MCPAuthPolicy | None",
         resolved_origin: str | None,
     ) -> MCPHttpResponse | None:
         if b"Missing required scopes:" not in response.body:
@@ -776,7 +774,7 @@ class WsgiMCPApp:
         """Serve one static discovery metadata document."""
         return self.handler.metadata_response(method, path, if_none_match)
 
-    def iter_stream(self, stream: AsyncIterator[bytes]) -> _WsgiStreamIterator:
+    def iter_stream(self, stream: AsyncIterator[bytes]) -> "_WsgiStreamIterator":
         """Wrap an async byte stream into a closeable PEP 3333 WSGI iterator."""
         portal = self._portal if self._portal is not None else PortalProvider.default()
         return _WsgiStreamIterator(stream, portal)
@@ -987,7 +985,7 @@ def _coerce_scope_items(raw: Any) -> tuple[str, ...]:
 
 
 def _copy_context(
-    source: AgentContext, *, identity: CallerIdentity | None = None, metadata: dict[str, Any] | None = None
+    source: AgentContext, *, identity: "CallerIdentity | None" = None, metadata: dict[str, Any] | None = None
 ) -> AgentContext:
     return AgentContext(
         identity=identity if identity is not None else source.identity,
@@ -1021,7 +1019,7 @@ class _WsgiStreamIterator:
         self._portal = portal
         self._closed = False
 
-    def __iter__(self) -> _WsgiStreamIterator:
+    def __iter__(self) -> "_WsgiStreamIterator":
         return self
 
     def __next__(self) -> bytes:

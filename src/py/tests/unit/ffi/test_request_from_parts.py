@@ -52,3 +52,18 @@ def test_from_parts_rebuild_keeps_raw_header_bytes_and_order() -> None:
     assert rebuilt.http_version == "2"
     assert rebuilt.scheme == "https"
     assert rebuilt.client == ("203.0.113.7", 5150)
+
+
+@pytest.mark.parametrize("method", ["PROPFIND", "PURGE", "TRACE", "CONNECT"])
+def test_from_parts_preserves_custom_http_methods(method: str) -> None:
+    """Custom HTTP methods round-trip through Request.method and its ASGI scope."""
+    req = Request.from_parts(method, "/dav/items")
+    assert req.method == method
+    assert req.asgi_scope()["method"] == method
+
+
+def test_from_parts_normalizes_path_while_preserving_raw_path() -> None:
+    """Request.path applies Litestar normalization while Request.raw_path keeps original wire bytes."""
+    req = Request.from_parts("GET", "/users//42/")
+    assert req.path == "/users/42"
+    assert req.raw_path == b"/users//42/"

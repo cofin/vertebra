@@ -1,7 +1,5 @@
 """Apache DataFusion session builder, source registration, and plan formatting helpers."""
 
-from __future__ import annotations
-
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -169,7 +167,7 @@ class DataFusionCore:
     def register_store_parquet(
         ctx: Any,
         name: str,
-        store: SyncObjectStore,
+        store: "SyncObjectStore",
         key: str,
     ) -> tuple[TableRegistration, Any | None]:
         """Register a Parquet object from a ``SyncObjectStore`` with the session context."""

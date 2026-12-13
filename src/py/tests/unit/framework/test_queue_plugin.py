@@ -1,7 +1,5 @@
 """Unit and composition tests for QueuePlugin and EmailPlugin initialization."""
 
-from __future__ import annotations
-
 import uuid
 from typing import Any, cast
 
@@ -10,7 +8,7 @@ import pytest
 from vertebra import Vertebra
 from vertebra.framework.channels import ChannelBus
 from vertebra.framework.di import DIContext, Provider, TypeDependency
-from vertebra.framework.email import EmailConfig, EmailMessage, EmailPlugin, EmailService
+from vertebra.framework.email import EmailConfig, EmailMessage, EmailPlugin, EmailReceipt, EmailService
 from vertebra.framework.procedures import ProcedureRouter, mutation, query
 from vertebra.framework.queues import (
     CronSchedule,
@@ -22,11 +20,11 @@ from vertebra.framework.queues import (
     TaskRetryPolicy,
     task,
 )
-from vertebra.framework.queues import service as queues_service
 from vertebra.framework.queues.backends import SharedQueueBackend
 from vertebra.framework.queues.oracle import OracleQueueBackend
 from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
 from vertebra.framework.queues.redis import RedisQueueBackend
+from vertebra.framework.queues.service import enqueue
 from vertebra.framework.queues.spanner import SpannerQueueBackend
 from vertebra.framework.queues.valkey import ValkeyQueueBackend
 from vertebra.framework.stores import KeyValueStore, NamespacedStore
@@ -263,7 +261,7 @@ def test_queue_service_build_backend_resolves_kind_aliases(
 
         return _factory
 
-    monkeypatch.setattr(queues_service, "import_string", _recording_import)
+    monkeypatch.setattr(enqueue, "import_string", _recording_import)
     config = QueueBackendSettings(kind=cast("Any", kind))
     result = QueueService._build_backend(config)
 
@@ -317,7 +315,7 @@ def test_queue_service_build_backend_resolves_scheme_aliases(
 
         return _factory
 
-    monkeypatch.setattr(queues_service, "import_string", _recording_import)
+    monkeypatch.setattr(enqueue, "import_string", _recording_import)
     config = QueueConfig(backend_url=backend_url)
     result = QueueService._build_backend(config)
 
@@ -386,7 +384,8 @@ async def test_queues_channels_stores_email_and_procedures() -> None:
     receipt = await esvc.send(
         EmailMessage(subject="Welcome", to=("user@example.com",), from_email="noreply@example.com", text_body="Hello")
     )
-    assert receipt == "msg-1"
+    assert isinstance(receipt, EmailReceipt)
+    assert receipt.message_id == "msg-1"
     assert len(esvc.outbox) == 1
 
     router = ProcedureRouter()
@@ -403,6 +402,33 @@ async def test_queues_channels_stores_email_and_procedures() -> None:
     router.register(double_value)
     assert await router.call("get_version") == "0.1.0"
     assert await router.call("double_value", 21) == 42
+
+
+@pytest.mark.anyio
+async def test_run_due_schedules_uses_the_calendar_for_weekdays() -> None:
+    """Use an actual leap day and accept both cron spellings of Sunday."""
+    service = QueueService(backend=MemoryQueueBackend())
+
+    @task(cron=CronSchedule(expression="0 0 29 2 4"))
+    async def leap_day() -> str:
+        return "Thursday"
+
+    @task(cron=CronSchedule(expression="@weekly"))
+    async def weekly() -> str:
+        return "Sunday"
+
+    try:
+        service.register(leap_day)
+        service.register(weekly)
+        with pytest.raises(ValueError, match="does not match"):
+            await service.run_due_schedules(year=2024, month=2, day_of_month=29, day_of_week=3)
+        with pytest.raises(ValueError, match="between 0 and 7"):
+            await service.run_due_schedules(year=2024, month=2, day_of_month=29, day_of_week=11)
+        assert await service.run_due_schedules(year=2024, month=2, day_of_month=29) == ["Thursday"]
+        assert await service.run_due_schedules(year=2024, month=3, day_of_month=3, day_of_week=0) == ["Sunday"]
+        assert await service.run_due_schedules(year=2024, month=3, day_of_month=10, day_of_week=7) == ["Sunday"]
+    finally:
+        await service.close()
 
 
 @pytest.mark.anyio
@@ -454,7 +480,8 @@ async def test_queue_and_email_backend_validation_and_policies(monkeypatch: pyte
     receipt = await mem_svc.send(
         EmailMessage(subject="Test", to=("user@example.com",), from_email="bot@example.com", text_body="Hello")
     )
-    assert receipt == "msg-1"
+    assert isinstance(receipt, EmailReceipt)
+    assert receipt.message_id == "msg-1"
     assert len(mem_svc.outbox) == 1
 
     sent_messages: list[Any] = []
@@ -465,7 +492,7 @@ async def test_queue_and_email_backend_validation_and_policies(monkeypatch: pyte
             self.port = port
             self.timeout = timeout
 
-        def __enter__(self) -> MockSMTP:
+        def __enter__(self) -> "MockSMTP":
             return self
 
         def __exit__(self, *args: Any) -> None:
@@ -495,6 +522,7 @@ async def test_queue_and_email_backend_validation_and_policies(monkeypatch: pyte
             html_body="<p>Invoice</p>",
         )
     )
-    assert smtp_receipt.startswith("<") and smtp_receipt.endswith(">")
+    assert isinstance(smtp_receipt, EmailReceipt)
+    assert smtp_receipt.message_id.startswith("<") and smtp_receipt.message_id.endswith(">")
     assert len(sent_messages) == 1
     assert sent_messages[0]["Subject"] == "Invoice"

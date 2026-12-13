@@ -1,7 +1,5 @@
 """Browser WebMCP (navigator.modelContext) manifest generator and configuration."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -39,7 +37,6 @@ class WebMCPConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 class WebMCPToolDescriptor(
     msgspec.Struct,
     frozen=True,
-    gc=False,
     kw_only=True,
     rename={
         "input_schema": "inputSchema",
@@ -70,7 +67,6 @@ class WebMCPToolDescriptor(
 class WebMCPManifest(
     msgspec.Struct,
     frozen=True,
-    gc=False,
     kw_only=True,
     rename={
         "protocol_version": "protocolVersion",
@@ -91,7 +87,7 @@ class WebMCPManifest(
 
 
 def build_webmcp_manifest(
-    source: ToolRegistry | Sequence[Tool | ToolSpec],
+    source: "ToolRegistry | Sequence[Tool | ToolSpec]",
     config: WebMCPConfig | None = None,
 ) -> WebMCPManifest:
     """Build a WebMCPManifest projecting strictly from ``ToolSpec`` entries with ``"webmcp" in exposure``.
@@ -125,7 +121,7 @@ def build_webmcp_manifest(
 
 
 def render_webmcp_manifest_json(
-    source: ToolRegistry | Sequence[Tool | ToolSpec],
+    source: "ToolRegistry | Sequence[Tool | ToolSpec]",
     config: WebMCPConfig | None = None,
 ) -> str:
     """Serialize the WebMCP manifest as formatted JSON."""

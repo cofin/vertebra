@@ -1,7 +1,5 @@
 """Vertebra InitPlugin wiring gRPC registries, handlers, native routes, and ASGI mounts."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions.grpc.framing import _DEFAULT_MAX_MESSAGE_BYTES
@@ -13,8 +11,8 @@ from vertebra.framework.security import JWKSConfig, JWKSVerifier
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.app import Vertebra
 
 __all__ = ("GrpcPlugin",)
 
@@ -35,8 +33,8 @@ class GrpcPlugin(InitPlugin):
         self,
         registry: GrpcServiceRegistry | None = None,
         *,
-        handlers: Sequence[Callable[..., Any]] = (),
-        routes: Sequence[Any] = (),
+        handlers: "Sequence[Callable[..., Any]]" = (),
+        routes: "Sequence[Any]" = (),
         mount_prefix: str | None = None,
         max_message_bytes: int = _DEFAULT_MAX_MESSAGE_BYTES,
         jwks: JWKSConfig | JWKSVerifier | None = None,
@@ -82,7 +80,7 @@ class GrpcPlugin(InitPlugin):
         """Managed ``GrpcServiceRegistry``."""
         return self._registry
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register GrpcServiceRegistry in state/DI, attach native routes, and schedule mounts."""
         app_config.state[self._state_key] = self._registry
         app_config.state["grpc_plugin"] = self
@@ -102,7 +100,7 @@ class GrpcPlugin(InitPlugin):
             app_config.on_shutdown.append(self._close_jwks)
         return app_config
 
-    def _mount_on_app(self, app: Vertebra) -> None:
+    def _mount_on_app(self, app: "Vertebra") -> None:
         """Mount the GrpcServiceRegistry ASGI dispatcher at the configured prefix."""
         if self._mount_prefix is not None:
             app.mount(self._mount_prefix, self._registry.handle_asgi, protocol="asgi")

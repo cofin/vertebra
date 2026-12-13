@@ -1,7 +1,5 @@
 """Litestar MCP factory and discovery using the upstream filtered catalog."""
 
-from __future__ import annotations
-
 import re
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -24,16 +22,16 @@ __all__ = ["create_mcp_plugin"]
 
 
 def create_mcp_plugin(
-    config: MCPConfig | None = None,
+    config: "MCPConfig | None" = None,
     *,
     name: str = "Vertebra MCP API",
     enable_tasks: bool = True,
-    task_executor: MCPTaskExecutor | Literal["in_process"] | bool | None = None,
+    task_executor: 'MCPTaskExecutor | Literal["in_process"] | bool | None' = None,
     registry: Any | None = None,
     expose_well_known: bool = True,
     well_known_path: str = "/.well-known/mcp.json",
     **kwargs: Any,
-) -> LitestarMCP:
+) -> "LitestarMCP":
     """Create an upstream LitestarMCP plugin with optional Vertebra task and discovery support.
 
     The registry argument is retained for callers of the prior factory signature.
@@ -76,7 +74,7 @@ def normalized_path(path: str) -> str:
     return "/" + path.strip("/")
 
 
-def route_paths(handlers: Iterable[Any]) -> set[str]:
+def route_paths(handlers: "Iterable[Any]") -> set[str]:
     """Resolve effective paths using Litestar's router without changing original ownership."""
     litestar = ensure_module("litestar", package="litestar")
     paths: set[str] = set()
@@ -91,7 +89,7 @@ def route_paths(handlers: Iterable[Any]) -> set[str]:
     return paths
 
 
-def configure_app_mcp(app_config: Any, config: MCPConfig) -> LitestarMCP:
+def configure_app_mcp(app_config: Any, config: "MCPConfig") -> "LitestarMCP":
     """Resolve one upstream MCP owner before either plugin installs its routes."""
     module = ensure_module("litestar_mcp", package="litestar-mcp")
     endpoint = normalized_path(config.base_path)
@@ -115,7 +113,7 @@ def configure_app_mcp(app_config: Any, config: MCPConfig) -> LitestarMCP:
     return plugin
 
 
-def bind_skill_sources(plugin: LitestarMCP) -> None:
+def bind_skill_sources(plugin: "LitestarMCP") -> None:
     """Connect storage-backed skill updates to the effective upstream catalog."""
     catalog = plugin.skill_catalog
     if catalog is not None:
@@ -124,7 +122,7 @@ def bind_skill_sources(plugin: LitestarMCP) -> None:
                 source.bind_catalog(catalog)
 
 
-def mcp_descriptor_handler(plugin: LitestarMCP, path: str) -> Any:
+def mcp_descriptor_handler(plugin: "LitestarMCP", path: str) -> Any:
     """Create a descriptor honoring the actual endpoint's filters and request context."""
     litestar = ensure_module("litestar", package="litestar")
     service = ensure_module("litestar_mcp.mcp.service", package="litestar-mcp")
@@ -135,7 +133,7 @@ def mcp_descriptor_handler(plugin: LitestarMCP, path: str) -> Any:
     elif not config.guards and "auth" not in opt:
         opt.setdefault("exclude_from_auth", True)
 
-    async def descriptor(request: Request[Any, Any, Any]) -> dict[str, Any]:
+    async def descriptor(request: "Request[Any, Any, Any]") -> dict[str, Any]:
         upstream = service.MCPHandlerService(
             config=config,
             discovered_tools=plugin.discovered_tools,

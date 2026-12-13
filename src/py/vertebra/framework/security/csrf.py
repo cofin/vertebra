@@ -1,7 +1,5 @@
 """Signed double-submit CSRF token issuance and verification middleware."""
 
-from __future__ import annotations
-
 import hmac
 import secrets
 from typing import TYPE_CHECKING, Final
@@ -25,7 +23,7 @@ class CsrfMiddleware:
 
     __slots__ = ("_config", "_key")
 
-    def __init__(self, config: CsrfConfig) -> None:
+    def __init__(self, config: "CsrfConfig") -> None:
         """Initialize middleware with CSRF configuration, rejecting an empty signing secret."""
         if not config.secret:
             msg = "CsrfConfig.secret must be a non-empty string"
@@ -34,7 +32,7 @@ class CsrfMiddleware:
         self._key = config.secret.encode("utf-8")
 
     @property
-    def config(self) -> CsrfConfig:
+    def config(self) -> "CsrfConfig":
         """Immutable CSRF protection configuration."""
         return self._config
 
@@ -82,8 +80,8 @@ class CsrfMiddleware:
     def verify_request(
         self,
         method: str,
-        headers: Mapping[str, str],
-        cookies: Mapping[str, str],
+        headers: "Mapping[str, str]",
+        cookies: "Mapping[str, str]",
         *,
         binding: str | None = None,
     ) -> bool:

@@ -1,7 +1,5 @@
 """Cloud Spanner hash-sharded Litestar session store supporting GoogleSQL and Spangres TTL."""
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any, ClassVar, Literal
 

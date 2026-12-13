@@ -12,6 +12,12 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T15:59:32Z"
+    commit: b8b0ffe3
+  - by: agent:flow-docs
+    at: '2026-12-13T15:48:03Z'
+    commit: 6be10342
   - by: agent:flow-learn
     at: "2026-12-10T22:36:00Z"
     commit: 045964f1
@@ -31,6 +37,21 @@ verified:
     at: "2026-11-04T04:33:00Z"
     commit: f741701
 sources:
+  - id: client-build
+    resource: repo:src/ts/vertebra-client/tsup.config.ts
+    title: Bundle output
+  - id: client-root
+    resource: repo:src/ts/vertebra-client/src/index.ts
+    title: Public SDK entry point
+  - id: abort-helper
+    resource: repo:src/ts/vertebra-client/src/internal/abort.ts
+    title: Cancellation helpers
+  - id: agent-json
+    resource: repo:src/ts/vertebra-client/src/agent/json.ts
+    title: Shared JSON types and checks
+  - id: lazy-store
+    resource: repo:src/ts/vertebra-client/src/store/index.ts
+    title: Session persistence
   - id: src-package-json
     resource: repo:src/ts/vertebra-client/package.json
     title: "TypeScript package manifest (src/ts/vertebra-client/package.json)"
@@ -98,6 +119,7 @@ sources:
 - Subpath exports (`./csrf`, `./react`, `./vue`, `./svelte`, `./angular`, `./htmx`, `./vite`, `./store`, `./hmr`, `./live`, `./apex`, `./telemetry`, `./wasm`, `./arrow`, `./router`, `./webmcp`, `./agent`, and `./acp`) stay in lockstep across `package.json` `exports` and `tsup.config.ts` `entry`.
 - Peer framework imports (`react`, `vue`, `svelte`, `@angular/core`, `vite`) are declared in `peerDependencies` with `peerDependenciesMeta` `optional: true`, live strictly in their subpath modules, and are marked `external` in `tsup.config.ts`.
 - Type safety enforces `strict`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride`, `noFallthroughCasesInSwitch`, and `noImplicitReturns` in `tsconfig.json` / `tsconfig.test.json` and Biome `noExplicitAny`, `noExcessiveCognitiveComplexity <= 25`, `noEmptyBlockStatements`, and `noConsole` (allowing `warn`/`error`), while route types and `fnv1aStateId` / `fnv1aFieldId` stay synchronized with `src/py/vertebra/build/codegen/` and `LiveState`.
+- `tsup` sets `minify: true` and `sourcemap: false`. The wheel contains ESM and declarations without source maps. `src/index.ts` retains all 18 root export groups [^client-build][^client-root].
 <!-- truth: end -->
 
 [`@vertebra/client`](../../../../../src/ts/vertebra-client/package.json)[^src-package-json] is an ESM-only package (`"type": "module"`, `"sideEffects": false`) with no runtime `dependencies`. Optional peers (`peerDependenciesMeta.*.optional = true`) are `react ^19.0.0`, `vue ^3.5.0`, `svelte ^5.0.0`, `@angular/core ^22.0.0`, and `vite ^8.0.0`; HTMX is not a dependency.
@@ -153,7 +175,11 @@ export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions } fr
 | `./agent` | `src/agent/index.ts` | `MCPClient`, `A2AClient`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse`, and the A2UI v1.0 surface helpers (`A2UISurfaceStore`, `projectA2UISurface`, `renderA2UISurfaceToHtml`) | yes |
 | `./acp` | `src/acp.ts` | `ACPClient`, `ACPClientError`, `ACP_PROTOCOL_VERSION` (`1`), ACP error codes, and wire types | yes |
 
-`bun run build` runs `tsup` and then [`scripts/sync-bundle.mjs`](../../../../../src/ts/vertebra-client/scripts/sync-bundle.mjs)[^src-sync-bundle-mjs], which replaces `src/py/vertebra/server/_js/bundle/` (ignored by Git) with the full `dist/` directory for `DevMiddleware` and `ImportMapGenerator.sync_wheel_client`. tsup places shared declarations in hashed chunk files such as `index-<hash>.d.ts`, and `index.d.ts` re-exports from them. `ImportMapGenerator.load_client_subpaths` derives `_CLIENT_SUBPATHS` dynamically from `src/ts/vertebra-client/package.json` `exports` so subpath additions never drift. When `src/py/vertebra/server/_js/bundle/` is absent in source checkouts (such as `make py-test` running before `make ts-build`), `DevMiddleware` and `ImportMapGenerator.sync_wheel_client` fall back to `src/ts/vertebra-client/dist/` or `src/ts/vertebra-client/src/`.
+`bun run build` runs `tsup` and then [`scripts/sync-bundle.mjs`](../../../../../src/ts/vertebra-client/scripts/sync-bundle.mjs)[^src-sync-bundle-mjs], which replaces `src/py/vertebra/server/_js/bundle/` (ignored by Git) with the full `dist/` directory for `DevMiddleware` and `ImportMapGenerator.sync_wheel_client`. tsup places shared declarations in hashed chunk files such as `index-<hash>.d.ts`, and `index.d.ts` re-exports from them. `load_client_subpaths` derives `_CLIENT_SUBPATHS` dynamically from `src/ts/vertebra-client/package.json` `exports` so subpath additions never drift. When `src/py/vertebra/server/_js/bundle/` is absent in source checkouts (such as `make py-test` running before `make ts-build`), `DevMiddleware` and `ImportMapGenerator.sync_wheel_client` fall back to `src/ts/vertebra-client/dist/` or `src/ts/vertebra-client/src/`.
+
+`src/acp.ts` and `src/agent/a2ui.ts` expose implementations from `src/acp/` and `src/agent/a2ui/`. Protocol clients share `src/internal/abort.ts` and `src/agent/json.ts`. The root barrel exports `computeBackoffDelay` directly from `client/retry` [^client-root][^abort-helper][^agent-json].
+
+Angular applies `Injectable(...)(ClientService)`. Vue uses `shallowRef`, React preserves hook identities and Svelte uses `derived` with an identity check in `selectField`. It queues changes to loading, data and error together so combined subscribers observe one completion. `SessionStore` reads `localStorage` lazily on access to persisted keys [^lazy-store].
 
 ## Rules
 
@@ -199,3 +225,8 @@ Provenance sources: [^src-biome-json], [^src-src-index-ts], [^src-src-router-ts]
 [^src-csrf-ts]: `src/ts/vertebra-client/src/csrf.ts` — CSRF token reader and `csrfFetch` wrapper.
 [^src-agent-a2ui-ts]: `src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore` — A2UI v1.0 surface store, projection, and escaped HTML rendering.
 [^src-live-index-ts]: `src/ts/vertebra-client/src/live/index.ts` — LiveState client, offline queue, and sync ordering.
+[^client-build]: `src/ts/vertebra-client/tsup.config.ts` — Bundle output.
+[^client-root]: `src/ts/vertebra-client/src/index.ts` — Public SDK entry point.
+[^abort-helper]: `src/ts/vertebra-client/src/internal/abort.ts` — Cancellation helpers.
+[^agent-json]: `src/ts/vertebra-client/src/agent/json.ts` — Shared JSON types and checks.
+[^lazy-store]: `src/ts/vertebra-client/src/store/index.ts` — Session persistence.

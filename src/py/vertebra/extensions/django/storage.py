@@ -1,7 +1,5 @@
 """Django Storage backend over Vertebra Rust ObjectStore with sync and async methods."""
 
-from __future__ import annotations
-
 import io
 import posixpath
 from collections.abc import AsyncIterable, Buffer, Iterator
@@ -248,7 +246,7 @@ class DjangoStorage(_StorageBase):
         return name
 
     @staticmethod
-    def _digest_options(content: Any) -> _DigestOptions:
+    def _digest_options(content: Any) -> "_DigestOptions":
         """Extract optional string integrity digest attributes from a Django content object."""
         options: _DigestOptions = {}
         if isinstance(sha256 := getattr(content, "sha256", None), str):

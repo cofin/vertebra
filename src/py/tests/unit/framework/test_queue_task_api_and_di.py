@@ -1,17 +1,21 @@
 """Unit tests for ergonomic callable @task, TaskResult, discovery, DI-in-tasks, uniqueness, and SQLite wiring."""
 
-from __future__ import annotations
-
 import asyncio
+import inspect
 import math
 import threading
 from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
 
+import attrs
 import msgspec
+import pydantic
 import pytest
 
+from tests.unit.framework._queue_doubles import StatefulAsyncQueueStore
 from vertebra import Vertebra
 from vertebra.framework.di import (
     Dependency,
@@ -52,6 +56,7 @@ from vertebra.framework.queues import (
     task,
     task_identity,
 )
+from vertebra.framework.queues.service import identity
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -132,6 +137,39 @@ async def test_task_decorator_forms_direct_call_and_thread_offload() -> None:
 
     registry = get_task_registry()
     assert {"bare_async", "custom.multiply", "sync.inline"} <= set(registry)
+
+
+@pytest.mark.anyio
+async def test_cancellation_while_logging_start_releases_the_claim() -> None:
+    """A worker interrupted before invocation leaves the task available for another attempt."""
+    started = asyncio.Event()
+
+    class PausedBackend(MemoryQueueBackend):
+        __slots__ = ()
+
+        async def append_event(self, task_id: str, event_type: str, *args: Any, **kwargs: Any) -> None:
+            if event_type == "started" and not started.is_set():
+                started.set()
+                await asyncio.Event().wait()
+
+    @task
+    async def queued_work() -> int:
+        return 42
+
+    service = QueueService(backend=PausedBackend())
+    try:
+        service.register(queued_work)
+        envelope = await service.enqueue("queued_work")
+        worker = asyncio.create_task(service.run_next())
+        async with asyncio.timeout(5):
+            await started.wait()
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        assert not service.mark_task_cancelled(envelope.task_id)
+        assert await service.run_next() == 42
+    finally:
+        await service.close()
 
 
 @pytest.mark.anyio
@@ -532,6 +570,120 @@ async def test_sqlite_backend_registration_and_legacy_envelope_decode() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cleanup", ["terminal", "sync_rollback", "async_rollback"])
+async def test_late_cleanup_preserves_the_current_identity_owner(cleanup: str) -> None:
+    """A delayed cleanup from a previous attempt cannot evict a later owner."""
+    service = QueueService(backend=MemoryQueueBackend())
+
+    @task(unique_by="task")
+    async def unique_work() -> None:
+        pass
+
+    try:
+        service.register(unique_work)
+        previous = await service.enqueue("unique_work", key="once")
+        await service.run_next()
+        current = await service.enqueue("unique_work", key="once")
+        assert current.task_id != previous.task_id
+        if cleanup == "terminal":
+            await identity.release_terminal_identity(service, previous.task_id, envelope=previous)
+        elif cleanup == "sync_rollback":
+            identity.rollback_reservation_sync(service, "once", previous.task_id)
+        else:
+            await identity.rollback_reservation_async(service, "once", previous.task_id)
+        duplicate = await service.enqueue("unique_work", key="once")
+        assert duplicate.task_id == current.task_id
+    finally:
+        await service.close()
+
+
+@pytest.mark.anyio
+async def test_cancellation_before_reservation_returns_releases_unqueued_identity() -> None:
+    """A committed reservation must not prevent retry when its caller is cancelled."""
+    reserved = asyncio.Event()
+
+    class PausedBackend(MemoryQueueBackend):
+        __slots__ = ()
+
+        async def reserve_identity(self, key: str, task_id: str, *, ttl_seconds: float | None = None) -> bool:
+            acquired = await super().reserve_identity(key, task_id, ttl_seconds=ttl_seconds)
+            if not reserved.is_set():
+                reserved.set()
+                await asyncio.Event().wait()
+            return acquired
+
+    @task(unique_by="task")
+    async def unique_work() -> int:
+        return 42
+
+    backend = PausedBackend()
+    service = QueueService(backend=backend)
+    try:
+        service.register(unique_work)
+        async with asyncio.timeout(5):
+            producer = asyncio.create_task(service.enqueue("unique_work", key="once"))
+            await reserved.wait()
+            producer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await producer
+        assert not await backend.has_identity("once")
+        await service.enqueue("unique_work", key="once")
+        assert await service.run_next() == 42
+    finally:
+        await service.close()
+
+
+@pytest.mark.anyio
+async def test_failed_sync_enqueue_releases_sqlite_reservation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An insertion error cannot leave a permanent reservation for a missing job."""
+    backend = SQLiteQueueBackend(dsn="sqlite:///:memory:")
+    service = QueueService(backend=backend)
+
+    @task(unique_by="task")
+    async def unique_work() -> None:
+        pass
+
+    def fail_insert(self: SQLiteQueueBackend, envelope: TaskEnvelope) -> TaskEnvelope:
+        raise RuntimeError("insert failed")
+
+    try:
+        service.register(unique_work)
+        with monkeypatch.context() as patch:
+            patch.setattr(SQLiteQueueBackend, "enqueue_sync", fail_insert)
+            with pytest.raises(RuntimeError, match="insert failed"):
+                service.enqueue_sync("unique_work", key="once")
+        assert not await backend.has_identity("once")
+        accepted = service.enqueue_sync("unique_work", key="once")
+        record = await service.get_task(accepted.task_id)
+        assert record is not None
+        assert record.task_id == accepted.task_id
+    finally:
+        await service.close()
+
+
+@pytest.mark.anyio
+async def test_sql_service_persists_task_name_and_finds_reservations() -> None:
+    """The SQL queue adapter binds the owner and task name required by the store."""
+    store = StatefulAsyncQueueStore()
+    service = QueueService(QueueBackendSettings(kind="postgres", store=store))
+
+    @task(unique_by="task")
+    async def unique_work() -> None:
+        pass
+
+    try:
+        service.register(unique_work)
+        envelope = await service.enqueue("unique_work", key="once")
+        reservation = await store.get_reservation("once")
+        assert reservation is not None
+        assert (reservation.job_id, reservation.task_name) == (envelope.task_id, "unique_work")
+        assert isinstance(service.backend, QueueIdentityCapable)
+        assert await service.backend.has_identity("once")
+    finally:
+        await service.close()
+
+
+@pytest.mark.anyio
 async def test_enqueue_sync_reserves_sqlite_identity_and_emits_enqueued_event(tmp_path: Path) -> None:
     """Verify enqueue_sync invokes sync backend identity reservation and records the enqueued event."""
     db_file = tmp_path / "sync_identity.db"
@@ -642,3 +794,129 @@ async def test_protocol_backed_identity_and_control_dispatch(config: QueueConfig
     assert retried is not None
     assert await service.run_next() == "processed:order-1"
     await service.close()
+
+
+@dataclass(frozen=True)
+class _IdentityLeaf:
+    """Nested dataclass for arguments_identity normalization tests."""
+
+    z_value: float | Decimal
+    a_label: str
+
+
+@dataclass(frozen=True)
+class _IdentityEnvelope:
+    """Outer dataclass containing nested dataclasses, dicts, and lists."""
+
+    meta: dict[str, Any]
+    leaf: _IdentityLeaf
+    items: list[_IdentityLeaf]
+
+
+class _IdentityStruct(msgspec.Struct):
+    """Msgspec Struct payload for arguments_identity normalization tests."""
+
+    z_value: float | Decimal
+    a_label: str
+    optional: int | msgspec.UnsetType = msgspec.UNSET
+
+
+@attrs.define
+class _IdentityAttrs:
+    """Attrs payload for arguments_identity normalization tests."""
+
+    z_value: float | Decimal
+    a_label: str
+
+
+class _IdentityPydantic(pydantic.BaseModel):
+    """Pydantic payload for arguments_identity normalization tests."""
+
+    z_value: float | Decimal
+    a_label: str
+
+
+def _identity_target(payload: Any) -> None:
+    """Signature holder for arguments_identity unit tests."""
+
+
+_IDENTITY_SIGNATURE = inspect.signature(_identity_target)
+
+
+def test_arguments_identity_normalizes_nested_dataclasses_and_structured_types() -> None:
+    """Nested dataclasses, Structs, attrs, and Pydantic models normalize deterministically to dict-equivalent keys."""
+    leaf = _IdentityLeaf(z_value=1.5, a_label="ok")
+    dc_first = _IdentityEnvelope(meta={"b": 2, "a": 1}, leaf=leaf, items=[leaf])
+    dc_reordered = _IdentityEnvelope(meta={"a": 1, "b": 2}, leaf=leaf, items=[leaf])
+    equiv_dict = {
+        "items": [{"a_label": "ok", "z_value": 1.5}],
+        "leaf": {"a_label": "ok", "z_value": 1.5},
+        "meta": {"a": 1, "b": 2},
+    }
+
+    key_first = arguments_identity("dc.task", _IDENTITY_SIGNATURE, (dc_first,), {})
+    key_repeat = arguments_identity("dc.task", _IDENTITY_SIGNATURE, (dc_first,), {})
+    key_reordered = arguments_identity("dc.task", _IDENTITY_SIGNATURE, (dc_reordered,), {})
+    key_dict = arguments_identity("dc.task", _IDENTITY_SIGNATURE, (equiv_dict,), {})
+
+    assert key_first == key_repeat == key_reordered == key_dict
+
+    leaf_dict_key = arguments_identity("struct.task", _IDENTITY_SIGNATURE, ({"a_label": "ok", "z_value": 1.5},), {})
+    assert (
+        arguments_identity("struct.task", _IDENTITY_SIGNATURE, (_IdentityStruct(z_value=1.5, a_label="ok"),), {})
+        == leaf_dict_key
+    )
+    assert (
+        arguments_identity("struct.task", _IDENTITY_SIGNATURE, (_IdentityAttrs(z_value=1.5, a_label="ok"),), {})
+        == leaf_dict_key
+    )
+    assert (
+        arguments_identity("struct.task", _IDENTITY_SIGNATURE, (_IdentityPydantic(z_value=1.5, a_label="ok"),), {})
+        == leaf_dict_key
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_number",
+    [
+        pytest.param(math.nan, id="float-nan"),
+        pytest.param(math.inf, id="float-inf"),
+        pytest.param(-math.inf, id="float-neg-inf"),
+        pytest.param(Decimal("NaN"), id="decimal-nan"),
+        pytest.param(Decimal("Infinity"), id="decimal-inf"),
+        pytest.param(Decimal("-Infinity"), id="decimal-neg-inf"),
+    ],
+)
+@pytest.mark.parametrize(
+    "wrap_payload",
+    [
+        pytest.param(lambda num: _IdentityLeaf(z_value=num, a_label="top"), id="dataclass-top"),
+        pytest.param(
+            lambda num: _IdentityEnvelope(
+                meta={"ok": 1},
+                leaf=_IdentityLeaf(z_value=num, a_label="nested"),
+                items=[],
+            ),
+            id="dataclass-nested",
+        ),
+        pytest.param(
+            lambda num: [_IdentityLeaf(z_value=num, a_label="in-list")],
+            id="dataclass-in-list",
+        ),
+        pytest.param(
+            lambda num: {"k": _IdentityLeaf(z_value=num, a_label="in-dict")},
+            id="dataclass-in-dict",
+        ),
+        pytest.param(lambda num: _IdentityStruct(z_value=num, a_label="struct"), id="msgspec-struct"),
+        pytest.param(lambda num: _IdentityAttrs(z_value=num, a_label="attrs"), id="attrs"),
+        pytest.param(lambda num: _IdentityPydantic(z_value=num, a_label="pydantic"), id="pydantic"),
+    ],
+)
+def test_arguments_identity_rejects_non_finite_values_in_structured_types(
+    bad_number: float | Decimal,
+    wrap_payload: Any,
+) -> None:
+    """Non-finite floats and Decimals inside dataclasses, Structs, attrs, or Pydantic models raise TaskIdentityError."""
+    payload = wrap_payload(bad_number)
+    with pytest.raises(TaskIdentityError):
+        arguments_identity("dc.bad", _IDENTITY_SIGNATURE, (payload,), {})

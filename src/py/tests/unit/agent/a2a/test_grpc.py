@@ -161,7 +161,7 @@ async def native_grpc() -> Any:
     """Mount the native A2A gRPC routes on a real ``Vertebra`` over a real ``A2AService``."""
     from vertebra._vertebra import _set_stream_sink, init_transport
     from vertebra.agent.a2a.grpc_routes import mount_a2a_grpc
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
 
     alice = CallerIdentity(user_id="alice", tenant_id="stock", auth_scheme="connection")
     bob = CallerIdentity(user_id="bob", tenant_id="stock", auth_scheme="connection")

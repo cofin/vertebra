@@ -1,12 +1,22 @@
 """Unit tests for owned PostgreSQL value records and query result invariants."""
 
-from __future__ import annotations
-
+import socket
 from decimal import Decimal
 from typing import Any, cast
+from uuid import UUID
 
 import pytest
 
+from tests.unit.db.adapters.postgres._doubles.data_peers import _reply_extended_query
+from tests.unit.db.adapters.postgres._doubles.wire import (
+    auth_ok_and_ready,
+    data_row_text,
+    frame,
+    make_sync_client,
+    read_startup,
+    read_until_sync_or_query,
+    run_loopback_pg,
+)
 from vertebra.db.adapters.postgres.pipeline import _project_public_row
 from vertebra.db.adapters.postgres.types import (
     PgArray,
@@ -304,3 +314,40 @@ def test_postgres_pipeline_outcome_rejects_invalid_discriminants_and_bools(
 
     with pytest.raises(ValueError, match="parameter_oids length"):
         PostgresPipelineOperation(sql="SELECT $1, $2", parameters=(1, 2), parameter_oids=(23,))
+
+
+def test_binary_uuid_projection_preserves_network_byte_order() -> None:
+    """Exercise the native result decoder on nil, max, v4 and v7 UUIDs."""
+    integers = (0, (1 << 128) - 1, 0x1234567812344ABC856789ABCDEF0123, 0x0193855CBAFC7ABC923456789ABCDEF0)
+
+    def serve(conn: socket.socket) -> None:
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
+        cold = read_until_sync_or_query(conn)
+        conn.sendall(_reply_extended_query(cold, (), (("id", 2950),), [], "SELECT 0", b"I", ()))
+        warm = read_until_sync_or_query(conn)
+        assert warm[0][0] == b"B"
+        conn.sendall(
+            b"".join(
+                (
+                    frame(b"2", b""),
+                    *(data_row_text((value.to_bytes(16, "big"),)) for value in integers),
+                    frame(b"C", b"SELECT 4\x00"),
+                    frame(b"Z", b"I"),
+                )
+            )
+        )
+        read_until_sync_or_query(conn)
+
+    port, thread, errors, _ = run_loopback_pg(serve)
+    client = make_sync_client(port)
+    client.connect()
+    try:
+        assert client.fetch_rows("SELECT id FROM records") == ([], ("id",))
+        rows, names = client.fetch_rows("SELECT id FROM records")
+        assert names == ("id",)
+        assert rows == [(UUID(int=value),) for value in integers]
+    finally:
+        client.close()
+        thread.join(timeout=5.0)
+    assert not errors

@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, S3CopyIfNotExists};
 use object_store::azure::MicrosoftAzureBuilder;
 use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
+pub use vertebra_core::py_async::{block_on_runtime as block_on_storage, runtime_handle};
 
 use crate::oci::{OciCavageCredentials, OciObjectStore};
 use crate::r2::{R2_UNIFORM_PART_SIZE, UniformPartAccumulator, requires_uniform_part_size};
@@ -36,44 +37,22 @@ use super::error::{ObjectStoreError, StorageError};
 use super::gcs_compose::{DEFAULT_GCS_BASE_URL, GcsComposeContext};
 use super::multipart::{LocalCreateOnlyUpload, MemoryCreateOnlyUpload, MultipartUploadSession};
 
-static STORAGE_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    let default_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(4, 16))
-        .unwrap_or(4);
-    let worker_threads = std::env::var("VERTEBRA_STORAGE_IO_THREADS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(default_threads);
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(worker_threads)
-        .enable_all()
-        .build()
-        .expect("failed to initialize vertebra-storage Tokio runtime")
-});
-
 /// Files larger than this stream through multipart uploads in chunks of the same size.
 const FILE_TRANSFER_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 pub(super) static PART_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub fn runtime_handle() -> tokio::runtime::Handle {
-    tokio::runtime::Handle::try_current().unwrap_or_else(|_| STORAGE_RUNTIME.handle().clone())
-}
-
-pub fn block_on_storage<F>(future: F) -> F::Output
+/// Memory operations and local reads outside Tokio complete on the first poll.
+/// Keep the pinned operation alive if a backend needs a real executor.
+fn poll_inline<F: Future + Send>(future: F) -> F::Output
 where
-    F: std::future::Future + Send,
     F::Output: Send,
 {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return std::thread::scope(|s| {
-            s.spawn(|| STORAGE_RUNTIME.block_on(future))
-                .join()
-                .expect("storage runtime thread panicked")
-        });
+    let mut pending = std::pin::pin!(future);
+    match pending.as_mut().now_or_never() {
+        Some(result) => result,
+        None => block_on_storage(pending),
     }
-    STORAGE_RUNTIME.block_on(future)
 }
 
 type LocalMetadataEntry = (Option<String>, HashMap<String, String>);
@@ -827,105 +806,74 @@ impl ObjectStoreEngine {
             .await
     }
 
-    /// Fast synchronous `put` for default options on `memory://` stores without Tokio runtime entry.
+    pub fn is_memory(&self) -> bool {
+        self.scheme == "memory"
+    }
+
+    /// Write a default memory object, returning `None` only for other backends.
     pub fn try_put_memory_sync(
         &self,
         path: &str,
         data: Bytes,
     ) -> Option<Result<StoredObjectMeta, StorageError>> {
-        if self.scheme != "memory" {
+        if !self.is_memory() {
             return None;
         }
-        let location = match validate_object_path(path) {
-            Ok(loc) => loc,
-            Err(err) => return Some(Err(err)),
-        };
-        let size = data.len() as u64;
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let fut = self.inner.put(&location, PutPayload::from(data));
-        tokio::pin!(fut);
-        match fut.poll(&mut cx) {
-            std::task::Poll::Ready(Ok(result)) => {
-                if let Some(ref registry) = self.local_metadata
-                    && let Ok(guard) = registry.read()
-                    && guard.contains_key(location.as_ref())
-                {
-                    drop(guard);
-                    if let Ok(mut wguard) = registry.write() {
-                        wguard.remove(location.as_ref());
-                    }
-                }
-                Some(Ok(StoredObjectMeta {
-                    path: location.to_string(),
-                    size,
-                    last_modified: chrono::Utc::now().to_rfc3339(),
-                    etag: result.e_tag,
-                    version: result.version,
-                    content_type: None,
-                    attributes: HashMap::new(),
-                    sha256: None,
-                    crc32c: None,
-                    md5: None,
-                }))
-            }
-            std::task::Poll::Ready(Err(err)) => Some(Err(err.into())),
-            std::task::Poll::Pending => None,
-        }
+        Some(validate_object_path(path).and_then(|location| {
+            let size = data.len() as u64;
+            let result = poll_inline(self.inner.put(&location, PutPayload::from(data)))?;
+            Ok(StoredObjectMeta {
+                path: location.to_string(),
+                size,
+                last_modified: chrono::Utc::now().to_rfc3339(),
+                etag: result.e_tag,
+                version: result.version,
+                content_type: None,
+                attributes: HashMap::new(),
+                sha256: None,
+                crc32c: None,
+                md5: None,
+            })
+        }))
     }
 
-    /// Fast synchronous ranged `get` for `memory://` stores without Tokio runtime entry.
+    /// Read a byte range from memory without entering Tokio.
     pub fn try_get_range_memory_sync(
         &self,
         path: &str,
         offset: u64,
         length: u64,
     ) -> Option<Result<Bytes, StorageError>> {
-        if self.scheme != "memory" || length == 0 {
-            return None;
-        }
-        let end = offset.checked_add(length)?;
-        let location = match validate_object_path(path) {
-            Ok(loc) => loc,
-            Err(err) => return Some(Err(err)),
-        };
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let fut = self.inner.get_range(&location, offset..end);
-        tokio::pin!(fut);
-        match fut.poll(&mut cx) {
-            std::task::Poll::Ready(Ok(bytes)) => Some(Ok(bytes)),
-            std::task::Poll::Ready(Err(err)) => Some(Err(err.into())),
-            std::task::Poll::Pending => None,
-        }
+        self.is_memory()
+            .then(|| poll_inline(self.get_range(path, offset, length)))
     }
 
-    /// Fast synchronous `get` for `memory://` stores without Tokio runtime entry.
+    /// Read a memory object without entering Tokio.
     pub fn try_get_memory_sync(&self, path: &str) -> Option<Result<Bytes, StorageError>> {
-        if self.scheme != "memory" {
-            return None;
-        }
-        let location = match validate_object_path(path) {
-            Ok(loc) => loc,
-            Err(err) => return Some(Err(err)),
-        };
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let fut = self.inner.get(&location);
-        tokio::pin!(fut);
-        match fut.poll(&mut cx) {
-            std::task::Poll::Ready(Ok(get_res)) => {
-                let bytes_fut = get_res.bytes();
-                tokio::pin!(bytes_fut);
-                match bytes_fut.poll(&mut cx) {
-                    std::task::Poll::Ready(Ok(bytes)) => Some(Ok(bytes)),
-                    std::task::Poll::Ready(Err(err)) => Some(Err(err.into())),
-                    std::task::Poll::Pending => None,
-                }
-            }
-            std::task::Poll::Ready(Err(err)) => Some(Err(err.into())),
-            std::task::Poll::Pending => None,
-        }
+        self.is_memory().then(|| poll_inline(self.get(path)))
+    }
+
+    // LocalFileSystem performs file I/O inline outside a Tokio context. Polling
+    // its own read path keeps metadata, range validation and errors identical.
+    fn can_read_local_inline(&self) -> bool {
+        self.local_fs.is_some() && tokio::runtime::Handle::try_current().is_err()
+    }
+
+    /// Read a local file on the calling thread when outside a Tokio runtime.
+    pub fn try_get_local_sync(&self, path: &str) -> Option<Result<Bytes, StorageError>> {
+        self.can_read_local_inline()
+            .then(|| poll_inline(self.get(path)))
+    }
+
+    /// Read a local file range on the calling thread when outside a Tokio runtime.
+    pub fn try_get_range_local_sync(
+        &self,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> Option<Result<Bytes, StorageError>> {
+        self.can_read_local_inline()
+            .then(|| poll_inline(self.get_range(path, offset, length)))
     }
 
     fn resolve_kms_override(
@@ -1992,6 +1940,53 @@ impl ObjectStoreEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_and_async_operations_share_the_core_runtime() {
+        assert!(std::ptr::eq(
+            runtime_handle(),
+            vertebra_core::py_async::runtime_handle()
+        ));
+    }
+
+    #[test]
+    fn pending_inline_operation_resumes_on_the_same_future() {
+        let mut polls = 0;
+        let result = poll_inline(std::future::poll_fn(|_| {
+            polls += 1;
+            if polls == 1 {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                std::task::Poll::Pending
+            } else {
+                assert!(tokio::runtime::Handle::try_current().is_ok());
+                std::task::Poll::Ready(42)
+            }
+        }));
+        assert_eq!(result, 42);
+        assert_eq!(polls, 2);
+    }
+
+    #[test]
+    fn local_reads_run_inline_outside_tokio() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ObjectStoreEngine::new(BackendConfig::Local {
+            root: dir.path().to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        std::fs::write(dir.path().join("file"), b"abc").unwrap();
+        assert_eq!(
+            engine.try_get_local_sync("file").unwrap().unwrap(),
+            b"abc"[..]
+        );
+        assert_eq!(
+            engine
+                .try_get_range_local_sync("file", 1, 4)
+                .unwrap()
+                .unwrap(),
+            b"bc"[..]
+        );
+        assert!(engine.try_get_local_sync("../outside").unwrap().is_err());
+    }
 
     #[tokio::test]
     async fn delete_many_dedups_batches_suppresses_not_found_and_validates() {

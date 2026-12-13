@@ -23,6 +23,7 @@ pub mod queue_ring;
 pub mod realtime;
 pub mod request;
 pub mod response;
+pub mod router;
 pub mod rsgi;
 pub mod sse;
 pub mod synthetic;
@@ -45,6 +46,7 @@ pub use broker::{
     StatementCacheStats, StatementPlan, pubsub_publish,
 };
 pub use db::{AlloyDBDialer, ArrowCursor, CloudSQLDialer};
+pub use discovery::{discovery_publish, discovery_withdraw};
 pub use gcp_auth::{
     PyAsyncGcpTokenCache, PyGcpTokenSnapshot, PySyncGcpTokenCache, gcp_http2_post_async,
     gcp_http2_post_sync,
@@ -58,6 +60,7 @@ pub use msgspec_bridge::{
 pub use queue_ring::SharedQueue;
 pub use request::{Request, RequestBatch, RequestBatchIterator};
 pub use response::Response;
+pub use router::{PyRouteMatchResult, PyRouter, normalize_request_path_py};
 pub use rsgi::{RsgiHttpProtocol, RsgiScope, RsgiTransport, drive_rsgi_batch};
 pub use telemetry::{
     JWTGuard, LogSink, RateLimiter, format_traceparent, parse_traceparent, sanitize_sql,
@@ -93,16 +96,33 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         vertebra_core::ipc::FLAG_HEADERS_SENT,
     )?;
     m.add("STREAM_FLAG_TRAILERS", vertebra_core::ipc::FLAG_TRAILERS)?;
+    m.add(
+        "DISCOVERY_HANDLER_ID",
+        vertebra_core::router::DISCOVERY_HANDLER_ID,
+    )?;
+    m.add(
+        "MOUNT_HANDLER_BASE",
+        vertebra_core::router::MOUNT_HANDLER_BASE,
+    )?;
+
+    m.add_class::<router::PyRouter>()?;
+    m.add_class::<router::PyRouteMatchResult>()?;
+    m.add_function(wrap_pyfunction!(router::normalize_request_path_py, m)?)?;
 
     m.add_class::<request::Request>()?;
     m.add_class::<headers::Headers>()?;
     m.add_class::<headers::HeadersIterator>()?;
     m.add_class::<response::Response>()?;
+    m.add_class::<transport::TestResponseSink>()?;
+    m.add_class::<response::RawJsonResponse>()?;
+    m.add_class::<response::RawMsgPackResponse>()?;
     m.add_class::<request::RequestBatch>()?;
     m.add_class::<request::RequestBatchIterator>()?;
     m.add_class::<asgi::AsgiScope>()?;
     m.add_class::<asgi::AsgiScopeIterator>()?;
     m.add_class::<asgi::AsgiProtocol>()?;
+    m.add_class::<asgi::channel::AsgiStreamChannel>()?;
+    m.add_function(wrap_pyfunction!(asgi::channel::encode_sse_message, m)?)?;
     m.add_class::<asgi::EmptyAwaitable>()?;
     m.add_class::<asgi::ValueAwaitable>()?;
     m.add_class::<wsgi::WsgiEnviron>()?;
@@ -110,9 +130,12 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<wsgi::WsgiInput>()?;
     m.add_class::<wsgi::WsgiFileWrapper>()?;
     m.add_class::<wsgi::WsgiStartResponse>()?;
+    m.add_class::<wsgi::runner::mount::WsgiMountCapture>()?;
     m.add_class::<rsgi::RsgiScope>()?;
     m.add_class::<rsgi::RsgiHttpProtocol>()?;
     m.add_class::<rsgi::RsgiTransport>()?;
+    m.add_class::<rsgi::mount::RsgiMountProtocol>()?;
+    m.add_class::<rsgi::mount::RsgiMountTransport>()?;
     m.add_class::<telemetry::LogSink>()?;
     m.add_class::<telemetry::JWTGuard>()?;
     m.add_class::<telemetry::RateLimiter>()?;
@@ -134,6 +157,7 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(broker::stable_hash64, m)?)?;
     m.add_function(wrap_pyfunction!(broker::pubsub_publish, m)?)?;
     m.add_function(wrap_pyfunction!(discovery::discovery_publish, m)?)?;
+    m.add_function(wrap_pyfunction!(discovery::discovery_withdraw, m)?)?;
     realtime::register(m)?;
     sse::register(m)?;
     m.add_class::<agent::SchemaDigestCache>()?;
@@ -144,10 +168,6 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Vectorized batch API
     m.add_function(wrap_pyfunction!(transport::init_transport, m)?)?;
     m.add_function(wrap_pyfunction!(transport::get_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(transport::submit_results, m)?)?;
-    m.add_function(wrap_pyfunction!(transport::submit_response, m)?)?;
-    m.add_function(wrap_pyfunction!(transport::submit_raw_response, m)?)?;
-    m.add_function(wrap_pyfunction!(transport::submit_response_raw, m)?)?;
     m.add_function(wrap_pyfunction!(transport::submit_batch_raw, m)?)?;
     m.add_function(wrap_pyfunction!(transport::max_stream_frame_payload, m)?)?;
     m.add_function(wrap_pyfunction!(transport::submit_stream_frame, m)?)?;
@@ -159,7 +179,6 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(transport::prepare_request_sleep, m)?)?;
     m.add_function(wrap_pyfunction!(transport::cancel_request_sleep, m)?)?;
     m.add_function(wrap_pyfunction!(transport::try_get_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(file_io::stream_file_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(wsgi::run_wsgi_callable, m)?)?;
     m.add_function(wrap_pyfunction!(wsgi::drive_wsgi_batch, m)?)?;
     m.add_function(wrap_pyfunction!(wsgi::shutdown_wsgi_executor, m)?)?;

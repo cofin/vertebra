@@ -1,7 +1,5 @@
 """Unit tests for Advanced Alchemy ObjectStoreBackend storage integration."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import subprocess

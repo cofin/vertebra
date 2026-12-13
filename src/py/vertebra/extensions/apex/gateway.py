@@ -1,7 +1,5 @@
 """Oracle APEX & ORDS MCP tool and A2A skill gateway with ConfirmationGate."""
 
-from __future__ import annotations
-
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any

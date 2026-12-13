@@ -1,7 +1,5 @@
 """Unit tests for Vertebra Vite, AsyncAPI, and HTMX integrations."""
 
-from __future__ import annotations
-
 import subprocess
 import sys
 from pathlib import Path

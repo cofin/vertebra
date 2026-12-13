@@ -1,7 +1,5 @@
 """App-owned OAuth authorization transactions and OpenID Connect verification."""
 
-from __future__ import annotations
-
 import base64
 import hashlib
 import ipaddress
@@ -116,7 +114,7 @@ class OAuthEndpoints(msgspec.Struct, frozen=True, gc=False):
             _https_uri(self.revocation_endpoint)
 
 
-class OAuthProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class OAuthProvider(msgspec.Struct, frozen=True, kw_only=True):
     """An explicitly registered client and its provider and redirect policy."""
 
     issuer: str
@@ -124,10 +122,10 @@ class OAuthProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     redirect_uris: tuple[str, ...]
     scopes: tuple[str, ...] = ("openid",)
     endpoints: OAuthEndpoints | None = None
-    profile: _Profile = "oidc"
-    client_auth: _ClientAuth = "none"
-    client_secret: _Secret | None = None
-    response_mode: _ResponseMode = "query"
+    profile: "_Profile" = "oidc"
+    client_auth: "_ClientAuth" = "none"
+    client_secret: "_Secret | None" = None
+    response_mode: "_ResponseMode" = "query"
     require_response_issuer: bool = False
     native_redirect_uris: tuple[str, ...] = ()
     algorithms: tuple[str, ...] = ("RS256",)
@@ -194,9 +192,9 @@ class OAuthProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         client_id: str,
         redirect_uris: tuple[str, ...],
         *,
-        client_secret: _Secret | None = None,
+        client_secret: "_Secret | None" = None,
         native_redirect_uris: tuple[str, ...] = (),
-    ) -> OAuthProvider:
+    ) -> "OAuthProvider":
         """Configure Google's OIDC issuer and its standard profile scopes."""
         return cls(
             issuer="https://accounts.google.com",
@@ -214,9 +212,9 @@ class OAuthProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         client_id: str,
         redirect_uris: tuple[str, ...],
         *,
-        client_secret: _Secret,
+        client_secret: "_Secret",
         native_redirect_uris: tuple[str, ...],
-    ) -> OAuthProvider:
+    ) -> "OAuthProvider":
         """Configure Apple's confidential form-post flow with a separate S256 handoff."""
         return cls(
             issuer="https://appleid.apple.com",
@@ -237,9 +235,9 @@ class OAuthProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         client_id: str,
         redirect_uris: tuple[str, ...],
         *,
-        client_secret: _Secret,
+        client_secret: "_Secret",
         native_redirect_uris: tuple[str, ...] = (),
-    ) -> OAuthProvider:
+    ) -> "OAuthProvider":
         """Configure GitHub OAuth and the authenticated user API."""
         return cls(
             issuer="https://github.com",
@@ -263,9 +261,9 @@ class OAuthProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         client_id: str,
         redirect_uris: tuple[str, ...],
         *,
-        client_secret: _Secret | None = None,
+        client_secret: "_Secret | None" = None,
         native_redirect_uris: tuple[str, ...] = (),
-    ) -> OAuthProvider:
+    ) -> "OAuthProvider":
         """Configure Discord OAuth and the authenticated user API."""
         return cls(
             issuer="https://discord.com",
@@ -284,7 +282,7 @@ class OAuthProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         )
 
     @staticmethod
-    def _apple_redirect(parsed: SplitResult) -> bool:
+    def _apple_redirect(parsed: "SplitResult") -> bool:
         host = (parsed.hostname or "").rstrip(".")
         if parsed.scheme != "https" or "." not in host or host.endswith(".localhost"):
             return False
@@ -328,10 +326,10 @@ class OAuthCallback(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     code: str | None = None
     issuer: str | None = None
     error: str | None = None
-    response_mode: _ResponseMode = "query"
+    response_mode: "_ResponseMode" = "query"
 
     @classmethod
-    def parse(cls, callback_url: str, *, form: str | bytes | Mapping[str, str] | None = None) -> OAuthCallback:
+    def parse(cls, callback_url: str, *, form: "str | bytes | Mapping[str, str] | None" = None) -> "OAuthCallback":
         """Parse the actual URL or form body. Supply raw forms to detect duplicate fields."""
         try:
             parts = _split_uri(callback_url)
@@ -476,7 +474,7 @@ class OAuthTransaction(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     binding: OAuthTransactionBinding
     expires_at: float
-    payload: _AuthorizationState | OAuthIdentity
+    payload: "_AuthorizationState | OAuthIdentity"
 
     def __repr__(self) -> str:
         """Avoid exposing OAuth credentials or subject data in diagnostics."""
@@ -513,7 +511,7 @@ class MemoryOAuthTransactionStore:
         return self._transactions.take(key, now=now, match=lambda record: record.binding == binding)
 
 
-class OAuthCompletion[T](msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class OAuthCompletion[T](msgspec.Struct, frozen=True, kw_only=True):
     """A browser session or an opaque app handoff redirect after verification."""
 
     session: T | None = None
@@ -545,15 +543,15 @@ class OAuthClient[T]:
 
     def __init__(
         self,
-        providers: Mapping[str, OAuthProvider],
+        providers: "Mapping[str, OAuthProvider]",
         store: OAuthTransactionStore,
-        issue_session: Callable[[OAuthIdentity, OAuthContext], Awaitable[T]],
+        issue_session: "Callable[[OAuthIdentity, OAuthContext], Awaitable[T]]",
         *,
-        client: AsyncHttpRequester | None = None,
+        client: "AsyncHttpRequester | None" = None,
         state_ttl: float = 300,
         handoff_ttl: float = 60,
-        clock: Callable[[], float] = time.time,
-        monotonic: Callable[[], float] = time.monotonic,
+        clock: "Callable[[], float]" = time.time,
+        monotonic: "Callable[[], float]" = time.monotonic,
     ) -> None:
         """Configure registered providers, atomic state storage and application session issuance."""
         if not all(math.isfinite(ttl) and ttl > 0 for ttl in (state_ttl, handoff_ttl)):
@@ -580,7 +578,7 @@ class OAuthClient[T]:
         )
 
     @property
-    def providers(self) -> Mapping[str, OAuthProvider]:
+    def providers(self) -> "Mapping[str, OAuthProvider]":
         """Read-only view of configured OAuth providers keyed by provider name."""
         return MappingProxyType(self._providers)
 
@@ -589,11 +587,11 @@ class OAuthClient[T]:
         """Backing atomic OAuth transaction store."""
         return self._store
 
-    async def __aenter__(self) -> OAuthClient[T]:
+    async def __aenter__(self) -> "OAuthClient[T]":
         return self
 
     async def __aexit__(
-        self, exc_type: type[BaseException] | None, exc: BaseException | None, trace: TracebackType | None
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, trace: "TracebackType | None"
     ) -> None:
         await self.aclose()
 
@@ -734,7 +732,7 @@ class OAuthClient[T]:
         provider: str,
         refresh_token: str,
         *,
-        scopes: Sequence[str] | str | None = None,
+        scopes: "Sequence[str] | str | None" = None,
     ) -> ProviderTokenSet:
         """Exchange a stored refresh token for a rotated provider token set.
 
@@ -856,7 +854,7 @@ class OAuthClient[T]:
         return provider
 
     @contextmanager
-    def _measure(self, ceremony: Literal["authorize", "callback", "handoff", "refresh", "revoke"]) -> Generator[None]:
+    def _measure(self, ceremony: Literal["authorize", "callback", "handoff", "refresh", "revoke"]) -> "Generator[None]":
         outcome = "error"
         try:
             yield
@@ -870,12 +868,12 @@ class OAuthClient[T]:
                 with suppress(Exception):
                     self._ceremonies.add(1, {"ceremony": ceremony, "outcome": outcome})
 
-    def _client(self) -> AsyncHttpRequester:
+    def _client(self) -> "AsyncHttpRequester":
         if self._http is None:
             self._http = AsyncHttpClient(timeout_s=10.0, follow_redirects=False, trust_env=False)
         return self._http
 
-    async def _open_loop_state(self) -> _LoopState:
+    async def _open_loop_state(self) -> "_LoopState":
         return _LoopState()
 
     async def _resolve_endpoints(self, config: OAuthProvider) -> OAuthEndpoints:
@@ -946,7 +944,7 @@ class OAuthClient[T]:
     async def _save(
         self,
         binding: OAuthTransactionBinding,
-        payload: _AuthorizationState | OAuthIdentity,
+        payload: "_AuthorizationState | OAuthIdentity",
         ttl: float,
     ) -> tuple[str, float]:
         lookup = secrets.token_urlsafe(32)
@@ -956,7 +954,7 @@ class OAuthClient[T]:
             raise OAuthError
         return lookup, record.expires_at
 
-    async def _take(self, lookup: str, binding: OAuthTransactionBinding) -> _AuthorizationState | OAuthIdentity:
+    async def _take(self, lookup: str, binding: OAuthTransactionBinding) -> "_AuthorizationState | OAuthIdentity":
         if not _CHALLENGE.fullmatch(lookup):
             raise OAuthError
         now = self._clock()
@@ -968,7 +966,7 @@ class OAuthClient[T]:
     async def _authenticate(
         self,
         config: OAuthProvider,
-        state: _AuthorizationState,
+        state: "_AuthorizationState",
         callback: OAuthCallback,
     ) -> OAuthIdentity:
         form = {
@@ -1023,7 +1021,7 @@ class OAuthClient[T]:
     async def _request_token_payload(
         self,
         url: str,
-        data: Mapping[str, str],
+        data: "Mapping[str, str]",
         *,
         auth: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -1051,7 +1049,7 @@ class OAuthClient[T]:
 
     def _parse_token_set(
         self,
-        payload: Mapping[str, Any],
+        payload: "Mapping[str, Any]",
         *,
         default_scope: str | None = None,
         fallback_refresh_token: str | None = None,
@@ -1096,7 +1094,7 @@ class OAuthClient[T]:
     async def _verify_identity(
         self,
         config: OAuthProvider,
-        state: _AuthorizationState,
+        state: "_AuthorizationState",
         token: str,
     ) -> OAuthIdentity:
         jwks = state.endpoints.jwks_uri
@@ -1138,9 +1136,9 @@ class OAuthClient[T]:
         method: str,
         url: str,
         *,
-        data: Mapping[str, str] | None = None,
+        data: "Mapping[str, str] | None" = None,
         auth: tuple[str, str] | None = None,
-        headers: Mapping[str, str] | None = None,
+        headers: "Mapping[str, str] | None" = None,
     ) -> dict[str, Any]:
         request_headers = {"Accept": "application/json", **(headers or {})}
         body: bytes | None = None
@@ -1205,7 +1203,7 @@ class OAuthClient[T]:
         return type(value) is int or (isinstance(value, float) and math.isfinite(value))
 
     @staticmethod
-    def _profile_identity(config: OAuthProvider, claims: Mapping[str, Any]) -> OAuthIdentity:
+    def _profile_identity(config: OAuthProvider, claims: "Mapping[str, Any]") -> OAuthIdentity:
         if config.profile == "github":
             user_id = claims.get("id")
             if type(user_id) is not int or user_id <= 0:
@@ -1242,15 +1240,15 @@ class OAuthPlugin(InitPlugin):
 
     def __init__(
         self,
-        client_or_providers: OAuthClient[Any] | Mapping[str, OAuthProvider],
+        client_or_providers: "OAuthClient[Any] | Mapping[str, OAuthProvider]",
         *,
-        issue_session: Callable[[OAuthIdentity, OAuthContext], Awaitable[Any]] | None = None,
+        issue_session: "Callable[[OAuthIdentity, OAuthContext], Awaitable[Any]] | None" = None,
         store: OAuthTransactionStore | None = None,
-        http_client: AsyncHttpRequester | None = None,
+        http_client: "AsyncHttpRequester | None" = None,
         state_ttl: float = 300,
         handoff_ttl: float = 60,
-        clock: Callable[[], float] = time.time,
-        monotonic: Callable[[], float] = time.monotonic,
+        clock: "Callable[[], float]" = time.time,
+        monotonic: "Callable[[], float]" = time.monotonic,
         dependency_key: str = "oauth",
         state_key: str = "oauth",
     ) -> None:
@@ -1283,7 +1281,7 @@ class OAuthPlugin(InitPlugin):
         """Managed OAuthClient instance."""
         return self._client
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register OAuthClient in application state, DI, and graceful shutdown hooks."""
         app_config.state[self._state_key] = self._client
         app_config.dependencies.setdefault(
@@ -1350,7 +1348,7 @@ class _LoopState:
         self.verifiers: dict[tuple[str, str, str, tuple[str, ...]], JWKSVerifier] = {}
 
 
-def _split_uri(uri: str) -> SplitResult:
+def _split_uri(uri: str) -> "SplitResult":
     if (
         not uri.isascii()
         or not uri.isprintable()
@@ -1366,7 +1364,7 @@ def _split_uri(uri: str) -> SplitResult:
     return parsed
 
 
-def _https_uri(uri: str) -> SplitResult:
+def _https_uri(uri: str) -> "SplitResult":
     try:
         validate_https_url(uri, label="OAuth URL")
     except ValueError as exc:
@@ -1375,7 +1373,7 @@ def _https_uri(uri: str) -> SplitResult:
     return urlsplit(uri)
 
 
-def _redirect_uri(uri: str) -> SplitResult:
+def _redirect_uri(uri: str) -> "SplitResult":
     parsed = _split_uri(uri)
     if "?" not in uri:
         if parsed.scheme == "https":
@@ -1406,7 +1404,7 @@ def _optional_text(value: Any, default: str = "") -> str:
     return value if _nonempty(value) else default
 
 
-def _required_text(record: Mapping[str, Any], field: str) -> str:
+def _required_text(record: "Mapping[str, Any]", field: str) -> str:
     value = record.get(field)
     if isinstance(value, str) and value.strip():
         return value

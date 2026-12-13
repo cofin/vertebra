@@ -1,7 +1,5 @@
 """Unit tests for the Django Vertebra CacheBackend."""
 
-from __future__ import annotations
-
 import datetime as dt
 import time
 from typing import TYPE_CHECKING, Any, cast
@@ -18,7 +16,7 @@ if TYPE_CHECKING:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("scheme", ["shm", "memory", "file"])
-async def test_django_cache_backend_sync_and_async_matrix(scheme: str, tmp_path: Path) -> None:
+async def test_django_cache_backend_sync_and_async_matrix(scheme: str, tmp_path: "Path") -> None:
     """CacheBackend executes full sync and async operations across multiple backends with L1 SHM."""
     if scheme == "file":
         location = f"file://{tmp_path / 'cache'}"

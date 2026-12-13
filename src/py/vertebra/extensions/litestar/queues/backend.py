@@ -1,7 +1,5 @@
 """Store-backed queue backend and DI task dependency provider for litestar-queues."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import inspect as _inspect
@@ -29,6 +27,7 @@ from vertebra.framework.di import (
     MissingProviderError,
     inspect_callable_bindings,
 )
+from vertebra.framework.queues._sql import decode_queue_result
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, lazy_exports
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -120,7 +119,7 @@ class StoreQueueBackendConfig(msgspec.Struct, frozen=True):
 
     backend_name: ClassVar[str] = "vertebra_store"
 
-    def create_backend(self, config: QueueConfig | None = None) -> StoreQueueBackend:
+    def create_backend(self, config: "QueueConfig | None" = None) -> "StoreQueueBackend":
         """Create a configured StoreQueueBackend instance."""
         return StoreQueueBackend(
             config=config,
@@ -138,7 +137,7 @@ class StoreQueueBackend(BaseQueueBackend):
 
     def __init__(
         self,
-        config: QueueConfig | None = None,
+        config: "QueueConfig | None" = None,
         *,
         store: AsyncQueueStore | None = None,
         notification_source: AsyncNotificationSource | None = None,
@@ -233,7 +232,7 @@ class StoreQueueBackend(BaseQueueBackend):
 
     async def enqueue_many(
         self,
-        requests: Sequence[TaskRequest],
+        requests: "Sequence[TaskRequest]",
     ) -> list[QueuedTaskRecord]:
         """Bulk-enqueue task requests into the backing store."""
         if not requests:
@@ -296,7 +295,7 @@ class StoreQueueBackend(BaseQueueBackend):
         limit: int,
         queues: tuple[str, ...] = (),
         execution_backend: str | None = None,
-        queue_limits: Mapping[str, int] | None = None,
+        queue_limits: "Mapping[str, int] | None" = None,
     ) -> list[QueuedTaskRecord]:
         """Claim ready tasks across specified queues or all queues when empty."""
         _ = execution_backend
@@ -326,7 +325,7 @@ class StoreQueueBackend(BaseQueueBackend):
         expected_retry_count: int | None = None,
         expected_execution_ref: str | None = None,
     ) -> QueuedTaskRecord | None:
-        """Atomically claim and lease a specific due task by identifier."""
+        """Claim a due task directly or release unrelated jobs from a batch claim."""
         _ = expected_execution_ref
         target_id = str(task_id)
         expected_attempt = expected_retry_count + 1 if expected_retry_count is not None else None
@@ -338,6 +337,10 @@ class StoreQueueBackend(BaseQueueBackend):
                 expected_attempt=expected_attempt,
             )
             return _entry_to_record(claimed_entry, store_status="claimed") if claimed_entry is not None else None
+
+        if not isinstance(self._store, AsyncQueueReleaseCapable):
+            msg = "Targeted claims require a queue store with claim_job() or release() to preserve unrelated jobs"
+            raise ImproperConfigurationError(msg)
 
         existing = await self._store.get_entry(target_id)
         if existing is None:
@@ -359,20 +362,13 @@ class StoreQueueBackend(BaseQueueBackend):
         )
         matched: QueueEntry | None = None
         for entry in claimed_batch:
-            if entry.job_id == target_id:
+            if entry.job_id == target_id and (expected_attempt is None or entry.attempt == expected_attempt):
                 matched = entry
-            elif isinstance(self._store, AsyncQueueReleaseCapable):
+            else:
                 await self._store.release(
                     entry.job_id,
                     attempt=entry.attempt,
                     worker_id=self._claim_id,
-                )
-            else:
-                await self._store.nack(
-                    entry.job_id,
-                    attempt=entry.attempt,
-                    error="Requeued non-target batch item",
-                    retry_delay_s=0.0,
                 )
         return _entry_to_record(matched, store_status="claimed") if matched is not None else None
 
@@ -395,11 +391,9 @@ class StoreQueueBackend(BaseQueueBackend):
     ) -> QueuedTaskRecord | None:
         """Acknowledge a completed task with attempt fencing."""
         target_id = str(task_id)
-        if expected_retry_count is not None:
-            attempt = expected_retry_count + 1
-        else:
-            current = await self._store.get_entry(target_id)
-            attempt = current.attempt if current is not None else 1
+        attempt = await self._resolve_attempt(target_id, expected_retry_count)
+        if attempt is None:
+            return None
         acked = await self._store.ack(target_id, attempt=attempt)
         if not acked:
             return None
@@ -424,11 +418,9 @@ class StoreQueueBackend(BaseQueueBackend):
         """Record a failed task execution and schedule retry or immediate dead-lettering."""
         _ = queued_at
         target_id = str(task_id)
-        if expected_retry_count is not None:
-            attempt = expected_retry_count + 1
-        else:
-            current = await self._store.get_entry(target_id)
-            attempt = current.attempt if current is not None else 1
+        attempt = await self._resolve_attempt(target_id, expected_retry_count)
+        if attempt is None:
+            return None
 
         if not retry:
             delay_s: float | None = None
@@ -449,7 +441,7 @@ class StoreQueueBackend(BaseQueueBackend):
 
     async def touch_heartbeats(
         self,
-        touches: Sequence[HeartbeatTouch],
+        touches: "Sequence[HeartbeatTouch]",
         *,
         worker_id: str | None = None,
     ) -> HeartbeatTouchResult:
@@ -486,7 +478,7 @@ class StoreQueueBackend(BaseQueueBackend):
 
     async def null_heartbeats(
         self,
-        task_ids: Sequence[UUID],
+        task_ids: "Sequence[UUID]",
         *,
         expected_retry_count: int | None = None,
     ) -> None:
@@ -563,7 +555,7 @@ class StoreQueueBackend(BaseQueueBackend):
                 store_status = "completed"
         return _entry_to_record(entry, store_status=store_status)
 
-    async def get_tasks(self, task_ids: Sequence[UUID]) -> list[QueuedTaskRecord]:
+    async def get_tasks(self, task_ids: "Sequence[UUID]") -> list[QueuedTaskRecord]:
         """Retrieve multiple task records by UUID."""
         records: list[QueuedTaskRecord] = []
         for tid in task_ids:
@@ -593,7 +585,7 @@ class StoreQueueBackend(BaseQueueBackend):
     async def list_tasks(
         self,
         *,
-        status: TaskStatus | Sequence[TaskStatus] | None = None,
+        status: "TaskStatus | Sequence[TaskStatus] | None" = None,
         queue: str | None = None,
         task_name: str | None = None,
         key: str | None = None,
@@ -706,8 +698,8 @@ class StoreQueueBackend(BaseQueueBackend):
         *,
         task_name: str | None = None,
         queue: str | None = None,
-        kwargs: Mapping[str, Any] | None = None,
-        metadata: Mapping[str, Any] | None = None,
+        kwargs: "Mapping[str, Any] | None" = None,
+        metadata: "Mapping[str, Any] | None" = None,
         include_running: bool = False,
     ) -> int:
         """Cancel multiple pending, scheduled, or optionally running tasks."""
@@ -914,6 +906,12 @@ class StoreQueueBackend(BaseQueueBackend):
             previous_count = entry_count
             fetch_limit *= 2
 
+    async def _resolve_attempt(self, job_id: str, expected_retry_count: int | None) -> int | None:
+        if expected_retry_count is not None:
+            return expected_retry_count + 1
+        current = await self._store.get_entry(job_id)
+        return current.attempt if current is not None else None
+
     async def _get_entry_status(self, job_id: str) -> str | None:
         if isinstance(self._store, _EntryStatusStore):
             return await self._store.get_entry_status(job_id)
@@ -984,7 +982,7 @@ class DITaskDependencyProvider:
         if first_exc is not None:
             raise first_exc
 
-    async def __aenter__(self) -> DITaskDependencyProvider:
+    async def __aenter__(self) -> "DITaskDependencyProvider":
         """Enter the provider lifecycle asynchronously."""
         await self.open()
         return self
@@ -999,7 +997,7 @@ class DITaskDependencyProvider:
         task: Any,
         record: Any,
         context: Any,
-    ) -> AsyncGenerator[Mapping[str, Any]]:
+    ) -> "AsyncGenerator[Mapping[str, Any]]":
         """Enter per-task request and handler DIContext scopes and resolve dependencies."""
         task_registry = self._get_task_registry()
         parent_app_ctx = self._app_di_context
@@ -1153,7 +1151,7 @@ def _entry_to_record(entry: QueueEntry, *, store_status: str | None = None) -> Q
     retry_count = max(0, entry.attempt - 1)
     max_retries = max(0, entry.max_attempts - 1)
     status = _resolve_record_status(entry, store_status)
-    decoded_result: Any = decode_json(entry.result) if entry.result is not None else None
+    decoded_result = decode_queue_result(entry.result)
     if entry.payload:
         data = decode_json(entry.payload)
         if isinstance(data, dict):
@@ -1209,7 +1207,7 @@ def _build_record_and_entry(
     task_name: str,
     *,
     args: tuple[Any, ...] = (),
-    kwargs: Mapping[str, Any] | None = None,
+    kwargs: "Mapping[str, Any] | None" = None,
     queue: str = "default",
     priority: int = 0,
     max_retries: int = 0,
@@ -1218,7 +1216,7 @@ def _build_record_and_entry(
     key: str | None = None,
     execution_backend: str = "local",
     execution_profile: str | None = None,
-    metadata: Mapping[str, Any] | None = None,
+    metadata: "Mapping[str, Any] | None" = None,
     record_id: UUID | None = None,
     now: datetime | None = None,
 ) -> tuple[QueuedTaskRecord, QueueEntry]:
@@ -1308,8 +1306,8 @@ def _extract_task_callable(task: Any) -> Any:
 def _inspect_task_dependency_bindings(
     task: Any,
     *,
-    di_plugins: Sequence[Any],
-) -> tuple[DependencyBinding, ...]:
+    di_plugins: "Sequence[Any]",
+) -> "tuple[DependencyBinding, ...]":
     """Inspect explicit Dependency-marked parameters for a task, rejecting positional-only ones."""
     fn = _extract_task_callable(task)
     if fn is None:

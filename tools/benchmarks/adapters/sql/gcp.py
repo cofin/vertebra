@@ -1,7 +1,5 @@
 """Standalone Google Cloud Spanner and BigQuery adapter benchmark capture."""
 
-from __future__ import annotations
-
 import os
 import time
 from collections.abc import Callable

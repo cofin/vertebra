@@ -1,15 +1,13 @@
 """Unit tests for DI v3 DIContext runtime resolution, concurrency, and LIFO teardown."""
 
-from __future__ import annotations
-
 import asyncio
 import contextvars
 import inspect
 import threading
 import time
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Generator, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import msgspec
 import pytest
@@ -1659,3 +1657,194 @@ def test_concurrent_close_vs_solve_sync_generator_never_leaks(scope_kind: str) -
             app_ctx.close()
 
     assert total_entered == total_exited
+
+
+def _assert_scope_cleared(scope: DIContext, key: object) -> None:
+    assert scope.response_status is None
+    assert scope.get_attachment(key) is None
+
+
+def test_attachments_lazy_and_isolated() -> None:
+    """Only writes allocate storage, and every scope owns its values."""
+    key = object()
+    with DIContext(DIRegistry()) as app:
+        app.set_attachment(key, "shared")
+        with app.enter_nested() as request:
+            assert request.get_attachment(key, "absent") == "absent"
+            assert request.pop_attachment(key) is None
+            assert request._attachments is None
+            assert request._teardown_callbacks is None
+            request.set_attachment(key, "private")
+            assert request.get_attachment(key) == "private"
+            assert request.pop_attachment(key) == "private"
+            assert request.get_attachment(key) is None
+            request.set_attachment(key, "discard")
+            request.response_status = 204
+            assert request._lock is None
+        _assert_scope_cleared(request, key)
+        assert app.get_attachment(key) == "shared"
+    assert app.get_attachment(key) is None
+
+
+def test_concurrent_first_attachments_share_one_child_mapping() -> None:
+    """Concurrent producers retain every key without allocating a child scope lock."""
+    writers = 8
+    start = threading.Barrier(writers)
+    with DIContext(DIRegistry()) as app, app.enter_nested() as child:
+
+        def attach(index: int) -> None:
+            start.wait(timeout=5)
+            child.set_attachment(index, str(index))
+
+        with ThreadPoolExecutor(max_workers=writers) as pool:
+            list(pool.map(attach, range(writers)))
+        assert [child.get_attachment(i) for i in range(writers)] == [str(i) for i in range(writers)]
+        assert child._lock is None
+    assert child.get_attachment(0) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["with", "async with", "close", "aclose"])
+async def test_child_scope_teardown_callbacks_lifo(mode: str) -> None:
+    """Callbacks see the scope's status and run before its generator providers."""
+    events: list[str] = []
+
+    def resource() -> Generator[int]:
+        try:
+            yield 42
+        finally:
+            events.append("provider cleanup")
+
+    def record(ctx: DIContext, exc: BaseException | None) -> None:
+        assert exc is None
+        assert ctx.response_status == 201
+        events.append(ctx.get_attachment("name"))
+
+    registry = DIRegistry([Provider(resource, key="resource", scope="request")])
+    with DIContext(registry) as app:
+        request = app.enter_nested()
+        request.add_teardown(record)
+        request.add_teardown(lambda ctx, exc: events.append("last"))
+        request.set_attachment("name", "first")
+        request.response_status = 201
+        assert request.solve_sync("resource") == 42
+        if mode == "with":
+            with request:
+                assert not request.closed
+        elif mode == "async with":
+            async with request:
+                assert not request.closed
+        elif mode == "close":
+            request.close()
+        else:
+            await request.aclose()
+        request.close()
+        _assert_scope_cleared(request, "name")
+        assert events == ["last", "first", "provider cleanup"]
+        with pytest.raises(DIContextClosedError):
+            request.add_teardown(record)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [True, False])
+async def test_teardown_callback_receives_body_exception_and_runs_remaining(use_async: bool) -> None:
+    """Callback failures preserve the original exception for every remaining callback."""
+    seen: list[BaseException | None] = []
+    error = ValueError("body")
+
+    def fail(ctx: DIContext, exc: BaseException | None) -> None:
+        seen.append(exc)
+        raise RuntimeError("callback")
+
+    def resource() -> Generator[int]:
+        try:
+            yield 1
+        except ValueError as exc:
+            seen.append(exc)
+            raise
+
+    ctx = DIContext(DIRegistry([Provider(resource, key="resource", scope="app")]))
+    assert ctx.solve_sync("resource") == 1
+    ctx.response_status = 409
+    ctx.set_attachment("key", "value")
+    ctx.add_teardown(lambda _, exc: seen.append(exc))
+    ctx.add_teardown(fail)
+    with pytest.raises(RuntimeError, match="callback"):
+        if use_async:
+            async with ctx:
+                raise error
+        else:
+            with ctx:
+                raise error
+    assert seen == [error, error, error]
+    _assert_scope_cleared(ctx, "key")
+    ctx.reopen()
+    ctx.close()
+    assert len(seen) == 3
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.filterwarnings("error")
+def test_async_teardown_callback_in_sync_scope_raises_di_scope_error(is_async: bool) -> None:
+    """Sync close rejects declared async callbacks and closes any unexpected coroutine."""
+    results: list[Any] = []
+
+    async def unexpected() -> None:
+        pytest.fail("sync close ran an awaitable")
+
+    def callback(ctx: DIContext, exc: BaseException | None) -> Any:
+        results.append(unexpected())
+        return results[-1]
+
+    ctx = DIContext(DIRegistry())
+    ctx.add_teardown(callback, is_async=is_async)
+    with pytest.raises(DIScopeError, match="async DIContext teardown callback"):
+        ctx.close()
+    if is_async:
+        assert not results
+    else:
+        assert inspect.getcoroutinestate(results[0]) == inspect.CORO_CLOSED
+
+
+@pytest.mark.anyio
+async def test_cancellation_when_callback_finishes_still_unwinds_the_scope() -> None:
+    """A cancellation racing callback completion waits for all registered cleanup."""
+    seen: list[str] = []
+
+    async def cancel_close(ctx: DIContext, exc: BaseException | None) -> None:
+        closing.cancel()
+        seen.append("cancelled")
+
+    ctx = DIContext(DIRegistry())
+    ctx.response_status = 202
+    ctx.add_teardown(lambda *_: seen.append("finished"))
+    ctx.add_teardown(cancel_close, is_async=True)
+    closing = asyncio.create_task(ctx.aclose())
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert seen == ["cancelled", "finished"]
+    assert ctx.response_status is None
+
+
+def test_compiled_scope_owns_request_seeds_and_isolates_lazy_seeding() -> None:
+    registry = DIRegistry()
+    registry.register_seed(SamplePrincipal, scope="request")
+    registry.freeze()
+    principal = SamplePrincipal("alice")
+    idx = registry.validate_scope("request", parent_scope="app")
+    seeds: dict[DependencyKey, Any] = {SamplePrincipal: principal}
+    with (
+        DIContext(registry, "app") as app,
+        DIContext._create_fast(registry, "request", idx, parent=app, seeds=seeds) as first,
+        DIContext._create_fast(registry, "request", idx, parent=app) as second,
+        DIContext._create_fast(registry, "request", idx, parent=app) as third,
+    ):
+        assert first._seeds is seeds
+        assert first._seeds_view is None
+        assert first.seeds[SamplePrincipal] is principal
+        assert first.seeds is first.seeds
+        with pytest.raises(TypeError):
+            cast("MutableMapping[DependencyKey, Any]", first.seeds)[SamplePrincipal] = None
+        second.seed(seeds)
+        assert second.seeds[SamplePrincipal] is principal
+        assert SamplePrincipal not in third.seeds

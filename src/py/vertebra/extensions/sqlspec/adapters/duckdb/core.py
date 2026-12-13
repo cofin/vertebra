@@ -1,7 +1,5 @@
 """DuckDB SQLSpec core statement configuration, parameter, COPY, and error mapping helpers."""
 
-from __future__ import annotations
-
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -15,7 +13,6 @@ from sqlspec.core import (
     DriverParameterProfile,
     ParameterStyle,
     StatementConfig,
-    build_statement_config_from_profile,
 )
 from sqlspec.exceptions import (
     CheckViolationError,
@@ -33,12 +30,13 @@ from sqlspec.exceptions import (
     SQLSpecError,
     UniqueViolationError,
 )
-from sqlspec.utils.serializers import from_json, to_json
 from sqlspec.utils.text import quote_identifier, split_qualified_identifier
 from sqlspec.utils.type_converters import build_decimal_converter, build_uuid_coercions, time_iso_convert
 
 from vertebra.db.adapters.duckdb.config import DuckDBConfig
+from vertebra.extensions.sqlspec._statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json
 
 __all__ = (
     "ARROW_MIN_ROWS",
@@ -111,12 +109,7 @@ driver_profile: DriverParameterProfile = build_profile()
 
 def build_statement_config(*, json_serializer: Callable[[Any], str] | None = None) -> StatementConfig:
     """Construct a DuckDB `StatementConfig` targeting SQLGlot dialect `'duckdb'`."""
-    serializer = json_serializer or to_json
-    return build_statement_config_from_profile(
-        driver_profile,
-        statement_overrides={"dialect": "duckdb"},
-        json_serializer=serializer,
-    )
+    return build_cached_statement_config("duckdb", driver_profile, json_serializer=json_serializer)
 
 
 def default_statement_config() -> StatementConfig:
@@ -220,9 +213,9 @@ def build_connection_config(
         "pool_min_size": int(raw.pop("pool_min_size", 1)),
         "pool_max_size": int(raw.pop("pool_max_size", 10)),
         "statement_cache_size": int(raw.pop("statement_cache_size", 256)),
-        "parquet_metadata_cache": bool(raw.pop("parquet_metadata_cache", True)),
-        "httpfs_connection_caching": bool(raw.pop("httpfs_connection_caching", True)),
-        "enable_http_metadata_cache": bool(raw.pop("enable_http_metadata_cache", True)),
+        "parquet_metadata_cache": bool(raw.pop("parquet_metadata_cache", False)),
+        "httpfs_connection_caching": bool(raw.pop("httpfs_connection_caching", False)),
+        "enable_http_metadata_cache": bool(raw.pop("enable_http_metadata_cache", False)),
         "config": duckdb_settings,
         "extensions": tuple(str(ext) for ext in extensions) if extensions else (),
         "init_statements": tuple(str(stmt) for stmt in init_stmts) if init_stmts else (),
@@ -254,6 +247,8 @@ def map_duckdb_exception(exc: BaseException) -> Exception | None:
     """Map native DuckDB and Vertebra errors onto the SQLSpec exception hierarchy."""
     if isinstance(exc, SQLSpecError):
         return exc
+    if isinstance(exc, ValueError):
+        return None
     exc_name = type(exc).__name__.lower()
     msg = str(exc)
     lower = msg.lower()
@@ -366,18 +361,18 @@ def duckdb_row_value(row: Any, key: str, index: int = 0) -> Any:
     return getattr(row, key, None)
 
 
-def duckdb_json_dict(raw: Any, *, deserializer: Callable[[Any], Any] = from_json) -> dict[str, Any]:
+def duckdb_json_dict(raw: Any, *, deserializer: Callable[[Any], Any] = decode_json) -> dict[str, Any]:
     """Decode a DuckDB `JSON` column payload into a dictionary."""
     if raw is None:
         return {}
     if isinstance(raw, Mapping):
         return dict(raw)
-    if isinstance(raw, (bytes, bytearray, memoryview)):
+    if not isinstance(raw, (str, bytes, bytearray, memoryview)) or not raw:
+        return {}
+    if deserializer is not decode_json and not isinstance(raw, str):
         raw = bytes(raw).decode("utf-8")
-    if isinstance(raw, str):
-        parsed = deserializer(raw) if raw else {}
-        return dict(parsed) if isinstance(parsed, Mapping) else {}
-    return {}
+    parsed = deserializer(raw)
+    return dict(parsed) if isinstance(parsed, Mapping) else {}
 
 
 def build_duckdb_scope_where(

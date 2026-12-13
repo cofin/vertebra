@@ -5,15 +5,27 @@ from typing import Any, cast
 
 import pytest
 
-from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, drive_asgi_batch, init_transport
+from vertebra._vertebra import (
+    STREAM_FLAG_FINAL,
+    STREAM_FLAG_STREAMING,
+    STREAM_FLAG_TRAILERS,
+    AsgiProtocol,
+    AsgiScope,
+    Request,
+    Response,
+    drive_asgi_batch,
+    init_transport,
+)
 from vertebra.server._asgi import _runner as runner_module
-from vertebra.server._asgi._runner import FLAG_FINAL, FLAG_TRAILERS, AsgiRunner
+from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._asgi._wire import (
     PathSendResponse,
     TrailerResponse,
     WebSocketHttpResponse,
     ZeroCopySendResponse,
 )
+from vertebra.server.responses import coercion as responses_module
+from vertebra.server.responses import submit_response, submit_response_raw
 
 
 def test_asgi_scope_fixed_slots_and_extras() -> None:
@@ -199,19 +211,19 @@ async def test_asgi_runner_lifespan_state_and_zerocopysend_integration() -> None
 
 @pytest.mark.anyio
 async def test_asgi_trailers_forwarded_to_native_response(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify AsgiRunner forwards trailer headers with FLAG_TRAILERS | FLAG_FINAL via submit_raw_response."""
-    submitted: list[tuple[int, int, list[tuple[str, str]], bytes, int]] = []
+    """Verify AsgiRunner forwards trailer headers via submit_stream_frame."""
+    submitted: list[tuple[int, int, int, list[tuple[bytes, bytes]] | None, bytes]] = []
 
-    def fake_submit_raw_response(
+    def fake_submit_stream_frame(
         request_id: int,
         status: int,
-        headers: list[tuple[str, str]],
+        flags: int,
+        headers: list[tuple[bytes, bytes]] | None,
         body: bytes,
-        flags: int = FLAG_FINAL,
     ) -> None:
-        submitted.append((request_id, status, headers, body, flags))
+        submitted.append((request_id, status, flags, headers, body))
 
-    monkeypatch.setattr(runner_module, "_native_submit_raw_response", fake_submit_raw_response)
+    monkeypatch.setattr(runner_module, "_native_submit_stream_frame", fake_submit_stream_frame)
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
         resp = TrailerResponse(
@@ -231,9 +243,9 @@ async def test_asgi_trailers_forwarded_to_native_response(monkeypatch: pytest.Mo
             (
                 88,
                 200,
-                [("grpc-status", "0"), ("x-digest", "sha256:abcd")],
+                STREAM_FLAG_STREAMING | STREAM_FLAG_TRAILERS | STREAM_FLAG_FINAL,
+                [(b"grpc-status", b"0"), (b"x-digest", b"sha256:abcd")],
                 b"",
-                FLAG_TRAILERS | FLAG_FINAL,
             )
         ]
     finally:
@@ -342,6 +354,28 @@ async def test_asgi_protocol_zerocopysend_pathsend_and_lifespan_batch(tmp_path: 
     assert seen_paths_and_states == [("/items", "/v2", 11), ("/", "/v2", 11)]
 
 
+def test_native_asgi_batch_resolves_each_mount_root() -> None:
+    """A shared mount template produces a distinct concrete root for each request."""
+    init_transport()
+    observed: list[tuple[str, str, bytes, str]] = []
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        await receive()
+        observed.append((scope["root_path"], scope["path"], scope["raw_path"], scope["path_params"]["id"]))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    requests = [
+        Request.from_parts("GET", "/tenants//42/api//a%20b/", request_id=720, path_params={"id": "42"}),
+        Request.from_parts("GET", "/tenants/7//api", request_id=721, path_params={"id": "7"}),
+    ]
+    assert drive_asgi_batch(app, requests, root_path="/tenants/{id:int}/api") == 2
+    assert observed == [
+        ("/tenants/42/api", "//a b/", b"//a%20b/", "42"),
+        ("/tenants/7/api", "/", b"/", "7"),
+    ]
+
+
 @pytest.mark.parametrize("missing_key", ["app", "route_handler", "custom_extra"])
 def test_asgi_scope_missing_key_get_pop_setdefault(missing_key: str) -> None:
     """Verify get, pop, and setdefault handle missing known and extra keys without spurious errors."""
@@ -424,3 +458,112 @@ def test_asgi_scope_materialization_clones_and_caches_lifespan_state(materialize
     assert done == 1
     assert shared_state["count"] == 10
     assert observed == [(True, True, 99)]
+
+
+@pytest.mark.parametrize(
+    ("wire_path", "native_path", "scope_path"),
+    [
+        pytest.param("/users//42/", "/users/42", "/users//42/", id="collapse-and-trailing"),
+        pytest.param("/users/42", "/users/42", "/users/42", id="already-normalized"),
+        pytest.param("///", "/", "///", id="root-slashes"),
+        pytest.param("/a%2Fb/", "/a%2Fb", "/a/b/", id="encoded-slash"),
+    ],
+)
+def test_asgi_scope_path_is_the_decoded_path_as_sent(wire_path: str, native_path: str, scope_path: str) -> None:
+    """ASGI preserves slash boundaries while native dispatch normalizes the path."""
+    req = Request.from_parts("GET", wire_path, b"", request_id=710)
+    scope = req.asgi_scope()
+    assert req.path == native_path
+    assert scope["path"] == scope_path
+    assert scope["raw_path"] == wire_path.encode()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("mount_prefix", "wire_path", "path_params", "expected_root_path", "expected_path"),
+    [
+        pytest.param(
+            "/tenants/{tenant_id:int}",
+            "/tenants/42/items",
+            {"tenant_id": "42"},
+            "/tenants/42",
+            "/items",
+            id="typed-param-nested",
+        ),
+        pytest.param(
+            "/tenants/{tenant_id:int}",
+            "/tenants/42/items/",
+            {"tenant_id": "42"},
+            "/tenants/42",
+            "/items/",
+            id="trailing-slash-kept",
+        ),
+        pytest.param(
+            "/tenants/{tenant_id:int}",
+            "/tenants//42/",
+            {"tenant_id": "42"},
+            "/tenants/42",
+            "/",
+            id="typed-param-root-normalized",
+        ),
+        pytest.param(
+            "/orgs/{org_slug}/tenants/{tenant_id:int}",
+            "/orgs/acme/tenants/42/members",
+            {"org_slug": "acme", "tenant_id": "42"},
+            "/orgs/acme/tenants/42",
+            "/members",
+            id="multi-param-mount",
+        ),
+    ],
+)
+async def test_asgi_runner_parameterized_mount_concrete_root_path_and_path_params(
+    mount_prefix: str,
+    wire_path: str,
+    path_params: dict[str, str],
+    expected_root_path: str,
+    expected_path: str,
+) -> None:
+    """Verify AsgiRunner derives concrete root_path and preserves wire path_params on parameterized mounts."""
+    observed: list[tuple[str, str, dict[str, str]]] = []
+
+    async def mounted_app(scope: Any, receive: Any, send: Any) -> None:
+        await receive()
+        observed.append((scope["root_path"], scope["path"], dict(scope["path_params"])))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    runner = AsgiRunner(mounted_app, mount_prefix=mount_prefix)
+    try:
+        req = Request.from_parts("GET", wire_path, b"", request_id=711, path_params=path_params)
+        resp = await runner.run_single(req)
+        assert resp.status == 200
+        assert observed == [(expected_root_path, expected_path, path_params)]
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize(
+    ("headers_raw", "expected_item"),
+    [
+        pytest.param(None, (12, 200, b"hello"), id="raw-no-headers"),
+        pytest.param(
+            b"\x0ccontent-type\x0a\x00text/plain",
+            (12, 200, b"hello", b"\x0ccontent-type\x0a\x00text/plain"),
+            id="raw-with-headers",
+        ),
+    ],
+)
+def test_responses_submit_delegates_forward_to_submit_batch_raw(
+    monkeypatch: pytest.MonkeyPatch,
+    headers_raw: bytes | None,
+    expected_item: tuple[Any, ...],
+) -> None:
+    """Verify submit_response and submit_response_raw delegate single-item batches to submit_batch_raw."""
+    batches: list[Any] = []
+    monkeypatch.setattr(responses_module, "submit_batch_raw", batches.append)
+
+    resp = Response(201, b"created", [("x-auth", "test-token-placeholder")], 11)
+    submit_response(resp)
+    submit_response_raw(12, 200, b"hello", headers_raw)
+
+    assert batches == [(resp,), (expected_item,)]

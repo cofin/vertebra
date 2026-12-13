@@ -1,7 +1,5 @@
 """Integration for litestar-asyncapi."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from vertebra.typing import MissingDependencyError

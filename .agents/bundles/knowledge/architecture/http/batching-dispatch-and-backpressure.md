@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T16:59:04Z"
+    commit: d64def3b
   - by: agent:flow-learn
     at: "2026-12-12T01:56:52Z"
     commit: 565e5a797
@@ -33,8 +36,8 @@ sources:
     resource: repo:src/rs/vertebra-http/src/body.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/body.rs)"
   - id: src-vertebra-http-src-response-rs
-    resource: repo:src/rs/vertebra-http/src/response.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/response.rs)"
+    resource: repo:src/rs/vertebra-http/src/response/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/response/mod.rs)"
   - id: src-vertebra-http-src-batcher-rs
     resource: repo:src/rs/vertebra-http/src/batcher.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/batcher.rs)"
@@ -85,7 +88,7 @@ sources:
 - `ResponseReaderRegistry` isolates slow response streams via per-stream `StreamPumpTable` queues (`DEFAULT_STREAM_QUEUE_DEPTH = 64`) and joins worker reader tasks before `RingPair::reclaim()`.
 <!-- truth: end -->
 
-After [`server.rs`](../../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] reads an HTTP request over a lazy `IdleTimeoutStream` (tracking socket `activity` and only polling or resetting its Tokio `Sleep` deadline when `poll_read` returns `Poll::Pending` after the prior deadline expires), [`response::handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs] admits and routes the request (see [HTTP Ingress](ingress-and-routing.md)), enqueues a `PendingRequest` on the connection's pinned `RequestBatcher` shard, and awaits its `oneshot` reply. Batchers drain ready requests without lingering timers and hand each batch to [`Dispatcher`](../../../../../src/rs/vertebra-http/src/dispatcher/mod.rs)[^src-vertebra-http-src-dispatcher-mod-rs].
+After [`server.rs`](../../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] reads an HTTP request over a lazy `IdleTimeoutStream` (tracking socket `activity` and only polling or resetting its Tokio `Sleep` deadline when `poll_read` returns `Poll::Pending` after the prior deadline expires), [`response::handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response/mod.rs)[^src-vertebra-http-src-response-rs] admits and routes the request (see [HTTP Ingress](ingress-and-routing.md)), enqueues a `PendingRequest` on the connection's pinned `RequestBatcher` shard, and awaits its `oneshot` reply. Batchers drain ready requests without lingering timers and hand each batch to [`Dispatcher`](../../../../../src/rs/vertebra-http/src/dispatcher/mod.rs)[^src-vertebra-http-src-dispatcher-mod-rs].
 
 ```mermaid
 flowchart LR
@@ -122,7 +125,7 @@ flowchart LR
 - **Sharded Correlation & Health**: [`ShmDispatcher`](../../../../../src/rs/vertebra-http/src/dispatcher/shm.rs)[^src-vertebra-http-src-dispatcher-shm-rs] allocates 8 `Mutex<InFlightRequests>` shards (`65,536 / 8 = 8,192` slots each), tracks per-worker health and cache-line-padded `in_flight` counts, and sweeps entries older than 30 s every 1 s (`sweep_worker` fails in-flight requests and closes streams on worker crash). [`InFlightRequests`](../../../../../src/rs/vertebra-http/src/dispatcher/correlation.rs)[^src-vertebra-http-src-dispatcher-correlation-rs] uses a generation-tagged slab encoding `(generation << 32) | (slot << 8) | shard` with `insert_with_now` to share one timestamp per batch.
 - **Shard-Affinitized Routing & Scratch Reuse**: `dispatch_shm_vec_from_shard_with_scratch` routes batcher shard `i` to `home = i % worker_count` (sticking to `last_worker` when `prev_active == 0`, and falling back to the healthiest least-loaded worker if `home` is unhealthy, full, or `in_flight > 64`) and aligns the correlation shard (`worker_idx & SHM_CORRELATION_MASK`) so `(Batcher i, Worker i, Reader i)` run disjointly. Each batcher task reuses a per-task `ShmDispatchScratch` (`staged`, `nodes`, `components`, `rejected_replies`) across batches (`components` borrows request bytes, so `recycle_slice_vec` clears it and rebuilds the `Vec<&[u8]>` from its raw parts under the next batch's lifetime, keeping the heap capacity), writes directly into the request ring via `try_send_with` (spilling single requests `> 64 KiB` to a named `VQOV` overflow segment), and signals `notify_request_if_sleeping()` once per batch via Dekker `consumer_sleeping`.
 - **Response Readers & Reclamation**: [`ResponseReaderRegistry`](../../../../../src/rs/vertebra-http/src/dispatcher/shm_reader.rs)[^src-vertebra-http-src-dispatcher-shm-reader-rs] spawns one Tokio task per worker, draining zero-copy via `drain_frames_with` (auto-opening and unlinking `VROV` segments `> 2 MiB`), releasing the correlation mutex before `tx.send`, and yielding once before arming Dekker `prepare_response_sleep`. [`Supervisor`](../../../../../src/rs/vertebra-http/src/workers/supervisor.rs)[^src-vertebra-http-src-workers-supervisor-rs] calls `readers.stop_and_join_worker(worker_id).await` **before** `RingPair::reclaim()`, and `main.rs` calls `stop_and_join_all().await` on shutdown.
-- **Per-Stream Isolation (`StreamPumpTable`)**: Multi-frame `VRSF` streams flow through [`ResponseStreamRegistry`](../../../../../src/rs/vertebra-http/src/dispatcher/streams.rs)[^src-vertebra-http-src-dispatcher-streams-rs] (`stream_queue_depth`, default 64). Each reader delivers the first frame synchronously and stages continuations into a per-stream bounded `mpsc` `StreamPump` (`DEFAULT_STREAM_QUEUE_DEPTH = 64`). A slow client backpressures only its own pump (aborting with `500` `FLAG_STREAMING | FLAG_ERROR` on saturation) without blocking other requests on the response ring.
+- **Per-Stream Isolation (`StreamPumpTable`)**: Multi-frame `VRE2` streams flow through [`ResponseStreamRegistry`](../../../../../src/rs/vertebra-http/src/dispatcher/streams.rs)[^src-vertebra-http-src-dispatcher-streams-rs] (`stream_queue_depth`, default 64). Each reader delivers the first frame synchronously and stages continuations into a per-stream bounded `mpsc` `StreamPump` (`DEFAULT_STREAM_QUEUE_DEPTH = 64`). A slow client backpressures only its own pump (aborting with `500` `FLAG_STREAMING | FLAG_ERROR` on saturation) without blocking other requests on the response ring.
 
 ## `BackpressureController` (`backpressure.rs`)
 
@@ -143,7 +146,7 @@ flowchart LR
 Provenance sources: [^src-vertebra-http-src-backpressure-rs], [^src-vertebra-http-src-dispatcher-types-rs], [^src-vertebra-http-src-main-rs].
 
 [^src-vertebra-http-src-body-rs]: `src/rs/vertebra-http/src/body.rs` — Rust implementation module (src/rs/vertebra-http/src/body.rs).
-[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response.rs` — Rust implementation module (src/rs/vertebra-http/src/response.rs).
+[^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/response/mod.rs).
 [^src-vertebra-http-src-batcher-rs]: `src/rs/vertebra-http/src/batcher.rs` — Rust implementation module (src/rs/vertebra-http/src/batcher.rs).
 [^src-vertebra-http-src-backpressure-rs]: `src/rs/vertebra-http/src/backpressure.rs` — Rust implementation module (src/rs/vertebra-http/src/backpressure.rs).
 [^src-vertebra-http-src-dispatcher-mod-rs]: `src/rs/vertebra-http/src/dispatcher/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/mod.rs).

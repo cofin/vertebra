@@ -1,7 +1,5 @@
 """Unit tests for SQLAlchemy 2.1 async DBAPI adapter and cursor bridging."""
 
-from __future__ import annotations
-
 import warnings
 from typing import TYPE_CHECKING, Any, cast
 
@@ -95,7 +93,7 @@ async def test_async_adapter_transaction_opens_on_first_statement() -> None:
 
 
 @pytest.mark.anyio
-async def test_async_adapter_autocommit_isolation_level_opens_no_transaction(tmp_path: Path) -> None:
+async def test_async_adapter_autocommit_isolation_level_opens_no_transaction(tmp_path: "Path") -> None:
     """Autocommit mode leaves driver.in_transaction False and exposes writes immediately."""
     db_path = tmp_path / "autocommit.db"
     url = f"sqlite+vtb_async:///{db_path}"
@@ -133,7 +131,7 @@ async def test_async_adapter_setinputsizes_var_nextset_and_terminate() -> None:
             self._rows: list[tuple[Any, ...]] = []
             self._closed = False
 
-        async def __aenter__(self) -> _FakeAsyncCursor:
+        async def __aenter__(self) -> "_FakeAsyncCursor":
             return self
 
         async def __aexit__(self, *args: Any) -> None:

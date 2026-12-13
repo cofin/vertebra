@@ -1,11 +1,8 @@
 """Oracle ADK 23ai vector and Oracle Text FTS memory stores."""
 
-from __future__ import annotations
-
 import array
 import math
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from vertebra.extensions.sqlspec._adk import (
@@ -18,7 +15,9 @@ from vertebra.extensions.sqlspec._adk import (
     returns_when_table_missing,
     returns_when_table_missing_async,
 )
+from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.oracle.adk._common import (
+    ORACLE_ADK_DIALECT,
     ORACLE_ADK_EXTENSION_OPTIONS,
     detect_storage_mode_async,
     detect_storage_mode_sync,
@@ -51,30 +50,30 @@ __all__ = (
 )
 
 
-class _OracleADKMemorySQLMixin:
+class _OracleADKMemorySQLMixin(_ADKMemoryStoreCore):
     """Shared Oracle DDL and named-bind SQL builders for sync/async ADK memory stores."""
 
     __slots__ = ()
 
+    _adk_dialect = ORACLE_ADK_DIALECT
     extension_config_options: ClassVar[frozenset[str]] = ORACLE_ADK_EXTENSION_OPTIONS
     _unpack_params: ClassVar[bool] = False
 
     if TYPE_CHECKING:
-        _config: Any
-        _enabled: bool
         _fts_operator: str
-        _json_deserializer: Any
-        _json_serializer: Any
         _json_storage_override: str | None
         _max_results: int
-        _memory_table: str
         _owner_id_column_ddl: str | None
         _owner_id_column_name: str | None
         _retention_days: int | None
         _use_fts: bool
         _vector_dim_override: int | None
 
-        def _ensure_enabled(self) -> None: ...
+    def _quote_table(self, name: str) -> str:
+        return oracle_table_ref(name)
+
+    def _render_drop_table_sql(self, table_name: str) -> str:
+        return plsql_ignore_missing(f"DROP TABLE {oracle_table_ref(table_name)}")
 
     def _init_common(self: Any, config: Any) -> None:
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
@@ -107,7 +106,7 @@ class _OracleADKMemorySQLMixin:
             stmts.append(
                 plsql_ignore_missing(f"DROP INDEX {oracle_index_name('idx', self._memory_table, 'fts')}", code=-1418)
             )
-        stmts.append(plsql_ignore_missing(f"DROP TABLE {oracle_table_ref(self._memory_table)}"))
+        stmts.append(self._render_drop_table_sql(self._memory_table))
         return stmts
 
     def _build_insert_sql_and_params(self, entry: StoredMemory, owner_id: object | None) -> tuple[str, dict[str, Any]]:
@@ -165,7 +164,8 @@ class _OracleADKMemorySQLMixin:
         if effective_limit <= 0:
             return None
         table_ref = oracle_table_ref(self._memory_table)
-        where_scope, scope_params = self._build_memory_scope_where(app_name, user_id, scope_filter)
+        where_scope, pairs = self._build_memory_scope_where(app_name, user_id, scope_filter)
+        scope_params = dict(pairs)
         emb_col = "embedding" if self._vector_dim_override else "NULL AS embedding"
 
         if embedding is not None and self._vector_dim_override:
@@ -232,36 +232,6 @@ class _OracleADKMemorySQLMixin:
             embedding is not None,
             effective_limit,
         )
-
-    def _delete_by_session_sql_and_params(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-    ) -> tuple[str, dict[str, str]]:
-        self._ensure_enabled()
-        table_ref = oracle_table_ref(self._memory_table)
-        sql = f"DELETE FROM {table_ref} WHERE session_id = :session_id AND app_name = :app_name AND user_id = :user_id"
-        return sql, {"session_id": session_id, "app_name": app_name, "user_id": user_id}
-
-    def _delete_older_than_sql_and_params(
-        self,
-        days: int,
-        app_name: str | None,
-        scope: str | None,
-    ) -> tuple[str, dict[str, Any]]:
-        self._ensure_enabled()
-        table_ref = oracle_table_ref(self._memory_table)
-        cutoff = datetime.now(UTC) - timedelta(days=days)
-        params: dict[str, Any] = {"cutoff": cutoff}
-        clauses = ["inserted_at < :cutoff"]
-        if app_name is not None:
-            params["app_name"] = app_name
-            clauses.append("app_name = :app_name")
-        if scope in {"user", "app"}:
-            params["scope"] = scope
-            clauses.append("scope = :scope")
-        return f"DELETE FROM {table_ref} WHERE {' AND '.join(clauses)}", params
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_oracle_table_missing(exc)
@@ -343,23 +313,6 @@ class _OracleADKMemorySQLMixin:
         return "\n".join(stmts)
 
     @staticmethod
-    def _build_memory_scope_where(
-        app_name: str, user_id: str, scope_filter: Literal["all", "user", "app"]
-    ) -> tuple[str, dict[str, Any]]:
-        """Build named-bind Oracle scope predicates for user/app/combined memory queries."""
-        if scope_filter == "user":
-            return "app_name = :app_name AND scope = 'user' AND user_id = :user_id", {
-                "app_name": app_name,
-                "user_id": user_id,
-            }
-        if scope_filter == "app":
-            return "app_name = :app_name AND scope = 'app'", {"app_name": app_name}
-        return "app_name = :app_name AND ((scope = 'user' AND user_id = :user_id) OR scope = 'app')", {
-            "app_name": app_name,
-            "user_id": user_id,
-        }
-
-    @staticmethod
     def _cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
         """Compute cosine similarity between two equal-length dense float sequences."""
         if not left or len(left) != len(right):
@@ -408,7 +361,7 @@ class OracleSyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterSyncADKMemorySto
         "_vector_dim_override",
     )
 
-    def __init__(self, config: OracleSyncConfig, *, read_config: OracleSyncConfig | None = None) -> None:
+    def __init__(self, config: "OracleSyncConfig", *, read_config: "OracleSyncConfig | None" = None) -> None:
         """Initialize the synchronous Oracle ADK memory store."""
         super().__init__(config, read_config=read_config)
 
@@ -470,7 +423,7 @@ class OracleAsyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterAsyncADKMemoryS
         "_vector_dim_override",
     )
 
-    def __init__(self, config: OracleAsyncConfig, *, read_config: OracleAsyncConfig | None = None) -> None:
+    def __init__(self, config: "OracleAsyncConfig", *, read_config: "OracleAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous Oracle ADK memory store."""
         super().__init__(config, read_config=read_config)
 

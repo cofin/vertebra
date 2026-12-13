@@ -1,7 +1,5 @@
 """Shared stream-host mount flags and owned sync-cache lifecycle mixin."""
 
-from __future__ import annotations
-
 from typing import ClassVar
 
 from vertebra.cache import SyncCacheStore

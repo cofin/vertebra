@@ -1,7 +1,5 @@
 """Utilities for async/sync interoperability, loop-sharded resources, and free-threaded sync pools."""
 
-from __future__ import annotations
-
 import asyncio
 import concurrent.futures
 import contextlib
@@ -108,7 +106,7 @@ class AsyncLoopShardedResource[T]:
 class SyncPool:
     """Dedicated worker pool for executing synchronous callables in parallel on Python 3.12+/3.14t."""
 
-    _default_instance: ClassVar[SyncPool | None] = None
+    _default_instance: "ClassVar[SyncPool | None]" = None
     _default_lock: ClassVar[threading.Lock] = threading.Lock()
 
     __slots__ = ("_executor", "_loop_queues", "_loop_queues_lock", "_max_workers", "_pid")
@@ -129,7 +127,7 @@ class SyncPool:
         return self._max_workers
 
     @classmethod
-    def default(cls) -> SyncPool:
+    def default(cls) -> "SyncPool":
         """Return the process-wide default SyncPool."""
         if cls._default_instance is None:
             with cls._default_lock:
@@ -175,7 +173,7 @@ class SyncPool:
             self._executor = None
             self._pid = None
 
-    def _get_loop_queue(self, loop: asyncio.AbstractEventLoop) -> _AsyncCompletionQueue:
+    def _get_loop_queue(self, loop: asyncio.AbstractEventLoop) -> "_AsyncCompletionQueue":
         queue = self._loop_queues.get(loop)
         if queue is not None:
             return queue
@@ -237,7 +235,7 @@ class CapacityLimiter:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> None:
         """Exit the async context manager."""
         _ = (exc_type, exc_val, exc_tb)
@@ -250,7 +248,7 @@ class CapacityLimiter:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> None:
         """Exit synchronous context."""
         _ = (exc_type, exc_val, exc_tb)

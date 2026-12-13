@@ -1,13 +1,14 @@
 """Shared template-method ADK memory store bases for SQLSpec adapters."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
 from vertebra.extensions.sqlspec._adk._exec import (
-    _ADKAdapterHooksMixin,
+    ADKParams,
+    _ADKSQLMixin,
     adk_bind_args,
+    build_memory_scope_where,
     returns_when_table_missing,
     returns_when_table_missing_async,
     rows_affected,
@@ -32,13 +33,14 @@ __all__ = (
 )
 
 
-class _ADKMemoryStoreCore(_ADKAdapterHooksMixin):
+class _ADKMemoryStoreCore(_ADKSQLMixin):
     """Shared non-I/O hooks, statement plans, validation, and decoders for ADK memory stores."""
 
     __slots__ = ()
 
     if TYPE_CHECKING:
         _enabled: bool
+        _memory_table: str
 
     def _ensure_enabled(self) -> None:
         if not self._enabled:
@@ -64,15 +66,55 @@ class _ADKMemoryStoreCore(_ADKAdapterHooksMixin):
     ) -> tuple[str, *tuple[Any, ...]] | None:
         raise NotImplementedError
 
-    def _delete_by_session_sql_and_params(
-        self, session_id: str, app_name: str, user_id: str
-    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
-        raise NotImplementedError
+    def _drop_memory_table_sql(self) -> list[str]:
+        return [self._render_drop_table_sql(self._memory_table)]
+
+    def _memory_extra_where(self) -> tuple[str, list[tuple[str, Any]]]:
+        return "", []
+
+    def _encode_memory_timestamp(self, dt: datetime) -> Any:
+        return dt
+
+    def _memory_cutoff(self, days: int) -> tuple[str, Any]:
+        cutoff = self._encode_memory_timestamp(datetime.now(UTC) - timedelta(days=int(days)))
+        return self._dialect.param(1, "cutoff"), cutoff
+
+    def _build_memory_scope_where(
+        self, app_name: str, user_id: str, scope_filter: Literal["all", "user", "app"]
+    ) -> tuple[str, list[tuple[str, Any]]]:
+        where, pairs = build_memory_scope_where(self._dialect, app_name, user_id, scope_filter)
+        extra, extra_pairs = self._memory_extra_where()
+        pairs.extend(extra_pairs)
+        return where + extra, pairs
+
+    def _memory_delete(self, where: str, pairs: list[tuple[str, Any]]) -> tuple[str, ADKParams]:
+        dialect = self._dialect
+        extra, extra_pairs = self._memory_extra_where()
+        pairs.extend(extra_pairs)
+        sql = (
+            f"DELETE FROM {self._quote_table(self._memory_table)} WHERE {where}{extra}{dialect.delete_returning_clause}"
+        )
+        return sql, dialect.bind(pairs)
+
+    def _delete_by_session_sql_and_params(self, session_id: str, app_name: str, user_id: str) -> tuple[str, ADKParams]:
+        dialect = self._dialect
+        where = (
+            f"session_id = {dialect.param(1, 'session_id')} AND app_name = {dialect.param(2, 'app_name')} "
+            f"AND user_id = {dialect.param(3, 'user_id')}"
+        )
+        return self._memory_delete(where, [("session_id", session_id), ("app_name", app_name), ("user_id", user_id)])
 
     def _delete_older_than_sql_and_params(
         self, days: int, app_name: str | None, scope: str | None
-    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
-        raise NotImplementedError
+    ) -> tuple[str, ADKParams]:
+        cutoff_sql, cutoff = self._memory_cutoff(days)
+        where = f"inserted_at < {cutoff_sql}"
+        pairs = [("cutoff", cutoff)]
+        for name, value in (("app_name", app_name), ("scope", scope)):
+            if value is not None:
+                pairs.append((name, value))
+                where += f" AND {name} = {self._dialect.param(len(pairs), name)}"
+        return self._memory_delete(where, pairs)
 
     def _decode_memory_row(self, row: Any) -> StoredMemory:
         raise NotImplementedError

@@ -1,7 +1,5 @@
 """Unit tests for binary pgvector wire codecs, zero-copy PyBuffer Oracle 26ai 0xDB, to_arrow_shm, and SQLAlchemy Vector pushdown."""
 
-from __future__ import annotations
-
 import array
 import struct
 from typing import Any

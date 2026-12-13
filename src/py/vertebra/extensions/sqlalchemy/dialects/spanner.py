@@ -1,7 +1,5 @@
 """SQLAlchemy 2.1 synchronous and asynchronous dialects for Cloud Spanner GoogleSQL and Spangres (+vtb / +vertebra)."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 

@@ -1,7 +1,5 @@
 """Tests for Inertia v3 transient state, session/sessionless PRG transport, and 303 redirect middleware."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import pytest

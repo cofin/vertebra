@@ -1,7 +1,5 @@
 """Unit tests for the ``vtb queues`` CLI group and native ``Vertebra`` lifespan/DI in ``vtb workers run``."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import sys

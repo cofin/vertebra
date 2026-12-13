@@ -1,18 +1,16 @@
 """Unit tests for HTMXPlugin, HTMXRequest injection, and HTMXResponse header encoding."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import msgspec
 import pytest
 
 from vertebra._vertebra import Request
-from vertebra.framework._app import Vertebra, _make_handler_id
+from vertebra.framework.app import Vertebra, _make_handler_id
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.htmx import HTMXPlugin, HTMXRequest, HTMXResponse
 from vertebra.server._handler_spec import compile_handler_spec
-from vertebra.server._responses import _materialize_response
+from vertebra.server.responses import _materialize_response
 
 
 def test_htmx_plugin_injects_request_and_materializes_response() -> None:

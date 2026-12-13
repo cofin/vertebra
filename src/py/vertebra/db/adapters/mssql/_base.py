@@ -1,7 +1,5 @@
 """Shared no-I/O base class for synchronous and asynchronous SQL Server (TDS 7.4) drivers."""
 
-from __future__ import annotations
-
 from typing import ClassVar, Protocol
 
 from vertebra._vertebra import OperationalError

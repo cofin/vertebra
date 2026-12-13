@@ -1,7 +1,5 @@
 """SQL Server (MSSQL) ADK session, event, memory, and artifact stores."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Literal, NotRequired
 
 from sqlspec.config import ADKConfig

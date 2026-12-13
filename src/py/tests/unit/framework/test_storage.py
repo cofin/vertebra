@@ -1,8 +1,6 @@
 """Unit tests for StoragePlugin registry and named object store bindings."""
 
-from __future__ import annotations
-
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.storage import AsyncStorageRegistry, MemoryConfig, StoragePlugin, SyncStorageRegistry
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 

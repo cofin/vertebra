@@ -1,7 +1,5 @@
 """Unit tests for MySQL sync and async pipelines and exit contracts."""
 
-from __future__ import annotations
-
 import importlib
 from typing import Literal
 

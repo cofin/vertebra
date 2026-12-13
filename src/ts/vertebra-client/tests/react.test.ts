@@ -23,6 +23,7 @@ interface PromiseState {
 
 interface HookInstance {
   slots: HookSlot[];
+  syncNotifications: number;
   reset(): void;
   run<T>(fn: () => T): T;
   renderWithSuspense<T>(fn: () => T): Promise<{ result: T; renderCount: number }>;
@@ -33,6 +34,7 @@ const reactRuntime = vi.hoisted(() => {
   const promiseStates = new WeakMap<Promise<unknown>, PromiseState>();
   const syncListeners = new Set<() => void>();
   let activeSlots: HookSlot[] = [];
+  let activeInstance: HookInstance | null = null;
   let hookIndex = 0;
 
   function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
@@ -52,13 +54,17 @@ const reactRuntime = vi.hoisted(() => {
       const slots: HookSlot[] = [];
       const instance: HookInstance = {
         slots,
+        syncNotifications: 0,
         reset() {
+          instance.syncNotifications = 0;
           for (const slot of slots) {
             slot.cleanup?.();
           }
           slots.length = 0;
         },
         run<T>(fn: () => T): T {
+          const prevInstance = activeInstance;
+          activeInstance = instance;
           const prevSlots = activeSlots;
           const prevIndex = hookIndex;
           activeSlots = slots;
@@ -66,6 +72,7 @@ const reactRuntime = vi.hoisted(() => {
           try {
             return fn();
           } finally {
+            activeInstance = prevInstance;
             activeSlots = prevSlots;
             hookIndex = prevIndex;
           }
@@ -117,6 +124,12 @@ const reactRuntime = vi.hoisted(() => {
     useContext<T>(ctx: MockContext<T>): T {
       return ctx._currentValue;
     },
+    useRef<T>(initial: T): { current: T } {
+      const idx = hookIndex++;
+      activeSlots[idx] ??= { value: { current: initial } };
+      const slot = activeSlots[idx];
+      return slot.value as { current: T };
+    },
     useMemo<T>(factory: () => T, deps: readonly unknown[]): T {
       const idx = hookIndex++;
       const existing = activeSlots[idx];
@@ -157,8 +170,11 @@ const reactRuntime = vi.hoisted(() => {
     ): T {
       const idx = hookIndex++;
       const existing = activeSlots[idx];
-      if (!existing) {
+      if (!existing || existing.value !== subscribe) {
+        existing?.cleanup?.();
+        const owner = activeInstance;
         const unsub = subscribe(() => {
+          if (owner) owner.syncNotifications += 1;
           for (const listener of syncListeners) {
             listener();
           }
@@ -199,6 +215,7 @@ vi.mock("react", () => ({
   createContext: reactRuntime.createContext,
   useContext: reactRuntime.useContext,
   useMemo: reactRuntime.useMemo,
+  useRef: reactRuntime.useRef,
   useCallback: reactRuntime.useCallback,
   useState: reactRuntime.useState,
   useSyncExternalStore: reactRuntime.useSyncExternalStore,
@@ -235,6 +252,147 @@ describe("React adapter", () => {
     reactRuntime.resetAll();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("notifies only the mounted key on settlement, writes and prefix invalidation", async () => {
+    const client = new (await import("../src/client/client")).HttpClient({ baseURL: "http://api.test" });
+    const cache = new reactAdapter.QueryCache();
+    const first = reactRuntime.createInstance();
+    const second = reactRuntime.createInstance();
+    const ctx = reactAdapter.ClientContext as unknown as MockContext<typeof client | null>;
+    const cacheCtx = reactAdapter.QueryCacheContext as unknown as MockContext<reactAdapter.QueryCache>;
+    const one = reactAdapter.QueryCache.stableKey("GET", "/users/1", undefined);
+    const two = reactAdapter.QueryCache.stableKey("GET", "/users/2", undefined);
+    const pending = createDeferred<Response>();
+    vi.mocked(fetch)
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(jsonResponse({ id: 1 }));
+    await withReactContext(ctx, client, async () => {
+      await withReactContext(cacheCtx, cache, async () => {
+        const secondRender = second.renderWithSuspense(() => reactAdapter.useQuery("GET", "/users/2"));
+        const secondVersion = cache.versionOf(two);
+        await first.renderWithSuspense(() => reactAdapter.useQuery("GET", "/users/1"));
+        expect(first.syncNotifications).toBe(1);
+        const initial = cache.versionOf(one);
+        cache.set(one, { id: 1 });
+        expect(cache.versionOf(one)).toBeGreaterThan(initial);
+        expect(first.syncNotifications).toBe(2);
+        cache.invalidate("GET:/users/1");
+        cache.invalidate("GET:/users/1");
+        expect(first.syncNotifications).toBe(4);
+        expect(second.syncNotifications).toBe(0);
+        expect(cache.versionOf(two)).toBe(secondVersion);
+        pending.resolve(jsonResponse({ id: 2 }));
+        await secondRender;
+        expect(second.syncNotifications).toBe(1);
+        const oldVersion = cache.versionOf(one);
+        cache.invalidate();
+        expect(cache.versionOf(one)).toBeGreaterThan(oldVersion);
+        expect(first.syncNotifications).toBe(5);
+        expect(second.syncNotifications).toBe(2);
+      });
+    });
+  });
+
+  it.each(["global", "key", "all keys"])("notifies %s listeners once even when they resubscribe", (scope) => {
+    const cache = new reactAdapter.QueryCache();
+    const key = "GET:/users:";
+    const subscribe = (fn: () => void) => (scope === "global" ? cache.onChange(fn) : cache.onKeyChange(key, fn));
+    if (scope === "key") subscribe(vi.fn());
+    let calls = 0;
+    let unsubscribe = subscribe(rebind);
+    function rebind() {
+      calls += 1;
+      unsubscribe();
+      if (calls < 4) unsubscribe = subscribe(rebind);
+    }
+    if (scope === "all keys") cache.invalidate();
+    else cache.set(key, 1);
+    expect(calls).toBe(1);
+    cache.invalidate(key);
+    expect(calls).toBe(2);
+  });
+
+  it("keys nested Date inputs by the same JSON representation sent by HttpClient", () => {
+    const key = (when: Date | string) => reactAdapter.QueryCache.stableKey("POST", "/history", { when });
+    expect(key(new Date(1))).toBe(key(new Date(1).toISOString()));
+    expect(key(new Date(1))).not.toBe(key(new Date(2)));
+  });
+
+  it("wakes observers on same-key refetch and ignores invalidated requests that settle late", async () => {
+    const cache = new reactAdapter.QueryCache();
+    const key = "GET:/refresh:";
+    const updates = vi.fn();
+    const global = vi.fn();
+    const unsubscribe = cache.onKeyChange(key, updates);
+    cache.onChange(global);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100);
+    await cache.getOrCreate(key, 5, async () => 1);
+    const version = cache.versionOf(key);
+    clock.mockReturnValue(110);
+    await cache.getOrCreate(key, 5, async () => 2);
+    expect(cache.versionOf(key)).toBeGreaterThan(version);
+    expect(updates).toHaveBeenCalledTimes(2);
+    clock.mockReturnValue(120);
+    const delayed = createDeferred<number>();
+    const pending = cache.getOrCreate(key, 5, () => delayed.promise);
+    cache.invalidate(key);
+    const invalidated = cache.versionOf(key);
+    delayed.resolve(3);
+    expect(await pending).toBe(3);
+    expect(cache.get(key, 0)).toBeUndefined();
+    expect(cache.versionOf(key)).toBe(invalidated);
+    unsubscribe();
+    cache.set(key, 4);
+    expect(updates).toHaveBeenCalledTimes(3);
+    expect(global).toHaveBeenCalledTimes(4);
+    const fetcher = vi.fn(async () => 5);
+    expect(cache.getOrCreate(key, 0, fetcher)).toBe(cache.getOrCreate(key, 0, fetcher));
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("preserves canonical query results and mutation callbacks across re-renders", async () => {
+    const client = new (await import("../src/client/client")).HttpClient({
+      baseURL: "http://api.test",
+      retry: { maxAttempts: 0 },
+    });
+    const cache = new reactAdapter.QueryCache();
+    const query = reactRuntime.createInstance();
+    const mutation = reactRuntime.createInstance();
+    const ctx = reactAdapter.ClientContext as unknown as MockContext<typeof client | null>;
+    const cacheCtx = reactAdapter.QueryCacheContext as unknown as MockContext<reactAdapter.QueryCache>;
+    const failed = createDeferred<Response>();
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(jsonResponse({ id: 1 }))
+      .mockReturnValueOnce(failed.promise);
+    await withReactContext(ctx, client, async () => {
+      await withReactContext(cacheCtx, cache, async () => {
+        const read = () => reactAdapter.useQuery("GET", "/users", { page: 1 });
+        const first = await query.renderWithSuspense(read);
+        expect(query.run(read)).toBe(first.result);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        const disabled = () => reactAdapter.useQuery("GET", "/users", undefined, { enabled: false });
+        const idle = query.run(disabled);
+        expect(query.run(disabled)).toBe(idle);
+        expect(idle.data).toBeNull();
+        const before = query.syncNotifications;
+        cache.invalidate();
+        expect(query.syncNotifications).toBe(before);
+        const write = () => reactAdapter.useMutation("POST", "/users");
+        const initial = mutation.run(write);
+        expect(mutation.run(write)).toBe(initial);
+        const pending = initial.mutate();
+        const loading = mutation.run(write);
+        expect(loading.loading).toBe(true);
+        expect(loading.mutate).toBe(initial.mutate);
+        failed.resolve(jsonResponse({ message: "failed" }, 422));
+        await expect(pending).rejects.toThrow("failed");
+        const error = mutation.run(write);
+        expect(error.error).toBeInstanceOf(Error);
+        expect(error.mutate).toBe(initial.mutate);
+        expect(mutation.run(write)).toBe(error);
+      });
+    });
   });
 
   it("throws outside ClientProvider and fetches once at staleTime=0 without looping", async () => {

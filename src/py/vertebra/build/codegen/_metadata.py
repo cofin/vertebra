@@ -1,7 +1,5 @@
 """Route metadata collection for frontend codegen across HTTP and WebSocket routes."""
 
-from __future__ import annotations
-
 import fnmatch
 import inspect
 import re
@@ -16,10 +14,10 @@ import msgspec
 from vertebra._vertebra import Request
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import TypeNode, UnknownType
-from vertebra.framework._app import State, Vertebra
 from vertebra.framework._exceptions import RouteNameCollisionError
 from vertebra.framework._router import Route, WebSocketRouteOptions, is_servable_websocket_handler
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import State, Vertebra
 from vertebra.framework.di import DIRegistry, inspect_callable_bindings
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
@@ -89,7 +87,7 @@ class ChannelKeyAllocator:
         return "_".join(segments) if segments else "root"
 
 
-class RouteMetadata(msgspec.Struct, frozen=True, gc=False):
+class RouteMetadata(msgspec.Struct, frozen=True):
     """Codegen metadata derived from a registered HTTP or WebSocket route."""
 
     operation_id: str

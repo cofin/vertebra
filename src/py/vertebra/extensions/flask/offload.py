@@ -1,7 +1,5 @@
 """Middleware and static-route extraction from Flask applications into Rust specs."""
 
-from __future__ import annotations
-
 from datetime import timedelta
 from pathlib import Path
 from typing import Any

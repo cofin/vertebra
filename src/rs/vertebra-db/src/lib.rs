@@ -15,6 +15,7 @@
 //! - DuckDB 2.0-safe `SET` bootstrap statements and `ShmRegion` Arrow IPC frame re-exports (`duckdb`).
 //! - Shared credential and TLS wiring for the official Google Cloud Rust clients (`gcp`).
 //! - Restricted-permission zeroizing temporary secret files (`temp_secret`).
+//! - Direct JSON and MessagePack result encoding (`wire_encode`).
 
 #[cfg(feature = "arrow-ffi")]
 pub mod arrow_ffi;
@@ -51,6 +52,7 @@ pub mod py_cursor;
 pub mod py_errors;
 pub mod sql_text;
 pub mod temp_secret;
+pub mod wire_encode;
 
 /// Install `rustls`' `aws-lc-rs` `CryptoProvider` as the process default if none is installed yet.
 #[cfg(feature = "rustls-provider")]

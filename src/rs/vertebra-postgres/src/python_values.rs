@@ -25,13 +25,33 @@ use crate::result::{
     PgValue, QueryResult, TemporalKind, TransactionStatus, VectorKind,
 };
 
-const PY_DATE_MIN_PG_DAYS: i32 = -730_119;
-const PY_DATE_MAX_PG_DAYS: i32 = 2_921_939;
-const PY_TS_MIN_PG_MICROS: i64 = -63_113_904_000_000_000;
-const PY_TS_MAX_PG_MICROS: i64 = 252_455_616_000_000_000;
-const MICROS_PER_DAY: i64 = 86_400_000_000;
+pub(crate) const PY_DATE_MIN_PG_DAYS: i32 = -730_119;
+pub(crate) const PY_DATE_MAX_PG_DAYS: i32 = 2_921_939;
+pub(crate) const PY_TS_MIN_PG_MICROS: i64 = -63_113_904_000_000_000;
+pub(crate) const PY_TS_MAX_PG_MICROS: i64 = 252_455_616_000_000_000;
+pub(crate) const MICROS_PER_DAY: i64 = 86_400_000_000;
 
-struct CachedPythonTypes {
+/// Materialize PostgreSQL JSON as Python values or preserve its wire spelling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JsonDecodeMode {
+    #[default]
+    Decode,
+    Raw,
+}
+
+impl JsonDecodeMode {
+    pub fn parse(mode: Option<&str>) -> PyResult<Self> {
+        match mode {
+            Some("decode") | None => Ok(Self::Decode),
+            Some("raw") => Ok(Self::Raw),
+            Some(_) => Err(pyo3::exceptions::PyValueError::new_err(
+                "json_decode_mode must be 'decode' or 'raw'",
+            )),
+        }
+    }
+}
+
+pub(crate) struct CachedPythonTypes {
     postgres_column: Py<PyType>,
     postgres_query_result: Py<PyType>,
     pg_interval: Py<PyType>,
@@ -53,11 +73,14 @@ struct CachedPythonTypes {
     timezone_utc: Py<PyAny>,
     msgspec_json_encode: Py<PyAny>,
     msgspec_json_decode: Py<PyAny>,
+    msgspec_raw: Py<PyAny>,
 }
 
 static PYTHON_TYPES: PyOnceLock<CachedPythonTypes> = PyOnceLock::new();
 
-fn resolve_python_types(py: Python<'_>) -> Result<&'static CachedPythonTypes, PostgresError> {
+pub(crate) fn resolve_python_types(
+    py: Python<'_>,
+) -> Result<&'static CachedPythonTypes, PostgresError> {
     PYTHON_TYPES
         .get_or_try_init(py, || -> PyResult<CachedPythonTypes> {
             let pg_types = py.import("vertebra.db.adapters.postgres.types")?;
@@ -68,7 +91,8 @@ fn resolve_python_types(py: Python<'_>) -> Result<&'static CachedPythonTypes, Po
             let uuid_mod = py.import("uuid")?;
             let dt_mod = py.import("datetime")?;
             let timezone_utc = dt_mod.getattr("timezone")?.getattr("utc")?.unbind();
-            let msgspec_json = py.import("msgspec.json")?;
+            let msgspec = py.import("msgspec")?;
+            let msgspec_json = msgspec.getattr("json")?;
 
             Ok(CachedPythonTypes {
                 postgres_column: get_ty(&pg_types, "PostgresColumn")?,
@@ -92,6 +116,7 @@ fn resolve_python_types(py: Python<'_>) -> Result<&'static CachedPythonTypes, Po
                 timezone_utc,
                 msgspec_json_encode: msgspec_json.getattr("encode")?.unbind(),
                 msgspec_json_decode: msgspec_json.getattr("decode")?.unbind(),
+                msgspec_raw: msgspec.getattr("Raw")?.unbind(),
             })
         })
         .map_err(|e| PostgresError::Interface(format!("failed to load Python types: {e}")))
@@ -1269,14 +1294,23 @@ fn default_scalar_oid(val: &PgValue) -> Option<u32> {
 
 /// Project an owned [`PgValue`] into its canonical Python representation (`PostgresValue`).
 pub fn pg_value_to_python(py: Python<'_>, value: &PgValue) -> PyResult<Py<PyAny>> {
-    let types = resolve_python_types(py).map_err(|e| crate::errors::postgres_error_to_py(py, e))?;
-    pg_value_to_python_with_types(py, value, types)
+    pg_value_to_python_with_mode(py, value, JsonDecodeMode::Decode)
 }
 
-fn pg_value_to_python_with_types(
+pub fn pg_value_to_python_with_mode(
+    py: Python<'_>,
+    value: &PgValue,
+    mode: JsonDecodeMode,
+) -> PyResult<Py<PyAny>> {
+    let types = resolve_python_types(py).map_err(|e| crate::errors::postgres_error_to_py(py, e))?;
+    pg_value_to_python_with_types_and_mode(py, value, types, mode)
+}
+
+pub(crate) fn pg_value_to_python_with_types_and_mode(
     py: Python<'_>,
     value: &PgValue,
     types: &CachedPythonTypes,
+    mode: JsonDecodeMode,
 ) -> PyResult<Py<PyAny>> {
     match value {
         PgValue::Null => Ok(py.None()),
@@ -1290,9 +1324,12 @@ fn pg_value_to_python_with_types(
         PgValue::Bytes(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
         PgValue::Uuid(b) => {
             let int_val = u128::from_be_bytes(*b);
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("int", int_val)?;
-            Ok(types.uuid.bind(py).call((), Some(&kwargs))?.unbind())
+            let none = py.None();
+            Ok(types
+                .uuid
+                .bind(py)
+                .call1((&none, &none, &none, &none, int_val))?
+                .unbind())
         }
         PgValue::Numeric(num) => {
             let s = num.to_canonical_string();
@@ -1388,6 +1425,11 @@ fn pg_value_to_python_with_types(
             .bind(py)
             .call1((*months, *days, *microseconds))?
             .unbind()),
+        PgValue::Json(raw_bytes) if mode == JsonDecodeMode::Raw => Ok(types
+            .msgspec_raw
+            .bind(py)
+            .call1((PyBytes::new(py, raw_bytes),))?
+            .unbind()),
         PgValue::Json(raw_bytes) => {
             let decoded = types
                 .msgspec_json_decode
@@ -1430,7 +1472,9 @@ fn pg_value_to_python_with_types(
         } => {
             let mut py_vals = Vec::with_capacity(values.len());
             for elem in values {
-                py_vals.push(pg_value_to_python_with_types(py, elem, types)?);
+                py_vals.push(pg_value_to_python_with_types_and_mode(
+                    py, elem, types, mode,
+                )?);
             }
             let vals_tup = PyTuple::new(py, py_vals)?;
             let dims_tup = PyTuple::new(py, dimensions.iter().copied())?;
@@ -1451,7 +1495,7 @@ fn pg_value_to_python_with_types(
             let oids_tup = PyTuple::new(py, field_oids.iter().copied())?;
             let mut py_vals = Vec::with_capacity(values.len());
             for v in values {
-                py_vals.push(pg_value_to_python_with_types(py, v, types)?);
+                py_vals.push(pg_value_to_python_with_types_and_mode(py, v, types, mode)?);
             }
             let vals_tup = PyTuple::new(py, py_vals)?;
             Ok(types
@@ -1551,7 +1595,12 @@ pub fn query_result_to_python(py: Python<'_>, result: &QueryResult) -> PyResult<
     for row in &result.rows {
         let mut py_cells = Vec::with_capacity(row.len());
         for cell in row {
-            py_cells.push(pg_value_to_python_with_types(py, cell, types)?);
+            py_cells.push(pg_value_to_python_with_types_and_mode(
+                py,
+                cell,
+                types,
+                JsonDecodeMode::Decode,
+            )?);
         }
         py_rows.push(PyTuple::new(py, py_cells)?);
     }

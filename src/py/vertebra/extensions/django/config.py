@@ -1,7 +1,5 @@
 """Configuration models for the Django Vertebra extension."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -14,7 +12,7 @@ if TYPE_CHECKING:
 __all__ = ("VertebraConfig",)
 
 
-class VertebraConfig(msgspec.Struct, frozen=True, gc=False):
+class VertebraConfig(msgspec.Struct, frozen=True):
     """Configuration for the Vertebra Django extension."""
 
     root_urlconf: str | None = None
@@ -23,6 +21,6 @@ class VertebraConfig(msgspec.Struct, frozen=True, gc=False):
     offload_middlewares: bool = True
     accelerate_ninja: bool = True
     accelerate_drf: bool = True
-    openapi: OpenAPIConfig | None = None
-    mcp: MCPConfig | None = None
-    vite: ViteConfig | None = None
+    openapi: "OpenAPIConfig | None" = None
+    mcp: "MCPConfig | None" = None
+    vite: "ViteConfig | None" = None

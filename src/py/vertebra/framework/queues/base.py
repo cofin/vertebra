@@ -1,7 +1,5 @@
 """Core protocols, value objects, exceptions, and capability contracts for distributed queues."""
 
-from __future__ import annotations
-
 import os
 import random
 import sys
@@ -419,7 +417,7 @@ class QueueBackend(Protocol):
 
     async def dequeue(
         self,
-        lanes: Sequence[TaskLane],
+        lanes: "Sequence[TaskLane]",
         *,
         batch_size: int = 1,
         timeout_seconds: float = 0.0,

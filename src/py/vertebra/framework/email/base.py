@@ -1,7 +1,5 @@
 """Core protocols, value objects, and service for transactional email providers."""
 
-from __future__ import annotations
-
 import uuid
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
@@ -58,7 +56,7 @@ class EmailAttachment(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     content_id: str | None = None
 
 
-class EmailMessage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class EmailMessage(msgspec.Struct, frozen=True, kw_only=True):
     """Outbound transactional email message."""
 
     subject: str
@@ -76,7 +74,7 @@ class EmailMessage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     metadata: dict[str, str] = msgspec.field(default_factory=dict)
 
 
-class EmailReceipt(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class EmailReceipt(msgspec.Struct, frozen=True, kw_only=True):
     """Delivery confirmation receipt returned by an email transport."""
 
     message_id: str
@@ -85,7 +83,7 @@ class EmailReceipt(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     raw_response: dict[str, Any] = msgspec.field(default_factory=dict)
 
 
-class WebhookEvent(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class WebhookEvent(msgspec.Struct, frozen=True, kw_only=True):
     """Typed representation of an incoming provider delivery or bounce webhook."""
 
     provider: EmailBackendType
@@ -130,7 +128,7 @@ class EmailTransport(Protocol):
         """Send a single email message and return its receipt."""
         ...
 
-    async def send_batch(self, messages: Sequence[EmailMessage]) -> list[EmailReceipt]:
+    async def send_batch(self, messages: "Sequence[EmailMessage]") -> list[EmailReceipt]:
         """Send a batch of email messages and return their receipts."""
         ...
 
@@ -149,7 +147,7 @@ class EmailService:
         config: EmailConfig | None = None,
         *,
         transport: EmailTransport | None = None,
-        queue_service: QueueService | None = None,
+        queue_service: "QueueService | None" = None,
     ) -> None:
         self._config = config or EmailConfig()
         self._transport: EmailTransport = transport or self._build_transport(self._config)
@@ -168,7 +166,7 @@ class EmailService:
         return self._transport
 
     @property
-    def queue_service(self) -> QueueService | None:
+    def queue_service(self) -> "QueueService | None":
         """Bound background queue service when configured, otherwise ``None``."""
         return self._queue_service
 
@@ -186,17 +184,12 @@ class EmailService:
         if callable(clear_fn):
             clear_fn()
 
-    async def send(self, message: EmailMessage) -> str:
-        """Send message directly and return receipt message_id for backward compatibility."""
-        receipt = await self.send_with_receipt(message)
-        return receipt.message_id
-
-    async def send_with_receipt(self, message: EmailMessage) -> EmailReceipt:
-        """Send message directly and return full EmailReceipt."""
+    async def send(self, message: EmailMessage) -> EmailReceipt:
+        """Send a normalized message and return the transport receipt."""
         normalized = self._normalize_message(message)
         return await self._transport.send(normalized)
 
-    async def send_batch(self, messages: Sequence[EmailMessage]) -> list[EmailReceipt]:
+    async def send_batch(self, messages: "Sequence[EmailMessage]") -> list[EmailReceipt]:
         """Send batch of messages directly and return list of receipts."""
         normalized_list = [self._normalize_message(m) for m in messages]
         return await self._transport.send_batch(normalized_list)
@@ -206,7 +199,7 @@ class EmailService:
         message: EmailMessage,
         *,
         delay_seconds: float | None = None,
-    ) -> TaskEnvelope:
+    ) -> "TaskEnvelope":
         """Enqueue message for background worker delivery via QueueService."""
         if self._queue_service is None:
             msg = "EmailService.enqueue requires a configured QueueService"
@@ -223,10 +216,10 @@ class EmailService:
 
     async def enqueue_batch(
         self,
-        messages: Sequence[EmailMessage],
+        messages: "Sequence[EmailMessage]",
         *,
         delay_seconds: float | None = None,
-    ) -> list[TaskEnvelope]:
+    ) -> "list[TaskEnvelope]":
         """Enqueue multiple messages for background worker delivery."""
         envelopes: list[TaskEnvelope] = []
         for msg in messages:
@@ -251,7 +244,7 @@ class EmailService:
 
         async def _deliver_email_task(message: Any) -> EmailReceipt:
             msg_obj = message if isinstance(message, EmailMessage) else msgspec.convert(message, type=EmailMessage)
-            return await self.send_with_receipt(msg_obj)
+            return await self.send(msg_obj)
 
         task_def = TaskDef(
             name="vertebra.email.send",

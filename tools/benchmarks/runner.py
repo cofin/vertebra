@@ -1,11 +1,11 @@
-from __future__ import annotations
-
 import contextlib
 import logging
 import os
+import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
@@ -53,6 +53,65 @@ class ServerLifecycleHook(Protocol):
         ...
 
 
+class EphemeralTlsCertHook:
+    """Give a benchmark server a one-day certificate for loopback connections."""
+
+    def __init__(self) -> None:
+        self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
+
+    def pre_start(self) -> dict[str, str]:
+        """Create the certificate and key before the benchmark server starts.
+
+        Raises:
+            RuntimeError: If OpenSSL is unavailable or certificate generation fails.
+        """
+        openssl = shutil.which("openssl")
+        if openssl is None:
+            msg = "HTTPS benchmark targets require openssl on PATH"
+            raise RuntimeError(msg)
+        with contextlib.ExitStack() as stack:
+            tmpdir = tempfile.TemporaryDirectory(prefix="vertebra-bench-tls-")
+            root = Path(stack.enter_context(tmpdir))
+            cert, key = root / "cert.pem", root / "key.pem"
+            result = subprocess.run(
+                [
+                    openssl,
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-keyout",
+                    str(key),
+                    "-out",
+                    str(cert),
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=127.0.0.1",
+                    "-addext",
+                    "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode:
+                msg = f"openssl failed to generate the benchmark certificate: {result.stderr.strip()}"
+                raise RuntimeError(msg)
+            self._tmpdir = tmpdir
+            stack.pop_all()
+        return {"VERTEBRA_TLS_CERT": str(cert), "VERTEBRA_TLS_KEY": str(key)}
+
+    def post_stop(self) -> None:
+        """Remove the key and certificate after server shutdown."""
+        if self._tmpdir is not None:
+            self._tmpdir.cleanup()
+            self._tmpdir = None
+
+
 class BrokerHookConfig(msgspec.Struct, frozen=True, gc=False):
     """Configuration for supervising a BrokerHost alongside a benchmark server."""
 
@@ -72,7 +131,7 @@ class BrokerHostHook:
         self,
         config: BrokerHookConfig,
         *,
-        host_factory: Callable[[BrokerHookConfig], Any] | None = None,
+        host_factory: "Callable[[BrokerHookConfig], Any] | None" = None,
     ) -> None:
         self.config = config
         self._host_factory = host_factory
@@ -196,7 +255,7 @@ class ServerRunner:
         host: str = "127.0.0.1",
         port: int = 8000,
         env: dict[str, str] | None = None,
-        hooks: Sequence[ServerLifecycleHook] | None = None,
+        hooks: "Sequence[ServerLifecycleHook] | None" = None,
     ) -> None:
         self.cmd = cmd
         self.host = host
@@ -211,7 +270,7 @@ class ServerRunner:
         return self
 
     def __exit__(
-        self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None
+        self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: "TracebackType | None"
     ) -> None:
         self.stop()
 
@@ -299,6 +358,6 @@ def expand_scenario_runs(scenario_concurrency_levels: list[int] | None, default_
     return [default_concurrency]
 
 
-def build_url(host: str, port: int, path: str) -> str:
+def build_url(host: str, port: int, path: str, *, scheme: str = "http") -> str:
     """Build an HTTP URL from host, port, and path."""
-    return f"http://{host}:{port}{path}"
+    return f"{scheme}://{host}:{port}{path}"

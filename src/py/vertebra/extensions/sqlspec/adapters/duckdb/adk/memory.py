@@ -1,14 +1,10 @@
 """DuckDB ADK memory stores with `fts` BM25 and `list_cosine_similarity` ranking."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
-
-from sqlspec.utils.serializers import from_json, to_json
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKMemoryStore,
@@ -21,7 +17,9 @@ from vertebra.extensions.sqlspec._adk import (
     returns_when_table_missing,
     returns_when_table_missing_async,
 )
+from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.duckdb.adk._common import (
+    DUCKDB_ADK_DIALECT,
     DUCKDB_ADK_EXTENSION_OPTIONS,
     duckdb_index_name,
 )
@@ -34,6 +32,7 @@ from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     split_schema_and_table,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.duckdb.config import DuckDBAsyncConfig, DuckDBSyncConfig
@@ -48,28 +47,28 @@ __all__ = (
 logger = logging.getLogger("vertebra.extensions.sqlspec.adapters.duckdb.adk")
 
 
-class _DuckDBADKMemorySQLMixin:
+class _DuckDBADKMemorySQLMixin(_ADKMemoryStoreCore):
     """Shared DuckDB DDL and SQL query builders for sync and async ADK memory stores."""
 
     __slots__ = ()
 
+    _adk_dialect = DUCKDB_ADK_DIALECT
     adapter_name: ClassVar[str | None] = "vertebra_duckdb"
     _max_table_name_parts: ClassVar[int] = 2
     extension_config_options: ClassVar[frozenset[str]] = DUCKDB_ADK_EXTENSION_OPTIONS
 
     if TYPE_CHECKING:
-        _enabled: bool
         _enable_vector: bool
-        _json_deserializer: Any
-        _json_serializer: Any
-        _memory_table: str
         _use_fts: bool
         _max_results: int
         _owner_id_column_ddl: str | None
         _owner_id_column_name: str | None
-        _config: Any
 
-        def _ensure_enabled(self) -> None: ...
+    def _quote_table(self, name: str) -> str:
+        return format_duckdb_identifier(name)
+
+    def _encode_memory_timestamp(self, dt: datetime) -> str:
+        return ensure_utc(dt).isoformat()
 
     def _init_common(self: Any, config: Any) -> None:
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
@@ -113,9 +112,6 @@ class _DuckDBADKMemorySQLMixin:
             f"{index_lines};"
         )
 
-    def _drop_memory_table_sql(self) -> list[str]:
-        return [f"DROP TABLE IF EXISTS {format_duckdb_identifier(self._memory_table)}"]
-
     def _fts_schema_name(self) -> str:
         schema, bare_table = split_schema_and_table(self._memory_table)
         return f"fts_{schema}_{bare_table}"
@@ -153,10 +149,10 @@ class _DuckDBADKMemorySQLMixin:
         for entry in entries:
             emb_null, emb_val = self._embedding_bind_pair(entry)
             metadata_json = entry.get("metadata_json")
-            meta_str = to_json(metadata_json) if metadata_json is not None else None
+            meta_str = encode_json(metadata_json) if metadata_json is not None else None
             ts_iso = ensure_utc(entry["timestamp"]).isoformat()
             ins_iso = ensure_utc(entry["inserted_at"]).isoformat()
-            content_str = to_json(entry["content_json"])
+            content_str = encode_json(entry["content_json"])
             if self._owner_id_column_name:
                 rows.append(
                     (
@@ -209,7 +205,7 @@ class _DuckDBADKMemorySQLMixin:
         dim = len(embedding)
         table_ref = format_duckdb_identifier(self._memory_table)
         where_scope, scope_params = build_duckdb_scope_where(app_name, user_id, scope_filter)
-        vec_json = to_json([float(x) for x in embedding])
+        vec_json = encode_json([float(x) for x in embedding])
         sql = (
             "SELECT id, session_id, app_name, user_id, scope, event_id, author, "
             "timestamp, content_json, content_text, metadata_json, CAST(embedding AS VARCHAR) AS embedding, inserted_at, "
@@ -270,35 +266,6 @@ class _DuckDBADKMemorySQLMixin:
         )
         return sql, (*scope_params, limit_value)
 
-    def _delete_by_session_sql_and_params(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-    ) -> tuple[str, tuple[str, str, str]]:
-        table_ref = format_duckdb_identifier(self._memory_table)
-        sql = f"DELETE FROM {table_ref} WHERE session_id = ? AND app_name = ? AND user_id = ? RETURNING 1 AS deleted"
-        return sql, (session_id, app_name, user_id)
-
-    def _delete_older_than_sql_and_params(
-        self,
-        days: int,
-        app_name: str | None,
-        scope: str | None,
-    ) -> tuple[str, tuple[Any, ...]]:
-        table_ref = format_duckdb_identifier(self._memory_table)
-        cutoff = (datetime.now(UTC) - timedelta(days=int(days))).isoformat()
-        clauses = ["inserted_at < ?"]
-        params: list[Any] = [cutoff]
-        if app_name is not None:
-            clauses.append("app_name = ?")
-            params.append(app_name)
-        if scope is not None:
-            clauses.append("scope = ?")
-            params.append(scope)
-        sql = f"DELETE FROM {table_ref} WHERE {' AND '.join(clauses)} RETURNING 1 AS deleted"
-        return sql, tuple(params)
-
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_duckdb_table_missing(exc)
 
@@ -349,7 +316,7 @@ class _DuckDBADKMemorySQLMixin:
         return vec_plan, fts_plan, ilike_plan
 
     def _decode_memory_row(self, row: Any) -> StoredMemory:
-        return _row_to_memory(row, deserializer=from_json)
+        return _row_to_memory(row, deserializer=decode_json)
 
     @staticmethod
     def _format_duckdb_fts_option(value: object) -> str:
@@ -388,7 +355,7 @@ class _DuckDBADKMemorySQLMixin:
         raw_emb = entry.get("embedding")
         if raw_emb is None:
             return None, "[]"
-        encoded = to_json([float(x) for x in raw_emb])
+        encoded = encode_json([float(x) for x in raw_emb])
         return encoded, encoded
 
 
@@ -397,7 +364,7 @@ class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemorySto
 
     __slots__ = ("_enable_vector",)
 
-    def __init__(self, config: DuckDBSyncConfig, *, read_config: DuckDBSyncConfig | None = None) -> None:
+    def __init__(self, config: "DuckDBSyncConfig", *, read_config: "DuckDBSyncConfig | None" = None) -> None:
         """Initialize the synchronous DuckDB ADK memory store."""
         super().__init__(config, read_config=read_config)
 
@@ -518,7 +485,7 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
 
     __slots__ = ("_enable_vector",)
 
-    def __init__(self, config: DuckDBAsyncConfig, *, read_config: DuckDBAsyncConfig | None = None) -> None:
+    def __init__(self, config: "DuckDBAsyncConfig", *, read_config: "DuckDBAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous DuckDB ADK memory store."""
         super().__init__(config, read_config=read_config)
 
@@ -666,13 +633,13 @@ def _decode_embedding(raw: Any) -> list[float] | None:
     if raw is None:
         return None
     if isinstance(raw, str):
-        raw = from_json(raw) if raw else None
+        raw = decode_json(raw) if raw else None
     if isinstance(raw, (list, tuple)):
         return [float(x) for x in raw]
     return None
 
 
-def _row_to_memory(row: Any, *, deserializer: Callable[[Any], Any] = from_json) -> StoredMemory:
+def _row_to_memory(row: Any, *, deserializer: Callable[[Any], Any] = decode_json) -> StoredMemory:
     author = duckdb_row_value(row, "author", 6)
     meta_raw = duckdb_row_value(row, "metadata_json", 10)
     emb_raw = duckdb_row_value(row, "embedding", 11)

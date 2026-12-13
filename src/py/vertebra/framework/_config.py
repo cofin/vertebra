@@ -5,8 +5,6 @@ Provides ``AppConfig`` passed through ``InitPluginProtocol.on_app_init`` hooks b
 immutable ``CrossOriginIsolationPolicy`` value object.
 """
 
-from __future__ import annotations
-
 import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
@@ -77,12 +75,12 @@ class AppConfig(msgspec.Struct, kw_only=True):
     di_check_graph_divergence_ignore: list[Any] = msgspec.field(default_factory=list)
     """Dependency keys excluded from shared-scope graph divergence checks."""
     guards: list[Callable[..., Any]] = msgspec.field(default_factory=list)
-    middleware: list[MiddlewareCallable] = msgspec.field(default_factory=list)
-    cors_config: CORSConfig | None = None
-    compression_config: CompressionConfig | None = None
-    proxy_headers_config: ProxyHeadersConfig | None = None
-    allowed_hosts_config: AllowedHostsConfig | None = None
-    request_logging_config: RequestLoggingConfig | None = None
+    middleware: "list[MiddlewareCallable]" = msgspec.field(default_factory=list)
+    cors_config: "CORSConfig | None" = None
+    compression_config: "CompressionConfig | None" = None
+    proxy_headers_config: "ProxyHeadersConfig | None" = None
+    allowed_hosts_config: "AllowedHostsConfig | None" = None
+    request_logging_config: "RequestLoggingConfig | None" = None
     exception_handlers: dict[int | type[Exception], Callable[..., Any]] = msgspec.field(default_factory=dict)
     after_exception: list[Callable[..., Any]] = msgspec.field(default_factory=list)
     before_send: list[Callable[..., Any]] = msgspec.field(default_factory=list)
@@ -100,10 +98,10 @@ class AppConfig(msgspec.Struct, kw_only=True):
     debug: bool = False
     cross_origin_isolation: CrossOriginIsolationMode | CrossOriginIsolationPolicy = "off"
     tags: list[str] = msgspec.field(default_factory=list)
-    on_app_init: list[Callable[[AppConfig], AppConfig]] = msgspec.field(default_factory=list)
+    on_app_init: "list[Callable[[AppConfig], AppConfig]]" = msgspec.field(default_factory=list)
     discovery_documents: list[Any] = msgspec.field(default_factory=list)
     on_app_ready: list[Callable[[Any], None]] = msgspec.field(default_factory=list)
-    static_mounts: list[StaticMountOffloadSpec] = msgspec.field(default_factory=list)
+    static_mounts: "list[StaticMountOffloadSpec]" = msgspec.field(default_factory=list)
 
 
 _ISOLATION_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@/-]*")

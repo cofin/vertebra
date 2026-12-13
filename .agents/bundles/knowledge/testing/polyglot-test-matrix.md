@@ -13,6 +13,15 @@ generated:
   by: flow/0.29.1
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T17:03:29Z"
+    commit: e74575a5
+  - by: agent:flow-executor
+    at: "2026-12-13T16:48:28Z"
+    commit: d64def3b
+  - by: agent:flow-executor
+    at: "2026-12-13T15:43:38Z"
+    commit: 73515656
   - by: agent:flow-learn
     at: "2026-12-12T01:56:52Z"
     commit: 565e5a797
@@ -41,6 +50,12 @@ verified:
     at: "2026-11-14T22:49:00Z"
     commit: ff9f78cb
 sources:
+  - id: storage-burst
+    resource: repo:src/py/tests/unit/storage/test_gcs_token_refresh.py::test_high_concurrency_async_storage_and_token_refresh_no_gil_blocking
+    title: Concurrent storage and bounded signing requests
+  - id: postgres-env
+    resource: repo:Makefile::rust_test_env
+    title: Embedded Python environment for native tests
   - id: src-docs-example-tests
     resource: repo:src/py/tests/unit/docs/test_examples.py
     title: "Native app and workflow documentation examples"
@@ -120,7 +135,7 @@ sources:
     resource: repo:src/py/tests/unit/agent/mcp/test_skills.py
     title: MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite
   - id: src-agent-mcp-registry-py
-    resource: repo:src/py/vertebra/agent/mcp/registry.py
+    resource: repo:src/py/vertebra/agent/mcp/registry/core.py
     title: Unified ToolRegistry implementation
   - id: src-sqlalchemy-dialect-tests
     resource: repo:src/py/tests/unit/extensions/sqlalchemy/test_dialects.py
@@ -225,7 +240,7 @@ sources:
     resource: repo:src/py/tests/unit/db/adapters/postgres/test_notify.py
     title: PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests
   - id: src-testing-client-py
-    resource: repo:src/py/vertebra/testing/_client.py
+    resource: repo:src/py/vertebra/testing/_base.py
     title: In-process SyncTestClient and AsyncTestClient HTTP, mount, and WebSocket test harness
   - id: src-integration-server-conftest
     resource: repo:src/py/tests/integration/server/conftest.py
@@ -267,14 +282,16 @@ Vertebra runs verification gates across Rust (`cargo test`), Python (`pytest` + 
 
 ## 2. Test & Lint Targets (`Makefile`)
 
+After changing the PostgreSQL extension, run `make dev-ext EXT=postgres` before `make postgres-test`. Both `postgres-test` and `rs-test` use `rust_test_env` to set the embedded interpreter’s home, import paths and dynamic library search paths for Cargo. The subshell ends before `stubtest` checks the installed extension in the project environment [^postgres-env].
+
 | Target | Command | What It Verifies |
 |---|---|---|
-| `make dev` | `cargo build --workspace` (non-extension crates) + `maturin develop --uv` across all 13 extensions (`_vertebra`, `_bundler`, `_storage`, `_mysql`, `_bigquery`, `_mssql`, `_spanner`, `_duckdb`, `_oracle`, `_postgres`, `_sqlite`, `_redis`, `_valkey`) | Debug native build required after Rust edits before `pytest` (`make build` runs the `--release` counterpart). |
-| `make rs-test` | `rm -rf /dev/shm/test-* /dev/shm/*vertebra*` + `cargo test --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server` + non-`http3` `config::tests` & `server` fail-loud check | Unit and integration tests across all 17 workspace crates plus `--no-default-features` / `--features tls,compression` gate coverage. |
+| `make dev` | `cargo build --workspace` (non-extension crates) + `maturin develop --uv` across all 17 extensions listed in `make stubtest` | Debug native build required after Rust edits before `pytest` (`make build` runs the `--release` counterpart). |
+| `make rs-test` | `rm -rf /dev/shm/test-* /dev/shm/*vertebra*` + `cargo test --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server` + non-`http3` `config::tests` & `server` fail-loud check | Unit and integration tests across all 21 workspace crates plus `--no-default-features` / `--features tls,compression` gate coverage. |
 | `make py-test` | `uv run --no-sync pytest $(PYTEST_ARGS) src/py/tests -q` | Python suites under [`src/py/tests/`](../../../../src/py/tests/conftest.py)[^src-tests-conftest-py] against already-built native extensions (run `make dev` after Rust changes; zero third-party `duckdb` dependency outside `--group bench`). |
-| `make {sqlite,duckdb,mysql,mssql,oracle,postgres,redis,valkey}-test`, `make db-conformance`, & wheel checks | Per-crate `cargo test`, `mypy.stubtest vertebra._<engine>`, engine unit + live conformance suites (`make db-conformance ENGINE=<duckdb\|mysql\|mariadb\|mssql\|oracle\|redis\|sqlite\|valkey> [VERSION=<v>]` under zero-skip `ConformanceGate`), all 13 `*-wheel-check` targets (`core`, and the 12 companion/standalone crates via [`verify_wheels.py`](../../../../tools/scripts/verify_wheels.py)[^src-verify-wheels]), and `postgres-bench-check` ([`test_postgres_benchmarks.py`](../../../../src/py/tests/unit/tools/test_postgres_benchmarks.py)[^src-postgres-bench-tests]) | Scoped native database/cache crate, stub, live conformance (`oracle-test` runs `src/py/tests/unit/db/adapters/oracle`; `redis-test`/`valkey-test` run `test_queue_backends_and_channels.py`), benchmark comparator, and PEP 420 wheel isolation gates. |
+| `make {sqlite,duckdb,mysql,mssql,oracle,postgres,redis,valkey,databricks,db2,mongodb,sybase}-test`, `make db-conformance`, & wheel checks | Per-crate `cargo test`, `mypy.stubtest vertebra._<engine>`, engine unit + live conformance suites (`make db-conformance ENGINE=<duckdb\|mysql\|mariadb\|mssql\|oracle\|redis\|sqlite\|valkey\|mongodb\|db2\|sybase> [VERSION=<v>]` under zero-skip `ConformanceGate`), all 17 `*-wheel-check` targets (`core`, and the 16 companion/standalone crates via [`verify_wheels.py`](../../../../tools/scripts/verify_wheels.py)[^src-verify-wheels]), and `postgres-bench-check` ([`test_postgres_benchmarks.py`](../../../../src/py/tests/unit/tools/test_postgres_benchmarks.py)[^src-postgres-bench-tests]) | Scoped native database/cache crate, stub, live conformance (`oracle-test` runs `src/py/tests/unit/db/adapters/oracle`; `redis-test`/`valkey-test` run `test_queue_backends_and_channels.py`), benchmark comparator, and PEP 420 wheel isolation gates. |
 | `make ts-test` | `cd src/ts/vertebra-client && NODE_OPTIONS="--localstorage-file=..." bun run test` | Vitest suites under [`package.json`](../../../../src/ts/vertebra-client/package.json)[^src-package-json], including behavioral React/Vue/Svelte and Angular/HTMX/Vite adapter suites. |
-| `make lint-all` | Composed `lint-ts` (`biome check .` + `tsc --noEmit` + `tsc -p tsconfig.test.json`), `lint-py` (`ruff check`, `ruff format --check`, `mypy`, bare `pyright` over `src/py/vertebra` and `tools`, `check_extras.py`, `check_package_metadata.py`), `stubtest` (fail-loud 13-extension `find_spec` & `mypy.stubtest`), and `lint-rs` (`cargo fmt --check` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings`) | Read-only CI lint, strict TS + Python type-check, extras/metadata parity, and fail-loud stub gate (`uv run --no-sync` on all `uv` steps; `make lint` applies auto-fixes). |
+| `make lint-all` | Composed `lint-ts` (`biome check .` + `tsc --noEmit` + `tsc -p tsconfig.test.json`), `lint-py` (`ruff check`, `ruff format --check`, `mypy`, bare `pyright` over `src/py/vertebra` and `tools`, `check_extras.py`, `check_package_metadata.py`), `stubtest` (fail-loud 17-extension `find_spec` & `mypy.stubtest`), and `lint-rs` (`cargo fmt --check` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings`) | Read-only CI lint, strict TS + Python type-check, extras/metadata parity, and fail-loud stub gate (`uv run --no-sync` on all `uv` steps; `make lint` applies auto-fixes). |
 | `make docs` | `scan_public_docstrings` (`.pyi`-only `--check-overloads`) + `render_diagrams --check` + `generate_cli_docs --check` + `zensical build --clean` + `postbuild` + `verify_docs_artifacts` | Docstring/CLI parity, Zensical build, `llms.txt`, and `<= 120 KB` / `<= 14` TOC HTML bounds. |
 | `make check` | `dev` + `lint` + `rs-test` + `ts-test` + `coverage` | Full release verification gate (single `stubtest` and single `pytest` run). |
 
@@ -290,7 +307,7 @@ Vertebra runs verification gates across Rust (`cargo test`), Python (`pytest` + 
 | `lint-rust` | `rust`, `ci`, or `run_full` | `make lint-rs` (`cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings`) | `ubuntu-latest` |
 | `test-typescript` | `typescript`, `ci`, or `run_full`, after `build-ts` | `bun run test` against the downloaded `ts-bundle` | `ubuntu-slim` |
 | `build-docs` | `docs`, `ci`, or `run_full` | `uv sync --frozen --no-install-project --only-group doc`, `make docs` | `ubuntu-slim` |
-| `build-native` | `python`, `rust`, `packaging`, `ci`, or `run_full`, after `build-ts` and the lint jobs that ran | `build_ci_wheels.py build --profile dev --with-server` (sdists on `3.12`), wheel install, 13-extension `mypy.stubtest`, uploaded as `ci-wheels-<python>` | Python `3.12`, `3.14t`, `3.15t` on pull requests; plus `3.13`, `3.14`, `3.15` on the full matrix |
+| `build-native` | `python`, `rust`, `packaging`, `ci`, or `run_full`, after `build-ts` and the lint jobs that ran | `build_ci_wheels.py build --profile dev --with-server` (sdists on `3.12`), wheel install, 17-extension `mypy.stubtest`, uploaded as `ci-wheels-<python>` | Python `3.12`, `3.14t`, `3.15t` on pull requests; plus `3.13`, `3.14`, `3.15` on the full matrix |
 | `test-python` | `python`, `rust`, `ci`, or `run_full`, after `build-native` | `uv sync --frozen --no-install-local --group test`, wheel install, `pytest -n auto --dist loadscope src/py/tests/unit`, `pytest src/py/tests/integration`; coverage (`coverage.xml`) on `3.12` | Same Python matrix as `build-native` |
 | `verify-wheels` | `packaging`, `python`, `rust`, `ci`, or `run_full`, after `build-native` | `build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist` | `ubuntu-latest` |
 | `test-rust` | `rust`, `ci`, or `run_full`, after `lint-rust` | Windows `cargo check` (`x86_64-pc-windows-msvc`) + `make rs-test` (`tls,http3,compression,gcp,vertebra-mysql/test-server`) | `ubuntu-latest` |
@@ -325,6 +342,8 @@ Unit tests under `src/py/tests/unit/` follow a mirrored `tests/unit/<pkg>/test_<
 
 ## 5. Suite Inventory, Shared-Memory Hygiene & Boundary Evidence
 
+The storage concurrency test runs 200 token and object-store workers. Limit only the calls into the local IAM double, which creates a thread per connection. A burst can exceed the host listen backlog even when `request_queue_size` is higher. Wait for the task group and verify every expected signature before checking loop lag [^storage-burst].
+
 The docs example harness imports native `App` entry points or runs workflow `main()` entry points and checks their output. It parses named snippets and checks workflow launch guards. Native dispatch coverage includes guarded inventory, independent SSE subscriptions, and WebAssembly MIME and magic bytes. [^src-docs-example-tests]
 
 - **Python**: `src/py/tests/unit/` mirrors `src/py/vertebra/` 1:1 with `__init__.py`.
@@ -340,9 +359,9 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 
 ## 6. In-Process Test Clients (`vertebra.testing`)
 
-[`SyncTestClient` and `AsyncTestClient`](../../../../src/py/vertebra/testing/_client.py)[^src-testing-client-py] run full request lifecycles in process without binding a socket:
+[`SyncTestClient` and `AsyncTestClient`](../../../../src/py/vertebra/testing/_base.py)[^src-testing-client-py] run full request lifecycles in process without binding a socket:
 
-- **Mounted sub-app dispatch**: [`_mounts.py`](../../../../src/py/vertebra/testing/_mounts.py)[^src-testing-mounts-py] compiles declared mounts (`compile_test_mounts()`) and selects the matching target using longest segment-boundary prefix resolution (`resolve_test_mount()` and `match_mount_prefix()`). The client matches its own routes with the server's `RouteMatcher` and settles a route against a mount with the server's `mount_takes_precedence` from `vertebra.server._route_matcher`, so both pick the same target. Mount dispatch supports nested `Vertebra` applications, ASGI and WSGI sub-apps, and lazy `"module:attr"` or `"module:factory()"` targets. `MountLifespanManager` starts compiled `Vertebra` and ASGI mount lifespans on client entry and shuts them down in reverse LIFO order on exit (unwinding already-started mounts on failure). Requests routed to mounted sub-apps keep client cookie jar persistence (`Cookie` and `Set-Cookie`) and outer middleware execution parity. With `proxy_headers_config`, HTTP requests pass through `ProxyHeadersMiddleware` and mounts receive the resolved scheme, `Host`, and client; `_apply_trusted_proxy_headers` gives every WebSocket handshake (native route, ASGI mount, or RSGI mount) the same view through `ProxyHeadersMiddleware.resolve`, matching what the server applies before an upgrade, including the stripping of an untrusted peer's proxy headers.
+- **Mounted sub-app dispatch**: [`_mounts.py`](../../../../src/py/vertebra/testing/_mounts.py)[^src-testing-mounts-py] compiles declared mounts (`compile_test_mounts()`) and selects the matching target using longest segment-boundary prefix resolution (`resolve_test_mount()`). The client resolves routes and mounts through the same native PyO3 `Router` the worker uses, so both pick the same target. Mount dispatch supports nested `Vertebra` applications, ASGI and WSGI sub-apps, and lazy `"module:attr"` or `"module:factory()"` targets. `MountLifespanManager` starts compiled `Vertebra` and ASGI mount lifespans on client entry and shuts them down in reverse LIFO order on exit (unwinding already-started mounts on failure). Requests routed to mounted sub-apps keep client cookie jar persistence (`Cookie` and `Set-Cookie`) and outer middleware execution parity. With `proxy_headers_config`, HTTP requests pass through `ProxyHeadersMiddleware` and mounts receive the resolved scheme, `Host`, and client; `_apply_trusted_proxy_headers` gives every WebSocket handshake (native route, ASGI mount, or RSGI mount) the same view through `ProxyHeadersMiddleware.resolve`, matching what the server applies before an upgrade, including the stripping of an untrusted peer's proxy headers.
 - **WebSocket sessions (`websocket_connect`)**: [`_websocket.py`](../../../../src/py/vertebra/testing/_websocket.py)[^src-testing-websocket-py] backs `SyncTestClient.websocket_connect(...)` (`SyncWebSocketTestSession`) and `AsyncTestClient.websocket_connect(...)` (`AsyncWebSocketTestSession`) over recursively resolved mounted ASGI and RSGI WebSocket targets (`resolve_websocket_mount()`). HTTP upgrade denials and unmatched routes raise `WebSocketDenialError` (a `WebSocketDisconnect` subclass exposing `status_code`, `response`, `headers`, and `body`, while recording `Set-Cookie` headers in the client cookie jar). Pre-accept and post-accept server closures raise `WebSocketDisconnect` while preserving application and protocol close codes including `4401`, `4403`, and `1013`. The client calls a mounted ASGI callable with an ASGI 3.0 `websocket` scope and wraps a mounted RSGI app in the server's `RsgiWebSocketApp`[^src-server-rsgi-websocket-py], so RSGI apps get the same RSGI 1.6 `ws` scope and WebSocket protocol as under the server; native WebSocket routes match before mounts and run through `WebSocketRouteApp`, and the Rust ingress bridges are not involved. Tests cover `LiveStatePlugin`[^src-live-state-plugin] registration, a `LiveStatePlugin` app nested under a parent `Vertebra` mount (ticket and socket under the accumulated root; a reused ticket and a ticket issued by the same mount instance at another root both denied with `401`), native-route precedence (a native `GET` route under an ASGI or RSGI mount prefix serves HTTP while the mount receives the WebSocket with the stripped path), and RSGI mounts at a prefix, nested under a `Vertebra` mount, at the root, and shadowing a shorter ASGI mount (scope fields, text and binary echo, close code `4001`, `close(401)` before accept denied with `401`, and an unaccepted socket denied with `403`). The worker bridge test drives the same RSGI app through `AsgiWebSocketRegistry`, a registry test pins `blocked_prefixes` (a WSGI prefix shadowing a shorter ASGI mount answers `404` on segment boundaries), and a worker test builds the registry through `Worker._build_asgi_websocket_registry` from real mount runners to confirm RSGI and ASGI mounts accept the upgrade while a path under a WSGI mount gets `404`. A WebSocket URL gets `404` when no native WebSocket route matches and no ASGI or RSGI mount covers it, or when the longest matching mount is WSGI.
 - **Ingress realtime transport (`realtime_transport="ingress"`)**: inside the client context, [`IngressRealtimeHarness`](../../../../src/py/vertebra/testing/_ingress.py)[^src-testing-ingress-py] binds itself as the ingress sink of every LiveState mount that is not at the root, so ticket grants land in an `IngressGrantTable` with the ingress expiry, size, duplicate, and capacity rules. LiveState paths match before native routes and mounts, as the Rust ingress claims them first. Each upgrade runs the Python `admit_upgrade` port, then the open, frame, recheck, and close operations go to a real `RealtimeConnections` as the bytes `RealtimeOp::encode` produces. Opening is all or nothing: if any mount fails to attach, every mount is detached and gets its server sink back. In ingress mode `websocket_connect()` and `recheck_realtime_sockets()` raise `RuntimeError` outside the client context. Backpressure follows `run_realtime_connection`: the session holds at most `SOCKET_QUEUE_DEPTH` (64, `realtime.rs`) unread frames through `max_unread_frames`, after which the socket's sends wait for the test to receive; room publications then buffer up to `ROOM_BROADCAST_CAPACITY` (1024, `DEFAULT_BROADCAST_CAPACITY` in `pubsub.rs`), and one more lags the socket, which closes `1013` after the queued frames. Sockets close with the ingress codes (`1003`, `1007`, `1008`, `1012`, `1013`, and `1001` at client exit). `recheck_realtime_sockets()` runs one recheck pass, and neither a recheck nor client exit waits on a socket whose queue is full. A publication from another thread or event loop reaches the harness loop through `call_soon_threadsafe`, and a test records the delivery thread to pin it. The shared vector file[^src-realtime-admission-vectors] runs in `src/py/tests/unit/testing/test_ingress_admission.py` against the Python port and in `realtime::tests::admission_vectors` against the Rust `admit_upgrade`.
 - **Live server helpers**: [`src/py/tests/integration/server/conftest.py`](../../../../src/py/tests/integration/server/conftest.py)[^src-integration-server-conftest] holds the shared `vtb run` and raw HTTP helpers (`launch_vertebra_server`, the `live_vertebra_server` fixture over `embedded` and `shm`, `spawn_vtb_run`, `serve_vtb_run`, `http_request`, `http_get`); server integration modules import them instead of defining their own.
@@ -382,7 +401,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-tests-unit-agent-mcp-core-py]: `src/py/tests/unit/agent/mcp/core/test_lifecycle.py` — MCPCore lifecycle, HTTP, tools, streams, resources, subscriptions, tasks, and skills unit suites under `src/py/tests/unit/agent/mcp/core/`.
 [^src-tests-unit-agent-mcp-sessions-py]: `src/py/tests/unit/agent/mcp/test_sessions.py` — MCP session stores, protocol negotiation, routes, registry, and stdio unit suites under `src/py/tests/unit/agent/mcp/`.
 [^src-tests-unit-agent-mcp-skills-py]: `src/py/tests/unit/agent/mcp/test_skills.py` — MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite.
-[^src-agent-mcp-registry-py]: `src/py/vertebra/agent/mcp/registry.py` — Unified ToolRegistry implementation.
+[^src-agent-mcp-registry-py]: `src/py/vertebra/agent/mcp/registry/core.py` — Unified ToolRegistry implementation.
 [^src-sqlalchemy-dialect-tests]: `src/py/tests/unit/extensions/sqlalchemy/test_dialects.py` — SQLAlchemy 2.1 +vtb dialects, native cursors, and PEP 249 DBAPI tests.
 [^src-sqlspec-stack-tests]: `src/py/tests/unit/extensions/sqlspec/test_stacks.py` — SQLSpec StatementStack execution tests.
 [^src-broker-proxy-tests]: `src/py/tests/unit/extensions/sqlalchemy/test_pool.py` — SyncBrokerPool and AsyncBrokerPool isolation tests.
@@ -417,7 +436,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-ext-import-boundary-tests]: `src/py/tests/unit/extensions/test_import_boundaries.py` — Extension AST import-boundary and SQLSpec public-seam gate tests.
 [^src-core-import-boundary-tests]: `src/py/tests/unit/test_import_boundaries.py` — Permanent core architectural import-boundary gates.
 [^src-postgres-notify-tests]: `src/py/tests/unit/db/adapters/postgres/test_notify.py` — PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests.
-[^src-testing-client-py]: `src/py/vertebra/testing/_client.py` — In-process `SyncTestClient` and `AsyncTestClient` HTTP, mount, and WebSocket test harness.
+[^src-testing-client-py]: `src/py/vertebra/testing/_base.py` — In-process `SyncTestClient` and `AsyncTestClient` HTTP, mount, and WebSocket test harness.
 [^src-integration-server-conftest]: `src/py/tests/integration/server/conftest.py` — Shared `vtb run` launch and raw HTTP helpers for server integration tests.
 [^src-testing-mounts-py]: `src/py/vertebra/testing/_mounts.py` — In-process mounted sub-app compilation, longest-prefix resolution, and LIFO lifespan manager.
 [^src-server-rsgi-websocket-py]: `src/py/vertebra/server/_rsgi/_websocket.py` — RSGI 1.6 WebSocket protocol served through the ASGI WebSocket session (src/py/vertebra/server/_rsgi/_websocket.py).
@@ -426,3 +445,5 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-testing-ingress-py]: `src/py/vertebra/testing/_ingress.py`, `_ingress_admission.py`, and `_ingress_ops.py` — In-process ingress harness, admission port, grant table, and operation codec; tests in `src/py/tests/unit/testing/test_ingress_*.py` and `test_client_realtime_ingress.py`.
 [^src-realtime-admission-vectors]: `src/rs/vertebra-http/tests/fixtures/realtime_admission.json` — Shared admission vectors for the Python port and `realtime::tests::admission_vectors` in `src/rs/vertebra-http/src/realtime.rs`.
 [^src-docs-example-tests]: `src/py/tests/unit/docs/test_examples.py` exercises documentation examples.
+[^postgres-env]: `Makefile::rust_test_env` — Embedded Python environment for native tests.
+[^storage-burst]: `src/py/tests/unit/storage/test_gcs_token_refresh.py::test_high_concurrency_async_storage_and_token_refresh_no_gil_blocking` — Concurrent storage and bounded signing requests.

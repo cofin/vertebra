@@ -1,7 +1,5 @@
 """Redis synchronous and asynchronous durable queue stores."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.db.driver._resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
@@ -27,9 +25,9 @@ class SyncRedisQueueStore(SyncRESPQueueStore):
 
     def __init__(
         self,
-        driver: SyncRedisDriver,
+        driver: "SyncRedisDriver",
         *,
-        notification_source: SyncRedisNotificationSource | None = None,
+        notification_source: "SyncRedisNotificationSource | None" = None,
         key_prefix: str = "vtb:queue",
     ) -> None:
         """Initialize the Redis synchronous queue store."""
@@ -43,9 +41,9 @@ class AsyncRedisQueueStore(AsyncRESPQueueStore):
 
     def __init__(
         self,
-        driver: AsyncRedisDriver,
+        driver: "AsyncRedisDriver",
         *,
-        notification_source: AsyncRedisNotificationSource | None = None,
+        notification_source: "AsyncRedisNotificationSource | None" = None,
         key_prefix: str = "vtb:queue",
     ) -> None:
         """Initialize the Redis asynchronous queue store."""

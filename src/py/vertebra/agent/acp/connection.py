@@ -1,7 +1,5 @@
 """Bidirectional JSON-RPC 2.0 connection and transport protocol for Agent Client Protocol (ACP)."""
 
-from __future__ import annotations
-
 import contextlib
 import contextvars
 import logging
@@ -44,7 +42,7 @@ type NotificationHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
 type DisconnectHandler = Callable[[], Awaitable[None] | None]
 type _NotificationItem = tuple[str, dict[str, Any]] | anyio.Event
 
-_ACTIVE_NOTIFICATION_CONN: contextvars.ContextVar[ACPConnection | None] = contextvars.ContextVar(
+_ACTIVE_NOTIFICATION_CONN: "contextvars.ContextVar[ACPConnection | None]" = contextvars.ContextVar(
     "_active_acp_notification_conn",
     default=None,
 )

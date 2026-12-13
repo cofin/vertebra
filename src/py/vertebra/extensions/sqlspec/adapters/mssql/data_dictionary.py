@@ -1,7 +1,5 @@
 """SQL Server (MSSQL) synchronous and asynchronous data dictionaries."""
 
-from __future__ import annotations
-
 from typing import ClassVar
 
 from sqlspec.data_dictionary.dialects.mssql import MssqlVersionInfo

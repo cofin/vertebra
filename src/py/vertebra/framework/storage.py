@@ -1,7 +1,5 @@
 """Framework-neutral synchronous and asynchronous object storage registries."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -251,7 +249,7 @@ class StoragePlugin(InitPlugin):
         """Registered storage alias names in insertion order."""
         return self._async_registry.names()
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register storage registries and per-alias object store DI providers."""
         app_config.state[self._state_key] = self._async_registry
         app_config.state["sync_storage_registry"] = self._sync_registry

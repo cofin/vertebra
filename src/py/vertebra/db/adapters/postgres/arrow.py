@@ -1,7 +1,5 @@
 """Bounded Arrow IPC stream chunkers and zero-row-materialization PostgreSQL COPY loaders."""
 
-from __future__ import annotations
-
 import contextlib
 import inspect
 from typing import TYPE_CHECKING, Any, Final
@@ -33,7 +31,7 @@ def iter_arrow_ipc_batches(
     *,
     max_rows: int = DEFAULT_ARROW_COPY_MAX_ROWS,
     max_bytes: int = DEFAULT_ARROW_COPY_MAX_BYTES,
-) -> Generator[bytes, None, None]:
+) -> "Generator[bytes, None, None]":
     """Yield bounded self-contained Arrow IPC stream chunks without materializing Python rows.
 
     Args:
@@ -60,7 +58,7 @@ async def aiter_arrow_ipc_batches(
     *,
     max_rows: int = DEFAULT_ARROW_COPY_MAX_ROWS,
     max_bytes: int = DEFAULT_ARROW_COPY_MAX_BYTES,
-) -> AsyncGenerator[bytes, None]:
+) -> "AsyncGenerator[bytes, None]":
     """Asynchronously yield bounded self-contained Arrow IPC stream chunks without row materialization.
 
     Args:
@@ -113,11 +111,11 @@ async def aiter_arrow_ipc_batches(
 
 
 def load_arrow_sync(
-    client: SyncPostgresClient,
+    client: "SyncPostgresClient",
     table_name: str,
     source: Any,
     *,
-    columns: Sequence[str] | None = None,
+    columns: "Sequence[str] | None" = None,
     schema_name: str | None = None,
 ) -> int:
     """Stream an Arrow source into PostgreSQL binary `COPY ... FROM STDIN` synchronously.
@@ -171,11 +169,11 @@ def load_arrow_sync(
 
 
 async def load_arrow_async(
-    client: AsyncPostgresClient,
+    client: "AsyncPostgresClient",
     table_name: str,
     source: Any,
     *,
-    columns: Sequence[str] | None = None,
+    columns: "Sequence[str] | None" = None,
     schema_name: str | None = None,
 ) -> int:
     """Stream an Arrow source into PostgreSQL binary `COPY ... FROM STDIN` asynchronously.
@@ -262,11 +260,11 @@ def _supports_arrow_c_interface(source: Any) -> bool:
 
 
 async def _load_async_iterable_arrow(
-    client: AsyncPostgresClient,
+    client: "AsyncPostgresClient",
     table_name: str,
     source: Any,
     *,
-    columns: Sequence[str] | None = None,
+    columns: "Sequence[str] | None" = None,
     schema_name: str | None = None,
 ) -> int:
     """Stream an asynchronous iterable of Arrow batches directly via C Data Interface when possible."""
@@ -395,7 +393,7 @@ def _iter_bounded_batch_ipc(
     *,
     max_rows: int,
     max_bytes: int,
-) -> Generator[bytes, None, None]:
+) -> "Generator[bytes, None, None]":
     """Slice a non-empty RecordBatch by row count and iteratively halve oversized IPC chunks."""
     total_rows = int(batch.num_rows)
     offset = 0
@@ -471,7 +469,7 @@ def _iter_reader_ipc(
     max_rows: int,
     max_bytes: int,
     anchor: Any = None,
-) -> Generator[bytes, None, None]:
+) -> "Generator[bytes, None, None]":
     """Drain a RecordBatchReader into bounded IPC byte slices and close it on exit."""
     _ = anchor
     try:
@@ -503,7 +501,7 @@ def _iter_sync_chunks(
     *,
     max_rows: int,
     max_bytes: int,
-) -> Generator[bytes, None, None]:
+) -> "Generator[bytes, None, None]":
     """Dispatch supported tabular Arrow sources into bounded IPC stream byte chunks."""
     if isinstance(source, pa.RecordBatch):
         if int(source.num_rows) == 0:

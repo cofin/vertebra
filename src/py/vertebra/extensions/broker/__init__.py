@@ -1,7 +1,5 @@
 """Database connection broker and cross-process statement cache extension."""
 
-from __future__ import annotations
-
 from vertebra.extensions.broker._config import (
     BrokerConfig,
     BrokerMetrics,

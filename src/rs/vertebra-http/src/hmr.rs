@@ -4,8 +4,8 @@
 //! Plain `GET` requests return JSON status so the signal path remains debuggable
 //! even without a browser WebSocket client.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -15,12 +15,15 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
-use tokio::sync::broadcast;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::{OnceCell, broadcast};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Message, Role};
 use tracing::{debug, warn};
 
+use crate::assets::{AssetManager, StaticAssetServeConfig};
 use crate::server::ServerState;
 use crate::ws_mount::is_websocket_upgrade;
 
@@ -28,6 +31,11 @@ type HyperResponse = Response<Full<Bytes>>;
 
 pub const HMR_PATH: &str = "/__vertebra/hmr";
 pub const HMR_SIGNAL_PATH: &str = "/__vertebra/hmr/signal";
+pub const HMR_BOOT_PATH: &str = "/__vertebra/hmr-boot.js";
+const HMR_CLIENT_PREFIX: &str = "/__vertebra/client/";
+const HMR_BOOT_SCRIPT: &[u8] =
+    b"import { initHotReload } from \"/__vertebra/client/hmr/index.js\";\ninitHotReload();\n";
+pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 pub const HMR_EVENT_NAME: &str = "vertebra:types-changed";
 const MAX_HMR_SIGNAL_BODY_BYTES: usize = 64 * 1024;
 
@@ -38,6 +46,7 @@ pub enum HmrEventKind {
     CssUpdate,
     FullReload,
     TypesUpdate,
+    Update,
 }
 
 impl HmrEventKind {
@@ -47,6 +56,7 @@ impl HmrEventKind {
             Self::CssUpdate => "css-update",
             Self::FullReload => "full-reload",
             Self::TypesUpdate => "types-update",
+            Self::Update => "update",
         }
     }
 
@@ -64,6 +74,9 @@ pub struct HmrEvent {
     pub kind: HmrEventKind,
     pub path: String,
     pub generation: u64,
+    pub reason: Option<String>,
+    pub version: Option<String>,
+    pub updates: Vec<String>,
 }
 
 impl HmrEvent {
@@ -72,63 +85,214 @@ impl HmrEvent {
             kind,
             path: path.into(),
             generation,
+            reason: None,
+            version: None,
+            updates: Vec::new(),
         }
     }
 
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+
+    pub fn with_updates(mut self, updates: Vec<String>) -> Self {
+        self.updates = updates;
+        self
+    }
+
     pub fn serialize(&self) -> String {
-        let kind_type = self.kind.as_str();
-        let kind_event = self.kind.as_event_str();
-        let quoted_path = serde_json::to_string(&self.path).unwrap_or_else(|_| "\"\"".to_owned());
-        format!(
-            r#"{{"type":"{kind_type}","event":"{kind_event}","path":{quoted_path},"reason":{quoted_path},"version":"{}","generation":{},"updates":[{{"path":{quoted_path},"timestamp":{}}}],"timestamp":{}}}"#,
-            self.generation, self.generation, self.generation, self.generation,
-        )
+        let paths = if self.updates.is_empty() {
+            std::slice::from_ref(&self.path)
+        } else {
+            self.updates.as_slice()
+        };
+        let updates: Vec<_> = paths
+            .iter()
+            .map(|path| json!({"path": path, "timestamp": self.generation}))
+            .collect();
+        json!({
+            "type": self.kind.as_str(),
+            "event": self.kind.as_event_str(),
+            "path": self.path,
+            "reason": self.reason.as_ref().unwrap_or(&self.path),
+            "version": self.version.clone().unwrap_or_else(|| self.generation.to_string()),
+            "generation": self.generation,
+            "updates": updates,
+            "timestamp": self.generation,
+        })
+        .to_string()
     }
 }
 
 /// Shared HMR state used by both the signal endpoint and WebSocket clients.
 pub struct HmrState {
-    generation: AtomicU64,
-    connected_clients: AtomicUsize,
-    tx: broadcast::Sender<u64>,
+    generation: Mutex<u64>,
+    tx: broadcast::Sender<HmrEvent>,
+    keepalive_interval: Duration,
+    client: Option<Box<ClientAssets>>,
 }
 
 impl Default for HmrState {
     fn default() -> Self {
-        let (tx, _) = broadcast::channel(32);
-        Self {
-            generation: AtomicU64::new(0),
-            connected_clients: AtomicUsize::new(0),
-            tx,
-        }
+        Self::with_keepalive_interval(DEFAULT_KEEPALIVE_INTERVAL)
     }
 }
 
 impl HmrState {
+    pub fn with_keepalive_interval(keepalive_interval: Duration) -> Self {
+        let (tx, _) = broadcast::channel(64);
+        Self {
+            generation: Mutex::new(0),
+            tx,
+            keepalive_interval: keepalive_interval.max(Duration::from_millis(1)),
+            client: None,
+        }
+        .with_client_dir(std::env::var("VERTEBRA_DEV_CLIENT_DIR").ok())
+    }
+
+    /// Configure the directory containing the wheel's JavaScript bundle.
+    pub fn with_client_dir(mut self, root: Option<String>) -> Self {
+        self.client = root.filter(|root| !root.is_empty()).map(|root| {
+            Box::new(ClientAssets {
+                root,
+                manager: OnceCell::new(),
+            })
+        });
+        self
+    }
+
+    pub fn keepalive_interval(&self) -> Duration {
+        self.keepalive_interval
+    }
+
+    pub fn signal_event(
+        &self,
+        kind: HmrEventKind,
+        path: impl Into<String>,
+        reason: Option<String>,
+        version: Option<String>,
+        updates: Vec<String>,
+    ) -> HmrEvent {
+        let path = path.into();
+        // Concurrent watcher requests must publish in generation order.
+        let mut generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *generation += 1;
+        let event = HmrEvent {
+            kind,
+            path,
+            generation: *generation,
+            reason,
+            version,
+            updates,
+        };
+        let _ = self.tx.send(event.clone());
+        event
+    }
+
     pub fn signal(&self) -> u64 {
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.tx.send(generation);
-        generation
+        self.signal_event(HmrEventKind::TypesUpdate, HMR_PATH, None, None, Vec::new())
+            .generation
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn connected_clients(&self) -> usize {
-        self.connected_clients.load(Ordering::Relaxed)
+        self.tx.receiver_count()
     }
 
-    fn register_client(&self) {
-        self.connected_clients.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn unregister_client(&self) {
-        self.connected_clients.fetch_sub(1, Ordering::Relaxed);
-    }
-
-    fn subscribe(&self) -> broadcast::Receiver<u64> {
+    fn subscribe(&self) -> broadcast::Receiver<HmrEvent> {
         self.tx.subscribe()
+    }
+
+    async fn next_event(&self, rx: &mut broadcast::Receiver<HmrEvent>) -> Option<HmrEvent> {
+        match rx.recv().await {
+            Ok(event) => Some(event),
+            Err(broadcast::error::RecvError::Closed) => None,
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                // Skip the obsolete backlog and resume after the reload generation.
+                let generation = self
+                    .generation
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *rx = rx.resubscribe();
+                Some(
+                    HmrEvent::new(HmrEventKind::FullReload, HMR_PATH, *generation)
+                        .with_reason("hmr event stream lagged"),
+                )
+            }
+        }
+    }
+
+    pub(crate) fn handles_path(&self, path: &str) -> bool {
+        is_hmr_path(path)
+            || (self.client.is_some()
+                && path.starts_with(HMR_CLIENT_PREFIX)
+                && path.ends_with(".js"))
+    }
+}
+
+struct ClientAssets {
+    root: String,
+    manager: OnceCell<AssetManager>,
+}
+
+impl ClientAssets {
+    async fn serve(&self, path: &str, head_only: bool) -> Option<HyperResponse> {
+        let relative = path.strip_prefix(HMR_CLIENT_PREFIX)?;
+        if !relative.ends_with(".js")
+            || relative.split('/').any(|segment| {
+                segment.is_empty()
+                    || segment.starts_with('.')
+                    || !segment.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'@')
+                    })
+            })
+        {
+            return None;
+        }
+        let manager = self
+            .manager
+            .get_or_try_init(|| {
+                let root = self.root.clone();
+                tokio::task::spawn_blocking(move || {
+                    AssetManager::with_config(
+                        Some(&root),
+                        None,
+                        StaticAssetServeConfig {
+                            precompressed: false,
+                            etag: false,
+                            range_requests: false,
+                            spa_fallback: false,
+                            ..StaticAssetServeConfig::default()
+                        },
+                    )
+                })
+            })
+            .await
+            .ok()?;
+        let mut response = manager
+            .serve_static_representation(relative, &http::HeaderMap::new(), false, true, head_only)
+            .await?
+            .into_full()
+            .await?;
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        Some(response)
     }
 }
 
@@ -138,16 +302,28 @@ pub async fn handle(req: Request<Incoming>, state: Arc<ServerState>) -> HyperRes
         (&Method::POST, HMR_SIGNAL_PATH) => handle_hmr_signal(req, state).await,
         (_, HMR_PATH) => method_not_allowed("GET"),
         (_, HMR_SIGNAL_PATH) => method_not_allowed("POST"),
+        (&Method::GET | &Method::HEAD, HMR_BOOT_PATH) => {
+            boot_script_response(req.method() == Method::HEAD)
+        }
+        (_, HMR_BOOT_PATH) => method_not_allowed("GET, HEAD"),
+        (method, path)
+            if let Some(client) = &state.hmr.client
+                && path.starts_with(HMR_CLIENT_PREFIX) =>
+        {
+            if !matches!(*method, Method::GET | Method::HEAD) {
+                return method_not_allowed("GET, HEAD");
+            }
+            client
+                .serve(path, method == Method::HEAD)
+                .await
+                .unwrap_or_else(not_found)
+        }
         _ => not_found(),
     }
 }
 
-fn handles_path(path: &str) -> bool {
-    matches!(path, HMR_PATH | HMR_SIGNAL_PATH)
-}
-
 pub fn is_hmr_path(path: &str) -> bool {
-    handles_path(path)
+    matches!(path, HMR_PATH | HMR_SIGNAL_PATH | HMR_BOOT_PATH)
 }
 
 async fn handle_hmr_get(mut req: Request<Incoming>, state: Arc<ServerState>) -> HyperResponse {
@@ -169,10 +345,12 @@ async fn handle_hmr_get(mut req: Request<Incoming>, state: Arc<ServerState>) -> 
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     let hmr = Arc::clone(&state.hmr);
+    // Subscribe before sending the upgrade response so the first signal cannot be missed.
+    let rx = hmr.subscribe();
 
     tokio::spawn(async move {
         match on_upgrade.await {
-            Ok(upgraded) => run_websocket(upgraded, hmr).await,
+            Ok(upgraded) => run_websocket(upgraded, hmr, rx).await,
             Err(error) => debug!(error = %error, "hmr websocket upgrade failed"),
         }
     });
@@ -180,78 +358,164 @@ async fn handle_hmr_get(mut req: Request<Incoming>, state: Arc<ServerState>) -> 
     response
 }
 
+#[derive(Default, Deserialize)]
+struct HmrSignalPayload {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    event: Option<String>,
+    path: Option<String>,
+    reason: Option<String>,
+    version: Option<String>,
+    #[serde(default)]
+    updates: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HmrSignal {
+    kind: HmrEventKind,
+    path: String,
+    reason: Option<String>,
+    version: Option<String>,
+    updates: Vec<String>,
+}
+
+fn parse_signal_payload(body: &[u8]) -> Result<HmrSignal, &'static str> {
+    // Serde also accepts positional arrays for structs. Signals are named JSON objects.
+    let payload: HmrSignalPayload = match body.trim_ascii_start().first() {
+        None => HmrSignalPayload::default(),
+        Some(b'{') => serde_json::from_slice(body).map_err(|_| "invalid signal payload")?,
+        _ => return Err("invalid signal payload"),
+    };
+    let path = payload.path.filter(|s| !s.is_empty());
+    let reason = payload.reason.filter(|s| !s.is_empty());
+    let kind = match payload.kind.as_deref().or(payload.event.as_deref()) {
+        Some("full-reload") => HmrEventKind::FullReload,
+        Some("css-update") => HmrEventKind::CssUpdate,
+        Some("update") => HmrEventKind::Update,
+        Some("types-update" | HMR_EVENT_NAME) => HmrEventKind::TypesUpdate,
+        Some(_) => return Err("unsupported hmr event type"),
+        None if !payload.updates.is_empty() => HmrEventKind::Update,
+        None if reason.is_some() || path.is_some() => HmrEventKind::FullReload,
+        None => HmrEventKind::TypesUpdate,
+    };
+    Ok(HmrSignal {
+        kind,
+        path: path
+            .or_else(|| payload.updates.first().cloned())
+            .or_else(|| reason.clone())
+            .unwrap_or_else(|| HMR_PATH.to_owned()),
+        reason,
+        version: payload.version.filter(|s| !s.is_empty()),
+        updates: payload.updates,
+    })
+}
+
 async fn handle_hmr_signal(req: Request<Incoming>, state: Arc<ServerState>) -> HyperResponse {
-    let (_, body) = req.into_parts();
-    if let Err(error) = Limited::new(body, MAX_HMR_SIGNAL_BODY_BYTES)
+    let bytes = match Limited::new(req.into_body(), MAX_HMR_SIGNAL_BODY_BYTES)
         .collect()
         .await
     {
-        if error.downcast_ref::<LengthLimitError>().is_some() {
+        Ok(body) => body.to_bytes(),
+        Err(error) if error.downcast_ref::<LengthLimitError>().is_some() => {
             warn!(
                 limit = MAX_HMR_SIGNAL_BODY_BYTES,
                 "hmr signal body exceeded limit"
             );
             return payload_too_large();
         }
-        warn!(error = %error, "failed to read hmr signal body");
-        return bad_request("failed to read body");
-    }
-
-    let generation = state.hmr.signal();
-    debug!(generation, "hmr signal emitted");
-
+        Err(error) => {
+            warn!(error = %error, "failed to read hmr signal body");
+            return bad_request("failed to read body");
+        }
+    };
+    let signal = match parse_signal_payload(&bytes) {
+        Ok(signal) => signal,
+        Err(message) => {
+            warn!(reason = message, "rejected hmr signal payload");
+            return bad_request(message);
+        }
+    };
+    let event = state.hmr.signal_event(
+        signal.kind,
+        signal.path,
+        signal.reason,
+        signal.version,
+        signal.updates,
+    );
+    debug!(
+        generation = event.generation,
+        kind = event.kind.as_str(),
+        "hmr signal emitted"
+    );
     signal_no_content()
 }
 
-async fn run_websocket(upgraded: Upgraded, hmr: Arc<HmrState>) {
+fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+fn ping_payload(timestamp_ms: u64) -> String {
+    format!(r#"{{"type":"ping","timestamp":{timestamp_ms}}}"#)
+}
+
+async fn run_websocket(
+    upgraded: Upgraded,
+    hmr: Arc<HmrState>,
+    mut rx: broadcast::Receiver<HmrEvent>,
+) {
     let io = TokioIo::new(upgraded);
     let mut stream = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
-    let mut rx = hmr.subscribe();
-
-    hmr.register_client();
+    let interval = hmr.keepalive_interval();
+    let mut keepalive = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        tokio::select! {
-            recv = rx.recv() => {
-                match recv {
-                    Ok(generation) => {
-                        let payload = websocket_payload(generation);
-                        if stream.send(Message::Text(payload.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let payload = websocket_payload(hmr.generation());
-                        if stream.send(Message::Text(payload.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
+        let message = tokio::select! {
+            event = hmr.next_event(&mut rx) => match event {
+                Some(event) => Message::Text(event.serialize().into()),
+                None => break,
+            },
+            _ = keepalive.tick() => Message::Text(ping_payload(unix_timestamp_ms()).into()),
+            incoming = stream.next() => match incoming {
+                Some(Ok(Message::Ping(payload))) => Message::Pong(payload),
+                Some(Ok(Message::Close(frame))) => {
+                    let _ = stream.send(Message::Close(frame)).await;
+                    break;
                 }
-            }
-            incoming = stream.next() => {
-                match incoming {
-                    Some(Ok(Message::Ping(payload))) => {
-                        if stream.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Close(frame))) => {
-                        let _ = stream.send(Message::Close(frame)).await;
-                        break;
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => {
-                        debug!(error = %error, "hmr websocket client errored");
-                        break;
-                    }
-                    None => break,
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => {
+                    debug!(error = %error, "hmr websocket client errored");
+                    break;
                 }
+                None => break,
             }
+        };
+        if stream.send(message).await.is_err() {
+            break;
         }
     }
+}
 
-    hmr.unregister_client();
+fn boot_script_response(head_only: bool) -> HyperResponse {
+    let body = if head_only {
+        Bytes::new()
+    } else {
+        Bytes::from_static(HMR_BOOT_SCRIPT)
+    };
+    let mut response = build_response(StatusCode::OK, body);
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from(HMR_BOOT_SCRIPT.len()),
+    );
+    response
 }
 
 fn build_response(status: StatusCode, body: Bytes) -> HyperResponse {
@@ -305,10 +569,6 @@ fn status_response(hmr: &HmrState) -> HyperResponse {
     response
 }
 
-fn websocket_payload(generation: u64) -> String {
-    HmrEvent::new(HmrEventKind::TypesUpdate, HMR_PATH, generation).serialize()
-}
-
 fn method_not_allowed(allow: &'static str) -> HyperResponse {
     let mut response = build_response(
         StatusCode::METHOD_NOT_ALLOWED,
@@ -344,11 +604,169 @@ mod tests {
             .to_bytes()
     }
 
+    #[test]
+    fn parse_signal_payload_resolves_kind_path_and_fields() {
+        use HmrEventKind::*;
+        for (input, kind, path) in [
+            ("", TypesUpdate, HMR_PATH),
+            ("  \n", TypesUpdate, HMR_PATH),
+            (
+                r#"{"event":"vertebra:types-changed"}"#,
+                TypesUpdate,
+                HMR_PATH,
+            ),
+            (r#"{"reason":"legacy"}"#, FullReload, "legacy"),
+            (r#"{"path":"file.ts"}"#, FullReload, "file.ts"),
+            (
+                r#"{"type":"css-update","path":"app.css"}"#,
+                CssUpdate,
+                "app.css",
+            ),
+            (r#"{"updates":["file.ts","file.css"]}"#, Update, "file.ts"),
+            (
+                r#"{"type":"full-reload","reason":""}"#,
+                FullReload,
+                HMR_PATH,
+            ),
+            (
+                r#"{"type":"update","path":"first","updates":["second"],"reason":"third"}"#,
+                Update,
+                "first",
+            ),
+        ] {
+            let signal = parse_signal_payload(input.as_bytes()).unwrap();
+            assert_eq!((signal.kind, signal.path.as_str()), (kind, path), "{input}");
+        }
+        let signal =
+            parse_signal_payload(br#"{"version":"","reason":"","path":"","extra":true}"#).unwrap();
+        assert_eq!(signal, parse_signal_payload(b"").unwrap());
+    }
+
+    #[test]
+    fn parse_signal_payload_rejects_malformed_and_unknown() {
+        for input in [
+            b"{bad".as_slice(),
+            b"\xff",
+            b"[]",
+            br#"["full-reload"]"#,
+            br#"{"updates":"x"}"#,
+            br#"{"updates":[1]}"#,
+            br#"{"type":false}"#,
+        ] {
+            assert_eq!(parse_signal_payload(input), Err("invalid signal payload"));
+        }
+        assert_eq!(
+            parse_signal_payload(br#"{"type":"explode"}"#),
+            Err("unsupported hmr event type")
+        );
+    }
+
+    #[test]
+    fn hmr_event_serialize_emits_client_frame_fields() {
+        let path = r#"src/a"b\c.css"#;
+        let event = HmrEvent::new(HmrEventKind::CssUpdate, path, 7);
+        let frame: serde_json::Value = serde_json::from_str(&event.serialize()).unwrap();
+        assert_eq!(
+            frame,
+            json!({
+                "type": "css-update", "event": "css-update", "path": path, "reason": path,
+                "generation": 7, "timestamp": 7, "version": "7", "updates": [{"path": path, "timestamp": 7}]
+            })
+        );
+        let event = event
+            .with_reason("r")
+            .with_version("v9")
+            .with_updates(vec!["x.css".into(), "y.ts".into()]);
+        let frame: serde_json::Value = serde_json::from_str(&event.serialize()).unwrap();
+        assert_eq!(frame["version"], "v9");
+        assert_eq!(frame["reason"], "r");
+        assert_eq!(
+            frame["updates"],
+            json!([{"path": "x.css", "timestamp": 7}, {"path": "y.ts", "timestamp": 7}])
+        );
+    }
+
+    #[test]
+    fn concurrent_signals_publish_in_generation_order() {
+        let state = HmrState::default();
+        let mut rx = state.subscribe();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..16 {
+                        state.signal();
+                    }
+                });
+            }
+        });
+        for generation in 1..=64 {
+            assert_eq!(rx.try_recv().unwrap().generation, generation);
+        }
+        drop(rx);
+        assert_eq!(state.connected_clients(), 0);
+    }
+
+    #[tokio::test]
+    async fn lagged_clients_reload_once_then_receive_new_events() {
+        let state = HmrState::default();
+        let mut rx = state.subscribe();
+        for _ in 0..65 {
+            state.signal();
+        }
+        let reload = state.next_event(&mut rx).await.unwrap();
+        assert_eq!(reload.kind, HmrEventKind::FullReload);
+        assert_eq!(reload.generation, 65);
+        assert!(rx.is_empty());
+        state.signal();
+        assert_eq!(rx.try_recv().unwrap().generation, 66);
+    }
+
+    #[test]
+    fn hmr_keepalive_defaults_and_clamps() {
+        assert_eq!(
+            HmrState::default().keepalive_interval(),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            HmrState::with_keepalive_interval(Duration::ZERO).keepalive_interval(),
+            Duration::from_millis(1)
+        );
+        let ping: serde_json::Value =
+            serde_json::from_str(&ping_payload(1_700_000_000_123)).unwrap();
+        assert_eq!(
+            ping,
+            json!({"type":"ping","timestamp":1_700_000_000_123u64})
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_script_response_head_keeps_length_with_empty_body() {
+        let get = boot_script_response(false);
+        let head = boot_script_response(true);
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(get.headers(), head.headers());
+        assert_eq!(
+            get.headers()[header::CONTENT_LENGTH],
+            HMR_BOOT_SCRIPT.len().to_string()
+        );
+        assert_eq!(read_body(get).await, HMR_BOOT_SCRIPT);
+        assert!(read_body(head).await.is_empty());
+    }
+
+    #[test]
+    fn hmr_client_routes_require_an_explicit_directory() {
+        let state = HmrState::default().with_client_dir(None);
+        assert!(!state.handles_path("/__vertebra/client/hmr/index.js"));
+        assert!(state.handles_path(HMR_BOOT_PATH));
+    }
+
     #[tokio::test]
     async fn status_response_returns_json_with_no_store() {
         let hmr = HmrState::default();
         hmr.signal();
-        hmr.register_client();
+        let _client = hmr.subscribe();
 
         let response = status_response(&hmr);
         assert_eq!(response.status(), StatusCode::OK);
@@ -370,7 +788,7 @@ mod tests {
 
     #[tokio::test]
     async fn method_not_allowed_sets_status_allow_header_and_body() {
-        for allow in ["GET", "POST"] {
+        for allow in ["GET", "POST", "GET, HEAD"] {
             let response = method_not_allowed(allow);
             assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
             assert_eq!(

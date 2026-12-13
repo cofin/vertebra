@@ -1,7 +1,5 @@
 """VertebraPlugin: unifies Rust route compilation, WSGI C-API fastpath, and ecosystem bridges."""
 
-from __future__ import annotations
-
 import contextlib
 import weakref
 from typing import TYPE_CHECKING, Any, cast
@@ -49,7 +47,7 @@ class FlaskPluginState:
         "wrapped_wsgi_app",
     )
 
-    def __init__(self, plugin: VertebraPlugin) -> None:
+    def __init__(self, plugin: "VertebraPlugin") -> None:
         self.plugin = plugin
         self.compiler: RouteCompiler | None = None
         self.fastpath: DirectRouteDispatcher | None = None
@@ -81,7 +79,7 @@ class VertebraPlugin:
 
     def __init__(
         self,
-        app: Flask | Any = None,
+        app: "Flask | Any" = None,
         config: VertebraConfig | None = None,
     ) -> None:
         self._config = config or VertebraConfig()
@@ -109,7 +107,7 @@ class VertebraPlugin:
         return self._compiler
 
     @property
-    def compiled_router(self) -> CompiledRouter | None:
+    def compiled_router(self) -> "CompiledRouter | None":
         """Compiled ``CompiledRouter``."""
         return self._compiler.router if self._compiler is not None else None
 
@@ -119,7 +117,7 @@ class VertebraPlugin:
         return self._fastpath
 
     @property
-    def offload_bundle(self) -> OffloadPlan | None:
+    def offload_bundle(self) -> "OffloadPlan | None":
         """``OffloadPlan`` for the most recently bound application."""
         return self._offload_bundle
 
@@ -138,7 +136,7 @@ class VertebraPlugin:
         """``ViteAssetBridge`` when Vite is configured."""
         return self._vite_bridge
 
-    def get_app_state(self, app: Flask | Any) -> FlaskPluginState | None:
+    def get_app_state(self, app: "Flask | Any") -> FlaskPluginState | None:
         """Return the per-application ``FlaskPluginState`` for ``app`` when registered."""
         extensions = getattr(app, "extensions", None)
         if isinstance(extensions, dict):
@@ -149,7 +147,7 @@ class VertebraPlugin:
             return self._app_states.get(app)
         return None
 
-    def init_app(self, app: Flask | Any) -> VertebraPlugin:
+    def init_app(self, app: "Flask | Any") -> "VertebraPlugin":
         """Idempotently bind this ``VertebraPlugin`` to a Flask application with isolated per-app state."""
         ensure_module("flask", package="flask")
         state = self.get_app_state(app)
@@ -239,7 +237,7 @@ class VertebraPlugin:
         self._original_wsgi_app = state.original_wsgi_app
         return self
 
-    def handle_request(self, request: Request, *, app: Flask | Any = None) -> Response:
+    def handle_request(self, request: Request, *, app: "Flask | Any" = None) -> Response:
         """Dispatch a Vertebra ``Request`` via fastpath or fallback to ``run_wsgi_callable``."""
         target_app = app if app is not None else self._app
         state = self.get_app_state(target_app) if target_app is not None else None
@@ -258,7 +256,7 @@ class VertebraPlugin:
     @staticmethod
     def _sync_wsgi_fastpath_attrs(
         app: Any,
-        wrapped_wsgi: Callable[..., Iterable[bytes]],
+        wrapped_wsgi: "Callable[..., Iterable[bytes]]",
         fastpath: DirectRouteDispatcher | None,
     ) -> None:
         dyn_wsgi = cast("Any", wrapped_wsgi)
@@ -270,16 +268,16 @@ class VertebraPlugin:
 
     def _wrap_wsgi_app(
         self,
-        inner_wsgi: Callable[..., Iterable[bytes]],
+        inner_wsgi: "Callable[..., Iterable[bytes]]",
         state: FlaskPluginState,
-    ) -> Callable[..., Iterable[bytes]]:
+    ) -> "Callable[..., Iterable[bytes]]":
         """Wrap ``app.wsgi_app`` using per-app ``FlaskPluginState`` for multi-app safety."""
         mcp_path = self._config.mcp.path if self._config.mcp is not None else None
 
         def _wsgi_entry(
             environ: WsgiEnviron | dict[str, Any],
-            start_response: Callable[..., Any],
-        ) -> Iterable[bytes]:
+            start_response: "Callable[..., Any]",
+        ) -> "Iterable[bytes]":
             if (
                 state.mcp_app is not None
                 and mcp_path is not None

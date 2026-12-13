@@ -1,7 +1,5 @@
 """Shared WSGI/ASGI fastpath dispatcher skeleton for Flask and Django extensions."""
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -87,7 +85,7 @@ class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRout
 
     def dispatch(self, request: Request) -> Response | None:
         """Dispatch ``request`` directly if it matches an opt-in fastpath route."""
-        matched = self.match(request.method, request.path)
+        matched = self.match(request.method, request.raw_path.decode("latin-1"))
         if matched is None:
             return None
         compiled, params = matched
@@ -153,7 +151,7 @@ class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRout
 
     def dispatch_wsgi(
         self,
-        environ: WsgiEnviron | dict[str, Any],
+        environ: "WsgiEnviron | dict[str, Any]",
         start_response: Callable[..., Any],
     ) -> list[bytes] | None:
         """Attempt zero-copy fastpath dispatch for a PEP 3333 WSGI call."""
@@ -181,7 +179,7 @@ class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRout
         resolved = wsgi_app if wsgi_app is not None else self._wsgi_fallback
         target = resolved if callable(resolved) else None
 
-        def _wrapped_wsgi(environ: WsgiEnviron | dict[str, Any], start_response: Callable[..., Any]) -> Any:
+        def _wrapped_wsgi(environ: "WsgiEnviron | dict[str, Any]", start_response: Callable[..., Any]) -> Any:
             chunks = self.dispatch_wsgi(environ, start_response)
             if chunks is not None:
                 return chunks
@@ -213,7 +211,7 @@ class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRout
     def _dispatch_view(
         self,
         compiled: RouteT,
-        request_or_environ: Request | WsgiEnviron | dict[str, Any],
+        request_or_environ: "Request | WsgiEnviron | dict[str, Any]",
         path_params: dict[str, str],
         *,
         allow_async: bool = False,
