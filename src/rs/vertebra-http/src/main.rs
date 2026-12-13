@@ -852,7 +852,7 @@ async fn run_server(
     let shm_startup_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     if config.topology == Topology::Embedded {
-        BatchBridge::init(256, 1_048_576, 16, config.thread_count.max(1))
+        BatchBridge::init(config.thread_count.max(1))
             .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
     }
 
@@ -1010,7 +1010,7 @@ async fn run_server(
 
             #[cfg(not(unix))]
             {
-                BatchBridge::init(256, 1_048_576, 16, config.thread_count.max(1))
+                BatchBridge::init(config.thread_count.max(1))
                     .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
                 dispatcher = Arc::new(
                     Dispatcher::new(config.stream_queue_depth)
@@ -1050,7 +1050,7 @@ async fn run_server(
     #[cfg(not(feature = "python"))]
     {
         if config.topology != Topology::Embedded {
-            BatchBridge::init(256, 1_048_576, 16, config.thread_count.max(1))
+            BatchBridge::init(config.thread_count.max(1))
                 .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
         }
         dispatcher = Arc::new(

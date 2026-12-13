@@ -15,7 +15,7 @@ use vertebra_http::{
 
 /// Ensure the global bridge is initialized (idempotent).
 fn ensure_bridge() {
-    let _ = BatchBridge::init(256, 1_048_576, 4, 1);
+    let _ = BatchBridge::init(1);
 }
 
 /// Drain stale batches from the bridge.
@@ -310,7 +310,7 @@ async fn shm_worker_crash_sweeps_inflight_with_502_and_reclaims_rings() {
     assert!(len > 0);
 
     // Simulate worker 0 crash via Supervisor
-    Supervisor::handle_worker_exit(&factory, &shm, 0);
+    Supervisor::handle_worker_exit_with_readers(&factory, &shm, None, 0).await;
 
     // Caller must receive 502 Bad Gateway within 50 ms
     let rx = receivers.pop().unwrap();

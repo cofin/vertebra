@@ -1,10 +1,6 @@
-//! (arena+slab reset after snapshot)
-
 pub mod ring_pair;
 
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use self::ring_pair::{ResponseData, RingPair, RingPairError};
@@ -354,11 +350,7 @@ impl Transport {
 /// Error type for transport operations.
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
-    #[error("transport arena full (capacity: {0})")]
-    ArenaFull(usize),
-    #[error("transport slab full (capacity: {0} bytes)")]
-    SlabFull(usize),
-    #[error("no requests to seal")]
+    #[error("empty request batch")]
     EmptyBatch,
     #[error("transport channel disconnected")]
     Disconnected,
@@ -400,7 +392,7 @@ pub fn method_tag_from_str(method: &str) -> u8 {
 /// Compact request descriptor with slab offsets (no raw pointers).
 ///
 /// All variable-length data (path, query, headers, body, path parameters, peer address,
-/// custom HTTP method) lives in a [`DataSlab`]. This struct holds only u32 offsets and
+/// custom HTTP method) lives in the batch payload buffer. This struct holds only u32 offsets and
 /// lengths. Path parameter bytes sit directly after the body, peer address bytes follow
 /// path parameters, and custom method bytes follow the peer address.
 #[derive(Debug, Clone, Copy, Default)]
@@ -561,253 +553,6 @@ impl TransportNode {
     }
 }
 
-/// Bump-allocated byte slab for variable-length request data.
-///
-/// Thread-safety: single writer (HTTP dispatcher), reader only after seal.
-/// The atomic offset ensures correct ordering between writer and reader.
-pub struct DataSlab {
-    data: UnsafeCell<Vec<u8>>,
-    capacity: usize,
-    offset: AtomicUsize,
-}
-
-// SAFETY: Single writer (dispatcher), reader only after batch is sealed.
-// The atomic offset provides the necessary synchronization.
-unsafe impl Send for DataSlab {}
-unsafe impl Sync for DataSlab {}
-
-impl DataSlab {
-    /// Create a new data slab with the given capacity in bytes.
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            data: UnsafeCell::new(vec![0u8; capacity]),
-            capacity,
-            offset: AtomicUsize::new(0),
-        }
-    }
-
-    /// Write bytes into the slab. Returns `(offset, len)` on success.
-    ///
-    /// Empty writes return `(0, 0)` without consuming slab space.
-    pub fn write(&self, bytes: &[u8]) -> Result<(u32, u32), TransportError> {
-        if bytes.is_empty() {
-            return Ok((0, 0));
-        }
-        let len = bytes.len();
-        let off = self.offset.fetch_add(len, Ordering::AcqRel);
-        if off + len > self.capacity {
-            self.offset.fetch_sub(len, Ordering::AcqRel);
-            return Err(TransportError::SlabFull(self.capacity));
-        }
-        // SAFETY: offset is unique per write (atomic fetch_add), single writer.
-        unsafe {
-            let data = &mut *self.data.get();
-            data[off..off + len].copy_from_slice(bytes);
-        }
-        Ok((off as u32, len as u32))
-    }
-
-    /// Snapshot the used portion of the slab into an owned `Vec`.
-    pub fn snapshot(&self) -> Vec<u8> {
-        let used = self.offset.load(Ordering::Acquire);
-        // SAFETY: no concurrent writes after seal_batch().
-        let data = unsafe { &*self.data.get() };
-        data[..used].to_vec()
-    }
-
-    /// Reset the slab for reuse.
-    pub fn reset(&self) {
-        self.offset.store(0, Ordering::Release);
-    }
-
-    /// Roll back the slab offset to a previous position after a partial write failure.
-    pub fn truncate_to(&self, used: usize) {
-        self.offset.store(used, Ordering::Release);
-    }
-
-    /// Current usage in bytes.
-    pub fn used(&self) -> usize {
-        self.offset.load(Ordering::Acquire)
-    }
-
-    /// Take the internal buffer and replace it with `replacement`.
-    ///
-    /// Returns the previous buffer (truncated to `used` bytes).
-    /// Resets the offset to 0. The caller must hold the batch write lock.
-    ///
-    /// This is O(1) — a pointer swap, not a copy.
-    pub fn take_and_replace(&self, replacement: Vec<u8>) -> Vec<u8> {
-        let used = self.offset.load(Ordering::Acquire);
-        // SAFETY: caller holds exclusive write lock; no concurrent readers
-        // until the next seal.
-        let data = unsafe { &mut *self.data.get() };
-        let mut taken = std::mem::replace(data, replacement);
-        taken.truncate(used);
-        self.offset.store(0, Ordering::Release);
-        taken
-    }
-}
-
-/// Fixed-capacity arena for [`TransportNode`] entries.
-///
-/// Thread-safety: single writer (dispatcher), reader only after seal.
-pub struct TransportArena {
-    nodes: UnsafeCell<Vec<TransportNode>>,
-    capacity: usize,
-    len: AtomicU32,
-}
-
-// SAFETY: Single writer (dispatcher), reader only after batch is sealed.
-unsafe impl Send for TransportArena {}
-unsafe impl Sync for TransportArena {}
-
-impl TransportArena {
-    /// Create a new arena with the given node capacity.
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            nodes: UnsafeCell::new(vec![TransportNode::default(); capacity]),
-            capacity,
-            len: AtomicU32::new(0),
-        }
-    }
-
-    /// Push a node into the arena. Returns the node index.
-    pub fn push(&self, node: TransportNode) -> Result<u32, TransportError> {
-        let idx = self.len.fetch_add(1, Ordering::AcqRel);
-        if idx as usize >= self.capacity {
-            self.len.fetch_sub(1, Ordering::AcqRel);
-            return Err(TransportError::ArenaFull(self.capacity));
-        }
-        // SAFETY: idx is unique (atomic fetch_add), single writer.
-        unsafe {
-            let nodes = &mut *self.nodes.get();
-            nodes[idx as usize] = node;
-        }
-        Ok(idx)
-    }
-
-    /// Snapshot all written nodes into an owned `Vec`.
-    pub fn snapshot(&self) -> Vec<TransportNode> {
-        let len = self.len.load(Ordering::Acquire) as usize;
-        // SAFETY: no concurrent writes after seal_batch() publishes the length via Acquire/Release.
-        let nodes = unsafe { &*self.nodes.get() };
-        nodes[..len].to_vec()
-    }
-
-    /// Reset the arena for reuse.
-    pub fn reset(&self) {
-        self.len.store(0, Ordering::Release);
-    }
-
-    /// Current node count.
-    pub fn len(&self) -> u32 {
-        self.len.load(Ordering::Acquire)
-    }
-
-    /// Returns `true` if no nodes have been pushed.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Take the internal node buffer and replace it with `replacement`.
-    ///
-    /// Returns the previous buffer (truncated to `len` nodes).
-    /// Resets the length to 0. The caller must hold the batch write lock.
-    ///
-    /// This is O(1) — a pointer swap, not a copy.
-    pub fn take_and_replace(&self, replacement: Vec<TransportNode>) -> Vec<TransportNode> {
-        let len = self.len.load(Ordering::Acquire) as usize;
-        // SAFETY: caller holds exclusive write lock; no concurrent readers
-        // until the next seal.
-        let nodes = unsafe { &mut *self.nodes.get() };
-        let mut taken = std::mem::replace(nodes, replacement);
-        taken.truncate(len);
-        self.len.store(0, Ordering::Release);
-        taken
-    }
-}
-
-/// Pre-allocated pool of buffer pairs for zero-copy batch sealing.
-///
-/// The pool holds `capacity` pairs of `(Vec<u8>, Vec<TransportNode>)`.
-/// On seal, the bridge takes a fresh pair from the pool and swaps it
-/// into the arena/slab (O(1) pointer swap). When the `BatchSnapshot`
-/// is dropped, the buffers return to the pool for reuse.
-pub struct BufferPool {
-    pairs: std::sync::Mutex<Vec<(Vec<u8>, Vec<TransportNode>)>>,
-    slab_capacity: usize,
-    arena_capacity: usize,
-}
-
-impl BufferPool {
-    /// Create a pool with `count` pre-allocated buffer pairs.
-    pub fn new(count: usize, slab_capacity: usize, arena_capacity: usize) -> Self {
-        let mut pairs = Vec::with_capacity(count);
-        for _ in 0..count {
-            pairs.push((
-                vec![0u8; slab_capacity],
-                vec![TransportNode::default(); arena_capacity],
-            ));
-        }
-        Self {
-            pairs: std::sync::Mutex::new(pairs),
-            slab_capacity,
-            arena_capacity,
-        }
-    }
-
-    /// Take a buffer pair from the pool, or allocate a fresh one if empty.
-    pub fn take(&self) -> (Vec<u8>, Vec<TransportNode>) {
-        self.pairs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
-            .unwrap_or_else(|| {
-                (
-                    vec![0u8; self.slab_capacity],
-                    vec![TransportNode::default(); self.arena_capacity],
-                )
-            })
-    }
-
-    /// Return a buffer pair to the pool for reuse.
-    ///
-    /// Buffers are restored to full length without zeroing — the slab is
-    /// write-before-read (request data is serialized into it via
-    /// `copy_from_slice`), so stale bytes beyond the write offset are
-    /// never read.  Skipping the zeroing saves ~136KB per batch cycle.
-    pub fn return_pair(&self, mut slab: Vec<u8>, mut nodes: Vec<TransportNode>) {
-        // SAFETY: Both Vecs were originally allocated at full capacity and
-        // filled with initialized bytes. `take_and_replace` may have
-        // truncated them, but the backing memory up to `capacity()` is
-        // still initialized (truncate doesn't deallocate or uninitialize).
-        // `set_len` restores the length so `DataSlab::write()` can index
-        // into the full range.
-        unsafe {
-            slab.set_len(self.slab_capacity.min(slab.capacity()));
-        }
-        // SAFETY: TransportNode is Copy + has no Drop, and capacity was previously initialized.
-        unsafe {
-            nodes.set_len(self.arena_capacity.min(nodes.capacity()));
-        }
-        self.pairs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((slab, nodes));
-    }
-}
-
-impl std::fmt::Debug for BufferPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = self.pairs.lock().map(|p| p.len()).unwrap_or(0);
-        f.debug_struct("BufferPool")
-            .field("available", &count)
-            .field("slab_capacity", &self.slab_capacity)
-            .field("arena_capacity", &self.arena_capacity)
-            .finish()
-    }
-}
-
 #[derive(Debug, Clone)]
 enum InProcessPathQuery {
     Uri(http::uri::PathAndQuery),
@@ -820,8 +565,7 @@ enum InProcessPathQuery {
 /// Zero-copy in-process request payload backed directly by [`http::uri::PathAndQuery`] or [`bytes::Bytes`].
 ///
 /// Used by embedded topologies to pass HTTP request components from Hyper into
-/// Python workers without copying through a fixed [`DataSlab`] or acquiring a
-/// batch writer mutex.
+/// Python workers without copying through a fixed payload buffer or acquiring a mutex.
 #[derive(Debug, Clone)]
 pub struct InProcessRequest {
     pub node: TransportNode,
@@ -1040,7 +784,6 @@ enum SnapshotBacking {
     Slab {
         slab: Vec<u8>,
         nodes: Vec<TransportNode>,
-        pool: Option<std::sync::Arc<BufferPool>>,
         #[cfg(feature = "compression")]
         decompressed_slab: Option<Vec<u8>>,
     },
@@ -1062,9 +805,7 @@ enum SnapshotBacking {
 /// contiguous slab, zero-copy [`InProcessRequest`] `Bytes` slices, or an
 /// active shared-memory ring slot view.
 ///
-/// When pool-backed, dropping the snapshot returns the buffers to the
-/// pool for reuse (zero allocation on steady-state). When SHM-slot-backed,
-/// dropping the snapshot releases the ring slot back to the shared-memory ring.
+/// Dropping a shared-memory snapshot releases its ring slot.
 pub struct BatchSnapshot {
     backing: SnapshotBacking,
     /// Protocol flags for this batch (carries compression codec info).
@@ -1074,14 +815,11 @@ pub struct BatchSnapshot {
 impl std::fmt::Debug for BatchSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.backing {
-            SnapshotBacking::Slab {
-                slab, nodes, pool, ..
-            } => f
+            SnapshotBacking::Slab { slab, nodes, .. } => f
                 .debug_struct("BatchSnapshot")
                 .field("kind", &"slab")
                 .field("slab_len", &slab.len())
                 .field("nodes_len", &nodes.len())
-                .field("pooled", &pool.is_some())
                 .field("flags", &self.flags)
                 .finish(),
             SnapshotBacking::InProcess { requests } => f
@@ -1105,27 +843,13 @@ impl std::fmt::Debug for BatchSnapshot {
     }
 }
 
-impl Drop for BatchSnapshot {
-    fn drop(&mut self) {
-        if let SnapshotBacking::Slab {
-            slab, nodes, pool, ..
-        } = &mut self.backing
-            && let Some(pool) = pool.take()
-        {
-            let slab = std::mem::take(slab);
-            let nodes = std::mem::take(nodes);
-            pool.return_pair(slab, nodes);
-        }
-    }
-}
-
 impl BatchSnapshot {
-    /// Create a new snapshot from slab data and transport nodes (no pool).
+    /// Create a new snapshot from slab data and transport nodes.
     pub fn new(slab: Vec<u8>, nodes: Vec<TransportNode>) -> Self {
         Self::new_with_flags(slab, nodes, 0)
     }
 
-    /// Create a new snapshot with protocol flags (no pool).
+    /// Create a new snapshot with protocol flags.
     pub fn new_with_flags(slab: Vec<u8>, nodes: Vec<TransportNode>, flags: u32) -> Self {
         #[cfg(feature = "compression")]
         let decompressed_slab = Self::try_decompress_slab_opt(&slab, flags);
@@ -1133,29 +857,10 @@ impl BatchSnapshot {
             backing: SnapshotBacking::Slab {
                 slab,
                 nodes,
-                pool: None,
                 #[cfg(feature = "compression")]
                 decompressed_slab,
             },
             flags,
-        }
-    }
-
-    /// Create a pool-backed snapshot. Buffers return to the pool on drop.
-    pub fn new_pooled(
-        slab: Vec<u8>,
-        nodes: Vec<TransportNode>,
-        pool: std::sync::Arc<BufferPool>,
-    ) -> Self {
-        Self {
-            backing: SnapshotBacking::Slab {
-                slab,
-                nodes,
-                pool: Some(pool),
-                #[cfg(feature = "compression")]
-                decompressed_slab: None,
-            },
-            flags: 0,
         }
     }
 
@@ -1333,7 +1038,6 @@ impl BatchSnapshot {
                 backing: SnapshotBacking::Slab {
                     slab,
                     nodes: nodes.to_vec(),
-                    pool: None,
                     #[cfg(feature = "compression")]
                     decompressed_slab: None,
                 },
@@ -1982,7 +1686,6 @@ impl BatchSnapshot {
             backing: SnapshotBacking::Slab {
                 slab,
                 nodes,
-                pool: None,
                 #[cfg(feature = "compression")]
                 decompressed_slab: None,
             },
@@ -2308,104 +2011,6 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 100);
         // custom_method_len at offset 56
         assert_eq!(bytes[56], 8);
-    }
-
-    // --- DataSlab tests ---
-
-    #[test]
-    fn slab_write_and_snapshot() {
-        let slab = DataSlab::new(1024);
-        let (off, len) = slab.write(b"hello").unwrap();
-        assert_eq!(off, 0);
-        assert_eq!(len, 5);
-
-        let snap = slab.snapshot();
-        assert_eq!(&snap, b"hello");
-    }
-
-    #[test]
-    fn slab_write_multiple() {
-        let slab = DataSlab::new(1024);
-        let (off1, _) = slab.write(b"hello").unwrap();
-        let (off2, _) = slab.write(b"world").unwrap();
-        assert_eq!(off1, 0);
-        assert_eq!(off2, 5);
-
-        let snap = slab.snapshot();
-        assert_eq!(&snap, b"helloworld");
-    }
-
-    #[test]
-    fn slab_full_returns_error() {
-        let slab = DataSlab::new(4);
-        slab.write(b"abc").unwrap();
-        let err = slab.write(b"de").unwrap_err();
-        assert!(matches!(err, TransportError::SlabFull(4)));
-    }
-
-    #[test]
-    fn slab_reset_allows_reuse() {
-        let slab = DataSlab::new(8);
-        slab.write(b"12345678").unwrap();
-        slab.reset();
-        slab.write(b"abcd").unwrap();
-        let snap = slab.snapshot();
-        assert_eq!(&snap, b"abcd");
-    }
-
-    #[test]
-    fn slab_empty_write_returns_zero() {
-        let slab = DataSlab::new(8);
-        let (off, len) = slab.write(b"").unwrap();
-        assert_eq!(off, 0);
-        assert_eq!(len, 0);
-        assert_eq!(slab.used(), 0);
-    }
-
-    // --- TransportArena tests ---
-
-    #[test]
-    fn arena_push_and_snapshot() {
-        let arena = TransportArena::new(4);
-        let node = TransportNode {
-            handler_id: 42,
-            correlation_id: 1,
-            path_len: 5,
-            ..Default::default()
-        };
-        let idx = arena.push(node).unwrap();
-        assert_eq!(idx, 0);
-        assert_eq!(arena.len(), 1);
-
-        let snap = arena.snapshot();
-        assert_eq!(snap.len(), 1);
-        assert_eq!(snap[0].handler_id, 42);
-    }
-
-    #[test]
-    fn arena_full_returns_error() {
-        let arena = TransportArena::new(2);
-        arena.push(TransportNode::default()).unwrap();
-        arena.push(TransportNode::default()).unwrap();
-        let err = arena.push(TransportNode::default()).unwrap_err();
-        assert!(matches!(err, TransportError::ArenaFull(2)));
-    }
-
-    #[test]
-    fn arena_reset_allows_reuse() {
-        let arena = TransportArena::new(2);
-        arena.push(TransportNode::default()).unwrap();
-        arena.push(TransportNode::default()).unwrap();
-        arena.reset();
-        assert!(arena.is_empty());
-        arena
-            .push(TransportNode {
-                handler_id: 99,
-                ..Default::default()
-            })
-            .unwrap();
-        let snap = arena.snapshot();
-        assert_eq!(snap[0].handler_id, 99);
     }
 
     // --- TransportNode tests ---

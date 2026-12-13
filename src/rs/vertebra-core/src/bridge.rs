@@ -1,8 +1,6 @@
-//! Arena-backed and zero-copy in-process batch bridge between the HTTP server and Python workers.
+//! Zero-copy in-process batch bridge between the HTTP server and Python workers.
 //!
-//! Embedded requests can either be submitted zero-copy as [`InProcessRequest`]
-//! batches (`Bytes`-backed without slab limits or mutex locking) or written
-//! into the shared arena + data slab and sealed atomically.
+//! Embedded requests arrive in batches of [`InProcessRequest`] values.
 //!
 //! Responses complete either directly through a registered [`ResponseSink`]
 //! callback on the submitting worker thread or through an unbounded lock-free
@@ -15,11 +13,9 @@ use std::time::Duration;
 
 use crate::layout::CacheLine;
 use crate::notify::Notifier;
-use crate::protocol::codec::CompressionCodec;
 use crate::realtime::{GrantPut, GrantRecord};
 use crate::transport::{
-    BatchSnapshot, BufferPool, DataSlab, InProcessRequest, Transport, TransportArena,
-    TransportError, TransportNode, iter_raw_headers,
+    BatchSnapshot, InProcessRequest, Transport, TransportError, iter_raw_headers,
 };
 
 /// Direct single-response completion callback registered by the embedded HTTP dispatcher.
@@ -466,18 +462,6 @@ impl BridgeResponse {
     }
 }
 
-/// Request data to be written into the transport arena and slab.
-pub struct WriteRequest<'a> {
-    pub method_tag: u8,
-    pub http_version_tag: u8,
-    pub handler_id: u64,
-    pub correlation_id: u64,
-    pub path: &'a [u8],
-    pub query: Option<&'a [u8]>,
-    pub headers_raw: &'a [u8],
-    pub body: &'a [u8],
-}
-
 /// Most SSE hub detach notices held for embedded workers before the oldest is dropped.
 pub const SSE_DETACH_QUEUE_CAP: usize = 65_536;
 
@@ -486,13 +470,9 @@ static BRIDGE: OnceLock<BatchBridge> = OnceLock::new();
 
 /// Bidirectional in-process bridge between the HTTP server and Python workers.
 pub struct BatchBridge {
-    arena: TransportArena,
-    slab: DataSlab,
-    write_lock: Mutex<()>,
     batch_tx: crossbeam_channel::Sender<Arc<BatchSnapshot>>,
     /// Unified abstraction for batch delivery (MPMC).
     pub transport: Transport,
-    buffer_pool: Arc<BufferPool>,
     resp_tx: tokio::sync::mpsc::UnboundedSender<Vec<BridgeResponse>>,
     resp_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<BridgeResponse>>>,
     fast_sink: OnceLock<ResponseSink>,
@@ -510,72 +490,40 @@ pub struct BatchBridge {
     request_notifier: Option<Notifier>,
     consumer_sleeping: CacheLine<AtomicBool>,
     consumer_count: AtomicUsize,
-    /// Compression codec for batch sealing. `None` disables compression.
-    compression_codec: CompressionCodec,
-}
-
-/// Guard that serializes writes for a single slab-backed batch.
-pub struct BatchWriter<'a> {
-    bridge: &'a BatchBridge,
-    _guard: MutexGuard<'a, ()>,
 }
 
 impl BatchBridge {
     /// Initialize the global bridge. Call once at startup.
-    pub fn init(
-        arena_capacity: usize,
-        slab_capacity: usize,
-        channel_depth: usize,
-        max_workers: usize,
-    ) -> Result<(), &'static str> {
-        Self::init_with_codec(
-            arena_capacity,
-            slab_capacity,
-            channel_depth,
-            max_workers,
-            CompressionCodec::None,
-        )
+    pub fn init(max_workers: usize) -> Result<(), &'static str> {
+        BRIDGE
+            .set(Self::new(max_workers))
+            .map_err(|_| "bridge already initialized")
     }
 
-    /// Initialize the global bridge with a compression codec.
-    pub fn init_with_codec(
-        arena_capacity: usize,
-        slab_capacity: usize,
-        channel_depth: usize,
-        max_workers: usize,
-        codec: CompressionCodec,
-    ) -> Result<(), &'static str> {
+    fn new(max_workers: usize) -> Self {
         let (batch_tx, batch_rx) = crossbeam_channel::unbounded();
         let (resp_tx, resp_rx) = tokio::sync::mpsc::unbounded_channel();
-        let pool_size = channel_depth.max(16) + max_workers.max(1);
-        BRIDGE
-            .set(BatchBridge {
-                arena: TransportArena::new(arena_capacity),
-                slab: DataSlab::new(slab_capacity),
-                write_lock: Mutex::new(()),
-                batch_tx,
-                transport: Transport::new_in_process(batch_rx),
-                buffer_pool: Arc::new(BufferPool::new(pool_size, slab_capacity, arena_capacity)),
-                resp_tx,
-                resp_rx: tokio::sync::Mutex::new(resp_rx),
-                fast_sink: OnceLock::new(),
-                has_override_sink: AtomicBool::new(false),
-                override_sink: RwLock::new(None),
-                fast_batch_sink: OnceLock::new(),
-                has_override_batch_sink: AtomicBool::new(false),
-                override_batch_sink: RwLock::new(None),
-                stream_sink: RwLock::new(None),
-                pubsub_sink: RwLock::new(None),
-                sse_detached: Mutex::new(VecDeque::new()),
-                discovery: Mutex::new(DiscoveryState::default()),
-                realtime_grant_sink: RwLock::new(None),
-                webtransport_sink: RwLock::new(None),
-                request_notifier: Notifier::new().ok(),
-                consumer_sleeping: CacheLine::new(AtomicBool::new(false)),
-                consumer_count: AtomicUsize::new(max_workers.max(1)),
-                compression_codec: codec,
-            })
-            .map_err(|_| "bridge already initialized")
+        Self {
+            batch_tx,
+            transport: Transport::new_in_process(batch_rx),
+            resp_tx,
+            resp_rx: tokio::sync::Mutex::new(resp_rx),
+            fast_sink: OnceLock::new(),
+            has_override_sink: AtomicBool::new(false),
+            override_sink: RwLock::new(None),
+            fast_batch_sink: OnceLock::new(),
+            has_override_batch_sink: AtomicBool::new(false),
+            override_batch_sink: RwLock::new(None),
+            stream_sink: RwLock::new(None),
+            pubsub_sink: RwLock::new(None),
+            sse_detached: Mutex::new(VecDeque::new()),
+            discovery: Mutex::new(DiscoveryState::default()),
+            realtime_grant_sink: RwLock::new(None),
+            webtransport_sink: RwLock::new(None),
+            request_notifier: Notifier::new().ok(),
+            consumer_sleeping: CacheLine::new(AtomicBool::new(false)),
+            consumer_count: AtomicUsize::new(max_workers.max(1)),
+        }
     }
 
     /// Get the global bridge. Returns `None` if not initialized.
@@ -609,7 +557,7 @@ impl BatchBridge {
         Ok(())
     }
 
-    /// Non-blocking poll for the next sealed batch snapshot.
+    /// Non-blocking poll for the next batch snapshot.
     pub fn try_poll_batch(&self) -> Option<Arc<BatchSnapshot>> {
         self.transport.poll_batch_async()
     }
@@ -906,7 +854,7 @@ impl BatchBridge {
         true
     }
 
-    /// Submit a zero-copy in-process request batch without acquiring `write_lock` or copying into `DataSlab`.
+    /// Submit a zero-copy in-process request batch.
     pub fn submit_inprocess_batch(
         &self,
         requests: Vec<InProcessRequest>,
@@ -922,110 +870,7 @@ impl BatchBridge {
         Ok(())
     }
 
-    /// Acquire exclusive access for writing one slab-backed batch to the bridge.
-    pub fn batch_writer(&self) -> BatchWriter<'_> {
-        BatchWriter {
-            bridge: self,
-            _guard: self
-                .write_lock
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        }
-    }
-
-    /// Write a single request into the arena and slab, auto-sealing if the current non-empty batch is full.
-    pub fn push_request(&self, req: &WriteRequest<'_>) -> Result<(), TransportError> {
-        self.batch_writer().push_request(req)
-    }
-
-    fn push_request_locked(&self, req: &WriteRequest<'_>) -> Result<(), TransportError> {
-        let prev_slab_used = self.slab.used();
-        let write_attempt = (|| -> Result<(), TransportError> {
-            let (path_off, path_len) = self.slab.write(req.path)?;
-            let (query_off, query_len) = match req.query {
-                Some(q) if !q.is_empty() => self.slab.write(q)?,
-                _ => (0, 0),
-            };
-            let (hdr_off, hdr_len) = self.slab.write(req.headers_raw)?;
-            let (body_off, body_len) = self.slab.write(req.body)?;
-
-            self.arena.push(TransportNode {
-                method_tag: req.method_tag,
-                http_version_tag: req.http_version_tag,
-                request_flags: 0,
-                peer_addr_len: 0,
-                path_params_len: 0,
-                handler_id: req.handler_id,
-                correlation_id: req.correlation_id,
-                path_offset: path_off,
-                path_len,
-                query_offset: query_off,
-                query_len,
-                headers_offset: hdr_off,
-                headers_len: hdr_len,
-                body_offset: body_off,
-                body_len,
-                custom_method_len: 0,
-                _reserved: [0; 7],
-            })?;
-            Ok(())
-        })();
-
-        if write_attempt.is_err() {
-            self.slab.truncate_to(prev_slab_used);
-        }
-        write_attempt
-    }
-
-    /// Seal the current batch and notify the worker without blocking.
-    pub fn seal_batch(&self) -> Result<(), TransportError> {
-        self.batch_writer().seal()
-    }
-
-    fn seal_batch_locked(&self) -> Result<(), TransportError> {
-        let count = self.arena.len();
-        if count == 0 {
-            return Err(TransportError::EmptyBatch);
-        }
-
-        let (fresh_slab, fresh_nodes) = self.buffer_pool.take();
-        let slab_data = self.slab.take_and_replace(fresh_slab);
-        let node_data = self.arena.take_and_replace(fresh_nodes);
-
-        let snapshot = match self.try_compress_slab(&slab_data) {
-            Some((compressed, flags)) => {
-                drop(slab_data);
-                Arc::new(BatchSnapshot::new_with_flags(compressed, node_data, flags))
-            }
-            None => Arc::new(BatchSnapshot::new_pooled(
-                slab_data,
-                node_data,
-                Arc::clone(&self.buffer_pool),
-            )),
-        };
-        self.batch_tx
-            .send(snapshot)
-            .map_err(|_| TransportError::Disconnected)?;
-        self.notify_consumer_if_sleeping();
-        Ok(())
-    }
-
-    fn try_compress_slab(&self, slab_data: &[u8]) -> Option<(Vec<u8>, u32)> {
-        #[cfg(feature = "compression")]
-        {
-            if self.compression_codec != CompressionCodec::None {
-                let compressed =
-                    crate::protocol::codec::compress(slab_data, self.compression_codec);
-                if compressed.len() < slab_data.len() {
-                    return Some((compressed, self.compression_codec.to_flags()));
-                }
-            }
-        }
-        let _ = (&self.compression_codec, slab_data);
-        None
-    }
-
-    /// Poll for the next sealed batch snapshot.
+    /// Poll for the next batch snapshot.
     pub fn poll_batch(&self, timeout: Duration) -> Option<Arc<BatchSnapshot>> {
         self.transport.poll_batch(timeout)
     }
@@ -1145,87 +990,36 @@ impl BatchBridge {
     }
 }
 
-impl BatchWriter<'_> {
-    /// Write a single request into the batch while holding the batch lock, auto-sealing if full.
-    pub fn push_request(&self, req: &WriteRequest<'_>) -> Result<(), TransportError> {
-        match self.bridge.push_request_locked(req) {
-            Ok(()) => Ok(()),
-            Err(TransportError::SlabFull(_) | TransportError::ArenaFull(_))
-                if !self.bridge.arena.is_empty() =>
-            {
-                self.bridge.seal_batch_locked()?;
-                self.bridge.push_request_locked(req)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    /// Seal the current batch and release the batch lock.
-    pub fn seal(self) -> Result<(), TransportError> {
-        self.bridge.seal_batch_locked()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Barrier;
+    use bytes::Bytes;
     use std::thread;
 
     fn make_bridge() -> BatchBridge {
-        make_bridge_with_codec(CompressionCodec::None)
+        BatchBridge::new(1)
     }
 
-    fn make_bridge_with_codec(codec: CompressionCodec) -> BatchBridge {
-        let (batch_tx, batch_rx) = crossbeam_channel::unbounded();
-        let (resp_tx, resp_rx) = tokio::sync::mpsc::unbounded_channel();
-        BatchBridge {
-            arena: TransportArena::new(64),
-            slab: DataSlab::new(65536),
-            write_lock: Mutex::new(()),
-            batch_tx,
-            transport: Transport::new_in_process(batch_rx),
-            buffer_pool: Arc::new(BufferPool::new(16, 65536, 64)),
-            resp_tx,
-            resp_rx: tokio::sync::Mutex::new(resp_rx),
-            fast_sink: OnceLock::new(),
-            has_override_sink: AtomicBool::new(false),
-            override_sink: RwLock::new(None),
-            fast_batch_sink: OnceLock::new(),
-            has_override_batch_sink: AtomicBool::new(false),
-            override_batch_sink: RwLock::new(None),
-            stream_sink: RwLock::new(None),
-            pubsub_sink: RwLock::new(None),
-            sse_detached: Mutex::new(VecDeque::new()),
-            discovery: Mutex::new(DiscoveryState::default()),
-            realtime_grant_sink: RwLock::new(None),
-            webtransport_sink: RwLock::new(None),
-            request_notifier: Notifier::new().ok(),
-            consumer_sleeping: CacheLine::new(AtomicBool::new(false)),
-            consumer_count: AtomicUsize::new(1),
-            compression_codec: codec,
-        }
-    }
-
-    fn wr<'a>(
+    fn inproc(
         method_tag: u8,
         handler_id: u64,
         correlation_id: u64,
-        path: &'a [u8],
-        query: Option<&'a [u8]>,
-        headers_raw: &'a [u8],
-        body: &'a [u8],
-    ) -> WriteRequest<'a> {
-        WriteRequest {
+        path: &[u8],
+        query: Option<&[u8]>,
+        headers_raw: &[u8],
+        body: &[u8],
+    ) -> InProcessRequest {
+        InProcessRequest::new(
             method_tag,
-            http_version_tag: 1,
+            1,
             handler_id,
             correlation_id,
-            path,
-            query,
-            headers_raw,
-            body,
-        }
+            Bytes::copy_from_slice(path),
+            Bytes::copy_from_slice(query.unwrap_or_default()),
+            Bytes::copy_from_slice(headers_raw),
+            Bytes::copy_from_slice(body),
+            Bytes::new(),
+        )
     }
 
     fn stream_frame(body: &'static [u8], flags: u16) -> ResponseStreamFrame {
@@ -1387,34 +1181,21 @@ mod tests {
     }
 
     #[test]
-    fn push_request_and_seal() {
+    fn empty_inprocess_batch_returns_error() {
         let bridge = make_bridge();
-        bridge
-            .push_request(&wr(0, 42, 1, b"/hello", None, b"", b""))
-            .unwrap();
-        bridge
-            .push_request(&wr(1, 43, 2, b"/echo", Some(b"q=1"), b"hdr", b"body"))
-            .unwrap();
-        bridge.seal_batch().unwrap();
-    }
-
-    #[test]
-    fn seal_empty_batch_returns_error() {
-        let bridge = make_bridge();
-        let err = bridge.seal_batch().unwrap_err();
+        let err = bridge.submit_inprocess_batch(Vec::new()).unwrap_err();
         assert!(matches!(err, TransportError::EmptyBatch));
     }
 
     #[test]
-    fn push_seal_poll_roundtrip() {
+    fn submit_poll_roundtrip() {
         let bridge = make_bridge();
         bridge
-            .push_request(&wr(0, 42, 1, b"/hello", None, b"", b""))
+            .submit_inprocess_batch(vec![
+                inproc(0, 42, 1, b"/hello", None, b"", b""),
+                inproc(1, 43, 2, b"/echo", Some(b"q=1"), b"hdr", b"body data"),
+            ])
             .unwrap();
-        bridge
-            .push_request(&wr(1, 43, 2, b"/echo", Some(b"q=1"), b"hdr", b"body data"))
-            .unwrap();
-        bridge.seal_batch().unwrap();
 
         let snapshot = bridge.poll_batch(Duration::from_millis(100)).unwrap();
         assert_eq!(snapshot.len(), 2);
@@ -1470,23 +1251,22 @@ mod tests {
     }
 
     #[test]
-    fn arena_resets_after_poll() {
+    fn consecutive_batches_stay_independent() {
         let bridge = make_bridge();
         bridge
-            .push_request(&wr(0, 1, 1, b"/a", None, b"", b""))
+            .submit_inprocess_batch(vec![inproc(0, 1, 1, b"/a", None, b"", b"")])
             .unwrap();
-        bridge.seal_batch().unwrap();
         let snap1 = bridge.poll_batch(Duration::from_millis(100)).unwrap();
         assert_eq!(snap1.len(), 1);
 
         bridge
-            .push_request(&wr(0, 2, 2, b"/b", None, b"", b""))
+            .submit_inprocess_batch(vec![
+                inproc(0, 2, 2, b"/b", None, b"", b""),
+                inproc(0, 3, 3, b"/c", None, b"", b""),
+            ])
             .unwrap();
-        bridge
-            .push_request(&wr(0, 3, 3, b"/c", None, b"", b""))
-            .unwrap();
-        bridge.seal_batch().unwrap();
         let snap2 = bridge.poll_batch(Duration::from_millis(100)).unwrap();
+        assert_eq!(snap1.path(0), "/a");
         assert_eq!(snap2.len(), 2);
         assert_eq!(snap2.path(0), "/b");
         assert_eq!(snap2.path(1), "/c");
@@ -1496,13 +1276,13 @@ mod tests {
     fn multiple_batch_cycles() {
         let bridge = make_bridge();
         for cycle in 0..5u64 {
-            for i in 0..3u64 {
-                let path = format!("/cycle{}/req{}", cycle, i);
-                bridge
-                    .push_request(&wr(0, i, cycle * 3 + i, path.as_bytes(), None, b"", b""))
-                    .unwrap();
-            }
-            bridge.seal_batch().unwrap();
+            let requests = (0..3)
+                .map(|i| {
+                    let path = format!("/cycle{cycle}/req{i}");
+                    inproc(0, i, cycle * 3 + i, path.as_bytes(), None, b"", b"")
+                })
+                .collect();
+            bridge.submit_inprocess_batch(requests).unwrap();
             let snap = bridge.poll_batch(Duration::from_millis(100)).unwrap();
             assert_eq!(snap.len(), 3);
             for i in 0..3 {
@@ -1513,68 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn poll_batch_excludes_unsealed_next_batch() {
-        let bridge = make_bridge();
-        bridge
-            .push_request(&wr(0, 1, 1, b"/sealed-a", None, b"", b""))
-            .unwrap();
-        bridge
-            .push_request(&wr(0, 2, 2, b"/sealed-b", None, b"", b""))
-            .unwrap();
-        bridge.seal_batch().unwrap();
-
-        bridge
-            .push_request(&wr(0, 3, 3, b"/pending", None, b"", b""))
-            .unwrap();
-
-        let sealed = bridge.poll_batch(Duration::from_millis(100)).unwrap();
-        assert_eq!(sealed.len(), 2);
-        assert_eq!(sealed.path(0), "/sealed-a");
-        assert_eq!(sealed.path(1), "/sealed-b");
-
-        assert!(bridge.poll_batch(Duration::from_millis(10)).is_none());
-
-        bridge.seal_batch().unwrap();
-        let pending = bridge.poll_batch(Duration::from_millis(100)).unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending.path(0), "/pending");
-    }
-
-    #[test]
-    fn batch_writer_serializes_competing_batches() {
-        let bridge = Arc::new(make_bridge());
-        let ready = Arc::new(Barrier::new(2));
-
-        let bridge_bg = Arc::clone(&bridge);
-        let ready_bg = Arc::clone(&ready);
-        let join = thread::spawn(move || {
-            ready_bg.wait();
-            let writer = bridge_bg.batch_writer();
-            writer
-                .push_request(&wr(0, 2, 2, b"/second", None, b"", b""))
-                .unwrap();
-            writer.seal().unwrap();
-        });
-
-        let writer = bridge.batch_writer();
-        writer
-            .push_request(&wr(0, 1, 1, b"/first", None, b"", b""))
-            .unwrap();
-        ready.wait();
-        writer.seal().unwrap();
-
-        join.join().unwrap();
-
-        let first = bridge.poll_batch(Duration::from_millis(100)).unwrap();
-        let second = bridge.poll_batch(Duration::from_millis(100)).unwrap();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first.path(0), "/first");
-        assert_eq!(second.len(), 1);
-        assert_eq!(second.path(0), "/second");
-    }
-
-    #[test]
-    fn push_with_all_fields() {
+    fn submit_with_all_fields() {
         let bridge = make_bridge();
 
         let mut headers = Vec::new();
@@ -1584,18 +1303,18 @@ mod tests {
         headers.extend_from_slice(b"localhost");
 
         bridge
-            .push_request(&WriteRequest {
-                method_tag: 1,
-                http_version_tag: 2,
-                handler_id: 999,
-                correlation_id: 42,
-                path: b"/api/items",
-                query: Some(b"page=1&limit=10"),
-                headers_raw: &headers,
-                body: b"request body content",
-            })
+            .submit_inprocess_batch(vec![InProcessRequest::new(
+                1,
+                2,
+                999,
+                42,
+                Bytes::from_static(b"/api/items"),
+                Bytes::from_static(b"page=1&limit=10"),
+                headers.into(),
+                Bytes::from_static(b"request body content"),
+                Bytes::new(),
+            )])
             .unwrap();
-        bridge.seal_batch().unwrap();
 
         let snap = bridge.poll_batch(Duration::from_millis(100)).unwrap();
         assert_eq!(snap.len(), 1);
@@ -1603,6 +1322,7 @@ mod tests {
         assert_eq!(snap.query(0), Some("page=1&limit=10"));
         assert_eq!(snap.body(0), b"request body content");
         assert_eq!(snap.node(0).method_tag, 1);
+        assert_eq!(snap.node(0).http_version_tag, 2);
         assert_eq!(snap.node(0).handler_id, 999);
         assert_eq!(snap.node(0).correlation_id, 42);
 
@@ -1638,14 +1358,11 @@ mod tests {
             })
             .collect();
 
-        // Seal N batches — consumers drain them concurrently so the
-        // bounded channel (depth 4) never blocks the producer.
         for i in 0..num_batches {
             let path = format!("/req{i}");
             bridge
-                .push_request(&wr(0, i, i, path.as_bytes(), None, b"", b""))
+                .submit_inprocess_batch(vec![inproc(0, i, i, path.as_bytes(), None, b"", b"")])
                 .unwrap();
-            bridge.seal_batch().unwrap();
         }
 
         for h in handles {
@@ -1662,9 +1379,16 @@ mod tests {
             for i in 0..64u64 {
                 let path = format!("/batch/{i}");
                 bridge
-                    .push_request(&wr(0, 1, i, path.as_bytes(), None, b"", b"payload"))
+                    .submit_inprocess_batch(vec![inproc(
+                        0,
+                        1,
+                        i,
+                        path.as_bytes(),
+                        None,
+                        b"",
+                        b"payload",
+                    )])
                     .unwrap();
-                bridge.seal_batch().unwrap();
             }
 
             let mut polled = 0usize;
@@ -1781,64 +1505,6 @@ mod tests {
     }
 
     #[test]
-    fn batch_writer_auto_seals_on_slab_or_arena_full() {
-        let (batch_tx, batch_rx) = crossbeam_channel::unbounded();
-        let (resp_tx, resp_rx) = tokio::sync::mpsc::unbounded_channel();
-        let bridge = BatchBridge {
-            arena: TransportArena::new(2),
-            slab: DataSlab::new(64),
-            write_lock: Mutex::new(()),
-            batch_tx,
-            transport: Transport::new_in_process(batch_rx),
-            buffer_pool: Arc::new(BufferPool::new(4, 64, 2)),
-            resp_tx,
-            resp_rx: tokio::sync::Mutex::new(resp_rx),
-            fast_sink: OnceLock::new(),
-            has_override_sink: AtomicBool::new(false),
-            override_sink: RwLock::new(None),
-            fast_batch_sink: OnceLock::new(),
-            has_override_batch_sink: AtomicBool::new(false),
-            override_batch_sink: RwLock::new(None),
-            stream_sink: RwLock::new(None),
-            pubsub_sink: RwLock::new(None),
-            sse_detached: Mutex::new(VecDeque::new()),
-            discovery: Mutex::new(DiscoveryState::default()),
-            realtime_grant_sink: RwLock::new(None),
-            webtransport_sink: RwLock::new(None),
-            request_notifier: Notifier::new().ok(),
-            consumer_sleeping: CacheLine::new(AtomicBool::new(false)),
-            consumer_count: AtomicUsize::new(1),
-            compression_codec: CompressionCodec::None,
-        };
-
-        let writer = bridge.batch_writer();
-        writer
-            .push_request(&wr(0, 1, 10, b"/one", None, b"", &[b'a'; 40]))
-            .unwrap();
-        writer
-            .push_request(&wr(0, 1, 11, b"/two", None, b"", &[b'b'; 40]))
-            .unwrap();
-        writer
-            .push_request(&wr(0, 1, 12, b"/three", None, b"", b"ok"))
-            .unwrap();
-        writer
-            .push_request(&wr(0, 1, 13, b"/four", None, b"", b"ok"))
-            .unwrap();
-        writer
-            .push_request(&wr(0, 1, 14, b"/five", None, b"", b"ok"))
-            .unwrap();
-        writer.seal().unwrap();
-
-        let mut ids = Vec::new();
-        while let Some(snap) = bridge.poll_batch(Duration::from_millis(10)) {
-            for i in 0..snap.len() {
-                ids.push(snap.node(i).correlation_id);
-            }
-        }
-        assert_eq!(ids, vec![10, 11, 12, 13, 14]);
-    }
-
-    #[test]
     fn dekker_request_notifier_wakes_single_consumer_and_disables_multi_consumer() {
         let bridge = make_bridge();
         assert!(bridge.request_notify_fd() >= 0);
@@ -1875,99 +1541,6 @@ mod tests {
         bridge.set_consumer_count(4);
         assert_eq!(bridge.request_notify_fd(), -1);
         assert!(!bridge.prepare_request_sleep());
-    }
-
-    #[cfg(feature = "compression")]
-    mod compression_tests {
-        use super::*;
-
-        #[test]
-        fn lz4_compressed_batch_roundtrip() {
-            let bridge = make_bridge_with_codec(CompressionCodec::Lz4);
-            // Use repetitive data that compresses well
-            let body = "hello world ".repeat(100);
-            bridge
-                .push_request(&wr(0, 42, 1, b"/hello", None, b"", body.as_bytes()))
-                .unwrap();
-            bridge.seal_batch().unwrap();
-
-            let snapshot = bridge.poll_batch(Duration::from_millis(100)).unwrap();
-            assert_eq!(snapshot.len(), 1);
-            assert_eq!(snapshot.path(0), "/hello");
-            assert_eq!(snapshot.body(0), body.as_bytes());
-            assert!(
-                snapshot.flags() & crate::protocol::flags::COMPRESSED != 0,
-                "COMPRESSED flag should be set"
-            );
-        }
-
-        #[test]
-        fn zstd_compressed_batch_roundtrip() {
-            let bridge = make_bridge_with_codec(CompressionCodec::Zstd);
-            let body = "repeating data for compression ".repeat(50);
-            bridge
-                .push_request(&wr(
-                    1,
-                    43,
-                    2,
-                    b"/echo",
-                    Some(b"q=1"),
-                    b"hdr",
-                    body.as_bytes(),
-                ))
-                .unwrap();
-            bridge.seal_batch().unwrap();
-
-            let snapshot = bridge.poll_batch(Duration::from_millis(100)).unwrap();
-            assert_eq!(snapshot.len(), 1);
-            assert_eq!(snapshot.path(0), "/echo");
-            assert_eq!(snapshot.query(0), Some("q=1"));
-            assert_eq!(snapshot.headers_raw(0), b"hdr");
-            assert_eq!(snapshot.body(0), body.as_bytes());
-        }
-
-        #[test]
-        fn small_payload_skips_compression() {
-            // Tiny payloads don't compress well — bridge should skip compression
-            let bridge = make_bridge_with_codec(CompressionCodec::Lz4);
-            bridge
-                .push_request(&wr(0, 1, 1, b"/", None, b"", b"hi"))
-                .unwrap();
-            bridge.seal_batch().unwrap();
-
-            let snapshot = bridge.poll_batch(Duration::from_millis(100)).unwrap();
-            assert_eq!(snapshot.path(0), "/");
-            assert_eq!(snapshot.body(0), b"hi");
-            // Small payload: compression may or may not be applied (depends on size)
-            // Either way, data must round-trip correctly.
-        }
-
-        #[test]
-        fn uncompressed_bridge_has_no_compressed_flag() {
-            let bridge = make_bridge(); // No compression
-            bridge
-                .push_request(&wr(0, 1, 1, b"/test", None, b"", b"body"))
-                .unwrap();
-            bridge.seal_batch().unwrap();
-
-            let snapshot = bridge.poll_batch(Duration::from_millis(100)).unwrap();
-            assert_eq!(snapshot.flags() & crate::protocol::flags::COMPRESSED, 0);
-        }
-
-        #[test]
-        fn multiple_compressed_batch_cycles() {
-            let bridge = make_bridge_with_codec(CompressionCodec::Lz4);
-            for cycle in 0..5u64 {
-                let body = format!("cycle {} data ", cycle).repeat(50);
-                bridge
-                    .push_request(&wr(0, cycle, cycle, b"/cycle", None, b"", body.as_bytes()))
-                    .unwrap();
-                bridge.seal_batch().unwrap();
-                let snap = bridge.poll_batch(Duration::from_millis(100)).unwrap();
-                assert_eq!(snap.len(), 1);
-                assert_eq!(snap.body(0), body.as_bytes());
-            }
-        }
     }
 
     #[test]
@@ -2597,39 +2170,5 @@ mod tests {
         let queued = bridge.try_recv_responses().expect("fallback channel");
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].request_id, 10);
-    }
-
-    #[test]
-    fn bridge_recovers_after_poisoned_write_lock() {
-        let bridge = Arc::new(make_bridge());
-
-        let poison_writer = Arc::clone(&bridge);
-        let handle = thread::spawn(move || {
-            let _writer = poison_writer.batch_writer();
-            panic!("simulated panic while holding bridge write_lock");
-        });
-        assert!(handle.join().is_err());
-        assert!(bridge.write_lock.is_poisoned());
-
-        let req = WriteRequest {
-            method_tag: 0,
-            http_version_tag: 1,
-            handler_id: 7,
-            correlation_id: 42,
-            path: b"/recovered",
-            query: None,
-            headers_raw: b"",
-            body: b"ok",
-        };
-        bridge.push_request(&req).expect("push after poison");
-        bridge.seal_batch().expect("seal after poison");
-
-        let snapshot = bridge
-            .poll_batch(Duration::from_millis(50))
-            .expect("batch snapshot after poison recovery");
-        assert_eq!(snapshot.len(), 1);
-        assert_eq!(snapshot.node(0).correlation_id, 42);
-        assert_eq!(snapshot.path(0), "/recovered");
-        assert_eq!(snapshot.body(0), b"ok");
     }
 }

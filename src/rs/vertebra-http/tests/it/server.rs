@@ -27,7 +27,7 @@ use vertebra_http::{
 
 /// Ensure the global bridge is initialized (idempotent).
 fn ensure_bridge() {
-    let _ = BatchBridge::init(256, 1_048_576, 4, 1);
+    let _ = BatchBridge::init(1);
 }
 
 /// Drain any stale batches from the bridge.

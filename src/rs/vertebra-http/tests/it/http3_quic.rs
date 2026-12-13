@@ -1186,7 +1186,7 @@ async fn test_webtransport_connect_returns_501_when_disabled_or_unattached() {
 )]
 async fn test_server_webtransport_connect_guards_shm_and_bridges_embedded_sink() {
     let _guard = crate::lock_bridge();
-    let _ = BatchBridge::init(256, 1_048_576, 4, 1);
+    let _ = BatchBridge::init(1);
     if let Some(bridge) = BatchBridge::get() {
         bridge.clear_webtransport_sink();
     }

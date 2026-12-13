@@ -52,9 +52,6 @@ static SHM_RESPONSE_LOCK: ShmResponseLock = ShmResponseLock {
     }),
     cv: Condvar::new(),
 };
-const DEFAULT_INPROCESS_SLAB_CAPACITY: usize = 4096 * 64;
-const DEFAULT_INPROCESS_ARENA_CAPACITY: usize = 64;
-const DEFAULT_INPROCESS_CHANNEL_DEPTH: usize = 4;
 
 struct ShmResponseGuard<'a>(&'a ShmResponseLock);
 
@@ -148,18 +145,11 @@ pub fn init_transport(mode: &str) -> PyResult<()> {
                 ))
             }
         }
-        _ => {
-            match BatchBridge::init(
-                DEFAULT_INPROCESS_ARENA_CAPACITY,
-                DEFAULT_INPROCESS_SLAB_CAPACITY,
-                DEFAULT_INPROCESS_CHANNEL_DEPTH,
-                1,
-            ) {
-                Ok(()) => Ok(()),
-                Err("bridge already initialized") => Ok(()),
-                Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string())),
-            }
-        }
+        _ => match BatchBridge::init(1) {
+            Ok(()) => Ok(()),
+            Err("bridge already initialized") => Ok(()),
+            Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string())),
+        },
     }
 }
 

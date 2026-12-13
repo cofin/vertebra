@@ -548,7 +548,7 @@ pub(super) mod tests {
         let guard = TEST_BRIDGE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = BatchBridge::init(64, 65_536, 16, 1);
+        let _ = BatchBridge::init(1);
         let bridge = BatchBridge::get().expect("global BatchBridge initialized");
         drain_bridge_batches(bridge);
         TestBridgeGuard {

@@ -322,7 +322,7 @@ fn bridge_stream_sink_routes_registered_correlations() {
     use vertebra_core::bridge::{BatchBridge, StreamDelivery};
     use vertebra_http::dispatcher::BridgeCorrelation;
     let _guard = crate::lock_bridge();
-    let _ = BatchBridge::init(256, 1_048_576, 4, 1);
+    let _ = BatchBridge::init(1);
     let bridge = BatchBridge::get().unwrap();
     let correlation = Arc::new(BridgeCorrelation::default());
     correlation.ensure_sink_registered(bridge);
