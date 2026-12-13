@@ -527,16 +527,8 @@ async def test_async_cursor_cancelled_execute_clears_result_and_releases_cursor(
         assert cursor.description is None
         assert cursor.rowcount == -1
 
-        rows: list[tuple[Any, ...]] | None = None
-        for _ in range(1500):
-            try:
-                await cursor.execute("SELECT 2 AS b")
-            except InterfaceError:
-                await asyncio.sleep(0.01)
-                continue
-            rows = await cursor.fetchall()
-            break
-        assert rows == [(2,)]
+        await asyncio.wait_for(cursor.execute("SELECT 2 AS b"), 5)
+        assert await cursor.fetchall() == [(2,)]
     finally:
         await client.close()
 
@@ -1195,3 +1187,35 @@ async def test_lazy_begin_raw_sql_transaction_control_syncs_in_transaction() -> 
         assert await driver.execute_tuples("SELECT id, val FROM items ORDER BY id") == [(1, 100)]
     finally:
         await driver.close()
+
+
+def test_sync_cursor_description_follows_schema_changes() -> None:
+    """Refresh cursor metadata even when a rename leaves the column count unchanged."""
+    client = _seeded_cursor_client()
+    try:
+        cursor = client.cursor()
+        cursor.execute("SELECT * FROM items")
+        assert [item[0] for item in cursor.description or ()] == ["id", "label"]
+        client.execute("ALTER TABLE items RENAME COLUMN label TO title")
+        cursor.execute("SELECT * FROM items")
+        assert [item[0] for item in cursor.description or ()] == ["id", "title"]
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("row_count", [0, 1, 257])
+def test_sync_client_row_lists_have_exact_length(row_count: int) -> None:
+    """Both row formats preserve the exact result length and column order."""
+    client = _seeded_cursor_client()
+    try:
+        expected = [(i, str(i)) for i in range(row_count)]
+        client.execute_many("INSERT INTO items VALUES (?, ?)", expected)
+        sql = "SELECT id, label FROM items ORDER BY id"
+        rows, names = client.fetch_rows(sql)
+        assert names == ("id", "label")
+        assert rows == expected
+        dicts = client.fetch_dicts(sql)
+        assert len(dicts) == row_count
+        assert all(list(row) == ["id", "label"] for row in dicts)
+    finally:
+        client.close()

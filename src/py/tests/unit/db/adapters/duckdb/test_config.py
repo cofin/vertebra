@@ -526,3 +526,37 @@ def test_cache_options_are_independent(setting: str, sql: str) -> None:
     options: dict[str, Any] = {setting: True}
     assert duckdb_bootstrap_statements(**options)[2:] == [sql]
     assert DuckDBConfig(**options).bootstrap_statements()[2:] == [sql]
+
+
+@pytest.mark.parametrize("client_cls", [SyncDuckDBClient, AsyncDuckDBClient])
+def test_native_duckdb_client_statement_cache_size_default(
+    client_cls: type[SyncDuckDBClient] | type[AsyncDuckDBClient],
+) -> None:
+    """Each pooled connection caches up to 256 prepared statements by default."""
+    client = client_cls(":memory:")
+    assert client.statement_cache_size == 256
+
+
+@pytest.mark.parametrize("size", [0, 1, 64])
+def test_native_duckdb_client_statement_cache_size_explicit(size: int) -> None:
+    """A zero-sized cache still supports repeated parameterized statements."""
+    with SyncDuckDBClient(":memory:", statement_cache_size=size) as client:
+        assert client.statement_cache_size == size
+        for _ in range(3):
+            assert client.fetch_value("SELECT ?::INTEGER", (7,)) == 7
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(64, 64), (0, 0), (-5, 0)])
+def test_duckdb_driver_forwards_statement_cache_size(configured: int, expected: int) -> None:
+    """The driver clamps negative configuration values before calling the native constructor."""
+    driver = SyncDuckDBDriver(DuckDBConfig(statement_cache_size=configured))
+    try:
+        assert driver._native_client_kwargs(())["statement_cache_size"] == expected
+    finally:
+        driver.close()
+
+
+def test_native_duckdb_client_rejects_negative_statement_cache_size() -> None:
+    """Direct native callers must pass an unsigned capacity."""
+    with pytest.raises(OverflowError):
+        SyncDuckDBClient(":memory:", statement_cache_size=-1)

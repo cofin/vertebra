@@ -127,6 +127,7 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
             "config": self.config.config or None,
             "extensions": list(self.config.extensions) or None,
             "init_statements": init_stmts or None,
+            "statement_cache_size": max(0, int(self.config.statement_cache_size)),
         }
 
     def _require_client(self) -> Any:

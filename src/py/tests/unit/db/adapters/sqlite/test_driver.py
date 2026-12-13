@@ -869,3 +869,36 @@ async def test_sqlite_plain_tuple_fetching_for_sqlalchemy_21() -> None:
     assert rows == [(1, "alpha")]
     assert type(rows[0]) is tuple
     await driver.close()
+
+
+@pytest.mark.anyio
+async def test_async_sqlite_cancelled_query_interrupts_and_recovers() -> None:
+    """A cancelled query releases the only connection for the next statement."""
+    driver = AsyncSQLiteDriver()
+    try:
+        task = asyncio.create_task(
+            driver.execute_tuples(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c"
+            )
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.wait_for(driver.execute_tuples("SELECT 1"), 5) == [(1,)]
+    finally:
+        await driver.close()
+
+
+@pytest.mark.anyio
+async def test_async_sqlite_unawaited_call_does_not_block_later_queries() -> None:
+    """Dropping a native awaitable interrupts its worker even without an asyncio task."""
+    client = AsyncSQLiteClient(":memory:")
+    try:
+        pending = client.fetch_value(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c"
+        )
+        del pending
+        assert await asyncio.wait_for(client.fetch_value("SELECT 1"), 5) == 1
+    finally:
+        await client.close()

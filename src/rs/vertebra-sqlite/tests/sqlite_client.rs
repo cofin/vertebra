@@ -52,7 +52,7 @@ fn test_in_memory_pool_crud_and_pinning() {
             BoundParams::Empty,
         )
         .expect("fetch users");
-    assert_eq!(res.columns, vec!["id", "name", "score"]);
+    assert_eq!(&*res.columns, ["id", "name", "score"]);
     assert_eq!(res.rows.len(), 1);
     assert_eq!(res.rows[0][0], SqliteValue::Integer(1));
     assert_eq!(res.rows[0][1], SqliteValue::Text("Alice".to_string()));
@@ -344,7 +344,7 @@ fn test_sqlite_jsonb_functions() {
         )
         .expect("jsonb query");
 
-    assert_eq!(res.columns, vec!["n"]);
+    assert_eq!(&*res.columns, ["n"]);
     assert_eq!(res.rows[0][0], SqliteValue::Integer(42));
 }
 
@@ -579,7 +579,7 @@ fn test_run_reports_query_outcome() {
     let query = pool
         .run("SELECT 1 AS a", BoundParams::Empty)
         .expect("select literal");
-    assert_eq!(query.columns, Some(vec!["a".to_string()]));
+    assert_eq!(query.columns.as_deref(), Some(["a".to_string()].as_slice()));
     assert_eq!(query.rows, vec![vec![SqliteValue::Integer(1)]]);
     assert_eq!(query.rowcount, -1);
     assert_eq!(query.lastrowid, None);
@@ -588,8 +588,8 @@ fn test_run_reports_query_outcome() {
         .run("SELECT id, name FROM items WHERE 1 = 0", BoundParams::Empty)
         .expect("select with false predicate");
     assert_eq!(
-        empty.columns,
-        Some(vec!["id".to_string(), "name".to_string()])
+        empty.columns.as_deref(),
+        Some(["id".to_string(), "name".to_string()].as_slice())
     );
     assert!(empty.rows.is_empty());
     assert_eq!(empty.rowcount, -1);
@@ -633,7 +633,10 @@ fn test_run_reports_dml_and_ddl_outcome() {
             BoundParams::Positional(vec![SqliteValue::Text("c".to_string())]),
         )
         .expect("insert returning");
-    assert_eq!(returning.columns, Some(vec!["id".to_string()]));
+    assert_eq!(
+        returning.columns.as_deref(),
+        Some(["id".to_string()].as_slice())
+    );
     assert_eq!(returning.rows, vec![vec![SqliteValue::Integer(3)]]);
     assert_eq!(returning.rowcount, 1);
     assert_eq!(returning.lastrowid, Some(3));
@@ -1095,4 +1098,126 @@ fn test_sqlite_value_conversion_order() {
             "unexpected overflow error: {err:?}"
         );
     });
+}
+
+fn item_columns(pool: &SqlitePool) -> Arc<[String]> {
+    pool.fetch_all("SELECT * FROM items".to_string(), BoundParams::Empty)
+        .unwrap()
+        .columns
+}
+
+#[test]
+fn test_column_cache_reuses_names_for_repeated_sql() {
+    let pool = open_outcome_pool();
+    let names = item_columns(&pool);
+    assert!(Arc::ptr_eq(&names, &item_columns(&pool)));
+    let result = pool.run("SELECT * FROM items", BoundParams::Empty).unwrap();
+    assert!(Arc::ptr_eq(&names, result.columns.as_ref().unwrap()));
+}
+
+#[test]
+fn test_column_cache_refreshes_after_schema_change() {
+    let pool = open_outcome_pool();
+    assert_eq!(&*item_columns(&pool), ["id", "name"]);
+    pool.execute(
+        "ALTER TABLE items RENAME COLUMN name TO label".into(),
+        BoundParams::Empty,
+    )
+    .unwrap();
+    assert_eq!(&*item_columns(&pool), ["id", "label"]);
+    pool.execute("DROP TABLE items".into(), BoundParams::Empty)
+        .unwrap();
+    pool.execute(
+        "CREATE TABLE items(value INTEGER)".into(),
+        BoundParams::Empty,
+    )
+    .unwrap();
+    assert_eq!(&*item_columns(&pool), ["value"]);
+}
+
+#[test]
+fn test_column_cache_epoch_reaches_wal_readers() {
+    let file = NamedTempFile::new().unwrap();
+    let pool = SqlitePool::open(SqliteClientConfig {
+        path: file.path().to_str().unwrap().to_owned(),
+        wal_mode: true,
+        synchronous: SqliteSynchronous::Normal,
+        max_readers: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    pool.execute(
+        "CREATE TABLE items(id INTEGER, name TEXT)".into(),
+        BoundParams::Empty,
+    )
+    .unwrap();
+    for _ in 0..4 {
+        assert_eq!(&*item_columns(&pool), ["id", "name"]);
+    }
+    pool.execute(
+        "ALTER TABLE items RENAME COLUMN name TO label".into(),
+        BoundParams::Empty,
+    )
+    .unwrap();
+    for _ in 0..4 {
+        assert_eq!(&*item_columns(&pool), ["id", "label"]);
+    }
+    let external = rusqlite::Connection::open(file.path()).unwrap();
+    external
+        .execute_batch("ALTER TABLE items RENAME COLUMN label TO title")
+        .unwrap();
+    for _ in 0..4 {
+        assert_eq!(&*item_columns(&pool), ["id", "title"]);
+    }
+}
+
+#[test]
+fn test_column_cache_refreshes_after_rollback() {
+    let pool = open_outcome_pool();
+    let original = item_columns(&pool);
+    pool.begin("IMMEDIATE".to_owned()).unwrap();
+    pool.run(
+        "ALTER TABLE items RENAME COLUMN name TO title",
+        BoundParams::Empty,
+    )
+    .unwrap();
+    assert_eq!(&*item_columns(&pool), ["id", "title"]);
+    pool.rollback().unwrap();
+    assert_eq!(item_columns(&pool), original);
+}
+
+#[test]
+fn test_column_cache_refreshes_after_script_and_pipeline() {
+    let pool = open_outcome_pool();
+    assert_eq!(&*item_columns(&pool), ["id", "name"]);
+    pool.execute_script("ALTER TABLE items RENAME COLUMN name TO label".into())
+        .unwrap();
+    assert_eq!(&*item_columns(&pool), ["id", "label"]);
+    let results = pool
+        .execute_pipeline(
+            vec![
+                (
+                    false,
+                    "ALTER TABLE items RENAME COLUMN label TO title".into(),
+                    BoundParams::Empty,
+                ),
+                (true, "SELECT * FROM items".into(), BoundParams::Empty),
+            ],
+            false,
+        )
+        .unwrap();
+    let PipelineResultItem::Query(query) = &results[1] else {
+        panic!("SELECT should produce a result set")
+    };
+    assert_eq!(&*query.columns, ["id", "title"]);
+    assert_eq!(item_columns(&pool), query.columns);
+    let old = item_columns(&pool);
+    assert!(
+        pool.execute_script(
+            "ALTER TABLE items RENAME COLUMN title TO name; SELECT bad FROM items".into()
+        )
+        .is_err()
+    );
+    assert_eq!(&*item_columns(&pool), ["id", "name"]);
+    assert!(!Arc::ptr_eq(&old, &item_columns(&pool)));
 }

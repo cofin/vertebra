@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -332,7 +333,7 @@ impl BoundParams {
 #[derive(Clone, Debug, Default)]
 pub struct QueryResult {
     /// Ordered column names.
-    pub columns: Vec<String>,
+    pub columns: Arc<[String]>,
     /// Rows aligned with `columns`.
     pub rows: Vec<Vec<SqliteValue>>,
 }
@@ -341,7 +342,7 @@ pub struct QueryResult {
 #[derive(Clone, Debug, Default)]
 pub struct StatementOutcome {
     /// Ordered column names, or `None` when the statement produces no result set.
-    pub columns: Option<Vec<String>>,
+    pub columns: Option<Arc<[String]>>,
     /// Rows aligned with `columns`; empty when the statement produces no result set.
     pub rows: Vec<Vec<SqliteValue>>,
     /// Changed-row count, `0` when nothing changed, or `-1` for a read-only statement.
@@ -426,15 +427,15 @@ impl SqliteRowsWireEncoder {
     }
 
     pub fn to_raw_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let rows = PyList::empty(py);
+        let mut rows = Vec::with_capacity(self.outcome.rows.len());
         let mut items = Vec::with_capacity(self.json_columns.len());
         for row in &self.outcome.rows {
             for (col, value) in row.iter().enumerate() {
                 items.push(self.to_py_cell(py, col, value)?);
             }
-            rows.append(PyTuple::new(py, items.drain(..))?)?;
+            rows.push(PyTuple::new(py, items.drain(..))?);
         }
-        Ok(rows)
+        PyList::new(py, rows)
     }
 
     pub fn into_raw_json_value(mut self) -> Result<Option<Vec<u8>>, String> {
@@ -486,36 +487,37 @@ impl RowWireEncoder for SqliteRowsWireEncoder {
 impl QueryResult {
     /// Convert this `QueryResult` into a Python `(columns, rows)` tuple.
     pub fn into_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let col_list = pyo3::types::PyList::empty(py);
-        for col in self.columns {
-            col_list.append(col)?;
-        }
-
-        let row_list = pyo3::types::PyList::empty(py);
+        let names = PyList::new(
+            py,
+            self.columns.iter().map(|name| PyString::intern(py, name)),
+        )?;
+        let mut rows = Vec::with_capacity(self.rows.len());
         for row in self.rows {
-            let mut py_items = Vec::with_capacity(row.len());
-            for val in row {
-                py_items.push(val.into_py(py));
-            }
-            let tuple = pyo3::types::PyTuple::new(py, py_items)?;
-            row_list.append(tuple)?;
+            rows.push(PyTuple::new(
+                py,
+                row.into_iter().map(|value| value.into_py(py)),
+            )?);
         }
-
-        let result_tuple = pyo3::types::PyTuple::new(py, [col_list.as_any(), row_list.as_any()])?;
-        Ok(result_tuple.unbind().into_any())
+        let rows = PyList::new(py, rows)?;
+        Ok(PyTuple::new(py, [names, rows])?.unbind().into_any())
     }
 
     /// Convert this `QueryResult` into a Python list of dicts.
     pub fn to_py_dicts(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let list = pyo3::types::PyList::empty(py);
+        let keys: Vec<_> = self
+            .columns
+            .iter()
+            .map(|name| PyString::intern(py, name))
+            .collect();
+        let mut rows = Vec::with_capacity(self.rows.len());
         for row in self.rows {
-            let dict = pyo3::types::PyDict::new(py);
-            for (col, val) in self.columns.iter().zip(row) {
-                dict.set_item(col, val.into_py(py))?;
+            let dict = PyDict::new(py);
+            for (key, value) in keys.iter().zip(row) {
+                dict.set_item(key, value.into_py(py))?;
             }
-            list.append(dict)?;
+            rows.push(dict);
         }
-        Ok(list.unbind().into_any())
+        Ok(PyList::new(py, rows)?.unbind().into_any())
     }
 }
 

@@ -25,7 +25,6 @@ pyo3 = { workspace = true }
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled", "modern_sqlite", "hooks", "serialize", "blob", "column_decltype", "backup", "cache"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "pyo3"] }
 

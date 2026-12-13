@@ -9,7 +9,7 @@ use pyo3::types::{PyDict, PyList, PySequence, PyString, PyTuple};
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
 use vertebra_db::py_async::{
-    TaskAwaitable, construct_py_arrow_cursor, raw_status, spawn_rust_db_task_with_attr_and_cancel,
+    TaskAwaitable, construct_py_arrow_cursor, raw_status, spawn_blocking_completion_with_cancel,
     vec_to_raw_response,
 };
 use vertebra_db::py_broker::next_shm_name;
@@ -20,7 +20,7 @@ use crate::arrow_bridge::{ArrowResultPayload, decode_arrow_ipc_or_vtbarrow};
 use crate::config::{SqliteClientConfig, SqliteSynchronous};
 use crate::cursor::{AsyncSQLiteCursor, SyncSQLiteCursor, rows_to_py_list};
 use crate::errors::SqliteClientError;
-use crate::value::{BoundParams, SqliteRowsWireEncoder, StatementOutcome};
+use crate::value::{BoundParams, PipelineResultItem, SqliteRowsWireEncoder, StatementOutcome};
 use crate::worker::SqlitePool;
 
 pub(crate) const SQLITE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_sqlite_completion_drainer";
@@ -153,6 +153,14 @@ fn arrow_payload_to_py_cursor(py: Python<'_>, payload: ArrowResultPayload) -> Py
             construct_py_arrow_cursor(py, &name, len, row_count, region)
         }
     }
+}
+
+fn pipeline_to_py(py: Python<'_>, results: Vec<PipelineResultItem>) -> PyResult<Py<PyList>> {
+    let mut items = Vec::with_capacity(results.len());
+    for result in results {
+        items.push(result.into_py(py)?);
+    }
+    Ok(PyList::new(py, items)?.unbind())
 }
 
 fn names_to_py_tuple<'py>(py: Python<'py>, columns: &[String]) -> PyResult<Bound<'py, PyTuple>> {
@@ -463,11 +471,7 @@ impl SyncSQLiteClient {
             .detach(move || pool.execute_pipeline(ops, use_savepoint))
             .map_err(|e| e.into_py_err(py))?;
 
-        let py_list = PyList::empty(py);
-        for item in results {
-            py_list.append(item.into_py(py)?)?;
-        }
-        Ok(py_list.unbind())
+        pipeline_to_py(py, results)
     }
 
     #[pyo3(signature = (sql, params = None, *, batch_size = 8192))]
@@ -738,15 +742,9 @@ impl AsyncSQLiteClient {
         let cancel_pool = Arc::clone(&pool);
         let last_rowid = Arc::clone(&self.last_statement_rowid);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    query_projected(&pool, op_id, &sql_owned, bound, track_json, project)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move || query_projected(&pool, op_id, &sql_owned, bound, track_json, project),
             move |py, (rowid, value)| {
                 last_rowid.store(rowid, Ordering::Release);
                 map_ok(py, value)
@@ -852,15 +850,9 @@ impl AsyncSQLiteClient {
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.execute_with_op_id(op_id, sql_owned, bound)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move || pool.execute_with_op_id(op_id, sql_owned, bound),
             |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
             |py, err| err.into_py_err(py),
             move || {
@@ -882,15 +874,9 @@ impl AsyncSQLiteClient {
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.execute_many_with_op_id(op_id, sql_owned, seq)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move || pool.execute_many_with_op_id(op_id, sql_owned, seq),
             |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
             |py, err| err.into_py_err(py),
             move || {
@@ -910,15 +896,9 @@ impl AsyncSQLiteClient {
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.execute_script_with_op_id(op_id, script_owned)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move || pool.execute_script_with_op_id(op_id, script_owned),
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
             move || {
@@ -940,22 +920,10 @@ impl AsyncSQLiteClient {
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.execute_pipeline_with_op_id(op_id, ops, use_savepoint)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
-            |py, results| {
-                let py_list = PyList::empty(py);
-                for item in results {
-                    py_list.append(item.into_py(py)?)?;
-                }
-                Ok(py_list.unbind().into_any())
-            },
+            move || pool.execute_pipeline_with_op_id(op_id, ops, use_savepoint),
+            |py, results| pipeline_to_py(py, results).map(Py::into_any),
             |py, err| err.into_py_err(py),
             move || {
                 cancel_pool.cancel_operation(op_id);
@@ -978,15 +946,9 @@ impl AsyncSQLiteClient {
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.select_to_arrow_with_op_id(op_id, sql_owned, bound, batch_size)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move || pool.select_to_arrow_with_op_id(op_id, sql_owned, bound, batch_size),
             arrow_payload_to_py_cursor,
             |py, err| err.into_py_err(py),
             move || {
@@ -1010,15 +972,9 @@ impl AsyncSQLiteClient {
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.load_from_arrow_input_with_op_id(op_id, tbl_owned, input, columns)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move || pool.load_from_arrow_input_with_op_id(op_id, tbl_owned, input, columns),
             |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
             |py, err| err.into_py_err(py),
             move || {
@@ -1041,15 +997,9 @@ impl AsyncSQLiteClient {
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.backup_to_with_op_id(op_id, target_owned, pages_per_step, sleep_ms)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move || pool.backup_to_with_op_id(op_id, target_owned, pages_per_step, sleep_ms),
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
             move || {
@@ -1072,15 +1022,9 @@ impl AsyncSQLiteClient {
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.restore_from_with_op_id(op_id, source_owned, pages_per_step, sleep_ms)
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move || pool.restore_from_with_op_id(op_id, source_owned, pages_per_step, sleep_ms),
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
             move || {
@@ -1097,13 +1041,9 @@ impl AsyncSQLiteClient {
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || pool.begin_with_op_id(op_id, mode_owned))
-                    .await
-                    .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move || pool.begin_with_op_id(op_id, mode_owned),
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
             move || {
@@ -1118,13 +1058,9 @@ impl AsyncSQLiteClient {
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || pool.commit_with_op_id(op_id))
-                    .await
-                    .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move || pool.commit_with_op_id(op_id),
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
             move || {
@@ -1139,13 +1075,9 @@ impl AsyncSQLiteClient {
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || pool.rollback_with_op_id(op_id))
-                    .await
-                    .map_err(|e| SqliteClientError::operational(e.to_string()))?
-            },
+            move || pool.rollback_with_op_id(op_id),
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
             move || {
@@ -1160,15 +1092,11 @@ impl AsyncSQLiteClient {
         let op_id = pool.next_op_id();
         let cancel_pool = Arc::clone(&pool);
 
-        spawn_rust_db_task_with_attr_and_cancel(
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    pool.close();
-                    Ok::<(), SqliteClientError>(())
-                })
-                .await
-                .map_err(|e| SqliteClientError::operational(e.to_string()))?
+            move || {
+                pool.close();
+                Ok::<(), SqliteClientError>(())
             },
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),

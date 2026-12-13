@@ -1090,3 +1090,19 @@ def test_arrow_cursor_unified_close_and_release_clears_references() -> None:
     assert cursor._rows == []
     assert cursor._native_ipc_cursor is None
     assert cursor._shm_cursor is None
+
+
+@pytest.mark.anyio
+async def test_duckdb_async_cursor_cancelled_execute_clears_result() -> None:
+    """Cancelling a cursor statement clears the last result and permits immediate reuse."""
+    async with AsyncDuckDBClient(":memory:", max_connections=1) as client:
+        cursor = client.cursor()
+        await cursor.execute("SELECT 1 AS previous")
+        task = asyncio.ensure_future(cursor.execute("SELECT max(random() * i) FROM range(100000000000) t(i)"))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cursor.description is None
+        await asyncio.wait_for(cursor.execute("SELECT 7 AS n"), 10)
+        assert await cursor.fetchall() == [(7,)]

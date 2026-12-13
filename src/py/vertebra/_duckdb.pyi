@@ -42,6 +42,7 @@ class SyncDuckDBClient:
         config: Mapping[str, str] | None = None,
         extensions: Sequence[str] | None = None,
         init_statements: Sequence[str] | None = None,
+        statement_cache_size: int = 256,
     ) -> SyncDuckDBClient:
         """Initialize a synchronous DuckDB worker pool handle."""
     @property
@@ -53,6 +54,9 @@ class SyncDuckDBClient:
     @property
     def max_connections(self) -> int:
         """Return the configured number of pooled DuckDB worker connections."""
+    @property
+    def statement_cache_size(self) -> int:
+        """Return the prepared-statement cache capacity of each pooled connection."""
     @property
     def is_in_memory(self) -> bool:
         """Return whether the client targets an in-memory DuckDB catalog."""
@@ -248,6 +252,7 @@ class AsyncDuckDBClient:
         config: Mapping[str, str] | None = None,
         extensions: Sequence[str] | None = None,
         init_statements: Sequence[str] | None = None,
+        statement_cache_size: int = 256,
     ) -> AsyncDuckDBClient:
         """Initialize an asynchronous DuckDB worker pool handle."""
     @property
@@ -259,6 +264,9 @@ class AsyncDuckDBClient:
     @property
     def max_connections(self) -> int:
         """Return the configured number of pooled DuckDB worker connections."""
+    @property
+    def statement_cache_size(self) -> int:
+        """Return the prepared-statement cache capacity of each pooled connection."""
     @property
     def is_in_memory(self) -> bool:
         """Return whether the client targets an in-memory DuckDB catalog."""

@@ -6,7 +6,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use vertebra_db::py_async::{
-    TaskAwaitable, raw_status, spawn_rust_db_task_with_attr, vec_to_raw_response,
+    TaskAwaitable, raw_status, spawn_blocking_completion, spawn_blocking_completion_with_cancel,
+    spawn_rust_db_task_with_attr, vec_to_raw_response,
 };
 use vertebra_db::wire_encode::WireOutputFormat;
 
@@ -16,7 +17,7 @@ use crate::cursor::{
     outcome_to_rows, outcome_to_structs, outcome_to_value,
 };
 use crate::errors::DuckDBClientError;
-use crate::inner::{CancelOnDropGuard, DuckDBInner, StatementOutcome};
+use crate::inner::{DuckDBInner, StatementOutcome};
 use crate::values::{
     arrow_result_payload_to_py_cursor, extract_bound_params, extract_bulk_load_source,
     extract_parameter_sets, shm_payloads_to_py_list,
@@ -81,6 +82,7 @@ macro_rules! impl_duckdb_client_pymethods {
                 config = None,
                 extensions = None,
                 init_statements = None,
+                statement_cache_size = 256,
             ))]
             pub fn new(
                 py: Python<'_>,
@@ -96,11 +98,12 @@ macro_rules! impl_duckdb_client_pymethods {
                 config: Option<HashMap<String, String>>,
                 extensions: Option<Vec<String>>,
                 init_statements: Option<Vec<String>>,
+                statement_cache_size: usize,
             ) -> PyResult<Self> {
                 let db_str = database.to_string();
                 let inner = py
                     .detach(move || {
-                        DuckDBInner::open(
+                        DuckDBInner::open_with_statement_cache_size(
                             &db_str,
                             read_only,
                             max_connections,
@@ -113,6 +116,7 @@ macro_rules! impl_duckdb_client_pymethods {
                             config,
                             extensions,
                             init_statements,
+                            statement_cache_size,
                         )
                     })
                     .map_err(|e| e.into_py_err(py))?;
@@ -137,6 +141,11 @@ macro_rules! impl_duckdb_client_pymethods {
             #[getter]
             pub fn max_connections(&self) -> usize {
                 self.inner.max_connections
+            }
+
+            #[getter]
+            pub fn statement_cache_size(&self) -> usize {
+                self.inner.statement_cache_size
             }
 
             #[getter]
@@ -180,9 +189,9 @@ macro_rules! impl_duckdb_client_pymethods {
             }
 
             #[pyo3(signature = (sql, params=None, *, status=200))]
-            pub fn fetch_json_bytes(
+            pub fn fetch_json_bytes<'py>(
                 &self,
-                py: Python<'_>,
+                py: Python<'py>,
                 sql: &str,
                 params: Option<&Bound<'_, PyAny>>,
                 status: i64,
@@ -191,9 +200,9 @@ macro_rules! impl_duckdb_client_pymethods {
             }
 
             #[pyo3(signature = (sql, params=None, *, status=200))]
-            pub fn fetch_msgpack_bytes(
+            pub fn fetch_msgpack_bytes<'py>(
                 &self,
-                py: Python<'_>,
+                py: Python<'py>,
                 sql: &str,
                 params: Option<&Bound<'_, PyAny>>,
                 status: i64,
@@ -202,9 +211,9 @@ macro_rules! impl_duckdb_client_pymethods {
             }
 
             #[pyo3(signature = (sql, params=None, *, status=200))]
-            pub fn fetch_raw_json_value(
+            pub fn fetch_raw_json_value<'py>(
                 &self,
-                py: Python<'_>,
+                py: Python<'py>,
                 sql: &str,
                 params: Option<&Bound<'_, PyAny>>,
                 status: i64,
@@ -499,14 +508,14 @@ pub struct AsyncDuckDBClient {
 }
 
 impl AsyncDuckDBClient {
-    fn fetch_wire(
+    fn fetch_wire<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
         query: WireQuery,
         status: u16,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let bound = extract_bound_params(params).map_err(|e| e.into_py_err(py))?;
         let sql = sql.to_owned();
         self.spawn_cancellable(
@@ -520,12 +529,12 @@ impl AsyncDuckDBClient {
         )
     }
 
-    fn spawn_cancellable<T, W, M>(
+    fn spawn_cancellable<'py, T, W, M>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         work: W,
         map_ok: M,
-    ) -> PyResult<TaskAwaitable>
+    ) -> PyResult<Bound<'py, TaskAwaitable>>
     where
         T: Send + 'static,
         W: FnOnce(Arc<DuckDBInner>, Arc<AtomicBool>) -> Result<T, DuckDBClientError>
@@ -535,18 +544,14 @@ impl AsyncDuckDBClient {
     {
         let inner = Arc::clone(&self.inner);
         let cancel_flag = inner.register_cancel_flag();
-        let mut drop_guard = CancelOnDropGuard::new(Arc::clone(&inner), Arc::clone(&cancel_flag));
-        spawn_rust_db_task_with_attr(
+        let cancel_inner = Arc::clone(&inner);
+        let cancel = Arc::clone(&cancel_flag);
+        spawn_blocking_completion_with_cancel(
             py,
-            async move {
-                let res = tokio::task::spawn_blocking(move || work(inner, cancel_flag))
-                    .await
-                    .map_err(|e| DuckDBClientError::Operational(e.to_string()))?;
-                drop_guard.mark_completed();
-                res
-            },
+            move || work(inner, cancel_flag),
             map_ok,
             |py, err| err.into_py_err(py),
+            move || cancel_inner.interrupt_matching(&cancel),
             DUCKDB_COMPLETION_DRAINER_ATTR,
         )
     }
@@ -563,26 +568,22 @@ impl AsyncDuckDBClient {
         M: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
     {
         let inner = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
+        spawn_blocking_completion(
             py,
-            async move {
-                tokio::task::spawn_blocking(move || work(inner))
-                    .await
-                    .map_err(|e| DuckDBClientError::Operational(e.to_string()))?
-            },
+            move || work(inner),
             map_ok,
             |py, err| err.into_py_err(py),
             DUCKDB_COMPLETION_DRAINER_ATTR,
         )
     }
 
-    fn spawn_single_call<M>(
+    fn spawn_single_call<'py, M>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
         map_ok: M,
-    ) -> PyResult<TaskAwaitable>
+    ) -> PyResult<Bound<'py, TaskAwaitable>>
     where
         M: FnOnce(Python<'_>, StatementOutcome) -> PyResult<Py<PyAny>> + Send + 'static,
     {
@@ -596,14 +597,16 @@ impl AsyncDuckDBClient {
     }
 }
 
-impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitable, {
+type AsyncWire<'py> = Bound<'py, TaskAwaitable>;
+
+impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, AsyncWire<'py>, {
     #[pyo3(signature = (sql, parameters=None))]
-    pub fn execute(
+    pub fn execute<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         sql: &str,
         parameters: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let bound = extract_bound_params(parameters).map_err(|e| e.into_py_err(py))?;
         let sql_owned = sql.to_string();
         self.spawn_cancellable(
@@ -613,12 +616,12 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitabl
         )
     }
 
-    pub fn execute_many(
+    pub fn execute_many<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         sql: &str,
         parameter_sets: &Bound<'_, PyAny>,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let bound_sets = extract_parameter_sets(parameter_sets).map_err(|e| e.into_py_err(py))?;
         let sql_owned = sql.to_string();
         self.spawn_cancellable(
@@ -629,14 +632,14 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitabl
     }
 
     #[pyo3(signature = (sql, parameters=None, *, batch_size=65536, threshold_rows=0))]
-    pub fn select_to_arrow(
+    pub fn select_to_arrow<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         sql: &str,
         parameters: Option<&Bound<'_, PyAny>>,
         batch_size: usize,
         threshold_rows: usize,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let bound = extract_bound_params(parameters).map_err(|e| e.into_py_err(py))?;
         let sql_owned = sql.to_string();
         self.spawn_cancellable(
@@ -655,13 +658,13 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitabl
     }
 
     #[pyo3(signature = (sql, parameters=None, *, batch_size=65536))]
-    pub fn stream_arrow_batches(
+    pub fn stream_arrow_batches<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         sql: &str,
         parameters: Option<&Bound<'_, PyAny>>,
         batch_size: usize,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let bound = extract_bound_params(parameters).map_err(|e| e.into_py_err(py))?;
         let sql_owned = sql.to_string();
         self.spawn_cancellable(
@@ -674,14 +677,14 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitabl
     }
 
     #[pyo3(signature = (table, source, *, columns=None, create_if_missing=true))]
-    pub fn load_from_arrow(
+    pub fn load_from_arrow<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         table: &str,
         source: &Bound<'_, PyAny>,
         columns: Option<Vec<String>>,
         create_if_missing: bool,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let load_source = extract_bulk_load_source(py, source, columns.as_deref())
             .map_err(|e| e.into_py_err(py))?;
         let table_owned = table.to_string();
@@ -700,7 +703,7 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitabl
         )
     }
 
-    pub fn begin(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+    pub fn begin<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
         self.spawn_cancellable(
             py,
             |inner, cancel_flag| inner.begin_tx(&cancel_flag),
@@ -708,7 +711,7 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitabl
         )
     }
 
-    pub fn commit(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+    pub fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
         self.spawn_cancellable(
             py,
             |inner, cancel_flag| inner.commit_tx(&cancel_flag),
@@ -716,7 +719,7 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitabl
         )
     }
 
-    pub fn rollback(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+    pub fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
         self.spawn_cancellable(
             py,
             |inner, cancel_flag| inner.rollback_tx(&cancel_flag),
@@ -733,7 +736,11 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitabl
         )
     }
 
-    pub fn rollback_to_savepoint(&self, py: Python<'_>, name: &str) -> PyResult<TaskAwaitable> {
+    pub fn rollback_to_savepoint<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let name_owned = name.to_string();
         self.spawn_cancellable(
             py,
@@ -752,16 +759,13 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitabl
     }
 
     pub fn close(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let inner = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
+        self.spawn_blocking_op(
             py,
-            async move {
-                let _ = tokio::task::spawn_blocking(move || inner.close_all()).await;
-                Ok::<(), DuckDBClientError>(())
+            |inner| {
+                inner.close_all();
+                Ok(())
             },
             |py, ()| Ok(py.None()),
-            |py, err| err.into_py_err(py),
-            DUCKDB_COMPLETION_DRAINER_ATTR,
         )
     }
 
@@ -772,13 +776,13 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitabl
     }
 
     #[pyo3(signature = (sql, params=None, *, json_decode_mode="decode"))]
-    pub fn fetch_rows(
+    pub fn fetch_rows<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
         json_decode_mode: &str,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let mode = JsonDecodeMode::parse(json_decode_mode)?;
         self.spawn_single_call(py, sql, params, move |py, outcome| {
             let (rows, names) = outcome_to_rows(py, outcome, mode)?;
@@ -787,14 +791,14 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitabl
     }
 
     #[pyo3(signature = (sql, params, schema_type, *, json_decode_mode="decode"))]
-    pub fn fetch_structs(
+    pub fn fetch_structs<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
         schema_type: Py<PyAny>,
         json_decode_mode: &str,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let mode = JsonDecodeMode::parse(json_decode_mode)?;
         self.spawn_single_call(py, sql, params, move |py, outcome| {
             Ok(outcome_to_structs(py, outcome, schema_type.bind(py), mode)?
@@ -804,34 +808,34 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitabl
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
-    pub fn fetch_dicts(
+    pub fn fetch_dicts<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         self.spawn_single_call(py, sql, params, |py, outcome| {
             Ok(outcome_to_dicts(py, outcome)?.into_any().unbind())
         })
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
-    pub fn fetch_value(
+    pub fn fetch_value<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         self.spawn_single_call(py, sql, params, outcome_to_value)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
-    pub fn execute_dml(
+    pub fn execute_dml<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
         self.spawn_single_call(py, sql, params, |py, outcome| {
             Ok(outcome_to_dml(&outcome)
                 .into_pyobject(py)?

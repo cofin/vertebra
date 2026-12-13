@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import decimal
 import sys
@@ -487,7 +488,7 @@ def test_duckdb_sync_driver_returns_native_cursor_and_drops_python_cursor() -> N
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_duckdb_driver_queries_take_no_lease_and_cache_no_statement(mode: Literal["sync", "async"]) -> None:
+async def test_duckdb_driver_queries_bypass_broker_leases_and_plans(mode: Literal["sync", "async"]) -> None:
     """Queries through a broker-configured driver acquire no lease and register no statement plan."""
     driver_cls: Any = {"sync": SyncDuckDBDriver, "async": AsyncDuckDBDriver}[mode]
     broker = native_core_mod.LeaseBroker(pool_size=2, max_overflow=0, stmt_capacity=16)
@@ -1581,3 +1582,109 @@ def test_duckdb_driver_executes_on_duckdb_engine() -> None:
         driver.rollback()
     finally:
         driver.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_repeated_statements_return_identical_results(mode: Literal["sync", "async"]) -> None:
+    """A reused handle binds fresh parameters for each insert and query."""
+    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
+    try:
+        await settle(mode, driver.execute("CREATE TABLE cache_items (id INTEGER)"))
+        for value in range(5):
+            assert await settle(mode, driver.execute("INSERT INTO cache_items VALUES (?)", (value,))) == 1
+            assert await settle(mode, driver.select_value("SELECT id FROM cache_items WHERE id = ?", (value,))) == value
+            assert await settle(mode, driver.select_value("  SELECT ?::INTEGER  ", (value,))) == value
+            assert await settle(mode, driver.select("SELECT 'café' AS label, :v AS n", {"v": value})) == [
+                {"label": "café", "n": value}
+            ]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    "statements",
+    [
+        ("ALTER TABLE cache_items ADD COLUMN extra INTEGER",),
+        ("DROP TABLE cache_items", "CREATE TABLE cache_items (id VARCHAR, name VARCHAR, extra INTEGER)"),
+        ("DROP TABLE cache_items; CREATE TABLE cache_items (id VARCHAR, name VARCHAR, extra INTEGER)",),
+    ],
+)
+async def test_duckdb_schema_changes_invalidate_cached_statements(
+    mode: Literal["sync", "async"], statements: tuple[str, ...]
+) -> None:
+    """A cached SELECT sees the new result shape after DDL or a batch."""
+    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
+    try:
+        await settle(mode, driver.execute("CREATE TABLE cache_items (id BIGINT, name VARCHAR)"))
+        for _ in range(2):
+            assert await settle(mode, driver.select("SELECT * FROM cache_items")) == []
+        for statement in statements:
+            await settle(mode, driver.execute(statement))
+        await settle(mode, driver.execute("INSERT INTO cache_items VALUES (1, 'one', 7)"))
+        rows = await settle(mode, driver.select("SELECT * FROM cache_items"))
+        assert rows == [{"id": 1 if statements[0].startswith("ALTER") else "1", "name": "one", "extra": 7}]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("savepoint", [False, True])
+async def test_duckdb_rollback_invalidates_cached_statements(mode: Literal["sync", "async"], savepoint: bool) -> None:
+    """Statements prepared against a rolled-back table fail with a catalog error."""
+    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
+    try:
+        await settle(mode, driver.begin())
+        if savepoint:
+            await settle(mode, driver.savepoint("sp"))
+        await settle(mode, driver.execute("CREATE TABLE cache_items (id BIGINT)"))
+        assert await settle(mode, driver.select_value("SELECT count(*) FROM cache_items")) == 0
+        if savepoint:
+            await settle(mode, driver.rollback_to_savepoint("sp"))
+        else:
+            await settle(mode, driver.rollback())
+        with pytest.raises(ProgrammingError, match="cache_items"):
+            await settle(mode, driver.select_value("SELECT count(*) FROM cache_items"))
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_arrow_load_invalidates_cached_statements(mode: Literal["sync", "async"]) -> None:
+    """The next query sees a table created by the Arrow loader."""
+    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
+    try:
+        await settle(mode, driver.connect())
+        table = pa.table({"id": [1, 2]})
+        assert await settle(mode, driver.load_from_arrow("cache_items", table, create_if_missing=True)) == 2
+        assert await settle(mode, driver.select("SELECT * FROM cache_items ORDER BY id")) == table.to_pylist()
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+async def test_async_duckdb_cancelled_query_interrupts_and_recovers() -> None:
+    """A cancelled query releases the only connection for the next statement."""
+    driver = AsyncDuckDBDriver(DuckDBConfig(pool_max_size=1))
+    try:
+        task = asyncio.create_task(driver.execute_tuples("SELECT max(random() * i) FROM range(100000000000) t(i)"))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.wait_for(driver.execute_tuples("SELECT 1"), 10) == [(1,)]
+    finally:
+        await driver.close()
+
+
+@pytest.mark.anyio
+async def test_async_duckdb_unawaited_call_does_not_block_later_queries() -> None:
+    """Dropping a native awaitable interrupts its worker even without an asyncio task."""
+    async with AsyncDuckDBClient(":memory:", max_connections=1) as client:
+        pending = client.fetch_value("SELECT max(random() * i) FROM range(100000000000) t(i)")
+        del pending
+        assert await asyncio.wait_for(client.fetch_value("SELECT 1"), 10) == 1

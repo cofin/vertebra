@@ -122,9 +122,44 @@ fn normalize_begin_sql(mode: &str) -> Result<&'static str, SqliteClientError> {
     }
 }
 
+/// Column metadata shares the connection lock and never outlives the worker.
+#[derive(Default)]
+struct ColumnNameCache {
+    schema_epoch: Arc<AtomicU64>,
+    observed_epoch: u64,
+    entries: HashMap<Box<str>, Arc<[String]>>,
+}
+
+impl ColumnNameCache {
+    fn resolve_columns(&mut self, sql: &str, stmt: &rusqlite::Statement<'_>) -> Arc<[String]> {
+        let epoch = self.schema_epoch.load(Ordering::Acquire);
+        if self.observed_epoch != epoch {
+            self.entries.clear();
+            self.observed_epoch = epoch;
+        }
+        // Other connections may rename columns without advancing our pool epoch.
+        if let Some(names) = self.entries.get(sql)
+            && names.len() == stmt.column_count()
+            && stmt.column_names().eq(names.iter().map(String::as_str))
+        {
+            return Arc::clone(names);
+        }
+        let names: Arc<[String]> = stmt.column_names().map(str::to_owned).collect();
+        if self.entries.len() >= STATEMENT_CACHE_CAPACITY {
+            self.entries.clear();
+        }
+        self.entries.insert(sql.into(), Arc::clone(&names));
+        names
+    }
+
+    fn bump_schema_epoch(&self) {
+        self.schema_epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
 /// One pooled SQLite connection.
 struct WorkerSlot {
-    conn: Mutex<Option<Connection>>,
+    conn: Mutex<Option<(Connection, ColumnNameCache)>>,
     running_op: Arc<AtomicU64>,
     cancelled_op: Arc<AtomicU64>,
     interrupts: Arc<Mutex<InterruptState>>,
@@ -139,6 +174,7 @@ impl WorkerSlot {
         interrupts: Arc<Mutex<InterruptState>>,
         last_rowid: Option<Arc<AtomicI64>>,
         in_transaction: Option<Arc<AtomicBool>>,
+        schema_epoch: Arc<AtomicU64>,
     ) -> Result<Self, SqliteClientError> {
         let mut conn = open_worker_connection(&config, is_writer)?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
@@ -155,7 +191,14 @@ impl WorkerSlot {
         )
         .map_err(SqliteClientError::from_rusqlite)?;
         Ok(Self {
-            conn: Mutex::new(Some(conn)),
+            conn: Mutex::new(Some((
+                conn,
+                ColumnNameCache {
+                    schema_epoch,
+                    observed_epoch: 0,
+                    entries: HashMap::new(),
+                },
+            ))),
             running_op,
             cancelled_op,
             interrupts,
@@ -168,10 +211,10 @@ impl WorkerSlot {
     fn with_conn<T>(
         &self,
         op_id: u64,
-        f: impl FnOnce(&mut Connection, Option<&Arc<AtomicI64>>) -> Result<T, SqliteClientError>,
+        f: impl FnOnce(&mut Connection, &mut ColumnNameCache) -> Result<T, SqliteClientError>,
     ) -> Result<T, SqliteClientError> {
         let mut guard = self.conn.lock();
-        let Some(conn) = guard.as_mut() else {
+        let Some((conn, cache)) = guard.as_mut() else {
             return Err(SqliteClientError::operational(
                 "SQLite connection is closed",
             ));
@@ -181,7 +224,7 @@ impl WorkerSlot {
             op_id,
             &self.running_op,
             &self.cancelled_op,
-            || f(conn, self.last_rowid.as_ref()),
+            || f(conn, cache),
         );
         if let Some(in_tx) = self.in_transaction.as_ref() {
             in_tx.store(!conn.is_autocommit(), Ordering::Release);
@@ -197,10 +240,10 @@ impl WorkerSlot {
         is_insert: impl FnOnce() -> bool,
         json_columns: Option<&mut Vec<JsonColumn>>,
     ) -> Result<StatementOutcome, SqliteClientError> {
-        self.with_conn(op_id, |conn, last_rowid| {
-            let res = run_statement(conn, sql, params, is_insert, json_columns);
+        self.with_conn(op_id, |conn, cache| {
+            let res = run_statement(conn, cache, sql, params, is_insert, json_columns);
             if res.is_ok()
-                && let Some(lr) = last_rowid
+                && let Some(lr) = self.last_rowid.as_ref()
             {
                 lr.store(conn.last_insert_rowid(), Ordering::Relaxed);
             }
@@ -370,50 +413,9 @@ fn execute_many_statement(
     }
 }
 
-fn fetch_all_query(
-    conn: &mut Connection,
-    sql: &str,
-    params: &BoundParams,
-) -> Result<QueryResult, SqliteClientError> {
-    let mut stmt = conn
-        .prepare_cached(sql)
-        .map_err(SqliteClientError::from_rusqlite)?;
-    params.bind_to_stmt(&mut stmt)?;
-
-    let columns: Vec<String> = stmt.column_names().map(ToString::to_string).collect();
-    let col_count = columns.len();
-    let mut rows_out = Vec::new();
-
-    let mut rows = stmt.raw_query();
-    while let Some(row) = rows.next().map_err(SqliteClientError::from_rusqlite)? {
-        let mut row_values = Vec::with_capacity(col_count);
-        for i in 0..col_count {
-            let val_ref = row.get_ref(i).map_err(SqliteClientError::from_rusqlite)?;
-            row_values.push(SqliteValue::from(val_ref));
-        }
-        rows_out.push(row_values);
-    }
-
-    Ok(QueryResult {
-        columns,
-        rows: rows_out,
-    })
-}
-
-fn run_statement(
-    conn: &mut Connection,
-    sql: &str,
-    params: &BoundParams,
-    is_insert: impl FnOnce() -> bool,
-    json_columns: Option<&mut Vec<JsonColumn>>,
-) -> Result<StatementOutcome, SqliteClientError> {
-    let mut stmt = conn
-        .prepare_cached(sql)
-        .map_err(SqliteClientError::from_rusqlite)?;
-    params.bind_to_stmt(&mut stmt)?;
-
-    let read_only = stmt.readonly();
-    let before = conn.total_changes();
+fn collect_rows(
+    stmt: &mut rusqlite::Statement<'_>,
+) -> Result<Vec<Vec<SqliteValue>>, SqliteClientError> {
     let mut rows_out = Vec::new();
     let mut rows = stmt.raw_query();
     // SQLite can reprepare a cached statement on its first step after a schema change.
@@ -429,20 +431,58 @@ fn run_statement(
         }
         rows_out.push(row_values);
     }
-    drop(rows);
+    Ok(rows_out)
+}
 
+fn fetch_all_query(
+    conn: &mut Connection,
+    cache: &mut ColumnNameCache,
+    sql: &str,
+    params: &BoundParams,
+) -> Result<QueryResult, SqliteClientError> {
+    let mut stmt = conn
+        .prepare_cached(sql)
+        .map_err(SqliteClientError::from_rusqlite)?;
+    params.bind_to_stmt(&mut stmt)?;
+
+    let rows_out = collect_rows(&mut stmt)?;
+    if !stmt.readonly() && invalidates_sqlite_schema(sql) {
+        cache.bump_schema_epoch();
+    }
+    let columns = cache.resolve_columns(sql, &stmt);
+    Ok(QueryResult {
+        columns,
+        rows: rows_out,
+    })
+}
+
+fn run_statement(
+    conn: &mut Connection,
+    cache: &mut ColumnNameCache,
+    sql: &str,
+    params: &BoundParams,
+    is_insert: impl FnOnce() -> bool,
+    json_columns: Option<&mut Vec<JsonColumn>>,
+) -> Result<StatementOutcome, SqliteClientError> {
+    let mut stmt = conn
+        .prepare_cached(sql)
+        .map_err(SqliteClientError::from_rusqlite)?;
+    params.bind_to_stmt(&mut stmt)?;
+
+    let read_only = stmt.readonly();
+    let before = conn.total_changes();
+    let rows_out = collect_rows(&mut stmt)?;
+    if !read_only && invalidates_sqlite_schema(sql) {
+        cache.bump_schema_epoch();
+    }
     let columns = (stmt.column_count() > 0).then(|| {
         if let Some(types) = json_columns {
-            types.reserve(stmt.column_count());
-            stmt.columns()
-                .map(|col| {
-                    types.push(JsonColumn::classify(col.name(), col.decl_type()));
-                    col.name().to_owned()
-                })
-                .collect()
-        } else {
-            stmt.column_names().map(str::to_owned).collect()
+            types.extend(
+                stmt.columns()
+                    .map(|col| JsonColumn::classify(col.name(), col.decl_type())),
+            );
         }
+        cache.resolve_columns(sql, &stmt)
     });
 
     let changed = conn.total_changes() != before;
@@ -469,6 +509,7 @@ fn run_statement(
 
 fn execute_pipeline_internal(
     conn: &mut Connection,
+    cache: &mut ColumnNameCache,
     operations: Vec<(bool, String, BoundParams)>,
     use_savepoint: bool,
     op_id: u64,
@@ -488,10 +529,11 @@ fn execute_pipeline_internal(
 
     let mut results = Vec::with_capacity(operations.len());
     let mut pipeline_err = None;
+    let mut schema_changed = false;
 
     for (is_query, sql, params) in operations {
         if is_query {
-            match fetch_all_query(conn, &sql, &params) {
+            match fetch_all_query(conn, cache, &sql, &params) {
                 Ok(qr) => results.push(PipelineResultItem::Query(qr)),
                 Err(e) => {
                     pipeline_err = Some(e);
@@ -500,7 +542,10 @@ fn execute_pipeline_internal(
             }
         } else {
             match execute_statement(conn, &sql, &params) {
-                Ok(n) => results.push(PipelineResultItem::RowCount(n)),
+                Ok(n) => {
+                    schema_changed |= invalidates_sqlite_schema(&sql);
+                    results.push(PipelineResultItem::RowCount(n));
+                }
                 Err(e) => {
                     pipeline_err = Some(e);
                     break;
@@ -509,6 +554,9 @@ fn execute_pipeline_internal(
         }
     }
 
+    if schema_changed {
+        cache.bump_schema_epoch();
+    }
     match pipeline_err {
         None => {
             if use_savepoint {
@@ -581,22 +629,43 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn is_schema_keyword(token: &str) -> bool {
+    [
+        "ALTER", "CREATE", "DROP", "ATTACH", "DETACH", "VACUUM", "REINDEX", "PRAGMA", "ROLLBACK",
+    ]
+    .iter()
+    .any(|word| token.eq_ignore_ascii_case(word))
+}
+
+fn invalidates_sqlite_schema(mut sql: &str) -> bool {
+    loop {
+        sql = sql.trim_ascii_start();
+        if let Some(comment) = sql.strip_prefix("--") {
+            sql = comment.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some(comment) = sql.strip_prefix("/*") {
+            sql = comment.split_once("*/").map_or("", |(_, rest)| rest);
+        } else {
+            break;
+        }
+    }
+    if !sql.as_bytes().first().is_some_and(|&b| is_ident_start(b)) {
+        return false;
+    }
+    let end = sql
+        .bytes()
+        .position(|b| !is_ident_continue(b))
+        .unwrap_or(sql.len());
+    is_schema_keyword(&sql[..end])
+}
+
 fn is_write_keyword(token: &str) -> bool {
     token.eq_ignore_ascii_case("INSERT")
         || token.eq_ignore_ascii_case("UPDATE")
         || token.eq_ignore_ascii_case("DELETE")
         || token.eq_ignore_ascii_case("REPLACE")
-        || token.eq_ignore_ascii_case("DROP")
-        || token.eq_ignore_ascii_case("ALTER")
-        || token.eq_ignore_ascii_case("CREATE")
-        || token.eq_ignore_ascii_case("ATTACH")
-        || token.eq_ignore_ascii_case("DETACH")
-        || token.eq_ignore_ascii_case("VACUUM")
-        || token.eq_ignore_ascii_case("REINDEX")
-        || token.eq_ignore_ascii_case("PRAGMA")
+        || is_schema_keyword(token)
         || token.eq_ignore_ascii_case("BEGIN")
         || token.eq_ignore_ascii_case("COMMIT")
-        || token.eq_ignore_ascii_case("ROLLBACK")
         || token.eq_ignore_ascii_case("SAVEPOINT")
         || token.eq_ignore_ascii_case("RELEASE")
 }
@@ -751,20 +820,28 @@ impl SqlitePool {
         let last_rowid = Arc::new(AtomicI64::new(0));
         let in_transaction = Arc::new(AtomicBool::new(false));
 
+        let schema_epoch = Arc::new(AtomicU64::new(0));
         let writer = WorkerSlot::spawn(
             config.clone(),
             true,
             Arc::clone(&interrupts),
             Some(Arc::clone(&last_rowid)),
             Some(Arc::clone(&in_transaction)),
+            Arc::clone(&schema_epoch),
         )?;
 
         let mut readers: Vec<WorkerSlot> = Vec::new();
         // If not plain in-memory, spawn readers
         if !config.is_plain_in_memory() && config.max_readers > 0 {
             for _ in 0..config.max_readers {
-                match WorkerSlot::spawn(config.clone(), false, Arc::clone(&interrupts), None, None)
-                {
+                match WorkerSlot::spawn(
+                    config.clone(),
+                    false,
+                    Arc::clone(&interrupts),
+                    None,
+                    None,
+                    Arc::clone(&schema_epoch),
+                ) {
                     Ok(slot) => readers.push(slot),
                     Err(err) => {
                         writer.signal_close();
@@ -888,10 +965,13 @@ impl SqlitePool {
         params: BoundParams,
     ) -> Result<usize, SqliteClientError> {
         self.dispatch_write(op_id, |slot| {
-            slot.with_conn(op_id, |conn, last_rowid| {
+            slot.with_conn(op_id, |conn, cache| {
                 let res = execute_statement(conn, &sql, &params);
+                if res.is_ok() && invalidates_sqlite_schema(&sql) {
+                    cache.bump_schema_epoch();
+                }
                 if res.is_ok()
-                    && let Some(lr) = last_rowid
+                    && let Some(lr) = slot.last_rowid.as_ref()
                 {
                     lr.store(conn.last_insert_rowid(), Ordering::Relaxed);
                 }
@@ -917,8 +997,12 @@ impl SqlitePool {
         params_seq: Vec<BoundParams>,
     ) -> Result<usize, SqliteClientError> {
         self.dispatch_write(op_id, |slot| {
-            slot.with_conn(op_id, |conn, _| {
-                execute_many_statement(conn, &sql, params_seq)
+            slot.with_conn(op_id, |conn, cache| {
+                let count = execute_many_statement(conn, &sql, params_seq)?;
+                if invalidates_sqlite_schema(&sql) {
+                    cache.bump_schema_epoch();
+                }
+                Ok(count)
             })
         })
     }
@@ -935,9 +1019,10 @@ impl SqlitePool {
         sql_script: String,
     ) -> Result<(), SqliteClientError> {
         self.dispatch_write(op_id, |slot| {
-            slot.with_conn(op_id, |conn, _| {
-                conn.execute_batch(&sql_script)
-                    .map_err(SqliteClientError::from_rusqlite)
+            slot.with_conn(op_id, |conn, cache| {
+                let result = conn.execute_batch(&sql_script);
+                cache.bump_schema_epoch();
+                result.map_err(SqliteClientError::from_rusqlite)
             })
         })
     }
@@ -960,10 +1045,10 @@ impl SqlitePool {
     ) -> Result<QueryResult, SqliteClientError> {
         let is_ro = self.statement_facts(&sql).read_only;
         let run = |slot: &WorkerSlot| {
-            slot.with_conn(op_id, |conn, last_rowid| {
-                let res = fetch_all_query(conn, &sql, &params);
+            slot.with_conn(op_id, |conn, cache| {
+                let res = fetch_all_query(conn, cache, &sql, &params);
                 if res.is_ok()
-                    && let Some(lr) = last_rowid
+                    && let Some(lr) = slot.last_rowid.as_ref()
                 {
                     let id = conn.last_insert_rowid();
                     if id > 0 {
@@ -1077,8 +1162,8 @@ impl SqlitePool {
         use_savepoint: bool,
     ) -> Result<Vec<PipelineResultItem>, SqliteClientError> {
         self.dispatch_write(op_id, |slot| {
-            slot.with_conn(op_id, |conn, _| {
-                execute_pipeline_internal(conn, operations, use_savepoint, op_id)
+            slot.with_conn(op_id, |conn, cache| {
+                execute_pipeline_internal(conn, cache, operations, use_savepoint, op_id)
             })
         })
     }
@@ -1131,8 +1216,9 @@ impl SqlitePool {
         arrow_ipc_bytes: Vec<u8>,
     ) -> Result<usize, SqliteClientError> {
         self.dispatch_write(op_id, |slot| {
-            slot.with_conn(op_id, |conn, _| {
+            slot.with_conn(op_id, |conn, cache| {
                 execute_load_from_arrow(conn, &table_name, &arrow_ipc_bytes)
+                    .inspect(|_| cache.bump_schema_epoch())
             })
         })
     }
@@ -1156,8 +1242,9 @@ impl SqlitePool {
         columns: Option<Vec<String>>,
     ) -> Result<usize, SqliteClientError> {
         self.dispatch_write(op_id, |slot| {
-            slot.with_conn(op_id, |conn, _| {
+            slot.with_conn(op_id, |conn, cache| {
                 execute_load_from_arrow_input(conn, &table_name, input, columns.as_deref())
+                    .inspect(|_| cache.bump_schema_epoch())
             })
         })
     }
@@ -1206,8 +1293,9 @@ impl SqlitePool {
         sleep_ms: u64,
     ) -> Result<(), SqliteClientError> {
         self.dispatch_write(op_id, |slot| {
-            slot.with_conn(op_id, |conn, _| {
+            slot.with_conn(op_id, |conn, cache| {
                 execute_restore_from(conn, &source_path, pages_per_step, sleep_ms)
+                    .inspect(|_| cache.bump_schema_epoch())
             })
         })
     }
@@ -1257,9 +1345,10 @@ impl SqlitePool {
     /// Roll back the active transaction using a caller-allocated `op_id`.
     pub fn rollback_with_op_id(&self, op_id: u64) -> Result<(), SqliteClientError> {
         self.dispatch_write(op_id, |slot| {
-            slot.with_conn(op_id, |conn, _| {
+            slot.with_conn(op_id, |conn, cache| {
                 conn.execute_batch("ROLLBACK")
                     .map_err(SqliteClientError::from_rusqlite)
+                    .inspect(|_| cache.bump_schema_epoch())
             })
         })
     }
@@ -1302,10 +1391,12 @@ mod tests {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE docs(json_label TEXT); INSERT INTO docs VALUES ('[1]');")
             .unwrap();
-        let select = |db: &mut Connection| {
+        let mut cache = ColumnNameCache::default();
+        let mut select = |db: &mut Connection| {
             let mut kinds = Vec::new();
             let outcome = run_statement(
                 db,
+                &mut cache,
                 "SELECT * FROM docs",
                 &BoundParams::Empty,
                 || false,
@@ -1318,7 +1409,7 @@ mod tests {
         db.execute_batch("ALTER TABLE docs ADD COLUMN data jSoN DEFAULT '[2]';")
             .unwrap();
         let (result, kinds) = select(&mut db);
-        assert_eq!(result.columns.unwrap(), ["json_label", "data"]);
+        assert_eq!(&*result.columns.unwrap(), ["json_label", "data"]);
         assert_eq!(
             result.rows[0],
             [
@@ -1331,8 +1422,24 @@ mod tests {
             .unwrap();
         let (empty, kinds) = select(&mut db);
         assert!(empty.rows.is_empty());
-        assert_eq!(empty.columns.unwrap(), ["data"]);
+        assert_eq!(&*empty.columns.unwrap(), ["data"]);
         assert_eq!(kinds, [JsonColumn::Declared]);
+    }
+
+    #[test]
+    fn invalidates_sqlite_schema_lexical_classification() {
+        for (sql, expected) in [
+            ("ALTER TABLE t RENAME TO u", true),
+            ("  -- c\ncreate table x(a)", true),
+            ("/* c */ DROP TABLE x", true),
+            ("PRAGMA foo", true),
+            ("rollback to sp", true),
+            ("SELECT 1", false),
+            ("INSERT INTO t VALUES (1)", false),
+            ("", false),
+        ] {
+            assert_eq!(invalidates_sqlite_schema(sql), expected, "{sql:?}");
+        }
     }
 
     #[test]

@@ -244,9 +244,9 @@ mod tests {
         let result = query_rows_on_conn(
             &mut conn,
             sql,
-            sql,
             &BoundParams::Empty,
             &Arc::new(AtomicBool::new(false)),
+            true,
         )
         .unwrap();
         let encode = |format| {
