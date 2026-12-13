@@ -19,25 +19,29 @@ from vertebra.db.driver.capabilities import QueueEntry
 pytestmark = pytest.mark.driver_engine("postgres")
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_postgres_queue_lifecycle(request: pytest.FixtureRequest, mode: Literal["sync", "async"]) -> None:
-    """Check wire binding, fenced transitions, cleanup and permanent reservations."""
+@pytest.fixture
+def queue_config(request: pytest.FixtureRequest) -> PostgreSQLConfig:
     dsn = os.getenv("VERTEBRA_CONFORMANCE_POSTGRES_DSN")
     if dsn:
-        config = PostgreSQLConfig.from_url(dsn)
-    elif os.getenv("VERTEBRA_CONFORMANCE_DOCKER") == "1":
-        config = request.getfixturevalue("vtb_postgres_config")
-    else:
-        pytest.skip("Set VERTEBRA_CONFORMANCE_POSTGRES_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
+        return PostgreSQLConfig.from_url(dsn)
+    if os.getenv("VERTEBRA_CONFORMANCE_DOCKER") == "1":
+        config: PostgreSQLConfig = request.getfixturevalue("vtb_postgres_config")
+        return config
+    pytest.skip("Set VERTEBRA_CONFORMANCE_POSTGRES_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_postgres_queue_lifecycle(queue_config: PostgreSQLConfig, mode: Literal["sync", "async"]) -> None:
+    """Check wire binding, fenced transitions, cleanup and permanent reservations."""
     schema = f"vtb_queue_{uuid4().hex}"
     driver: Any
     store: Any
     if mode == "sync":
-        driver = SyncPostgreSQLDriver(config)
+        driver = SyncPostgreSQLDriver(queue_config)
         store = SyncPostgresQueueStore(driver, table_name=f"{schema}.jobs")
     else:
-        driver = AsyncPostgreSQLDriver(config)
+        driver = AsyncPostgreSQLDriver(queue_config)
         store = AsyncPostgresQueueStore(driver, table_name=f"{schema}.jobs")
     try:
         await settle(mode, driver.execute(f"CREATE SCHEMA {schema}"))
@@ -71,3 +75,34 @@ async def test_postgres_queue_lifecycle(request: pytest.FixtureRequest, mode: Li
             await settle(mode, driver.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
         finally:
             await settle(mode, store.close() if mode == "sync" else store.aclose())
+
+
+def test_bounded_maintenance_skips_locked_jobs(queue_config: PostgreSQLConfig) -> None:
+    """Expire and prune the next eligible job while another worker holds the first."""
+    schema = f"vtb_queue_{uuid4().hex}"
+    cutoff = 2**62
+    with SyncPostgreSQLDriver(queue_config) as worker, SyncPostgreSQLDriver(queue_config) as maintenance:
+        jobs = SyncPostgresQueueStore(worker, table_name=f"{schema}.jobs")
+        sweep = SyncPostgresQueueStore(maintenance, table_name=jobs.table_name)
+        worker.execute(f"CREATE SCHEMA {schema}")
+        try:
+            jobs.ensure_schema()
+            for job_id, deadline in (("held", cutoff - 1), ("next", cutoff)):
+                jobs.enqueue(
+                    QueueEntry(job_id=job_id, queue="io", task_name="work", payload=b"", expires_at_ms=deadline)
+                )
+            assert jobs.claim_job("held", worker_id="w") is not None
+            with maintenance.transaction():
+                maintenance.execute("SET LOCAL lock_timeout = '500ms'")
+                with worker.transaction():
+                    assert jobs.ack("held", attempt=1, worker_id="w")
+                    assert sweep.expire_overdue(now_ms=cutoff, limit=1) == 1
+                assert sweep.get_entry_status("held") == "completed"
+                assert sweep.get_entry_status("next") == "expired"
+                with worker.transaction():
+                    assert jobs.cleanup_terminal(before_ms=cutoff + 1, limit=1) == 1
+                    assert sweep.cleanup_terminal(before_ms=cutoff + 1, limit=1) == 1
+            assert jobs.get_entry("held") is None
+            assert jobs.get_entry("next") is None
+        finally:
+            worker.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")

@@ -68,9 +68,11 @@ class SqlQueueDialect(msgspec.Struct, frozen=True, gc=False):
 
     def limit_clause(self, limit: int, *, next_index: int, name: str = "limit_val") -> tuple[str, _Pairs]:
         """Render a bound row limit."""
-        param = self.param(next_index, name)
-        sql = f"FETCH FIRST {param} ROWS ONLY" if self.limit_style == "fetch_next" else f"LIMIT {param}"
-        return sql, [(name, limit)]
+        return self.render_limit(self.param(next_index, name)), [(name, limit)]
+
+    def render_limit(self, placeholder: str) -> str:
+        """Apply this dialect's row limit syntax to a parameter placeholder."""
+        return f"FETCH FIRST {placeholder} ROWS ONLY" if self.limit_style == "fetch_next" else f"LIMIT {placeholder}"
 
     def statement(self, template: str, **values: Any) -> SqlStatement:
         """Bind a fixed queue statement written with named placeholders."""
@@ -240,18 +242,28 @@ class _BaseSqlQueueStore:
             now_ms=self._now_ms(),
         )
 
-    def _promote_scheduled_sql(self, *, limit: int, now_ms: int | None = None) -> SqlStatement:
+    def _maintenance_sql(
+        self, operation: str, predicate: str, *, order_by: str, limit: int | None, **values: int
+    ) -> SqlStatement:
+        """Recheck eligibility on the write if a worker changed a selected row."""
         d = self._sql_dialect
-        cutoff = self._now_ms() if now_ms is None else now_ms
-        now = d.param(1, "now_ms")
-        rows, binds = d.limit_clause(limit, next_index=2)
-        sql = (
-            f"UPDATE {self._table_name} SET scheduled_at_ms = NULL, updated_at_ms = {now} "
-            f"WHERE {d.id_column} IN (SELECT {d.id_column} FROM {self._table_name} "
-            f"WHERE status = 'ready' AND scheduled_at_ms IS NOT NULL AND scheduled_at_ms <= {now} {rows})"
+        sql = f"{operation} WHERE {predicate}"
+        if limit is not None:
+            sql += (
+                f" AND {d.id_column} IN (SELECT {d.id_column} FROM {self._table_name} WHERE {predicate} "
+                f"ORDER BY {order_by} ASC {d.render_limit(':limit_val')})"
+            )
+            values["limit_val"] = limit
+        return d.statement(sql, **values)
+
+    def _promote_scheduled_sql(self, *, limit: int, now_ms: int | None = None) -> SqlStatement:
+        return self._maintenance_sql(
+            f"UPDATE {self._table_name} SET scheduled_at_ms = NULL, updated_at_ms = :now_ms",
+            "status = 'ready' AND scheduled_at_ms IS NOT NULL AND scheduled_at_ms <= :now_ms",
+            order_by="scheduled_at_ms",
+            limit=limit,
+            now_ms=self._now_ms() if now_ms is None else now_ms,
         )
-        pairs = [("now_ms", cutoff)] * (2 if d.placeholder_style == "qmark" else 1)
-        return sql, d.bind([*pairs, *binds])
 
     def _cancel_sql(self, job_id: str) -> SqlStatement:
         return self._interrupt_task_sql(job_id, error=None)
@@ -276,20 +288,14 @@ class _BaseSqlQueueStore:
         return sql, d.bind([*pairs, *binds])
 
     def _cleanup_terminal_sql(self, before_ms: int, limit: int | None) -> SqlStatement:
-        d = self._sql_dialect
-        pairs: _Pairs = [("before_ms", before_ms)]
-        predicate = (
+        return self._maintenance_sql(
+            f"DELETE FROM {self._table_name}",
             "status IN ('completed', 'cancelled', 'dead_letter', 'expired') "
-            f"AND COALESCE(completed_at_ms, updated_at_ms) < {d.param(1, 'before_ms')}"
+            "AND COALESCE(completed_at_ms, updated_at_ms) < :before_ms",
+            order_by="COALESCE(completed_at_ms, updated_at_ms)",
+            limit=limit,
+            before_ms=before_ms,
         )
-        if limit is not None:
-            rows, binds = d.limit_clause(limit, next_index=2)
-            predicate = (
-                f"{d.id_column} IN (SELECT {d.id_column} FROM {self._table_name} WHERE {predicate} "
-                f"ORDER BY COALESCE(completed_at_ms, updated_at_ms) ASC {rows})"
-            )
-            pairs.extend(binds)
-        return f"DELETE FROM {self._table_name} WHERE {predicate}", d.bind(pairs)
 
     def _cleanup_expired_unique_keys_sql(self, before_ms: int) -> SqlStatement:
         return self._sql_dialect.statement(
@@ -361,22 +367,14 @@ class _BaseSqlQueueStore:
         return self._sql_dialect.statement(sql, job_id=job_id, now_ms=self._now_ms(), error=error)
 
     def _expire_overdue_sql(self, now_ms: int, limit: int | None) -> SqlStatement:
-        d = self._sql_dialect
-        now = d.param(1, "now_ms")
-        pairs: _Pairs = [("now_ms", now_ms)] * (3 if d.placeholder_style == "qmark" else 1)
-        predicate = f"status IN ('ready', 'claimed') AND expires_at_ms IS NOT NULL AND expires_at_ms <= {now}"
-        if limit is not None:
-            rows, binds = d.limit_clause(limit, next_index=2)
-            predicate = (
-                f"{d.id_column} IN (SELECT {d.id_column} FROM {self._table_name} WHERE {predicate} "
-                f"ORDER BY expires_at_ms ASC {rows})"
-            )
-            pairs.extend(binds)
-        sql = (
+        return self._maintenance_sql(
             f"UPDATE {self._table_name} SET status = 'expired', lease_until_ms = 0, worker_id = NULL, "
-            f"completed_at_ms = {now}, updated_at_ms = {now} WHERE {predicate}"
+            "completed_at_ms = :now_ms, updated_at_ms = :now_ms",
+            "status IN ('ready', 'claimed') AND expires_at_ms IS NOT NULL AND expires_at_ms <= :now_ms",
+            order_by="expires_at_ms",
+            limit=limit,
+            now_ms=now_ms,
         )
-        return sql, d.bind(pairs)
 
     def _next_due_delay_sql(self, queues: Sequence[str], *, now_ms: int) -> SqlStatement:
         d = self._sql_dialect

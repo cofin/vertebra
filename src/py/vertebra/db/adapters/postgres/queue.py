@@ -39,6 +39,24 @@ class _BasePostgresQueueStore(_BaseSqlQueueStore):
 
     _sql_dialect = SqlQueueDialect("postgres", "dollar", list_predicate="any", supports_returning=True)
 
+    def _expire_overdue_sql(self, now_ms: int, limit: int | None) -> SqlStatement:
+        if limit is None:
+            return super()._expire_overdue_sql(now_ms, limit)
+        sql = f"""
+        WITH overdue AS (
+            SELECT job_id FROM {self._table_name}
+            WHERE status IN ('ready', 'claimed') AND expires_at_ms <= $1
+            ORDER BY expires_at_ms ASC
+            LIMIT $2 FOR UPDATE SKIP LOCKED
+        )
+        UPDATE {self._table_name} q
+        SET status = 'expired', lease_until_ms = 0, worker_id = NULL,
+            completed_at_ms = $1, updated_at_ms = $1
+        FROM overdue
+        WHERE q.job_id = overdue.job_id
+        """
+        return sql, (now_ms, limit)
+
     def _cleanup_terminal_sql(self, before_ms: int, limit: int | None) -> SqlStatement:
         if limit is None:
             return super()._cleanup_terminal_sql(before_ms, limit)
@@ -49,7 +67,7 @@ class _BasePostgresQueueStore(_BaseSqlQueueStore):
             WHERE status IN ('completed', 'cancelled', 'dead_letter', 'expired')
               AND COALESCE(completed_at_ms, updated_at_ms) < $1
             ORDER BY COALESCE(completed_at_ms, updated_at_ms) ASC
-            LIMIT $2
+            LIMIT $2 FOR UPDATE SKIP LOCKED
         )
         DELETE FROM {self._table_name} q
         USING doomed
