@@ -84,7 +84,7 @@ class _SpannerDriverMixin:
     __slots__ = ()
 
     if TYPE_CHECKING:
-        native_driver: Any
+        connection: Any
         driver_features: dict[str, Any]
         _staleness: StalenessBound | None
         _active_snapshot: Any
@@ -128,7 +128,7 @@ class _SpannerDriverMixin:
     def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
         """Return the session-aware callables the cache-hit executor calls, or `None` to register no executor."""
         if (self._native_fetch is None or self._native_dml is None) and not callable(
-            getattr(self.native_driver, "cursor", None)
+            getattr(self.connection, "cursor", None)
         ):
             return None
         return self._cached_fetch_rows, self._cached_run_dml

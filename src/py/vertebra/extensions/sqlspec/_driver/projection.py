@@ -11,7 +11,7 @@ from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 from sqlspec.exceptions import MultipleResultsFoundError, NotFoundError
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, hydrate_one_vectorcall, hydrate_rows_vectorcall
-from vertebra.utils.serializers import encode_json_bytes, encode_msgpack_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
 
 if TYPE_CHECKING:
     from sqlspec import SQLResult
@@ -36,7 +36,10 @@ def validate_projection(return_format: WireFormat | None, json_decode_mode: Json
 
 def response_status(kwargs: dict[str, Any]) -> int:
     """Consume the status option only for wire responses."""
-    status = kwargs.pop("response_status", 200)
+    return _checked_status(kwargs.pop("response_status", 200))
+
+
+def _checked_status(status: object) -> int:
     if not isinstance(status, int) or not 100 <= status <= 599:
         msg = "HTTP status must be between 100 and 599"
         raise ValueError(msg)
@@ -50,12 +53,17 @@ def wire_response(rows: list[dict[str, Any]], format: WireFormat, status: int) -
     return RawMsgPackResponse(encode_msgpack_bytes(rows), status=status)
 
 
-def raw_json_response(value: Any, status: int) -> RawJsonResponse:
+def _raw_json_response(result: SQLResult, status: int) -> RawJsonResponse:
     """Preserve a JSON scalar's original representation after syntax validation."""
+    row = single_row(result.raw_data[0] if result.data else [], optional=False)
+    if row is None or len(row) != 1:
+        msg = "Expected exactly one column for a JSON value"
+        raise ValueError(msg)
+    value = next(iter(row.values())) if isinstance(row, dict) else row[0]
     if isinstance(value, msgspec.Raw):
         value = memoryview(value)
     if isinstance(value, (str, bytes, bytearray, memoryview)):
-        msgspec.json.decode(value, type=msgspec.Raw)
+        decode_json(value, type=msgspec.Raw)
         return RawJsonResponse(value, status=status)
     return RawJsonResponse(encode_json_bytes(value), status=status)
 
@@ -63,7 +71,7 @@ def raw_json_response(value: Any, status: int) -> RawJsonResponse:
 def _raw_cell(value: Any) -> Any:
     if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
         try:
-            return msgspec.json.decode(value, type=msgspec.Raw)
+            return decode_json(value, type=msgspec.Raw)
         except msgspec.DecodeError:
             return value
     return value
@@ -97,7 +105,7 @@ def single_row[T](rows: list[T], *, optional: bool) -> T | None:
 
 def hydrate_result[T](result: SQLResult, schema_type: type[T], *, one: bool, optional: bool) -> list[T] | T | None:
     """Hydrate positional rows without materializing dictionaries."""
-    rows, names = result.raw_data
+    rows, names = result.raw_data if result.data else ([], [])
     columns = names if rows and isinstance(rows[0], tuple) else None
     if not one:
         return hydrate_rows_vectorcall(schema_type, rows, columns)
@@ -184,8 +192,9 @@ class SyncProjection(SyncDriverAdapterBase):
         **kwargs: Any,
     ) -> RawJsonResponse:
         """Return one JSON document verbatim, distinguishing SQL NULL from no rows."""
-        value = self.select_value(statement, *parameters, statement_config=statement_config, **kwargs)
-        return raw_json_response(value, response_status)
+        _checked_status(response_status)
+        result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
+        return _raw_json_response(result, response_status)
 
     @overload
     def select[T](
@@ -420,8 +429,9 @@ class AsyncProjection(AsyncDriverAdapterBase):
         **kwargs: Any,
     ) -> RawJsonResponse:
         """Return one JSON document verbatim, distinguishing SQL NULL from no rows."""
-        value = await self.select_value(statement, *parameters, statement_config=statement_config, **kwargs)
-        return raw_json_response(value, response_status)
+        _checked_status(response_status)
+        result = await self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
+        return _raw_json_response(result, response_status)
 
     @overload
     async def select[T](

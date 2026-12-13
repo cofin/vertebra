@@ -548,6 +548,8 @@ def _direct_submit_status(raw: Any, default_status: int) -> int:
             if isinstance(body, bytes | bytearray | memoryview | str | TopicSubscription) or _is_stream_body(body):
                 return raw[0]
         return default_status
+    if isinstance(raw, StreamingStorageResponse):
+        return raw.effective_status
     if isinstance(raw, msgspec.Struct):
         if getattr(type(raw), "to_fastpath_tuple", None) is not None:
             status = getattr(raw, "status_code", None)

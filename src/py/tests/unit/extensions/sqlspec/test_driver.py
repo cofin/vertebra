@@ -40,6 +40,8 @@ from sqlspec.exceptions import (
     SQLParsingError,
     UniqueViolationError,
 )
+from sqlspec.exceptions import ImproperConfigurationError as SQLSpecConfigurationError
+from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime
 
 from tests.unit.db._doubles import settle
 from tests.unit.extensions.sqlspec._doubles import (
@@ -103,6 +105,7 @@ from vertebra.extensions.sqlspec._driver import (
     _AdapterAsyncConnectionContext,
     _AdapterLifecycleMixin,
     _AdapterSyncConnectionContext,
+    native_statement_config,
 )
 from vertebra.extensions.sqlspec.adapters import DuckDBAsyncConfig, DuckDBSyncConfig
 from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
@@ -503,16 +506,13 @@ def test_isolated_adapter_native_statement_config_returns_fresh_instances(
     dialect: str,
     parameter_style: ParameterStyle,
 ) -> None:
-    """Isolated native_statement_config builds a fresh StatementConfig per call without aliasing."""
-    core_mod = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.core")
-    local_builder = core_mod.native_statement_config
-    assert local_builder is not BaseSyncDriver._build_statement_config
-
-    first = local_builder(dialect, parameter_style)
-    second = local_builder(dialect, parameter_style, enable_caching=False)
-    assert isinstance(first, StatementConfig)
-    assert isinstance(second, StatementConfig)
-    assert first is not second
+    """Each adapter uses the shared builder and owns its mutable configuration."""
+    core = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.core")
+    assert core.native_statement_config is native_statement_config
+    first = core.native_statement_config(dialect, parameter_style, enable_caching=False)
+    second = core.native_statement_config(dialect, parameter_style, enable_caching=False)
+    first.enable_caching = True
+    assert first.parameter_config is not second.parameter_config
     assert first.dialect == dialect
     assert first.parameter_config.default_execution_parameter_style == parameter_style
     assert second.enable_caching is False
@@ -555,7 +555,6 @@ def test_isolated_adapter_map_native_database_exception_specificity(
 def test_spanner_core_isolated_helpers_handle_spanner_errors_and_dialects() -> None:
     """Spanner core helpers build fresh dialect StatementConfigs and map Spanner/GoogleCloud exceptions."""
     spanner_core = importlib.import_module("vertebra.extensions.sqlspec.adapters.spanner.core")
-    assert spanner_core.native_statement_config is not BaseSyncDriver._build_statement_config
 
     googlesql_cfg = spanner_core.default_statement_config("googlesql")
     spangres_cfg = spanner_core.default_statement_config("spangres")
@@ -2211,6 +2210,14 @@ async def test_projection_fallback(mode: Literal["sync", "async"]) -> None:
     rows = [{"label": "first", "id": 7}]
     driver: Any = adapter(native(rows, ["label", "id"]))
     sql = "SELECT label, id FROM things"
+    with pytest.raises(ValueError, match="status"):
+        await settle(mode, driver.select_raw_json_value(sql, response_status=600))
+    assert not driver.connection.calls
+    with pytest.raises(ValueError, match="one column"):
+        await settle(mode, driver.select_raw_json_value(sql))
+    many: Any = adapter(native([{"data": "[1]"}, {"data": "[2]"}], ["data"]))
+    with pytest.raises(MultipleResultsFoundError):
+        await settle(mode, many.select_raw_json_value("SELECT data FROM things"))
     json = await settle(mode, driver.execute(sql, return_format="json_bytes", response_status=201))
     assert json.status == 201
     assert msgspec.json.decode(json.buffer_view()) == rows
@@ -2245,3 +2252,51 @@ def test_storage_pipeline_lifetime(driver_cls: Any, monkeypatch: pytest.MonkeyPa
     assert first._backend("alias://bucket/test", None)[0] is not before
     monkeypatch.setattr(storage, "_OBJECT_STORE_REGISTRY", None)
     assert driver._storage_pipeline() is not first
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_released_session_cannot_project(mode: Literal["sync", "async"]) -> None:
+    factory = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
+    config = factory(path=":memory:", share_pool=False)
+    try:
+        async with enter_context(mode, config.provide_session()) as session:
+            await settle(mode, session.execute("CREATE TABLE docs(id INTEGER)"))
+        async with enter_context(mode, config.provide_session()) as current:
+            for options in (
+                {"return_format": "json_bytes"},
+                {"return_format": "msgpack_bytes"},
+                {"json_decode_mode": "raw"},
+            ):
+                with pytest.raises(SQLSpecConfigurationError, match="closed"):
+                    await settle(mode, session.execute("INSERT INTO docs VALUES (1) RETURNING id", **options))
+            with pytest.raises(SQLSpecConfigurationError, match="closed"):
+                await settle(mode, session.select_raw_json_value("SELECT 'null'"))
+            with pytest.raises(SQLSpecConfigurationError, match="closed"):
+                await settle(mode, session.select("SELECT 1 AS id, 'test' AS label", schema_type=_Projection))
+            assert await settle(mode, current.select_value("SELECT COUNT(*) FROM docs")) == 0
+    finally:
+        await settle(mode, config.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_observed_projection_keeps_json_and_text_distinct(mode: Literal["sync", "async"]) -> None:
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
+    events: list[Any] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    driver = adapter(native(config), observability=runtime)
+    try:
+        await settle(mode, driver.execute("CREATE TABLE docs(payload JSON, label TEXT)"))
+        await settle(mode, driver.execute("INSERT INTO docs VALUES ('[1]', '[2]')"))
+        events.clear()
+        sql = "SELECT payload, label FROM docs"
+        for fmt, decoder in (("json_bytes", msgspec.json.decode), ("msgpack_bytes", msgspec.msgpack.decode)):
+            wire = await settle(mode, driver.execute(sql, return_format=fmt))
+            assert decoder(wire.buffer_view()) == [{"payload": [1], "label": "[2]"}]
+        raw = await settle(mode, driver.select_one(sql, json_decode_mode="raw"))
+        assert bytes(raw["payload"]) == b"[1]"
+        assert raw["label"] == "[2]"
+        assert len(events) == 3
+    finally:
+        await settle(mode, driver.close())

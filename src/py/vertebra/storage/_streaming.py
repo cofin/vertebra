@@ -112,6 +112,30 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True):
     data: bytes | None = None
     """Optional pre-loaded object bytes when streaming without a backing store."""
 
+    @property
+    def effective_status(self) -> int:
+        """Resolve the status available before any store I/O."""
+        if (
+            self.data is None
+            and self.store is not None
+            and self.key
+            and self.total_size
+            and (self.range_start is not None or self.range_end is not None)
+        ):
+            try:
+                self._select_range(self.total_size)
+            except RangeNotSatisfiableError:
+                return 416
+            return self._response_status(has_range=True)
+        return self._response_status(has_range=self.content_range is not None)
+
+    def _response_status(self, *, has_range: bool) -> int:
+        if self.status_code != 200:
+            return self.status_code
+        if self.signed_url is not None and self.data is None and not self.key:
+            return 307
+        return 206 if has_range else 200
+
     @classmethod
     async def from_async_store(
         cls,
@@ -305,11 +329,8 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True):
         if not any(k == b"content-length" for k, _ in encoded_headers):
             encoded_headers.append((b"content-length", str(len(payload)).encode("ascii")))
 
-        if resolved_status == 200:
-            if self.signed_url is not None and self.data is None and not self.key:
-                resolved_status = 307
-            elif resolved_range is not None:
-                resolved_status = 206
+        if resolved_status != 416:
+            resolved_status = self._response_status(has_range=resolved_range is not None)
         return resolved_status, encoded_headers, payload
 
     @classmethod

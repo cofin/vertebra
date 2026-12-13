@@ -107,7 +107,7 @@ class _ConfigBinding(msgspec.Struct, frozen=True, kw_only=True):
 class _ActiveSessionHandle:
     """Bind transaction and context-manager methods once at session checkout."""
 
-    __slots__ = ("binding", "commit_fn", "exit_fn", "rollback_fn", "session", "transactional")
+    __slots__ = ("binding", "commit_fn", "exit_fn", "rollback_fn", "transactional")
 
     def __init__(
         self,
@@ -117,7 +117,6 @@ class _ActiveSessionHandle:
         transactional: bool,
     ) -> None:
         self.binding = binding
-        self.session = session
         self.transactional = transactional
         self.exit_fn = exit_fn
         self.commit_fn = getattr(session, "commit", None) if transactional else None

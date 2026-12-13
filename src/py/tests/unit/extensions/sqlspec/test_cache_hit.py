@@ -1036,6 +1036,10 @@ def test_cached_statement_executors_conform_to_sqlspec_protocols() -> None:
 
 
 _WATCHED_CACHE_HIT_HOOKS = (
+    "build_statement_result",
+    "dispatch_execute",
+    "create_execution_result",
+    "dispatch_statement_execution",
     "with_cursor",
     "collect_rows",
     "resolve_rowcount",

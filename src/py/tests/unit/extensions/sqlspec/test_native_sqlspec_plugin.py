@@ -18,7 +18,7 @@ from sqlspec.adapters.aiosqlite import AiosqliteConfig, AiosqliteDriver
 from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
 from sqlspec.config import AsyncDatabaseConfig, NoPoolSyncConfig, SyncDatabaseConfig
 
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.cli import cli as root_cli
 from vertebra.cli.plugin_registry import VertebraExtensionGroup
 from vertebra.db.adapters.sqlite import SyncSQLiteDriver
@@ -38,6 +38,7 @@ from vertebra.framework._config import AppConfig
 from vertebra.framework._plugins import CLIPluginProtocol, InitPluginProtocol
 from vertebra.framework.di import Dependency, DIContext, DIContextClosedError, NamedDependency, Provider, TypeDependency
 from vertebra.framework.queues.background import BackgroundResponse
+from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 
@@ -1347,6 +1348,21 @@ def test_route_requires_session_teardown() -> None:
         ({}, (302, [], b""), 302, "rollback"),
         ({"commit_mode": "autocommit_include_redirect"}, (302, [], b""), 302, "commit"),
         ({}, Response(status=400), 400, "rollback"),
+        ({}, RawJsonResponse(b"{}", status=409), 409, "rollback"),
+        ({}, RawMsgPackResponse(b"\x80", status=201), 201, "commit"),
+        ({}, StreamingStorageResponse(signed_url="https://example.test/file"), 307, "rollback"),
+        (
+            {"commit_mode": "autocommit_include_redirect"},
+            StreamingStorageResponse(signed_url="https://example.test/file"),
+            307,
+            "commit",
+        ),
+        (
+            {"extra_rollback_statuses": [206]},
+            StreamingStorageResponse(data=b"x", content_range="bytes 0-0/2"),
+            206,
+            "rollback",
+        ),
         ({}, BackgroundResponse(content=Response(status=400), background=()), 400, "rollback"),
         ({"extra_commit_statuses": [409]}, Response(status=409), 409, "commit"),
         ({"extra_rollback_statuses": [202]}, Response(status=202), 202, "rollback"),

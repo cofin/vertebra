@@ -49,7 +49,7 @@ class _BigQueryDriverMixin:
     __slots__ = ()
 
     if TYPE_CHECKING:
-        native_driver: Any
+        connection: Any
         _cached_fetch_rows: Callable[..., Any]
         _cached_run_dml: Callable[..., Any]
 
@@ -64,10 +64,10 @@ class _BigQueryDriverMixin:
 
     def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
         """Return the metadata-recording callables the cache-hit executor calls, or `None` to register no executor."""
-        direct = BaseSyncDriver._single_call_pair(self.native_driver, "execute_with_description", "execute_dml")
+        direct = BaseSyncDriver._single_call_pair(self.connection, "execute_with_description", "execute_dml")
         if direct is not None:
             return direct
-        if callable(getattr(self.native_driver, "cursor", None)):
+        if callable(getattr(self.connection, "cursor", None)):
             return self._cached_fetch_rows, self._cached_run_dml
         return None
 

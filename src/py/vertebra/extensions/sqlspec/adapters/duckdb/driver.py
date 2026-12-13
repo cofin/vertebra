@@ -34,7 +34,7 @@ class _DuckDBDriverMixin:
     __slots__ = ()
 
     if TYPE_CHECKING:
-        native_driver: Any
+        connection: Any
 
     def prepare_copy_to_query(
         self,
@@ -87,7 +87,7 @@ class _DuckDBDriverMixin:
 
     def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
         """Return the client-bound callables the native driver holds, or `None` to register no executor."""
-        native = self.native_driver
+        native = self.connection
         if getattr(native, "_dynamic_secrets", ()):
             return BaseSyncDriver._single_call_pair(native, "execute_with_description", "execute_dml")
         return BaseSyncDriver._single_call_pair(native, "_fetch_rows", "_run_dml")
