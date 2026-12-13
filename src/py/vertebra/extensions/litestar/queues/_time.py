@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
 
 __all__ = (
     "_ensure_utc",
@@ -13,10 +12,10 @@ __all__ = (
 
 def _ensure_utc(value: datetime) -> datetime:
     """Return ``value`` normalized to UTC, assuming naive timestamps are UTC."""
-    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def _parse_dt(value: Any) -> datetime | None:
+def _parse_dt(value: object) -> datetime | None:
     """Parse an ISO-8601 string or ``datetime`` into a UTC-aware ``datetime``."""
     if value is None:
         return None

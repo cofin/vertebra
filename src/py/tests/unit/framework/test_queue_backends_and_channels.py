@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
+from unittest.mock import Mock, call
 
 import msgspec
 import pytest
@@ -28,7 +29,7 @@ from tests.unit.framework._queue_doubles import (
     InMemoryRESPQueueStoreDriver,
     StatefulAsyncQueueStore,
 )
-from vertebra._vertebra import ConnectionFailure, OperationalError, ProgrammingError
+from vertebra._vertebra import ConnectionFailure, OperationalError, ProgrammingError, SharedQueue
 from vertebra.db.adapters.oracle.queue import AsyncOracleQueueStore, SyncOracleQueueStore
 from vertebra.db.adapters.postgres import PostgreSQLConfig
 from vertebra.db.adapters.postgres.queue import AsyncPostgresQueueStore, SyncPostgresQueueStore
@@ -61,6 +62,12 @@ from vertebra.framework.queues import (
     ValkeyQueueBackend,
     task,
 )
+from vertebra.framework.queues._shm_ops import (
+    cas_delete_fenced_record,
+    cas_record_update,
+    drain_ring_wakeups,
+    emit_ring_wakeup,
+)
 from vertebra.framework.queues.backends import (
     ValkeyQueueBackend as BackendsValkeyQueueBackend,
 )
@@ -76,6 +83,53 @@ from vertebra.typing import (
     reset_dependency_cache,
 )
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+
+def test_shm_wakeup_overflow_and_drain() -> None:
+    ring = Mock(spec=SharedQueue)
+    ring.push.side_effect = [1, OverflowError]
+    emit_ring_wakeup(ring)
+    ring.wake.assert_not_called()
+    emit_ring_wakeup(ring)
+    assert ring.push.call_args_list == [call(b"\x01"), call(b"\x01")]
+    ring.wake.assert_called_once_with(False)
+    ring.pop.side_effect = [b"\x01", b"", None]
+    drain_ring_wakeups(ring)
+    assert ring.pop.call_count == 3
+
+
+def test_shm_update_retries_against_latest_record_and_stops_at_limit() -> None:
+    ring = Mock(spec=SharedQueue)
+
+    def increment(record: bytearray) -> bool:
+        record[0] += 1
+        return True
+
+    ring.get_record.side_effect = [b"a", b"d", b"f"]
+    ring.cas_record.side_effect = [False, True, False]
+    updated = cas_record_update(ring, "k", decode=bytearray, encode=bytes, mutate=increment)
+    assert updated == b"e"
+    assert ring.cas_record.call_args_list == [call("k", b"a", b"b"), call("k", b"d", b"e")]
+    assert cas_record_update(ring, "k", decode=bytearray, encode=bytes, mutate=increment, max_attempts=1) is None
+    assert ring.get_record.call_count == 3
+
+
+@pytest.mark.parametrize("raw", [None, b"other"])
+def test_shm_missing_or_rejected_record_never_writes(raw: bytes | None) -> None:
+    ring = Mock(spec=SharedQueue)
+    ring.get_record.return_value = raw
+    assert cas_record_update(ring, "k", decode=bytearray, encode=bytes, mutate=lambda _: False) is None
+    assert not cas_delete_fenced_record(ring, "k", matches=lambda value: value == b"owner")
+    ring.cas_record.assert_not_called()
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_shm_delete_compares_the_original_record_once(*, deleted: bool) -> None:
+    ring = Mock(spec=SharedQueue)
+    ring.get_record.return_value = b"owner"
+    ring.cas_record.return_value = deleted
+    assert cas_delete_fenced_record(ring, "k", matches=lambda value: value == b"owner") is deleted
+    ring.cas_record.assert_called_once_with("k", b"owner", None)
 
 
 @pytest.mark.anyio
@@ -431,6 +485,54 @@ async def test_native_queue_store_settings_and_dlq_replay(
     assert len(reclaimed_after_replay) == 1
     assert reclaimed_after_replay[0].task_id == "dlq-replay-task"
     await native_backend.ack(reclaimed_after_replay[0])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("payload", "expected"), [(b'{"sum":42}', {"sum": 42}), (b"\xff\x00", b"\xff\x00")])
+async def test_store_queue_result_preserves_binary_payloads(payload: bytes, expected: object) -> None:
+    store = StatefulAsyncQueueStore()
+    task_id = uuid.uuid4()
+    await store.enqueue(QueueEntry(job_id=str(task_id), queue="default", task_name="work", payload=b"", result=payload))
+    record = await StoreQueueBackend(store=store).get_task(task_id)
+    assert record is not None
+    assert record.result == expected
+
+
+@pytest.mark.anyio
+async def test_litestar_targeted_claim_requires_safe_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(StatefulAsyncQueueStore, "claim_job")
+    monkeypatch.delattr(StatefulAsyncQueueStore, "release")
+    backend = StoreQueueBackend(store=StatefulAsyncQueueStore())
+    first = await backend.enqueue("first", max_retries=0)
+    target = await backend.enqueue("second")
+
+    with pytest.raises(ImproperConfigurationError, match="claim_job.*release"):
+        await backend.claim_task(target.id)
+
+    claimed = await backend.claim_many(limit=2)
+    assert [(item.id, item.retry_count) for item in claimed] == [(first.id, 0), (target.id, 0)]
+
+
+@pytest.mark.anyio
+async def test_litestar_batch_claim_releases_a_retried_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A retry between lookup and batch claim must not change the caller's attempt."""
+    store = StatefulAsyncQueueStore()
+    backend = StoreQueueBackend(store=store)
+    task = await backend.enqueue("work", max_retries=3)
+    claim_job = store.claim_job
+    claim = store.claim
+    monkeypatch.delattr(StatefulAsyncQueueStore, "claim_job")
+
+    async def claim_after_retry(**kwargs: Any) -> list[QueueEntry]:
+        first = await claim_job(str(task.id), worker_id="competitor")
+        assert first is not None
+        assert await store.nack(first.job_id, attempt=first.attempt, error="retry", retry_delay_s=0.0)
+        return await claim(**kwargs)
+
+    monkeypatch.setattr(store, "claim", claim_after_retry)
+    assert await backend.claim_task(task.id, expected_retry_count=0) is None
+    available = await claim(queues=("default",), worker_id="next")
+    assert [(entry.job_id, entry.attempt) for entry in available] == [(str(task.id), 2)]
 
 
 @pytest.mark.anyio

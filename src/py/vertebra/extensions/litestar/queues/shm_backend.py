@@ -14,6 +14,12 @@ import msgspec
 from vertebra._vertebra import SharedQueue
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.extensions.litestar.queues._time import _ensure_utc, _parse_dt
+from vertebra.framework.queues._shm_ops import (
+    cas_delete_fenced_record,
+    cas_record_update,
+    drain_ring_wakeups,
+    emit_ring_wakeup,
+)
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -1237,17 +1243,13 @@ class _SharedQueueBackendImpl:
 
     async def reset_identity(self, key: str, *, expected_task_id: UUID | None = None) -> bool:
         """Delete a forever identity reservation, optionally fenced by expected_task_id."""
-        ring = self.ring
-        res_key = f"res:{key}"
-        if expected_task_id is None:
-            return ring.delete_record(res_key)
-        raw = ring.get_record(res_key)
-        if raw is None:
-            return False
-        existing = _bytes_to_reservation(raw)
-        if existing.task_id != expected_task_id:
-            return False
-        return ring.cas_record(res_key, raw, None)
+        return cas_delete_fenced_record(
+            self.ring,
+            f"res:{key}",
+            matches=None
+            if expected_task_id is None
+            else lambda raw: _bytes_to_reservation(raw).task_id == expected_task_id,
+        )
 
     async def notify_new_task(self, record: QueuedTaskRecord) -> None:
         """Signal local and cross-process worker waiters when record is due."""
@@ -1358,16 +1360,10 @@ class _SharedQueueBackendImpl:
             await asyncio.to_thread(ring.wait, slice_ms)
 
     def _emit_wakeup(self) -> None:
-        ring = self.ring
-        try:
-            ring.push(b"\x01")
-        except OverflowError:
-            ring.wake(False)
+        emit_ring_wakeup(self.ring)
 
     def _drain_wakeups(self) -> None:
-        ring = self.ring
-        while ring.pop() is not None:
-            pass
+        drain_ring_wakeups(self.ring)
 
     def _all_records_with_raw(self) -> list[tuple[str, bytes, QueuedTaskRecord]]:
         items: list[tuple[str, bytes, QueuedTaskRecord]] = []
@@ -1383,20 +1379,17 @@ class _SharedQueueBackendImpl:
         max_attempts: int = 1,
         notify: bool = False,
     ) -> QueuedTaskRecord | None:
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        for _ in range(max_attempts):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            record = _bytes_to_record(raw)
-            if not mutator(record):
-                return None
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                if notify:
-                    await self.notify_new_task(record)
-                return record
-        return None
+        record = cas_record_update(
+            self.ring,
+            f"task:{task_id}",
+            decode=_bytes_to_record,
+            encode=_record_to_bytes,
+            mutate=mutator,
+            max_attempts=max_attempts,
+        )
+        if record is not None and notify:
+            await self.notify_new_task(record)
+        return record
 
 
 class _SharedExecutionBackendImpl:

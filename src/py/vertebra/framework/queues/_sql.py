@@ -32,6 +32,7 @@ __all__ = (
     "_SqlQueueBackendBase",
     "decode_entry_envelope",
     "decode_envelope_bytes",
+    "decode_queue_result",
     "envelope_to_queue_entry",
     "error_type_and_message",
     "pop_dead_letter_entry",
@@ -85,6 +86,16 @@ def decode_entry_envelope(
     if attempt_override is not None:
         return msgspec.structs.replace(env, attempt=attempt)
     return env
+
+
+def decode_queue_result(result: object) -> Any:
+    """Decode JSON results while preserving opaque bytes and already-decoded values."""
+    if isinstance(result, bytes):
+        try:
+            return decode_json(result)
+        except msgspec.DecodeError:
+            return result
+    return result
 
 
 def error_type_and_message(error: Exception | str) -> tuple[str, str]:
@@ -465,18 +476,11 @@ class _SqlQueueBackendBase:
                 error=task.error,
                 completed_at=task.completed_at or 0.0,
             )
-        raw_result = task.get("result")
-        decoded_result = raw_result
-        if isinstance(raw_result, bytes):
-            try:
-                decoded_result = decode_json(raw_result)
-            except msgspec.DecodeError:
-                decoded_result = raw_result
         completed_ms = task.get("completed_at_ms")
         return TaskResultRecord(
             task_id=str(task["task_id"]),
             status=str(task["status"]),
-            result=decoded_result,
+            result=decode_queue_result(task.get("result")),
             error=str(task["error"]) if task.get("error") is not None else None,
             completed_at=(int(completed_ms) / 1000.0) if completed_ms is not None else 0.0,
         )
@@ -540,12 +544,6 @@ class _SqlQueueBackendBase:
 
 def _entry_to_task_record(entry: QueueEntry, *, status_override: str | None = None) -> TaskRecord:
     env = decode_entry_envelope(entry)
-    result_val: Any = entry.result
-    if isinstance(entry.result, bytes):
-        try:
-            result_val = decode_json(entry.result)
-        except msgspec.DecodeError:
-            result_val = entry.result
     return TaskRecord(
         task_id=entry.job_id,
         task_name=entry.task_name,
@@ -561,7 +559,7 @@ def _entry_to_task_record(entry: QueueEntry, *, status_override: str | None = No
         completed_at=(entry.completed_at_ms / 1000.0) if entry.completed_at_ms is not None else None,
         idempotency_key=env.idempotency_key or entry.headers.get("idempotency_key"),
         worker_id=entry.worker_id,
-        result=result_val,
+        result=decode_queue_result(entry.result),
         error=entry.error,
         envelope=env,
     )

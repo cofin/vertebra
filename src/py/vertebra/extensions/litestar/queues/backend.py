@@ -29,6 +29,7 @@ from vertebra.framework.di import (
     MissingProviderError,
     inspect_callable_bindings,
 )
+from vertebra.framework.queues._sql import decode_queue_result
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, lazy_exports
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -326,7 +327,7 @@ class StoreQueueBackend(BaseQueueBackend):
         expected_retry_count: int | None = None,
         expected_execution_ref: str | None = None,
     ) -> QueuedTaskRecord | None:
-        """Atomically claim and lease a specific due task by identifier."""
+        """Claim a due task directly or release unrelated jobs from a batch claim."""
         _ = expected_execution_ref
         target_id = str(task_id)
         expected_attempt = expected_retry_count + 1 if expected_retry_count is not None else None
@@ -338,6 +339,10 @@ class StoreQueueBackend(BaseQueueBackend):
                 expected_attempt=expected_attempt,
             )
             return _entry_to_record(claimed_entry, store_status="claimed") if claimed_entry is not None else None
+
+        if not isinstance(self._store, AsyncQueueReleaseCapable):
+            msg = "Targeted claims require a queue store with claim_job() or release() to preserve unrelated jobs"
+            raise ImproperConfigurationError(msg)
 
         existing = await self._store.get_entry(target_id)
         if existing is None:
@@ -359,20 +364,13 @@ class StoreQueueBackend(BaseQueueBackend):
         )
         matched: QueueEntry | None = None
         for entry in claimed_batch:
-            if entry.job_id == target_id:
+            if entry.job_id == target_id and (expected_attempt is None or entry.attempt == expected_attempt):
                 matched = entry
-            elif isinstance(self._store, AsyncQueueReleaseCapable):
+            else:
                 await self._store.release(
                     entry.job_id,
                     attempt=entry.attempt,
                     worker_id=self._claim_id,
-                )
-            else:
-                await self._store.nack(
-                    entry.job_id,
-                    attempt=entry.attempt,
-                    error="Requeued non-target batch item",
-                    retry_delay_s=0.0,
                 )
         return _entry_to_record(matched, store_status="claimed") if matched is not None else None
 
@@ -395,11 +393,9 @@ class StoreQueueBackend(BaseQueueBackend):
     ) -> QueuedTaskRecord | None:
         """Acknowledge a completed task with attempt fencing."""
         target_id = str(task_id)
-        if expected_retry_count is not None:
-            attempt = expected_retry_count + 1
-        else:
-            current = await self._store.get_entry(target_id)
-            attempt = current.attempt if current is not None else 1
+        attempt = await self._resolve_attempt(target_id, expected_retry_count)
+        if attempt is None:
+            return None
         acked = await self._store.ack(target_id, attempt=attempt)
         if not acked:
             return None
@@ -424,11 +420,9 @@ class StoreQueueBackend(BaseQueueBackend):
         """Record a failed task execution and schedule retry or immediate dead-lettering."""
         _ = queued_at
         target_id = str(task_id)
-        if expected_retry_count is not None:
-            attempt = expected_retry_count + 1
-        else:
-            current = await self._store.get_entry(target_id)
-            attempt = current.attempt if current is not None else 1
+        attempt = await self._resolve_attempt(target_id, expected_retry_count)
+        if attempt is None:
+            return None
 
         if not retry:
             delay_s: float | None = None
@@ -914,6 +908,12 @@ class StoreQueueBackend(BaseQueueBackend):
             previous_count = entry_count
             fetch_limit *= 2
 
+    async def _resolve_attempt(self, job_id: str, expected_retry_count: int | None) -> int | None:
+        if expected_retry_count is not None:
+            return expected_retry_count + 1
+        current = await self._store.get_entry(job_id)
+        return current.attempt if current is not None else None
+
     async def _get_entry_status(self, job_id: str) -> str | None:
         if isinstance(self._store, _EntryStatusStore):
             return await self._store.get_entry_status(job_id)
@@ -1153,7 +1153,7 @@ def _entry_to_record(entry: QueueEntry, *, store_status: str | None = None) -> Q
     retry_count = max(0, entry.attempt - 1)
     max_retries = max(0, entry.max_attempts - 1)
     status = _resolve_record_status(entry, store_status)
-    decoded_result: Any = decode_json(entry.result) if entry.result is not None else None
+    decoded_result = decode_queue_result(entry.result)
     if entry.payload:
         data = decode_json(entry.payload)
         if isinstance(data, dict):
