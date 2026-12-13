@@ -17,7 +17,9 @@ use crate::arrow_bridge::{
 };
 use crate::config::SqliteClientConfig;
 use crate::errors::SqliteClientError;
-use crate::value::{BoundParams, PipelineResultItem, QueryResult, SqliteValue, StatementOutcome};
+use crate::value::{
+    BoundParams, JsonColumn, PipelineResultItem, QueryResult, SqliteValue, StatementOutcome,
+};
 
 const MAX_CANCELLED_OP_IDS: usize = 4096;
 const STATEMENT_CACHE_CAPACITY: usize = 256;
@@ -193,9 +195,10 @@ impl WorkerSlot {
         sql: &str,
         params: &BoundParams,
         is_insert: impl FnOnce() -> bool,
+        json_columns: Option<&mut Vec<JsonColumn>>,
     ) -> Result<StatementOutcome, SqliteClientError> {
         self.with_conn(op_id, |conn, last_rowid| {
-            let res = run_statement(conn, sql, params, is_insert);
+            let res = run_statement(conn, sql, params, is_insert, json_columns);
             if res.is_ok()
                 && let Some(lr) = last_rowid
             {
@@ -402,26 +405,22 @@ fn run_statement(
     sql: &str,
     params: &BoundParams,
     is_insert: impl FnOnce() -> bool,
+    json_columns: Option<&mut Vec<JsonColumn>>,
 ) -> Result<StatementOutcome, SqliteClientError> {
     let mut stmt = conn
         .prepare_cached(sql)
         .map_err(SqliteClientError::from_rusqlite)?;
     params.bind_to_stmt(&mut stmt)?;
 
-    let col_count = stmt.column_count();
     let read_only = stmt.readonly();
     let before = conn.total_changes();
-    let columns = (col_count > 0).then(|| {
-        stmt.column_names()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-    });
     let mut rows_out = Vec::new();
-
     let mut rows = stmt.raw_query();
+    // SQLite can reprepare a cached statement on its first step after a schema change.
+    let mut col_count = 0;
     while let Some(row) = rows.next().map_err(SqliteClientError::from_rusqlite)? {
         if col_count == 0 {
-            continue;
+            col_count = row.as_ref().column_count();
         }
         let mut row_values = Vec::with_capacity(col_count);
         for i in 0..col_count {
@@ -431,6 +430,20 @@ fn run_statement(
         rows_out.push(row_values);
     }
     drop(rows);
+
+    let columns = (stmt.column_count() > 0).then(|| {
+        if let Some(types) = json_columns {
+            types.reserve(stmt.column_count());
+            stmt.columns()
+                .map(|col| {
+                    types.push(JsonColumn::classify(col.name(), col.decl_type()));
+                    col.name().to_owned()
+                })
+                .collect()
+        } else {
+            stmt.column_names().map(str::to_owned).collect()
+        }
+    });
 
     let changed = conn.total_changes() != before;
     let rowcount = if read_only {
@@ -983,6 +996,17 @@ impl SqlitePool {
         sql: &str,
         params: BoundParams,
     ) -> Result<StatementOutcome, SqliteClientError> {
+        self.run_with_json_columns(op_id, sql, params, None)
+    }
+
+    /// Collect declared JSON types only for projections that use this metadata.
+    pub(crate) fn run_with_json_columns(
+        &self,
+        op_id: u64,
+        sql: &str,
+        params: BoundParams,
+        json_columns: Option<&mut Vec<JsonColumn>>,
+    ) -> Result<StatementOutcome, SqliteClientError> {
         self.ensure_open(op_id)?;
         let reader_eligible =
             !self.readers.is_empty() && !self.in_transaction.load(Ordering::Acquire);
@@ -993,12 +1017,18 @@ impl SqlitePool {
         } else {
             &self.writer
         };
-        slot.run_statement(op_id, sql, &params, || {
-            known.map_or_else(
-                || self.statement_facts(sql).is_insert,
-                |facts| facts.is_insert,
-            )
-        })
+        slot.run_statement(
+            op_id,
+            sql,
+            &params,
+            || {
+                known.map_or_else(
+                    || self.statement_facts(sql).is_insert,
+                    |facts| facts.is_insert,
+                )
+            },
+            json_columns,
+        )
     }
 
     /// Run one statement once per parameter set and report the total changed-row count.
@@ -1266,6 +1296,44 @@ impl Drop for SqlitePool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_statement_reloads_json_metadata_after_schema_change() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE docs(json_label TEXT); INSERT INTO docs VALUES ('[1]');")
+            .unwrap();
+        let select = |db: &mut Connection| {
+            let mut kinds = Vec::new();
+            let outcome = run_statement(
+                db,
+                "SELECT * FROM docs",
+                &BoundParams::Empty,
+                || false,
+                Some(&mut kinds),
+            )
+            .unwrap();
+            (outcome, kinds)
+        };
+        assert_eq!(select(&mut db).1, [JsonColumn::Plain]);
+        db.execute_batch("ALTER TABLE docs ADD COLUMN data jSoN DEFAULT '[2]';")
+            .unwrap();
+        let (result, kinds) = select(&mut db);
+        assert_eq!(result.columns.unwrap(), ["json_label", "data"]);
+        assert_eq!(
+            result.rows[0],
+            [
+                SqliteValue::Text("[1]".into()),
+                SqliteValue::Text("[2]".into())
+            ]
+        );
+        assert_eq!(kinds, [JsonColumn::Plain, JsonColumn::Declared]);
+        db.execute_batch("DELETE FROM docs; ALTER TABLE docs DROP COLUMN json_label;")
+            .unwrap();
+        let (empty, kinds) = select(&mut db);
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.columns.unwrap(), ["data"]);
+        assert_eq!(kinds, [JsonColumn::Declared]);
+    }
 
     #[test]
     fn is_read_only_sql_lexical_classification() {

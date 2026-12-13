@@ -1045,7 +1045,7 @@ fn test_bound_params_rejects_generator_and_non_str_key() {
 #[test]
 fn test_sqlite_value_conversion_order() {
     Python::attach(|py| {
-        let cases: [(&std::ffi::CStr, SqliteValue); 12] = [
+        let cases: [(&std::ffi::CStr, SqliteValue); 11] = [
             (c"True", SqliteValue::Integer(1)),
             (c"False", SqliteValue::Integer(0)),
             (c"1", SqliteValue::Integer(1)),
@@ -1066,13 +1066,26 @@ fn test_sqlite_value_conversion_order() {
                 c"__import__('decimal').Decimal('1.5')",
                 SqliteValue::Text("1.5".to_string()),
             ),
-            (c"{'a': 1}", SqliteValue::Text("{\"a\": 1}".to_string())),
         ];
 
         for (expr, expected) in cases {
             let obj = py.eval(expr, None, None).expect("eval value");
             let actual = SqliteValue::from_py(&obj).expect("convert value");
             assert_eq!(actual, expected, "mismatch for {expr:?}");
+        }
+
+        for (expr, expected) in [
+            (c"{'a': 1}", serde_json::json!({"a": 1})),
+            (c"[1, 2]", serde_json::json!([1, 2])),
+        ] {
+            let obj = py.eval(expr, None, None).unwrap();
+            let SqliteValue::Text(text) = SqliteValue::from_py(&obj).unwrap() else {
+                panic!("expected JSON text for {expr:?}");
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                expected
+            );
         }
 
         let big_int = py.eval(c"2**70", None, None).expect("eval big int");

@@ -3,21 +3,24 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySequence, PyString, PyTuple};
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
 use vertebra_db::py_async::{
-    TaskAwaitable, construct_py_arrow_cursor, spawn_rust_db_task_with_attr_and_cancel,
+    TaskAwaitable, construct_py_arrow_cursor, raw_status, spawn_rust_db_task_with_attr_and_cancel,
+    vec_to_raw_response,
 };
 use vertebra_db::py_broker::next_shm_name;
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
+use vertebra_db::wire_encode::{RowWireEncoder, WireOutputFormat, encode_rows};
 
 use crate::arrow_bridge::{ArrowResultPayload, decode_arrow_ipc_or_vtbarrow};
 use crate::config::{SqliteClientConfig, SqliteSynchronous};
 use crate::cursor::{AsyncSQLiteCursor, SyncSQLiteCursor, rows_to_py_list};
 use crate::errors::SqliteClientError;
-use crate::value::{BoundParams, StatementOutcome};
+use crate::value::{BoundParams, SqliteRowsWireEncoder, StatementOutcome};
 use crate::worker::SqlitePool;
 
 pub(crate) const SQLITE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_sqlite_completion_drainer";
@@ -161,16 +164,80 @@ fn names_to_py_tuple<'py>(py: Python<'py>, columns: &[String]) -> PyResult<Bound
     )
 }
 
+fn raw_json_mode(mode: &str) -> PyResult<bool> {
+    match mode {
+        "decode" => Ok(false),
+        "raw" => Ok(true),
+        _ => Err(PyValueError::new_err(
+            "json_decode_mode must be 'decode' or 'raw'",
+        )),
+    }
+}
+
 fn outcome_to_rows<'py>(
     py: Python<'py>,
-    outcome: StatementOutcome,
+    result: SqliteRowsWireEncoder,
 ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyTuple>)> {
-    let Some(columns) = outcome.columns else {
-        return Ok((PyList::empty(py), PyTuple::empty(py)));
+    let names = names_to_py_tuple(py, result.column_names())?;
+    let rows = if result.json_columns.is_empty() {
+        rows_to_py_list(py, result.outcome.rows)?
+    } else {
+        result.to_raw_rows(py)?
     };
-    let names = names_to_py_tuple(py, &columns)?;
-    let rows = rows_to_py_list(py, outcome.rows)?;
     Ok((rows, names))
+}
+
+/// Project the result after releasing the SQLite connection, while Python is detached.
+fn query_projected<T>(
+    pool: &SqlitePool,
+    op_id: u64,
+    sql: &str,
+    params: BoundParams,
+    track_json: bool,
+    project: impl FnOnce(SqliteRowsWireEncoder) -> T,
+) -> Result<(i64, T), SqliteClientError> {
+    let mut json_columns = Vec::new();
+    let outcome =
+        pool.run_with_json_columns(op_id, sql, params, track_json.then_some(&mut json_columns))?;
+    let rowid = outcome.lastrowid.unwrap_or(0);
+    Ok((
+        rowid,
+        project(SqliteRowsWireEncoder {
+            outcome,
+            json_columns,
+        }),
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum WireQuery {
+    Rows(WireOutputFormat),
+    JsonValue,
+}
+
+impl WireQuery {
+    fn encode(self, rows: SqliteRowsWireEncoder) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Self::Rows(format) => encode_rows(&rows, format).map(Some),
+            Self::JsonValue => rows.into_raw_json_value(),
+        }
+    }
+
+    fn response(
+        self,
+        py: Python<'_>,
+        encoded: Result<Option<Vec<u8>>, String>,
+        status: u16,
+    ) -> PyResult<Py<PyAny>> {
+        let Some(data) = encoded.map_err(PyValueError::new_err)? else {
+            return Ok(py.None());
+        };
+        let format = match self {
+            Self::Rows(format) => format,
+            Self::JsonValue => WireOutputFormat::JsonBytes,
+        };
+        Ok(vec_to_raw_response(py, data, format, status)?.unbind())
+    }
 }
 
 fn outcome_to_dicts<'py>(
@@ -235,14 +302,43 @@ impl SyncSQLiteClient {
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<StatementOutcome> {
+        self.run_projected(py, sql, params, false, |rows| rows.outcome)
+    }
+
+    fn run_projected<T: Send>(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        track_json: bool,
+        project: impl FnOnce(SqliteRowsWireEncoder) -> T + Send,
+    ) -> PyResult<T> {
         let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
         let pool = &self.pool;
-        let outcome = py
-            .detach(|| pool.run(sql, bound))
+        let (rowid, value) = py
+            .detach(|| query_projected(pool, pool.next_op_id(), sql, bound, track_json, project))
             .map_err(|e| e.into_py_err(py))?;
-        self.last_statement_rowid
-            .store(outcome.lastrowid.unwrap_or(0), Ordering::Release);
-        Ok(outcome)
+        self.last_statement_rowid.store(rowid, Ordering::Release);
+        Ok(value)
+    }
+
+    fn fetch_response(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        let encoded = self.run_projected(
+            py,
+            sql,
+            params,
+            matches!(query, WireQuery::Rows(_)),
+            |rows| query.encode(rows),
+        )?;
+        query.response(py, encoded, status)
     }
 }
 
@@ -477,15 +573,76 @@ impl SyncSQLiteClient {
         SyncSQLiteCursor::new(Arc::clone(&self.pool), lazy_begin)
     }
 
-    #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
+    #[pyo3(signature = (sql, params = None, *, json_decode_mode="decode"), text_signature = "($self, sql, params=(), *, json_decode_mode='decode')")]
     pub fn fetch_rows<'py>(
         &self,
         py: Python<'py>,
         sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
+        params: Option<&Bound<'_, PyAny>>,
+        json_decode_mode: &str,
     ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyTuple>)> {
-        let outcome = self.run_once(py, sql, params)?;
-        outcome_to_rows(py, outcome)
+        let raw = raw_json_mode(json_decode_mode)?;
+        let rows = self.run_projected(py, sql, params, raw, std::convert::identity)?;
+        outcome_to_rows(py, rows)
+    }
+
+    #[pyo3(signature = (sql, params, schema_type, *, json_decode_mode="decode"))]
+    pub fn fetch_structs<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        schema_type: &Bound<'py, PyAny>,
+        json_decode_mode: &str,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let raw = raw_json_mode(json_decode_mode)?;
+        let rows = self.run_projected(py, sql, params, raw, std::convert::identity)?;
+        rows.to_structs(py, schema_type)
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    pub fn fetch_json_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_response(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    pub fn fetch_msgpack_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_response(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    pub fn fetch_raw_json_value<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_response(py, sql, params, status, WireQuery::JsonValue)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
@@ -540,6 +697,40 @@ impl AsyncSQLiteClient {
     where
         M: FnOnce(Python<'_>, StatementOutcome) -> PyResult<Py<PyAny>> + Send + 'static,
     {
+        self.spawn_projected(py, sql, params, false, |rows| rows.outcome, map_ok)
+    }
+
+    fn fetch_response<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        let status = raw_status(status)?;
+        self.spawn_projected(
+            py,
+            sql,
+            params,
+            matches!(query, WireQuery::Rows(_)),
+            move |rows| query.encode(rows),
+            move |py, encoded| query.response(py, encoded, status),
+        )
+    }
+
+    fn spawn_projected<'py, T: Send + 'static, M>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        track_json: bool,
+        project: impl FnOnce(SqliteRowsWireEncoder) -> T + Send + 'static,
+        map_ok: M,
+    ) -> PyResult<Bound<'py, TaskAwaitable>>
+    where
+        M: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
+    {
         let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
         let pool = Arc::clone(&self.pool);
         let sql_owned = sql.to_string();
@@ -550,13 +741,15 @@ impl AsyncSQLiteClient {
         spawn_rust_db_task_with_attr_and_cancel(
             py,
             async move {
-                tokio::task::spawn_blocking(move || pool.run_with_op_id(op_id, &sql_owned, bound))
-                    .await
-                    .map_err(|e| SqliteClientError::operational(e.to_string()))?
+                tokio::task::spawn_blocking(move || {
+                    query_projected(&pool, op_id, &sql_owned, bound, track_json, project)
+                })
+                .await
+                .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
-            move |py, outcome| {
-                last_rowid.store(outcome.lastrowid.unwrap_or(0), Ordering::Release);
-                map_ok(py, outcome)
+            move |py, (rowid, value)| {
+                last_rowid.store(rowid, Ordering::Release);
+                map_ok(py, value)
             },
             |py, err| err.into_py_err(py),
             move || {
@@ -998,17 +1191,91 @@ impl AsyncSQLiteClient {
         AsyncSQLiteCursor::new(Arc::clone(&self.pool), lazy_begin)
     }
 
-    #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
+    #[pyo3(signature = (sql, params = None, *, json_decode_mode="decode"), text_signature = "($self, sql, params=(), *, json_decode_mode='decode')")]
     pub fn fetch_rows<'py>(
         &self,
         py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
+        json_decode_mode: &str,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        self.spawn_single_call(py, sql, params, |py, outcome| {
-            let (rows, names) = outcome_to_rows(py, outcome)?;
-            Ok((rows, names).into_pyobject(py)?.into_any().unbind())
+        let raw = raw_json_mode(json_decode_mode)?;
+        self.spawn_projected(py, sql, params, raw, std::convert::identity, |py, rows| {
+            Ok(outcome_to_rows(py, rows)?
+                .into_pyobject(py)?
+                .into_any()
+                .unbind())
         })
+    }
+
+    #[pyo3(signature = (sql, params, schema_type, *, json_decode_mode="decode"))]
+    pub fn fetch_structs<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        schema_type: Py<PyAny>,
+        json_decode_mode: &str,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        let raw = raw_json_mode(json_decode_mode)?;
+        self.spawn_projected(
+            py,
+            sql,
+            params,
+            raw,
+            std::convert::identity,
+            move |py, rows| {
+                Ok(rows
+                    .to_structs(py, schema_type.bind(py))?
+                    .into_any()
+                    .unbind())
+            },
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    pub fn fetch_json_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        self.fetch_response(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    pub fn fetch_msgpack_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        self.fetch_response(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    pub fn fetch_raw_json_value<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        self.fetch_response(py, sql, params, status, WireQuery::JsonValue)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]

@@ -19,6 +19,8 @@ from vertebra._vertebra import (
     LeaseBroker,
     NotFoundError,
     ProgrammingError,
+    RawJsonResponse,
+    RawMsgPackResponse,
 )
 from vertebra.db.adapters.sqlite import (
     AsyncSQLiteDriver,
@@ -29,6 +31,117 @@ from vertebra.db.arrow import ArrowCursor
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_wire_rows_and_json_markers(mode: Literal["sync", "async"]) -> None:
+    """Declared JSON and JSON expressions retain structure while plain TEXT retains its spelling."""
+    client = SyncSQLiteClient() if mode == "sync" else AsyncSQLiteClient()
+    try:
+        await settle(mode, client.execute("CREATE TABLE docs (payload JSON, json_name TEXT, raw BLOB)"))
+        for value in ({"id": 1}, [2, 3]):
+            await settle(mode, client.execute("INSERT INTO docs VALUES (?, ?, ?)", (value, "[4]", b"abcd")))
+        sql = (
+            "SELECT payload, json_name, raw, json_object('v', 1), json_array(2) AS json_arr, "
+            "json_array(3) AS ordinary FROM docs ORDER BY rowid"
+        )
+        response = await settle(mode, client.fetch_json_bytes(sql, status=201))
+        assert isinstance(response, RawJsonResponse)
+        assert response.status == 201
+        expected = [
+            {
+                "payload": value,
+                "json_name": "[4]",
+                "raw": "YWJjZA==",
+                "json_object('v', 1)": {"v": 1},
+                "json_arr": [2],
+                "ordinary": "[3]",
+            }
+            for value in ({"id": 1}, [2, 3])
+        ]
+        assert msgspec.json.decode(response.buffer_view()) == expected
+        packed = await settle(mode, client.fetch_msgpack_bytes(sql))
+        assert isinstance(packed, RawMsgPackResponse)
+        assert msgspec.msgpack.decode(packed.buffer_view()) == [{**item, "raw": b"abcd"} for item in expected]
+        rows, names = await settle(mode, client.fetch_rows(sql, json_decode_mode="raw"))
+        assert names == tuple(expected[0])
+        assert isinstance(rows[0][0], msgspec.Raw)
+        assert bytes(rows[0][0]) == b'{"id":1}'
+        assert bytes(rows[1][0]) == b"[2,3]"
+        assert rows[0][1:3] == ("[4]", b"abcd")
+        assert bytes(rows[0][3]) == b'{"v":1}'
+        assert bytes(rows[0][4]) == b"[2]"
+        assert rows[0][5] == "[3]"
+        assert (await settle(mode, client.fetch_rows("SELECT payload FROM docs ORDER BY rowid")))[0] == [
+            ('{"id":1}',),
+            ("[2,3]",),
+        ]
+    finally:
+        await settle(mode, client.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_raw_json_scalar_and_validation(mode: Literal["sync", "async"]) -> None:
+    """A scalar response distinguishes SQL NULL, no rows, and invalid JSON."""
+    client = SyncSQLiteClient() if mode == "sync" else AsyncSQLiteClient()
+    try:
+        response = await settle(mode, client.fetch_raw_json_value("SELECT json_object('a', :v)", {"v": 1}))
+        assert isinstance(response, RawJsonResponse)
+        assert bytes(response.buffer_view()) == b'{"a":1}'
+        assert await settle(mode, client.fetch_raw_json_value("SELECT 1 WHERE 0")) is None
+        null = await settle(mode, client.fetch_raw_json_value("SELECT NULL"))
+        assert isinstance(null, RawJsonResponse)
+        assert bytes(null.buffer_view()) == b"null"
+        for query in ("SELECT 1, 2", "SELECT 1, 2 WHERE 0", "SELECT NULL UNION ALL SELECT NULL", "SELECT '1,2'"):
+            with pytest.raises(ValueError):
+                await settle(mode, client.fetch_raw_json_value(query))
+        await settle(mode, client.execute("CREATE TABLE docs (payload JSON)"))
+        insert = "INSERT INTO docs VALUES ('1,2')"
+        for fetch in (client.fetch_json_bytes, client.fetch_msgpack_bytes, client.fetch_raw_json_value):
+            with pytest.raises(ValueError, match="status"):
+                await settle(mode, fetch(insert, status=600))
+        with pytest.raises(ValueError, match="json_decode_mode"):
+            await settle(mode, client.fetch_rows(insert, json_decode_mode="bad"))
+        assert await settle(mode, client.fetch_value("SELECT count(*) FROM docs")) == 0
+        await settle(mode, client.execute(insert))
+        with pytest.raises(ValueError, match="JSON"):
+            await settle(mode, client.fetch_rows("SELECT payload FROM docs", json_decode_mode="raw"))
+        for fetch in (client.fetch_json_bytes, client.fetch_msgpack_bytes):
+            with pytest.raises(ValueError, match="JSON"):
+                await settle(mode, fetch("SELECT payload FROM docs"))
+    finally:
+        await settle(mode, client.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_fetch_structs(mode: Literal["sync", "async"]) -> None:
+    """The shared hydration plan supports permutations, keyword-only fields and default gaps."""
+
+    class Item(msgspec.Struct, frozen=True, gc=False):
+        a: int
+        b: int = 0
+        c: int = 0
+
+    class Document(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+        value: int
+        json_data: msgspec.Raw
+
+    client = SyncSQLiteClient() if mode == "sync" else AsyncSQLiteClient()
+    try:
+        assert await settle(mode, client.fetch_structs("SELECT 2 AS b, ? AS a", (1,), Item)) == [Item(1, 2)]
+        assert await settle(mode, client.fetch_structs("SELECT 3 AS c, 1 AS a", None, Item)) == [Item(1, c=3)]
+        with pytest.raises(TypeError, match="uplicate"):
+            await settle(mode, client.fetch_structs("SELECT 2 AS a, 1 AS a", None, Item))
+        sql = "SELECT json_array(1, 2) AS json_data, 3 AS value"
+        docs = await settle(mode, client.fetch_structs(sql, None, Document, json_decode_mode="raw"))
+        assert docs[0].value == 3
+        assert isinstance(docs[0].json_data, msgspec.Raw)
+        assert bytes(docs[0].json_data) == b"[1,2]"
+    finally:
+        await settle(mode, client.close())
 
 
 @pytest.mark.anyio
