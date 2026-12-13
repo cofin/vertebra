@@ -1,5 +1,5 @@
 import { getContext, setContext } from "svelte";
-import { type Readable, writable } from "svelte/store";
+import { derived, type Readable, writable } from "svelte/store";
 import { HttpClient } from "../client/client";
 import type { ClientConfig } from "../client/types";
 import { createSequencedRunner, runTrackedMutation } from "../internal/async_runner";
@@ -31,20 +31,14 @@ export interface SvelteMutationResult<TInput, TOutput> extends Readable<SvelteMu
 }
 
 function selectField<TState, TValue>(source: Readable<TState>, selector: (state: TState) => TValue): Readable<TValue> {
-  return {
-    subscribe(run, invalidate) {
-      let hasValue = false;
-      let current: TValue;
-      return source.subscribe((state) => {
-        const next = selector(state);
-        if (hasValue && Object.is(current, next)) return;
-        if (hasValue) invalidate?.();
-        hasValue = true;
-        current = next;
-        run(next);
-      });
-    },
-  };
+  let current: TValue;
+  return derived(source, (state, set) => {
+    const next = selector(state);
+    if (!Object.is(current, next)) {
+      current = next;
+      set(next);
+    }
+  });
 }
 
 export function setClient(config: ClientConfig): HttpClient {
