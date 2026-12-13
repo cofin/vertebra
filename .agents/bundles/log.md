@@ -2,6 +2,7 @@
 
 ## 2026-12-12
 
+- 2026-12-12 `setup`: Aligned the bundle. `workflow.md` comments now sit above their commands and the Fast Chapter Gate no longer names release-gate targets; `mounted-vertebra-apps.md` is indexed; ch02 planner notes carry the required sections; four knowledge chapters now cite the native PyO3 `Router` in place of the deleted `_route_matcher.py`.
 - 2026-12-12 `sync`: Closed 0 task(s), recorded 31 commit(s), freed 0 claim(s), updated 2 file(s).
 - 2026-12-12 `sync`: Closed 0 task(s), recorded 39 commit(s), freed 0 claim(s), updated 2 file(s).
 - 2026-12-12 `archive`: perf-headroom (Non-Breaking Performance and Cleanup Headroom) — superseded by clean-break-overhaul; research preserved under specs/clean-break-overhaul/research/ and removed from specs/

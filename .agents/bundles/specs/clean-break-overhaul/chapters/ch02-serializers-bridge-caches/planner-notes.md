@@ -40,3 +40,48 @@
    - **R-05 (`ch02:t11`)**: Guarded `django/orm.py` direct `PyObject_VectorcallDict` dispatch with exact key-subset checks (`r.keys() <= field_set`) instead of length equality, and ordered `is_typed_dict(schema_type)` before `isinstance(first, schema_type)` and `plan.hydrate_rows` in `sqlspec/_driver/base.py`.
    - **R-06 (`ch02:t05`, `ch02:t07`)**: Added default `enc_hook: Callable[[Any], Any] | None = None` to `encode_json_into_arena`/`encode_msgpack_into_arena`, wrapped WASM decode inside `try ... finally: mv.release()` with view-alias detachment, widened `ch02:t07`'s `wasm/__init__.py` `read_set` to lines `42-125` to cover `WASMModuleConfig`, and cleaned `t07` prose.
    - **R-07 (`ch02/spec.md`, `ch02:t07`, `ch02:t10`, `ch02:t13`, `ch02:t26`)**: Fixed `ch02:t10`'s stubtest command to `uv run --no-sync python -m mypy.stubtest vertebra._vertebra`. Added all Step 2 Python tasks (`ch02:t03`, `ch02:t20`–`ch02:t25`) alongside Step 3 tasks in `ch02:t10`'s `depends_on` to enforce the Step 4 `make dev-ext EXT=core` barrier. Added `ch02:t11` and `ch02:t13` to `ch02:t26`'s `depends_on` so Step 6 waits for every prior task in the chapter, and aligned the eleven-file `ch02 -> ch01` handoff inventory with `ch01`'s live task manifests.
+
+## Files Written
+
+- [`spec.md`](spec.md)
+- [`planner-notes.md`](planner-notes.md)
+- `tasks/t01`–`tasks/t28` task worksheets (listed under Task Summaries)
+
+## Task Summaries
+
+- [`t01-msgspec-floor-guards-numpy`](tasks/t01-msgspec-floor-guards-numpy.md): Bump msgspec>=0.23.0, adopt is_struct/is_struct_type & cache NumPy handles
+- [`t02-typing-gc-default-and-core-locks`](tasks/t02-typing-gc-default-and-core-locks.md): Flip BaseStruct/FrozenBaseStruct to gc=True & lock _typing.py and TypeDispatcher caches
+- [`t03-schema-typeddict-typeform-and-lock`](tasks/t03-schema-typeddict-typeform-and-lock.md): Adopt TypeForm, TypedDict msgspec.convert & lock _MSGSPEC_FIELD_CACHE in utils/schema.py
+- [`t04-thread-local-encoder-pool-and-json-codecs`](tasks/t04-thread-local-encoder-pool-and-json-codecs.md): Unify thread-local encoder pool & upgrade JSONSerializer codecs
+- [`t05-msgpack-pool-ext-and-zero-copy-arena`](tasks/t05-msgpack-pool-ext-and-zero-copy-arena.md): Wire MsgPackSerializer ext_hook/pool & _zero_copy.py O(1) probes and bounded registry
+- [`t06-jsonrpc-raw-and-queue-dataclass-keys`](tasks/t06-jsonrpc-raw-and-queue-dataclass-keys.md): Adopt msgspec.Raw in agent/core/jsonrpc.py & normalize dataclass queue keys
+- [`t07-envelope-buffer-copy-reduction`](tasks/t07-envelope-buffer-copy-reduction.md): Cut envelope buffer copies in cache/_keys.py, broker/dbrpc.py & wasm/__init__.py
+- [`t08-msgspec-bridge-l1-l2-lru-and-safety`](tasks/t08-msgspec-bridge-l1-l2-lru-and-safety.md): Rebuild msgspec_bridge.rs L1/L2/LRU cache, TypeDispatchEntry & free-threaded safety
+- [`t09-msgspec-bridge-permutation-pydantic-decode-with`](tasks/t09-msgspec-bridge-permutation-pydantic-decode-with.md): Add ColumnPermutationPlan, zero-copy Pydantic decode & decode_with helpers in msgspec_bridge.rs
+- [`t10-request-wsgi-decode-with-and-stubs`](tasks/t10-request-wsgi-decode-with-and-stubs.md): Expose Request.decode_with & WsgiInput.decode_with and update _vertebra.pyi stubs
+- [`t11-sqlspec-django-no-tuple-rebuilds`](tasks/t11-sqlspec-django-no-tuple-rebuilds.md): Remove per-row tuple rebuilds in sqlspec/_driver/base.py and django/orm.py
+- [`t12-fastapi-compiled-route-decoder`](tasks/t12-fastapi-compiled-route-decoder.md): Cache compiled body_decoder on FastAPI CompiledRoute via request.decode_with
+- [`t13-alchemy-cache-msgpack-ext`](tasks/t13-alchemy-cache-msgpack-ext.md): Adopt msgspec.msgpack.Ext in extensions/alchemy/cache.py
+- [`t14-openapi-batch-schema-components`](tasks/t14-openapi-batch-schema-components.md): Batch OpenAPI schema_components resolution in framework/openapi.py
+- [`t15-queues-single-pass-typed-decode`](tasks/t15-queues-single-pass-typed-decode.md): Switch queue backends to single-pass typed decode_json
+- [`t16-a2a-to-builtins-and-typed-decode`](tasks/t16-a2a-to-builtins-and-typed-decode.md): Replace A2A encode-decode roundtrips with to_json_builtins & typed decode_json
+- [`t17-acp-to-builtins`](tasks/t17-acp-to-builtins.md): Replace ACP client, service, and proxy encode-decode roundtrips with to_json_builtins
+- [`t18-agent-workflow-confirmation-gemini-to-builtins`](tasks/t18-agent-workflow-confirmation-gemini-to-builtins.md): Replace confirmation, workflow, and Gemini Live roundtrips with to_json_builtins
+- [`t19-cli-acp-to-builtins-and-fixture-decode-lines`](tasks/t19-cli-acp-to-builtins-and-fixture-decode-lines.md): Replace CLI ACP roundtrip with to_json_builtins & use decode_json_lines in fixtures
+- [`t20-lock-remaining-module-caches`](tasks/t20-lock-remaining-module-caches.md): Lock remaining shared module caches & adopt is_struct in sqlspec config
+- [`t21-gc-audit-server`](tasks/t21-gc-audit-server.md): Audit explicit gc=False structs & is_struct checks across vertebra.server
+- [`t22-gc-audit-framework`](tasks/t22-gc-audit-framework.md): Audit explicit gc=False structs & is_struct checks across vertebra.framework
+- [`t23-gc-audit-db`](tasks/t23-gc-audit-db.md): Audit explicit gc=False structs & is_struct checks across vertebra.db
+- [`t24-gc-audit-extensions`](tasks/t24-gc-audit-extensions.md): Audit explicit gc=False structs & is_struct checks across vertebra.extensions
+- [`t25-gc-audit-agent`](tasks/t25-gc-audit-agent.md): Audit explicit gc=False structs & is_struct checks across vertebra.agent
+- [`t26-gc-audit-build-cli-storage-telemetry-and-guard`](tasks/t26-gc-audit-build-cli-storage-telemetry-and-guard.md): Audit remaining build/cli/storage/telemetry/testing gc=False structs & add AST GC guard
+- [`t27-mcp-tool-bindings-from-resolved-hints`](tasks/t27-mcp-tool-bindings-from-resolved-hints.md): Resolve MCP tool dependency bindings from the hints the Tool resolved at construction
+- [`t28-a2a-bridge-test-asserts-wire-shape`](tasks/t28-a2a-bridge-test-asserts-wire-shape.md): Assert the A2A bridge request by its JSON wire shape
+
+## Root Spec Issues
+
+- The eleven-file `ch02 -> ch01` handoff and the Step 1–3 chapter order in finding 7 bind the root spec's chapter sequencing; `ch01` task manifests list the same files.
+
+## Open Questions
+
+None.
