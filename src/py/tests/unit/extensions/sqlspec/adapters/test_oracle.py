@@ -437,7 +437,7 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
         ):
             assert d1 is not d2
             assert isinstance(d1, SQLSpecOracleSyncDriver)
-            d1._open_streams.append(stream)
+            d1._register_open_stream(stream)
             d1.begin()
             in_tx_before = conn.in_transaction
             assert in_tx_before is True
@@ -480,7 +480,7 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
         async with async_cfg.provide_session() as a1, async_cfg.provide_session() as a2:
             assert a1 is not a2
             assert isinstance(a1, SQLSpecOracleAsyncDriver)
-            a1._open_streams.append(async_stream)
+            a1._register_open_stream(async_stream)
             await a1.begin()
             async_in_tx_before = async_conn.in_transaction
             assert async_in_tx_before is True

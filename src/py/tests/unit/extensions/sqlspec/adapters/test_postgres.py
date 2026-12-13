@@ -204,7 +204,7 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
         ):
             assert d1 is not d2
             assert isinstance(d1, SQLSpecPostgresSyncDriver)
-            d1._open_streams.append(stream)
+            d1._register_open_stream(stream)
             d1.begin()
             assert d1.connection.in_transaction is True
             if raise_on_exit:
@@ -243,7 +243,7 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
         async with async_cfg.provide_session() as a1, async_cfg.provide_session() as a2:
             assert a1 is not a2
             assert isinstance(a1, SQLSpecPostgresAsyncDriver)
-            a1._open_streams.append(async_stream)
+            a1._register_open_stream(async_stream)
             await a1.begin()
             assert a1.connection.in_transaction is True
             if raise_on_exit:

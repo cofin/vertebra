@@ -521,7 +521,7 @@ async def test_mysql_session_exit_closes_streams_when_rollback_raises_and_chains
     )
     sync_stream = TrackingStream()
     with pytest.raises(ValueError, match="body boom") as sync_exc_info, sync_cfg.provide_session() as s_drv:
-        s_drv._open_streams.append(sync_stream)
+        s_drv._register_open_stream(sync_stream)
         s_drv.begin()
         raise ValueError("body boom")
     assert sync_stream.closed is True
@@ -539,7 +539,7 @@ async def test_mysql_session_exit_closes_streams_when_rollback_raises_and_chains
     async_stream = TrackingStream()
     with pytest.raises(ValueError, match="async body boom") as async_exc_info:
         async with async_cfg.provide_session() as a_drv:
-            a_drv._open_streams.append(async_stream)
+            a_drv._register_open_stream(async_stream)
             await a_drv.begin()
             raise ValueError("async body boom")
     assert async_stream.closed is True

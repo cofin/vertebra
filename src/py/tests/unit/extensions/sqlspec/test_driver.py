@@ -6,6 +6,7 @@ import importlib
 import subprocess
 import sys
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -2369,18 +2370,63 @@ async def test_observed_duckdb_wire_matches_native_encoding(mode: Literal["sync"
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
-async def test_observed_json_rejects_nonfinite_numbers(mode: Literal["sync", "async"], engine: str) -> None:
+@pytest.mark.parametrize("parse", [True, False])
+async def test_observed_json_rejects_nonfinite_numbers(
+    mode: Literal["sync", "async"], engine: str, parse: bool
+) -> None:
     """Encoding failures reach the statement observer and the caller."""
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, engine]
     events: list[StatementEvent] = []
     runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
     driver = adapter(native(config), observability=runtime)
     try:
+        statement_config = driver.statement_config.replace(enable_parsing=parse)
         with pytest.raises(ValueError, match="Non-finite"):
-            await settle(mode, driver.execute("SELECT 1e999", return_format="json_bytes"))
+            await settle(
+                mode, driver.execute("SELECT 1e999", statement_config=statement_config, return_format="json_bytes")
+            )
         with pytest.raises(ValueError, match="Non-finite"):
-            await settle(mode, driver.select_raw_json_value("SELECT 1e999"))
+            await settle(mode, driver.select_raw_json_value("SELECT 1e999", statement_config=statement_config))
         assert [event.rows_affected for event in events] == [None, None]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
+async def test_observed_projection_keeps_statement_coercions(mode: Literal["sync", "async"], engine: str) -> None:
+    class Wrapped:
+        pass
+
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, engine]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    driver = adapter(native(config), observability=runtime)
+    try:
+        parameters = copy(driver.statement_config.parameter_config)
+        parameters.type_coercion_map[Wrapped] = lambda _: 53
+        custom = driver.statement_config.replace(parameter_config=parameters)
+        query = SQL("SELECT ? AS val", Wrapped(), statement_config=custom)
+        response = await settle(mode, driver.execute(query, return_format="json_bytes"))
+        assert msgspec.json.decode(response.buffer_view()) == [{"val": 53}]
+        assert query.statement_config is custom
+        assert [event.rows_affected for event in events] == [1]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
+async def test_observed_wire_reports_write_count(mode: Literal["sync", "async"], engine: str) -> None:
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, engine]
+    events: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    driver = adapter(native(config), observability=runtime)
+    try:
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER)"))
+        response = await settle(mode, driver.execute("INSERT INTO items VALUES (1), (2)", return_format="json_bytes"))
+        assert msgspec.json.decode(response.buffer_view()) == []
+        assert events[-1].rows_affected == 2
     finally:
         await settle(mode, driver.close())
 

@@ -348,7 +348,7 @@ async def test_mssql_session_context_isolation_streams_and_mark_closed() -> None
         assert isinstance(d2, MSSQLSyncDriver)
         assert d1.native_driver is sync_conn
         assert d2.native_driver is sync_conn
-        d1._open_streams.append(sync_stream)
+        d1._register_open_stream(sync_stream)
     assert sync_stream.closed is True
     with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
         _ = d1.connection.execute("SELECT 1")
@@ -368,7 +368,7 @@ async def test_mssql_session_context_isolation_streams_and_mark_closed() -> None
         assert isinstance(ad2, MSSQLAsyncDriver)
         assert ad1.native_driver is async_conn
         assert ad2.native_driver is async_conn
-        ad1._open_streams.append(async_stream)
+        ad1._register_open_stream(async_stream)
     assert async_stream.closed is True
     with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
         _ = ad1.connection.execute("SELECT 1")

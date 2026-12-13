@@ -247,6 +247,8 @@ def map_duckdb_exception(exc: BaseException) -> Exception | None:
     """Map native DuckDB and Vertebra errors onto the SQLSpec exception hierarchy."""
     if isinstance(exc, SQLSpecError):
         return exc
+    if isinstance(exc, ValueError):
+        return None
     exc_name = type(exc).__name__.lower()
     msg = str(exc)
     lower = msg.lower()

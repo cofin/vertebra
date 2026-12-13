@@ -138,12 +138,12 @@ class _WireProjection(msgspec.Struct, frozen=True):
         kwargs: dict[str, Any],
     ) -> SQL:
         """Attach the projection to this statement only, including pre-built SQL objects."""
-        config = config or driver.statement_config
-        config = config.replace(execution_args={**(config.execution_args or {}), "vertebra_wire": self})
         prepared = driver.prepare_statement(statement, parameters, statement_config=config, kwargs=kwargs)
-        if prepared.statement_config is not config:
-            return prepared.copy(statement_config=config)
-        return prepared
+        effective = prepared.statement_config
+        if effective.enable_parsing and not prepared.returns_rows():
+            return prepared
+        options = {**(effective.execution_args or {}), "vertebra_wire": self}
+        return prepared.copy(statement_config=effective.replace(execution_args=options))
 
     def fetch(self, connection: Any, sql: str, params: Any) -> Any:
         """Return a native response or the corresponding asynchronous operation."""
@@ -321,7 +321,7 @@ class BaseSyncDriver(SyncProjection):
         """Execute a single compiled statement against the Vertebra native cursor."""
         sql, params = self._compiled_sql(statement, statement.statement_config)
         options = statement.statement_config.execution_args
-        if options and isinstance(wire := options.get("vertebra_wire"), _WireProjection) and statement.returns_rows():
+        if options and isinstance(wire := options.get("vertebra_wire"), _WireProjection):
             response = wire.fetch(self.connection, sql, params)
             return wire.result(self, cursor, response)
         if options and (mode := options.get("vertebra_json")) and statement.returns_rows():
@@ -1177,7 +1177,7 @@ class BaseAsyncDriver(AsyncProjection):
         """Execute a single compiled statement asynchronously against the Vertebra native cursor."""
         sql, params = self._compiled_sql(statement, statement.statement_config)
         options = statement.statement_config.execution_args
-        if options and isinstance(wire := options.get("vertebra_wire"), _WireProjection) and statement.returns_rows():
+        if options and isinstance(wire := options.get("vertebra_wire"), _WireProjection):
             response = await wire.fetch(self.connection, sql, params)
             return wire.result(self, cursor, response)
         if options and (mode := options.get("vertebra_json")) and statement.returns_rows():
