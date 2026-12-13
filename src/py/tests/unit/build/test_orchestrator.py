@@ -692,3 +692,68 @@ def test_resolve_js_deps_checks_frontend_root_lockfile_and_writes_project_verteb
         assert install_calls == []
         assert (tmp_path / ".vertebra" / "import_map.json").is_file()
         assert not (fe_root / ".vertebra").exists()
+
+
+def test_codegen_watcher_reloads_edited_app_from_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import sys
+
+    from vertebra.build.codegen._watch import HmrNotifier
+
+    module = tmp_path / "watch_reload_app.py"
+    source = 'from vertebra import Vertebra\napp = Vertebra()\n@app.get("/one")\ndef read() -> str:\n    return "ok"\n'
+    module.write_text(source)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    updated = threading.Event()
+    monkeypatch.setattr(HmrNotifier, "notify_types_update", lambda self: updated.set())
+    orch = BuildOrchestrator(
+        tmp_path,
+        BuildConfig(app="watch_reload_app:app", codegen=True, codegen_output="gen"),
+        hmr_base_url="http://localhost",
+    )
+    routes = tmp_path / "gen/routes.ts"
+    try:
+        orch.dev(watch_codegen=False)
+        initial_watch = orch.is_watching
+        assert not initial_watch
+        assert '"/one"' in routes.read_text()
+        orch.dev()
+        watching = orch.is_watching
+        assert watching
+        stamp = module.stat().st_mtime_ns
+        module.write_text(source.replace("/one", "/two"))
+        os.utime(module, ns=(stamp, stamp + 1))
+        assert updated.wait(12)
+        assert '"/two"' in routes.read_text()
+        assert '"/one"' not in routes.read_text()
+    finally:
+        orch.stop()
+        orch.stop()
+        sys.modules.pop("watch_reload_app", None)
+    assert not orch.is_watching
+
+
+def test_dev_css_changes_use_browser_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vertebra.build.codegen._watch import HmrNotifier
+
+    src = tmp_path / "src"
+    src.mkdir()
+    css = src / "styles.css"
+    css.write_text("body { color: blue }")
+    (src / "main.ts").write_text("export const name = 'demo';")
+    paths: list[str] = []
+    changed = threading.Event()
+
+    def record_css(self: HmrNotifier, path: str) -> None:
+        paths.append(path)
+        changed.set()
+
+    monkeypatch.setattr(HmrNotifier, "notify_css_update", record_css)
+    orch = BuildOrchestrator(tmp_path, BuildConfig(entry="src/main.ts", dev_port=5173), hmr_base_url="http://localhost")
+    try:
+        orch.dev()
+        css.write_text("body { color: red }")
+        assert changed.wait(5)
+        assert paths == ["src/styles.css"]
+    finally:
+        orch.stop()

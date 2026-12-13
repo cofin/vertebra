@@ -90,7 +90,9 @@ class ImportMapGenerator:
         imports: dict[str, str] = {}
 
         if include_client:
-            imports["@vertebra/client"] = "/__vertebra/client/index.js"
+            for subpath, js_rel, _ in _CLIENT_SUBPATHS:
+                specifier = "@vertebra/client" + subpath.removeprefix(".")
+                imports[specifier] = "/__vertebra/client/" + js_rel.removeprefix("./")
             imports["@vertebra/client/"] = "/__vertebra/client/"
 
         if isinstance(js_config, JsConfig):

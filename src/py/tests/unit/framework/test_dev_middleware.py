@@ -1,16 +1,14 @@
-"""Tests for DevMiddleware WebSocket broadcast."""
+"""Tests for development assets and HTML responses."""
 
-import asyncio
 import pkgutil
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from vertebra.framework import Vertebra, WelcomePageRenderer
-from vertebra.framework.dev import DevMiddleware, TypeBridge, _ws_clients, broadcast_hmr_event
-from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.framework.dev import HMR_BOOT_PATH, DevMiddleware, TypeBridge
 
 
 @pytest.fixture()
@@ -25,102 +23,24 @@ def middleware(type_bridge: TypeBridge) -> DevMiddleware:
     return DevMiddleware(app, type_bridge)
 
 
-def test_broadcast_hmr_event_delivers_to_queue() -> None:
-    _ws_clients.clear()
-    q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    _ws_clients.add(q)
-    try:
-        broadcast_hmr_event({"type": "update", "path": "/a"})
-        assert not q.empty()
-        event = q.get_nowait()
-        assert event["type"] == "update"
-    finally:
-        _ws_clients.discard(q)
+def test_invalidation_notifies_with_the_generated_version(type_bridge: TypeBridge) -> None:
+    notifier = Mock()
+    DevMiddleware(AsyncMock(), type_bridge, hmr_notifier=notifier)
+    type_bridge.invalidate()
+    notifier.notify_types_update.assert_called_once_with(version=type_bridge.version)
 
 
-def test_broadcast_hmr_event_to_multiple_clients() -> None:
-    _ws_clients.clear()
-    q1: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    q2: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    _ws_clients.add(q1)
-    _ws_clients.add(q2)
-    try:
-        broadcast_hmr_event({"type": "full-reload", "reason": "test"})
-        assert q1.get_nowait()["type"] == "full-reload"
-        assert q2.get_nowait()["type"] == "full-reload"
-    finally:
-        _ws_clients.clear()
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["/__vertebra/ws", "/__vertebra/ws/chat", "/chat"])
+async def test_websockets_pass_through(type_bridge: TypeBridge, path: str) -> None:
+    app, send, receive = AsyncMock(), AsyncMock(), AsyncMock()
+    scope = {"type": "websocket", "path": path}
+    await DevMiddleware(app, type_bridge)(scope, receive, send)
+    app.assert_awaited_once_with(scope, receive, send)
+    send.assert_not_called()
 
 
-def test_broadcast_hmr_event_drops_on_full_queue() -> None:
-    _ws_clients.clear()
-    q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1)
-    q.put_nowait({"type": "old"})
-    _ws_clients.add(q)
-    try:
-        broadcast_hmr_event({"type": "new"})
-        assert q.get_nowait()["type"] == "old"
-    finally:
-        _ws_clients.discard(q)
-
-
-def test_invalidate_and_broadcast_broadcasts_types_update(middleware: DevMiddleware) -> None:
-    _ws_clients.clear()
-    q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    _ws_clients.add(q)
-    try:
-        middleware.type_bridge.invalidate()
-        event = q.get_nowait()
-        assert event["type"] == "types-update"
-        assert "version" in event
-        assert "timestamp" in event
-    finally:
-        _ws_clients.discard(q)
-
-
-@pytest.mark.anyio()
-async def test_handle_ws_accept_and_connected_message(middleware: DevMiddleware) -> None:
-    send = AsyncMock()
-    messages = [{"type": "websocket.disconnect"}]
-    receive = AsyncMock(side_effect=messages)
-
-    await middleware.handle_ws({}, receive, send)
-
-    send.assert_any_call({"type": "websocket.accept"})
-    calls = [c.args[0] for c in send.call_args_list]
-    connected_calls = [c for c in calls if c.get("type") == "websocket.send"]
-    assert len(connected_calls) >= 1
-    data = decode_json(connected_calls[0]["text"])
-    assert data["type"] == "connected"
-
-
-@pytest.mark.anyio()
-async def test_handle_ws_cleanup_on_disconnect(middleware: DevMiddleware) -> None:
-    send = AsyncMock()
-    receive = AsyncMock(side_effect=[{"type": "websocket.disconnect"}])
-
-    before = len(_ws_clients)
-    await middleware.handle_ws({}, receive, send)
-    assert len(_ws_clients) == before
-
-
-@pytest.mark.anyio()
-async def test_handle_ws_ping_pong(middleware: DevMiddleware) -> None:
-    send = AsyncMock()
-    messages = [
-        {"type": "websocket.receive", "text": encode_json({"type": "ping"})},
-        {"type": "websocket.disconnect"},
-    ]
-    receive = AsyncMock(side_effect=messages)
-
-    await middleware.handle_ws({}, receive, send)
-
-    calls = [c.args[0] for c in send.call_args_list]
-    pong_calls = [c for c in calls if c.get("type") == "websocket.send" and "pong" in c.get("text", "")]
-    assert len(pong_calls) == 1
-
-
-@pytest.mark.anyio()
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "req_path",
     ["/__vertebra/client/index.js", "/__vertebra/client/hmr.js"],
@@ -160,7 +80,7 @@ async def test_dev_middleware_injects_hmr_script_into_welcome_page(type_bridge: 
     body = next(m for m in sent if m["type"] == "http.response.body")
     assert start["status"] == 200
     assert (b"content-type", b"text/html; charset=utf-8") in start["headers"]
-    assert b"/__vertebra/client/hmr.js" in body["body"]
+    assert HMR_BOOT_PATH.encode() in body["body"]
     assert b"VERTEBRA" in body["body"]
 
 
@@ -219,27 +139,101 @@ async def test_dev_middleware_client_asset_oserror_falls_through_while_send_erro
         await middleware({"type": "http", "path": "/__vertebra/client/custom"}, AsyncMock(), failing_send)
 
 
-@pytest.mark.anyio()
-async def test_handle_ws_ignores_invalid_json_and_propagates_send_error(middleware: DevMiddleware) -> None:
-    """Malformed WebSocket JSON is ignored without dropping later pings, while send errors propagate."""
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["GET", "HEAD", "POST"])
+async def test_boot_module(middleware: DevMiddleware, method: str) -> None:
     send = AsyncMock()
+    await middleware({"type": "http", "path": HMR_BOOT_PATH, "method": method}, AsyncMock(), send)
+    start, body = (call.args[0] for call in send.await_args_list)
+    headers = dict(start["headers"])
+    if method == "POST":
+        assert start["status"] == 405
+        assert headers[b"allow"] == b"GET, HEAD"
+        return
+    expected = b'import { initHotReload } from "/__vertebra/client/hmr/index.js";\ninitHotReload();\n'
+    assert start["status"] == 200
+    assert headers[b"cache-control"] == b"no-store"
+    assert headers[b"content-type"] == b"application/javascript; charset=utf-8"
+    assert int(headers[b"content-length"]) == len(expected)
+    assert body["body"] == (expected if method == "GET" else b"")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("relative", ["/tmp/no.js", r"\tmp\file.js", "../dev.py", "bad\x00.js"])
+async def test_client_asset_path_rejected_before_read(
+    middleware: DevMiddleware, monkeypatch: pytest.MonkeyPatch, relative: str
+) -> None:
+    lookup = Mock(side_effect=AssertionError("unexpected file read"))
+    monkeypatch.setattr(pkgutil, "get_data", lookup)
+    send = AsyncMock()
+    await middleware({"type": "http", "path": f"/__vertebra/client/{relative}"}, AsyncMock(), send)
+    assert send.await_args_list[0].args[0]["status"] == 403
+    lookup.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "status", "encoding", "inject"),
+    [
+        ("GET", 200, b"identity", True),
+        ("GET", 200, b"gzip", False),
+        ("HEAD", 200, b"identity", False),
+        ("GET", 204, b"identity", False),
+        ("GET", 206, b"identity", False),
+        ("GET", 304, b"identity", False),
+    ],
+)
+async def test_html_injection_preserves_framing(
+    type_bridge: TypeBridge, method: str, status: int, encoding: bytes, inject: bool
+) -> None:
+    headers = [
+        (b"Content-Type", b"Text/Html; charset=utf-8"),
+        (b"Content-Encoding", encoding),
+        (b"Transfer-Encoding", b"chunked"),
+        (b"Content-Length", b"21"),
+        (b"ETag", b'"original"'),
+        (b"set-cookie", b"first"),
+        (b"set-cookie", b"second"),
+    ]
     messages = [
-        {"type": "websocket.receive", "text": "{not-valid-json"},
-        {"type": "websocket.receive", "text": encode_json({"type": "ping"})},
-        {"type": "websocket.disconnect"},
+        {"type": "http.response.start", "status": status, "headers": headers},
+        {"type": "http.response.body", "body": b"<body>value</bo", "more_body": True},
+        {"type": "http.response.body", "body": b"DY >"},
     ]
-    await middleware.handle_ws({}, AsyncMock(side_effect=messages), send)
-    calls = [c.args[0] for c in send.call_args_list]
-    pong_calls = [c for c in calls if c.get("type") == "websocket.send" and "pong" in c.get("text", "")]
-    assert len(pong_calls) == 1
+    send = AsyncMock()
 
-    async def fail_on_pong(message: dict[str, Any]) -> None:
-        if message.get("type") == "websocket.send" and "pong" in message.get("text", ""):
-            raise RuntimeError("ws write failed")
+    async def app(scope: dict[str, Any], receive: Any, emit: Any) -> None:
+        for message in messages:
+            await emit(message)
+            if message is messages[0]:
+                assert send.await_count == (0 if inject else 1)
 
-    ping_messages = [
-        {"type": "websocket.receive", "text": encode_json({"type": "ping"})},
-        {"type": "websocket.disconnect"},
+    await DevMiddleware(app, type_bridge)({"type": "http", "path": "/", "method": method}, AsyncMock(), send)
+    sent = [call.args[0] for call in send.await_args_list]
+    if not inject:
+        assert sent == messages
+        return
+    start, body = sent
+    assert body["body"] == b'<body>value<script type="module" src="/__vertebra/hmr-boot.js"></script></boDY >'
+    assert not body["more_body"]
+    assert start["headers"] == [*headers[:2], *headers[-2:], (b"content-length", str(len(body["body"])).encode())]
+
+
+@pytest.mark.anyio
+async def test_oversized_html_stream_flushes_once(type_bridge: TypeBridge, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("vertebra.framework.dev._MAX_HTML_BYTES", 6)
+    messages = [
+        {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/html")]},
+        {"type": "http.response.body", "body": b"<body>", "more_body": True},
+        {"type": "http.response.body", "body": b"x", "more_body": True},
+        {"type": "http.response.body", "body": b"</body>"},
     ]
-    with pytest.raises(RuntimeError, match="ws write failed"):
-        await middleware.handle_ws({}, AsyncMock(side_effect=ping_messages), fail_on_pong)
+    send = AsyncMock()
+
+    async def app(scope: dict[str, Any], receive: Any, emit: Any) -> None:
+        for index, message in enumerate(messages):
+            await emit(message)
+            assert send.await_count == (0 if index < 2 else index + 1)
+
+    await DevMiddleware(app, type_bridge)({"type": "http", "path": "/"}, AsyncMock(), send)
+    assert [call.args[0] for call in send.await_args_list] == messages

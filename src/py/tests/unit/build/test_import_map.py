@@ -142,7 +142,13 @@ def test_generate_import_map_include_client_and_sync_wheel_bundle(tmp_path: Path
     assert pkg["name"] == "@vertebra/client"
     assert pkg["version"] == expected_version
     assert pkg["version"] != "0.1.0"
-    assert "./react" in pkg["exports"]
+    assert mapped["imports"]["@vertebra/client/react"] == "/__vertebra/client/react/index.js"
+    assert mapped["imports"]["@vertebra/client/hmr"] == "/__vertebra/client/hmr/index.js"
+    assert mapped["imports"]["@vertebra/client/acp"] == "/__vertebra/client/acp.js"
+    for subpath, entry in pkg["exports"].items():
+        specifier = "@vertebra/client" + subpath.removeprefix(".")
+        assert mapped["imports"][specifier] == "/__vertebra/client/" + entry["import"].removeprefix("./")
+    assert not ImportMapGenerator.generate(js)["imports"]
 
 
 def test_resolve_client_version_fallback_when_package_json_absent(
