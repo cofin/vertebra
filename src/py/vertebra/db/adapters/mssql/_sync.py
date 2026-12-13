@@ -170,6 +170,17 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         cur = self._execute_cursor(sql, parameters)
         return max(int(cur.rowcount), 0)
 
+    def execute_dml(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[int, int | None]:
+        """Return the affected row count. TDS exposes inserted IDs only in result sets."""
+        self._ensure_open()
+        count = self._run_with_client(lambda client: client.execute(sql, parameters or ()))
+        return max(0, count), None
+
     def execute_many(
         self,
         sql: str,

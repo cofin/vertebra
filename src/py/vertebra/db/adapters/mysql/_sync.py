@@ -175,6 +175,17 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         cur = self._execute_cursor(sql, parameters)
         return max(int(cur.rowcount), 0)
 
+    def execute_dml(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[int, int | None]:
+        """Return the affected row count and this statement's generated ID, if any."""
+        result = self._run_with_client(lambda client: client.execute_dml(sql, parameters or ()), map_errors=False)
+        self._lastrowid = result[1]
+        return result
+
     def execute_many(
         self,
         sql: str,

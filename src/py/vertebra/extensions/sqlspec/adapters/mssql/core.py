@@ -70,13 +70,6 @@ MSSQL_TABLE_NOT_FOUND_ERROR: Final[int] = 208
 
 def driver_profile() -> DriverParameterProfile:
     """Build the SQL Server parameter profile targeting `ParameterStyle.QMARK` for `@P1..@Pn` rewrite."""
-    coercions: dict[type, Callable[[Any], Any]] = {
-        bool: _identity,
-        int: _identity,
-        float: _identity,
-        bytes: _identity,
-        **build_uuid_coercions(native=False),
-    }
     return DriverParameterProfile(
         name="vertebra_mssql",
         default_style=ParameterStyle.QMARK,
@@ -89,7 +82,7 @@ def driver_profile() -> DriverParameterProfile:
         allow_mixed_parameter_styles=False,
         preserve_original_params_for_many=False,
         json_serializer_strategy="helper",
-        custom_type_coercions=coercions,
+        custom_type_coercions=build_uuid_coercions(native=False),
         default_dialect="tsql",
         extras={"json_serializer": to_json, "json_deserializer": from_json},
     )
@@ -469,10 +462,6 @@ _MSSQL_ALIAS_MAP: Final[tuple[tuple[str, str], ...]] = (
     ("min_size", "pool_min_size"),
     ("max_size", "pool_max_size"),
 )
-
-
-def _identity(value: Any) -> Any:
-    return value
 
 
 def _parse_bool_option(value: Any) -> bool | None:

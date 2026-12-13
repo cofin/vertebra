@@ -128,6 +128,7 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
     raw.execute("INSERT INTO items (id, name) VALUES (7, 'alpha')")
     raw.commit()
     cfg = MSSQLConfig(host="127.0.0.1", port=1433, database="app")
+    direct_writes: list[tuple[Any, ...]] = []
     counts = {"execute": 0, "fetchall": 0}
 
     class _SyncCountingMSSQLCursor:
@@ -173,6 +174,10 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
         in_transaction: bool = False
         closed: bool = False
 
+        def execute(self, sql: str, params: tuple[Any, ...]) -> int:
+            direct_writes.append(params)
+            return raw.execute(sql, params).rowcount
+
         def cursor(self, *, lazy_begin: bool = False) -> _SyncCountingMSSQLCursor:
             _ = lazy_begin
             return _SyncCountingMSSQLCursor()
@@ -214,6 +219,10 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
         in_transaction: bool = False
         closed: bool = False
 
+        async def execute(self, sql: str, params: tuple[Any, ...]) -> int:
+            direct_writes.append(params)
+            return raw.execute(sql, params).rowcount
+
         def cursor(self, *, lazy_begin: bool = False) -> _AsyncCountingMSSQLCursor:
             _ = lazy_begin
             return _AsyncCountingMSSQLCursor()
@@ -238,6 +247,17 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
 
             upd = await adapter_async.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
             assert upd.rows_affected == 1
+            assert adapter_async._cache_hit_callables() == (
+                native_async.execute_with_description,
+                native_async.execute_dml,
+            )
+            assert not direct_writes
+            counts["execute"] = 0
+            cached = await adapter_async.execute("UPDATE items SET name = ? WHERE id = ?", ("gamma", 7))
+            assert cached.rows_affected == 1
+            assert direct_writes == [("gamma", 7)]
+            assert counts["execute"] == 0
+            assert raw.execute("SELECT name FROM items WHERE id = 7").fetchone() == ("gamma",)
 
             empty_many = await adapter_async.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", [])
             assert empty_many.rows_affected == 0
@@ -278,6 +298,14 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
 
         upd = adapter_sync.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
         assert upd.rows_affected == 1
+        assert adapter_sync._cache_hit_callables() == (native_sync.execute_with_description, native_sync.execute_dml)
+        assert not direct_writes
+        counts["execute"] = 0
+        cached = adapter_sync.execute("UPDATE items SET name = ? WHERE id = ?", ("gamma", 7))
+        assert cached.rows_affected == 1
+        assert direct_writes == [("gamma", 7)]
+        assert counts["execute"] == 0
+        assert raw.execute("SELECT name FROM items WHERE id = 7").fetchone() == ("gamma",)
 
         empty_many = adapter_sync.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", [])
         assert empty_many.rows_affected == 0

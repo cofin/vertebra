@@ -6,6 +6,7 @@ import asyncio
 import gc
 import sys
 from typing import Any, Literal, cast
+from unittest.mock import AsyncMock, Mock
 
 import msgspec
 import pyarrow as pa
@@ -102,6 +103,25 @@ def test_mssql_drivers_fail_loud_when_native_extension_blocked(
         reset_dependency_cache("vertebra._mssql")
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_dml_normalizes_rowcounts(mode: Literal["sync", "async"]) -> None:
+    """SQL Server returns no insert ID, and unknown counts cannot indicate successful writes."""
+    client = Mock(closed=False)
+    client.execute = (Mock if mode == "sync" else AsyncMock)(side_effect=[3, -1])
+    driver = SyncMSSQLDriver(client=client) if mode == "sync" else AsyncMSSQLDriver(client=client)
+    update = "UPDATE items SET label = ?"
+    assert await settle(mode, driver.execute_dml(update, ("done",))) == (3, None)
+    client.execute.assert_called_once_with(update, ("done",))
+    ddl = "DROP TABLE items"
+    assert await settle(mode, driver.execute_dml(ddl)) == (0, None)
+    client.execute.assert_called_with(ddl, ())
+    client.closed = True
+    with pytest.raises(OperationalError, match="closed"):
+        await settle(mode, driver.execute_dml(ddl))
+    assert client.execute.call_count == 2
+
+
 def test_sync_mssql_driver_loopback_execution_arrow_and_transactions() -> None:
     """Verify `SyncMSSQLDriver` end-to-end TDS execution, transactions, savepoints, VTBARROW, and BulkLoad."""
     server = _LoopbackTdsServer()
@@ -126,6 +146,7 @@ def test_sync_mssql_driver_loopback_execution_arrow_and_transactions() -> None:
         assert len(items_with_total) == 2
 
         assert driver.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "alpha")) == 1
+        assert driver.execute_dml("INSERT INTO items (id, label) VALUES (?, ?)", (6, "six")) == (1, None)
         assert driver.execute_many("INSERT INTO items (id, label) VALUES (?, ?)", [(1, "a"), (2, "b")]) == 2
 
         with driver.transaction():
@@ -213,6 +234,7 @@ async def test_async_mssql_driver_loopback_execution_arrow_and_cancel() -> None:
             await driver.rollback_to_savepoint("sp_async")
             await driver.release_savepoint("sp_async")
             assert await driver.execute("INSERT INTO items (id, label) VALUES (?, ?)", (5, "five")) == 1
+            assert await driver.execute_dml("INSERT INTO items (id, label) VALUES (?, ?)", (6, "six")) == (1, None)
 
         cursor = await driver.select_to_arrow("SELECT_ITEMS")
         assert cursor.used_shm is True

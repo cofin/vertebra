@@ -11,7 +11,7 @@ import struct
 import sys
 import threading
 import uuid
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pyarrow as pa
@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy import Column, MetaData, Table, create_engine, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker
+from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
 from tests.unit.db.adapters.mysql._doubles import (
     _extract_handshake_auth_data,
     _mysql_err_packet,
@@ -170,6 +170,33 @@ def test_map_mysql_exception_hierarchy_and_transience(
 
     rust_mapped = map_mysql_error(errno, sqlstate, "simulated failure")
     assert isinstance(rust_mapped, expected_cls)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mysql_dml_returns_statement_local_insert_id(
+    mysql_server: MySQLWireTestServer, mode: Literal["sync", "async"]
+) -> None:
+    """An UPDATE after INSERT must not inherit the client's previous generated ID."""
+    config = MySQLConfig.from_url(mysql_server.dsn)
+    driver = SyncMySQLDriver(config) if mode == "sync" else AsyncMySQLDriver(config)
+    try:
+        create = "CREATE TABLE dml_items (id INT PRIMARY KEY AUTO_INCREMENT, label VARCHAR(32))"
+        assert await settle(mode, driver.execute_dml(create)) == (0, None)
+        insert = "INSERT INTO dml_items (id, label) VALUES (:id, :label)"
+        assert await settle(mode, driver.execute_dml(insert, {"label": "first", "id": 42})) == (1, 42)
+        assert driver.lastrowid == 42
+        for label, expected_id in (("b", 43), ("c", 44)):
+            assert await settle(mode, driver.execute_dml("INSERT INTO dml_items (label) VALUES (?)", (label,))) == (
+                1,
+                expected_id,
+            )
+        assert await settle(mode, driver.execute_dml("UPDATE dml_items SET label = ?", ("done",))) == (3, None)
+        assert driver.lastrowid is None
+    finally:
+        await settle(mode, driver.close())
+    with pytest.raises(OperationalError, match="closed"):
+        await settle(mode, driver.execute_dml("DELETE FROM dml_items"))
 
 
 def test_sync_mysql_driver_crud_types_and_statement_cache(mysql_server: MySQLWireTestServer) -> None:
