@@ -633,6 +633,24 @@ def test_provider_value_rejects_unkeyed_scalars(scalar_value: Any) -> None:
         Provider.value(scalar_value)
 
 
+def test_inspect_callable_bindings_uses_resolved_dependency_hints() -> None:
+    """A registered callable retains its dependency key after the defining namespace disappears."""
+
+    class Service:
+        pass
+
+    def handler(svc: Any) -> None:
+        pass
+
+    handler.__annotations__["svc"] = "TypeDependency[UnavailableService]"
+    signature = inspect.signature(handler)
+    (unresolved,) = inspect_callable_bindings(handler, signature=signature)
+    assert unresolved.dependency_key is None
+
+    (resolved,) = inspect_callable_bindings(handler, signature=signature, hints={"svc": TypeDependency[Service]})
+    assert resolved.dependency_key is Service
+
+
 def test_inspect_callable_bindings_di_plugin_and_fallbacks() -> None:
     """inspect_callable_bindings consults DIPlugin first, then msgspec.Struct, then __init__."""
     plugin = StubDIPlugin()

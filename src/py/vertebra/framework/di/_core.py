@@ -16,6 +16,7 @@ from collections.abc import (
     Generator,
     Iterable,
     Iterator,
+    Mapping,
     Sequence,
 )
 from typing import Annotated, Any, Final, Literal, TypeVar, Union, get_args, get_origin
@@ -737,15 +738,17 @@ def inspect_callable_bindings(
     *,
     di_plugins: Sequence[Any] = (),
     signature: inspect.Signature | None = None,
+    hints: Mapping[str, Any] | None = None,
 ) -> tuple[DependencyBinding, ...]:
-    """Inspect a callable or class and return precomputed ``DependencyBinding`` descriptors."""
+    """Inspect dependency bindings, reusing resolved hints when a signature is supplied."""
     if signature is not None:
-        hint_target = (
-            fn.__init__
-            if (inspect.isclass(fn) and fn.__init__ is not object.__init__)
-            else _resolve_callable_target(fn)
-        )
-        hints = _safe_get_type_hints(hint_target)
+        if hints is None:
+            hint_target = (
+                fn.__init__
+                if (inspect.isclass(fn) and fn.__init__ is not object.__init__)
+                else _resolve_callable_target(fn)
+            )
+            hints = _safe_get_type_hints(hint_target)
         return _bindings_from_signature(signature, hints, skip_receiver=False)
 
     if inspect.isclass(fn):
@@ -975,7 +978,7 @@ def _struct_factory_map(struct_cls: type[msgspec.Struct]) -> dict[str, Callable[
 
 def _bindings_from_signature(
     sig: inspect.Signature,
-    hints: dict[str, Any],
+    hints: Mapping[str, Any],
     *,
     skip_receiver: bool,
     from_di_plugin: bool = False,

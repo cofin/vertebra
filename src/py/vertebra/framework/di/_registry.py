@@ -469,9 +469,10 @@ class DIRegistry:
         fn: Callable[..., Any],
         *,
         signature: inspect.Signature | None = None,
+        hints: Mapping[str, Any] | None = None,
     ) -> tuple[DependencyBinding, ...]:
-        """Inspect a callable or class using this registry's DI plugins and optional signature override."""
-        return inspect_callable_bindings(fn, di_plugins=self._di_plugins, signature=signature)
+        """Resolve bindings using this registry's DI plugins or a supplied signature and hints."""
+        return inspect_callable_bindings(fn, di_plugins=self._di_plugins, signature=signature, hints=hints)
 
     def collect_request_param_declarations(
         self,

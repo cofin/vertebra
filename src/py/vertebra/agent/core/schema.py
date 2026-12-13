@@ -677,7 +677,7 @@ class Tool:
         self._sync_to_thread = bool(sync_to_thread)
         self._is_async = _is_async_callable(fn)
         self._signature = inspect.signature(fn)
-        self._all_hints = SchemaBuilder.resolve_callable_hints(fn)
+        self._all_hints = types.MappingProxyType(SchemaBuilder.resolve_callable_hints(fn))
         self._param_hints = SchemaBuilder.resolve_parameter_hints(fn)
         self._injected_params: frozenset[str] = frozenset(
             param_name
@@ -821,6 +821,16 @@ class Tool:
         self.guards = self.spec.guards
         self.icons = self.spec.icons
         self.meta = self.spec.meta
+
+    @property
+    def signature(self) -> inspect.Signature:
+        """Return the callable signature captured at tool registration."""
+        return self._signature
+
+    @property
+    def resolved_hints(self) -> Mapping[str, Any]:
+        """Return the tool's annotations, including injected parameters omitted from the input schema."""
+        return self._all_hints
 
     def __get__(self, instance: Any, owner: Any = None) -> Tool:
         """Bind tool to an instance when accessed as an attribute on an object."""

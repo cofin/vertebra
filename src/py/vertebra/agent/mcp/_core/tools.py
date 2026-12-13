@@ -600,7 +600,9 @@ class ToolHandlers(CoreBase):
             return await self._invoke_with_context(target_tool.call, exec_ctx, caller, arguments, context=exec_ctx)
 
         mcp_registry = self._get_mcp_di_registry(eff_registry)
-        bindings = mcp_registry.resolve_callable_bindings(target_tool.fn)
+        bindings = mcp_registry.resolve_callable_bindings(
+            target_tool.fn, signature=target_tool.signature, hints=target_tool.resolved_hints
+        )
         di_bindings = [
             binding
             for binding in bindings
@@ -1252,7 +1254,7 @@ def _tool_elicit_parameters(target_tool: Tool) -> tuple[ElicitParameter, ...]:
     cached = target_tool._cached_elicit_parameters
     if cached is not None:
         return cast("tuple[ElicitParameter, ...]", cached)
-    extracted = extract_elicit_parameters(target_tool.fn, target_tool._all_hints)
+    extracted = extract_elicit_parameters(target_tool.fn, target_tool.resolved_hints)
     target_tool._cached_elicit_parameters = extracted
     return extracted
 
