@@ -265,7 +265,12 @@ def _can_solve_subgraph_sync_fast(
 ) -> bool:
     """Return True when ``root_key`` and its transitive dependencies can resolve via ``solve_sync_fast``."""
     root_plan = route_registry.get_plan(root_key)
-    if root_plan.is_subgraph_async or root_plan.is_subgraph_generator or root_plan.requires_thread:
+    if (
+        root_plan.is_subgraph_async
+        or root_plan.is_subgraph_generator
+        or root_plan.is_subgraph_context_aware
+        or root_plan.requires_thread
+    ):
         return False
     target_scope_index = root_plan.scope_index
     if target_scope_index == app_scope_index:
@@ -574,7 +579,7 @@ def _compile_handler_param_plans(
                 handler_di_keys.append(dep_key)
                 has_di_params = True
                 has_async_di = has_async_di or plan.is_subgraph_async or plan.requires_thread
-                has_gen_di = has_gen_di or plan.is_subgraph_generator
+                has_gen_di = has_gen_di or plan.is_subgraph_generator or plan.is_subgraph_context_aware
                 param_plans.append(
                     _ParamPlan(
                         name=binding.name,
@@ -634,7 +639,7 @@ def _compile_handler_param_plans(
                 handler_di_keys.append(seed_type)
                 has_di_params = True
                 has_async_di = has_async_di or plan.is_subgraph_async or plan.requires_thread
-                has_gen_di = has_gen_di or plan.is_subgraph_generator
+                has_gen_di = has_gen_di or plan.is_subgraph_generator or plan.is_subgraph_context_aware
                 param_plans.append(
                     _ParamPlan(
                         name=binding.name,

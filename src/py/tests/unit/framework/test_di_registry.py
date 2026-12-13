@@ -10,6 +10,7 @@ from typing import Annotated, Any
 import msgspec
 import pytest
 
+from vertebra.framework.di import DIContext, DIScopeError
 from vertebra.framework.di._core import (
     DEFAULT_SCOPES,
     CaptiveDependencyError,
@@ -34,6 +35,7 @@ from vertebra.framework.di._registry import (
     coerce_dependencies,
 )
 from vertebra.framework.params import Body, FromCookie, FromHeader, FromQuery, HeaderParameter, RequestBody
+from vertebra.server._args import _can_solve_subgraph_sync_fast
 
 
 class FakeRequest:
@@ -756,3 +758,74 @@ def test_mapping_and_keyed_registration_bind_anonymous_providers() -> None:
     reg.freeze()
     assert reg.get_plan("store").provider.scope == "app"
     assert reg.get_plan(SampleRepo).provider.resolved_kind is ProviderKind.TYPE
+
+
+@pytest.mark.anyio
+async def test_provider_injects_di_context_sync_and_async() -> None:
+    """A provider receives its owning scope even when a nested scope resolves it."""
+
+    def sync(di_context: DIContext) -> DIContext:
+        return di_context
+
+    async def optional(di_context: DIContext | None = None) -> DIContext | None:
+        return di_context
+
+    def explicit(di_context: Annotated[DIContext, Dependency("sync")]) -> DIContext:
+        return di_context
+
+    registry = DIRegistry(
+        [
+            Provider(sync, key="sync", scope="request"),
+            Provider(optional, key="optional", scope="request"),
+            Provider(explicit, key="explicit", scope="handler"),
+        ]
+    ).freeze()
+    for key in ("sync", "optional"):
+        plan = registry.get_plan(key)
+        assert plan.context_param == "di_context"
+        assert plan.is_subgraph_context_aware
+        assert plan.has_params
+        assert not plan.dep_params
+        assert not registry.is_pure_sync_no_gen([key])
+    assert registry.get_plan("explicit").context_param is None
+    with DIContext(registry, "request") as request, request.enter_nested() as handler:
+        assert handler.solve_sync("sync") is request
+        assert handler.solve_sync("explicit") is request
+        assert await handler.solve("optional") is request
+
+
+def test_transitive_context_aware_flag_and_sync_fast_check() -> None:
+    """Both the provider and its dependent require a real request context."""
+
+    def leaf(ctx: DIContext) -> str:
+        return ctx.scope
+
+    def parent(value: Annotated[str, Dependency("leaf")]) -> str:
+        return value
+
+    registry = DIRegistry(
+        [
+            Provider(leaf, key="leaf", scope="request"),
+            Provider(parent, key="parent", scope="request"),
+        ]
+    ).freeze()
+    for key in ("leaf", "parent"):
+        assert registry.get_plan(key).is_subgraph_context_aware
+        assert not registry.is_pure_sync_no_gen([key])
+        assert not _can_solve_subgraph_sync_fast(
+            registry, key, req_scope_index=1, handler_scope_index=2, app_scope_index=0
+        )
+        with pytest.raises(DIScopeError, match="DIContext-aware"):
+            DIContext.solve_sync_fast(registry, 1, key)
+    with DIContext(registry, "request") as request:
+        assert request.solve_sync("parent") == "request"
+
+
+def test_provider_with_two_di_context_parameters_is_rejected() -> None:
+    """A provider has a single scope owner."""
+
+    def ambiguous(first: DIContext, second: DIContext | None) -> str:
+        return first.scope
+
+    with pytest.raises(DIRegistrationError, match="more than one DIContext parameter"):
+        DIRegistry([Provider(ambiguous, key="ambiguous")]).freeze()
