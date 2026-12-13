@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T17:05:50Z"
+    commit: a560d172
   - by: agent:flow-docs
     at: '2026-12-13T15:48:03Z'
     commit: 30416beb
@@ -147,7 +150,7 @@ sources:
 
 <!-- truth: start -->
 - All 17 PyO3 extension crates declare `#[pymodule(gil_used = false)]` and maintain `.pyi` stub parity in `src/py/vertebra/` (omitting `__new__` on non-instantiable classes, typing buffers as `collections.abc.Buffer`, and avoiding `Any` on concrete signatures).
-- Blocking ring, condition, I/O, and SHM-mapping calls release the GIL via `py.detach(|| ...)`. `submit_batch_raw` pre-extracts batch items under the GIL and acquires `SHM_RESPONSE_LOCK` once per batch (detaching only on full-ring retry); `LeaseBroker.try_acquire` / `try_acquire_in` attempt a lock-free checkout before calling `py.detach`; writable (`!readonly()`) or non-contiguous `PyBuffer<u8>` inputs copy via `to_vec(py)` and drop before `py.detach`.
+- Blocking ring, condition, I/O, and SHM-mapping calls release the GIL via `py.detach(|| ...)`. `submit_batch_raw` pre-extracts batch items under the GIL and acquires `SHM_RESPONSE_LOCK` once per SHM batch. Large payloads and blocking retries on a full ring run detached. `LeaseBroker.try_acquire` / `try_acquire_in` attempt a lock-free checkout before calling `py.detach`; writable (`!readonly()`) or non-contiguous `PyBuffer<u8>` inputs copy via `to_vec(py)` and drop before `py.detach`.
 - `Headers` (`HeadersBacking::Snapshot`), `AsgiScope`, and `WsgiEnviron` keep zero-copy snapshot views, return `Option` from internal lookups (`get_item_opt`) to avoid exception-driven control flow, populate lists via direct `PyList_New`, and materialize ASGI/WSGI mappings in a single pass with canonical `HTTP_*` extras deduplication.
 - Non-GC hot-path `#[pyclass]` types gate `freelist = 128` behind `#[cfg_attr(not(Py_GIL_DISABLED), ...)]` and keep `immutable_type`. Cyclic-GC types (`_SteppedCoroutine`, `CachedCallableBox`) implement `__traverse__`/`__clear__` without `freelist`; decoder caches store `PyWeakrefReference` pairs; `Request` anchors `PyBuffer_FillInfo` with borrowed `slf.as_ptr()`.
 - `drive_native_batch` caches `asyncio._get_running_loop` in a `PyOnceLock`, carries lazy 4-tuple `ProtocolFinalizer::Native { error_meta, .. }`, fast-paths `msgspec.Struct` special-return checks on `raw.get_type()`, and invokes `JSONSerializer._encoder.encode` directly.

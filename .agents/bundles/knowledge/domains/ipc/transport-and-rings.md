@@ -26,6 +26,9 @@ verified:
     at: "2026-11-04T04:33:00Z"
     commit: f741701
 sources:
+  - id: submit-policy
+    resource: repo:src/rs/vertebra-py/src/transport/submit.rs::submit_bridge_responses
+    title: Inline submission threshold and blocking ring fallback
   - id: src-vertebra-core-src-lib-rs
     resource: repo:src/rs/vertebra-core/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/lib.rs)"
@@ -86,7 +89,8 @@ sources:
 
 <!-- truth: start -->
 - `vertebra-core` owns shared-memory regions (`ShmRegion`), ring layouts (`ShmHeader`, `SpscRing`, `MpmcRing`), `RingPair` / `TieredRingSet`, `BatchBridge`, and cross-platform `Notifier` / `WaitWord` primitives.
-- `vertebra-py` (`transport/mod.rs`) binds workers to `BatchBridge` (`inprocess`) or `RingPair::from_env` (`shm`) and exposes GIL-detached `get_batch` and `submit_batch_raw` FFI calls.
+- `vertebra-py` (`transport/mod.rs`) binds workers to `BatchBridge` (`inprocess`) or `RingPair::from_env` (`shm`) [^src-vertebra-py-src-transport-rs].
+- `get_batch` detaches while waiting. `submit_batch_raw` handles small responses inline. It detaches for larger payloads and when a full SHM ring requires a blocking send [^submit-policy].
 <!-- truth: end -->
 
 Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshakes, and memory orderings are detailed in [Ring Buffers & Shared Memory](../../architecture/ipc/ring-buffers-and-shm.md) and [Tiered Rings & Batch Bridge](../../architecture/ipc/tiered-rings-and-batch-bridge.md).
@@ -156,3 +160,4 @@ Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshak
 [^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs).
 [^src-vertebra-py-src-broker-rs]: `src/rs/vertebra-py/src/broker.rs` — Rust implementation module (src/rs/vertebra-py/src/broker.rs).
 [^src-vertebra-py-src-webtransport-rs]: `src/rs/vertebra-py/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-py/src/webtransport.rs).
+[^submit-policy]: `src/rs/vertebra-py/src/transport/submit.rs` — Inline and detached response submission.
