@@ -6,16 +6,11 @@ title: "Fix redundant JSON passes in sqlspec/events.py and _adk/_exec.py and swi
 description: "Eliminate triple notify payload encoding and double notify decoding in sqlspec/events.py while preserving encode_notify_payload/decode_notify_payload envelopes, decode raw buffers directly in _adk/_exec.py without string copies, switch spanner/adk/session.py to decode_json, and verify zero remaining sqlspec.utils.serializers imports across extensions/sqlspec."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
-  - "ch03:t22"
-  - "ch03:t23"
-  - "ch03:t24"
-  - "ch03:t25"
-  - "ch03:t26"
-  - "ch03:t27"
+  - "ch03:t16"
 read_set:
   - "src/py/vertebra/extensions/sqlspec/events.py:20-45"
   - "src/py/vertebra/extensions/sqlspec/events.py:190-235"
@@ -42,7 +37,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cb2dd867
 sources:
   - id: sqlspec-events
     resource: "repo:src/py/vertebra/extensions/sqlspec/events.py::ChangeFeedSyncEventsBackend"
@@ -119,7 +114,7 @@ Out of scope:
      - When a custom callable `deserializer` is supplied: decode `text = bytes(value).decode("utf-8")`, strip whitespace (returning `{}` if empty), call `parsed = deserializer(stripped)`, and return `parsed if isinstance(parsed, dict) else {"value": parsed}`.
    - If `isinstance(value, str)`: `stripped = value.strip()`; if empty return `{}`, else call `loader = deserializer if callable(deserializer) else decode_json`, `parsed = loader(stripped)`, and return `parsed if isinstance(parsed, dict) else {"value": parsed}`.
    - Otherwise preserve fallback: `return dict(value) if hasattr(value, "items") else {}`.
-3. **Final import audit**: Because all upstream `sqlspec.utils.serializers` migration tasks (`ch03:t22`–`ch03:t27`) are direct prerequisites of `ch03:t32`, `rg -l "sqlspec\.utils\.serializers" src/py/vertebra/extensions/sqlspec` returns zero matches once `ch03:t32` finishes.
+3. **Final import audit**: After the codec migrations, `rg -l "sqlspec\.utils\.serializers" src/py/vertebra/extensions/sqlspec` returns zero matches once `ch03:t32` finishes.
 
 ## Test Matrix
 
@@ -129,6 +124,8 @@ Out of scope:
   - Verify oversized payloads both above a custom `max_bytes < MAX_NOTIFY_BYTES` and above `MAX_NOTIFY_BYTES` (`> 7999` bytes, where `encode_notify_payload` raises `EventChannelError`) spill cleanly to `EventQueueStore` and publish a wakeup frame after 1 inline encode attempt, and raise `ImproperConfigurationError` when no queue store is configured.
 - `src/py/tests/unit/extensions/sqlspec/test_adk.py`:
   - Verify `decode_json_dict(value, deserializer=...)` accepts `bytes`, `bytearray`, `memoryview`, `str`, `dict` (returning a fresh shallow copy), custom `Mapping`/`.items()` objects, `None`, empty and whitespace-only buffers/strings (`{}`), non-dict JSON values (`{"value": parsed}`), and custom `deserializer` callables.
+
+The codec sites are independent of adapter configuration. Run the chapter-wide serializer audit after t22 through t27 and t32 all land.
 
 ## Verification
 

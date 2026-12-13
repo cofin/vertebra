@@ -6,13 +6,11 @@ title: "Fix DuckDB :memory: defaults, delete httpfs_connection_caching string re
 description: "Default parquet_metadata_cache, httpfs_connection_caching, and enable_http_metadata_cache to False across vertebra-db, vertebra-py duckdb_bootstrap_statements, _vertebra.pyi, and Python DuckDBConfig so :memory: autoloads neither parquet nor httpfs; emit SET http_keep_alive = true directly; delete the string-replace hack; and cache the JSON bind encoder in vertebra-duckdb/src/values.rs."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: regression_tdd
 depends_on:
-  - "ch03:t02"
   - "ch03:t04"
-  - "ch03:t05"
 read_set:
   - "src/rs/vertebra-db/src/duckdb/mod.rs:1-88"
   - "src/rs/vertebra-py/src/db/codecs.rs:340-368"
@@ -34,7 +32,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 8c9ee1ab
 sources:
   - id: duckdb-bootstrap
     resource: "repo:src/rs/vertebra-db/src/duckdb/mod.rs::DuckdbConfig"

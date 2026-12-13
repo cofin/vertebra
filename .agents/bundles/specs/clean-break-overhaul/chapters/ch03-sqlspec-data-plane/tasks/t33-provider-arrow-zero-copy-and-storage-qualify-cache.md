@@ -6,7 +6,7 @@ title: "Eliminate triple copy in src/py/vertebra/extensions/sqlspec/provider/arr
 description: "Pass ArrowCursor.buffer_view() and memoryview(sink.getvalue()) directly to PEP 3118 NativeArrowCursor.write_ipc_to_shm with columnar table construction for positional rows, and cache parsed store URI, protocol, prefix, and resolved local root in ObjectStoreBackend.__init__."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 4ccc33b9
 sources:
   - id: provider-arrow
     resource: "repo:src/py/vertebra/extensions/sqlspec/provider/arrow.py::_write_vtbarrow_cursor"

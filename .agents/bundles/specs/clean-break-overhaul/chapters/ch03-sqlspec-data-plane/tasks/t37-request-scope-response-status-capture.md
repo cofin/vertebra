@@ -6,7 +6,7 @@ title: "Capture the response status on request DIContext scopes for plugin-flagg
 description: "Add a compile-time capture_response_status flag to _CompiledHandlerPlan, set it from the sqlspec_plugin entry in app state, and record _direct_submit_status on req_ctx in the unguarded and guarded request-scoped invokers before the scope exits."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on:
@@ -23,9 +23,12 @@ read_set:
   - "src/py/vertebra/server/_responses.py::_direct_submit_status"
   - "src/py/tests/unit/server/test_dispatch_handler_spec.py::test_dispatch_sync_fast_path_vs_provider_async_and_sync_to_thread_promotion"
 files:
+  - src/py/vertebra/storage/_streaming.py
+  - src/py/vertebra/server/_responses.py
   - src/py/vertebra/server/_handler_spec.py
   - src/py/vertebra/server/_guards.py
 tests:
+  - src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py
   - src/py/tests/unit/server/test_dispatch_handler_spec.py
 estimated_loc: 170
 plan_revision: 4
@@ -33,7 +36,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e29ef401
 sources:
   - id: handler-spec
     resource: "repo:src/py/vertebra/server/_handler_spec.py::compile_handler_spec"
@@ -115,6 +118,8 @@ Out of scope:
 1. Add `from vertebra.server._responses import _direct_submit_status` at module level. `_responses.py` imports neither `_guards.py` nor `_handler_spec.py`, so no cycle forms.
 2. In `_build_sync_scoped_guarded_req` (`_invoke_req_handler`, `_invoke_req_no_params`, `_invoke_req_only`) and `_build_async_scoped_guarded_req` (`_invoke_req_handler`, `_invoke_req_only`), bind `_capture` and `_status` the same way and apply the same three-line shape where each invoker currently returns the handler result inside its `req_ctx` block.
 
+Pass `has_di_context=True` for guards and provider subgraphs that can resolve dependencies dynamically. Status comes from the handler result before middleware rewrites.
+
 ## Edge Cases & Error Semantics
 
 - **No plugin, or a plugin without the method**: `capture_response_status` is `False`, and `HandlerSpec.is_async`, `sync_to_thread`, and `arg_resolver` match what the route compiles to on HEAD.
@@ -133,6 +138,8 @@ Out of scope:
   - `test_flagged_guarded_route_records_response_status`: parametrized over sync and async guarded routes, with and without a handler-scoped dependency.
   - `test_unflagged_route_leaves_response_status_unset`: the stub returns `False`; the callback observes `None`.
   - `test_context_aware_guard_dependency_disables_sync_fast`: a guard depending on a context-aware provider compiles a scoped invoker.
+
+Use the storage descriptor status available at scope exit for signed redirects and byte ranges. Session callbacks own cleanup.
 
 ## Verification
 

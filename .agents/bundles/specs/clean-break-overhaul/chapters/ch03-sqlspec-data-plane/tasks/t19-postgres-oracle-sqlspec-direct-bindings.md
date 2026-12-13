@@ -6,11 +6,11 @@ title: "Bind direct execute_with_description and execute_dml cache-hit executors
 description: "Wire OracleSyncDriver and OracleAsyncDriver _cache_hit_callables() directly to native execute_with_description and execute_dml when no OUT binds are present, mirror BaseSyncDriver/BaseAsyncDriver execute @overload signatures on Oracle drivers, and add a characterization assertion verifying PostgresSyncDriver and PostgresAsyncDriver inherit direct base bindings."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
-  - "ch03:t16"
+  - "ch03:t15"
 read_set:
   - "src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py:225-260"
   - "src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py:385-425"
@@ -31,7 +31,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 45ba6b69
 sources:
   - id: oracle-sqlspec-driver
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py::OracleSyncDriver"
@@ -95,6 +95,8 @@ Out of scope:
   - Verify `OracleSyncDriver.execute(..., return_format="json_bytes")` and async counterpart forward through `super().execute(...)` cleanly and reject `suspend_on_success=True` combined with `return_format`.
 - `src/py/tests/unit/extensions/sqlspec/adapters/test_postgres.py`:
   - Characterization assertion confirming `PostgresSyncDriver` and `PostgresAsyncDriver` inherit direct `execute_with_description` and `execute_dml` cached-statement bindings without invoking `cursor()`.
+
+Implement against the shared t16 configuration and projection classes. Run combined acceptance before chapter completion.
 
 ## Verification
 

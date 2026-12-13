@@ -3,10 +3,10 @@ type: Task
 id: "ch03:t18"
 chapter_id: ch03-sqlspec-data-plane
 title: "Add execute_dml to sync and async MSSQL native drivers"
-description: "Implement execute_dml(sql, params=None) -> tuple[int, int | None] on SyncMSSQLDriver and AsyncMSSQLDriver so MSSQL SQLSpec drivers automatically activate single-call cached statement execution."
+description: "Implement execute_dml(sql, parameters=None, **kwargs) -> tuple[int, int | None] on SyncMSSQLDriver and AsyncMSSQLDriver so MSSQL SQLSpec drivers automatically activate single-call cached statement execution."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -17,6 +17,7 @@ read_set:
   - "src/py/tests/unit/db/adapters/mssql/test_driver.py:1-120"
   - "src/py/tests/unit/extensions/sqlspec/adapters/test_mssql.py:1-120"
 files:
+  - src/py/vertebra/extensions/sqlspec/adapters/mssql/core.py
   - src/py/vertebra/db/adapters/mssql/_sync.py
   - src/py/vertebra/db/adapters/mssql/_async.py
 tests:
@@ -26,9 +27,9 @@ estimated_loc: 55
 plan_revision: 4
 plan_commit: adc70241
 state_revision: 1
-claimed_by: codex:clean-break-ch03
-claimed_at: 2026-12-13T03:30:21Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: d89ec906
 sources:
   - id: mssql-sync
     resource: "repo:src/py/vertebra/db/adapters/mssql/_sync.py::SyncMSSQLDriver"
@@ -66,16 +67,19 @@ Out of scope:
 
 ## Contracts & Edge Cases
 
+Override the cursor-based inherited method without narrowing its signature. Exercise cached statements with bound parameters.
+
 1. Signature on `SyncMSSQLDriver` (and `async def` mirror on `AsyncMSSQLDriver`):
    ```python
    def execute_dml(
        self,
        sql: str,
-       params: Sequence[Any] | Mapping[str, Any] | None = None,
+       parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+       **kwargs: Any,
    ) -> tuple[int, int | None]:
        """Execute a T-SQL DML or DDL statement and return (rowcount, None)."""
    ```
-2. Route through the existing client execution helper (matching `execute()`), normalize `rowcount = max(0, int(count))` when `isinstance(count, int) and not isinstance(count, bool)` else `0`, and return `(rowcount, None)` (TDS does not return an out-of-band last-insert ID without `OUTPUT`/`SCOPE_IDENTITY()`).
+2. Use `max(0, count)` on the integer returned by the TDS client and return no insert ID. Remove identity type coercions that prevent bound statements from using the cached executor.
 3. Edge cases:
    - Closed driver raises the standard closed-connection exception.
    - `None` or empty `params` forwards as `()`.

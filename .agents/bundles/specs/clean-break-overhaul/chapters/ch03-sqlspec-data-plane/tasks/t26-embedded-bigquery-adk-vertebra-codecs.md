@@ -6,13 +6,11 @@ title: "Switch SQLite, DuckDB, and BigQuery ADK stores to Vertebra codecs"
 description: "Replace sqlspec.utils.serializers imports and calls in sqlite/adk/{artifact,memory,session}.py, duckdb/adk/{artifact,memory,session}.py, and bigquery/adk/memory.py with vertebra.utils.serializers encode_json and decode_json."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
-  - "ch03:t23"
-  - "ch03:t24"
-  - "ch03:t25"
+  - "ch03:t16"
 read_set:
   - "src/py/vertebra/extensions/sqlspec/adapters/sqlite/adk/artifact.py:1-125"
   - "src/py/vertebra/extensions/sqlspec/adapters/sqlite/adk/artifact.py:230-260"
@@ -48,7 +46,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cb2dd867
 sources:
   - id: sqlite-adk-session
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/sqlite/adk/session.py"
@@ -106,6 +104,8 @@ Out of scope:
 - `src/py/tests/unit/extensions/sqlspec/adapters/test_sqlite.py`: SQLite ADK artifact, memory, and session round-trips.
 - `src/py/tests/unit/extensions/sqlspec/adapters/test_duckdb.py`: DuckDB ADK artifact, memory, and session round-trips.
 - `src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery_adk_events.py`: BigQuery ADK memory decoding with `str` and `bytes`.
+
+The codec sites are independent of adapter configuration. Run the chapter-wide serializer audit after t22 through t27 and t32 all land.
 
 ## Verification
 

@@ -6,14 +6,11 @@ title: "Add return_format, json_decode_mode='raw', select_raw_json_value(), vect
 description: "Extend BaseSyncDriver and BaseAsyncDriver with @overload execute(..., return_format=..., json_decode_mode=...), select_raw_json_value(), Rust hydrate_rows_vectorcall/hydrate_one_vectorcall select*, and lock-guarded registry-cached StoragePipeline; centralize lock-guarded build_cached_statement_config and native_statement_config in extensions/sqlspec/_driver/config.py."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on:
   - "ch03:t04"
-  - "ch03:t09"
-  - "ch03:t11"
-  - "ch03:t14"
   - "ch03:t15"
 read_set:
   - "src/py/vertebra/extensions/sqlspec/_driver/base.py:100-231"
@@ -25,6 +22,11 @@ read_set:
   - "src/py/tests/unit/extensions/sqlspec/test_driver.py:1-164"
   - "src/py/tests/unit/extensions/sqlspec/test_cache_hit.py:1-140"
 files:
+  - src/py/vertebra/extensions/sqlspec/adapters/spanner/driver.py
+  - src/py/vertebra/extensions/sqlspec/adapters/bigquery/driver.py
+  - src/py/vertebra/extensions/sqlspec/adapters/duckdb/driver.py
+  - src/py/vertebra/extensions/sqlspec/_driver/projection.py
+  - src/py/vertebra/extensions/sqlspec/storage.py
   - src/py/vertebra/extensions/sqlspec/_driver/base.py
   - src/py/vertebra/extensions/sqlspec/_driver/config.py
   - src/py/vertebra/extensions/sqlspec/_driver/__init__.py
@@ -37,7 +39,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9600444c
 sources:
   - id: sqlspec-base-driver
     resource: "repo:src/py/vertebra/extensions/sqlspec/_driver/base.py::BaseSyncDriver"
@@ -62,7 +64,7 @@ Deliver the central SQLSpec data-plane API on `BaseSyncDriver` and `BaseAsyncDri
 In scope:
 - Adding lock-guarded `build_cached_statement_config` (accepting `DriverParameterProfile | Callable[[], DriverParameterProfile]`) and centralized `native_statement_config` (replacing the four duplicated copies in `postgres`, `oracle`, `sqlite`, and `spanner`), both keyed with `get_cache_config().compiled_cache_enabled`, in `src/py/vertebra/extensions/sqlspec/_driver/config.py` and re-exporting both from `src/py/vertebra/extensions/sqlspec/_driver/__init__.py`.
 - Overriding `execute` (with `@overload` signatures preserving `SQLResult` return typing for default calls), `select`, `select_one`, `select_one_or_none` (hydrating via `vertebra._vertebra.hydrate_rows_vectorcall` / `hydrate_one_vectorcall` when `native_driver.fetch_structs` is unavailable), and adding `select_raw_json_value` on both `BaseSyncDriver` and `BaseAsyncDriver` in `src/py/vertebra/extensions/sqlspec/_driver/base.py`.
-- Caching `SyncStoragePipeline` / `AsyncStoragePipeline` per `StorageRegistry` via lock-guarded module-level `WeakKeyDictionary` caches (`_STORAGE_PIPELINE_LOCK`) on `BaseSyncDriver._storage_pipeline()` and `BaseAsyncDriver._storage_pipeline()` for free-threaded Python 3.14t/3.15t safety without violating `__slots__`.
+- Store the two pipelines on each ObjectStoreRegistry. SQLSpec storage registries cannot be weakly referenced, and the pipelines retain them.
 - Unit tests in `test_driver.py` and `test_cache_hit.py`.
 
 Out of scope:
@@ -211,8 +213,12 @@ def native_statement_config(
    - Enforce `select_one` (raise `NotFoundError` on 0 rows, multi-row error matching upstream `sqlspec.exceptions` on `> 1` rows) and `select_one_or_none` (return `None` on 0 rows, raise on `> 1` rows).
    - When `schema_type is None` and `json_decode_mode == "decode"`: delegate directly to `super().select(...)` / `super().select_one(...)` / `super().select_one_or_none(...)`.
 4. **Lock-guarded cached `StoragePipeline` (`_storage_pipeline`)**:
-   - Define module-level `_STORAGE_PIPELINE_LOCK: Final[threading.Lock] = threading.Lock()`, `_SYNC_STORAGE_PIPELINES: WeakKeyDictionary[Any, SyncStoragePipeline] = WeakKeyDictionary()`, and `_ASYNC_STORAGE_PIPELINES: WeakKeyDictionary[Any, AsyncStoragePipeline] = WeakKeyDictionary()`.
+   - Synchronize registry and pipeline construction. Disable the unbounded per-destination cache on shared pipelines so alias changes take effect immediately.
    - In `_storage_pipeline(self)` (when `self.storage_pipeline_factory is None`), resolve `registry = storage_mod.get_object_store_registry()`, check/populate the corresponding `WeakKeyDictionary` under `with _STORAGE_PIPELINE_LOCK:`, and return the cached pipeline instance safely across free-threaded 3.14t/3.15t threads without adding dynamic attributes to `BaseSyncDriver` / `BaseAsyncDriver` (`__slots__`).
+
+Cache bounded private parameter templates and build isolated StatementConfig instances. SQLSpec freeze() does not protect public assignments or mutable coercions. Native projection requires unchanged execution hooks, inactive observers and no auto-begin transaction requirement.
+
+Share response conversion, status validation and raw JSON fallback in _driver/projection.py with t35. Validate opaque JSON text before returning it as application/json.
 
 ## Edge Cases & Error Semantics
 
@@ -235,6 +241,10 @@ def native_statement_config(
 - `src/py/tests/unit/extensions/sqlspec/test_cache_hit.py`:
   - Verify standard `execute()` without `return_format` continues hitting the cached statement executor with zero regression.
 
+Begin with the shared configuration helpers and tests. Validate direct execution against all three rebuilt native clients before closing the task.
+
+Use the active connection for every native projection. Verify a released driver cannot execute on another session. Preserve custom result hooks on repeat calls and require exactly one row and one column for a JSON scalar.
+
 ## Verification
 
 ```bash
@@ -248,7 +258,7 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_driver.py src/
 - [ ] `BaseSyncDriver.execute` and `BaseAsyncDriver.execute` declare `@overload` signatures mapping `return_format: None = None -> SQLResult` (omitting `response_status` so `:status` SQL binds stay unshadowed), `Literal["json_bytes"] -> RawJsonResponse`, and `Literal["msgpack_bytes"] -> RawMsgPackResponse` (with `response_status: int = 200`), passing `mypy --strict`.
 - [ ] `select`, `select_one`, and `select_one_or_none` use native `fetch_structs` or `vertebra._vertebra.hydrate_rows_vectorcall(schema_type, rows, columns)` / `hydrate_one_vectorcall(schema_type, rows[0], columns)` without referencing Rust-private `ColumnPermutationPlan` in Python.
 - [ ] `extensions/sqlspec/_driver/config.py` exports lock-guarded `build_cached_statement_config` (accepting `DriverParameterProfile | Callable`) and `native_statement_config`, both keyed with `compiled_cache_enabled`.
-- [ ] `_storage_pipeline()` caches pipelines in a `threading.Lock`-guarded `WeakKeyDictionary`.
+- [ ] Cache storage pipelines under a lock per registry without holding destinations or stale aliases.
 - [ ] `ruff check`, `mypy`, `test_driver.py`, and `test_cache_hit.py` pass.
 
 ## Notes & Discoveries

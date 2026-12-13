@@ -6,11 +6,11 @@ title: "Centralize StatementConfig and switch to Vertebra codecs in MySQL, MSSQL
 description: "Replace sqlspec.utils.serializers with vertebra.utils.serializers and route build_statement_config and default_statement_config through build_cached_statement_config in mysql/core.py, mssql/core.py, and bigquery/core.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
-  - "ch03:t16"
+  - "ch03:t15"
 read_set:
   - "src/py/vertebra/extensions/sqlspec/adapters/mysql/core.py:30-130"
   - "src/py/vertebra/extensions/sqlspec/adapters/mssql/core.py:30-125"
@@ -28,7 +28,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 43379f14
 sources:
   - id: mysql-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mysql/core.py::default_statement_config"
@@ -57,7 +57,7 @@ Remove `sqlspec.utils.serializers` from `mysql/core.py`, `mssql/core.py`, and `b
 In scope:
 - Replacing `from sqlspec.utils.serializers import from_json, to_json` with `from vertebra.utils.serializers import decode_json, encode_json` across all three core modules.
 - Delegating `build_statement_config` and `default_statement_config` to `build_cached_statement_config` while keeping `BIGQUERY_STATEMENT_CONFIG` and custom serializer overrides intact.
-- Updating `src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py` to verify identity caching and Vertebra codec defaults across MySQL, MSSQL, and BigQuery.
+- Updating `src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py` to verify cache isolation and Vertebra codec defaults across MySQL, MSSQL, and BigQuery.
 
 Out of scope:
 - ADK store modules under `mysql/adk/`, `mssql/adk/`, and `bigquery/adk/` (owned by `ch03:t25`, `ch03:t26`, and `ch03:t27`).
@@ -78,9 +78,11 @@ Out of scope:
 ## Test Matrix
 
 - `src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py`:
-  - Assert `default_statement_config() is default_statement_config()` for MySQL, MSSQL, and BigQuery.
-  - Assert `BIGQUERY_STATEMENT_CONFIG is bigquery.core.default_statement_config()`.
+  - Assert `default_statement_config() is not default_statement_config()` for MySQL, MSSQL, and BigQuery.
+  - Assert `BIGQUERY_STATEMENT_CONFIG is not bigquery.core.default_statement_config()`.
   - Assert custom `json_serializer` overrides produce an independent `StatementConfig`.
+
+Implement against the shared t16 configuration and projection classes. Run combined acceptance before chapter completion.
 
 ## Verification
 

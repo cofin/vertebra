@@ -6,12 +6,11 @@ title: "Fix Postgres UUID projection, add JsonDecodeMode::Raw, and implement Pos
 description: "Eliminate the per-UUID PyDict allocation in vertebra-postgres/src/python_values.rs, add JsonDecodeMode::Raw returning msgspec.Raw verbatim for PgValue::Json, declare pub(crate) mod wire_encode directly in lib.rs, implement RowWireEncoder for QueryResult, and delegate rows_to_python_structs to vertebra_db::py_cursor::rows_to_structs."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on:
   - "ch03:t05"
-  - "ch03:t15"
 read_set:
   - "src/rs/vertebra-postgres/src/lib.rs:1-80"
   - "src/rs/vertebra-postgres/src/python_values.rs:1245-1435"
@@ -19,6 +18,7 @@ read_set:
   - "src/rs/vertebra-postgres/src/result.rs:45-110"
   - "src/rs/vertebra-postgres/src/result.rs:195-263"
 files:
+  - src/rs/vertebra-db/src/wire_encode.rs
   - src/rs/vertebra-postgres/src/lib.rs
   - src/rs/vertebra-postgres/src/python_values.rs
   - src/rs/vertebra-postgres/src/wire_encode.rs
@@ -31,7 +31,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 47be52fc
 sources:
   - id: pg-values
     resource: "repo:src/rs/vertebra-postgres/src/python_values.rs::pg_value_to_python"
@@ -63,7 +63,7 @@ In scope:
 - Declaring `pub(crate) mod wire_encode;` directly in `src/rs/vertebra-postgres/src/lib.rs` (no `#[path]` shim inside `cursor.rs`).
 - Positional `uuid.UUID(None, None, None, None, int_val)` construction in `src/rs/vertebra-postgres/src/python_values.rs`.
 - `JsonDecodeMode` enum (`Decode`, `Raw`), cached `msgspec_raw: Py<PyAny>` constructor on `CachedPythonTypes`, and `pg_value_to_python_with_mode` in `python_values.rs`.
-- New `src/rs/vertebra-postgres/src/wire_encode.rs` implementing `RowWireEncoder` for `QueryResult`, `extract_raw_json_value(result: &QueryResult) -> Result<Option<Vec<u8>>, String>`, and Rust unit tests.
+- New `src/rs/vertebra-postgres/src/wire_encode.rs` implementing `RowWireEncoder` for `QueryResult`, `extract_raw_json_value(result: QueryResult) -> Result<Option<Vec<u8>>, String>`, and Rust unit tests.
 - Mode-aware tuple projection and `rows_to_python_structs` in `src/rs/vertebra-postgres/src/cursor.rs` delegating to `vertebra_db::py_cursor::rows_to_structs` from `ch03:t05`.
 
 Out of scope:
@@ -127,7 +127,7 @@ Declare `pub(crate) mod wire_encode;` directly alongside existing module declara
      - `PgValue::Numeric` / `PgValue::Date` / `PgValue::Time` / `PgValue::Timestamp` / `PgValue::TimestampTz` / `PgValue::TemporalText` / `PgValue::Interval` / `PgValue::Array` / `PgValue::Composite` / `PgValue::BitString` / `PgValue::Vector` -> canonical ISO/decimal string or JSON representation via `WireCell::Str` / `WireCell::DecimalStr` / `WireCell::RawJson` matching existing Python serialization semantics.
 2. Add helpers:
    - `pub fn encode_pg_result(result: &QueryResult, format: WireOutputFormat) -> Result<Vec<u8>, String>` (GIL-free, callable inside `py.detach` or Tokio task).
-   - `pub fn extract_raw_json_value(result: &QueryResult) -> Result<Option<Vec<u8>>, String>`: returns `Ok(None)` when `result.rows.is_empty()`, returns `Err` when `result.rows.len() > 1` or `result.columns.len() != 1`, returns `Ok(Some(b"null".to_vec()))` when the single cell is `PgValue::Null`, returns `Ok(Some(raw.clone()))` when `PgValue::Json(raw)` or `PgValue::Text(s)` (`s.as_bytes().to_vec()`), or encodes a single scalar cell as JSON bytes.
+   - `pub fn extract_raw_json_value(result: QueryResult) -> Result<Option<Vec<u8>>, String>`: returns `Ok(None)` when `result.rows.is_empty()`, returns `Err` when `result.rows.len() > 1` or `result.columns.len() != 1`, returns `Ok(Some(b"null".to_vec()))` when the single cell is `PgValue::Null`, returns `Ok(Some(raw.clone()))` when `PgValue::Json(raw)` or `PgValue::Text(s)` (`s.as_bytes().to_vec()`), or encodes a single scalar cell as JSON bytes.
 
 ### `src/rs/vertebra-postgres/src/cursor.rs`
 
@@ -147,6 +147,8 @@ Declare `pub(crate) mod wire_encode;` directly alongside existing module declara
 - Rust unit tests in `src/rs/vertebra-postgres/src/wire_encode.rs`:
   - `test_encode_pg_result_json_and_msgpack_splices_json_and_uuids`: construct `QueryResult` with `Column` entries and `PgValue::{Int8, Text, Uuid, Json, Bytes, Null}`, verify verbatim JSON splicing, lowercase hyphenated UUID, base64 `Bytes`, and MessagePack decoding.
   - `test_extract_raw_json_value_null_empty_multi_row`: verify `Ok(None)` on 0 rows, `Ok(Some(b"null"))` on SQL NULL, `Ok(Some(raw))` on `PgValue::Json`, and `Err` on 2 rows or 2 columns.
+
+The shared row and capsule APIs come from `ch03:t05`. Native code can compile independently of ArrowCursor. Serialize extension installs with the core rebuild.
 
 ## Verification
 

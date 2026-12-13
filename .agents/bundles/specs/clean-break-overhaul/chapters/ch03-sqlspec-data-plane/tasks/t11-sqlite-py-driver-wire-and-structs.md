@@ -6,11 +6,11 @@ title: "Wire direct wire encoding, raw JSON, and fetch_structs on Python SQLite 
 description: "Expose fetch_json_bytes, fetch_msgpack_bytes, fetch_raw_json_value, fetch_structs, and json_decode_mode on SyncSQLiteDriver and AsyncSQLiteDriver delegating to the native Rust SQLite clients."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
-  - "ch03:t10"
+  - "ch03:t05"
 read_set:
   - "src/py/vertebra/db/adapters/sqlite/_sync.py:160-290"
   - "src/py/vertebra/db/adapters/sqlite/_async.py:160-290"
@@ -26,7 +26,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 298148e2
 sources:
   - id: sqlite-py-sync
     resource: "repo:src/py/vertebra/db/adapters/sqlite/_sync.py::SyncSQLiteDriver"
@@ -123,6 +123,8 @@ Ensure lazy connection initialization (`_ensure_client()`) and parameter normali
   - `test_sqlite_driver_fetch_json_msgpack_raw_and_structs_sync`: verify end-to-end `:memory:` execution for `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `_fetch_rows(..., json_decode_mode="raw")`.
   - `test_sqlite_driver_fetch_json_msgpack_raw_and_structs_async`: mirror all five operations on `AsyncSQLiteDriver`.
   - `test_sqlite_driver_closed_raises`: verify calling `fetch_json_bytes` on a closed driver fails with the standard closed-driver exception.
+
+Coordinate client, pool, stub and Python adapter acceptance in one build per engine. Implement the client methods first, then verify all layers with the same binary.
 
 ## Verification
 

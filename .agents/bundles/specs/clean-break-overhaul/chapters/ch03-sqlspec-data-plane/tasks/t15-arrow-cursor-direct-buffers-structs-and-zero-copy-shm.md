@@ -6,7 +6,7 @@ title: "Add ArrowCursor.to_json_buffer(), to_msgpack_buffer(), to_structs(), and
 description: "Implement direct Rust Arrow IPC encoding into RawJsonResponse and RawMsgPackResponse, delegate ArrowCursor::to_structs to crate::msgspec_bridge::hydrate_rows_vectorcall, and add mutability-safe PEP 3118 buffer ingestion in write_ipc_to_shm on Rust and Python ArrowCursor plus _vertebra.pyi."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on:
@@ -23,6 +23,16 @@ read_set:
   - "src/py/vertebra/_vertebra.pyi:1588-1623"
   - "src/py/tests/unit/db/test_arrow.py:1-160"
 files:
+  - src/rs/vertebra-db/src/py_async.rs
+  - src/rs/vertebra-db/src/py_cursor.rs
+  - src/rs/vertebra-duckdb/src/values.rs
+  - src/rs/vertebra-py/src/response.rs
+  - src/rs/vertebra-py/src/db/arrow_wire.rs
+  - src/rs/vertebra-py/src/db/arrow_py.rs
+  - src/rs/vertebra-py/src/db/mod.rs
+  - src/rs/vertebra-py/Cargo.toml
+  - src/rs/Cargo.toml
+  - src/rs/Cargo.lock
   - src/rs/vertebra-py/src/db/cursor.rs
   - src/py/vertebra/db/arrow.py
   - src/py/vertebra/_vertebra.pyi
@@ -34,7 +44,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: afb80ad4
 sources:
   - id: arrow-cursor-rs
     resource: "repo:src/rs/vertebra-py/src/db/cursor.rs::ArrowCursor"
@@ -85,6 +95,8 @@ Out of scope:
 
 ## Symbol & Signature Contracts
 
+Share `raw_status(i64)` and `encode_json_param` in `vertebra-db` so native drivers and the core extension use identical status validation and bind encoders.
+
 ### `src/rs/vertebra-py/src/db/cursor.rs`
 
 1. Upgrade `write_ipc_to_shm` with free-threaded mutability safety (`FFI-02`, `FFI-03`):
@@ -101,7 +113,7 @@ Out of scope:
    - Acquire `let buf = PyBuffer::<u8>::get(payload)?;` (raises `TypeError` for non-buffers).
    - Reject non-C-contiguous buffers (`!buf.is_c_contiguous()`) with `PyBufferError`.
    - **Mutable buffer branch (`!buf.readonly()`, e.g., `bytearray`, writable `memoryview`)**: snapshot bytes into an owned `Vec<u8>` while holding the GIL (matching `ch01` `submit_batch_raw`), then drop `buf` under the GIL. Next run `py.detach(|| write_shm_arrow_region(shm_name, &owned))` so no raw pointer to a mutable Python buffer is read outside the GIL under Python 3.14t/3.15t (`FFI-03`) and no SHM syscall runs under the GIL (`FFI-02`).
-   - **Read-only contiguous buffer branch (`buf.readonly() && buf.is_c_contiguous()`, e.g., `bytes`, `pa.Buffer`, `ArrowCursor.buffer_view()`, read-only `memoryview`)**: extract `(ptr, len)` (using `NonNull::<u8>::dangling().as_ptr()` when `len == 0`) while keeping `buf` alive on the stack across `py.detach(|| { // SAFETY: buf is read-only, C-contiguous, and its PEP 3118 exporter lock stays pinned on the stack for the entire detached SHM write. let raw_bytes = unsafe { std::slice::from_raw_parts(ptr, len) }; write_shm_arrow_region(shm_name, raw_bytes) })`, then drop `buf` after re-acquiring the GIL.
+   - A read-only view may still reference a mutable exporter. Borrow immutable bytes or native cursor buffers with a pinned owner across the detached write. Snapshot unknown exporters before detaching.
 2. Implement `ArrowRecordBatchesWireEncoder` over decoded Arrow `RecordBatch` sequences implementing `vertebra_db::wire_encode::RowWireEncoder`, supporting Arrow primitive types (`Boolean`, `Int8..64`, `UInt8..64`, `Float32`/`Float64`, `Utf8`/`LargeUtf8`/`Utf8View`, `Binary`/`LargeBinary`/`FixedSizeBinary`, `Date32`/`Date64`, `Timestamp`, `Decimal128`/`Decimal256`, `Null`, and nested `List`/`Struct` fallback).
 3. Add three methods on Rust `ArrowCursor`:
    - `#[pyo3(signature = (status=200))] pub fn to_json_buffer(&self, py: Python<'_>, status: u16) -> PyResult<RawJsonResponse>`: validates `100 <= status <= 599` and non-released cursor, decodes IPC batches and runs `encode_rows_to_json` inside `py.detach`, and returns `RawJsonResponse::from_bytes(Bytes::from(buf), status, Vec::new())`.

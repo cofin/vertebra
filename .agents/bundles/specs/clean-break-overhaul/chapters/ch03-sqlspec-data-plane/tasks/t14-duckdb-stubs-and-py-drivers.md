@@ -6,21 +6,23 @@ title: "Update _duckdb.pyi and wire direct wire encoding, raw JSON, and fetch_st
 description: "Bring src/py/vertebra/_duckdb.pyi into stubtest parity for new client defaults and methods, and expose fetch_json_bytes, fetch_msgpack_bytes, fetch_raw_json_value, fetch_structs, and json_decode_mode on SyncDuckDBDriver and AsyncDuckDBDriver."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
-  - "ch03:t13"
+  - "ch03:t05"
 read_set:
   - "src/py/vertebra/_duckdb.pyi:1-160"
   - "src/py/vertebra/db/adapters/duckdb/_sync.py:160-310"
   - "src/py/vertebra/db/adapters/duckdb/_async.py:160-310"
   - "src/py/tests/unit/db/adapters/duckdb/test_cursor.py:1-140"
 files:
+  - src/py/vertebra/db/adapters/duckdb/_base.py
   - src/py/vertebra/_duckdb.pyi
   - src/py/vertebra/db/adapters/duckdb/_sync.py
   - src/py/vertebra/db/adapters/duckdb/_async.py
 tests:
+  - src/py/tests/unit/db/adapters/duckdb/test_gcs_auth.py
   - src/py/tests/unit/db/adapters/duckdb/test_cursor.py
 estimated_loc: 150
 plan_revision: 4
@@ -28,7 +30,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 47be52fc
 sources:
   - id: duckdb-pyi
     resource: "repo:src/py/vertebra/_duckdb.pyi"
@@ -96,6 +98,8 @@ Mirror the exact signature contract of `SyncSQLiteDriver` / `AsyncSQLiteDriver` 
 - `src/py/tests/unit/db/adapters/duckdb/test_cursor.py`:
   - `test_duckdb_driver_fetch_json_msgpack_raw_and_structs_sync`: verify `:memory:` round trips for `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode="raw"`.
   - `test_duckdb_driver_fetch_json_msgpack_raw_and_structs_async`: mirror all five operations on `AsyncDuckDBDriver`.
+
+Coordinate client, pool, stub and Python adapter acceptance in one build per engine. Implement the client methods first, then verify all layers with the same binary.
 
 ## Verification
 

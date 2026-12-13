@@ -6,7 +6,7 @@ title: "Remove redundant JSON and MessagePack passes in postgres/change_stream.p
 description: "Delete the throwaway encode_json_bytes pass in postgres/change_stream.py and short-circuit _encoding_changed(frame, canonical) in framework/live.py when StateDeltaFrame.value is an immutable scalar type while avoiding redundant re-encoding of canonical client frames."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -26,9 +26,9 @@ estimated_loc: 80
 plan_revision: 4
 plan_commit: adc70241
 state_revision: 1
-claimed_by: codex:clean-break-ch03
-claimed_at: 2026-12-13T03:30:21Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 229f177d
 sources:
   - id: pg-change-stream
     resource: "repo:src/py/vertebra/db/adapters/postgres/change_stream.py::AsyncPostgresChangeStreamSource"

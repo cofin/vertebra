@@ -6,7 +6,7 @@ title: "Implement Rust RawJsonResponse and RawMsgPackResponse with PEP 3118 and 
 description: "Add frozen immutable PyO3 RawJsonResponse and RawMsgPackResponse types owning bytes::Bytes with read-only PEP 3118 buffer export, application/x-msgpack media type parity, memoryview-returning to_fastpath_tuple, zero-copy RawBytesCapsule import, and native batch submission in vertebra-py."
 worksheet_format: full
 status: stable
-state: in_progress
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on: []
@@ -17,6 +17,8 @@ read_set:
   - "src/rs/vertebra-py/src/asgi/finalize.rs:252-416"
   - "src/rs/vertebra-db/src/py_async.rs:45-130"
 files:
+  - src/rs/vertebra-py/src/transport.rs
+  - src/rs/vertebra-py/src/wsgi/runner.rs
   - src/rs/vertebra-db/src/py_async.rs
   - src/rs/vertebra-py/src/response.rs
   - src/rs/vertebra-py/src/lib.rs
@@ -27,9 +29,9 @@ estimated_loc: 230
 plan_revision: 4
 plan_commit: adc70241
 state_revision: 1
-claimed_by: codex:clean-break-ch03
-claimed_at: 2026-12-13T03:30:21Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: d5f8e24b
 sources:
   - id: py-response
     resource: "repo:src/rs/vertebra-py/src/response.rs::Response"
@@ -123,6 +125,10 @@ Register `m.add_class::<response::RawJsonResponse>()?;` and `m.add_class::<respo
 ### `src/rs/vertebra-py/src/asgi/finalize.rs`
 
 Extend `prepare_native_flushed_response` and `try_submit_native_special_checked` to detect `RawJsonResponse` and `RawMsgPackResponse` via `obj.cast::<RawJsonResponse>()` / `obj.cast::<RawMsgPackResponse>()` and write `payload_bytes()`, `status_code_u16()`, `default_content_type()`, and `extra_headers()` directly into the SHM/ring response submit path with zero `PyBytes` allocation.
+
+Carry immutable bytes through native batch submission. Keep exhaustive matches in the transport and WSGI runners.
+
+Use the same header validation for ordinary response constructors and conditional setters.
 
 ## Edge Cases & Error Semantics
 

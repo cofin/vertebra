@@ -6,13 +6,12 @@ title: "Align DuckDB client defaults and expose direct wire encoding, raw JSON, 
 description: "Update SyncDuckDBClient and AsyncDuckDBClient constructor defaults to stop autoloading parquet/httpfs on :memory:, implement RowWireEncoder for DuckDB rows, and expose fetch_json_bytes, fetch_msgpack_bytes, fetch_raw_json_value, fetch_structs, and json_decode_mode."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on:
   - "ch03:t05"
   - "ch03:t12"
-  - "ch03:t15"
 read_set:
   - "src/rs/vertebra-duckdb/src/client.rs:25-110"
   - "src/rs/vertebra-duckdb/src/client.rs:240-440"
@@ -20,6 +19,11 @@ read_set:
   - "src/rs/vertebra-duckdb/src/lib.rs:1-60"
   - "src/py/tests/unit/db/adapters/duckdb/test_driver.py:1390-1430"
 files:
+  - src/rs/vertebra-duckdb/src/broker.rs
+  - src/rs/vertebra-duckdb/Cargo.toml
+  - src/rs/vertebra-duckdb/src/exec.rs
+  - src/rs/vertebra-duckdb/src/inner.rs
+  - src/rs/vertebra-duckdb/src/cursor.rs
   - src/rs/vertebra-duckdb/src/wire_encode.rs
   - src/rs/vertebra-duckdb/src/client.rs
   - src/rs/vertebra-duckdb/src/lib.rs
@@ -32,7 +36,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 47be52fc
 sources:
   - id: duckdb-client
     resource: "repo:src/rs/vertebra-duckdb/src/client.rs::SyncDuckDBClient"
@@ -94,11 +98,13 @@ Out of scope:
    - `httpfs_connection_caching = false`
    - `enable_http_metadata_cache = false`
 2. Add on both `SyncDuckDBClient` and `AsyncDuckDBClient`:
-   - `_fetch_rows(sql, params=None, *, json_decode_mode="decode")`
+   - `fetch_rows(sql, params=None, *, json_decode_mode="decode")`
    - `fetch_json_bytes(sql, params=None, *, status=200) -> RawJsonResponse` (runs query and `encode_duck_rows` outside the GIL via `py.detach` or worker thread, wraps via `vec_to_raw_response`)
    - `fetch_msgpack_bytes(sql, params=None, *, status=200) -> RawMsgPackResponse`
    - `fetch_raw_json_value(sql, params=None, *, status=200) -> RawJsonResponse | None`
    - `fetch_structs(sql, params, schema_type, *, json_decode_mode="decode") -> list[Any]` (delegates directly to `vertebra_db::py_cursor::rows_to_structs` from `ch03:t05`, enforcing `is_msgspec_struct && !kw_only`, contiguous prefix `0..n`, duplicate/unknown column handling, and `PyObject_Vectorcall` with keyword fallback instead of duplicating `__struct_fields__` logic or per-row `PyTuple` calls)
+
+Enable bundled JSON support. Use the DuckDB logical type alias for JSON and preserve metadata through result conversion.
 
 ## Edge Cases & Error Semantics
 
@@ -114,6 +120,8 @@ Out of scope:
 - `src/py/tests/unit/db/adapters/duckdb/test_driver.py`:
   - Update lines 1398–1417 to verify default `:memory:` loads neither `parquet` nor `httpfs`, while explicit opt-in enables them.
   - Add sync and async tests for `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `json_decode_mode="raw"`, and `fetch_structs` (including reordered columns, middle-omitted defaults such as `SELECT c, a` on `Struct(a, b=0, c=0)` leaving `b == 0`, and `kw_only=True` structs).
+
+The shared row and capsule APIs come from `ch03:t05`. Native code can compile independently of ArrowCursor. Serialize extension installs with the core rebuild.
 
 ## Verification
 

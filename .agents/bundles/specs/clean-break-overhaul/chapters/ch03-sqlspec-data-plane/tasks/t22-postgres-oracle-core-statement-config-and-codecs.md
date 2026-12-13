@@ -6,11 +6,11 @@ title: "Centralize StatementConfig and switch to Vertebra codecs in Postgres cor
 description: "Delete duplicated native_statement_config copies in postgres/core.py and oracle/core.py, route build_postgres_statement_config and build_oracle_statement_config through centralized cached native_statement_config from _driver/config.py, and replace sqlspec.utils.serializers in Postgres data_dictionary."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
-  - "ch03:t16"
+  - "ch03:t15"
 read_set:
   - "src/py/vertebra/extensions/sqlspec/adapters/postgres/core.py:118-160"
   - "src/py/vertebra/extensions/sqlspec/adapters/postgres/core.py:210-280"
@@ -29,7 +29,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 43379f14
 sources:
   - id: pg-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/postgres/core.py::build_postgres_statement_config"
@@ -73,16 +73,18 @@ Out of scope:
 
 ## Contracts & Edge Cases
 
-1. **Identity caching with dynamic cache-config invalidation**: Calling `build_postgres_statement_config()` twice with `None` returns the exact same cached `StatementConfig` instance while `get_cache_config().compiled_cache_enabled` stays unchanged, and reflects updated `enable_caching` if toggled; passing an explicit `StatementConfig` returns that caller-supplied instance untouched. Same for `build_oracle_statement_config()`.
+1. **Template caching with dynamic cache-config invalidation**: Calling `build_postgres_statement_config()` twice with `None` returns isolated `StatementConfig` instances from a shared template while `get_cache_config().compiled_cache_enabled` stays unchanged, and reflects updated `enable_caching` if toggled; passing an explicit `StatementConfig` returns that caller-supplied instance untouched. Same for `build_oracle_statement_config()`.
 2. **Vertebra codecs**: Both Postgres and Oracle `StatementConfig` instances use `vertebra.utils.serializers.encode_json` and `decode_json` by default.
 3. **Data dictionary decode**: `postgres/data_dictionary.py` decodes JSON metadata via `decode_json` (accepting `str | bytes | bytearray | memoryview` directly) with zero `sqlspec.utils.serializers` imports.
 
 ## Test Matrix
 
 - `src/py/tests/unit/extensions/sqlspec/adapters/test_postgres_compiler.py`:
-  - Assert `build_postgres_statement_config() is build_postgres_statement_config()` and `build_oracle_statement_config() is build_oracle_statement_config()`.
+  - Assert `build_postgres_statement_config() is not build_postgres_statement_config()` and `build_oracle_statement_config() is not build_oracle_statement_config()`.
   - Assert both configs bind Vertebra `encode_json` / `decode_json` and preserve native `$1..$N` / `:name` parameter compilation.
   - Assert explicit custom `statement_config` argument is returned unmodified.
+
+Implement against the shared t16 configuration and projection classes. Run combined acceptance before chapter completion.
 
 ## Verification
 

@@ -6,11 +6,11 @@ title: "Centralize StatementConfig and switch to Vertebra codecs in Spanner core
 description: "Delete duplicated native_statement_config in spanner/core.py, route Spanner default_statement_config through centralized native_statement_config from _driver/config.py, and replace sqlspec.utils.serializers with vertebra.utils.serializers in spanner/core.py, spanner/events.py, and bigquery/adk/_common.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
-  - "ch03:t16"
+  - "ch03:t15"
 read_set:
   - "src/py/vertebra/extensions/sqlspec/adapters/spanner/core.py:25-60"
   - "src/py/vertebra/extensions/sqlspec/adapters/spanner/core.py:110-235"
@@ -33,7 +33,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 43379f14
 sources:
   - id: spanner-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/core.py::default_statement_config"
@@ -86,8 +86,10 @@ Out of scope:
 
 ## Test Matrix
 
-- `src/py/tests/unit/extensions/sqlspec/adapters/test_spanner_adk_events.py`: verify `default_statement_config("googlesql") is default_statement_config("googlesql")`, distinctness from `"spangres"`, and Spanner events encode/decode round-trips.
+- `src/py/tests/unit/extensions/sqlspec/adapters/test_spanner_adk_events.py`: verify `default_statement_config("googlesql") is not default_statement_config("googlesql")`, distinctness from `"spangres"`, and Spanner events encode/decode round-trips.
 - `src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery_adk_events.py`: verify BigQuery ADK JSON encoding round-trips via `encode_json`.
+
+Implement against the shared t16 configuration and projection classes. Run combined acceptance before chapter completion.
 
 ## Verification
 

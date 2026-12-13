@@ -6,11 +6,11 @@ title: "Add execute_dml on BigQuery native drivers and bind direct cache-hit exe
 description: "Implement execute_dml on SyncBigQueryDriver and AsyncBigQueryDriver and wire BigQuerySyncDriver and BigQueryAsyncDriver _cache_hit_callables() directly to native execute_with_description and execute_dml."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
-  - "ch03:t16"
+  - "ch03:t18"
 read_set:
   - "src/py/vertebra/db/adapters/bigquery/_sync.py:230-310"
   - "src/py/vertebra/db/adapters/bigquery/_async.py:235-315"
@@ -32,7 +32,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: aefe2960
 sources:
   - id: bq-native-sync
     resource: "repo:src/py/vertebra/db/adapters/bigquery/_sync.py::SyncBigQueryDriver"
@@ -54,7 +54,7 @@ tags:
 Add `execute_dml` on `SyncBigQueryDriver` and `AsyncBigQueryDriver`, and update `BigQuerySyncDriver` and `BigQueryAsyncDriver` to dispatch cached statement hits directly through native `execute_with_description` and `execute_dml` instead of constructing per-call Python cursors[^bq-native-sync][^bq-sqlspec-driver].
 
 In scope:
-- Adding `execute_dml(sql, params=None) -> tuple[int, None]` on `SyncBigQueryDriver` (`src/py/vertebra/db/adapters/bigquery/_sync.py`) and `AsyncBigQueryDriver` (`src/py/vertebra/db/adapters/bigquery/_async.py`).
+- Adding `execute_dml(sql, parameters=None, **kwargs) -> tuple[int, None]` on `SyncBigQueryDriver` (`src/py/vertebra/db/adapters/bigquery/_sync.py`) and `AsyncBigQueryDriver` (`src/py/vertebra/db/adapters/bigquery/_async.py`).
 - Updating `BigQuerySyncDriver` / `BigQueryAsyncDriver` (`src/py/vertebra/extensions/sqlspec/adapters/bigquery/driver.py`) `_cache_hit_callables()` to bind directly to `execute_with_description` and `execute_dml` while keeping BigQuery job metadata recording intact when metadata attributes are exposed on the native driver or falling back to cursor execution when absent.
 - Unit tests in `db/adapters/bigquery/test_driver.py` and `extensions/sqlspec/adapters/test_bigquery.py`.
 
@@ -73,12 +73,15 @@ Out of scope:
 
 ## Contracts & Edge Cases
 
+Override the cursor-based inherited method without narrowing its signature. Exercise cached statements with bound parameters.
+
 1. **`SyncBigQueryDriver.execute_dml` & `AsyncBigQueryDriver.execute_dml`**:
    ```python
    def execute_dml(
        self,
        sql: str,
-       params: Sequence[Any] | Mapping[str, Any] | None = None,
+       parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+       **kwargs: Any,
    ) -> tuple[int, None]:
        """Execute a BigQuery DML or DDL statement and return (rowcount, None)."""
    ```
@@ -98,6 +101,8 @@ Out of scope:
 - `src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery.py`:
   - Verify `BigQuerySyncDriver` and `BigQueryAsyncDriver` invoke native `execute_with_description` and `execute_dml` directly on cached hits without calling `cursor()`.
   - Verify cursor-only mock connections still fall back to `_cached_fetch_rows` / `_cached_run_dml`.
+
+Direct DML and cached executor bindings depend on the existing executor interface. Verify together with the base driver projections before chapter completion.
 
 ## Verification
 

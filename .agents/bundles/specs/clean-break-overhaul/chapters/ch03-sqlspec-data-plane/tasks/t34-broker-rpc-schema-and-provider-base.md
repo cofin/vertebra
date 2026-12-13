@@ -6,7 +6,7 @@ title: "Emit positional rows in _BaseSQLSpecProvider and remove double-encode in
 description: "Update _BaseSQLSpecProvider extraction helpers to emit positional list[list[Any]] sequences without per-row key repetition while keeping BrokerRPCResponse.rows wire union compatible with legacy dict-row transport doubles, and replace the throwaway encode_msgpack_bytes call in _should_spill_select with a short-circuiting byte-size estimator."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 389d37cd
 sources:
   - id: provider-rpc
     resource: "repo:src/py/vertebra/extensions/sqlspec/provider/rpc.py::BrokerRPCResponse"

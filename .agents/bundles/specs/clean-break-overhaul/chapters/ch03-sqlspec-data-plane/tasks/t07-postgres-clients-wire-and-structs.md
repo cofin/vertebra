@@ -6,17 +6,18 @@ title: "Expose direct wire encoding, raw JSON mode, and fetch_structs on Postgre
 description: "Add fetch_json_bytes, fetch_msgpack_bytes, fetch_raw_json_value, fetch_structs, and json_decode_mode support on SyncPostgresClient and AsyncPostgresClient using py.detach, RawBytesCapsule, and crate::wire_encode."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on:
-  - "ch03:t06"
+  - "ch03:t05"
 read_set:
   - "src/rs/vertebra-postgres/src/sync_client.rs:220-380"
   - "src/rs/vertebra-postgres/src/async_client.rs:220-380"
   - "src/rs/vertebra-postgres/src/wire_encode.rs:1-120"
   - "src/py/tests/unit/db/adapters/postgres/test_single_call.py:1-120"
 files:
+  - src/rs/vertebra-postgres/src/cursor.rs
   - src/rs/vertebra-postgres/src/sync_client.rs
   - src/rs/vertebra-postgres/src/async_client.rs
 tests:
@@ -27,7 +28,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 47be52fc
 sources:
   - id: pg-sync-client
     resource: "repo:src/rs/vertebra-postgres/src/sync_client.rs::SyncPostgresClient"
@@ -50,7 +51,7 @@ tags:
 Wire `vertebra-postgres` sync and async Rust clients to stream wire `QueryResult` rows directly into `RawJsonResponse` / `RawMsgPackResponse` under `py.detach` (or on Tokio workers for async) via `RawBytesCapsule`, add `json_decode_mode="decode" | "raw"` on single-call query methods, and add direct `fetch_structs` hydration using `crate::cursor::rows_to_python_structs`[^pg-sync-client][^pg-async-client].
 
 In scope:
-- Adding `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and optional `json_decode_mode="decode"` keyword parameter to `execute_with_description` / `execute_tuples` on `SyncPostgresClient` and `AsyncPostgresClient` importing `crate::wire_encode::{encode_pg_result, extract_raw_json_value}` directly (declared in `lib.rs` in `ch03:t06`).
+- Adding `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and optional `json_decode_mode="decode"` keyword parameter to `fetch_rows` on `SyncPostgresClient` and `AsyncPostgresClient` importing `crate::wire_encode::{encode_pg_result, extract_raw_json_value}` directly (declared in `lib.rs` in `ch03:t06`).
 - Unit tests in `src/py/tests/unit/db/adapters/postgres/test_single_call.py` verifying client method signatures, `json_decode_mode` validation, and execution paths.
 
 Out of scope:
@@ -59,7 +60,7 @@ Out of scope:
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-postgres/src/sync_client.rs:220-380`: `execute_with_description`, `execute_tuples`, `execute_dml`, and `py.detach` execution pattern.
+- `src/rs/vertebra-postgres/src/sync_client.rs:220-380`: `fetch_rows`, `execute_dml`, and `py.detach` execution pattern.
 - `src/rs/vertebra-postgres/src/async_client.rs:220-380`: async single-call Tokio handoff (`CompletionDrainer` / `PyFuture`).
 - `src/rs/vertebra-postgres/src/wire_encode.rs:1-120`: `encode_pg_result` and `extract_raw_json_value` from `ch03:t06`.
 - `src/py/tests/unit/db/adapters/postgres/test_single_call.py:1-120`: single-call Postgres unit tests.
@@ -68,7 +69,7 @@ Out of scope:
 
 ### `src/rs/vertebra-postgres/src/sync_client.rs` (`SyncPostgresClient`)
 
-1. Add optional keyword argument `json_decode_mode: Option<&str> = None` on `execute_with_description(sql, params=None, *, json_decode_mode="decode")` and `execute_tuples(sql, params=None, *, json_decode_mode="decode")`, routing through `JsonDecodeMode::parse` and `rows_to_python_tuples_with_mode`.
+1. Add optional keyword argument `json_decode_mode: Option<&str> = None` on `fetch_rows(sql, params=None, *, json_decode_mode="decode")`, routing through `JsonDecodeMode::parse` and `rows_to_python_tuples_with_mode`.
 2. Add four methods on `SyncPostgresClient`:
    - `#[pyo3(signature = (sql, params=None, *, status=200))] fn fetch_json_bytes<'py>(&self, py: Python<'py>, sql: &str, params: Option<&Bound<'py, PyAny>>, status: u16) -> PyResult<Bound<'py, PyAny>>`
      - Convert Python bind parameters under the GIL, run query execution and `encode_pg_result(&result, WireOutputFormat::JsonBytes)` together inside `py.detach`, then wrap the resulting `Vec<u8>` via `vertebra_db::py_async::vec_to_raw_response(py, buf, WireOutputFormat::JsonBytes, status)`.
@@ -82,8 +83,7 @@ Out of scope:
 ### `src/rs/vertebra-postgres/src/async_client.rs` (`AsyncPostgresClient`)
 
 Mirror all five contracts asynchronously:
-- `execute_with_description(sql, params=None, *, json_decode_mode="decode")`
-- `execute_tuples(sql, params=None, *, json_decode_mode="decode")`
+- `fetch_rows(sql, params=None, *, json_decode_mode="decode")`
 - `fetch_json_bytes(sql, params=None, *, status=200)` (encodes `Vec<u8>` on the Tokio worker task before pushing completion, then converts `Vec<u8>` via `vec_to_raw_response` on the Python loop callback)
 - `fetch_msgpack_bytes(sql, params=None, *, status=200)`
 - `fetch_raw_json_value(sql, params=None, *, status=200)`
@@ -100,7 +100,9 @@ Mirror all five contracts asynchronously:
 
 - `src/py/tests/unit/db/adapters/postgres/test_single_call.py`:
   - Verify `SyncPostgresClient` and `AsyncPostgresClient` expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, and `fetch_structs`, and reject invalid `json_decode_mode="invalid"` and `status=99` with `ValueError`.
-  - Verify `execute_with_description` and `execute_tuples` accept `json_decode_mode="raw"` without signature errors.
+  - Verify `fetch_rows` accept `json_decode_mode="raw"` without signature errors.
+
+Compile t06 and t07 together to exercise the internal projection helpers from their callers.
 
 ## Verification
 

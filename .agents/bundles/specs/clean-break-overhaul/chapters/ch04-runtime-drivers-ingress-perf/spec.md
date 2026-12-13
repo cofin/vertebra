@@ -5,7 +5,7 @@ chapter_id: ch04-runtime-drivers-ingress-perf
 title: "Runtime, Drivers, Storage, Ingress, Dispatch, and Benchmark Performance"
 description: "Land measured performance optimizations and clean-break runtime wins across DuckDB, SQLite, Oracle async hand-offs, object storage, HTTP ingress, SHM transport, Python dispatch, native protocol hooks, benchmarks, and free-threaded padding."
 status: stable
-state: planned
+state: active
 planning_status: complete
 depends_on_chapters:
   - ch01-wire-routing-discovery

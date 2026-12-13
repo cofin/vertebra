@@ -6,7 +6,7 @@ title: "Register RawJsonResponse and RawMsgPackResponse in _vertebra.pyi, _DIREC
 description: "Add full type stubs for RawJsonResponse and RawMsgPackResponse in _vertebra.pyi, register both types in _DIRECT_SUBMIT_TYPES and _responses.py special-return paths, and recognize both in _fastpath_core.py."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,10 +26,13 @@ read_set:
   - "src/py/tests/unit/server/test_zero_copy_buffer.py:1-152"
   - "src/py/tests/unit/server/test_dispatch.py:1-148"
 files:
+  - src/py/vertebra/framework/openapi.py
+  - src/py/vertebra/__init__.py
   - src/py/vertebra/_vertebra.pyi
   - src/py/vertebra/server/_responses.py
   - src/py/vertebra/server/_fastpath_core.py
 tests:
+  - src/py/tests/unit/framework/test_openapi_params_and_generics.py
   - src/py/tests/unit/server/test_zero_copy_buffer.py
   - src/py/tests/unit/server/test_dispatch.py
 estimated_loc: 120
@@ -38,7 +41,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 2132447a
 sources:
   - id: server-responses
     resource: "repo:src/py/vertebra/server/_responses.py::_DIRECT_SUBMIT_TYPES"
@@ -156,6 +159,8 @@ Declare `RawMsgPackResponse(Buffer)` identically except `payload` omits `str`.
   - `test_raw_msgpack_response_rejects_str_and_exports_buffer`: verify `RawMsgPackResponse("abc")` raises `TypeError`, valid bytes export read-only `memoryview`, `media_type == "application/x-msgpack"`, and `to_fastpath_tuple()` carries `(b"content-type", b"application/x-msgpack")` with a `memoryview` body.
 - `src/py/tests/unit/server/test_dispatch.py`:
   - `test_dispatch_raw_json_and_msgpack_responses_direct_submit`: dispatch sync and async handlers returning `RawJsonResponse` and `RawMsgPackResponse` (including custom status and headers) and verify exact HTTP status, `content-type` (`application/json` / `application/x-msgpack`), and untouched payload bytes with zero re-encoding.
+
+Expose the response classes from the lazy package root. Use the declared route status and the correct wire media type in both OpenAPI builders.
 
 ## Verification
 

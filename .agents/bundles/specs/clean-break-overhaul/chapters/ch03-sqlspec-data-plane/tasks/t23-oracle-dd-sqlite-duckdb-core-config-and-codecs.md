@@ -6,12 +6,12 @@ title: "Centralize StatementConfig, switch to Vertebra codecs, and fix DuckDB de
 description: "Replace sqlspec.utils.serializers imports with Vertebra codecs across oracle/data_dictionary.py, sqlite/core.py, and duckdb/core.py, replace sqlite/core.py native_statement_config with centralized _driver/config.py native_statement_config, route duckdb/core.py through build_cached_statement_config(dialect, driver_profile), and default DuckDB SQLSpec extension cache flags to False."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
   - "ch03:t12"
-  - "ch03:t16"
+  - "ch03:t15"
 read_set:
   - "src/py/vertebra/extensions/sqlspec/adapters/oracle/data_dictionary.py:1-60"
   - "src/py/vertebra/extensions/sqlspec/adapters/sqlite/core.py:35-175"
@@ -34,7 +34,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 43379f14
 sources:
   - id: oracle-dd
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/oracle/data_dictionary.py"
@@ -91,8 +91,10 @@ Out of scope:
 ## Test Matrix
 
 - `src/py/tests/unit/extensions/sqlspec/test_data_dictionary.py`: verify Oracle data dictionary JSON column metadata decoding works with Vertebra `decode_json`.
-- `src/py/tests/unit/extensions/sqlspec/adapters/test_sqlite.py`: assert `default_statement_config() is default_statement_config()` and uses `encode_json`/`decode_json`.
-- `src/py/tests/unit/extensions/sqlspec/adapters/test_duckdb.py`: assert `default_statement_config() is default_statement_config()`, verify `build_connection_config({})` defaults all three cache flags to `False`, and verify explicit `True` opt-in passes through.
+- `src/py/tests/unit/extensions/sqlspec/adapters/test_sqlite.py`: assert `default_statement_config() is not default_statement_config()` and uses `encode_json`/`decode_json`.
+- `src/py/tests/unit/extensions/sqlspec/adapters/test_duckdb.py`: assert `default_statement_config() is not default_statement_config()`, verify `build_connection_config({})` defaults all three cache flags to `False`, and verify explicit `True` opt-in passes through.
+
+Implement against the shared t16 configuration and projection classes. Run combined acceptance before chapter completion.
 
 ## Verification
 

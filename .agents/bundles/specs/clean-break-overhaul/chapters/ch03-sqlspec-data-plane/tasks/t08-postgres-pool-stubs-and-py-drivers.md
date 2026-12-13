@@ -6,17 +6,18 @@ title: "Expose direct wire encoding, raw JSON mode, and fetch_structs on Postgre
 description: "Add single-call fetch_json_bytes, fetch_msgpack_bytes, fetch_raw_json_value, fetch_structs, and json_decode_mode forwarding to SyncPostgresPool and AsyncPostgresPool in python_pool.rs and update src/py/vertebra/_postgres.pyi stubs."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
-  - "ch03:t07"
+  - "ch03:t05"
 read_set:
   - "src/rs/vertebra-postgres/src/python_pool.rs:240-440"
   - "src/rs/vertebra-postgres/src/python_pool.rs:620-820"
   - "src/py/vertebra/_postgres.pyi:1-220"
   - "src/py/tests/unit/db/adapters/postgres/test_pools.py:1-120"
 files:
+  - src/rs/vertebra-postgres/src/cursor.rs
   - src/rs/vertebra-postgres/src/python_pool.rs
   - src/py/vertebra/_postgres.pyi
 tests:
@@ -27,7 +28,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 47be52fc
 sources:
   - id: pg-pool
     resource: "repo:src/rs/vertebra-postgres/src/python_pool.rs::SyncPostgresPool"
@@ -49,7 +50,7 @@ tags:
 Forward the new PostgreSQL single-call wire-encoding, raw-JSON, and struct-hydration methods on `SyncPostgresPool` and `AsyncPostgresPool` (so pooled autocommit queries execute without separate lease/release round trips), and bring `src/py/vertebra/_postgres.pyi` into full `stubtest` parity[^pg-pool][^pg-pyi].
 
 In scope:
-- Adding `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode="decode"` on `execute_with_description` / `execute_tuples` on `SyncPostgresPool` and `AsyncPostgresPool` in `src/rs/vertebra-postgres/src/python_pool.rs`.
+- Adding `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode="decode"` on `fetch_rows` on `SyncPostgresPool` and `AsyncPostgresPool` in `src/rs/vertebra-postgres/src/python_pool.rs`.
 - Updating `src/py/vertebra/_postgres.pyi` for `SyncPostgresClient`, `AsyncPostgresClient`, `SyncPostgresPool`, and `AsyncPostgresPool`.
 - Unit tests in `src/py/tests/unit/db/adapters/postgres/test_pools.py` verifying pool method signatures and validation errors.
 
@@ -58,7 +59,7 @@ Out of scope:
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-postgres/src/python_pool.rs:240-440`: `SyncPostgresPool` single-call `execute_with_description`, `execute_tuples`, and `execute_dml`.
+- `src/rs/vertebra-postgres/src/python_pool.rs:240-440`: `SyncPostgresPool` single-call `fetch_rows`, and `execute_dml`.
 - `src/rs/vertebra-postgres/src/python_pool.rs:620-820`: `AsyncPostgresPool` single-call methods and Tokio checkout-execute-return lifecycle.
 - `src/py/vertebra/_postgres.pyi:1-220`: existing client and pool type stubs.
 - `src/py/tests/unit/db/adapters/postgres/test_pools.py:1-120`: pool unit tests.
@@ -68,8 +69,7 @@ Out of scope:
 ### `src/rs/vertebra-postgres/src/python_pool.rs`
 
 Add matching single-call methods on both `SyncPostgresPool` and `AsyncPostgresPool`:
-- `execute_with_description(self, sql: str, params=None, *, json_decode_mode: str = "decode")`
-- `execute_tuples(self, sql: str, params=None, *, json_decode_mode: str = "decode")`
+- `fetch_rows(self, sql: str, params=None, *, json_decode_mode: str = "decode")`
 - `fetch_json_bytes(self, sql: str, params=None, *, status: int = 200) -> RawJsonResponse`
 - `fetch_msgpack_bytes(self, sql: str, params=None, *, status: int = 200) -> RawMsgPackResponse`
 - `fetch_raw_json_value(self, sql: str, params=None, *, status: int = 200) -> RawJsonResponse | None`
@@ -91,6 +91,8 @@ Import `RawJsonResponse`, `RawMsgPackResponse` from `vertebra._vertebra` and `Ty
 
 - `src/py/tests/unit/db/adapters/postgres/test_pools.py`:
   - Verify `SyncPostgresPool` and `AsyncPostgresPool` expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, and `fetch_structs`, and validate `json_decode_mode` and `status` eagerly before pool checkout.
+
+Coordinate client, pool, stub and Python adapter acceptance in one build per engine. Implement the client methods first, then verify all layers with the same binary.
 
 ## Verification
 

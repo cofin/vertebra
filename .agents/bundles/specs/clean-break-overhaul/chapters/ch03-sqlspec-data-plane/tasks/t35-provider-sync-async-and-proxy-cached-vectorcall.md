@@ -6,11 +6,11 @@ title: "Emit positional rows from SQLSpec providers and wire cached-statement ex
 description: "Update SQLSpecSyncProvider and SQLSpecAsyncProvider stream chunks to emit positional list[list[Any]] rows, update ProxySyncDriver and ProxyAsyncDriver to unpack positional rows, register set_cached_statement_executor, and override select/select_one/select_one_or_none with direct vectorcall hydration."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
-  - "ch03:t16"
+  - "ch03:t15"
   - "ch03:t34"
 read_set:
   - "src/py/vertebra/extensions/sqlspec/provider/_sync.py:165-275"
@@ -21,6 +21,7 @@ read_set:
   - "src/py/vertebra/extensions/sqlspec/proxy.py:855-1065"
   - "src/py/tests/unit/extensions/sqlspec/test_proxy.py:1-160"
 files:
+  - src/py/vertebra/extensions/sqlspec/provider/arrow.py
   - src/py/vertebra/extensions/sqlspec/provider/_sync.py
   - src/py/vertebra/extensions/sqlspec/provider/_async.py
   - src/py/vertebra/extensions/sqlspec/proxy.py
@@ -32,7 +33,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 57b99760
 sources:
   - id: provider-sync
     resource: "repo:src/py/vertebra/extensions/sqlspec/provider/_sync.py::SQLSpecSyncProvider"
@@ -111,6 +112,8 @@ Because `ProxySyncDriver` and `ProxyAsyncDriver` inherit directly from `(_BasePr
    - For spilled `ArrowCursor`, call `cursor.to_json_buffer(status=response_status)` / `cursor.to_msgpack_buffer(status=response_status)` before releasing SHM; for inline rows encode into `RawJsonResponse(payload, status=response_status)` / `RawMsgPackResponse(payload, status=response_status)`.
    - Add `select_raw_json_value(self, statement, /, *parameters, statement_config=None, response_status=200, **kwargs) -> RawJsonResponse` on both `ProxySyncDriver` and `ProxyAsyncDriver` matching `BaseSyncDriver.select_raw_json_value` semantics.
 
+Validate shared memory ownership before release, and keep positional responses usable without PyArrow. Native and proxy drivers inherit common overloads from SyncProjection and AsyncProjection.
+
 ## Edge Cases & Error Semantics
 
 - **Legacy dict-row test double**: Because `BrokerRPCResponse.rows` keeps `list[list[Any] | dict[str, Any]]`, if an external mock transport returns `resp.rows = [{"id": 1}]`, proxy unpacking detects `isinstance(first, Mapping)` and extracts `[row.get(c) for c in cols]` before passing positional sequences to `hydrate_rows_vectorcall`.
@@ -124,6 +127,8 @@ Because `ProxySyncDriver` and `ProxyAsyncDriver` inherit directly from `(_BasePr
   - `test_proxy_select_vectorcall_inline_and_spilled_arrow_structs`: test `select`, `select_one`, and `select_one_or_none` with `msgspec.Struct` (including reordered columns) for both inline positional responses and spilled VTBARROW SHM responses (verifying SHM release on success and on schema error).
   - `test_proxy_execute_return_format_json_and_msgpack`: verify `return_format="json_bytes"` and `"msgpack_bytes"` with `response_status` return `RawJsonResponse` and `RawMsgPackResponse` for inline and spilled queries, and confirm named `:status` SQL bind kwargs pass through `execute` and `select` unshadowed.
   - `test_proxy_stream_fetch_positional_chunks`: verify streamed chunks arrive as positional sequences and materialize expected rows.
+
+Use t16 projection helpers and existing cached executor signatures, then verify both driver paths before closing.
 
 ## Verification
 

@@ -6,11 +6,11 @@ title: "Bind direct execute_with_description and execute_dml cache-hit executors
 description: "Update SpannerSyncDriver and SpannerAsyncDriver _cache_hit_callables() to invoke native execute_with_description and direct DML execution without per-call Python cursors while preserving read-only snapshot guards and request/transaction tags."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
-  - "ch03:t16"
+  - "ch03:t18"
 read_set:
   - "src/py/vertebra/extensions/sqlspec/adapters/spanner/driver.py:112-160"
   - "src/py/vertebra/extensions/sqlspec/adapters/spanner/driver.py:625-660"
@@ -28,7 +28,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: aefe2960
 sources:
   - id: spanner-sqlspec-driver
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/driver.py::SpannerSyncDriver"
@@ -87,6 +87,8 @@ Out of scope:
   - Verify `SpannerSyncDriver` and `SpannerAsyncDriver` call `execute_with_description` and `execute_dml`/`execute` directly without calling `cursor()` when no cursor kwargs are configured.
   - Verify `request_tag` / `staleness` falls back to `cursor(**kwargs)`.
   - Verify read-only session rejects cached DML with `ImproperConfigurationError`.
+
+Direct DML and cached executor bindings depend on the existing executor interface. Verify together with the base driver projections before chapter completion.
 
 ## Verification
 

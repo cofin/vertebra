@@ -6,7 +6,7 @@ title: "Refactor SQLSpecPlugin to route-scoped lock-free DIContext teardown"
 description: "Move SQLSpecPlugin session tracking from plugin-wide locked dictionaries and app-global before_send and after_exception hooks onto request DIContext attachments and teardown callbacks, and expose route_requires_session_teardown for compile-time route inspection."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on:
@@ -32,7 +32,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 3521f1f7
 sources:
   - id: sqlspec-native
     resource: "repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin"
@@ -97,28 +97,10 @@ Out of scope:
        ) -> None: ...
    ```
    `__init__` sets `commit_fn = getattr(session, "commit", None)` and `rollback_fn = getattr(session, "rollback", None)`. `exit_fn` is the context manager's bound `__exit__` or `__aexit__`.
-2. Add `_SYNC_HANDLES_KEY: Final[object] = object()` and `_ASYNC_HANDLES_KEY: Final[object] = object()` at module level and import `Final`, `Iterable`, `DIContext`, `DIRegistry`, and `DependencyKey` at module level (`from vertebra.framework.di import ...`; add the names to the existing import).
-3. Change `_finalize_sync_handle` and `_finalize_async_handle` to use the bound callables and keep their control flow: `handle.commit_fn()` in place of `handle.session.commit()`, `handle.rollback_fn()` in place of `handle.session.rollback()`, and `handle.exit_fn(*exit_exc)` in place of `handle.ctx.__exit__(*exit_exc)` / `handle.ctx.__aexit__(*exit_exc)`. A `None` `commit_fn` or `rollback_fn` skips that call.
-4. Add two module-level teardown callbacks:
-   ```python
-   def _teardown_sync_handles(di_context: DIContext, exc: BaseException | None) -> None:
-       """Finalize every sync SQLSpec handle attached to di_context, newest first."""
-
-   async def _teardown_async_handles(di_context: DIContext, exc: BaseException | None) -> None:
-       """Finalize every async SQLSpec handle attached to di_context, newest first."""
-   ```
-   Each one:
-   - Pops its own list (`di_context.pop_attachment(_SYNC_HANDLES_KEY)` in the sync callback, `_ASYNC_HANDLES_KEY` in the async one) and returns when it is `None`.
-   - Reads `status = di_context.response_status` once.
-   - Builds `exc_info = (type(exc), exc, exc.__traceback__) if exc is not None else _EMPTY_EXC_INFO`.
-   - For each handle in `reversed(handles)` computes `should_commit`: `False` when `exc is not None`; `handle.binding.should_commit(status)` when `status is not None`; otherwise `handle.binding.supports_transactions and handle.binding.commit_mode != "manual"`.
-   - Calls `_finalize_sync_handle` / `await _finalize_async_handle` with `should_commit` and `exc_info`, keeps the first `BaseException` as `first_error`, logs later ones with `logger.warning("SQLSpec session finalization failed after an earlier failure", exc_info=True)`, and re-raises `first_error` after the loop.
-5. Add a module-level helper used by all four providers:
-   ```python
-   def _attach_handle(di_context: DIContext, handle: _ActiveSessionHandle, *, is_async: bool) -> None:
-       """Append handle to the scope's handle list, registering the teardown callback on first use."""
-   ```
-   It selects `_ASYNC_HANDLES_KEY` and `_teardown_async_handles` when `is_async`, else `_SYNC_HANDLES_KEY` and `_teardown_sync_handles`. On the first handle for that key it calls `di_context.set_attachment(key, [handle])` and then `di_context.add_teardown(callback, is_async=is_async)`. Later handles append to the stored list. A scope that holds both sync and async handles has one list and one callback of each kind.
+2. Import `DIContext`, `DIRegistry`, `DependencyKey` and `Iterable` for provider injection and route compilation.
+3. Bind checkout manager exit and transaction methods once. Skip missing transaction methods and preserve rollback on commit failure.
+4. Register one teardown per handle. The scope executes them newest first, collecting failures across sync and async sessions. A callback receives the context and body exception. An exception forces rollback. Otherwise use the response status with the binding policy, or commit an unflagged standalone scope when it supports transactions and its mode permits autocommit.
+5. Register immediately after entering the manager. If registration fails, unwind that checkout with the registration exception.
 6. Rewrite `_make_session_provider(binding)` and `_make_secondary_session_provider(binding, *, key, open_session, transactional, return_type)` without the `active_sessions`, `secondary_sessions`, and `lock` parameters. Each returns a `Provider` whose `fn` is a plain function, not a generator:
    ```python
    def _provide_sync_session(di_context: DIContext) -> Any:
@@ -147,8 +129,9 @@ Out of scope:
      ) -> bool:
          """Return True when a route's DI graph, or a DIContext parameter, can check out a SQLSpec session."""
      ```
-     Return `True` when `has_di_context`. Return `False` when `registry is None`. Otherwise walk depth-first from `direct_keys`, skipping keys absent from `registry.plans`, following `for _, dep_key in plan.dep_params`, and return `True` on the first visited key found in `self._session_dependency_keys`.
+     Return `True` when `has_di_context` or any reachable provider accepts the context and can resolve sessions dynamically. Return `False` when `registry is None`. Otherwise walk depth-first from `direct_keys`, skipping keys absent from `registry.plans`, following `for _, dep_key in plan.dep_params`, and return `True` on the first visited key found in `self._session_dependency_keys`.
 8. Delete `_request_handles`, `_finalize_sync_request`, `_finalize_async_request`, `_pop_request_handles`, `_make_before_send_hook`, and `_make_after_exception_hook`, and remove imports they alone used (`threading`, `Generator`, `AsyncGenerator`, `Request`, `Response`, and the `_AsyncErrorStub` type import).
+
 
 ## Edge Cases & Error Semantics
 
@@ -156,7 +139,7 @@ Out of scope:
 - **Handler raises**: the request scope exits with the exception before any exception handler builds a response, so the teardown rolls back and passes the exception triple to `exit_fn`, whatever status the client receives.
 - **Commit fails**: `_finalize_*_handle` attempts `rollback_fn`, logs a rollback failure with `"SQLSpec session rollback failed after commit error"`, passes the commit error triple to `exit_fn`, and re-raises.
 - **Several handles in one request**: handles of one kind finalize newest first; a failure on one does not stop the others.
-- **Sync and async bindings in one request scope**: each kind has its own attachment list and callback, so a sync handle is never finalized by the async path or the reverse.
+- Mixed scopes run each callback with its own sync or async manager.
 - **Scope outside HTTP**: `response_status` is `None`, so a clean exit commits unless the binding is `manual`, and an exception rolls back.
 - **Type-keyed dependency**: a route depending on the driver type resolves through `_make_type_alias`, whose plan lists the string session key in `dep_params`; both keys are in `_session_dependency_keys`.
 - **Sync route**: the providers take `di_context: DIContext`, so `ch03:t01` marks their plans context-aware and the route compiles a scoped invoker.

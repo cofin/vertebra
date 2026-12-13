@@ -6,7 +6,7 @@ title: "Add DIContext attachments, response_status, callback teardown, and provi
 description: "Extend DIContext with lazily allocated attachments, a response_status slot, and LIFO teardown callbacks unwound in _close_sync and _close_async; record ProviderPlan.context_param and transitive is_subgraph_context_aware in DIRegistry; and keep DIContext-aware sync subgraphs off solve_sync_fast in server/_args.py."
 worksheet_format: full
 status: stable
-state: in_progress
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on: []
@@ -40,9 +40,9 @@ estimated_loc: 230
 plan_revision: 4
 plan_commit: adc70241
 state_revision: 1
-claimed_by: codex:clean-break-ch03
-claimed_at: 2026-12-13T03:30:21Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 31e73c2c
 sources:
   - id: di-context
     resource: "repo:src/py/vertebra/framework/di/_context.py::DIContext"
@@ -132,7 +132,7 @@ Out of scope:
    ) -> None:
        """Register a callback that runs in LIFO order before generator teardowns when this scope closes."""
    ```
-   - `get_attachment` and `pop_attachment` return `default` without allocating when `self._attachments is None`. `set_attachment` allocates the dict on first use. None of the three take a lock or walk `self._parent`.
+   - `get_attachment` and `pop_attachment` return `default` without allocating when `self._attachments is None`. `set_attachment` allocates the dict on first use. Initialize the dictionary once under the existing striped guard so concurrent first writers keep both values. Reads, pops and subsequent writes use the local dictionary directly.
    - `add_teardown` mirrors `_append_teardown`: inside `with self._ensure_lock():` raise `DIContextClosedError(f"Cannot register teardown on closed DIContext for scope {self._scope!r}")` when `self._closed`, allocate the list on first use, and append `(callback, is_async)`.
 4. In `_build_non_dep_kwargs`, after the `default_params` loop, add `if plan.context_param is not None: kwargs[plan.context_param] = self`.
 5. In `solve_sync_fast`, directly after the `plan.is_subgraph_async` check at line 334, add:

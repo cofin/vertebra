@@ -6,11 +6,11 @@ title: "Add shared RowWireEncoder trait, JSON and MsgPack sinks, RawBytesCapsule
 description: "Implement the shared RowWireEncoder trait, JsonRowSink, MsgPackRowSink, zero-copy RawBytesCapsule PyCapsule producer, and centralized #[cfg(feature = 'pyo3')] rows_to_structs vectorcall hydration helper in vertebra-db with workspace serde_json and base64 dependencies."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on:
-  - "ch03:t04"
+  - "ch03:t03"
 read_set:
   - "src/rs/Cargo.toml:44-105"
   - "src/rs/vertebra-db/Cargo.toml:1-121"
@@ -19,12 +19,14 @@ read_set:
   - "src/rs/vertebra-db/src/py_cursor.rs:350-405"
   - "src/rs/vertebra-py/src/msgspec_bridge.rs:109-134"
 files:
+  - src/rs/vertebra-db/src/broker_capsule.rs
   - src/rs/vertebra-db/Cargo.toml
   - src/rs/vertebra-db/src/wire_encode.rs
   - src/rs/vertebra-db/src/py_async.rs
   - src/rs/vertebra-db/src/py_cursor.rs
   - src/rs/vertebra-db/src/lib.rs
 tests:
+  - src/rs/vertebra-py/src/response.rs
   - src/rs/vertebra-db/src/wire_encode.rs
   - src/rs/vertebra-db/src/py_cursor.rs
 estimated_loc: 295
@@ -33,7 +35,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e29ef401
 sources:
   - id: vertebra-db-lib
     resource: "repo:src/rs/vertebra-db/src/lib.rs"
@@ -178,6 +180,8 @@ Key invariants enforced by `rows_to_structs`:
    - `Identity(n)` / `Permuted(perm)`: populate `args[dst + 1] = cells[src].as_ptr()` and invoke `ffi::PyObject_Vectorcall(schema_type.as_ptr(), args.as_ptr().add(1), n | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET, ptr::null_mut())`.
    - `Keywords`: build `kwnames: Bound<PyTuple>` ONCE from `columns` before the row loop and invoke `ffi::PyObject_Vectorcall(schema_type.as_ptr(), args.as_ptr().add(1), ffi::PY_VECTORCALL_ARGUMENTS_OFFSET, kwnames.as_ptr())` (so `kw_only=True`, middle-omitted defaults, unknown columns / `forbid_unknown_fields`, dataclasses, and Pydantic/custom callables all retain exact Python error and keyword semantics).
 3. Wrap all `unsafe` `PyObject_Vectorcall` calls with explicit `// SAFETY:` comments documenting pointer lifetimes (`cells` Vec stays alive across the call) and free-threaded safety.
+
+Reuse the broker’s MessagePack writers with the same byte representation. Validate untrusted JSON text at the engine boundary, including SQLite, before splicing. Native JSON columns may use the trusted path.
 
 ## Edge Cases & Error Semantics
 

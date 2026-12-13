@@ -6,14 +6,13 @@ title: "Switch MySQL, MSSQL, and Spanner ADK stores to Vertebra codecs"
 description: "Replace sqlspec.utils.serializers imports and calls in mysql/adk/{_common,artifact,memory,session}.py, mssql/adk/{_common,artifact,memory,session}.py, and spanner/adk/{_common,artifact,memory}.py with vertebra.utils.serializers encode_json and decode_json."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
+  - "ch03:t16"
   - "ch03:t17"
   - "ch03:t18"
-  - "ch03:t24"
-  - "ch03:t25"
 read_set:
   - "src/py/vertebra/extensions/sqlspec/adapters/mysql/adk/_common.py:1-62"
   - "src/py/vertebra/extensions/sqlspec/adapters/mysql/adk/artifact.py:1-25"
@@ -56,7 +55,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cb2dd867
 sources:
   - id: mysql-adk-common
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mysql/adk/_common.py"
@@ -111,6 +110,8 @@ Out of scope:
 - `src/py/tests/unit/extensions/sqlspec/adapters/test_mysql.py`: MySQL ADK codec round-trips.
 - `src/py/tests/unit/extensions/sqlspec/adapters/test_mssql.py`: MSSQL ADK codec round-trips.
 - `src/py/tests/unit/extensions/sqlspec/adapters/test_spanner_adk_events.py`: Spanner ADK codec round-trips.
+
+The codec sites are independent of adapter configuration. Run the chapter-wide serializer audit after t22 through t27 and t32 all land.
 
 ## Verification
 

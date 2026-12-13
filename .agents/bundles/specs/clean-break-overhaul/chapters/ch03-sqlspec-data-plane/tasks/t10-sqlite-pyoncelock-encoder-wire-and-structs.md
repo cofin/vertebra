@@ -6,12 +6,11 @@ title: "Cache SQLite PyOnceLock JSON bind encoder and expose direct wire encodin
 description: "Replace per-bind py.import('json') calls in vertebra-sqlite/src/value.rs with a PyOnceLock cached encoder, implement RowWireEncoder for SQLite rows, add fetch_json_bytes, fetch_msgpack_bytes, fetch_raw_json_value, fetch_structs, and json_decode_mode on Rust SQLite clients, and update _sqlite.pyi."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on:
   - "ch03:t05"
-  - "ch03:t15"
 read_set:
   - "src/rs/vertebra-sqlite/src/value.rs:105-175"
   - "src/rs/vertebra-sqlite/src/client.rs:200-420"
@@ -19,10 +18,12 @@ read_set:
   - "src/py/vertebra/_sqlite.pyi:1-160"
   - "src/py/tests/unit/db/adapters/sqlite/test_driver.py:1-140"
 files:
+  - src/rs/vertebra-sqlite/src/worker.rs
   - src/rs/vertebra-sqlite/src/value.rs
   - src/rs/vertebra-sqlite/src/client.rs
   - src/py/vertebra/_sqlite.pyi
 tests:
+  - src/rs/vertebra-sqlite/tests/sqlite_client.rs
   - src/py/tests/unit/db/adapters/sqlite/test_driver.py
 estimated_loc: 230
 plan_revision: 4
@@ -30,7 +31,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 298148e2
 sources:
   - id: sqlite-value
     resource: "repo:src/rs/vertebra-sqlite/src/value.rs::SqliteValue"
@@ -107,7 +108,7 @@ Out of scope:
 ### `src/rs/vertebra-sqlite/src/client.rs`
 
 Add on both `SyncSQLiteClient` and `AsyncSQLiteClient`:
-- `_fetch_rows(sql, params=None, *, json_decode_mode="decode")`
+- `fetch_rows(sql, params=None, *, json_decode_mode="decode")`
 - `fetch_json_bytes(sql, params=None, *, status=200) -> RawJsonResponse` (runs query + `encode_rows_to_json` inside `py.detach` for sync or on the SQLite worker thread for async, returns zero-copy `RawJsonResponse` via `vec_to_raw_response`)
 - `fetch_msgpack_bytes(sql, params=None, *, status=200) -> RawMsgPackResponse`
 - `fetch_raw_json_value(sql, params=None, *, status=200) -> RawJsonResponse | None` (returns `None` on 0 rows, `RawJsonResponse(b"null")` on SQL NULL, or `RawJsonResponse(raw_bytes)` verbatim for JSON text scalar; raises `ValueError` when row count exceeds 1 or column count differs from 1)
@@ -131,6 +132,8 @@ Declare all new methods and keyword parameters on `SyncSQLiteClient` and `AsyncS
   - `test_sqlite_fetch_json_bytes_and_msgpack_bytes_sync_and_async`: run against `:memory:`, verify `RawJsonResponse` and `RawMsgPackResponse` return exact bytes matching `msgspec.json.decode` / `msgspec.msgpack.decode`, including `json_object(...)` verbatim splicing and `BLOB` handling.
   - `test_sqlite_fetch_raw_json_value_and_raw_mode`: verify `SELECT json_object('a', 1)` returns `RawJsonResponse(b'{"a":1}')`, empty query returns `None`, `SELECT NULL` returns `RawJsonResponse(b'null')`, and `json_decode_mode="raw"` yields `msgspec.Raw`.
   - `test_sqlite_fetch_structs_reordered_columns`: hydrate `msgspec.Struct` with reordered columns, middle-omitted default (`SELECT c, a` on `Struct(a, b=0, c=0)` leaving `b == 0`), and `kw_only=True` structs in sync and async clients.
+
+The shared row and capsule APIs come from `ch03:t05`. Native code can compile independently of ArrowCursor. Serialize extension installs with the core rebuild.
 
 ## Verification
 

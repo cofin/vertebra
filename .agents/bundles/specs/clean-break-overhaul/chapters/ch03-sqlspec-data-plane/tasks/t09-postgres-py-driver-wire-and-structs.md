@@ -6,11 +6,11 @@ title: "Wire direct wire encoding, raw JSON, and fetch_structs on Python Postgre
 description: "Expose fetch_json_bytes, fetch_msgpack_bytes, fetch_raw_json_value, fetch_structs, and json_decode_mode on SyncPostgreSQLDriver and AsyncPostgreSQLDriver delegating through existing _single_call and pinned-transaction dispatch."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
-  - "ch03:t08"
+  - "ch03:t05"
 read_set:
   - "src/py/vertebra/db/adapters/postgres/_sync.py:296-380"
   - "src/py/vertebra/db/adapters/postgres/_sync.py:739-815"
@@ -22,6 +22,7 @@ files:
   - src/py/vertebra/db/adapters/postgres/_sync.py
   - src/py/vertebra/db/adapters/postgres/_async.py
 tests:
+  - src/py/tests/integration/db/test_postgres_native_features_live.py
   - src/py/tests/unit/db/adapters/postgres/test_driver.py
   - src/py/tests/unit/db/adapters/postgres/test_types.py
 estimated_loc: 150
@@ -30,7 +31,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 47be52fc
 sources:
   - id: pg-py-sync
     resource: "repo:src/py/vertebra/db/adapters/postgres/_sync.py::SyncPostgreSQLDriver"
@@ -141,6 +142,8 @@ Add exact `async def` mirrors of all six methods above routing through `await se
   - `test_execute_with_description_forwards_raw_json_mode`: verify `json_decode_mode="raw"` forwards through to the client/pool and default `"decode"` preserves compatibility.
 - `src/py/tests/unit/db/adapters/postgres/test_types.py`:
   - Add regression assertion confirming UUID decoding from 16-byte network order matches `uuid.UUID(int=...)` across boundary values (nil UUID, max UUID, UUIDv4, UUIDv7).
+
+Coordinate client, pool, stub and Python adapter acceptance in one build per engine. Implement the client methods first, then verify all layers with the same binary.
 
 ## Verification
 

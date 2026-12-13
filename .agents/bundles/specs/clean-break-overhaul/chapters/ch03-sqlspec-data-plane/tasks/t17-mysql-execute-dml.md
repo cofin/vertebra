@@ -3,10 +3,10 @@ type: Task
 id: "ch03:t17"
 chapter_id: ch03-sqlspec-data-plane
 title: "Add execute_dml to sync and async MySQL native drivers"
-description: "Implement execute_dml(sql, params=None) -> tuple[int, int | None] on SyncMySQLDriver and AsyncMySQLDriver so MySQL SQLSpec drivers automatically activate single-call cached statement execution."
+description: "Implement execute_dml(sql, parameters=None, **kwargs) -> tuple[int, int | None] on SyncMySQLDriver and AsyncMySQLDriver so MySQL SQLSpec drivers automatically activate single-call cached statement execution."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -17,6 +17,8 @@ read_set:
   - "src/py/tests/unit/db/adapters/mysql/test_driver.py:1-120"
   - "src/py/tests/unit/extensions/sqlspec/adapters/test_mysql.py:1-120"
 files:
+  - src/rs/vertebra-mysql/src/client.rs
+  - src/py/vertebra/_mysql.pyi
   - src/py/vertebra/db/adapters/mysql/_sync.py
   - src/py/vertebra/db/adapters/mysql/_async.py
 tests:
@@ -26,9 +28,9 @@ estimated_loc: 55
 plan_revision: 4
 plan_commit: adc70241
 state_revision: 1
-claimed_by: codex:clean-break-ch03
-claimed_at: 2026-12-13T03:30:21Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: d89ec906
 sources:
   - id: mysql-sync
     resource: "repo:src/py/vertebra/db/adapters/mysql/_sync.py::SyncMySQLDriver"
@@ -66,16 +68,19 @@ Out of scope:
 
 ## Contracts & Edge Cases
 
+Override the cursor-based inherited method without narrowing its signature. Exercise cached statements with bound parameters.
+
 1. Signature on `SyncMySQLDriver` (and `async def` mirror on `AsyncMySQLDriver`):
    ```python
    def execute_dml(
        self,
        sql: str,
-       params: Sequence[Any] | Mapping[str, Any] | None = None,
+       parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+       **kwargs: Any,
    ) -> tuple[int, int | None]:
        """Execute a DML or DDL statement and return (rowcount, last_insert_id)."""
    ```
-2. Route through `self._run_with_client(...)` calling the native client's `execute_dml(sql, normalized_params)` if present, else `client.execute(sql, normalized_params)` returning `(max(0, int(rowcount)), last_id if last_id and last_id > 0 else None)` so IAM auth refresh and error mapping behave identically to `execute()`.
+2. Use `_run_with_client` to call the native `execute_dml` once. Read the insert ID from this statement’s result set. A connection-wide last ID may belong to another write.
 3. Edge cases:
    - `last_insert_id == 0` (non-auto-increment DML such as `UPDATE`/`DELETE`): return `None` as the second tuple element rather than `0`.
    - Negative rowcount sentinel (`-1`): normalize to `0`.
@@ -89,7 +94,11 @@ Out of scope:
 - `src/py/tests/unit/extensions/sqlspec/adapters/test_mysql.py`:
   - Verify `MySQLSyncDriver._cache_hit_callables()` and `MySQLAsyncDriver._cache_hit_callables()` return non-`None` `(execute_with_description, execute_dml)` pairs.
 
+Check that an update after an insert returns no ID.
+
 ## Verification
+
+Rebuild with `make dev-ext EXT=mysql` before tests and stubtest. Run the rebuild in isolation.
 
 ```bash
 uv run --no-sync ruff check src/py/vertebra/db/adapters/mysql/_sync.py src/py/vertebra/db/adapters/mysql/_async.py src/py/tests/unit/db/adapters/mysql/test_driver.py src/py/tests/unit/extensions/sqlspec/adapters/test_mysql.py
