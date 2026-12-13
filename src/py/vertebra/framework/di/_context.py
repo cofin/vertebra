@@ -161,6 +161,35 @@ class DIContext:
         else:
             resolved_index = scope_index
 
+        self._initialize(registry, resolved_scope, resolved_index, parent, seed_dict, request_params, allow_lazy_seeds)
+
+    @classmethod
+    def _create_fast(
+        cls,
+        registry: DIRegistry,
+        scope: str,
+        scope_index: int,
+        *,
+        parent: DIContext | None = None,
+        seeds: dict[DependencyKey, Any] | None = None,
+        request_params: Mapping[ParamKey, Any] | None = None,
+    ) -> DIContext:
+        """Open a compiled scope, taking ownership of fresh request seeds."""
+        ctx = cls.__new__(cls)
+        ctx._initialize(registry, scope, scope_index, parent, seeds or _EMPTY_SEEDS_MAP, request_params, True)
+        return ctx
+
+    def _initialize(
+        self,
+        registry: DIRegistry,
+        resolved_scope: str,
+        resolved_index: int,
+        parent: DIContext | None,
+        seed_dict: dict[DependencyKey, Any],
+        request_params: Mapping[ParamKey, Any] | None,
+        allow_lazy_seeds: bool,
+    ) -> None:
+        """Set up scope state shared by public and compiled construction."""
         declared_seeds = registry.scope_seeds(resolved_index)
         missing_seeds: set[DependencyKey] | None = None
         if declared_seeds:
@@ -177,8 +206,8 @@ class DIContext:
         self._declared_seeds: frozenset[DependencyKey] = declared_seeds
         self._missing_seeds: set[DependencyKey] | None = missing_seeds
         self._seeds: dict[DependencyKey, Any] = seed_dict
-        self._seeds_view: MappingProxyType[DependencyKey, Any] = (
-            MappingProxyType(seed_dict) if seed_dict is not _EMPTY_SEEDS_MAP else _EMPTY_SEEDS_VIEW
+        self._seeds_view: MappingProxyType[DependencyKey, Any] | None = (
+            _EMPTY_SEEDS_VIEW if seed_dict is _EMPTY_SEEDS_MAP else None
         )
         self._request_params: Mapping[ParamKey, Any] = request_params if request_params is not None else _EMPTY_PARAMS
         self._lock: threading.Lock | None = threading.Lock() if parent is None else None
@@ -224,6 +253,8 @@ class DIContext:
     @property
     def seeds(self) -> MappingProxyType[DependencyKey, Any]:
         """Read-only view of seed values supplied directly to this context."""
+        if self._seeds_view is None:
+            self._seeds_view = MappingProxyType(self._seeds)
         return self._seeds_view
 
     @property
@@ -299,7 +330,7 @@ class DIContext:
                 return
             if self._seeds is _EMPTY_SEEDS_MAP:
                 self._seeds = dict(seeds)
-                self._seeds_view = MappingProxyType(self._seeds)
+                self._seeds_view = None
             else:
                 self._seeds.update(seeds)
             if self._missing_seeds is not None:

@@ -1823,3 +1823,27 @@ async def test_cancellation_when_callback_finishes_still_unwinds_the_scope() -> 
         await closing
     assert seen == ["cancelled", "finished"]
     assert ctx.response_status is None
+
+
+def test_compiled_scope_owns_request_seeds_and_isolates_lazy_seeding() -> None:
+    registry = DIRegistry()
+    registry.register_seed(SamplePrincipal, scope="request")
+    registry.freeze()
+    principal = SamplePrincipal("alice")
+    idx = registry.validate_scope("request", parent_scope="app")
+    seeds: dict[DependencyKey, Any] = {SamplePrincipal: principal}
+    with (
+        DIContext(registry, "app") as app,
+        DIContext._create_fast(registry, "request", idx, parent=app, seeds=seeds) as first,
+        DIContext._create_fast(registry, "request", idx, parent=app) as second,
+        DIContext._create_fast(registry, "request", idx, parent=app) as third,
+    ):
+        assert first._seeds is seeds
+        assert first._seeds_view is None
+        assert first.seeds[SamplePrincipal] is principal
+        assert first.seeds is first.seeds
+        with pytest.raises(TypeError):
+            first.seeds[SamplePrincipal] = None
+        second.seed(seeds)
+        assert second.seeds[SamplePrincipal] is principal
+        assert SamplePrincipal not in third.seeds

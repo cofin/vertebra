@@ -787,20 +787,17 @@ def _build_sync_scoped_guarded_req(
                 bound_route=_bound_route,
                 seed_route=_seed_route,
             )
-            with DIContext(
+            with DIContext._create_fast(
                 _reg,
                 "request",
+                _req_idx,
                 parent=_app_ctx,
                 seeds=seeds,
                 request_params=validated,
-                scope_index=_req_idx,
-                allow_lazy_seeds=True,
             ) as req_ctx:
                 _enforce_guards_sync(_guards, request, req_ctx, validated, _app_ctx)
                 validated = _post(request, validated, cached_path, req_ctx)
-                with DIContext(
-                    _reg, "handler", parent=req_ctx, scope_index=_h_idx, allow_lazy_seeds=True
-                ) as handler_ctx:
+                with DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx:
                     result = _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
                     if _capture:
                         req_ctx.response_status = _direct_submit_status(result, _status)
@@ -830,14 +827,13 @@ def _build_sync_scoped_guarded_req(
                 bound_route=_bound_route,
                 seed_route=_seed_route,
             )
-            with DIContext(
+            with DIContext._create_fast(
                 _reg,
                 "request",
+                _req_idx,
                 parent=_app_ctx,
                 seeds=seeds,
                 request_params=_EMPTY_VALIDATED_PARAMS,
-                scope_index=_req_idx,
-                allow_lazy_seeds=True,
             ) as req_ctx:
                 _enforce_guards_sync(_guards, request, req_ctx, _EMPTY_VALIDATED_PARAMS, _app_ctx)
                 result = _h(*_assemble_sync_args(_plans, request, _EMPTY_VALIDATED_PARAMS, req_ctx))
@@ -870,14 +866,13 @@ def _build_sync_scoped_guarded_req(
             bound_route=_bound_route,
             seed_route=_seed_route,
         )
-        with DIContext(
+        with DIContext._create_fast(
             _reg,
             "request",
+            _req_idx,
             parent=_app_ctx,
             seeds=seeds,
             request_params=validated,
-            scope_index=_req_idx,
-            allow_lazy_seeds=True,
         ) as req_ctx:
             _enforce_guards_sync(_guards, request, req_ctx, validated, _app_ctx)
             validated = _post(request, validated, cached_path, req_ctx)
@@ -926,8 +921,8 @@ def _build_sync_scoped_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any], 
             validated, cached_path = _pre(request)
             _enforce_guards_sync(_guards, request, _guard_ctx, validated, _app_ctx)
             validated = _post(request, validated, cached_path, None)
-            with DIContext(
-                _reg, "handler", parent=_app_ctx, request_params=validated, scope_index=_h_idx, allow_lazy_seeds=True
+            with DIContext._create_fast(
+                _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
             ) as handler_ctx:
                 return _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
 
@@ -998,20 +993,17 @@ def _build_async_scoped_guarded_req(
                 bound_route=_bound_route,
                 seed_route=_seed_route,
             )
-            async with DIContext(
+            async with DIContext._create_fast(
                 _reg,
                 "request",
+                _req_idx,
                 parent=_app_ctx,
                 seeds=seeds,
                 request_params=validated,
-                scope_index=_req_idx,
-                allow_lazy_seeds=True,
             ) as req_ctx:
                 await _enforce_guards_async(_guards, request, req_ctx, validated, _app_ctx)
                 validated = _post(request, validated, cached_path, req_ctx)
-                async with DIContext(
-                    _reg, "handler", parent=req_ctx, scope_index=_h_idx, allow_lazy_seeds=True
-                ) as handler_ctx:
+                async with DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx:
                     result = _h(*(await _assemble_async_args(_plans, request, validated, handler_ctx)))
                     if _h_is_async or inspect.isawaitable(result):
                         result = await result
@@ -1045,14 +1037,13 @@ def _build_async_scoped_guarded_req(
             bound_route=_bound_route,
             seed_route=_seed_route,
         )
-        async with DIContext(
+        async with DIContext._create_fast(
             _reg,
             "request",
+            _req_idx,
             parent=_app_ctx,
             seeds=seeds,
             request_params=validated,
-            scope_index=_req_idx,
-            allow_lazy_seeds=True,
         ) as req_ctx:
             await _enforce_guards_async(_guards, request, req_ctx, validated, _app_ctx)
             validated = _post(request, validated, cached_path, req_ctx)
@@ -1105,8 +1096,8 @@ def _build_async_scoped_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any],
             validated, cached_path = _pre(request)
             await _enforce_guards_async(_guards, request, _guard_ctx, validated, _app_ctx)
             validated = _post(request, validated, cached_path, None)
-            async with DIContext(
-                _reg, "handler", parent=_app_ctx, request_params=validated, scope_index=_h_idx, allow_lazy_seeds=True
+            async with DIContext._create_fast(
+                _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
             ) as handler_ctx:
                 result = _h(*(await _assemble_async_args(_plans, request, validated, handler_ctx)))
                 return await result if _h_is_async or inspect.isawaitable(result) else result

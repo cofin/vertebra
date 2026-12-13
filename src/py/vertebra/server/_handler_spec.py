@@ -694,18 +694,15 @@ def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], 
                     seed_route=_seed_route,
                 )
                 with (
-                    DIContext(
+                    DIContext._create_fast(
                         _reg,
                         "request",
+                        _req_idx,
                         parent=_app_ctx,
                         seeds=seeds,
                         request_params=validated,
-                        scope_index=_req_idx,
-                        allow_lazy_seeds=True,
                     ) as req_ctx,
-                    DIContext(
-                        _reg, "handler", parent=req_ctx, scope_index=_h_idx, allow_lazy_seeds=True
-                    ) as handler_ctx,
+                    DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx,
                 ):
                     result = _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
                     if _capture:
@@ -735,14 +732,13 @@ def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], 
                 bound_route=_bound_route,
                 seed_route=_seed_route,
             )
-            with DIContext(
+            with DIContext._create_fast(
                 _reg,
                 "request",
+                _req_idx,
                 parent=_app_ctx,
                 seeds=seeds,
                 request_params=validated,
-                scope_index=_req_idx,
-                allow_lazy_seeds=True,
             ) as req_ctx:
                 result = _h(*_assemble_sync_args(_plans, request, validated, req_ctx))
                 if _capture:
@@ -763,8 +759,8 @@ def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], 
             _h_idx: int = handler_idx,
         ) -> Any:
             validated = _extract(request)
-            with DIContext(
-                _reg, "handler", parent=_app_ctx, request_params=validated, scope_index=_h_idx, allow_lazy_seeds=True
+            with DIContext._create_fast(
+                _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
             ) as handler_ctx:
                 return _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
 
@@ -832,18 +828,15 @@ def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any],
                     seed_route=_seed_route,
                 )
                 async with (
-                    DIContext(
+                    DIContext._create_fast(
                         _reg,
                         "request",
+                        _req_idx,
                         parent=_app_ctx,
                         seeds=seeds,
                         request_params=validated,
-                        scope_index=_req_idx,
-                        allow_lazy_seeds=True,
                     ) as req_ctx,
-                    DIContext(
-                        _reg, "handler", parent=req_ctx, scope_index=_h_idx, allow_lazy_seeds=True
-                    ) as handler_ctx,
+                    DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx,
                 ):
                     result = _h(*(await _assemble_async_args(_plans, request, validated, handler_ctx)))
                     if _h_is_async or inspect.isawaitable(result):
@@ -876,14 +869,13 @@ def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any],
                 bound_route=_bound_route,
                 seed_route=_seed_route,
             )
-            async with DIContext(
+            async with DIContext._create_fast(
                 _reg,
                 "request",
+                _req_idx,
                 parent=_app_ctx,
                 seeds=seeds,
                 request_params=validated,
-                scope_index=_req_idx,
-                allow_lazy_seeds=True,
             ) as req_ctx:
                 result = _h(*(await _assemble_async_args(_plans, request, validated, req_ctx)))
                 if _h_is_async or inspect.isawaitable(result):
@@ -907,8 +899,8 @@ def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any],
             _h_idx: int = handler_idx,
         ) -> Any:
             validated = _extract(request)
-            async with DIContext(
-                _reg, "handler", parent=_app_ctx, request_params=validated, scope_index=_h_idx, allow_lazy_seeds=True
+            async with DIContext._create_fast(
+                _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
             ) as handler_ctx:
                 result = _h(*(await _assemble_async_args(_plans, request, validated, handler_ctx)))
                 return await result if _h_is_async or inspect.isawaitable(result) else result

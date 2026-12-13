@@ -53,7 +53,7 @@ _FRAMEWORK_SEED_TYPES: frozenset[type[Any]] = frozenset(
 )
 _EMPTY_PARAM_MAP: MappingProxyType[str, Any] = MappingProxyType({})
 _EMPTY_VALIDATED_PARAMS: MappingProxyType[ParamKey, Any] = MappingProxyType({})
-_EMPTY_SEED_MAP: MappingProxyType[DependencyKey, Any] = MappingProxyType({})
+_EMPTY_SEED_MAP: dict[DependencyKey, Any] = {}
 type _ParamExtractor = Callable[[Any], Mapping[ParamKey, Any]]
 type _PreGuardReader = Callable[[Any], tuple[Mapping[ParamKey, Any], Mapping[str, Any] | None]]
 type _PostGuardReader = Callable[
@@ -214,7 +214,7 @@ def _build_request_seeds(
     seed_request: bool,
     bound_route: Route | None,
     seed_route: bool,
-) -> Mapping[DependencyKey, Any]:
+) -> dict[DependencyKey, Any]:
     """Build the per-request DI seed mapping for Request and Route seeds."""
     if seed_request and seed_route and bound_route is not None:
         return {Request: request, Route: bound_route}
@@ -797,18 +797,15 @@ def _build_scoped_sync_arg_resolver(
                     seed_route=_seed_route,
                 )
                 with (
-                    DIContext(
+                    DIContext._create_fast(
                         _reg,
                         "request",
+                        _req_idx,
                         parent=_app_ctx,
                         seeds=seeds,
                         request_params=validated,
-                        scope_index=_req_idx,
-                        allow_lazy_seeds=True,
                     ) as req_ctx,
-                    DIContext(
-                        _reg, "handler", parent=req_ctx, scope_index=_h_idx, allow_lazy_seeds=True
-                    ) as handler_ctx,
+                    DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx,
                 ):
                     return tuple(_assemble_sync_args(_plans, request, validated, handler_ctx))
 
@@ -832,14 +829,13 @@ def _build_scoped_sync_arg_resolver(
                 bound_route=_bound_route,
                 seed_route=_seed_route,
             )
-            with DIContext(
+            with DIContext._create_fast(
                 _reg,
                 "request",
+                _req_idx,
                 parent=_app_ctx,
                 seeds=seeds,
                 request_params=validated,
-                scope_index=_req_idx,
-                allow_lazy_seeds=True,
             ) as req_ctx:
                 return tuple(_assemble_sync_args(_plans, request, validated, req_ctx))
 
@@ -856,8 +852,8 @@ def _build_scoped_sync_arg_resolver(
             _h_idx: int = handler_idx,
         ) -> tuple[Any, ...]:
             validated = _extract(request)
-            with DIContext(
-                _reg, "handler", parent=_app_ctx, request_params=validated, scope_index=_h_idx, allow_lazy_seeds=True
+            with DIContext._create_fast(
+                _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
             ) as handler_ctx:
                 return tuple(_assemble_sync_args(_plans, request, validated, handler_ctx))
 
