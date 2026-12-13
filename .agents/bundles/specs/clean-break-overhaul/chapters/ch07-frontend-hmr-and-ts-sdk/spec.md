@@ -239,6 +239,9 @@ Deferred to `ch08-annotations-docs-verification` after `ch07` lands and verifies
 
 ## 5. Implementation Plan
 
+- [ ] t16 — Send typed JSON HMR payloads from HmrNotifier and expose CodegenWatcher.is_running (tasks/t16-hmr-notifier-typed-payloads.md)
+- [ ] t18 — Send periodic JSON keepalive pings on Rust /__vertebra/hmr WebSocket connections (tasks/t18-rust-hmr-keepalive-pings.md)
+- [ ] t19 — Serve GET and HEAD /__vertebra/hmr-boot.js from Rust hmr.rs in dev mode (tasks/t19-rust-hmr-boot-script.md)
 ### Task Checklist
 
 - [ ] ch07:t01 — Unify Rust `hmr.rs` typed signal events, periodic keepalive pings, and `/__vertebra/hmr-boot.js` (tasks/t01-rust-hmr-events-keepalive-boot.md)

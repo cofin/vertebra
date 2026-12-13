@@ -5,19 +5,19 @@ chapter_id: ch02-serializers-bridge-caches
 title: "msgspec 0.23+, Unified Serializers, L1/L2 Bridge, Vectorcall & GC Safety"
 description: "Adopt msgspec>=0.23.0, unify thread-local serializer pools and zero-copy codecs, rebuild msgspec_bridge.rs with L1/L2/LRU caching and ColumnPermutationPlan vectorcall, and enforce gc=True safety and locked module caches across Vertebra."
 status: stable
-state: completed
+state: active
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: null
+current_task: ch02:t27
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
 parent_prd: null
-plan_revision: 3
-plan_commit: ac9f8e6
+plan_revision: 4
+plan_commit: ea74084
 state_revision: 1
-last_reviewed_commit: 8a0d5302
+last_reviewed_commit: null
 created_at: "2026-12-12T16:56:02Z"
 tags:
   - serializers
@@ -260,6 +260,8 @@ Core feature and bridge tasks (`t01`–`t20`) each own `1` to `3` production fil
 - [x] [8a0d530] ch02:t24 — Audit explicit `gc=False` structs & `is_struct` checks across `vertebra.extensions` (tasks/t24-gc-audit-extensions.md)
 - [x] [8a0d530] ch02:t25 — Audit explicit `gc=False` structs & `is_struct` checks across `vertebra.agent` (tasks/t25-gc-audit-agent.md)
 - [x] [8a0d530] ch02:t26 — Audit explicit `gc=False` structs across `build`/`cli`/`storage`/`telemetry`/`testing` & add repo-wide AST GC regression test (tasks/t26-gc-audit-build-cli-storage-telemetry-and-guard.md)
+- [ ] `ch02:t27` — Resolve MCP tool dependency bindings from the hints the Tool resolved at construction (`tasks/t27-mcp-tool-bindings-from-resolved-hints.md`)
+- [ ] `ch02:t28` — Assert the A2A bridge request by its JSON wire shape (`tasks/t28-a2a-bridge-test-asserts-wire-shape.md`)
 
 ### Execution Order
 
@@ -287,7 +289,6 @@ uv run --no-sync pytest src/py/tests/unit/test_typing.py src/py/tests/unit/utils
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Chapter State**: `status: stable`, `state: planned`, `planning_status: complete`, `plan_revision: 2`, `plan_commit: ac9f8e6`.
-- **Completed Tasks**: `0 / 26`.
-- **Ready Tasks**: `ch02:t01`, `ch02:t02`, `ch02:t08`.
-- **Remaining Work**: Execute `ch02:t01` through `ch02:t26` in dependency order (with `ch02:t10` serialized in Step 4 for the `_vertebra` rebuild), run the chapter verification commands, and hand off to `ch01-wire-routing-discovery` (Step 2) and `ch03-sqlspec-data-plane` (Step 3).
+- **Chapter State**: `active` (`status: stable`, `plan_revision: 4`, `plan_commit: ea74084`). `ch02:t01`–`ch02:t26` are on HEAD in commit `8a0d5302`.
+- **Open Tasks**: `ch02:t27` passes the `Tool` signature and resolved hints into dependency binding inspection so `test_closure_local_di_type_dependency_stripped_from_schema_and_resolved` passes at any stack depth; `ch02:t28` makes `test_remote_a2a_bridge_sends_v03_slash_method` assert the JSON wire shape. The two tasks edit separate files and run together.
+- **Run Order**: `ch02:t27` and `ch02:t28`, then `ch01:t20`–`ch01:t25`.

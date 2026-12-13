@@ -2,8 +2,8 @@
 type: Task
 id: "ch05:t01"
 chapter_id: ch05-dead-code-and-dedup
-title: "Delete unused BatchWriter, BufferPool, TransportArena, and DataSlab in vertebra-core"
-description: "Remove the unused slab-backed BatchWriter path, BufferPool, TransportArena, DataSlab, and WriteRequest from vertebra-core (~17 MiB startup RAM reduction) and simplify BatchBridge::init(max_workers)."
+title: "Delete the unused slab BatchWriter path from BatchBridge and simplify BatchBridge::init"
+description: "Remove WriteRequest, BatchWriter, and the slab, arena, write-lock, buffer-pool, and codec fields from vertebra-core BatchBridge (~17 MiB startup RAM), leaving BatchBridge::init(max_workers) and submit_inprocess_batch as the only request path."
 worksheet_format: full
 status: stable
 state: pending
@@ -11,23 +11,22 @@ priority: P0
 verification_strategy: characterization
 depends_on: []
 read_set:
-  - "src/rs/vertebra-core/src/bridge.rs:240-360"
-  - "src/rs/vertebra-core/src/bridge.rs:665-785"
-  - "src/rs/vertebra-core/src/bridge.rs:900-970"
-  - "src/rs/vertebra-core/src/transport/mod.rs:350-375"
-  - "src/rs/vertebra-core/src/transport/mod.rs:525-775"
-  - "src/rs/vertebra-core/src/transport/mod.rs:975-1115"
-  - "src/rs/vertebra-core/src/lib.rs:45-61"
+  - "src/rs/vertebra-core/src/bridge.rs:1-23"
+  - "src/rs/vertebra-core/src/bridge.rs:468-522"
+  - "src/rs/vertebra-core/src/bridge.rs:524-582"
+  - "src/rs/vertebra-core/src/bridge.rs:909-970"
+  - "src/rs/vertebra-core/src/bridge.rs:970-1026"
+  - "src/rs/vertebra-core/src/bridge.rs:1148-1230"
+  - "src/rs/vertebra-core/src/bridge.rs:1389-1440"
+  - "src/rs/vertebra-core/src/lib.rs:45-49"
 files:
   - src/rs/vertebra-core/src/bridge.rs
-  - src/rs/vertebra-core/src/transport/mod.rs
   - src/rs/vertebra-core/src/lib.rs
 tests:
   - src/rs/vertebra-core/src/bridge.rs
-  - src/rs/vertebra-core/src/transport/mod.rs
-estimated_loc: 240
-plan_revision: 3
-plan_commit: ac9f8e6
+estimated_loc: 230
+plan_revision: 4
+plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -37,8 +36,8 @@ sources:
     resource: "repo:src/rs/vertebra-core/src/bridge.rs::BatchBridge"
     title: "In-process BatchBridge and unused slab BatchWriter"
   - id: core-transport
-    resource: "repo:src/rs/vertebra-core/src/transport/mod.rs::BufferPool"
-    title: "Unused DataSlab, TransportArena, and BufferPool types"
+    resource: "repo:src/rs/vertebra-core/src/transport/mod.rs::InProcessRequest"
+    title: "Zero-copy in-process request used by every embedded caller"
   - id: core-lib
     resource: "repo:src/rs/vertebra-core/src/lib.rs"
     title: "vertebra-core crate re-exports"
@@ -48,71 +47,124 @@ tags:
   - memory
 ---
 
-# ch05:t01 — Delete Unused `BatchWriter`, `BufferPool`, `TransportArena`, and `DataSlab` in `vertebra-core`
+# ch05:t01 — Delete the Unused Slab `BatchWriter` Path from `BatchBridge`
 
 ## Objective & Scope Boundary
 
-Remove the unused slab-backed `BatchWriter` request path from `vertebra-core` (`bridge.rs`, `transport/mod.rs`, `lib.rs`) to reclaim ~17 MiB of unused preallocated startup memory (`1 MiB` slab plus `17 * 1 MiB` `BufferPool` pairs) and simplify `BatchBridge::init(max_workers: usize)`[^core-bridge][^core-transport][^core-lib].
+`BatchBridge::init` allocates a 1 MiB `DataSlab`, a `TransportArena`, and a `BufferPool` of `channel_depth.max(16) + max_workers.max(1)` buffer pairs at startup (~17 MiB). Every production caller submits requests through `BatchBridge::submit_inprocess_batch(Vec<InProcessRequest>)`, so nothing outside the `bridge.rs` unit tests reaches the slab path[^core-bridge][^core-transport].
 
-Preserve `SnapshotBacking::Slab` (without `pool`), `BatchSnapshot::new`, `BatchSnapshot::new_with_flags`, `InProcessRequest`, `ShmBatchWriter`, and `BatchBridge::submit_inprocess_batch`. Do not edit `vertebra-http` or `vertebra-py` in this task (owned by `ch05:t02`).
+This task removes the slab path from `src/rs/vertebra-core/src/bridge.rs` and the `WriteRequest` re-export from `src/rs/vertebra-core/src/lib.rs`, and leaves `BatchBridge::init(max_workers: usize)` allocating nothing but channels[^core-lib].
+
+Out of scope:
+
+- `src/rs/vertebra-core/src/transport/mod.rs`. The slab types stay there until `ch05:t37` deletes them.
+- `vertebra-http` and `vertebra-py` call sites. `ch05:t02` updates them. Those two crates do not compile between this task and `ch05:t02`, so this task verifies `vertebra-core` only.
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-core/src/bridge.rs:240-360` — `WriteRequest`, `BatchBridge` fields, `BatchWriter`, `BatchBridge::init`, and `init_with_codec`.
-- `src/rs/vertebra-core/src/bridge.rs:665-785` — `submit_inprocess_batch`, `batch_writer`, `push_request`, `push_request_locked`, `seal_batch`, `seal_batch_locked`, and `try_compress_slab`.
-- `src/rs/vertebra-core/src/bridge.rs:900-970` — `impl BatchWriter`, test fixture `make_bridge`, and slab-only test helpers.
-- `src/rs/vertebra-core/src/transport/mod.rs:350-375` — `TransportError::{ArenaFull, SlabFull}` variants.
-- `src/rs/vertebra-core/src/transport/mod.rs:525-775` — `DataSlab`, `TransportArena`, and `BufferPool`.
-- `src/rs/vertebra-core/src/transport/mod.rs:975-1115` — `SnapshotBacking::Slab`, `Drop for BatchSnapshot`, and `BatchSnapshot::new_pooled`.
-- `src/rs/vertebra-core/src/lib.rs:45-61` — `WriteRequest` re-export.
+- `src/rs/vertebra-core/src/bridge.rs:1-23` — module doc and imports.
+- `src/rs/vertebra-core/src/bridge.rs:468-522` — `WriteRequest`, the `BatchBridge` fields, and `BatchWriter`.
+- `src/rs/vertebra-core/src/bridge.rs:524-582` — `BatchBridge::init` and `BatchBridge::init_with_codec`.
+- `src/rs/vertebra-core/src/bridge.rs:909-970` — `submit_inprocess_batch`, `batch_writer`, `push_request`, and `push_request_locked`.
+- `src/rs/vertebra-core/src/bridge.rs:970-1026` — `seal_batch`, `seal_batch_locked`, and `try_compress_slab`.
+- `src/rs/vertebra-core/src/bridge.rs:1148-1230` — `impl BatchWriter` and the test helpers `make_bridge`, `make_bridge_with_codec`, and `wr`.
+- `src/rs/vertebra-core/src/bridge.rs:1389-1440` — the first slab-path unit tests.
+- `src/rs/vertebra-core/src/lib.rs:45-49` — `pub use bridge::{..., WriteRequest}`.
 
 ## Symbol & Signature Contracts
 
-- **`src/rs/vertebra-core/src/transport/mod.rs`**:
-  - Delete `pub struct DataSlab`, `pub struct TransportArena`, `pub struct BufferPool`, `BatchSnapshot::new_pooled`, `impl Drop for BatchSnapshot`, `TransportError::ArenaFull(usize)`, and `TransportError::SlabFull(usize)`.
-  - Remove `pool: Option<std::sync::Arc<BufferPool>>` from `SnapshotBacking::Slab` and remove the `pooled` field from `BatchSnapshot::fmt`.
-  - Keep `SnapshotBacking::Slab { slab, nodes, #[cfg(feature = "compression")] decompressed_slab }`, `BatchSnapshot::new`, `BatchSnapshot::new_with_flags`, `BatchSnapshot::from_inprocess`, `BatchSnapshot::from_mpmc_slot`, `BatchSnapshot::from_spsc_slot`, and `ShmBatchWriter`.
-  - Delete `DataSlab` and `TransportArena` inline unit tests (`lines 2101-2205`).
-- **`src/rs/vertebra-core/src/bridge.rs`**:
-  - Delete `pub struct WriteRequest<'a>`, `pub struct BatchWriter<'a>`, and unused imports (`CompressionCodec`, `BufferPool`, `DataSlab`, `TransportArena`). Keep `MutexGuard` imported because `fn lock_discovery(&self) -> MutexGuard<'_, DiscoveryState>` at line 591 still uses it.
-  - Remove fields `arena`, `slab`, `write_lock`, `buffer_pool`, and `compression_codec` from `BatchBridge`.
-  - Replace `BatchBridge::init(arena_capacity, slab_capacity, channel_depth, max_workers)` and `BatchBridge::init_with_codec(...)` with `pub fn init(max_workers: usize) -> Result<(), &'static str>`.
-  - Delete `batch_writer`, `push_request`, `push_request_locked`, `seal_batch`, `seal_batch_locked`, and `try_compress_slab`.
-  - Keep `submit_inprocess_batch`, `poll_batch`, `try_poll_batch`, response/stream/pubsub/discovery/realtime/webtransport sinks, and notifier helpers intact.
-- **`src/rs/vertebra-core/src/lib.rs`**:
-  - Remove `WriteRequest` from `pub use bridge::{...}`.
+**`src/rs/vertebra-core/src/bridge.rs` production code**
+
+- Delete `pub struct WriteRequest<'a>` and `pub struct BatchWriter<'a>`.
+- Delete the `BatchBridge` fields `arena`, `slab`, `write_lock`, `buffer_pool`, and `compression_codec`. Every other field stays.
+- Replace `init` and `init_with_codec` with one function:
+
+  ```rust
+  /// Initialize the global bridge. Call once at startup.
+  pub fn init(max_workers: usize) -> Result<(), &'static str>
+  ```
+
+  It builds the two channels, sets `consumer_count` to `max_workers.max(1)`, and returns `Err("bridge already initialized")` when `BRIDGE` is already set.
+- Delete `batch_writer`, `push_request`, `push_request_locked`, `seal_batch`, `seal_batch_locked`, `try_compress_slab`, and the whole `impl BatchWriter<'_>` block.
+- Keep `submit_inprocess_batch`, `poll_batch`, `try_poll_batch`, every response, stream, pubsub, discovery, realtime, and webtransport sink, and the notifier helpers.
+- Imports: remove `use crate::protocol::codec::CompressionCodec;` and remove `BufferPool`, `DataSlab`, `TransportArena`, and `TransportNode` from the `crate::transport` import. Keep `Mutex`, `MutexGuard`, and `PoisonError` (used by `sse_detached`, `discovery`, and `lock_discovery`).
+- Docs: the module doc reads `//! Zero-copy in-process batch bridge between the HTTP server and Python workers.` followed by one paragraph stating that embedded requests are submitted as `InProcessRequest` batches. The `submit_inprocess_batch` doc reads `/// Submit a zero-copy in-process request batch.`
+
+**`src/rs/vertebra-core/src/lib.rs`**
+
+- Remove `WriteRequest` from `pub use bridge::{...}`.
 
 ## Edge Cases & Error Semantics
 
-- `BatchBridge::init(0)` clamps `consumer_count` to `max_workers.max(1)` (`1`) matching previous behavior.
-- Calling `BatchBridge::init` twice still returns `Err("bridge already initialized")`.
-- `BatchSnapshot::new_with_flags` with `#[cfg(feature = "compression")]` still decompresses compressed SHM/slab payloads cleanly because `protocol::codec` stays untouched.
-- Concurrency, poison-recovery, and request-notification unit tests in `bridge.rs` that previously called `push_request`/`seal_batch` are migrated to `submit_inprocess_batch` rather than silently dropped.
+- `BatchBridge::init(0)` stores a consumer count of `1`.
+- A second `BatchBridge::init` call returns `Err("bridge already initialized")`.
+- `submit_inprocess_batch(Vec::new())` returns `Err(TransportError::EmptyBatch)`.
+- `TransportError::ArenaFull` and `TransportError::SlabFull` have no remaining match arm in `bridge.rs`. The variants themselves stay until `ch05:t37`.
+- After the edit, remove any `use` the compiler reports as unused in `bridge.rs` and its test module. Do not add `#[allow]` attributes.
 
 ## Public-Seam Test Blueprint
 
-- Update `src/rs/vertebra-core/src/bridge.rs` unit tests:
-  - Simplify `make_bridge()` to construct `BatchBridge` with zero slab/arena/pool allocations.
-  - Migrate general bridge batch delivery, multi-thread submission, and consumer wakeup tests from `push_request`/`seal_batch` to `submit_inprocess_batch(vec![InProcessRequest::...])`.
-  - Delete slab-only compression and `BatchWriter` auto-seal tests that exclusively exercised the removed slab path.
-- Keep all `BatchSnapshot::new`, `BatchSnapshot::new_with_flags`, `InProcessRequest`, and `ShmBatchWriter` tests passing in `src/rs/vertebra-core/src/transport/mod.rs`.
+All tests live in the existing `#[cfg(test)] mod tests` of `src/rs/vertebra-core/src/bridge.rs`.
+
+Helpers:
+
+- `make_bridge()` builds the `BatchBridge` literal directly with the remaining fields. Delete `make_bridge_with_codec`.
+- Replace `wr` with:
+
+  ```rust
+  fn inproc(
+      method_tag: u8,
+      handler_id: u64,
+      correlation_id: u64,
+      path: &[u8],
+      query: Option<&[u8]>,
+      headers_raw: &[u8],
+      body: &[u8],
+  ) -> InProcessRequest
+  ```
+
+  It calls `InProcessRequest::new(method_tag, 1, handler_id, correlation_id, ...)` with `bytes::Bytes::copy_from_slice` for each buffer, an empty `Bytes` when `query` is `None`, and an empty `path_params_raw`.
+
+Rewrite these tests so each group of `push_request` calls followed by `seal_batch` becomes one `submit_inprocess_batch(vec![inproc(...), ...])` call. Keep every snapshot assertion.
+
+| Test at HEAD | Name after the task |
+| --- | --- |
+| `seal_empty_batch_returns_error` | `empty_inprocess_batch_returns_error` (asserts `EmptyBatch` from `submit_inprocess_batch(Vec::new())`) |
+| `push_seal_poll_roundtrip` | `submit_poll_roundtrip` |
+| `arena_resets_after_poll` | `consecutive_batches_stay_independent` |
+| `multiple_batch_cycles` | `multiple_batch_cycles` |
+| `push_with_all_fields` | `submit_with_all_fields` (builds `InProcessRequest::new(1, 2, 999, 42, ...)` directly) |
+| `multi_consumer_poll_batch` | `multi_consumer_poll_batch` |
+| `queue_64_batches_single_thread_without_deadlock` | `queue_64_batches_single_thread_without_deadlock` |
+
+Delete these tests. Each one exercises only the removed slab path:
+
+- `push_request_and_seal`
+- `poll_batch_excludes_unsealed_next_batch`
+- `batch_writer_serializes_competing_batches`
+- `batch_writer_auto_seals_on_slab_or_arena_full`
+- the whole `#[cfg(feature = "compression")] mod compression_tests` module
+- `bridge_recovers_after_poisoned_write_lock`
+
+Every other test in the module stays unchanged.
 
 ## Verification
 
 ```bash
-cargo fmt --manifest-path src/rs/Cargo.toml --all -- --check
+cargo fmt --manifest-path src/rs/Cargo.toml -p vertebra-core -- --check
 cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core --all-features --locked -q
 cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core --no-default-features --locked -q
-cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-core --all-targets --all-features -- -D warnings
+cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-core --all-targets --all-features --locked -- -D warnings
 ```
 
 ## Acceptance Criteria
 
-- [ ] `DataSlab`, `TransportArena`, `BufferPool`, `BatchWriter`, `WriteRequest`, `BatchSnapshot::new_pooled`, `Drop for BatchSnapshot`, and `BatchBridge::init_with_codec` are deleted from `vertebra-core`.
-- [ ] `BatchBridge::init(max_workers: usize)` performs zero slab or buffer-pool preallocation.
-- [ ] `SnapshotBacking::Slab`, `BatchSnapshot::{new, new_with_flags}`, `InProcessRequest`, and `ShmBatchWriter` remain intact and tested.
-- [ ] `cargo test -p vertebra-core` and Clippy pass with zero warnings under both `--all-features` and `--no-default-features`.
+- [ ] `rg -n "WriteRequest|BatchWriter|init_with_codec|push_request|seal_batch|try_compress_slab|write_lock|buffer_pool|compression_codec" src/rs/vertebra-core/src/bridge.rs src/rs/vertebra-core/src/lib.rs` prints nothing.
+- [ ] `BatchBridge::init(max_workers: usize)` is the only initializer and allocates no slab, arena, or buffer pool.
+- [ ] The seven rewritten tests and every untouched `bridge.rs` test pass under `--all-features` and `--no-default-features`.
+- [ ] Clippy passes for `vertebra-core` with `-D warnings`.
 
 ## Notes & Discoveries
 
-- `vertebra-http` and `vertebra-py` call `BatchBridge::init(...)` with 4 arguments and are updated immediately in `ch05:t02` (Step 2) before any `vertebra-http` or `vertebra-py` tests run.
+- Run order for the Rust tasks: `ch05:t01`, `ch05:t37`, `ch05:t02`. Only `ch05:t02` restores a compiling `vertebra-http` and `vertebra-py`.
+- `src/rs/vertebra-http/src/dispatcher/shm.rs` and `src/rs/vertebra-py/src/rsgi/http.rs` use `ShmBatchWriter`, which is a different type and is not touched.

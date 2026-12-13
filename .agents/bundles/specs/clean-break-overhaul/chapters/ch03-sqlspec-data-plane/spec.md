@@ -213,6 +213,7 @@ Defer final OKF knowledge promotion, ADR authoring, and public changelog updates
 
 ## 5. Implementation Plan
 
+- [ ] t37 — Capture the response status on request DIContext scopes for plugin-flagged routes (tasks/t37-request-scope-response-status-capture.md)
 Every active task keeps `estimated_loc <= 300` and separates `files:` and `tests:` across tasks that can execute concurrently. The six original fine-grained ADK codec-swap tasks are consolidated into two mechanical tasks (`ch03:t26` and `ch03:t27`), with superseded worksheets marked `deferred`.
 
 ### Task Checklist

@@ -3,7 +3,7 @@ type: Task
 id: "ch03:t02"
 chapter_id: ch03-sqlspec-data-plane
 title: "Refactor SQLSpecPlugin to route-scoped lock-free DIContext teardown"
-description: "Remove app-global before_send, after_exception, and self._lock session tables from SQLSpecPlugin, store active handles with pre-bound sync and async commit, rollback, and exit callables on DIContext, and attach status capture via _direct_submit_status on both unguarded and guarded DB routes."
+description: "Move SQLSpecPlugin session tracking from plugin-wide locked dictionaries and app-global before_send and after_exception hooks onto request DIContext attachments and teardown callbacks, and expose route_requires_session_teardown for compile-time route inspection."
 worksheet_format: full
 status: stable
 state: pending
@@ -11,31 +11,24 @@ priority: P0
 verification_strategy: behavior_tdd
 depends_on:
   - "ch03:t01"
-  - "ch03:t04"
+  - "ch03:t37"
 read_set:
-  - "src/py/vertebra/extensions/sqlspec/native.py:1-140"
-  - "src/py/vertebra/extensions/sqlspec/native.py:420-690"
-  - "src/py/vertebra/extensions/sqlspec/native.py:691-1045"
-  - "src/py/vertebra/server/_handler_spec.py:110-185"
-  - "src/py/vertebra/server/_handler_spec.py:338-550"
-  - "src/py/vertebra/server/_handler_spec.py:625-895"
-  - "src/py/vertebra/server/_guards.py:733-865"
-  - "src/py/vertebra/server/_guards.py:925-1030"
-  - "src/py/vertebra/server/_responses.py:489-515"
-  - "src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:795-1050"
-  - "src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:1140-1238"
-  - "src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:1304-1364"
-  - "src/py/tests/unit/server/test_dispatch_handler_spec.py:1-160"
+  - "src/py/vertebra/extensions/sqlspec/native.py:1-137"
+  - "src/py/vertebra/extensions/sqlspec/native.py:179-308"
+  - "src/py/vertebra/extensions/sqlspec/native.py:353-382"
+  - "src/py/vertebra/extensions/sqlspec/native.py:577-717"
+  - "src/py/vertebra/extensions/sqlspec/native.py:754-780"
+  - "src/py/vertebra/extensions/sqlspec/native.py:823-1178"
+  - "src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:780-1050"
+  - "src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:1130-1140"
+  - "src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:1280-1420"
 files:
   - src/py/vertebra/extensions/sqlspec/native.py
-  - src/py/vertebra/server/_handler_spec.py
-  - src/py/vertebra/server/_guards.py
 tests:
   - src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py
-  - src/py/tests/unit/server/test_dispatch_handler_spec.py
-estimated_loc: 255
-plan_revision: 3
-plan_commit: ac9f8e6
+estimated_loc: 300
+plan_revision: 4
+plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -44,20 +37,16 @@ sources:
   - id: sqlspec-native
     resource: "repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin"
     title: "Native SQLSpecPlugin lifecycle, DI providers, and session hooks"
+  - id: di-context
+    resource: "repo:src/py/vertebra/framework/di/_context.py::DIContext"
+    title: "DI v3 runtime scope container and LIFO teardown"
   - id: handler-spec
     resource: "repo:src/py/vertebra/server/_handler_spec.py::compile_handler_spec"
     title: "Compile-time route handler and DI scope compilation"
-  - id: server-guards
-    resource: "repo:src/py/vertebra/server/_guards.py::_build_sync_scoped_guarded_req"
-    title: "Guarded request-scoped sync and async route invokers"
-  - id: server-responses
-    resource: "repo:src/py/vertebra/server/_responses.py::_direct_submit_status"
-    title: "Response status extraction including BackgroundResponse unwrapping"
 tags:
   - sqlspec
   - plugin
   - di
-  - handler-spec
   - lock-free
 ---
 
@@ -65,67 +54,89 @@ tags:
 
 ## Objective & Scope Boundary
 
-Eliminate process-global `threading.Lock` contention and app-global `before_send` / `after_exception` hooks in `SQLSpecPlugin`[^sqlspec-native]. Inspect each route's compiled DI graph at compile time in `server/_handler_spec.py`[^handler-spec] and attach per-request status capture using `src/py/vertebra/server/_responses.py::_direct_submit_status`[^server-responses] across both unguarded invokers (`server/_handler_spec.py`) and guarded invokers (`server/_guards.py`)[^server-guards] on DB routes only. Store active session handles with pre-bound `commit_fn`, `rollback_fn`, and `exit_fn` callables on the request `DIContext`.
+Routes that use no SQLSpec dependency stop paying for the plugin: it registers no `before_send` or `after_exception` hook and holds no lock[^sqlspec-native]. A route that checks out a session keeps its handles on the request `DIContext` and commits or rolls back in a teardown callback that reads `DIContext.response_status`[^di-context]. `route_requires_session_teardown` tells `compile_handler_spec` which routes need the status recorded (`ch03:t37`)[^handler-spec].
 
 In scope:
-- Replacing `_ActiveSessionHandle` with pre-bound callables and moving handle tracking onto `DIContext` attachments plus `DIContext.add_teardown`.
-- Removing `self._lock`, `self._active_sessions`, `self._secondary_sessions`, `self._before_send`, and `self._after_exception` from `SQLSpecPlugin`.
-- Exposing `SQLSpecPlugin.route_requires_session_teardown(registry, direct_keys, *, has_di_context=False) -> bool` accepting `Iterable[DependencyKey]` (covering both string keys and type-keyed providers created via `_make_type_alias`) and storing the plugin on `app_config.state["sqlspec_plugin"]`.
-- Wiring compile-time route inspection in `server/_handler_spec.py` and status capture via `_direct_submit_status` in both `server/_handler_spec.py` and `server/_guards.py` so unguarded and guarded DB routes capture `req_ctx.response_status` before `req_ctx` exits while non-DB routes stay on `drive_native_batch` with zero plugin overhead.
-- Updating `has_guard_gen_di` in `server/_handler_spec.py` (line 417) to include `plan.is_subgraph_context_aware`.
-- Updating existing `test_native_sqlspec_plugin.py` assertions that inspected removed `_before_send`/`_after_exception`/`_active_sessions` attributes and adding sync DB route, guarded DB route, `BackgroundResponse`, type-keyed DI, and route-isolation tests.
+- Session and secondary-session providers that take `di_context: DIContext` and register one teardown callback per scope.
+- Removing `_lock`, `_active_sessions`, `_secondary_sessions`, `_make_before_send_hook`, `_make_after_exception_hook`, `_pop_request_handles`, `_request_handles`, `_finalize_sync_request`, and `_finalize_async_request`.
+- `SQLSpecPlugin.route_requires_session_teardown`.
+- Rewriting the tests that reach into the removed attributes.
 
 Out of scope:
-- Changing `DIContext`, `DIRegistry`, or `server/_args.py` (completed in `ch03:t01`).
-- Changing SQLSpec driver execution or serializer behavior (owned by `ch03:t16`–`ch03:t32`).
+- `DIContext`, `DIRegistry`, `server/_args.py` (`ch03:t01`) and the server invokers (`ch03:t37`).
+- `src/py/vertebra/extensions/alchemy/native.py`, which keeps its own hooks.
 
 ## Bounded Read Manifest
 
-- `src/py/vertebra/extensions/sqlspec/native.py:1-140`: `_ActiveSessionHandle`, `_ConfigBinding`, and plugin `__slots__`.
-- `src/py/vertebra/extensions/sqlspec/native.py:420-690`: `on_app_init`, provider creation, session checkout, and transaction finalization logic.
-- `src/py/vertebra/extensions/sqlspec/native.py:691-1045`: `_make_type_alias`, `_make_session_provider`, `_make_secondary_session_provider`, `_before_send`, `_after_exception`, `_finalize_active_session`, and commit-mode status predicate (`auto`, `autocommit`, `autocommit_include_redirect`, `manual`).
-- `src/py/vertebra/server/_handler_spec.py:110-185`: `HandlerSpec` fields and plugin compilation hooks.
-- `src/py/vertebra/server/_handler_spec.py:338-550`: `_plan_handler_compilation`, `has_guard_gen_di`, `can_use_sync_fast`, and `_CompiledHandlerPlan` construction.
-- `src/py/vertebra/server/_handler_spec.py:625-895`: `_build_sync_scoped_unguarded` and `_build_async_scoped_unguarded`.
-- `src/py/vertebra/server/_guards.py:733-865`: `_build_sync_scoped_guarded_req` (`_invoke_req_handler`, `_invoke_req_no_params`, `_invoke_req_only`).
-- `src/py/vertebra/server/_guards.py:925-1030`: `_build_async_scoped_guarded_req` (`_invoke_req_handler`, `_invoke_req_only`).
-- `src/py/vertebra/server/_responses.py:489-515`: `_direct_submit_status` (including `BackgroundResponse` unwrapping).
-- `src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:795-1050`: existing tests for handler exception rollback, `exit_fn` exception propagation, and legacy `_before_send`/`_after_exception`/`_active_sessions` assertions.
-- `src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:1140-1238`: sync and async `manual` rollback and `autocommit_include_redirect` tests.
-- `src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:1304-1364`: commit failure rollback-and-log plus `exit_exc_type` propagation tests.
-- `src/py/tests/unit/server/test_dispatch_handler_spec.py:1-160`: compiled handler spec and fast-path eligibility tests.
+- `src/py/vertebra/extensions/sqlspec/native.py:1-137`: imports, `_ConfigBinding.should_commit` (lines 97–107), `_ActiveSessionHandle` (lines 110–116), and `SQLSpecPlugin.__slots__`.
+- `src/py/vertebra/extensions/sqlspec/native.py:179-308`: the `__init__` tail and `on_app_init`, which already stores `app_config.state["sqlspec_plugin"] = self` at line 202 and appends the two hooks at lines 291–306.
+- `src/py/vertebra/extensions/sqlspec/native.py:353-382`: `_shutdown` and its lingering-session sweep.
+- `src/py/vertebra/extensions/sqlspec/native.py:577-717`: `_maybe_await`, `_finalize_async_handle`, `_finalize_sync_handle`, `_request_handles`, `_finalize_async_request`, `_finalize_sync_request`.
+- `src/py/vertebra/extensions/sqlspec/native.py:754-780`: `_make_type_alias`, which registers type-keyed providers that depend on a string session key.
+- `src/py/vertebra/extensions/sqlspec/native.py:823-1178`: `_make_session_provider`, `_make_secondary_session_provider`, `_pop_request_handles`, `_make_before_send_hook`, `_make_after_exception_hook`.
+- `src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:780-1050`, `1130-1140`, `1280-1420`: tests that read `app._before_send`, `app._after_exception`, `plugin._active_sessions`, and `on_direct_submit` (lines 789, 838–857, 904, 938, 1029, 1046, 1136, 1284, 1366–1415).
 
 ## Symbol & Signature Contracts
 
 ### `src/py/vertebra/extensions/sqlspec/native.py`
 
-1. Replace `_ActiveSessionHandle` with a class defining `__slots__` and holding pre-bound callables resolved once at checkout:
+1. Replace `_ActiveSessionHandle` with a plain slotted class holding callables resolved once at checkout:
    ```python
    class _ActiveSessionHandle:
-       __slots__ = ("binding", "commit_fn", "exit_fn", "is_async", "rollback_fn", "session", "transactional")
+       """Entered SQLSpec session with its exit, commit, and rollback callables bound at checkout."""
+
+       __slots__ = ("binding", "commit_fn", "exit_fn", "rollback_fn", "session", "transactional")
 
        def __init__(
            self,
            *,
            binding: _ConfigBinding,
            session: Any,
-           exit_fn: Callable[[Any, Any, Any], Any],
-           commit_fn: Callable[[], Any] | None,
-           rollback_fn: Callable[[], Any] | None,
-           is_async: bool,
+           exit_fn: Callable[..., Any],
            transactional: bool,
        ) -> None: ...
    ```
-   Resolve `commit_fn = getattr(session, "commit", None)` and `rollback_fn = getattr(session, "rollback", None)` once when creating the handle so teardown performs zero attribute lookups.
-2. Define a module-level sentinel key `_SQLSPEC_HANDLES_KEY: Final[object] = object()` for `DIContext` attachments.
-3. On `SQLSpecPlugin`:
-   - Remove `self._lock`, `self._active_sessions`, `self._secondary_sessions`, `self._before_send`, and `self._after_exception`.
-   - Track `self._session_dependency_keys: frozenset[DependencyKey]` containing every registered primary, secondary, connection, and type-alias (`_make_type_alias` `type[Any]`) dependency key across all configured bindings.
-   - In `on_app_init(self, app_config: AppConfig) -> AppConfig`:
-     - Do **not** append to `app_config.before_send` or `app_config.after_exception`.
-     - Store `app_config.state["sqlspec_plugin"] = self` alongside existing pool/config state entries.
-     - Register session/connection providers that accept `di_context: DIContext` (resolved via `ch03:t01`, automatically setting `ProviderPlan.is_subgraph_context_aware = True`).
-   - Add public method:
+   `__init__` sets `commit_fn = getattr(session, "commit", None)` and `rollback_fn = getattr(session, "rollback", None)`. `exit_fn` is the context manager's bound `__exit__` or `__aexit__`.
+2. Add `_SYNC_HANDLES_KEY: Final[object] = object()` and `_ASYNC_HANDLES_KEY: Final[object] = object()` at module level and import `Final`, `Iterable`, `DIContext`, `DIRegistry`, and `DependencyKey` at module level (`from vertebra.framework.di import ...`; add the names to the existing import).
+3. Change `_finalize_sync_handle` and `_finalize_async_handle` to use the bound callables and keep their control flow: `handle.commit_fn()` in place of `handle.session.commit()`, `handle.rollback_fn()` in place of `handle.session.rollback()`, and `handle.exit_fn(*exit_exc)` in place of `handle.ctx.__exit__(*exit_exc)` / `handle.ctx.__aexit__(*exit_exc)`. A `None` `commit_fn` or `rollback_fn` skips that call.
+4. Add two module-level teardown callbacks:
+   ```python
+   def _teardown_sync_handles(di_context: DIContext, exc: BaseException | None) -> None:
+       """Finalize every sync SQLSpec handle attached to di_context, newest first."""
+
+   async def _teardown_async_handles(di_context: DIContext, exc: BaseException | None) -> None:
+       """Finalize every async SQLSpec handle attached to di_context, newest first."""
+   ```
+   Each one:
+   - Pops its own list (`di_context.pop_attachment(_SYNC_HANDLES_KEY)` in the sync callback, `_ASYNC_HANDLES_KEY` in the async one) and returns when it is `None`.
+   - Reads `status = di_context.response_status` once.
+   - Builds `exc_info = (type(exc), exc, exc.__traceback__) if exc is not None else _EMPTY_EXC_INFO`.
+   - For each handle in `reversed(handles)` computes `should_commit`: `False` when `exc is not None`; `handle.binding.should_commit(status)` when `status is not None`; otherwise `handle.binding.supports_transactions and handle.binding.commit_mode != "manual"`.
+   - Calls `_finalize_sync_handle` / `await _finalize_async_handle` with `should_commit` and `exc_info`, keeps the first `BaseException` as `first_error`, logs later ones with `logger.warning("SQLSpec session finalization failed after an earlier failure", exc_info=True)`, and re-raises `first_error` after the loop.
+5. Add a module-level helper used by all four providers:
+   ```python
+   def _attach_handle(di_context: DIContext, handle: _ActiveSessionHandle, *, is_async: bool) -> None:
+       """Append handle to the scope's handle list, registering the teardown callback on first use."""
+   ```
+   It selects `_ASYNC_HANDLES_KEY` and `_teardown_async_handles` when `is_async`, else `_SYNC_HANDLES_KEY` and `_teardown_sync_handles`. On the first handle for that key it calls `di_context.set_attachment(key, [handle])` and then `di_context.add_teardown(callback, is_async=is_async)`. Later handles append to the stored list. A scope that holds both sync and async handles has one list and one callback of each kind.
+6. Rewrite `_make_session_provider(binding)` and `_make_secondary_session_provider(binding, *, key, open_session, transactional, return_type)` without the `active_sessions`, `secondary_sessions`, and `lock` parameters. Each returns a `Provider` whose `fn` is a plain function, not a generator:
+   ```python
+   def _provide_sync_session(di_context: DIContext) -> Any:
+       ctx = binding.config.provide_session()
+       session = ctx.__enter__()
+       _attach_handle(
+           di_context,
+           _ActiveSessionHandle(binding=binding, session=session, exit_fn=ctx.__exit__, transactional=transactional),
+           is_async=False,
+       )
+       return session
+   ```
+   The async variant is `async def`, awaits `ctx.__aenter__()`, passes `ctx.__aexit__`, and uses `is_async=True`. Secondary providers call `open_session()` in place of `binding.config.provide_session()`. Keep the existing `__name__` assignments, `scope="request"`, `return_type`, and `sync_to_thread=False` on the sync providers.
+7. On `SQLSpecPlugin`:
+   - Remove `"_active_sessions"`, `"_lock"`, and `"_secondary_sessions"` from `__slots__` and their assignments in `__init__`; add `"_session_dependency_keys"` and initialize it to `frozenset()`.
+   - In `on_app_init`, drop the bucket locals and the two hook registrations, call the providers with the new signatures, and collect every key passed to `app_config.dependencies.setdefault` for a session, connection, replica, routing, or type-alias provider into `self._session_dependency_keys: frozenset[DependencyKey]`.
+   - In `_shutdown`, delete the lingering-session loop (lines 356–371) and keep the pool-close loop.
+   - Add:
      ```python
      def route_requires_session_teardown(
          self,
@@ -134,86 +145,53 @@ Out of scope:
          *,
          has_di_context: bool = False,
      ) -> bool:
-         """Return True when a route's transitive DI graph or DIContext injection may check out a SQLSpec session."""
+         """Return True when a route's DI graph, or a DIContext parameter, can check out a SQLSpec session."""
      ```
-     Walk `registry.plans` (BFS/DFS over `plan.dep_params` starting from `direct_keys`, reading `for _, dep_key in plan.dep_params:`) and return `True` if any visited key is in `self._session_dependency_keys` or `has_di_context` is `True`.
-4. Provider checkout and teardown attachment:
-   - On session/connection checkout inside the sync or async provider, construct `_ActiveSessionHandle` and append it to `handles = di_context.get_attachment(_SQLSPEC_HANDLES_KEY)`.
-   - On the first handle attached to `di_context`, create the list `handles = [handle]`, call `di_context.set_attachment(_SQLSPEC_HANDLES_KEY, handles)`, and register one teardown callback via `di_context.add_teardown(self._teardown_sync_handles, is_async=False)` (or `self._teardown_async_handles, is_async=True` when any async binding is checked out; upgrade to an async callback if an async handle is later appended to an async `DIContext`).
-   - Teardown callbacks (`_teardown_sync_handles(di_context, exc)` and `_teardown_async_handles(di_context, exc)`) pop `_SQLSPEC_HANDLES_KEY` and finalize every handle in LIFO order (`reversed(handles)`), recording `first_error` and logging `"SQLSpec session finalization failed after an earlier failure"` (`exc_info=True`) on subsequent failures so every remaining handle still finalizes, then re-raising `first_error` after the loop:
-     - Determine `should_commit` per handle:
-       - If `exc is not None`: `should_commit = False`.
-       - Else if `di_context.response_status is not None`: call `handle.binding.should_commit(di_context.response_status)` (`src/py/vertebra/extensions/sqlspec/native.py:97-108`), preserving `handle.binding.extra_commit_statuses`, `handle.binding.extra_rollback_statuses`, `autocommit`, `autocommit_include_redirect`, and `commit_mode == "manual"` returning `False`.
-       - Else (standalone non-HTTP `DIContext` scope): `should_commit = handle.binding.supports_transactions and handle.binding.commit_mode != "manual"`.
-     - Preserve exact `_finalize_sync_handle` / `_finalize_async_handle` (`src/py/vertebra/extensions/sqlspec/native.py:584-642`) error and exit semantics:
-       - Initialize `exit_exc = (type(exc), exc, exc.__traceback__) if exc is not None else (None, None, None)`.
-       - Inside `try:`: when `handle.transactional` is `True`:
-         - If `should_commit` and `handle.commit_fn is not None`: call `handle.commit_fn()` (or `await _maybe_await(handle.commit_fn())`); on `BaseException`, capture `exit_exc = sys.exc_info()`, attempt `handle.rollback_fn()` (logging `"SQLSpec session rollback failed after commit error"` with `exc_info=True` if rollback raises `Exception`), and re-raise.
-         - Else if `handle.rollback_fn is not None` (covering `exc is not None`, non-committing HTTP statuses, and `commit_mode == "manual"` so uncommitted transactions roll back and never leak across pooled connections): call `handle.rollback_fn()` (or `await _maybe_await(handle.rollback_fn())`).
-       - In `except BaseException:`: if `exit_exc[0] is None`, set `exit_exc = sys.exc_info()`; re-raise.
-       - In `finally:`: always call `handle.exit_fn(*exit_exc)` (or `await handle.exit_fn(*exit_exc)` for async) so `exit_fn` receives `(type(exit_err), exit_err, exit_err.__traceback__)` whenever `exc is not None` or commit/rollback raises, and `(None, None, None)` on clean exit.
-
-### `src/py/vertebra/server/_handler_spec.py`
-
-1. Reuse `from vertebra.server._responses import _direct_submit_status` directly rather than adding a parallel status-extraction helper so `BackgroundResponse(Response(status=400))`, `Response`, `RawJsonResponse`, `RawMsgPackResponse`, `Stream`, and fast-path tuples share one authoritative status extractor[^server-responses].
-2. In `_plan_handler_compilation` (`src/py/vertebra/server/_handler_spec.py:340`, line 417):
-   - Include `plan.is_subgraph_context_aware` in `has_guard_gen_di = has_guard_gen_di or plan.is_subgraph_generator or plan.is_subgraph_context_aware`.
-3. Add `capture_di_response_status: bool = False` and `default_status: int = 200` on `_CompiledHandlerPlan`.
-4. In `compile_handler_spec(...)`:
-   - Look up `sqlspec_plugin = app_state.get("sqlspec_plugin")` when `app_state` is present.
-   - Compute `direct_keys: tuple[DependencyKey, ...] = (*handler_di_keys, *guard_di_keys)` and `has_di_context = bool(has_di_context_param or guards_need_di_context)`.
-   - If `sqlspec_plugin is not None and sqlspec_plugin.route_requires_session_teardown(route_registry, direct_keys, has_di_context=has_di_context)`:
-     - Set `capture_di_response_status = True` and `default_status = status_code` on `_CompiledHandlerPlan`.
-   - In `_build_sync_scoped_unguarded` and `_build_async_scoped_unguarded`, when `plan.capture_di_response_status` is `True`, assign `req_ctx.response_status = _direct_submit_status(result, _default_status)` **before** exiting `with req_ctx:` / `async with req_ctx:`.
-   - For routes where `route_requires_session_teardown(...)` returns `False`, leave `capture_di_response_status = False` and emit the exact unchanged invoker and native-batch flags.
-
-### `src/py/vertebra/server/_guards.py`
-
-1. Import `_direct_submit_status` from `vertebra.server._responses`.
-2. In `_build_sync_scoped_guarded_req` (all three specialized invokers: `_invoke_req_handler`, `_invoke_req_no_params`, `_invoke_req_only`) and `_build_async_scoped_guarded_req` (`_invoke_req_handler`, `_invoke_req_only`):
-   - When `plan.capture_di_response_status` is `True`, capture `result = ...`, set `req_ctx.response_status = _direct_submit_status(result, _default_status)` **before** exiting `req_ctx`, and return `result`.
-   - When `plan.capture_di_response_status` is `False`, keep the existing direct `return _h(...)` fast path unchanged.
+     Return `True` when `has_di_context`. Return `False` when `registry is None`. Otherwise walk depth-first from `direct_keys`, skipping keys absent from `registry.plans`, following `for _, dep_key in plan.dep_params`, and return `True` on the first visited key found in `self._session_dependency_keys`.
+8. Delete `_request_handles`, `_finalize_sync_request`, `_finalize_async_request`, `_pop_request_handles`, `_make_before_send_hook`, and `_make_after_exception_hook`, and remove imports they alone used (`threading`, `Generator`, `AsyncGenerator`, `Request`, `Response`, and the `_AsyncErrorStub` type import).
 
 ## Edge Cases & Error Semantics
 
-- **Sync DB route staying off `solve_sync_fast`**: Because `_provide_sync_session` and `_provide_sync_secondary` take `di_context: DIContext`, `ch03:t01` marks their `ProviderPlan.is_subgraph_context_aware = True`, ensuring sync DB routes compile a scoped invoker with `req_ctx` instead of `solve_sync_fast`.
-- **Guarded sync and async DB routes**: Both `_build_sync_scoped_guarded_req` and `_build_async_scoped_guarded_req` assign `req_ctx.response_status = _direct_submit_status(result, _default_status)` before exiting `req_ctx`, so 4xx/5xx responses on guarded routes roll back instead of falling into the standalone non-HTTP commit branch.
-- **`BackgroundResponse` wrapping an error response**: Returning `BackgroundResponse(Response(status=400), ...)` resolves to status `400` through `_direct_submit_status`, rolling back the DB transaction under `autocommit` / `autocommit_include_redirect`.
-- **Exception caught by an exception handler returning HTTP 200**: `req_ctx` exits around the handler invocation before route or app exception handlers convert the exception into a response. `DIContext` teardown therefore sees `exc is not None`, rolls back the transaction, and passes `(type(exc), exc, exc.__traceback__)` to `handle.exit_fn`.
-- **Direct response types returning 4xx/5xx**: Returning `Response(status=422)`, `RawJsonResponse(b"{}", status=400)`, or a `(409, ...)` tuple sets `req_ctx.response_status` to `422`/`400`/`409`, triggering rollback under `autocommit` / `autocommit_include_redirect`.
-- **Commit-mode matrix (`manual`, redirects, custom statuses)**: Preserves `binding.should_commit(status)` (`autocommit` rolls back 3xx; `autocommit_include_redirect` commits 2xx and 3xx; `extra_commit_statuses` and `extra_rollback_statuses` override the base mode; `manual` returns `should_commit=False` and rolls back uncommitted writes at request end so uncommitted transactions never leak across pooled connections).
-- **Commit failure and multiple bindings in one request**: Secondary and primary sessions append to the same `DIContext` attachment list and finalize in LIFO order. If `commit_fn` raises, teardown attempts `rollback_fn` (logging secondary rollback errors with `exc_info=True`), passes the commit error triple to `handle.exit_fn(*exit_exc)`, and still finalizes all remaining handles before re-raising the first error.
-- **Transitive and type-keyed DI dependencies**: A route depending on `user_service: UserService` (where `UserService` depends on `db_session`) or directly on a type-keyed session alias (`PostgresAsyncDriver` / `SQLiteSyncDriver`) returns `True` from `route_requires_session_teardown`.
-- **Non-DB route**: A route with no SQLSpec dependency has `len(app.before_send) == 0`, `len(app.after_exception) == 0`, and remains eligible for `drive_native_batch`.
+- **Commit matrix**: `_ConfigBinding.should_commit` is unchanged. `autocommit` commits 2xx; `autocommit_include_redirect` commits 2xx and 3xx; `extra_commit_statuses` and `extra_rollback_statuses` override; `manual` never commits and the teardown rolls back so no open transaction returns to the pool.
+- **Handler raises**: the request scope exits with the exception before any exception handler builds a response, so the teardown rolls back and passes the exception triple to `exit_fn`, whatever status the client receives.
+- **Commit fails**: `_finalize_*_handle` attempts `rollback_fn`, logs a rollback failure with `"SQLSpec session rollback failed after commit error"`, passes the commit error triple to `exit_fn`, and re-raises.
+- **Several handles in one request**: handles of one kind finalize newest first; a failure on one does not stop the others.
+- **Sync and async bindings in one request scope**: each kind has its own attachment list and callback, so a sync handle is never finalized by the async path or the reverse.
+- **Scope outside HTTP**: `response_status` is `None`, so a clean exit commits unless the binding is `manual`, and an exception rolls back.
+- **Type-keyed dependency**: a route depending on the driver type resolves through `_make_type_alias`, whose plan lists the string session key in `dep_params`; both keys are in `_session_dependency_keys`.
+- **Sync route**: the providers take `di_context: DIContext`, so `ch03:t01` marks their plans context-aware and the route compiles a scoped invoker.
+- **Non-DB route**: `app.before_send` and `app.after_exception` gain no entry from the plugin.
 
 ## Public-Seam Test Blueprint
 
 - `src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py`:
-  - Verify `SQLSpecPlugin` registers zero `before_send` and zero `after_exception` hooks on `AppConfig` and has no `_lock`, `_active_sessions`, or `_secondary_sessions` attributes.
-  - Test sync and async DB route commit on 200, rollback on 400 `Response`, rollback on `BackgroundResponse(Response(status=400))`, rollback on unhandled exception even when an exception handler maps it to HTTP 200, redirect handling under `autocommit` vs. `autocommit_include_redirect`, `extra_commit_statuses` / `extra_rollback_statuses`, rollback of uncommitted writes under `manual` mode, and commit-failure rollback plus `(exc_type, exc, tb)` delivery to `handle.exit_fn`.
-  - Test guarded sync and async DB routes capturing `response_status` and rolling back on 400/500 responses.
-  - Test transitive DI injection (`Route -> Service -> db_session`) and type-keyed session alias injection (`Route -> SQLiteSyncDriver`) commit on 200 and roll back on 500.
-  - Test standalone non-HTTP `DIContext` checkout commits on clean exit and rolls back on exception.
-  - Test concurrent requests checking out sessions on the same plugin without any shared lock or cross-request handle leakage.
-- `src/py/tests/unit/server/test_dispatch_handler_spec.py`:
-  - Verify `compile_handler_spec` disables `can_use_sync_fast` and enables `capture_di_response_status` on sync, async, guarded, type-keyed, and transitive DB routes while leaving non-DB routes untouched (`can_use_native_batch` / `has_custom_pipeline` unaffected).
+  - Replace `test_after_exception_hook_finalizes_primary_and_secondary_handles`, `test_shutdown_drains_lingering_secondary_sessions`, `test_after_exception_and_shutdown_lingering_session_cleanup`, and every assertion on `plugin._active_sessions`, `app._before_send`, `app._after_exception`, or `on_direct_submit` with requests driven through the test client and assertions on the recorded commit, rollback, and exit calls of the session doubles.
+  - `test_plugin_registers_no_app_hooks_and_holds_no_lock`: no plugin entry in `AppConfig.before_send` or `after_exception`; `SQLSpecPlugin.__slots__` has none of the removed names.
+  - `test_route_commit_and_rollback_by_status`: parametrized over sync and async bindings and over `(commit_mode, response, expected)` rows covering 200, 302, `Response(status=400)`, `BackgroundResponse(Response(status=400))`, `extra_commit_statuses`, `extra_rollback_statuses`, and `manual`.
+  - `test_handler_exception_rolls_back_even_when_handler_maps_to_200`.
+  - `test_guarded_route_rolls_back_on_error_status`: parametrized over sync and async.
+  - `test_secondary_and_primary_handles_finalize_newest_first_and_survive_one_failure`.
+  - `test_commit_failure_rolls_back_and_passes_error_to_exit`.
+  - `test_route_requires_session_teardown`: parametrized over a direct string key, a type-keyed alias, a transitive service dependency, `has_di_context=True`, and a route with no SQLSpec dependency.
+  - `test_standalone_scope_commits_on_clean_exit_and_rolls_back_on_error`.
+  - `test_concurrent_requests_keep_handles_separate`.
 
 ## Verification
 
 ```bash
-uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/native.py src/py/vertebra/server/_handler_spec.py src/py/vertebra/server/_guards.py src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py src/py/tests/unit/server/test_dispatch_handler_spec.py
-uv run --no-sync mypy src/py/vertebra/extensions/sqlspec/native.py src/py/vertebra/server/_handler_spec.py src/py/vertebra/server/_guards.py
-uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py src/py/tests/unit/server/test_dispatch_handler_spec.py -q --tb=short
+uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/native.py src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py
+uv run --no-sync mypy src/py/vertebra/extensions/sqlspec/native.py
+uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py -q --tb=short
 ```
 
 ## Acceptance Criteria
 
-- [ ] `SQLSpecPlugin` has no `self._lock`, no `_active_sessions`/`_secondary_sessions` dicts, and registers zero `before_send` or `after_exception` hooks.
-- [ ] Active session handles live on `DIContext` attachments with pre-bound `commit_fn`, `rollback_fn`, and `exit_fn` callables.
-- [ ] `route_requires_session_teardown` accepts `Iterable[DependencyKey]` and walks `ProviderPlan.dep_params` transitively across string and type keys.
-- [ ] Both `src/py/vertebra/server/_handler_spec.py` (unguarded) and `src/py/vertebra/server/_guards.py` (guarded) capture `req_ctx.response_status` via `src/py/vertebra/server/_responses.py::_direct_submit_status` on DB routes only, keeping sync DB routes on scoped invokers and non-DB routes on native batch dispatch.
-- [ ] All tests in `test_native_sqlspec_plugin.py` and `test_dispatch_handler_spec.py` pass alongside `ruff check` and `mypy`.
+- [ ] `SQLSpecPlugin` has no `_lock`, `_active_sessions`, or `_secondary_sessions`, and registers no `before_send` or `after_exception` hook.
+- [ ] Session handles live in `DIContext` attachments with `commit_fn`, `rollback_fn`, and `exit_fn` bound at checkout, and one teardown callback per scope and handle kind finalizes them.
+- [ ] `route_requires_session_teardown` returns `True` for direct, type-keyed, and transitive session dependencies and for `has_di_context=True`.
+- [ ] The listed tests, `ruff check`, and `mypy` pass.
 
 ## Notes & Discoveries
 
-- Check `test_native_sqlspec_plugin.py` lines 838–863, 904–922, 938–939, and 1029 for legacy white-box assertions against `_before_send`, `_after_exception`, and `_active_sessions`, and migrate them to test the public route-scoped `DIContext` lifecycle contract.
+- The session providers on HEAD are generator providers that branch on `request is None`; the rewritten providers have one path because the scope they receive is the same object in HTTP and non-HTTP use.
+- `_ConfigBinding` stays a `msgspec.Struct`; `_ActiveSessionHandle` becomes a plain class because it holds bound methods of the session it references.

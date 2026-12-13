@@ -3,7 +3,7 @@ type: Task
 id: "ch05:t02"
 chapter_id: ch05-dead-code-and-dedup
 title: "Migrate all BatchBridge::init callers to BatchBridge::init(max_workers)"
-description: "Update all production, test, and benchmark callers across vertebra-http and vertebra-py to the 1-argument BatchBridge::init(max_workers) signature introduced in ch05:t01."
+description: "Update every production, test, and benchmark caller across vertebra-http and vertebra-py to the one-argument BatchBridge::init(max_workers) signature from ch05:t01 and delete the unused in-process capacity constants."
 worksheet_format: compact
 status: stable
 state: pending
@@ -11,17 +11,16 @@ priority: P0
 verification_strategy: characterization
 depends_on:
   - "ch05:t01"
+  - "ch05:t37"
 read_set:
-  - "src/rs/vertebra-http/src/main.rs:825-845"
-  - "src/rs/vertebra-http/src/main.rs:985-1045"
-  - "src/rs/vertebra-http/src/dispatcher/bridge.rs:530-545"
-  - "src/rs/vertebra-py/src/transport.rs:130-155"
-  - "src/rs/vertebra-http/benches/server_throughput.rs:175-190"
-  - "src/rs/vertebra-http/tests/it/server.rs:20-40"
-  - "src/rs/vertebra-http/tests/it/dispatcher.rs:10-25"
-  - "src/rs/vertebra-http/tests/it/collector.rs:15-30"
-  - "src/rs/vertebra-http/tests/it/streaming_body.rs:315-335"
-  - "src/rs/vertebra-http/tests/it/http3_quic.rs:1165-1185"
+  - "src/rs/vertebra-http/src/main.rs:852-858"
+  - "src/rs/vertebra-http/src/main.rs:1008-1016"
+  - "src/rs/vertebra-http/src/main.rs:1048-1056"
+  - "src/rs/vertebra-http/src/dispatcher/bridge.rs::lock_test_bridge"
+  - "src/rs/vertebra-py/src/transport.rs::init_transport"
+  - "src/rs/vertebra-py/src/transport.rs::DEFAULT_INPROCESS_SLAB_CAPACITY"
+  - "src/rs/vertebra-http/benches/server_throughput.rs::setup_bridge_server"
+  - "src/rs/vertebra-http/tests/it/server.rs:26-32"
 files:
   - src/rs/vertebra-http/src/main.rs
   - src/rs/vertebra-http/src/dispatcher/bridge.rs
@@ -33,9 +32,9 @@ tests:
   - src/rs/vertebra-http/tests/it/http3_quic.rs
   - src/rs/vertebra-http/tests/it/server.rs
   - src/rs/vertebra-http/tests/it/streaming_body.rs
-estimated_loc: 55
-plan_revision: 3
-plan_commit: ac9f8e6
+estimated_loc: 40
+plan_revision: 4
+plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -60,40 +59,60 @@ tags:
 
 ## Objective & Scope Boundary
 
-Update every remaining 4-argument `BatchBridge::init(arena, slab, depth, max_workers)` call across `vertebra-http` and `vertebra-py` (including integration tests and `server_throughput` benchmark) to `BatchBridge::init(max_workers)` so the entire Rust workspace compiles cleanly after `ch05:t01`[^http-main][^http-bridge-disp][^py-transport].
+`ch05:t01` leaves `BatchBridge::init(max_workers: usize)` as the only initializer. Eleven call sites in `vertebra-http` and `vertebra-py` still pass four arguments, so both crates fail to compile until this task runs[^http-main][^http-bridge-disp][^py-transport]. This task changes each call to one argument and deletes the three capacity constants that only fed the old call.
+
+No behavior changes: every caller keeps the worker count it passes today.
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-http/src/main.rs:825-845` and `985-1045` — Three startup `BatchBridge::init` calls.
-- `src/rs/vertebra-http/src/dispatcher/bridge.rs:530-545` — Unit test `BatchBridge::init` call.
-- `src/rs/vertebra-py/src/transport.rs:130-155` — `init_transport` embedded-mode `BatchBridge::init` call (remove dead local capacity constants if no longer referenced after `ch01`).
-- `src/rs/vertebra-http/benches/server_throughput.rs:175-190` — Benchmark `BatchBridge::init` call.
-- `src/rs/vertebra-http/tests/it/{collector,dispatcher,http3_quic,server,streaming_body}.rs` — Five integration test `BatchBridge::init` calls.
+- `src/rs/vertebra-http/src/main.rs:852-858`, `1008-1016`, and `1048-1056` — three startup calls inside `run_server`.
+- `src/rs/vertebra-http/src/dispatcher/bridge.rs::lock_test_bridge` — unit-test helper call (`ch04:t26` edits this file first).
+- `src/rs/vertebra-py/src/transport.rs::init_transport` and `::DEFAULT_INPROCESS_SLAB_CAPACITY` — the in-process arm of `init_transport` and the three constants (`ch04:t14` and `ch04:t18` edit this file first).
+- `src/rs/vertebra-http/benches/server_throughput.rs::setup_bridge_server` — benchmark call (`ch04:t24` edits this file first).
+- `src/rs/vertebra-http/tests/it/server.rs:26-32` — `ensure_bridge`, the pattern the other integration tests repeat.
 
 ## Contracts & Edge Cases
 
-- Replace `BatchBridge::init(256, 1_048_576, 16, config.thread_count.max(1))` in `main.rs` with `BatchBridge::init(config.thread_count.max(1))`.
-- Replace `BatchBridge::init(..., 1)` in `dispatcher/bridge.rs`, `vertebra-py/src/transport.rs`, `benches/server_throughput.rs`, and all five `tests/it/*.rs` files with `BatchBridge::init(1)`.
-- Remove any local variables (`arena_capacity`, `slab_capacity`, `channel_depth`) in `vertebra-py/src/transport.rs` that become unused so Clippy `-D warnings` passes cleanly.
-- Verify via `rg "BatchBridge::init" src/rs/` that zero 4-argument calls remain.
+Replace each call as listed. Line numbers are for HEAD `ea74084`; find each site with `rg -n "BatchBridge::init" src/rs`.
+
+| File | Site | Call after the task |
+| --- | --- | --- |
+| `src/rs/vertebra-http/src/main.rs` | `run_server`, three calls (lines 855, 1013, 1053) | `BatchBridge::init(config.thread_count.max(1))` |
+| `src/rs/vertebra-http/src/dispatcher/bridge.rs` | `lock_test_bridge` | `BatchBridge::init(1)` |
+| `src/rs/vertebra-py/src/transport.rs` | `init_transport`, default arm | `BatchBridge::init(1)` |
+| `src/rs/vertebra-http/benches/server_throughput.rs` | `setup_bridge_server` | `BatchBridge::init(1)` |
+| `src/rs/vertebra-http/tests/it/collector.rs` | `ensure_bridge` | `BatchBridge::init(1)` |
+| `src/rs/vertebra-http/tests/it/dispatcher.rs` | `ensure_bridge` | `BatchBridge::init(1)` |
+| `src/rs/vertebra-http/tests/it/server.rs` | `ensure_bridge` | `BatchBridge::init(1)` |
+| `src/rs/vertebra-http/tests/it/streaming_body.rs` | `bridge_stream_sink_routes_registered_correlations` | `BatchBridge::init(1)` |
+| `src/rs/vertebra-http/tests/it/http3_quic.rs` | `test_server_webtransport_connect_guards_shm_and_bridges_embedded_sink` | `BatchBridge::init(1)` |
+
+Additional edits:
+
+- `src/rs/vertebra-py/src/transport.rs`: delete `DEFAULT_INPROCESS_SLAB_CAPACITY`, `DEFAULT_INPROCESS_ARENA_CAPACITY`, and `DEFAULT_INPROCESS_CHANNEL_DEPTH`. `init_transport` keeps its `match` on the `Result`, including the arm that maps `Err("bridge already initialized")` to `Ok(())`.
+- Keep the surrounding `.map_err(...)` and `let _ =` handling at every site unchanged.
+- `init_transport(mode="inprocess")` keeps its Python signature. `src/py/vertebra/_vertebra.pyi` does not change.
 
 ## Test Matrix
 
 | Case | Target | Assertion |
 | --- | --- | --- |
-| Workspace HTTP crate tests | `vertebra-http` | All unit and integration tests compile and pass against 1-arg `BatchBridge::init`. |
-| PyO3 transport crate tests | `vertebra-py` | `init_transport` initializes `BatchBridge` with zero slab preallocation and passes all `vertebra-py` tests. |
-| Server throughput benchmark compile | `server_throughput` | `cargo check --benches -p vertebra-http` succeeds with zero warnings. |
+| HTTP crate tests | `vertebra-http` unit and `tests/it` | All tests compile and pass against the one-argument initializer. |
+| PyO3 transport tests | `vertebra-py` | `init_transport` initializes the bridge, and a second call still returns `Ok(())`. |
+| Benchmark compile | `server_throughput` | `cargo check --benches` succeeds with zero warnings. |
+| Call-site sweep | `rg -n "BatchBridge::init\(" src/rs` | Every match passes exactly one argument. |
 
 ## Verification
 
 ```bash
+cargo fmt --manifest-path src/rs/Cargo.toml --all -- --check
 cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http -p vertebra-py --features tls,http3,compression,gcp --locked -q
-cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http -p vertebra-py --all-targets --features tls,http3,compression,gcp -- -D warnings
+cargo check --manifest-path src/rs/Cargo.toml -p vertebra-http --benches --features tls,http3,compression --locked
+cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http -p vertebra-py --all-targets --features tls,http3,compression,gcp --locked -- -D warnings
 ```
 
 ## Acceptance Criteria
 
-- [ ] Every `BatchBridge::init` call site in `src/rs/` passes only `max_workers`.
-- [ ] Zero unused capacity variables remain in `vertebra-py/src/transport.rs`.
+- [ ] Every `BatchBridge::init` call in `src/rs/` passes only the worker count.
+- [ ] `rg -n "DEFAULT_INPROCESS_" src/rs` prints nothing.
 - [ ] `vertebra-http` and `vertebra-py` tests, benches, and Clippy pass with zero warnings.

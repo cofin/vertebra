@@ -2,8 +2,8 @@
 type: Task
 id: "ch07:t01"
 chapter_id: ch07-frontend-hmr-and-ts-sdk
-title: "Unify Rust hmr.rs typed signal events, periodic keepalive pings, and /__vertebra/hmr-boot.js"
-description: "Extend vertebra-http/src/hmr.rs to parse JSON signal payloads into typed HmrEvent broadcasts, send periodic JSON keepalive ping frames on WebSocket connections, and serve CSP-safe external /__vertebra/hmr-boot.js."
+title: "Parse typed HMR signal payloads in Rust hmr.rs and broadcast structured HmrEvent frames"
+description: "Parse the JSON body of POST /__vertebra/hmr/signal into a typed HmrEvent (full-reload, css-update, update, types-update), broadcast that event to every /__vertebra/hmr WebSocket client, and reject malformed payloads with 400."
 worksheet_format: full
 status: stable
 state: pending
@@ -11,19 +11,21 @@ priority: high
 verification_strategy: regression_tdd
 depends_on: []
 read_set:
-  - "src/rs/vertebra-http/src/hmr.rs:1-155"
-  - "src/rs/vertebra-http/src/hmr.rs:156-335"
-  - "src/rs/vertebra-http/src/hmr.rs:336-449"
+  - "src/rs/vertebra-http/src/hmr.rs:1-151"
+  - "src/rs/vertebra-http/src/hmr.rs:183-255"
+  - "src/rs/vertebra-http/src/hmr.rs:308-332"
+  - "src/rs/vertebra-http/src/hmr.rs:334-449"
   - "src/rs/vertebra-http/tests/it/hmr.rs:1-138"
-  - "src/ts/vertebra-client/src/hmr/index.ts:12-30"
-  - "src/ts/vertebra-client/src/hmr/index.ts:166-225"
+  - "src/ts/vertebra-client/src/hmr/index.ts::ServerMessage"
+  - "src/ts/vertebra-client/src/hmr/index.ts::HotReloadClient"
+  - "src/py/vertebra/build/spa.py:36-49"
 files:
   - src/rs/vertebra-http/src/hmr.rs
 tests:
   - src/rs/vertebra-http/tests/it/hmr.rs
-estimated_loc: 195
-plan_revision: 3
-plan_commit: ac9f8e6
+estimated_loc: 290
+plan_revision: 4
+plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -34,7 +36,10 @@ sources:
     title: "Rust ingress HMR WebSocket and signal handler"
   - id: ts-hmr
     resource: "repo:src/ts/vertebra-client/src/hmr/index.ts::HotReloadClient"
-    title: "Browser HMR WebSocket client message and ping timeout contract"
+    title: "Browser HMR WebSocket client message contract"
+  - id: spa-hmr
+    resource: "repo:src/py/vertebra/build/spa.py::export_static_spa"
+    title: "Static SPA dev export and its full-reload-only HMR client"
 tags:
   - rust
   - hmr
@@ -42,112 +47,160 @@ tags:
   - http-ingress
 ---
 
-# Task ch07:t01 — Unify Rust hmr.rs typed signal events, periodic keepalive pings, and /__vertebra/hmr-boot.js
+# Task ch07:t01 — Parse typed HMR signal payloads in Rust hmr.rs and broadcast structured HmrEvent frames
 
 ## Objective & Scope Boundary
 
-Fix the Rust ingress HMR control plane in `src/rs/vertebra-http/src/hmr.rs`[^http-hmr] so it serves as the single dev HMR endpoint for browser clients (`HotReloadClient`[^ts-hmr] and static SPA dev clients):
+`handle_hmr_signal` in `src/rs/vertebra-http/src/hmr.rs`[^http-hmr] reads the request body only to enforce the 64 KiB limit and then calls `HmrState::signal()`, which broadcasts a bare `u64` generation. Every WebSocket client therefore receives a `types-update` frame regardless of what the watcher posted. `HotReloadClient`[^ts-hmr] reloads only on `full-reload` and hot-swaps only on `css-update`, and the static SPA dev client reloads only when `type === "full-reload"`[^spa-hmr], so neither reacts to a rebuild.
 
-1. Parse optional JSON bodies sent to `POST /__vertebra/hmr/signal` and broadcast structured `HmrEvent` payloads preserving event kind (`full-reload`, `css-update`, `update`, `types-update`), `path`, `reason`, `version`, and `updates`.
-2. Send periodic JSON text keepalive frames (`{"type":"ping","timestamp":<unix_ms>}`) on active `/__vertebra/hmr` WebSocket connections every 20 seconds by default (configurable for tests) so `HotReloadClient`'s 45-second `PING_TIMEOUT_MS` timer never drops idle dev sockets.
-3. Serve `GET|HEAD /__vertebra/hmr-boot.js` directly from `hmr.rs` with CSP-safe external module source importing `initHotReload` from `/__vertebra/client/hmr/index.js` and invoking `initHotReload()` (`Cache-Control: no-store`, exact `Content-Length`, empty body on `HEAD`, `405` with `Allow: GET, HEAD` on other methods).
+This task makes the signal endpoint carry the event the watcher sends:
 
-Do not modify `src/rs/vertebra-http/src/response.rs` because `hmr::is_hmr_path` already routes every matching path in `dev_mode` into `hmr::handle`.
+1. Parse the optional JSON body of `POST /__vertebra/hmr/signal` into an event kind (`full-reload`, `css-update`, `update`, `types-update`) plus `path`, `reason`, `version`, and `updates`.
+2. Broadcast a structured `HmrEvent` over `broadcast::Sender<HmrEvent>` and serialize it per connection.
+3. Return `400 Bad Request` for malformed JSON or an unknown event type without advancing `generation`.
+
+Out of scope: keepalive pings (`ch07:t18`) and the `/__vertebra/hmr-boot.js` endpoint (`ch07:t19`). `src/rs/vertebra-http/src/response.rs` stays untouched; `handle_with_peer_inner` already routes every `hmr::is_hmr_path` request into `hmr::handle` when `state.config.dev_mode` is set.
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-http/src/hmr.rs:1-155` — constants, `HmrEventKind`, `HmrEvent`, `HmrState`, `handle`, and `is_hmr_path`.
-- `src/rs/vertebra-http/src/hmr.rs:156-335` — `handle_hmr_get`, `handle_hmr_signal`, `run_websocket`, and HTTP response builders.
-- `src/rs/vertebra-http/src/hmr.rs:336-449` — existing unit tests.
-- `src/rs/vertebra-http/tests/it/hmr.rs:1-138` — existing HTTP and WebSocket integration tests.
-- `src/ts/vertebra-client/src/hmr/index.ts:12-30` and `src/ts/vertebra-client/src/hmr/index.ts:166-225` — expected JSON frame schema and `PING_TIMEOUT_MS = 45_000` behavior.
+- `src/rs/vertebra-http/src/hmr.rs:1-151` — imports, path constants, `MAX_HMR_SIGNAL_BODY_BYTES`, `HmrEventKind`, `HmrEvent`, `HmrState`, `handle`, `handles_path`, and `is_hmr_path`.
+- `src/rs/vertebra-http/src/hmr.rs:183-255` — `handle_hmr_signal` and `run_websocket`.
+- `src/rs/vertebra-http/src/hmr.rs:308-332` — `websocket_payload`, `method_not_allowed`, `bad_request`, and `not_found`.
+- `src/rs/vertebra-http/src/hmr.rs:334-449` — the in-file `tests` module and its `read_body` helper.
+- `src/rs/vertebra-http/tests/it/hmr.rs:1-138` — `http_client`, `spawn_hmr_server`, and the four existing integration tests.
+- `src/ts/vertebra-client/src/hmr/index.ts::ServerMessage` and `::HotReloadClient` — the frame fields `onMessage` reads: `type`, `event`, `updates[].path`, `updates[].timestamp`, `path`, `reason`, `version`, and `generation`.
+- `src/py/vertebra/build/spa.py:36-49` — `_HMR_CLIENT`, which reloads only on `type === "full-reload"`.
 
 ## Symbol & Signature Contracts
 
-Update `src/rs/vertebra-http/src/hmr.rs`:
+All edits are in `src/rs/vertebra-http/src/hmr.rs`.
 
-1. **Constants**:
-   - Keep `pub const HMR_PATH: &str = "/__vertebra/hmr";`, `pub const HMR_SIGNAL_PATH: &str = "/__vertebra/hmr/signal";`, and `pub const HMR_EVENT_NAME: &str = "vertebra:types-changed";`.
-   - Add `pub const HMR_BOOT_PATH: &str = "/__vertebra/hmr-boot.js";`.
-   - Add `pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);`.
-   - Add `const HMR_BOOT_SCRIPT: &[u8] = b"import { initHotReload } from \"/__vertebra/client/hmr/index.js\";\ninitHotReload();\n";`.
-   - Update `handles_path(path: &str) -> bool` to match `HMR_PATH | HMR_SIGNAL_PATH | HMR_BOOT_PATH`.
-   - Update `handle(req, state)` to route `(&Method::GET, HMR_BOOT_PATH) => boot_script_response(false)`, `(&Method::HEAD, HMR_BOOT_PATH) => boot_script_response(true)`, and `(_, HMR_BOOT_PATH) => method_not_allowed("GET, HEAD")`.
-2. **`HmrEventKind` and `HmrEvent`**:
-   - Add `Update` (`as_str() => "update"`, `as_event_str() => "update"`) to `HmrEventKind` (do not add an unused `Ping` variant).
-   - Extend `HmrEvent`:
+1. **Imports**: add `use serde::Deserialize;`. `serde` (with `derive`) and `serde_json` are already dependencies of `vertebra-http`.
+
+2. **`HmrEventKind`**: add the variant `Update` after `TypesUpdate`. `as_str()` returns `"update"` for it; `as_event_str()` needs no new arm because the fallback arm already returns `as_str()`.
+
+3. **`HmrEvent`**:
+   ```rust
+   #[derive(Debug, Clone, PartialEq, Eq)]
+   pub struct HmrEvent {
+       pub kind: HmrEventKind,
+       pub path: String,
+       pub generation: u64,
+       pub reason: Option<String>,
+       pub version: Option<String>,
+       pub updates: Vec<String>,
+   }
+   ```
+   - `HmrEvent::new(kind: HmrEventKind, path: impl Into<String>, generation: u64) -> Self` keeps its signature and sets `reason: None`, `version: None`, `updates: Vec::new()`.
+   - Add `pub fn with_reason(mut self, reason: impl Into<String>) -> Self`, `pub fn with_version(mut self, version: impl Into<String>) -> Self`, and `pub fn with_updates(mut self, updates: Vec<String>) -> Self`.
+   - `pub fn serialize(&self) -> String` builds the frame with `serde_json::json!` and returns `.to_string()`. Keys and values:
+     - `"type"`: `self.kind.as_str()`
+     - `"event"`: `self.kind.as_event_str()`
+     - `"path"`: `self.path`
+     - `"reason"`: `self.reason.as_deref().unwrap_or(&self.path)`
+     - `"version"`: `self.version.clone().unwrap_or_else(|| self.generation.to_string())`
+     - `"generation"`: `self.generation`
+     - `"updates"`: one `{"path": p, "timestamp": self.generation}` object per entry of `self.updates`, or the single object `{"path": self.path, "timestamp": self.generation}` when `self.updates` is empty
+     - `"timestamp"`: `self.generation`
+
+4. **`HmrState`**:
+   - Change the field to `tx: broadcast::Sender<HmrEvent>` and create the channel with `broadcast::channel(64)`.
+   - `fn subscribe(&self) -> broadcast::Receiver<HmrEvent>`.
+   - Add:
      ```rust
-     #[derive(Debug, Clone, PartialEq, Eq)]
-     pub struct HmrEvent {
-         pub kind: HmrEventKind,
-         pub path: String,
-         pub generation: u64,
-         pub reason: Option<String>,
-         pub version: Option<String>,
-         pub updates: Vec<String>,
-     }
+     pub fn signal_event(
+         &self,
+         kind: HmrEventKind,
+         path: impl Into<String>,
+         reason: Option<String>,
+         version: Option<String>,
+         updates: Vec<String>,
+     ) -> HmrEvent
      ```
-   - Keep `HmrEvent::new(kind: HmrEventKind, path: impl Into<String>, generation: u64) -> Self` initializing `reason: None`, `version: None`, `updates: Vec::new()`.
-   - Add builder methods `with_reason(mut self, reason: impl Into<String>) -> Self`, `with_version(mut self, version: impl Into<String>) -> Self`, and `with_updates(mut self, updates: Vec<String>) -> Self`.
-   - In `HmrEvent::serialize(&self) -> String`:
-     - Build valid JSON using `serde_json::json!` (or `serde_json::to_string`) so all string fields escape safely, emitting:
-       - `"type"`: `self.kind.as_str()`
-       - `"event"`: `self.kind.as_event_str()`
-       - `"path"`: `&self.path`
-       - `"reason"`: `self.reason.as_deref().unwrap_or(&self.path)`
-       - `"version"`: `self.version.as_deref().map(str::to_owned).unwrap_or_else(|| self.generation.to_string())`
-       - `"generation"`: `self.generation`
-       - `"updates"`: if `self.updates.is_empty()` then `[{"path": self.path, "timestamp": self.generation}]` else one `{"path": p, "timestamp": self.generation}` object per entry in `self.updates`
-       - `"timestamp"`: `self.generation`
-3. **`HmrState`**:
-   - Store `tx: broadcast::Sender<HmrEvent>` (capacity `64`) and `keepalive_interval: Duration`.
-   - `Default::default()` sets `keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL`.
-   - Add `pub fn with_keepalive_interval(keepalive_interval: Duration) -> Self` (clamping `Duration::ZERO` to `Duration::from_millis(1)`) and `pub fn keepalive_interval(&self) -> Duration`.
-   - Keep `pub fn signal(&self) -> u64` calling `self.signal_event(HmrEventKind::TypesUpdate, HMR_PATH, None, None, Vec::new()).generation`.
-   - Add `pub fn signal_event(&self, kind: HmrEventKind, path: impl Into<String>, reason: Option<String>, version: Option<String>, updates: Vec<String>) -> HmrEvent` which increments `generation` via `fetch_add(1, Ordering::Relaxed) + 1`, constructs the `HmrEvent`, broadcasts it on `self.tx`, and returns it.
-4. **Signal payload parser (`parse_signal_payload`)**:
-   - Deserialize optional JSON `HmrSignalPayload { #[serde(rename = "type")] kind: Option<String>, event: Option<String>, path: Option<String>, reason: Option<String>, version: Option<String>, updates: Option<Vec<String>> }`.
-   - Empty or whitespace-only bytes -> `(HmrEventKind::TypesUpdate, HMR_PATH.to_owned(), None, None, Vec::new())`.
-   - Invalid UTF-8 or malformed JSON -> `Err("invalid signal payload")`.
-   - Kind resolution from `kind.as_deref().or(event.as_deref())`:
-     - `Some("full-reload")` -> `HmrEventKind::FullReload`
-     - `Some("css-update")` -> `HmrEventKind::CssUpdate`
-     - `Some("update")` -> `HmrEventKind::Update`
-     - `Some("types-update" | "vertebra:types-changed")` -> `HmrEventKind::TypesUpdate`
-     - `None` -> if `updates` non-empty then `Update`, else if `reason` or `path` non-empty then `FullReload`, else `TypesUpdate`
-     - `Some(_)` -> `Err("unsupported hmr event type")`
-   - Path defaults to `payload.path.or_else(|| payload.updates.as_ref().and_then(|u| u.first().cloned())).or_else(|| payload.reason.clone()).unwrap_or_else(|| HMR_PATH.to_owned())`.
-5. **WebSocket keepalive loop (`run_websocket`)**:
-   - Add private helpers `fn unix_timestamp_ms() -> u64` (`SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)`) and `fn ping_payload(timestamp_ms: u64) -> String` (`format!(r#"{{"type":"ping","timestamp":{timestamp_ms}}}"#)`).
-   - Use `let interval = hmr.keepalive_interval(); let mut keepalive = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval); keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);`.
-   - In `tokio::select!`:
-     - `recv = rx.recv()` -> `Ok(event)` sends `Message::Text(event.serialize().into())`; `Err(RecvError::Lagged(_))` sends `HmrEvent::new(HmrEventKind::FullReload, HMR_PATH, hmr.generation()).with_reason("hmr event stream lagged").serialize()`; `Err(RecvError::Closed)` breaks.
-     - `_ = keepalive.tick()` -> sends `Message::Text(ping_payload(unix_timestamp_ms()).into())`, breaking on send error.
-     - `incoming = stream.next()` -> keeps existing `Ping -> Pong`, `Close -> echo Close & break`, ignores `Text`/`Pong` (including client `{"type":"pong"}`), breaks on `Err`/`None`.
-6. **Boot script response (`boot_script_response`)**:
-   - Signature: `fn boot_script_response(head_only: bool) -> HyperResponse`.
-   - Returns `200 OK` with `Content-Type: application/javascript; charset=utf-8`, `Cache-Control: no-store`, explicit `Content-Length` equal to `HMR_BOOT_SCRIPT.len()`, and body `Bytes::new()` when `head_only` is `true` else `Bytes::from_static(HMR_BOOT_SCRIPT)`.
+     It computes `generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1`, builds the `HmrEvent`, sends a clone on `self.tx` ignoring the send error, and returns the event.
+   - `pub fn signal(&self) -> u64` keeps its signature and returns `self.signal_event(HmrEventKind::TypesUpdate, HMR_PATH, None, None, Vec::new()).generation`.
+
+5. **Signal payload parsing** (private items placed above `handle_hmr_signal`):
+   ```rust
+   #[derive(Debug, Default, Deserialize)]
+   struct HmrSignalPayload {
+       #[serde(rename = "type")]
+       kind: Option<String>,
+       event: Option<String>,
+       path: Option<String>,
+       reason: Option<String>,
+       version: Option<String>,
+       updates: Option<Vec<String>>,
+   }
+
+   #[derive(Debug, PartialEq, Eq)]
+   struct HmrSignal {
+       kind: HmrEventKind,
+       path: String,
+       reason: Option<String>,
+       version: Option<String>,
+       updates: Vec<String>,
+   }
+
+   fn parse_signal_payload(body: &[u8]) -> Result<HmrSignal, &'static str>
+   ```
+   - A body that is empty or ASCII whitespace only returns `HmrSignal { kind: TypesUpdate, path: HMR_PATH.to_owned(), reason: None, version: None, updates: Vec::new() }`.
+   - `serde_json::from_slice::<HmrSignalPayload>(body)` failing (invalid UTF-8, malformed JSON, a non-object value, or a field of the wrong type) returns `Err("invalid signal payload")`. Unknown keys are ignored.
+   - Empty strings in `path`, `reason`, and `version` are treated as absent (`filter(|s| !s.is_empty())`). `updates` defaults to an empty vector.
+   - Kind resolution reads `payload.kind.as_deref().or(payload.event.as_deref())`:
+     - `Some("full-reload")` → `FullReload`
+     - `Some("css-update")` → `CssUpdate`
+     - `Some("update")` → `Update`
+     - `Some("types-update" | "vertebra:types-changed")` → `TypesUpdate`
+     - `Some(_)` → `Err("unsupported hmr event type")`
+     - `None` → `Update` when `updates` is non-empty, else `FullReload` when `reason` or `path` is present, else `TypesUpdate`
+   - `path` resolves to the payload `path`, else the first `updates` entry, else the payload `reason`, else `HMR_PATH`.
+
+6. **`handle_hmr_signal`**: keep the `Limited::new(body, MAX_HMR_SIGNAL_BODY_BYTES).collect().await` call and both error branches, and bind the success value with `.to_bytes()`. Call `parse_signal_payload(&bytes)`; on `Err(message)` log `warn!(reason = message, "rejected hmr signal payload")` and return `bad_request(message)`. On success call `state.hmr.signal_event(signal.kind, signal.path, signal.reason, signal.version, signal.updates)`, log `debug!(generation = event.generation, kind = event.kind.as_str(), "hmr signal emitted")`, and return `signal_no_content()`.
+
+7. **`run_websocket`**: in the `rx.recv()` arm, `Ok(event)` sends `Message::Text(event.serialize().into())`. `Err(RecvError::Lagged(_))` sends `HmrEvent::new(HmrEventKind::FullReload, HMR_PATH, hmr.generation()).with_reason("hmr event stream lagged").serialize()`. `Err(RecvError::Closed)` still breaks. The `stream.next()` arm is unchanged.
+
+8. **Delete `websocket_payload`**: `run_websocket` is its only caller.
 
 ## Edge Cases & Error Semantics
 
-- Empty `POST /__vertebra/hmr/signal` keeps emitting `event: "vertebra:types-changed"`, `type: "types-update"`, `generation: N`, preserving compatibility with existing `tests/it/hmr.rs`.
-- `POST /__vertebra/hmr/signal` with body exceeding `MAX_HMR_SIGNAL_BODY_BYTES` (64 KiB) still returns `413 Payload Too Large` without advancing `generation`.
-- Malformed JSON or unknown `type` on `POST /__vertebra/hmr/signal` returns `400 Bad Request` without advancing `generation` or broadcasting.
-- `GET|HEAD /__vertebra/hmr-boot.js` is only active when `state.config.dev_mode` is `true` (returns `404` outside dev mode through normal routing), and aligns identically with `DevMiddleware` (`Allow: GET, HEAD`, `Cache-Control: no-store`, exact `Content-Length` with empty body on `HEAD`).
-- `keepalive` uses `interval_at(now + interval, interval)` so connecting clients never receive a premature `ping` before immediate signal delivery.
+- An empty `POST /__vertebra/hmr/signal` still produces a frame with `"type":"types-update"`, `"event":"vertebra:types-changed"`, and the new `generation`, so the three existing integration tests pass unchanged.
+- A body over `MAX_HMR_SIGNAL_BODY_BYTES` still returns `413 Payload Too Large` and leaves `generation` unchanged.
+- Malformed JSON and unknown types return `400` with the parser message as the body, broadcast nothing, and leave `generation` unchanged.
+- `{"type":"css-update","path":"src/app.css"}` serializes with `"path":"src/app.css"`, which `HotReloadClient.hotSwapCss` matches against stylesheet `href` values.
+- `{"type":"update","updates":["src/a.css","src/b.ts"]}` serializes `updates` as two `{path, timestamp}` objects, the shape `HotReloadClient.onMessage` filters for.
+- `{"reason":"src/app.ts"}` with no `type` resolves to `FullReload` with `path` and `reason` both `"src/app.ts"`.
+- String fields pass through `serde_json`, so quotes and backslashes in paths are escaped in the frame.
+- A receiver that lags behind the 64-event channel gets one `full-reload` frame so the page reloads instead of missing events.
 
 ## Public-Seam Test Blueprint
 
-Add unit tests in `src/rs/vertebra-http/src/hmr.rs` and integration tests in `src/rs/vertebra-http/tests/it/hmr.rs`:
+Unit tests in the `tests` module of `src/rs/vertebra-http/src/hmr.rs`:
 
-1. `parse_signal_payload` unit tests covering empty body (`TypesUpdate`), `{"type":"full-reload","reason":"src/app.ts"}`, `{"type":"css-update","path":"/static/app.css"}`, `{"type":"update","updates":["/a.css","/b.ts"]}`, `{"reason":"legacy"}` -> `FullReload`, malformed JSON -> `Err`, and unknown type -> `Err`.
-2. `boot_script_response` unit test verifying `head_only=false` returns status `200`, `Content-Type: application/javascript; charset=utf-8`, `Cache-Control: no-store`, exact `Content-Length`, and exact `initHotReload()` import from `/__vertebra/client/hmr/index.js`, while `head_only=true` returns status `200`, matching `Content-Length`, `Cache-Control: no-store`, and an empty body.
-3. Integration tests in `tests/it/hmr.rs`:
-   - `GET /__vertebra/hmr-boot.js` returns `200` with JS MIME and `Cache-Control: no-store` in dev mode, `HEAD /__vertebra/hmr-boot.js` returns `200` with empty body and matching `Content-Length`, `POST` returns `405` (`Allow: GET, HEAD`), and `GET` returns `404` outside dev mode.
-   - `POST /__vertebra/hmr/signal` with `{"type":"full-reload","reason":"src/app.ts"}` delivers `{"type":"full-reload","event":"full-reload","reason":"src/app.ts",...}` to connected WebSocket clients.
-   - `POST /__vertebra/hmr/signal` with `{"type":"css-update","path":"/app.css"}` delivers `{"type":"css-update","path":"/app.css",...}`.
-   - `POST /__vertebra/hmr/signal` with invalid JSON returns `400` and does not advance `generation`.
-   - Keepalive ping integration test (using a helper spawning `ServerState` or `run_websocket` with `HmrState::with_keepalive_interval(Duration::from_millis(50))`) verifying a connected idle WebSocket client receives `{"type":"ping","timestamp":...}` within 500 ms and remains connected after sending `{"type":"pong"}`.
+1. `parse_signal_payload_resolves_kind_path_and_fields` — a table of `(body, expected HmrSignal)` rows asserted with `assert_eq!`:
+   - `b""` and `b"  \n"` → `TypesUpdate`, path `HMR_PATH`
+   - `{"type":"full-reload","reason":"src/app.ts"}` → `FullReload`, path `src/app.ts`, reason `Some("src/app.ts")`
+   - `{"type":"css-update","path":"src/app.css"}` → `CssUpdate`, path `src/app.css`
+   - `{"type":"update","updates":["src/a.css","src/b.ts"]}` → `Update`, path `src/a.css`, two updates
+   - `{"type":"types-update","version":"abc123"}` → `TypesUpdate`, version `Some("abc123")`
+   - `{"event":"vertebra:types-changed"}` → `TypesUpdate`
+   - `{"reason":"legacy"}` → `FullReload`
+   - `{"updates":["src/a.ts"]}` → `Update`
+   - `{"type":"full-reload","reason":""}` → `FullReload`, reason `None`, path `HMR_PATH`
+2. `parse_signal_payload_rejects_malformed_and_unknown` — `b"{not json"`, `b"[1,2]"`, `b"\xff"`, and `{"updates":"src/a.ts"}` return `Err("invalid signal payload")`; `{"type":"explode"}` returns `Err("unsupported hmr event type")`.
+3. `hmr_event_serialize_emits_client_frame_fields` — parse the output of `serialize()` with `serde_json::from_str::<serde_json::Value>` and assert:
+   - `HmrEvent::new(HmrEventKind::CssUpdate, "src/a\"b.css", 7)` yields `type == "css-update"`, `event == "css-update"`, `path == "src/a\"b.css"`, `reason == "src/a\"b.css"`, `version == "7"`, `generation == 7`, `timestamp == 7`, and `updates == [{"path":"src/a\"b.css","timestamp":7}]`.
+   - `.with_reason("r").with_version("v9").with_updates(vec!["x.css".into(), "y.ts".into()])` yields `reason == "r"`, `version == "v9"`, and two `updates` objects.
+   - `HmrEvent::new(HmrEventKind::TypesUpdate, HMR_PATH, 1)` yields `event == "vertebra:types-changed"`.
+
+Integration tests in `src/rs/vertebra-http/tests/it/hmr.rs`, each using `spawn_hmr_server(true)`, a WebSocket from `connect_async`, and `http_client()`:
+
+4. `test_hmr_signal_full_reload_payload_reaches_websocket` — post `{"type":"full-reload","reason":"src/app.ts"}` with `content-type: application/json`; expect `204`; the next WebSocket frame has `type == "full-reload"`, `event == "full-reload"`, `reason == "src/app.ts"`, and `generation == 1`.
+5. `test_hmr_signal_css_update_payload_reaches_websocket` — post `{"type":"css-update","path":"src/app.css"}`; the frame has `type == "css-update"` and `path == "src/app.css"`.
+6. `test_hmr_signal_update_payload_lists_changed_paths` — post `{"type":"update","updates":["src/a.css","src/b.ts"]}`; the frame has `type == "update"` and `updates[0].path == "src/a.css"`, `updates[1].path == "src/b.ts"`.
+7. `test_hmr_signal_rejects_malformed_and_unknown_payloads` — post `{not json` and then `{"type":"explode"}`; both return `400`; a following `GET /__vertebra/hmr` reports `generation == 0`.
+
+Each WebSocket read uses `timeout(Duration::from_secs(2), websocket.next())` as the existing `test_hmr_websocket_receives_signal_events` does.
 
 ## Verification
 
@@ -159,11 +212,14 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http hmr -q
 
 ## Acceptance Criteria
 
-- `POST /__vertebra/hmr/signal` parses JSON event payloads (`full-reload`, `css-update`, `update`, `types-update`) and rejects malformed JSON or unknown types with `400` without bumping `generation`.
-- Idle `/__vertebra/hmr` WebSocket connections receive periodic JSON `{"type":"ping","timestamp":...}` keepalive frames at `HmrState::keepalive_interval()` (default 20 s).
-- `GET|HEAD /__vertebra/hmr-boot.js` serves the CSP-safe external module invoking `initHotReload()` from `/__vertebra/client/hmr/index.js` (`Cache-Control: no-store`, exact `Content-Length`, empty body on `HEAD`, `Allow: GET, HEAD` on `405`) when `dev_mode` is enabled.
-- `cargo fmt --check`, `cargo clippy -p vertebra-http --all-targets -- -D warnings`, and `cargo test -p vertebra-http hmr` pass with zero warnings.
+- `POST /__vertebra/hmr/signal` broadcasts the posted event kind, path, reason, version, and updates to every connected `/__vertebra/hmr` client.
+- An empty signal body still emits `types-update` with `event: "vertebra:types-changed"`.
+- Malformed JSON and unknown event types return `400` and leave `generation` unchanged.
+- `websocket_payload` is deleted and `HmrState` broadcasts `HmrEvent` values.
+- `cargo fmt --check`, `cargo clippy -p vertebra-http --all-targets -- -D warnings`, and `cargo test -p vertebra-http hmr` pass.
 
 ## Notes & Discoveries
 
-- Browser `WebSocket.onmessage` never fires for RFC 6455 protocol Ping frames; `HotReloadClient` resets `PING_TIMEOUT_MS = 45_000` only on JSON `Message::Text` frames and answers `{"type":"ping"}` with `{"type":"pong"}`. Sending JSON text pings from `run_websocket` directly satisfies the browser liveness contract.
+- The workspace `serde_json` dependency enables only `raw_value`, so `json!` objects serialize with keys in sorted order. No test or client depends on key order; every assertion parses the frame first.
+- `ServerState::new` builds `hmr` with `HmrState::default()`, so no caller outside `hmr.rs` constructs the broadcast channel.
+- `HmrEventKind::Connected` has no sender in `hmr.rs`; it stays because the enum is public.

@@ -3,7 +3,7 @@ type: Task
 id: "ch03:t01"
 chapter_id: ch03-sqlspec-data-plane
 title: "Add DIContext attachments, response_status, callback teardown, and provider DIContext injection"
-description: "Extend DIContext with lazily initialized per-request attachments, response_status tracking, and callable LIFO teardown hooks in _close_sync and _close_async; extend DIRegistry ProviderPlan with context_param and transitive is_subgraph_context_aware; and guard sync-fast compilation in server/_args.py."
+description: "Extend DIContext with lazily allocated attachments, a response_status slot, and LIFO teardown callbacks unwound in _close_sync and _close_async; record ProviderPlan.context_param and transitive is_subgraph_context_aware in DIRegistry; and keep DIContext-aware sync subgraphs off solve_sync_fast in server/_args.py."
 worksheet_format: full
 status: stable
 state: pending
@@ -11,15 +11,22 @@ priority: P0
 verification_strategy: behavior_tdd
 depends_on: []
 read_set:
-  - "src/py/vertebra/framework/di/_context.py:106-195"
-  - "src/py/vertebra/framework/di/_context.py:299-380"
-  - "src/py/vertebra/framework/di/_context.py:645-660"
-  - "src/py/vertebra/framework/di/_context.py:720-1009"
-  - "src/py/vertebra/framework/di/_registry.py:64-125"
-  - "src/py/vertebra/framework/di/_registry.py:273-360"
-  - "src/py/vertebra/framework/di/_registry.py:458-665"
-  - "src/py/vertebra/server/_args.py:257-295"
-  - "src/py/vertebra/server/_args.py:565-715"
+  - "src/py/vertebra/framework/di/_context.py:106-192"
+  - "src/py/vertebra/framework/di/_context.py:299-345"
+  - "src/py/vertebra/framework/di/_context.py:639-671"
+  - "src/py/vertebra/framework/di/_context.py:720-730"
+  - "src/py/vertebra/framework/di/_context.py:778-840"
+  - "src/py/vertebra/framework/di/_context.py:913-1016"
+  - "src/py/vertebra/framework/di/_context.py:1166-1190"
+  - "src/py/vertebra/framework/di/_registry.py:64-101"
+  - "src/py/vertebra/framework/di/_registry.py:273-358"
+  - "src/py/vertebra/framework/di/_registry.py:458-465"
+  - "src/py/vertebra/framework/di/_registry.py:535-664"
+  - "src/py/vertebra/server/_args.py:257-294"
+  - "src/py/vertebra/server/_args.py:510-550"
+  - "src/py/vertebra/server/_args.py:571-590"
+  - "src/py/vertebra/server/_args.py:632-650"
+  - "src/py/vertebra/server/_args.py:703-717"
   - "src/py/tests/unit/framework/test_di_context.py:1-140"
   - "src/py/tests/unit/framework/test_di_registry.py:1-120"
 files:
@@ -29,9 +36,9 @@ files:
 tests:
   - src/py/tests/unit/framework/test_di_context.py
   - src/py/tests/unit/framework/test_di_registry.py
-estimated_loc: 165
-plan_revision: 3
-plan_commit: ac9f8e6
+estimated_loc: 230
+plan_revision: 4
+plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -57,58 +64,65 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add request-scoped storage and teardown callbacks directly on `DIContext`, allow DI providers to request the active `DIContext` by type annotation, and keep `DIContext`-aware sync dependency subgraphs off the context-free `solve_sync_fast` path[^di-context][^di-registry][^server-args]. This removes the need for plugins such as `SQLSpecPlugin` to maintain process-global locked dictionaries or app-global response hooks.
+A provider can ask for the active `DIContext` by annotation, store per-scope state on it, and register a callback that runs when the scope closes[^di-context][^di-registry]. Sync routes whose dependency graph contains such a provider run inside a scoped `DIContext` invoker instead of `DIContext.solve_sync_fast`[^server-args]. `SQLSpecPlugin` uses this in `ch03:t02` to drop its plugin-wide lock and app-global hooks.
 
 In scope:
-- Lazily allocated per-context attachment store, `response_status` attribute, and LIFO teardown callback list unwound in `DIContext._close_sync` and `DIContext._close_async` (covering both `close()`/`aclose()` and `__exit__`/`__aexit__`).
-- Compile-time detection of a `DIContext`-annotated parameter on `ProviderPlan.context_param` plus transitive `ProviderPlan.is_subgraph_context_aware` in `DIRegistry`, injecting `self` during provider resolution and excluding `DIContext`-aware plans from `DIRegistry.is_pure_sync_no_gen` and `DIContext.solve_sync_fast`.
-- Updating `server/_args.py` (`_can_solve_subgraph_sync_fast` and `_compile_handler_params` / `_build_sync_arg_resolver`) so sync routes depending on any `DIContext`-aware provider always execute inside a scoped `DIContext` invoker rather than `solve_sync_fast`.
-- Unit tests covering attachment CRUD, child-scope callback teardown via both `close()`/`aclose()` and context-manager exits, LIFO ordering before generator teardowns, `DIScopeError` on async callbacks in sync scopes, and `DIContext` provider injection.
+- Three lazily allocated slots on `DIContext` (`_attachments`, `_response_status`, `_teardown_callbacks`) with public accessors and `add_teardown`.
+- LIFO callback unwinding in `DIContext._close_sync` and `DIContext._close_async`, which `close()`, `aclose()`, `__exit__`, and `__aexit__` all call.
+- `ProviderPlan.context_param` and transitive `ProviderPlan.is_subgraph_context_aware`, computed in `DIRegistry.freeze()`.
+- Rejecting context-aware plans in `DIRegistry.is_pure_sync_no_gen`, `DIContext.solve_sync_fast`, `_can_solve_subgraph_sync_fast`, and the `has_gen_di` flag that `_build_sync_arg_resolver` reads.
 
 Out of scope:
-- Modifying `SQLSpecPlugin`, `compile_handler_spec`, or `server/_guards.py` (owned by `ch03:t02`).
-- Changing non-`DIContext` special parameter bindings (`Request`, `State`, `WebSocket`).
+- `SQLSpecPlugin` (`ch03:t02`) and status capture in `server/_handler_spec.py` and `server/_guards.py` (`ch03:t37`).
+- Handler-level `DIContext` parameters. `_compile_handler_param_plans` already plans them as `kind="di_context"` (`src/py/vertebra/server/_args.py:537-550`).
 
 ## Bounded Read Manifest
 
-- `src/py/vertebra/framework/di/_context.py:106-195`: `DIContext.__slots__`, `__init__` (`self._lock = None` on child scopes), and `_ensure_lock`.
-- `src/py/vertebra/framework/di/_context.py:299-380`: `DIContext.solve_sync_fast` guards and parameter resolution.
-- `src/py/vertebra/framework/di/_context.py:645-660`: `close()` and `aclose()` entry points delegating to `_close_sync` and `_close_async`.
-- `src/py/vertebra/framework/di/_context.py:720-1009`: `_append_teardown`, `_build_non_dep_kwargs`, `_instantiate_sync`, `_instantiate_async`, `_close_sync`, and `_close_async` LIFO teardown loops.
-- `src/py/vertebra/framework/di/_registry.py:64-125`: `ProviderPlan` fields (`dep_params`, `has_params`, `is_subgraph_async`, `is_subgraph_generator`, `requires_thread`).
-- `src/py/vertebra/framework/di/_registry.py:273-360`: `DIRegistry.freeze()` topological compilation and `ProviderPlan` construction.
-- `src/py/vertebra/framework/di/_registry.py:458-665`: `is_pure_sync_no_gen` and `_resolve_provider_dependencies`.
-- `src/py/vertebra/server/_args.py:257-295`: `_can_solve_subgraph_sync_fast`.
-- `src/py/vertebra/server/_args.py:565-715`: `has_gen_di` propagation in handler parameter compilation and `_build_sync_arg_resolver`.
-- `src/py/tests/unit/framework/test_di_context.py:1-140`: existing sync and async `DIContext` lifecycle tests.
-- `src/py/tests/unit/framework/test_di_registry.py:1-120`: existing `DIRegistry` compilation tests.
+- `src/py/vertebra/framework/di/_context.py:106-192`: `DIContext.__slots__`, `__init__` (child scopes start with `self._lock = None`), and `_ensure_lock`.
+- `src/py/vertebra/framework/di/_context.py:299-345`: `solve_sync_fast` and its `is_subgraph_async` and generator rejections at lines 334–339.
+- `src/py/vertebra/framework/di/_context.py:639-671`: `reopen`, `close`, `aclose`, `__exit__`, and `__aexit__`.
+- `src/py/vertebra/framework/di/_context.py:720-730`: `_append_teardown`, the locking pattern `add_teardown` copies.
+- `src/py/vertebra/framework/di/_context.py:778-840`: `_build_non_dep_kwargs` and the `plan.has_params` branch in `_instantiate_sync`.
+- `src/py/vertebra/framework/di/_context.py:913-1016`: `_close_sync` and `_close_async`.
+- `src/py/vertebra/framework/di/_context.py:1166-1190`: `_raise_teardown_errors` and `_await_shielded`.
+- `src/py/vertebra/framework/di/_registry.py:64-101`: `ProviderPlan` fields.
+- `src/py/vertebra/framework/di/_registry.py:273-358`: `DIRegistry.freeze()`.
+- `src/py/vertebra/framework/di/_registry.py:458-465`: `is_pure_sync_no_gen`.
+- `src/py/vertebra/framework/di/_registry.py:535-664`: `_resolve_provider_dependencies`, called only from `freeze()` at line 309.
+- `src/py/vertebra/server/_args.py:257-294`: `_can_solve_subgraph_sync_fast`.
+- `src/py/vertebra/server/_args.py:510-550`, `571-590`, `632-650`: `_compile_handler_param_plans` and its two `has_gen_di` assignments at lines 577 and 637.
+- `src/py/vertebra/server/_args.py:703-717`: `_build_sync_arg_resolver` returning `None` when `plan.has_gen_di` is set.
+- `src/py/tests/unit/framework/test_di_context.py:1-140` and `src/py/tests/unit/framework/test_di_registry.py:1-120`: imports and existing fixtures.
 
 ## Symbol & Signature Contracts
 
 ### `src/py/vertebra/framework/di/_context.py`
 
-1. Add three attributes to `DIContext.__slots__`:
-   - `"_attachments"` (`dict[Any, Any] | None`, initialized to `None`)
-   - `"_response_status"` (`int | None`, initialized to `None`)
-   - `"_teardown_callbacks"` (`list[tuple[Callable[[DIContext, BaseException | None], Any], bool]] | None`, initialized to `None`)
-2. Add methods and property on `DIContext`:
+1. Add `"_attachments"`, `"_response_status"`, and `"_teardown_callbacks"` to `DIContext.__slots__` in alphabetical position. Add the class attribute `__vertebra_di_context__: ClassVar[bool] = True` directly under the class docstring and import `ClassVar` from `typing`.
+2. In `__init__`, after `self._teardown` is set, assign:
+   ```python
+   self._attachments: dict[Any, Any] | None = None
+   self._response_status: int | None = None
+   self._teardown_callbacks: list[tuple[Callable[[DIContext, BaseException | None], Any], bool]] | None = None
+   ```
+3. Add these members after the `closed` property:
    ```python
    @property
    def response_status(self) -> int | None:
-       """Return the HTTP status recorded before request teardown, or None outside HTTP."""
+       """Return the HTTP status recorded for this scope, or None when none was recorded."""
 
    @response_status.setter
    def response_status(self, value: int | None) -> None:
-       """Record the HTTP response status for request-scoped teardown callbacks."""
+       """Record the HTTP status that teardown callbacks read."""
 
    def get_attachment(self, key: Any, default: Any = None) -> Any:
-       """Return an attachment stored on this scope without allocating a dict on miss."""
+       """Return the value stored under key on this scope, or default."""
 
    def set_attachment(self, key: Any, value: Any) -> None:
-       """Store a per-scope attachment, lazily allocating the backing dict."""
+       """Store value under key on this scope."""
 
    def pop_attachment(self, key: Any, default: Any = None) -> Any:
-       """Remove and return a per-scope attachment if present."""
+       """Remove and return the value stored under key on this scope, or default."""
 
    def add_teardown(
        self,
@@ -116,84 +130,122 @@ Out of scope:
        *,
        is_async: bool = False,
    ) -> None:
-       """Register a callback invoked in LIFO order before provider teardowns on scope exit."""
+       """Register a callback that runs in LIFO order before generator teardowns when this scope closes."""
    ```
-   - `add_teardown` synchronizes through `with self._ensure_lock():` (mirroring `_append_teardown` at line 722), checks `if self._closed: raise DIContextClosedError(...)`, lazily initializes `self._teardown_callbacks = []`, and appends `(callback, is_async)`. Calling `_ensure_lock()` guarantees child `DIContext` scopes (which start with `self._lock = None`) never skip teardown callbacks in `_close_sync` or `_close_async`.
-3. In `DIContext._build_non_dep_kwargs(self, plan: ProviderPlan, registry: DIRegistry)`:
-   - When `plan.context_param is not None`, bind `kwargs[plan.context_param] = self`.
-4. In `DIContext.solve_sync_fast(...)` (line 334):
-   - Check `if plan.is_subgraph_context_aware:` (or `plan.context_param is not None`) and raise `DIScopeError(f"Cannot resolve DIContext-aware dependency {format_dependency_key(key)} via solve_sync_fast")`.
-5. Teardown execution order in `_close_sync(self, exc: BaseException | None)` and `_close_async(self, exc: BaseException | None)` (shared by `close()`/`aclose()` and `__exit__`/`__aexit__`):
-   - On the `lock is None` fast path (when neither cells nor teardowns nor callbacks were registered on a child scope): also clear `self._attachments = None` and `self._response_status = None` before returning.
-   - Under `with lock:`: snapshot and clear `self._teardown_callbacks` into `callbacks` alongside `self._teardown` (`entries`) and `self._cells`. Return early only when `not callbacks and not entries` (still clearing `self._attachments = None` and `self._response_status = None`).
-   - Run `callbacks` in LIFO order (`reversed(callbacks)`) **before** unwinding generator `_teardown` `entries`, so session commit/rollback callbacks execute while underlying pool or connection resources remain open.
-   - In `_close_sync`: for each `(cb, is_async)` in `reversed(callbacks)`:
-     - If `is_async` is `True`, append `DIScopeError("Cannot run async DIContext teardown callback synchronously; use aclose() or async with")` to `errors` and continue (matching line 942 for async generator providers).
-     - Otherwise call `res = cb(self, exc)` inside `try/except BaseException as step_err`; if `inspect.isawaitable(res)`, close any coroutine (`if inspect.iscoroutine(res): res.close()`) and append `DIScopeError("Cannot run async DIContext teardown callback synchronously; use aclose() or async with")` to `errors`; if `step_err is not exc`, append `step_err` to `errors`.
-   - In `_close_async`: for each `(cb, is_async)` in `reversed(callbacks)`:
-     - Invoke `res = cb(self, exc)`; if `is_async` or `inspect.isawaitable(res)`, await via `_await_shielded(res)` (tracking `deferred_cancel` identically to generator teardown at lines 982–1006). Collect any non-`exc` exception in `errors`.
-   - Clear `self._attachments = None` and `self._response_status = None` in `finally` after both callback and generator teardown loops complete, then call `_raise_teardown_errors(errors)`.
+   - `get_attachment` and `pop_attachment` return `default` without allocating when `self._attachments is None`. `set_attachment` allocates the dict on first use. None of the three take a lock or walk `self._parent`.
+   - `add_teardown` mirrors `_append_teardown`: inside `with self._ensure_lock():` raise `DIContextClosedError(f"Cannot register teardown on closed DIContext for scope {self._scope!r}")` when `self._closed`, allocate the list on first use, and append `(callback, is_async)`.
+4. In `_build_non_dep_kwargs`, after the `default_params` loop, add `if plan.context_param is not None: kwargs[plan.context_param] = self`.
+5. In `solve_sync_fast`, directly after the `plan.is_subgraph_async` check at line 334, add:
+   ```python
+   if plan.is_subgraph_context_aware:
+       msg = f"Cannot resolve DIContext-aware dependency {format_dependency_key(key)} via solve_sync_fast"
+       raise DIScopeError(msg)
+   ```
+6. Add two module-level helpers next to `_step_sync_teardown`:
+   ```python
+   def _step_sync_callback(
+       callback: Callable[[DIContext, BaseException | None], Any],
+       is_async: bool,
+       ctx: DIContext,
+       active_exc: BaseException | None,
+   ) -> BaseException | None:
+       """Run one sync teardown callback and return the error it raised, or None."""
+
+   async def _step_async_callback(
+       callback: Callable[[DIContext, BaseException | None], Any],
+       ctx: DIContext,
+       active_exc: BaseException | None,
+   ) -> BaseException | None:
+       """Run one teardown callback, await an awaitable result, and return the error it raised, or None."""
+   ```
+   - `_step_sync_callback` returns `DIScopeError("Cannot run async DIContext teardown callback synchronously; use aclose() or async with")` without calling `callback` when `is_async` is `True`. Otherwise it calls `callback(ctx, active_exc)` inside `try/except BaseException as err: return err`. When the result is awaitable it closes a coroutine result (`inspect.iscoroutine(result)` then `result.close()`) and returns the same `DIScopeError`.
+   - `_step_async_callback` calls `callback(ctx, active_exc)`, awaits the result when `inspect.isawaitable(result)`, and returns any `BaseException` it catches.
+7. In `_close_sync` and `_close_async`:
+   - On the `lock is None` path, set `self._attachments = None` and `self._response_status = None` before `return`.
+   - Under `with lock:`, snapshot `self._teardown_callbacks` into a local `callbacks` list and set the slot to `None`, alongside the existing `entries` snapshot.
+   - Replace `if not entries: return` with `if not entries and not callbacks:`, clearing both slots before that `return`.
+   - Run `for callback, is_async in reversed(callbacks)` before the `entries` loop. `_close_sync` calls `_step_sync_callback(callback, is_async, self, exc)`. `_close_async` calls `await _await_shielded(_step_async_callback(callback, self, exc))` and tracks `cancel_err` into `deferred_cancel` exactly as the `entry.is_async` branch at lines 983–985 does. Append each returned error that is not `None` and `is not exc` to `errors`.
+   - After the `entries` loop and before `_raise_teardown_errors(errors)`, set `self._attachments = None` and `self._response_status = None`.
 
 ### `src/py/vertebra/framework/di/_registry.py`
 
-1. Add two fields to `ProviderPlan`[^di-registry]:
+1. Add two defaulted fields at the end of `ProviderPlan`, each with a one-line attribute docstring:
    - `context_param: str | None = None`
    - `is_subgraph_context_aware: bool = False`
-2. In `_resolve_provider_dependencies`: recognize a parameter whose resolved type annotation is `DIContext` (direct class match, `Annotated[DIContext, ...]`, or optional union `DIContext | None` unwrapped via `unwrap_optional_type`):
-   - Record its parameter name as `context_param` (raise `DIRegistrationError` if a provider declares multiple `DIContext` parameters).
-   - Do not add it to `dep_params`, `seed_params`, or `graph_deps`.
-3. In `DIRegistry.freeze()` (lines 321–352):
-   - Compute `is_subgraph_context_aware = (context_param is not None) or any(child.is_subgraph_context_aware for child in child_plans)`.
-   - Set `has_params = bool(dep_entries or seed_entries or request_entries or default_entries or context_param is not None)` so `_instantiate_sync` and `_instantiate_async` always call `_build_non_dep_kwargs` when `context_param` is set.
-4. In `DIRegistry.is_pure_sync_no_gen` (line 458):
-   - Return `False` when `plan.is_subgraph_async or plan.is_subgraph_generator or plan.requires_thread or plan.is_subgraph_context_aware`.
+2. Add a module-level helper:
+   ```python
+   def _is_di_context_annotation(annotation: Any) -> bool:
+       """Return True when annotation, or the non-None member of an Optional, is the DIContext class."""
+       inner = unwrap_optional_type(annotation)
+       return isinstance(inner, type) and getattr(inner, "__vertebra_di_context__", False) is True
+   ```
+   `_registry.py` cannot import `DIContext` at module level because `_context.py` imports `_registry.py`; the class attribute is the marker.
+3. In `_resolve_provider_dependencies`:
+   - Append `str | None` as an eighth element of the return annotation. Return `(), (), (), (), (), (), [], None` when `provider.fn is None`, and append `context_param` to the final return tuple.
+   - Initialize `context_param: str | None = None`. In the binding loop, directly after the variadic check, add:
+     ```python
+     if binding.marker is None and _is_di_context_annotation(binding.annotation):
+         if context_param is not None:
+             msg = f"Provider {format_dependency_key(key)} declares more than one DIContext parameter"
+             raise DIRegistrationError(msg)
+         context_param = binding.name
+         continue
+     ```
+4. In `freeze()`:
+   - Add `context_param_by_key: dict[DependencyKey, str | None] = {}`, set it to `None` in the seed branch, and unpack the eighth tuple element into it.
+   - Inside the `topo_order` loop compute `context_param = context_param_by_key[key]` and `is_subgraph_context_aware = context_param is not None or any(child.is_subgraph_context_aware for child in child_plans)`.
+   - Pass `context_param=context_param` and `is_subgraph_context_aware=is_subgraph_context_aware` to `ProviderPlan(...)`, and change `has_params` to `bool(dep_entries or seed_entries or request_entries or default_entries or context_param is not None)`.
+5. In `is_pure_sync_no_gen`, add `or plan.is_subgraph_context_aware` to the rejection at line 463.
 
 ### `src/py/vertebra/server/_args.py`
 
-1. In `_can_solve_subgraph_sync_fast` (line 268)[^server-args]:
-   - Reject `root_plan.is_subgraph_context_aware` alongside `is_subgraph_async`, `is_subgraph_generator`, and `requires_thread` so sync routes with `DIContext`-aware providers stay on the scoped `DIContext` invoker path.
-2. In handler parameter compilation (lines 577 and 637):
-   - Propagate `has_gen_di = has_gen_di or plan.is_subgraph_generator or plan.is_subgraph_context_aware` so `_build_sync_arg_resolver` (line 705) also declines to resolve context-aware sync subgraphs outside a scoped invoker.
+1. In `_can_solve_subgraph_sync_fast`, add `or root_plan.is_subgraph_context_aware` to the rejection at line 268.
+2. In `_compile_handler_param_plans`, change both assignments at lines 577 and 637 to `has_gen_di = has_gen_di or plan.is_subgraph_generator or plan.is_subgraph_context_aware`. `_build_sync_arg_resolver` then returns `None` for these routes, and `_plan_handler_compilation` in `src/py/vertebra/server/_handler_spec.py` computes `can_use_sync_fast = False` from the same flag.
 
 ## Edge Cases & Error Semantics
 
-- **Zero overhead on untouched child contexts**: A `DIContext` that never calls `set_attachment` or `add_teardown` keeps `_lock is None`, `_attachments is None`, and `_teardown_callbacks is None`, incurring zero dict, list, or lock allocations per request.
-- **Child scope calling `add_teardown` then `close()` / `aclose()` / `with` / `async with`**: Because `add_teardown` initializes `self._lock` via `_ensure_lock()`, both explicit `close()`/`aclose()` and context-manager exits execute every callback in LIFO order.
-- **Multiple teardown callbacks with exceptions**: If callback N raises an exception, callbacks N-1 down to 0 and all generator teardowns still run; collected errors propagate through `_raise_teardown_errors(errors)`.
-- **Async callback registered in sync scope**: Fails loudly with `DIScopeError` and closes any returned coroutine object with zero `RuntimeWarning`.
-- **Nested child `DIContext` scopes**: Attachments and teardown callbacks belong strictly to the `DIContext` instance on which they are registered; `get_attachment` does not walk parent scopes.
-- **Forward-referenced `"DIContext"` annotation**: Stringified `"DIContext"` annotations resolved through `inspect_callable_bindings` match `DIContext` identically to live class annotations.
-- **Transitive `DIContext`-aware provider on sync route**: If `UserService` depends on `db_session` whose sync provider takes `di_context: DIContext`, `UserService`'s `ProviderPlan.is_subgraph_context_aware` is `True`, `is_pure_sync_no_gen([UserService])` is `False`, and `_can_solve_subgraph_sync_fast` returns `False`.
+- **Untouched child scope**: a scope that never calls `set_attachment` or `add_teardown` keeps `_lock`, `_attachments`, and `_teardown_callbacks` at `None` and allocates nothing extra.
+- **Child scope with a callback**: `add_teardown` creates the lock through `_ensure_lock()`, so `close()`, `aclose()`, `with`, and `async with` all reach the callback loop.
+- **Callback raising**: the remaining callbacks and every generator teardown still run. One error re-raises as itself and several re-raise through `_raise_teardown_errors`.
+- **Async callback in a sync close**: `DIScopeError` is collected, a coroutine result is closed, and no `RuntimeWarning` for an unawaited coroutine is emitted.
+- **Nested scopes**: attachments and callbacks belong to the scope they were registered on.
+- **`DIContext | None` and string annotations**: `inspect_callable_bindings` resolves string annotations before `_is_di_context_annotation` runs, and `unwrap_optional_type` handles the Optional form.
+- **`Annotated[DIContext, Dependency(...)]`**: `binding.marker` is set, so the parameter stays an ordinary dependency.
+- **Transitive graph**: when `UserService` depends on a provider that takes `di_context: DIContext`, the `UserService` plan has `is_subgraph_context_aware is True`.
+- **Root scope `reopen()`**: closing set `_teardown_callbacks` to `None`, so a reopened root starts with no callbacks.
 
 ## Public-Seam Test Blueprint
 
 - `src/py/tests/unit/framework/test_di_context.py`:
-  - `test_attachments_lazy_and_isolated`: verify `_attachments is None` before `set_attachment`, round-trip `get_attachment`/`pop_attachment`, and confirm child scopes do not inherit parent attachments.
-  - `test_response_status_property_and_cleanup`: set `ctx.response_status = 201` on a child scope, confirm teardown callback observes `201`, and verify reset to `None` after exit.
-  - `test_child_scope_teardown_callbacks_lifo_via_close_and_context_manager`: verify child scopes (`parent=app_ctx`, initially `_lock is None`) execute callbacks in `[cb2, cb1, provider_cleanup]` order across `with`, `async with`, `close()`, and `aclose()`.
-  - `test_teardown_callback_receives_body_exception_and_runs_remaining`: raise inside `with`/`async with`, verify callback receives the exception instance, and verify remaining callbacks still execute when one callback fails.
-  - `test_async_teardown_callback_in_sync_scope_raises_di_scope_error`: verify `DIScopeError` with zero unawaited-coroutine warnings for both `is_async=True` and a callback returning a coroutine.
-  - `test_solve_sync_fast_rejects_context_aware_provider`: verify `DIContext.solve_sync_fast` raises `DIScopeError` for a `DIContext`-aware provider and its transitive dependents.
+  - `test_attachments_lazy_and_isolated`: `_attachments is None` before the first `set_attachment`; `get_attachment` and `pop_attachment` round-trip; a child scope does not see its parent's attachments.
+  - `test_response_status_property_and_cleanup`: a callback reads `ctx.response_status == 201` during teardown and the property is `None` after the scope exits.
+  - `test_child_scope_teardown_callbacks_lifo`: parametrized over `with`, `async with`, `close()`, and `aclose()`; a child scope with two callbacks and one generator provider records `["cb2", "cb1", "provider_cleanup"]`.
+  - `test_teardown_callback_receives_body_exception_and_runs_remaining`: the callback receives the exception raised in the body, and a later callback still runs after an earlier one raises.
+  - `test_async_teardown_callback_in_sync_scope_raises_di_scope_error`: parametrized over `is_async=True` and a sync-registered callback returning a coroutine; `pytest.warns` is not triggered.
+  - `test_add_teardown_on_closed_scope_raises`: `DIContextClosedError`.
+  - `test_solve_sync_fast_rejects_context_aware_provider`: `DIScopeError` for the provider and for a dependent of it.
 - `src/py/tests/unit/framework/test_di_registry.py`:
-  - `test_provider_injects_di_context_sync_and_async`: register `def provide_session(di_context: DIContext) -> Session`, verify `plan.context_param == "di_context"`, `plan.is_subgraph_context_aware is True`, `plan.has_params is True`, `di_context` is excluded from `plan.dep_params`, `registry.is_pure_sync_no_gen(...)` returns `False`, and the active `DIContext` is injected in sync and async contexts.
-  - `test_transitive_context_aware_flag_and_sync_fast_check`: register `UserService -> provide_session(di_context: DIContext)`, assert `UserService` plan has `is_subgraph_context_aware is True` and `_can_solve_subgraph_sync_fast(...)` returns `False`.
+  - `test_provider_injects_di_context_sync_and_async`: `plan.context_param == "di_context"`, `plan.is_subgraph_context_aware is True`, `plan.has_params is True`, the name is absent from `plan.dep_params`, `registry.is_pure_sync_no_gen([key])` is `False`, and the provider receives the scope it is resolved in.
+  - `test_transitive_context_aware_flag_and_sync_fast_check`: the dependent plan is context-aware and `_can_solve_subgraph_sync_fast` returns `False`.
+  - `test_provider_with_two_di_context_parameters_is_rejected`: `DIRegistrationError`.
 
 ## Verification
 
 ```bash
 uv run --no-sync ruff check src/py/vertebra/framework/di/_context.py src/py/vertebra/framework/di/_registry.py src/py/vertebra/server/_args.py src/py/tests/unit/framework/test_di_context.py src/py/tests/unit/framework/test_di_registry.py
-uv run --no-sync mypy src/py/vertebra/framework/di/_context.py src/py/vertebra/framework/di/_registry.py src/py/vertebra/server/_args.py
+uv run --no-sync mypy src/py/vertebra/framework/di src/py/vertebra/server/_args.py
 uv run --no-sync pytest src/py/tests/unit/framework/test_di_context.py src/py/tests/unit/framework/test_di_registry.py -q --tb=short
 ```
 
 ## Acceptance Criteria
 
-- [ ] `DIContext` exposes `response_status`, `get_attachment`, `set_attachment`, `pop_attachment`, and `add_teardown` (calling `_ensure_lock()`) with lazy attribute allocation.
-- [ ] `_close_sync` and `_close_async` unwind `_teardown_callbacks` in LIFO order before provider generator teardowns across `close()`, `aclose()`, `__exit__`, and `__aexit__`, raising `DIScopeError` if an async callback runs synchronously.
-- [ ] `DIRegistry` records `ProviderPlan.context_param`, propagates transitive `is_subgraph_context_aware`, sets `has_params`, excludes `context_param` from `dep_params`, and marks `is_pure_sync_no_gen` `False`.
-- [ ] `src/py/vertebra/server/_args.py::_can_solve_subgraph_sync_fast` and `_build_sync_arg_resolver` keep `DIContext`-aware sync routes on scoped invokers.
-- [ ] All unit tests, `ruff check`, and `mypy` pass with zero inline `#` comments in edited Python files.
+- [ ] `DIContext` exposes `response_status`, `get_attachment`, `set_attachment`, `pop_attachment`, and `add_teardown`, and allocates their storage on first use.
+- [ ] `_close_sync` and `_close_async` run callbacks in LIFO order before generator teardowns and clear attachments and `response_status` on every exit path.
+- [ ] `ProviderPlan` carries `context_param` and `is_subgraph_context_aware`, and `has_params` is `True` when `context_param` is set.
+- [ ] `is_pure_sync_no_gen`, `solve_sync_fast`, `_can_solve_subgraph_sync_fast`, and `has_gen_di` all treat a context-aware plan as not sync-fast.
+- [ ] The listed tests, `ruff check`, and `mypy` pass, and the edited Python has no inline `#` comments.
 
 ## Notes & Discoveries
 
-- Child `DIContext` instances initialize `self._lock = None` to keep lock-free scopes fast; calling `self._ensure_lock()` inside `add_teardown` matches `_append_teardown` and prevents `_close_sync`/`_close_async` from returning early before callbacks run.
+- `ProviderPlan` is `msgspec.Struct, frozen=True` with the default `gc=True` on HEAD; the two new fields need no struct option change.
+- `_await_shielded` raises when its coroutine raises, so `_step_async_callback` returns the error instead of raising it.

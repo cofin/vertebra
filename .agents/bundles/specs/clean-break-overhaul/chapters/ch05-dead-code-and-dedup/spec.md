@@ -228,6 +228,7 @@ OKF v0.3 knowledge chapter promotions and public changelog updates are consolida
 
 ## 5. Implementation Plan
 
+- [ ] t37 — Delete unused DataSlab, TransportArena, and BufferPool from vertebra-core transport (tasks/t37-delete-unused-transport-slab-types.md)
 Every concurrent step runs tasks with separate `files:` and `tests:` write sets, `<= 4` production code files per task, and `estimated_loc <= 250`. At most one Rust task runs per step so workers never concurrently edit or compile `vertebra-http` (`tests/it/main.rs`) or its default `vertebra-py` dependency.
 
 ### Execution Steps
