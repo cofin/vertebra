@@ -1,7 +1,7 @@
 //! Python binding for the ingress SSE hub.
 //!
 //! Workers publish each event once with `sse_publish` and hand a connection to the
-//! hub by returning a [`TopicSubscription`]. Both travel as flagged `VRSF` stream
+//! hub by returning a [`TopicSubscription`]. Both travel as flagged `VRE2` stream
 //! frames through the active embedded or SHM transport, so the ingress applies
 //! them in the order one worker submitted them.
 

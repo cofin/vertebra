@@ -12,6 +12,9 @@ generated:
   by: flow/0.26.0
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T16:59:04Z"
+    commit: d64def3b
   - by: agent:flow-learn
     at: "2026-12-12T01:56:52Z"
     commit: 565e5a797
@@ -148,7 +151,7 @@ sources:
 
 [`ResponseStreamRegistry`](../../../../../src/rs/vertebra-http/src/dispatcher/streams.rs)[^src-vertebra-http-src-dispatcher-streams-rs] handles first frames, ordered data, trailers, final/error frames, and disconnected clients. Its default capacity is 64 frames per response. The embedded sink calls `deliver_blocking` from a producer outside Tokio; the SHM reader calls `Dispatcher::deliver_stream_frame(...).await`, which forwards to `ShmDispatcher::deliver_stream_frame` and the same registry implementation. No send drops a frame merely because the queue is full.
 
-First frames complete their correlation as `PendingResponse::streaming`, removing the pending-request timeout entry. Final or error frames close the channel; periodic dispatcher sweeps reclaim dropped receivers. `set_worker`, `close_worker`, and `sweep_closed` own SHM worker stream cleanup and cancel blocked async delivery when the worker exits. Unary `VRES` and overflow `VROV` responses use the unary completion batching path [^src-vertebra-http-src-dispatcher-streams-rs] [^src-vertebra-http-src-dispatcher-shm-reader-rs].
+First frames complete their correlation as `PendingResponse::streaming`, removing the pending-request timeout entry. Final or error frames close the channel; periodic dispatcher sweeps reclaim dropped receivers. `set_worker`, `close_worker`, and `sweep_closed` own SHM worker stream cleanup and cancel blocked async delivery when the worker exits. The reader batches unary `VRE2` completions, including frames referenced by `VROV` descriptors [^src-vertebra-http-src-dispatcher-streams-rs] [^src-vertebra-http-src-dispatcher-shm-reader-rs].
 
 Python workers emit `ResponseStreamFrame` chunks through `submit_stream_frame` / `max_stream_frame_payload`, flushing mounted ASGI (`AsgiProtocol`, `AsgiSend`), RSGI (`RsgiHttpProtocol`), and native `App` (`_dispatch.py`, `StreamingStorageResponse`, `ArrowCursor`) responses progressively across both embedded `BatchBridge` and `Shm` topologies.
 

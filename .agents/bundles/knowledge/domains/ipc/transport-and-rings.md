@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T16:59:04Z"
+    commit: d64def3b
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -83,7 +86,7 @@ sources:
 
 <!-- truth: start -->
 - `vertebra-core` owns shared-memory regions (`ShmRegion`), ring layouts (`ShmHeader`, `SpscRing`, `MpmcRing`), `RingPair` / `TieredRingSet`, `BatchBridge`, and cross-platform `Notifier` / `WaitWord` primitives.
-- `vertebra-py` (`transport.rs`) binds workers to `BatchBridge` (`inprocess`) or `RingPair::from_env` (`shm`) and exposes GIL-detached `get_batch` and `submit_batch_raw` FFI calls.
+- `vertebra-py` (`transport/mod.rs`) binds workers to `BatchBridge` (`inprocess`) or `RingPair::from_env` (`shm`) and exposes GIL-detached `get_batch` and `submit_batch_raw` FFI calls.
 <!-- truth: end -->
 
 Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshakes, and memory orderings are detailed in [Ring Buffers & Shared Memory](../../architecture/ipc/ring-buffers-and-shm.md) and [Tiered Rings & Batch Bridge](../../architecture/ipc/tiered-rings-and-batch-bridge.md).
@@ -108,7 +111,7 @@ Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshak
 | [`FLAG_*` (`u16`), `PUBSUB_STREAM_ID`, `encode_pubsub_message`, `decode_pubsub_message`](../../../../../src/rs/vertebra-core/src/ipc.rs)[^src-vertebra-core-src-ipc-rs] | `ipc` | Stream frame flags (`FLAG_STREAMING`, `FLAG_FINAL`, `FLAG_ERROR`, `FLAG_COMPRESSED`, `FLAG_HEADERS_SENT`, `FLAG_TRAILERS`, `FLAG_SSE_PUBLISH`, `FLAG_SSE_ATTACH`) and pub/sub message codec. |
 | [`RequestHeader`, `ResponseHeader`, `flags`, `response_flags`](../../../../../src/rs/vertebra-core/src/protocol/mod.rs)[^src-vertebra-core-src-protocol-mod-rs] | `protocol` | `u32` protocol flags (`PRIORITY`, `COMPRESSED`, `FIRE_AND_FORGET`, `BATCH`, `OK`, `ERROR`, `STREAMING`, `FINAL`, `HEADERS_SENT`, `TRAILERS`) and `STREAM_START`/`STREAM_CHUNK`/`STREAM_END` combinations. |
 | [`CompressionCodec`](../../../../../src/rs/vertebra-core/src/protocol/codec.rs)[^src-vertebra-core-src-protocol-codec-rs] | `protocol::codec` | `None`/`Lz4`/`Zstd`, encoded as `flags::COMPRESSED` plus bits 6-7; applied per sealed batch slab. |
-| `RESPONSE_MAGIC`, `RESPONSE_STREAM_MAGIC`, `ResponseData`, `ResponseFrameView` | `transport::ring_pair` | 20-byte `VRES` unary frame and 22-byte `VRSF` stream frame written via `send_response` / `send_stream_frame` and drained zero-copy by `drain_with` / `drain_frames_with`. |
+| `RESPONSE_FRAME_MAGIC`, `RESPONSE_HEADER_SIZE`, `ResponseData`, `ResponseFrameView` | `transport::ring_pair` | `ResponseData::parse_frame` reads the 24-byte `VRE2` header for unary and streaming responses. `drain_frames_with` exposes the flags and borrowed headers and body. |
 
 ## Composite Transports
 
@@ -127,11 +130,11 @@ Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshak
 | Symbol | Source | Responsibility |
 |---|---|---|
 | [`RequestBatch`, `RequestBatchIterator`](../../../../../src/rs/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs] | `request.rs` | Sequence view over `Arc<BatchSnapshot>` yielding lazy `Request` proxies (implementing PEP 688 `__buffer__` / anchored `body_view`). |
-| [`init_transport`](../../../../../src/rs/vertebra-py/src/transport/mod.rs)[^src-vertebra-py-src-transport-rs] | `transport.rs` | `mode="inprocess"` (default) attaches `BatchBridge`; `mode="shm"` attaches `RingPair::from_env`. |
-| `get_batch`, `try_get_batch` | `transport.rs` | Blocking poll with the GIL released, or non-blocking SHM / `BatchBridge` poll. |
-| `submit_response_raw`, `submit_batch_raw`, `ResponseSubmitter::submit_batch_flushed` | `transport.rs` | Zero-copy raw response/batch writers accepting any contiguous buffer-protocol body (`bytes`, `bytearray`, `memoryview`), moving owned `Vec<u8>` buffers into `BridgeResponse` in Embedded mode, writing inline for `<= 64 KiB`, and coalescing Dekker `notify_if_sleeping` once per batch. |
-| `submit_results`, `submit_response`, `submit_raw_response`, `submit_stream_frame`, `max_stream_frame_payload` | `transport.rs` | `Response` object submission, `VRSF` chunked stream framing, and chunked raw-buffer response delivery. |
-| `get_request_notify_fd`, `clear_request_notification`, `prepare_request_sleep`, `cancel_request_sleep` | `transport.rs` | Expose the request notifier FD and Dekker `SeqCst` sleep/wake handshake for `uvloop` `loop.add_reader` polling across SHM and single-consumer Embedded workers. |
+| [`init_transport`](../../../../../src/rs/vertebra-py/src/transport/mod.rs)[^src-vertebra-py-src-transport-rs] | `transport/mod.rs` | `mode="inprocess"` (default) attaches `BatchBridge`; `mode="shm"` attaches `RingPair::from_env`. |
+| `get_batch`, `try_get_batch` | `transport/mod.rs` | Blocking poll with the GIL released, or non-blocking SHM / `BatchBridge` poll. |
+| `submit_batch_raw` | `transport/submit.rs` | Accepts `Response` objects and three- or four-element response tuples in the same batch. The embedded bridge can transfer owned buffers. SHM writes a frame to the ring. |
+| `submit_stream_frame`, `max_stream_frame_payload` | `transport/stream.rs` | Split a stream into bounded frames. All SHM chunks use the xlarge tier to preserve ordering. |
+| `get_request_notify_fd`, `clear_request_notification`, `prepare_request_sleep`, `cancel_request_sleep` | `transport/mod.rs` | Expose the request notifier FD and Dekker `SeqCst` sleep/wake handshake for `uvloop` `loop.add_reader` polling across SHM and single-consumer Embedded workers. |
 | [`pubsub_publish`](../../../../../src/rs/vertebra-py/src/broker.rs)[^src-vertebra-py-src-broker-rs] | `broker.rs` | Publishes `(topic, payload, idempotency_key)` through `BatchBridge::publish_pubsub` (`Embedded`) or `SHM_PUBSUB_CHANNEL` on `ShmLeaseTable` (`Shm`). |
 | [`WebTransportSession`, `WebTransportStream`, `register_webtransport_handler`](../../../../../src/rs/vertebra-py/src/webtransport.rs)[^src-vertebra-py-src-webtransport-rs] | `webtransport.rs` | Async Python session/stream wrappers and embedded handler registration bridging `BatchBridge::set_webtransport_sink`. |
 

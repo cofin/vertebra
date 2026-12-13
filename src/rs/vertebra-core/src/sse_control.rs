@@ -1,4 +1,4 @@
-//! Control blocks carried inside `VRSF` stream frames for the ingress SSE hub.
+//! Control blocks carried inside `VRE2` stream frames for the ingress SSE hub.
 //!
 //! A hub publish travels as a stream frame flagged
 //! [`FLAG_SSE_PUBLISH`](crate::ipc::FLAG_SSE_PUBLISH): its `headers_raw` holds an
