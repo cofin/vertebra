@@ -1,7 +1,5 @@
 """Unit tests for OAuth token retention, refresh/revoke helpers, account linking, and encrypted token vault."""
 
-from __future__ import annotations
-
 import time
 from collections.abc import Buffer, Mapping, Sequence
 from datetime import UTC, datetime, timedelta

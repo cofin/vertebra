@@ -1,7 +1,5 @@
 """Unit tests for benchmark Docker fixture builders and storage configs."""
 
-from __future__ import annotations
-
 import shutil
 import types
 from pathlib import Path

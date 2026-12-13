@@ -1,7 +1,5 @@
 """Unit tests for ChangeFeed CDC spill hydration, replay, and logical emit helpers."""
 
-from __future__ import annotations
-
 from vertebra.db import (
     CDCConfig,
     ChangeFeed,

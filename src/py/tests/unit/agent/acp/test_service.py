@@ -1,7 +1,5 @@
 """Unit tests for ACPService lifecycle, streaming updates, permissions, modes, MCP policy, and client tools."""
 
-from __future__ import annotations
-
 import datetime
 import enum
 import socket

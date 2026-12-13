@@ -1,7 +1,5 @@
 """Unit tests for ACPClient, WorkspaceFilesystemHandler, ACPProxyMount, bridges, and lazy exports."""
 
-from __future__ import annotations
-
 import asyncio
 import datetime
 import enum

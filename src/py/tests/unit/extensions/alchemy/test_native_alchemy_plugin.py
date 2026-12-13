@@ -1,7 +1,5 @@
 """End-to-end unit tests for native AlchemyPlugin, providers, RFC 9457 errors, OpenAPI, and vtb db CLI."""
 
-from __future__ import annotations
-
 import inspect
 import sys
 import types

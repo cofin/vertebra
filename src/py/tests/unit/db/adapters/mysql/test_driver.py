@@ -1,7 +1,5 @@
 """Unit tests for MySQL sync and async drivers, wire auth, leases, and dialect integration."""
 
-from __future__ import annotations
-
 import asyncio
 import datetime
 import decimal
@@ -903,7 +901,7 @@ class _FakeMySQLProtocolCursor:
     lastrowid: int | None
     arraysize: int
 
-    def __init__(self, driver: _FakeMySQLSyncProtocolDriver) -> None:
+    def __init__(self, driver: "_FakeMySQLSyncProtocolDriver") -> None:
         self._driver = driver
         self._rows: list[tuple[Any, ...]] = []
         self._pos = 0
@@ -912,14 +910,14 @@ class _FakeMySQLProtocolCursor:
         self.lastrowid = None
         self.arraysize = 1
 
-    def execute(self, sql: str, parameters: Any = ()) -> _FakeMySQLProtocolCursor:
+    def execute(self, sql: str, parameters: Any = ()) -> "_FakeMySQLProtocolCursor":
         """Execute a statement through the backing driver and buffer returned rows."""
         self._rows, self.description = self._driver.execute_with_description(sql, parameters)
         self._pos = 0
         self.rowcount = len(self._rows)
         return self
 
-    def executemany(self, sql: str, seq_of_parameters: Any) -> _FakeMySQLProtocolCursor:
+    def executemany(self, sql: str, seq_of_parameters: Any) -> "_FakeMySQLProtocolCursor":
         """Execute a statement once per parameter set and record the batch size."""
         count = 0
         for params in seq_of_parameters:
@@ -983,12 +981,12 @@ class _FakeMySQLAsyncProtocolCursor:
         """Return the default batch size from the backing cursor."""
         return self._sync.arraysize
 
-    async def execute(self, sql: str, parameters: Any = ()) -> _FakeMySQLAsyncProtocolCursor:
+    async def execute(self, sql: str, parameters: Any = ()) -> "_FakeMySQLAsyncProtocolCursor":
         """Execute a statement asynchronously via the backing sync cursor."""
         self._sync.execute(sql, parameters)
         return self
 
-    async def executemany(self, sql: str, seq_of_parameters: Any) -> _FakeMySQLAsyncProtocolCursor:
+    async def executemany(self, sql: str, seq_of_parameters: Any) -> "_FakeMySQLAsyncProtocolCursor":
         """Execute a statement across parameter sets asynchronously via the backing cursor."""
         self._sync.executemany(sql, seq_of_parameters)
         return self

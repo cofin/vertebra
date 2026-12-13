@@ -1,7 +1,5 @@
 """Unit tests for A2UI v1.0 MCP and A2A protocol extensions coexisting with SEP-1865."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import pytest

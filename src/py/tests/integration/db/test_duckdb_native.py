@@ -1,7 +1,5 @@
 """Native DuckDB analytical driver integration suite covering VTBARROW SHM, pipelines, savepoints, and GCS bearer rotation."""
 
-from __future__ import annotations
-
 import json
 import os
 import threading
@@ -88,7 +86,7 @@ class _LoopbackOAuthServer:
 class _SyncFaultInjectingDuckDBCursor:
     """Delegating synchronous DuckDB cursor wrapper raising a synthetic HTTP 401/403 when armed."""
 
-    def __init__(self, owner: _SyncFaultInjectingDuckDBClient, inner: Any) -> None:
+    def __init__(self, owner: "_SyncFaultInjectingDuckDBClient", inner: Any) -> None:
         self._owner = owner
         self._inner = inner
 
@@ -164,7 +162,7 @@ class _SyncFaultInjectingDuckDBClient:
 class _AsyncFaultInjectingDuckDBCursor:
     """Delegating asynchronous DuckDB cursor wrapper raising a synthetic HTTP 401/403 when armed."""
 
-    def __init__(self, owner: _AsyncFaultInjectingDuckDBClient, inner: Any) -> None:
+    def __init__(self, owner: "_AsyncFaultInjectingDuckDBClient", inner: Any) -> None:
         self._owner = owner
         self._inner = inner
 

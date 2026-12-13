@@ -1,7 +1,5 @@
 """Unit tests for OpenAPIPlugin, AsyncAPIPlugin, and DI-aware OpenAPISpecBuilder.add_route."""
 
-from __future__ import annotations
-
 from collections.abc import AsyncIterator
 from typing import Any
 

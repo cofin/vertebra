@@ -1,7 +1,5 @@
 """Shared test helpers and token builders for vertebra.framework.security unit tests."""
 
-from __future__ import annotations
-
 import json
 import time
 from typing import Any

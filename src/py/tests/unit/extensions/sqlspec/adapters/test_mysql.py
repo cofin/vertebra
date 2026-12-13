@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec MySQL adapter."""
 
-from __future__ import annotations
-
 import importlib.util
 import sqlite3
 import sys

@@ -1,7 +1,5 @@
 """Unit and loopback tests for native PostgreSQL single-call query APIs."""
 
-from __future__ import annotations
-
 import asyncio
 import socket
 import struct

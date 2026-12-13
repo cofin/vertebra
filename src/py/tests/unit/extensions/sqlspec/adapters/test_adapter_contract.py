@@ -1,7 +1,5 @@
 """Engine-parametrized contract tests for Vertebra SQLSpec adapters."""
 
-from __future__ import annotations
-
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -228,7 +226,7 @@ class ReconcileVariantExpectation:
     """Declarative expectations for one events/Litestar store reconcile hook variant."""
 
     config_class: str | None = None
-    extension_config: Mapping[str, Any] = field(default_factory=dict)
+    extension_config: "Mapping[str, Any]" = field(default_factory=dict)
     expected_events_schema: str | None = None
     expected_events_table: str | None = None
     expected_litestar_schema: str | None = None
@@ -260,9 +258,9 @@ class AdapterContractCase:
     adapter_name: str
     dialect: str
     wrong_adapter_engine: str
-    sync_config_kwargs: Mapping[str, Any]
-    async_config_kwargs: Mapping[str, Any]
-    exception_cases_factory: Callable[[], tuple[tuple[BaseException, type[Exception] | None], ...]]
+    sync_config_kwargs: "Mapping[str, Any]"
+    async_config_kwargs: "Mapping[str, Any]"
+    exception_cases_factory: "Callable[[], tuple[tuple[BaseException, type[Exception] | None], ...]]"
     adk_stores: ADKStoreContract
     reconcile_variants: tuple[ReconcileVariantExpectation, ...]
     reconcile_module_hooks: tuple[str, ...] = ("reconcile", "downgrade", "down")
@@ -353,11 +351,11 @@ class AdapterContractCase:
         driver_cls = self.load_symbol("driver", f"{self.prefix}AsyncDriver")
         return driver_cls(connection)
 
-    def load_reconcile_module(self) -> ModuleType:
+    def load_reconcile_module(self) -> "ModuleType":
         """Import and return the engine's ``reconcile`` module."""
         return import_module(f"{self.module_path}.reconcile")
 
-    def load_exception_mapper(self) -> Callable[[BaseException], Exception | None]:
+    def load_exception_mapper(self) -> "Callable[[BaseException], Exception | None]":
         """Import and return the engine's native exception mapper."""
         mapper: Callable[[BaseException], Exception | None] = self.load_symbol(
             "core",
@@ -980,7 +978,7 @@ def test_adapter_reconcile_hooks(engine: str) -> None:
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_adapter_migrations_discovery(engine: str, tmp_path: Path) -> None:
+def test_adapter_migrations_discovery(engine: str, tmp_path: "Path") -> None:
     """Verify ``add_extension_migrations`` discovery and reconciler ``MigrationContext`` error contracts."""
     case = _get_case(engine)
     migrations_dir = tmp_path / f"{engine}_migrations"

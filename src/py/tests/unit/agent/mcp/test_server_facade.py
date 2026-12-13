@@ -1,7 +1,5 @@
 """Unit tests for standalone MCPServer facade, prompt signature inference, sync_to_thread, and icons metadata."""
 
-from __future__ import annotations
-
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager

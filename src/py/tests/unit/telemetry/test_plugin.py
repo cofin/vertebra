@@ -1,7 +1,5 @@
 """Unit tests for Vertebra TelemetryPlugin spans, traceparent propagation, eviction, OTel, and route naming."""
 
-from __future__ import annotations
-
 import logging
 import subprocess
 import sys

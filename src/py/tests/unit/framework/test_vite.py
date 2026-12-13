@@ -1,7 +1,5 @@
 """Tests for the Vite subprocess manager and neutral framework Vite/storage/channel/queue modules."""
 
-from __future__ import annotations
-
 import asyncio
 import importlib
 import importlib.util

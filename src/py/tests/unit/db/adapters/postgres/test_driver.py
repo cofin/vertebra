@@ -1,7 +1,5 @@
 """Unit and loopback tests for PostgreSQL sync/async drivers, facades, and timezones."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import socket

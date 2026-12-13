@@ -1,7 +1,5 @@
 """Unit tests for SyncPool, run_, async_, loop-sharded resources, CapacityLimiter, and format_json."""
 
-from __future__ import annotations
-
 import asyncio
 import sys
 from typing import TYPE_CHECKING
@@ -27,7 +25,7 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture
-def sync_pool() -> Iterator[SyncPool]:
+def sync_pool() -> "Iterator[SyncPool]":
     """Provide a bounded SyncPool instance and shut it down after the test."""
     pool = SyncPool(max_workers=2)
     try:

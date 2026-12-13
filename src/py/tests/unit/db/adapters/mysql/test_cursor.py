@@ -1,7 +1,5 @@
 """Unit tests for native sync and async MySQL cursors and fetch controls."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import uuid

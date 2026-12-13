@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import dataclasses
 import datetime
 import decimal
@@ -356,7 +354,7 @@ class _DummyProtobufMessage:
         self.payload = payload
 
     @classmethod
-    def FromString(cls, buf: bytes | memoryview) -> _DummyProtobufMessage:
+    def FromString(cls, buf: bytes | memoryview) -> "_DummyProtobufMessage":
         return cls(bytes(buf))
 
     def SerializeToString(self) -> bytes:

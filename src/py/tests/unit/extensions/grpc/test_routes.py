@@ -1,7 +1,5 @@
 """Unit tests for vertebra.extensions.grpc @grpc_method, GrpcServiceRegistry, ProtobufSchemaGenerator, and WASMPluginHost."""
 
-from __future__ import annotations
-
 import gc
 import json
 import struct
@@ -357,7 +355,7 @@ class _ProtoStringValue:
         return bytes(self._inner.SerializeToString())
 
     @classmethod
-    def FromString(cls, data: bytes) -> _ProtoStringValue:
+    def FromString(cls, data: bytes) -> "_ProtoStringValue":
         parsed = cls._pb_cls.FromString(data)
         return cls(value=str(parsed.value))
 

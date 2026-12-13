@@ -1,7 +1,5 @@
 """In-memory Google Cloud Spanner client, transaction, and cursor test doubles."""
 
-from __future__ import annotations
-
 import contextlib
 import importlib
 import os
@@ -88,9 +86,9 @@ class FakeSyncSpannerCursor:
 
     def __init__(
         self,
-        client: FakeSpannerClient,
+        client: "FakeSpannerClient",
         *,
-        tx: FakeSyncReadWriteTransaction | None = None,
+        tx: "FakeSyncReadWriteTransaction | None" = None,
         staleness_mode: str = "strong",
         staleness_value: int = 0,
         request_tag: str | None = None,
@@ -152,7 +150,7 @@ class FakeSyncSpannerCursor:
         self,
         sql: str,
         params: str | Sequence[Any] | Mapping[str, Any] = (),
-    ) -> FakeSyncSpannerCursor:
+    ) -> "FakeSyncSpannerCursor":
         """Execute a DDL, query, or DML statement against the backing client or transaction."""
         if self._closed:
             msg = "Cursor is closed"
@@ -195,7 +193,7 @@ class FakeSyncSpannerCursor:
         self,
         sql: str,
         seq_of_params: Sequence[str | Sequence[Any] | Mapping[str, Any]],
-    ) -> FakeSyncSpannerCursor:
+    ) -> "FakeSyncSpannerCursor":
         """Execute a statement once per parameter set and sum affected row counts."""
         if self._closed:
             msg = "Cursor is closed"
@@ -277,7 +275,7 @@ class FakeAsyncSpannerCursor:
         self,
         sql: str,
         params: str | Sequence[Any] | Mapping[str, Any] = (),
-    ) -> FakeAsyncSpannerCursor:
+    ) -> "FakeAsyncSpannerCursor":
         """Execute a statement asynchronously via the wrapped synchronous cursor."""
         self._sync.execute(sql, params)
         return self
@@ -286,7 +284,7 @@ class FakeAsyncSpannerCursor:
         self,
         sql: str,
         seq_of_params: Sequence[str | Sequence[Any] | Mapping[str, Any]],
-    ) -> FakeAsyncSpannerCursor:
+    ) -> "FakeAsyncSpannerCursor":
         """Execute a statement for each parameter set asynchronously."""
         self._sync.executemany(sql, seq_of_params)
         return self
@@ -320,7 +318,7 @@ class FakeSyncReadWriteTransaction:
 
     def __init__(
         self,
-        client: FakeSpannerClient,
+        client: "FakeSpannerClient",
         transaction_id: bytes,
         *,
         max_commit_delay_ms: int | None = None,

@@ -1,7 +1,5 @@
 """Shared database unit-test doubles and sync/async settling helper."""
 
-from __future__ import annotations
-
 import asyncio
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
@@ -27,7 +25,7 @@ __all__ = (
 )
 
 
-async def settle[T](mode: Literal["sync", "async"], value: T | Awaitable[T]) -> T:
+async def settle[T](mode: Literal["sync", "async"], value: "T | Awaitable[T]") -> T:
     """Resolve a sync return value or await an async result based strictly on ``mode``."""
     if mode == "async":
         return await cast("Awaitable[T]", value)
@@ -39,7 +37,7 @@ class RecordingLease:
 
     def __init__(
         self,
-        broker: RecordingBroker | AsyncRecordingBroker,
+        broker: "RecordingBroker | AsyncRecordingBroker",
         slot_index: int = 0,
         generation: int = 1,
     ) -> None:
@@ -95,7 +93,7 @@ class RecordingBroker:
         """Record a published message on ``channel``."""
         self.published.append((channel, bytes(payload)))
 
-    def publish_invalidation(self, keys: Sequence[str]) -> None:
+    def publish_invalidation(self, keys: "Sequence[str]") -> None:
         """Record an invalidation push batch."""
         self.invalidated.append(list(keys))
 
@@ -140,7 +138,7 @@ class AsyncRecordingBroker:
         """Record a published message on ``channel``."""
         self.published.append((channel, bytes(payload)))
 
-    def publish_invalidation(self, keys: Sequence[str]) -> None:
+    def publish_invalidation(self, keys: "Sequence[str]") -> None:
         """Record an invalidation push batch."""
         self.invalidated.append(list(keys))
 
@@ -150,11 +148,11 @@ class CountingAwaitable:
 
     def __init__(
         self,
-        inner: Awaitable[Any],
+        inner: "Awaitable[Any]",
         counter: list[int] | None = None,
         *,
-        on_start: Callable[[], None] | None = None,
-        on_end: Callable[[], None] | None = None,
+        on_start: "Callable[[], None] | None" = None,
+        on_end: "Callable[[], None] | None" = None,
     ) -> None:
         self._inner = inner
         self._counter = counter
@@ -162,7 +160,7 @@ class CountingAwaitable:
         self._on_end = on_end
         self.await_count = 0
 
-    def __await__(self) -> Generator[Any, None, Any]:
+    def __await__(self) -> "Generator[Any, None, Any]":
         """Increment counters and delegate to the wrapped awaitable."""
         if self._on_end is not None:
             return self._await_with_hooks()
@@ -173,7 +171,7 @@ class CountingAwaitable:
             self._on_start()
         return self._inner.__await__()
 
-    def _await_with_hooks(self) -> Generator[Any, None, Any]:
+    def _await_with_hooks(self) -> "Generator[Any, None, Any]":
         self.await_count += 1
         if self._counter is not None:
             self._counter[0] += 1
@@ -228,7 +226,7 @@ class FakeWriter:
         self,
         *,
         written: list[bytes] | None = None,
-        on_close: Callable[[], None] | None = None,
+        on_close: "Callable[[], None] | None" = None,
     ) -> None:
         self.written: list[bytes] = written if written is not None else []
         self.close_calls = 0
@@ -271,15 +269,15 @@ class ConformingNotificationSource:
         if channel in self._subscribed:
             self._events.append(NotificationEvent(channel=channel, payload=raw, sender_id="standin"))
 
-    async def subscribe(self, channels: Sequence[str]) -> None:
+    async def subscribe(self, channels: "Sequence[str]") -> None:
         """Subscribe to the given channels."""
         self._subscribed.update(channels)
 
-    async def unsubscribe(self, channels: Sequence[str]) -> None:
+    async def unsubscribe(self, channels: "Sequence[str]") -> None:
         """Unsubscribe from the given channels."""
         self._subscribed.difference_update(channels)
 
-    async def listen(self) -> AsyncIterator[NotificationEvent]:
+    async def listen(self) -> "AsyncIterator[NotificationEvent]":
         """Yield recorded notification events."""
         for event in tuple(self._events):
             yield event
@@ -295,7 +293,7 @@ class ConformingNotificationSource:
         self,
         exc_type: type[BaseException] | None = None,
         exc_val: BaseException | None = None,
-        exc_tb: TracebackType | None = None,
+        exc_tb: "TracebackType | None" = None,
     ) -> None:
         """Exit the async context manager."""
 
@@ -303,6 +301,6 @@ class ConformingNotificationSource:
 class ConformingAsyncChangeSource:
     """Minimal conforming stand-in for ``AsyncChangeSource``."""
 
-    async def stream(self) -> AsyncIterator[ChangeEvent]:
+    async def stream(self) -> "AsyncIterator[ChangeEvent]":
         """Yield a single synthetic ``ChangeEvent``."""
         yield ChangeEvent(event_id=2, channel="orders", operation="UPDATE", payload={"id": 1})

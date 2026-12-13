@@ -1,7 +1,5 @@
 """Unit and loopback wire tests for SyncPostgresClient and AsyncPostgresClient cancellation (`ch16:t03`)."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import socket

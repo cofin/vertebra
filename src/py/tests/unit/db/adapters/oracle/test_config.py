@@ -1,7 +1,5 @@
 """Unit tests for Oracle adapter configuration, URLs, wallets, relay options, and TLS profiles."""
 
-from __future__ import annotations
-
 import asyncio
 from typing import TYPE_CHECKING, Any
 
@@ -136,7 +134,7 @@ def test_oracle_rejects_synthetic_memory_endpoints_across_config_and_native_type
         _oracle.AsyncOraclePool(min_size=0, max_size=1, **native_kwargs)
 
 
-def test_oracle_config_topology_and_wallet_resolution(tmp_path: Path) -> None:
+def test_oracle_config_topology_and_wallet_resolution(tmp_path: "Path") -> None:
     """Verify `OracleTopologyConfig.to_tns_descriptor()` and `OracleWallet` alias resolution."""
     topo_cfg = OracleConfig(
         topology=OracleTopologyConfig(
@@ -278,7 +276,7 @@ def test_oracle_config_relay_from_url(enable_reset_relay: bool) -> None:
     assert overridden_cfg.to_client_kwargs()["enable_reset_relay"] is enable_reset_relay
 
 
-def test_oracle_config_forwards_seps_wallet_and_session_callback(tmp_path: Path) -> None:
+def test_oracle_config_forwards_seps_wallet_and_session_callback(tmp_path: "Path") -> None:
     """`OracleConfig` forwards `externalauth`, `wallet_password`, `tns_admin`, and handles single-file wallets."""
     sso_file = tmp_path / "cwallet.sso"
     sso_file.write_bytes(b"\x30\x00")

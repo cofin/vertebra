@@ -1,7 +1,5 @@
 """Unit tests for ArrowCursor, Arrow IPC SHM zero-copy helpers, and bulk input classification."""
 
-from __future__ import annotations
-
 import gc
 import importlib.util
 import mmap

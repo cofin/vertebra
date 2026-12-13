@@ -1,7 +1,5 @@
 """Unit tests for Databricks CLI bearer token execution and output parsing."""
 
-from __future__ import annotations
-
 import os
 import sys
 import time

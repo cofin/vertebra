@@ -1,7 +1,5 @@
 """Unit tests for full-stack benchmark matrix scenarios and protocol/topology targets."""
 
-from __future__ import annotations
-
 import pytest
 from tools.benchmarks import targets as bench_targets
 from tools.benchmarks.scenarios import (

@@ -1,7 +1,5 @@
 """Unit tests for vertebra.extensions.starlette and 24-slot AsgiScope C-API fastpath."""
 
-from __future__ import annotations
-
 import contextlib
 import subprocess
 import sys
@@ -339,7 +337,7 @@ async def test_starlette_fastpath_inline_sync_and_send_raw_response() -> None:
 
 
 @pytest.mark.anyio
-async def test_cache_store_delete_all_removes_only_its_prefix(resp3_server: Resp3FakeServer) -> None:
+async def test_cache_store_delete_all_removes_only_its_prefix(resp3_server: "Resp3FakeServer") -> None:
     """Starlette CacheStore.delete_all removes its prefixed keys and leaves other keys in place."""
     driver = AsyncRedisDriver(RedisConfig(url=resp3_server.redis_url))
     await driver.set("other:keep", b"x")
@@ -355,7 +353,7 @@ async def test_cache_store_delete_all_removes_only_its_prefix(resp3_server: Resp
 @pytest.mark.anyio
 @pytest.mark.parametrize("driver_kind", ["valkey", "redis"])
 async def test_starlette_cache_store_driver_isolation_and_invalidation(
-    resp3_server: Resp3FakeServer,
+    resp3_server: "Resp3FakeServer",
     driver_kind: str,
 ) -> None:
     """Verify Starlette CacheStore works across Valkey and Redis with prefix isolation and invalidation."""

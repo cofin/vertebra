@@ -1,7 +1,5 @@
 """Unit tests for MCPContext back-channel helpers and declarative MRTR Elicit annotations."""
 
-from __future__ import annotations
-
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, cast

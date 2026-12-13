@@ -1,7 +1,5 @@
 """Unit tests for Oracle AQ notifications, listeners, channel validation, and change feeds."""
 
-from __future__ import annotations
-
 from collections import deque
 
 import pytest

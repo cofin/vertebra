@@ -1,7 +1,5 @@
 """Unit tests for Vertebra litestar-autowire integration."""
 
-from __future__ import annotations
-
 import pytest
 from litestar.config.app import AppConfig
 from litestar_autowire import AutowireConfig

@@ -1,7 +1,5 @@
 """Unit tests for embedded HTTP/3 WebTransport Python session and stream bridges."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import Callable
 from typing import Any, Protocol, cast

@@ -1,7 +1,5 @@
 """Unit tests for active GCP ADC credential caching and proactive token refresh."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import ctypes

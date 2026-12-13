@@ -1,7 +1,5 @@
 """Unit tests for DuckDB savepoints, delayed-commit pipelines, schema hydration, and resolution identity."""
 
-from __future__ import annotations
-
 import importlib
 from typing import Literal
 

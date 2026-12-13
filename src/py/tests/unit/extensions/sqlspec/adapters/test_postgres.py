@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec PostgreSQL adapter, sessions, replicas, and ADK stores."""
 
-from __future__ import annotations
-
 import contextlib
 import subprocess
 import sys

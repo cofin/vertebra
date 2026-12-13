@@ -1,7 +1,5 @@
 """Unit tests for KeyValueStore, BaseKeyValueStore L1 cache, MemoryStore, and StoresPlugin."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import subprocess
@@ -38,7 +36,7 @@ if TYPE_CHECKING:
 
 @pytest.mark.anyio
 async def test_key_value_store_redis_invalidation_read_through_and_ttl_renewal(
-    resp3_server: Resp3FakeServer,
+    resp3_server: "Resp3FakeServer",
 ) -> None:
     """KeyValueStore attaches AsyncRedisDriver invalidation, populates read-through pttl, and renews driver px TTL."""
     driver = AsyncRedisDriver(RedisConfig(url=resp3_server.redis_url))

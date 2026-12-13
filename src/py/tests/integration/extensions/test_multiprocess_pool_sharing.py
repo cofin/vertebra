@@ -1,7 +1,5 @@
 """Multi-process shared-memory pool sharing, UDS attach, SIGKILL crash recovery, and telemetry tests."""
 
-from __future__ import annotations
-
 import multiprocessing as mp
 import os
 import signal
@@ -222,7 +220,7 @@ def _worker_hold_uncommitted_and_pause(
     rpc_socket_path: str,
     insert_sql: str,
     row_id: int,
-    ready_conn: Connection,
+    ready_conn: "Connection",
 ) -> None:
     """Attach via UDS, write an uncommitted row inside an active transaction, signal parent, and pause."""
     transport = _attach_worker_transport(attach_socket_path, secret)
@@ -260,7 +258,7 @@ def _worker_hold_uncommitted_and_pause(
 def _worker_acquire_lease_and_pause(
     attach_socket_path: str,
     secret: bytes,
-    ready_conn: Connection,
+    ready_conn: "Connection",
 ) -> None:
     """Attach via UDS, acquire one broker lease, signal parent, and pause for SIGKILL testing."""
     transport = _attach_worker_transport(attach_socket_path, secret)

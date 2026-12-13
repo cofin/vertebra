@@ -1,7 +1,5 @@
 """Shared scripted PostgreSQL notification server, OAuth server, and drainer harness."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import socket
@@ -99,7 +97,7 @@ def _unquote_pg_channel(token: str) -> str:
 
 
 def _pg_extended_response(
-    sess: _ServerSession,
+    sess: "_ServerSession",
     frames: list[tuple[bytes, bytes]],
 ) -> tuple[bytes, tuple[str, bytes] | None]:
     """Encode an extended-query SELECT 1 or SELECT pg_notify($1, $2) wire response."""

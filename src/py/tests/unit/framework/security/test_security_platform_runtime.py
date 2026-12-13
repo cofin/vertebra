@@ -1,7 +1,5 @@
 """Unit tests for SecurityPlugin wiring, auth sessions, shared rate limits, headers, CSRF, JWT revocation, and CLI."""
 
-from __future__ import annotations
-
 import json
 import sys
 import time

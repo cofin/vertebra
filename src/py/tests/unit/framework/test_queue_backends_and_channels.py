@@ -1,7 +1,5 @@
 """Unit tests for queue backend configuration, stores, Lua promotion, and channel wiring."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import logging

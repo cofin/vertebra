@@ -1,7 +1,5 @@
 """Offline unit tests for benchmark load drivers and Docker command builders."""
 
-from __future__ import annotations
-
 import json
 import subprocess
 from pathlib import Path

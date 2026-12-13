@@ -1,7 +1,5 @@
 """Concurrency, inline fastpath, error isolation, and shutdown tests for the adaptive WSGI pool."""
 
-from __future__ import annotations
-
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable

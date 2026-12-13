@@ -1,7 +1,5 @@
 """Unit tests for DuckDB sync and async drivers, dynamic secret rotation, Arrow streams, and dispatch."""
 
-from __future__ import annotations
-
 import asyncio
 import datetime
 import decimal
@@ -195,7 +193,7 @@ async def test_duckdb_arrow_c_stream_ipc_bytes_and_dynamic_secret_provider_rotat
 class _FaultInjectingSyncCursor:
     """Real SyncDuckDBCursor proxy raising the owning client's injected error on `execute`."""
 
-    def __init__(self, owner: _FaultInjectingSyncClient, inner: Any) -> None:
+    def __init__(self, owner: "_FaultInjectingSyncClient", inner: Any) -> None:
         self._owner = owner
         self._inner = inner
 
@@ -245,7 +243,7 @@ class _FaultInjectingSyncClient:
 class _FaultInjectingAsyncCursor:
     """Real AsyncDuckDBCursor proxy raising the owning client's injected error on `execute`."""
 
-    def __init__(self, owner: _FaultInjectingAsyncClient, inner: Any) -> None:
+    def __init__(self, owner: "_FaultInjectingAsyncClient", inner: Any) -> None:
         self._owner = owner
         self._inner = inner
 
@@ -1281,7 +1279,7 @@ _DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
 class _MockLeaseGrant:
     __slots__ = ("_broker", "generation", "slot_index")
 
-    def __init__(self, broker: _MockBroker | None = None, slot_index: int = 0, generation: int = 1) -> None:
+    def __init__(self, broker: "_MockBroker | None" = None, slot_index: int = 0, generation: int = 1) -> None:
         self._broker = broker
         self.slot_index = slot_index
         self.generation = generation

@@ -1,7 +1,5 @@
 """Unit tests for DI v3 DIContext runtime resolution, concurrency, and LIFO teardown."""
 
-from __future__ import annotations
-
 import asyncio
 import contextvars
 import inspect

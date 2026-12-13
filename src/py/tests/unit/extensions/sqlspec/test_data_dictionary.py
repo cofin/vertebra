@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec adapter data dictionaries."""
 
-from __future__ import annotations
-
 import importlib
 from collections.abc import Mapping
 from typing import Any

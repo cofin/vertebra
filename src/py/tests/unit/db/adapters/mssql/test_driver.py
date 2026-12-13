@@ -1,7 +1,5 @@
 """Unit tests for MSSQL sync and async drivers, loopback wire execution, and leases."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import sys

@@ -1,7 +1,5 @@
 """Unit tests for Valkey queue backend validation and sync/async Valkey queue store lifecycle."""
 
-from __future__ import annotations
-
 import collections
 import sys
 import time

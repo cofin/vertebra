@@ -1,7 +1,5 @@
 """Shared loopback TDS wire helpers for MSSQL adapter unit tests."""
 
-from __future__ import annotations
-
 import contextlib
 import socket
 import struct

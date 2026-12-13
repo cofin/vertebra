@@ -1,7 +1,5 @@
 """Offline unit tests for standalone SQL, SQLAlchemy `+vtb`, and SQLSpec benchmark comparators."""
 
-from __future__ import annotations
-
 import asyncio
 import types
 from pathlib import Path
@@ -735,7 +733,7 @@ def _install_oracle_recording_drivers(
         def __init__(self, config: OracleConfig) -> None:
             sync_configs.append(config)
 
-        def __enter__(self) -> _RecordingSyncOracleDriver:
+        def __enter__(self) -> "_RecordingSyncOracleDriver":
             return self
 
         def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
@@ -748,7 +746,7 @@ def _install_oracle_recording_drivers(
         def __init__(self, config: OracleConfig) -> None:
             async_configs.append(config)
 
-        async def __aenter__(self) -> _RecordingAsyncOracleDriver:
+        async def __aenter__(self) -> "_RecordingAsyncOracleDriver":
             return self
 
         async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:

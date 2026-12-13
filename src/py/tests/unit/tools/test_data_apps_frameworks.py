@@ -1,7 +1,5 @@
 """Offline unit tests for framework baseline data benchmark apps."""
 
-from __future__ import annotations
-
 import asyncio
 import importlib
 import io

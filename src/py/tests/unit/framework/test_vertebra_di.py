@@ -1,7 +1,5 @@
 """Unit tests for Vertebra DI v3 root registry, app context lifecycle, State seed, and exports."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 from collections.abc import AsyncGenerator, Generator
@@ -374,7 +372,7 @@ def test_extend_dependencies_and_imperative_plugin_preserve_app_singletons() -> 
     assert builds == 1
 
     class _DynamicDepPlugin(InitPlugin):
-        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
             @provide(scope="app")
             def make_box() -> _AppConfigBox:
                 return _AppConfigBox("from-plugin")

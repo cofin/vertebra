@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec base drivers, adapter configs, and session contexts."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import importlib

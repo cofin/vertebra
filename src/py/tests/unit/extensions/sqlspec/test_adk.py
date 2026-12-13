@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec shared ADK store contracts and settings validation."""
 
-from __future__ import annotations
-
 from collections import UserDict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path

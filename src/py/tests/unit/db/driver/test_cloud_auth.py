@@ -1,7 +1,5 @@
 """Unit tests for AWS IAM and Azure Entra token providers, credential chains, and RDS CA PEM."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import hashlib

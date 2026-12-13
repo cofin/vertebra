@@ -1,7 +1,5 @@
 """Unit tests for DatabaseRegistry URL parsing, pool isolation, lazy exports, and shared SHM broker resolution."""
 
-from __future__ import annotations
-
 import importlib
 import multiprocessing as mp
 import os
@@ -532,7 +530,7 @@ def test_size_variables_bound_a_created_segment(clean_env: pytest.MonkeyPatch) -
         broker.unlink()
 
 
-def _child_takes_a_lease(results: mp.Queue[tuple[str | None, int, bool]]) -> None:
+def _child_takes_a_lease(results: "mp.Queue[tuple[str | None, int, bool]]") -> None:
     """Resolve the default broker in a spawned process, take one lease, and report the segment name."""
     broker = DatabaseRegistry._resolve_default_broker(4, 0)
     grant = broker.try_acquire(os.getpid())

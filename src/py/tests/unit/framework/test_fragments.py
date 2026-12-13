@@ -1,7 +1,5 @@
 """Tests for FragmentEngine, ComponentResponse, cycle-safe CSS DFS, island XSS escaping, and vite_fragment."""
 
-from __future__ import annotations
-
 import asyncio
 from typing import Any, cast
 
@@ -41,7 +39,7 @@ class _SyncStubSSR:
         return None
 
     @classmethod
-    def from_config(cls, config: SSRConfig) -> _SyncStubSSR:
+    def from_config(cls, config: SSRConfig) -> "_SyncStubSSR":
         _ = config
         return cls()
 
@@ -64,7 +62,7 @@ class _AsyncStubSSR:
         return None
 
     @classmethod
-    def from_config(cls, config: SSRConfig) -> _AsyncStubSSR:
+    def from_config(cls, config: SSRConfig) -> "_AsyncStubSSR":
         _ = config
         return cls()
 
@@ -278,7 +276,7 @@ async def test_fragment_engine_cancelled_half_open_probe_does_not_wedge_breaker(
             return None
 
         @classmethod
-        def from_config(cls, config: SSRConfig) -> _CancellableFragmentSSR:
+        def from_config(cls, config: SSRConfig) -> "_CancellableFragmentSSR":
             _ = config
             return cls()
 

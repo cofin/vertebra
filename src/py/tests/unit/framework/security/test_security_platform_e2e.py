@@ -1,7 +1,5 @@
 """End-to-end integration tests exercising all Spec 4 Security Platform pillars inside SyncTestClient and AsyncTestClient."""
 
-from __future__ import annotations
-
 import json
 import re
 import sys

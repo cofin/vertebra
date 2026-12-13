@@ -1,7 +1,5 @@
 """Unit tests for VertebraPlugin, anyio-compatible AsgiRunner, and BuildOrchestrator ecosystem export."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import os
@@ -872,7 +870,7 @@ def test_litestar_plugin_never_mutates_litestar_class_attribute() -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize("store_kind", ["valkey", "redis"])
 async def test_valkey_and_redis_store_operations_isolation_and_invalidation(
-    resp3_server: Resp3FakeServer,
+    resp3_server: "Resp3FakeServer",
     store_kind: str,
 ) -> None:
     """Verify ValkeyStore and RedisStore satisfy Litestar Store protocol, prefix isolation, and L1 invalidation."""

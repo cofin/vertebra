@@ -1,7 +1,5 @@
 """Unit tests for free-threaded Python 3.14t GIL declaration and Headers key interning."""
 
-from __future__ import annotations
-
 import os
 import subprocess
 import sys

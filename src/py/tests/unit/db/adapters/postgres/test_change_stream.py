@@ -1,7 +1,5 @@
 """Unit tests for PostgreSQL EventSessionRegistry and AsyncPostgresChangeStreamSource."""
 
-from __future__ import annotations
-
 import asyncio
 import re
 from typing import Any

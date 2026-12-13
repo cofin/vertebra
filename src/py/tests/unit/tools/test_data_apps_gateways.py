@@ -1,7 +1,5 @@
 """Unit tests for RSGI, ASGI, and WSGI TechEmpower data benchmark apps."""
 
-from __future__ import annotations
-
 import asyncio
 import io
 import sys

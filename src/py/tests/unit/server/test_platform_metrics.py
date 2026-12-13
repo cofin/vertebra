@@ -1,7 +1,5 @@
 """Unit tests for HealthProbeServer Prometheus /metrics exposition and worker probe CLI options."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import pytest

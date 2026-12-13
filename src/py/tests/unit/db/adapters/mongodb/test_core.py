@@ -1,7 +1,5 @@
 """Unit tests for MongoDB adapter core helpers: OIDC adaptation, client kwargs, Arrow schema, and native loader."""
 
-from __future__ import annotations
-
 import sys
 from typing import Any
 

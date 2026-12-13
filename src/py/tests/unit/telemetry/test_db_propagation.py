@@ -1,7 +1,5 @@
 """Unit tests for Vertebra zero-RTT DB trace propagation, sqlcommenter, and SQL sanitization."""
 
-from __future__ import annotations
-
 from vertebra.telemetry import SqlTracePropagator, TraceContext
 
 

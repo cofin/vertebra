@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec BigQuery adapter, driver, cursor, and cache-hit execution."""
 
-from __future__ import annotations
-
 import asyncio
 import subprocess
 import sys
@@ -664,7 +662,7 @@ def test_resolve_bigquery_config_forwards_token_cache(source_kind: str) -> None:
 class _RecordingBigQuerySyncCursor:
     """PEP 249 cursor adapter recording calls onto `_RecordingBigQuerySyncNative`."""
 
-    def __init__(self, driver: _RecordingBigQuerySyncNative) -> None:
+    def __init__(self, driver: "_RecordingBigQuerySyncNative") -> None:
         self._driver = driver
         self.description: tuple[tuple[Any, ...], ...] | None = None
         self.rowcount: int = -1
@@ -710,7 +708,7 @@ class _RecordingBigQuerySyncCursor:
 class _RecordingBigQueryAsyncCursor:
     """Async PEP 249 cursor adapter recording calls onto `_RecordingBigQueryAsyncNative`."""
 
-    def __init__(self, driver: _RecordingBigQueryAsyncNative) -> None:
+    def __init__(self, driver: "_RecordingBigQueryAsyncNative") -> None:
         self._driver = driver
         self.description: tuple[tuple[Any, ...], ...] | None = None
         self.rowcount: int = -1

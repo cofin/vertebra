@@ -1,7 +1,5 @@
 """Unit tests for PostgreSQL native and adapter pipeline execution."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import socket
@@ -548,7 +546,7 @@ _PIPELINE_PROTOCOLS: dict[Literal["sync", "async"], type[Any]] = {
 
 
 @contextlib.asynccontextmanager
-async def _enter_cm(mode: Literal["sync", "async"], cm: Any) -> AsyncIterator[Any]:
+async def _enter_cm(mode: Literal["sync", "async"], cm: Any) -> "AsyncIterator[Any]":
     """Enter a sync or async context manager based strictly on ``mode``."""
     if mode == "async":
         async with cm as value:

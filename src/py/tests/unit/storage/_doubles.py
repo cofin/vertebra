@@ -1,7 +1,5 @@
 """Shared test doubles for GCP OAuth2, metadata server, IAM, and GCS endpoints."""
 
-from __future__ import annotations
-
 import base64
 import json
 import threading

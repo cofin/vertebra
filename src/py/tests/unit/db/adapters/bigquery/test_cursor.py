@@ -1,7 +1,5 @@
 """Unit tests for native BigQuery sync and async cursors and driver cursor matrix."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import threading

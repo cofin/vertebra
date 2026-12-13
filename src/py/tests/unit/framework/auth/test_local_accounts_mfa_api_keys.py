@@ -1,7 +1,5 @@
 """Unit tests for account lifecycle flows, purpose tokens, local password auth, RFC 6238 TOTP MFA, and API keys."""
 
-from __future__ import annotations
-
 import base64
 import threading
 from datetime import UTC, datetime, timedelta

@@ -1,7 +1,5 @@
 """Unit tests for Vertebra GenAI telemetry recorder."""
 
-from __future__ import annotations
-
 from vertebra.telemetry import GenAiRecorder
 
 

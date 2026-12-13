@@ -1,7 +1,5 @@
 """Compiled extension unit tests for ``vertebra._databricks`` over a REST v2.0 loopback."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import json
@@ -400,7 +398,7 @@ def _make_handler(state_box: list[LoopbackDatabricksServer]) -> type[BaseHTTPReq
 
 
 @pytest.fixture
-def loopback_server() -> Iterator[LoopbackDatabricksServer]:
+def loopback_server() -> "Iterator[LoopbackDatabricksServer]":
     """Yield an active loopback Databricks REST v2.0 server and tear it down after the test."""
     state_box: list[LoopbackDatabricksServer] = []
     handler_cls = _make_handler(state_box)

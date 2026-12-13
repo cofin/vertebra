@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec select_to_arrow dispatch and batch streaming."""
 
-from __future__ import annotations
-
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import Any
 

@@ -13,8 +13,6 @@ Covers:
 - Native SQLSpec plugin and CLI import-closure zero-`litestar` gate over module-level imports and loader calls
 """
 
-from __future__ import annotations
-
 import ast
 import functools
 import importlib.util

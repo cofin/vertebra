@@ -1,7 +1,5 @@
 """Unit tests for vertebra.extensions.fastapi, CompiledDependantPlan, and zero-copy DTO fastpath."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import contextlib

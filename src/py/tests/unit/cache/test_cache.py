@@ -1,7 +1,5 @@
 """Public-seam unit tests for the framework-neutral ``vertebra.cache`` package."""
 
-from __future__ import annotations
-
 import inspect
 import subprocess
 import sys
@@ -27,7 +25,7 @@ if TYPE_CHECKING:
 
 
 @contextmanager
-def _shm_segment(prefix: str = "vtb-test-cache") -> Generator[str]:
+def _shm_segment(prefix: str = "vtb-test-cache") -> "Generator[str]":
     segment = f"{prefix}-{uuid.uuid4().hex[:10]}"
     try:
         yield segment
@@ -37,7 +35,7 @@ def _shm_segment(prefix: str = "vtb-test-cache") -> Generator[str]:
         handle.unlink()
 
 
-def _build_backend_url(kind: str, tmp_path: Path, stack: ExitStack) -> tuple[str, str | None]:
+def _build_backend_url(kind: str, tmp_path: "Path", stack: ExitStack) -> tuple[str, str | None]:
     if kind == "memory":
         return "memory://", None
     if kind == "shm":
@@ -151,7 +149,7 @@ def test_missing_native_driver_raises_missing_dependency_error(
     ("backend_kind", "expected"),
     [("memory", "memory"), ("shm", "shm"), ("file", "file"), ("memory+shm", "memory")],
 )
-async def test_cache_store_exposes_scheme(backend_kind: str, expected: str, tmp_path: Path) -> None:
+async def test_cache_store_exposes_scheme(backend_kind: str, expected: str, tmp_path: "Path") -> None:
     """Sync and async stores report the URL scheme of their backing tier, not of the L1 tier."""
     with ExitStack() as stack:
         url, l1_url = _build_backend_url(backend_kind, tmp_path, stack)
@@ -165,7 +163,7 @@ async def test_cache_store_exposes_scheme(backend_kind: str, expected: str, tmp_
 
 
 @pytest.mark.parametrize("scheme", ["redis", "valkey"])
-def test_get_many_pipelines_gets_on_resp_store(scheme: str, resp3_server: Resp3FakeServer) -> None:
+def test_get_many_pipelines_gets_on_resp_store(scheme: str, resp3_server: "Resp3FakeServer") -> None:
     """A Valkey or Redis store answers ``get_many`` with one pipelined ``GET`` per distinct key."""
     url = resp3_server.redis_url if scheme == "redis" else resp3_server.valkey_url
     store = SyncCacheStore(url, key_prefix="vtb:many:")
@@ -184,7 +182,7 @@ def test_get_many_pipelines_gets_on_resp_store(scheme: str, resp3_server: Resp3F
 
 
 @pytest.mark.parametrize("backend_kind", ["memory", "shm", "file", "memory+shm"])
-def test_sync_crud_across_backends(backend_kind: str, tmp_path: Path) -> None:
+def test_sync_crud_across_backends(backend_kind: str, tmp_path: "Path") -> None:
     """SyncCacheStore supports full CRUD, conditional add, batch ops, and stats across backends."""
     with ExitStack() as stack:
         url, l1_url = _build_backend_url(backend_kind, tmp_path, stack)
@@ -222,7 +220,7 @@ def test_sync_crud_across_backends(backend_kind: str, tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "shm", "file", "memory+shm"])
-async def test_async_crud_across_backends(backend_kind: str, tmp_path: Path) -> None:
+async def test_async_crud_across_backends(backend_kind: str, tmp_path: "Path") -> None:
     """AsyncCacheStore supports full async CRUD, conditional add, batch ops, and stats across backends."""
     with ExitStack() as stack:
         url, l1_url = _build_backend_url(backend_kind, tmp_path, stack)
@@ -295,7 +293,7 @@ async def test_async_from_sync_shares_shm_segment() -> None:
 @pytest.mark.parametrize("backend_kind", ["memory", "shm", "file"])
 def test_incr_initializes_default_ttl_and_rejects_non_integer_bytes(
     backend_kind: str,
-    tmp_path: Path,
+    tmp_path: "Path",
 ) -> None:
     """``incr`` initializes missing keys to ``delta`` and raises ``ValueError`` on non-integer bytes."""
     with ExitStack() as stack:
@@ -326,7 +324,7 @@ def test_incr_initializes_default_ttl_and_rejects_non_integer_bytes(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "shm", "file"])
-async def test_async_incr_and_non_integer_rejection(backend_kind: str, tmp_path: Path) -> None:
+async def test_async_incr_and_non_integer_rejection(backend_kind: str, tmp_path: "Path") -> None:
     """Async ``incr`` initializes missing keys with ``default_ttl`` and rejects non-integer bytes."""
     with ExitStack() as stack:
         url, l1_url = _build_backend_url(backend_kind, tmp_path, stack)
@@ -350,7 +348,7 @@ async def test_async_incr_and_non_integer_rejection(backend_kind: str, tmp_path:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "file"])
-async def test_ttl_expiration_and_touch_with_injected_clock(backend_kind: str, tmp_path: Path) -> None:
+async def test_ttl_expiration_and_touch_with_injected_clock(backend_kind: str, tmp_path: "Path") -> None:
     """TTL expiration, non-positive TTL immediate expiry, and ``touch`` honor an injected clock."""
     now = 1000.0
 
@@ -433,7 +431,7 @@ def test_prefix_isolation_on_clear_and_delete_prefix(
     backend_kind: str,
     prefix_a: str,
     prefix_b: str,
-    tmp_path: Path,
+    tmp_path: "Path",
 ) -> None:
     """Distinct ``key_prefix`` stores sharing one backend never clear each other."""
     with ExitStack() as stack:
@@ -716,7 +714,7 @@ class _AsyncRecordingDriver:
 
 
 def _capped_stores(
-    backend_kind: str, tmp_path: Path, stack: ExitStack, clock: Callable[[], float] | None = None
+    backend_kind: str, tmp_path: "Path", stack: ExitStack, clock: "Callable[[], float] | None" = None
 ) -> tuple[SyncCacheStore, AsyncCacheStore]:
     url, _ = _build_backend_url(backend_kind, tmp_path, stack)
     sync_store = SyncCacheStore(url, key_prefix="vtb:capped:", _clock=clock)
@@ -730,7 +728,7 @@ def _capped_stores(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "file"])
-async def test_append_capped_returns_increasing_sequence_and_trims(backend_kind: str, tmp_path: Path) -> None:
+async def test_append_capped_returns_increasing_sequence_and_trims(backend_kind: str, tmp_path: "Path") -> None:
     """``append_capped`` numbers entries from 1 and keeps the newest ``maxlen``, on both store flavors."""
     with ExitStack() as stack:
         sync_store, async_store = _capped_stores(backend_kind, tmp_path, stack)
@@ -744,7 +742,7 @@ async def test_append_capped_returns_increasing_sequence_and_trims(backend_kind:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "file"])
-async def test_read_capped_missing_key_returns_zero_and_empty(backend_kind: str, tmp_path: Path) -> None:
+async def test_read_capped_missing_key_returns_zero_and_empty(backend_kind: str, tmp_path: "Path") -> None:
     """A log that was never appended reads as ``(0, [])``."""
     with ExitStack() as stack:
         sync_store, async_store = _capped_stores(backend_kind, tmp_path, stack)
@@ -754,7 +752,7 @@ async def test_read_capped_missing_key_returns_zero_and_empty(backend_kind: str,
 
 
 @pytest.mark.parametrize("backend_kind", ["memory", "file"])
-def test_append_capped_refreshes_ttl_and_expired_log_restarts(backend_kind: str, tmp_path: Path) -> None:
+def test_append_capped_refreshes_ttl_and_expired_log_restarts(backend_kind: str, tmp_path: "Path") -> None:
     """Each append refreshes the log TTL; an expired log reads as missing and restarts at 1."""
     now = [1000.0]
     with ExitStack() as stack:
@@ -771,7 +769,7 @@ def test_append_capped_refreshes_ttl_and_expired_log_restarts(backend_kind: str,
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "file"])
-async def test_delete_capped_removes_log_and_sequence(backend_kind: str, tmp_path: Path) -> None:
+async def test_delete_capped_removes_log_and_sequence(backend_kind: str, tmp_path: "Path") -> None:
     """Deleting a log removes its entries and restarts its sequence."""
     with ExitStack() as stack:
         sync_store, async_store = _capped_stores(backend_kind, tmp_path, stack)
@@ -782,7 +780,7 @@ async def test_delete_capped_removes_log_and_sequence(backend_kind: str, tmp_pat
         assert await async_store.delete_capped("log") is True
 
 
-def test_capped_calls_bypass_l1(tmp_path: Path) -> None:
+def test_capped_calls_bypass_l1(tmp_path: "Path") -> None:
     """Capped logs never write the L1 tier."""
     with ExitStack() as stack:
         seg = stack.enter_context(_shm_segment("vtb-test-capl1"))
@@ -796,7 +794,7 @@ def test_capped_calls_bypass_l1(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_append_capped_rejects_shm_and_non_positive_maxlen(tmp_path: Path) -> None:
+async def test_append_capped_rejects_shm_and_non_positive_maxlen(tmp_path: "Path") -> None:
     """``shm://`` cannot hold a capped log, and ``maxlen`` must be positive."""
     with _shm_segment("vtb-test-capshm") as seg:
         store = SyncCacheStore(f"shm://{seg}")
@@ -870,7 +868,7 @@ def test_append_capped_is_atomic_across_threads() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("flavor", ["sync", "async"])
-async def test_object_store_add_claims_a_key_once(flavor: str, tmp_path: Path) -> None:
+async def test_object_store_add_claims_a_key_once(flavor: str, tmp_path: "Path") -> None:
     """Object-store ``add`` uses a conditional create, so a second claim of a live key fails."""
     root = tmp_path / f"store-{uuid.uuid4().hex[:8]}"
     root.mkdir()
@@ -892,7 +890,7 @@ async def test_object_store_add_claims_a_key_once(flavor: str, tmp_path: Path) -
 
 
 @pytest.mark.anyio
-async def test_relay_listener_rejects_non_driver_schemes(tmp_path: Path) -> None:
+async def test_relay_listener_rejects_non_driver_schemes(tmp_path: "Path") -> None:
     """Only Redis and Valkey stores can relay; memory and object stores refuse."""
     for url in ("memory://", f"file://{tmp_path}"):
         store = AsyncCacheStore(url)
@@ -986,7 +984,7 @@ class _RacingAsyncObjectStore:
 
 
 @pytest.mark.parametrize("object_backend", ["file", "memory"])
-def test_object_store_add_race_on_expired_key_has_one_winner(object_backend: str, tmp_path: Path) -> None:
+def test_object_store_add_race_on_expired_key_has_one_winner(object_backend: str, tmp_path: "Path") -> None:
     """Two threads reclaiming one expired key: exactly one ``add`` wins and its value survives."""
     import threading
 
@@ -1021,7 +1019,7 @@ def test_object_store_add_race_on_expired_key_has_one_winner(object_backend: str
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("object_backend", ["file", "memory"])
-async def test_async_object_store_add_race_on_expired_key_has_one_winner(object_backend: str, tmp_path: Path) -> None:
+async def test_async_object_store_add_race_on_expired_key_has_one_winner(object_backend: str, tmp_path: "Path") -> None:
     """Two tasks reclaiming one expired key: exactly one ``add`` wins and its value survives."""
     import asyncio
 
@@ -1055,7 +1053,7 @@ async def test_async_object_store_add_race_on_expired_key_has_one_winner(object_
 @pytest.mark.parametrize("flavor", ["sync", "async"])
 @pytest.mark.parametrize("backend_kind", ["memory", "resp", "file"])
 async def test_append_capped_keeps_retained_entries_while_log_ttl_is_refreshed(
-    backend_kind: str, flavor: str, tmp_path: Path, resp3_server: Resp3FakeServer
+    backend_kind: str, flavor: str, tmp_path: "Path", resp3_server: "Resp3FakeServer"
 ) -> None:
     """Appends at t=0 and t=50 with ``ttl=60`` both read back at t=70 and expire together at t=111."""
     now = [1000.0]

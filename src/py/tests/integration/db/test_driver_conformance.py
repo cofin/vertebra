@@ -1,7 +1,5 @@
 """Cross-engine database, analytical, and cache driver contract conformance suite."""
 
-from __future__ import annotations
-
 import contextlib
 import os
 import sys
@@ -364,7 +362,7 @@ class EngineConformanceSpec(FrozenBaseStruct, frozen=True, gc=False):
     container_fixture: str | None = None
     """Optional `pytest-databases` configuration fixture in `conftest.py` used when `VERTEBRA_CONFORMANCE_DOCKER=1`."""
 
-    def bind_scalar_case(self, type_case: ScalarTypeCase) -> Any:
+    def bind_scalar_case(self, type_case: "ScalarTypeCase") -> Any:
         """Encode `type_case.input_value` for engines requiring explicit `JSON` parameter descriptors."""
         if self.engine in {"bigquery", "spanner"} and type_case.comparison_kind == "json":
             return {"type": "JSON", "value": encode_json(type_case.input_value)}

@@ -1,7 +1,5 @@
 """Tests for the js CLI command group."""
 
-from __future__ import annotations
-
 import os
 import tomllib
 from pathlib import Path

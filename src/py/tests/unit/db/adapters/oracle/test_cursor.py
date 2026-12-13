@@ -1,7 +1,5 @@
 """Unit tests for Oracle native sync and async cursors, out binds, and checkout contracts."""
 
-from __future__ import annotations
-
 import gc
 import weakref
 from contextlib import asynccontextmanager
@@ -568,7 +566,7 @@ async def test_oracle_driver_cursor_and_checkout_cursor_contracts(
     """Verify cursor() on pooled/unpooled/tx drivers and checkout_cursor() lifecycle."""
 
     @asynccontextmanager
-    async def _sync_cm(cm: Any) -> AsyncIterator[Any]:
+    async def _sync_cm(cm: Any) -> "AsyncIterator[Any]":
         with cm as value:
             yield value
 

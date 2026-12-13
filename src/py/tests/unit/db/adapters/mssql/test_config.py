@@ -1,7 +1,5 @@
 """Unit tests for MSSQL configuration, URLs, TLS profiles, and Azure Entra authentication."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import msgspec

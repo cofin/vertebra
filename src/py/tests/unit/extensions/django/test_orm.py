@@ -1,7 +1,5 @@
 """Unit tests for Django ORM bridges, ArrowQuerySet, and native database backends."""
 
-from __future__ import annotations
-
 import subprocess
 import sys
 from types import MappingProxyType, ModuleType, SimpleNamespace
@@ -400,7 +398,7 @@ def test_cross_framework_shared_native_pool_and_lease_broker(tmp_path: Any) -> N
     assert isolated_sa.driver is not dj_sqlite.native_driver
 
 
-def test_django_database_wrapper_cursor_select_to_arrow_and_schema(tmp_path: Path) -> None:
+def test_django_database_wrapper_cursor_select_to_arrow_and_schema(tmp_path: "Path") -> None:
     """select_to_arrow and select_to_schema execute SQL via self.cursor() when rows is None."""
     sqlite_wrapper = SQLiteDatabaseWrapper({"NAME": str(tmp_path / "django_select_cursor.db")})
     try:
@@ -589,7 +587,7 @@ def test_django_db_wrapper_is_usable_and_set_autocommit(
     raise_on_execute = False
 
     class _FakeCursor:
-        def __enter__(self) -> _FakeCursor:
+        def __enter__(self) -> "_FakeCursor":
             return self
 
         def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:

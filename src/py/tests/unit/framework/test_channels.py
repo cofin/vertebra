@@ -1,7 +1,5 @@
 """Unit tests for engine-neutral ChannelBus fan-out, replay, notification, and change-source pumps."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 from collections.abc import AsyncIterator, Callable
@@ -175,7 +173,7 @@ class _SpannerChangeStreamCursor:
         self.arraysize = 1
         self._rows: list[tuple[Any, ...]] = []
 
-    async def execute(self, sql: str, params: Any = ()) -> _SpannerChangeStreamCursor:
+    async def execute(self, sql: str, params: Any = ()) -> "_SpannerChangeStreamCursor":
         """Record the change-stream query and buffer one synthetic change-record row."""
         encoded = self._param_encoder(params) if self._param_encoder is not None else None
         self._calls.append((sql, encoded))
@@ -194,7 +192,7 @@ class _SpannerChangeStreamCursor:
         self.rowcount = 1
         return self
 
-    async def executemany(self, sql: str, seq_of_params: Any) -> _SpannerChangeStreamCursor:
+    async def executemany(self, sql: str, seq_of_params: Any) -> "_SpannerChangeStreamCursor":
         """Clear buffered rows and record the parameter batch size."""
         _ = sql
         self._rows = []

@@ -1,7 +1,5 @@
 """Unit and contract tests for transactional email transports and webhooks."""
 
-from __future__ import annotations
-
 import base64
 import email
 import email.message

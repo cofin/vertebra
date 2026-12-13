@@ -1,7 +1,5 @@
 """Unit tests for ``SyncPostgreSQLDriver`` and ``AsyncPostgreSQLDriver`` native execution and lifecycle."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -1075,7 +1073,7 @@ async def test_postgres_shared_open_direct_async_client_options_and_token_retry(
         attempts = 0
 
         class _AuthRetryDirectClient(FakeAsyncPostgresClient):
-            async def connect(self) -> _AuthRetryDirectClient:
+            async def connect(self) -> "_AuthRetryDirectClient":
                 nonlocal attempts
                 attempts += 1
                 if attempts == 1:

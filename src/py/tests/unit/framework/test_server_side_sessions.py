@@ -1,7 +1,5 @@
 """Unit tests for Session, ServerSideSessionConfig, ServerSideSessionMiddleware, and SessionPlugin."""
 
-from __future__ import annotations
-
 import asyncio
 from datetime import timedelta
 from typing import Annotated, Any, cast

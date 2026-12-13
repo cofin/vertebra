@@ -1,7 +1,5 @@
 """Unit tests for native sync and async MSSQL cursors and fetch controls."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import weakref
@@ -554,11 +552,11 @@ async def test_async_mssql_driver_cursor_resolves_initial_entra_token_without_co
         rowcount = 1
         lastrowid = None
 
-        async def execute(self, sql: str, params: Any = None) -> _FakeAsyncCursor:
+        async def execute(self, sql: str, params: Any = None) -> "_FakeAsyncCursor":
             executed.append((sql, params))
             return self
 
-        async def executemany(self, sql: str, seq: Any) -> _FakeAsyncCursor:
+        async def executemany(self, sql: str, seq: Any) -> "_FakeAsyncCursor":
             executed.append((sql, list(seq)))
             return self
 

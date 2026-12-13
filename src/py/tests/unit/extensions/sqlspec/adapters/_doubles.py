@@ -1,7 +1,5 @@
 """Shared SQLSpec adapter unit-test doubles for relational, BigQuery, Postgres, Oracle, and Spanner suites."""
 
-from __future__ import annotations
-
 import base64
 import json
 import math
@@ -799,7 +797,7 @@ class InMemoryBigQueryEngine:
 class SimulatedSyncCursor:
     """PEP 249 cursor adapter over ``SimulatedSyncCoreDriver``."""
 
-    def __init__(self, driver: SimulatedSyncCoreDriver) -> None:
+    def __init__(self, driver: "SimulatedSyncCoreDriver") -> None:
         self._driver = driver
         self.description: tuple[tuple[Any, ...], ...] | None = None
         self.rowcount: int = -1
@@ -845,7 +843,7 @@ class SimulatedSyncCursor:
 class SimulatedAsyncCursor:
     """Async PEP 249 cursor adapter over ``SimulatedAsyncCoreDriver``."""
 
-    def __init__(self, driver: SimulatedAsyncCoreDriver) -> None:
+    def __init__(self, driver: "SimulatedAsyncCoreDriver") -> None:
         self._driver = driver
         self.description: tuple[tuple[Any, ...], ...] | None = None
         self.rowcount: int = -1
@@ -898,7 +896,7 @@ class SimulatedSyncCoreDriver:
         self.dataset_id = engine.dataset_id
         self.last_query_metadata = engine.last_query_metadata
 
-    def connect(self) -> SimulatedSyncCoreDriver:
+    def connect(self) -> "SimulatedSyncCoreDriver":
         return self
 
     def close(self) -> None:
@@ -1063,7 +1061,7 @@ class SimulatedAsyncCoreDriver:
         self.dataset_id = engine.dataset_id
         self.last_query_metadata = engine.last_query_metadata
 
-    async def connect(self) -> SimulatedAsyncCoreDriver:
+    async def connect(self) -> "SimulatedAsyncCoreDriver":
         return self
 
     async def close(self) -> None:

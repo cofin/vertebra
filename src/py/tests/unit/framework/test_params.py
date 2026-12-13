@@ -1,7 +1,5 @@
 """Unit tests for unified parameter/body markers, one-shot msgspec compiler, and codegen unification."""
 
-from __future__ import annotations
-
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence

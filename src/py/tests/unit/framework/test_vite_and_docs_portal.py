@@ -1,7 +1,5 @@
 """Unit tests for Phase 2: AssetManifest, Inertia v3 hardening, QuickJS ESM/timeout, Docs Portal, and WebMCP."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest

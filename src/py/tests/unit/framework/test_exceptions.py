@@ -1,7 +1,5 @@
 """Unit tests for HTTPException hierarchy, WebSocketException, handler lookup, and debug responses."""
 
-from __future__ import annotations
-
 import datetime
 from http import HTTPStatus
 from typing import Any

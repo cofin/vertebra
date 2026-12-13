@@ -1,7 +1,5 @@
 """Unit tests for SyncMongoDBDriver and AsyncMongoDBDriver lifecycle, BSON helpers, queries, and overloads."""
 
-from __future__ import annotations
-
 import importlib
 import sys
 import types
@@ -68,7 +66,7 @@ def _build_stub_bson_module() -> types.ModuleType:
     mod = types.ModuleType("vertebra._mongodb")
     calls: list[dict[str, Any]] = []
 
-    def _encode_bson(doc: Mapping[str, Any]) -> bytes:
+    def _encode_bson(doc: "Mapping[str, Any]") -> bytes:
         return encode_json_bytes(dict(doc))
 
     def _decode_bson(
@@ -95,7 +93,7 @@ def _build_stub_bson_module() -> types.ModuleType:
             return wrapped
         return decoded
 
-    def _bson_size(doc: Mapping[str, Any]) -> int:
+    def _bson_size(doc: "Mapping[str, Any]") -> int:
         return len(_encode_bson(doc))
 
     mod.__dict__.update(

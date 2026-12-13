@@ -1,7 +1,5 @@
 """Unit and loopback tests for native PostgreSQL cursors."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import socket

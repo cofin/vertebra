@@ -1,7 +1,5 @@
 """Unit tests for benchmark CLI matrix filters, preset resolution, driver dispatch, and broker hooks."""
 
-from __future__ import annotations
-
 import json
 import time
 from typing import TYPE_CHECKING, Any
@@ -188,7 +186,7 @@ def test_run_rejects_invalid_open_loop_rate(args: list[str]) -> None:
 
 def test_run_broker_target_invokes_hooks_and_persists_matrix_columns(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    tmp_path: "Path",
 ) -> None:
     """Verify SHM broker target wires BrokerHostHook pre_start/post_stop and persists all 8 matrix columns."""
     lifecycle_events: list[str] = []
@@ -203,7 +201,7 @@ def test_run_broker_target_invokes_hooks_and_persists_matrix_columns(
             host: str = "127.0.0.1",
             port: int = 8000,
             env: dict[str, str] | None = None,
-            hooks: Sequence[Any] | None = None,
+            hooks: "Sequence[Any] | None" = None,
         ) -> None:
             self.cmd = cmd
             self.host = host
@@ -212,7 +210,7 @@ def test_run_broker_target_invokes_hooks_and_persists_matrix_columns(
             self.hooks = list(hooks) if hooks is not None else []
             recorded_hooks.append(hooks)
 
-        def __enter__(self) -> FakeServerRunner:
+        def __enter__(self) -> "FakeServerRunner":
             for hook in self.hooks:
                 hook.pre_start()
             return self
@@ -221,7 +219,7 @@ def test_run_broker_target_invokes_hooks_and_persists_matrix_columns(
             self,
             exc_type: type[BaseException] | None,
             exc_val: BaseException | None,
-            exc_tb: TracebackType | None,
+            exc_tb: "TracebackType | None",
         ) -> None:
             for hook in reversed(self.hooks):
                 hook.post_stop()
@@ -337,7 +335,7 @@ def test_run_broker_target_invokes_hooks_and_persists_matrix_columns(
 
 def test_run_dispatches_grpc_scenario_to_ghz_driver(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    tmp_path: "Path",
 ) -> None:
     """Verify gRPC targets and scenarios dispatch through create_driver('ghz') with grpc:// URL."""
     dispatched: list[tuple[str, Any]] = []
@@ -346,14 +344,14 @@ def test_run_dispatches_grpc_scenario_to_ghz_driver(
         def __init__(self, **_kwargs: Any) -> None:
             pass
 
-        def __enter__(self) -> FakeServerRunner:
+        def __enter__(self) -> "FakeServerRunner":
             return self
 
         def __exit__(
             self,
             exc_type: type[BaseException] | None,
             exc_val: BaseException | None,
-            exc_tb: TracebackType | None,
+            exc_tb: "TracebackType | None",
         ) -> None:
             return None
 

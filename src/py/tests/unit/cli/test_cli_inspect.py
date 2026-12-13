@@ -1,7 +1,5 @@
 """Unit tests for ``vtb info``, ``vtb routes``, ``vtb schema``, and single entry-point discovery."""
 
-from __future__ import annotations
-
 import importlib.metadata
 import json
 import sys

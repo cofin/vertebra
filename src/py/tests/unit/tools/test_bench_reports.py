@@ -1,7 +1,5 @@
 """Unit tests for tools.benchmarks.reports matrix-aware Rich tables."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import pytest

@@ -1,7 +1,5 @@
 """Unit tests for cloud dialer retry, backoff, and transient error classification."""
 
-from __future__ import annotations
-
 import asyncio
 import io
 import logging

@@ -1,7 +1,5 @@
 """Unit tests for SQLAlchemy 2.1 +vtb dialects, native cursors, and PEP 249 DBAPI integration."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import importlib
@@ -628,13 +626,13 @@ async def test_oracle_get_server_version_info_queries_and_initializes_capabiliti
         description: tuple[tuple[Any, ...], ...] | None
         rowcount: int
 
-        def __init__(self, driver: _SyncOracleVersionDriver) -> None:
+        def __init__(self, driver: "_SyncOracleVersionDriver") -> None:
             self._driver = driver
             self._rows = []
             self.description = None
             self.rowcount = -1
 
-        def execute(self, sql: str, parameters: Any = ()) -> _SyncOracleVersionCursor:
+        def execute(self, sql: str, parameters: Any = ()) -> "_SyncOracleVersionCursor":
             rows, cols = self._driver.execute_with_description(sql, parameters)
             self._rows = list(rows)
             self.description = tuple((c, None, None, None, None, None, None) for c in cols) if cols else None
@@ -690,13 +688,13 @@ async def test_oracle_get_server_version_info_queries_and_initializes_capabiliti
         description: tuple[tuple[Any, ...], ...] | None
         rowcount: int
 
-        def __init__(self, driver: _AsyncOracleVersionDriver) -> None:
+        def __init__(self, driver: "_AsyncOracleVersionDriver") -> None:
             self._driver = driver
             self._rows = []
             self.description = None
             self.rowcount = -1
 
-        async def execute(self, sql: str, parameters: Any = ()) -> _AsyncOracleVersionCursor:
+        async def execute(self, sql: str, parameters: Any = ()) -> "_AsyncOracleVersionCursor":
             rows, cols = await self._driver.execute_with_description(sql, parameters)
             self._rows = list(rows)
             self.description = tuple((c, None, None, None, None, None, None) for c in cols) if cols else None
@@ -836,7 +834,7 @@ async def test_oracle_execution_context_returning_into_cursor_var(asynchronous: 
         description: tuple[tuple[Any, ...], ...] | None
         rowcount: int
 
-        def __init__(self, driver: _SyncOracleReturningDriver) -> None:
+        def __init__(self, driver: "_SyncOracleReturningDriver") -> None:
             self._driver = driver
             self._rows = []
             self.description = None
@@ -845,7 +843,7 @@ async def test_oracle_execution_context_returning_into_cursor_var(asynchronous: 
         def var(self, type_code: Any, size: int = 0, arraysize: int = 1, outconverter: Any = None) -> _FakeOutVar:
             return self._driver.var(type_code, size=size, arraysize=arraysize, outconverter=outconverter)
 
-        def execute(self, sql: str, parameters: Any = ()) -> _SyncOracleReturningCursor:
+        def execute(self, sql: str, parameters: Any = ()) -> "_SyncOracleReturningCursor":
             rows, cols = self._driver.execute_with_description(sql, parameters)
             self._rows = list(rows)
             self.description = tuple((c, None, None, None, None, None, None) for c in cols) if cols else None
@@ -908,7 +906,7 @@ async def test_oracle_execution_context_returning_into_cursor_var(asynchronous: 
         description: tuple[tuple[Any, ...], ...] | None
         rowcount: int
 
-        def __init__(self, driver: _AsyncOracleReturningDriver) -> None:
+        def __init__(self, driver: "_AsyncOracleReturningDriver") -> None:
             self._driver = driver
             self._rows = []
             self.description = None
@@ -917,7 +915,7 @@ async def test_oracle_execution_context_returning_into_cursor_var(asynchronous: 
         def var(self, type_code: Any, size: int = 0, arraysize: int = 1, outconverter: Any = None) -> _FakeOutVar:
             return self._driver.var(type_code, size=size, arraysize=arraysize, outconverter=outconverter)
 
-        async def execute(self, sql: str, parameters: Any = ()) -> _AsyncOracleReturningCursor:
+        async def execute(self, sql: str, parameters: Any = ()) -> "_AsyncOracleReturningCursor":
             rows, cols = await self._driver.execute_with_description(sql, parameters)
             self._rows = list(rows)
             self.description = tuple((c, None, None, None, None, None, None) for c in cols) if cols else None
@@ -1538,7 +1536,7 @@ async def test_sqlite_sqlalchemy_begin_nested_savepoint_and_outer_rollback(tmp_p
 class _MockLeaseGrant:
     __slots__ = ("_broker", "generation", "slot_index")
 
-    def __init__(self, broker: _MockBroker | None = None, slot_index: int = 0, generation: int = 1) -> None:
+    def __init__(self, broker: "_MockBroker | None" = None, slot_index: int = 0, generation: int = 1) -> None:
         self._broker = broker
         self.slot_index = slot_index
         self.generation = generation
@@ -1677,7 +1675,7 @@ class _FakeMSSQLProtocolError(Exception):
 class _FakeMSSQLProtocolCursor:
     """Minimal PEP 249 sync cursor backed by _FakeMSSQLSyncProtocolDriver."""
 
-    def __init__(self, driver: _FakeMSSQLSyncProtocolDriver) -> None:
+    def __init__(self, driver: "_FakeMSSQLSyncProtocolDriver") -> None:
         self._driver = driver
         self._rows: list[tuple[Any, ...]] = []
         self._pos = 0
@@ -1685,7 +1683,7 @@ class _FakeMSSQLProtocolCursor:
         self.rowcount = -1
         self.arraysize = 1
 
-    def execute(self, sql: str, parameters: Any = ()) -> _FakeMSSQLProtocolCursor:
+    def execute(self, sql: str, parameters: Any = ()) -> "_FakeMSSQLProtocolCursor":
         self._rows, self.description = self._driver.execute_with_description(sql, parameters)
         self._pos = 0
         self.rowcount = len(self._rows)
@@ -1742,7 +1740,7 @@ class _FakeMSSQLAsyncProtocolCursor:
     def rowcount(self) -> int:
         return self._sync.rowcount
 
-    async def execute(self, sql: str, parameters: Any = ()) -> _FakeMSSQLAsyncProtocolCursor:
+    async def execute(self, sql: str, parameters: Any = ()) -> "_FakeMSSQLAsyncProtocolCursor":
         self._sync.execute(sql, parameters)
         return self
 

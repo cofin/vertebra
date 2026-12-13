@@ -1,7 +1,5 @@
 """Shared SQLSpec unit-test doubles for cursors, streams, pools, and native bind connections."""
 
-from __future__ import annotations
-
 import contextlib
 import sqlite3
 from contextlib import asynccontextmanager
@@ -156,7 +154,7 @@ class RecordingSyncCursor:
         self.rowcount = 1
         return self
 
-    def executemany(self, sql: str, parameter_sets: Iterable[Any]) -> Self:
+    def executemany(self, sql: str, parameter_sets: "Iterable[Any]") -> Self:
         """Record a batched executemany call and update rowcount."""
         batch = list(parameter_sets)
         if self._group_call_args:
@@ -231,7 +229,7 @@ class RecordingAsyncCursor:
         self.rowcount = 1
         return self
 
-    async def executemany(self, sql: str, parameter_sets: Iterable[Any]) -> Self:
+    async def executemany(self, sql: str, parameter_sets: "Iterable[Any]") -> Self:
         """Record a batched async executemany call and update rowcount."""
         batch = list(parameter_sets)
         if self._group_call_args:
@@ -480,7 +478,7 @@ class FakeSyncPool:
         self.events: list[str] = events if events is not None else []
 
     @contextlib.contextmanager
-    def get_connection(self) -> Generator[Any, None, None]:
+    def get_connection(self) -> "Generator[Any, None, None]":
         """Yield a sync connection and record acquire and release lifecycle events."""
         conn = self._conn_or_factory() if callable(self._conn_or_factory) else self._conn_or_factory
         self.events.append("sync_acquire")
@@ -503,7 +501,7 @@ class FakeAsyncPool:
         self.events: list[str] = events if events is not None else []
 
     @contextlib.asynccontextmanager
-    async def get_connection(self) -> AsyncGenerator[Any, None]:
+    async def get_connection(self) -> "AsyncGenerator[Any, None]":
         """Yield an async connection and record acquire and release lifecycle events."""
         conn = self._conn_or_factory() if callable(self._conn_or_factory) else self._conn_or_factory
         self.events.append("async_acquire")
@@ -518,7 +516,7 @@ class _NativeBindCursor:
 
     def __init__(
         self,
-        port: NativeBindConnection,
+        port: "NativeBindConnection",
         cursor: sqlite3.Cursor,
         *,
         lazy_begin: bool = False,
@@ -706,7 +704,7 @@ class NativeBindConnection:
         self,
         exc_type: type[BaseException] | None,
         exc: BaseException | None,
-        tb: TracebackType | None,
+        tb: "TracebackType | None",
     ) -> None:
         return None
 
@@ -743,7 +741,7 @@ class RecordingSyncNativeDriver(SyncDatabaseDriver[Any]):
     def execute_many(
         self,
         sql: str,
-        parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]] = (),
+        parameter_sets: "Sequence[Sequence[Any] | Mapping[str, Any]]" = (),
         **kwargs: Any,
     ) -> int:
         _ = kwargs
@@ -808,7 +806,7 @@ class RecordingAsyncNativeDriver(AsyncDatabaseDriver[Any]):
     async def execute_many(
         self,
         sql: str,
-        parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]] = (),
+        parameter_sets: "Sequence[Sequence[Any] | Mapping[str, Any]]" = (),
         **kwargs: Any,
     ) -> int:
         _ = kwargs
@@ -921,7 +919,7 @@ async def make_async_items_config(
 
 
 @asynccontextmanager
-async def enter_context(mode: Literal["sync", "async"], cm: Any) -> AsyncGenerator[Any, None]:
+async def enter_context(mode: Literal["sync", "async"], cm: Any) -> "AsyncGenerator[Any, None]":
     """Enter a sync or async context manager based strictly on ``mode``."""
     if mode == "async":
         async with cm as value:
@@ -947,7 +945,7 @@ class LazySyncStreamDriver(SQLiteSyncDriver):
         class _LazyIter:
             column_types = {"id": "INTEGER", "name": "TEXT"}
 
-            def __iter__(self) -> _LazyIter:
+            def __iter__(self) -> "_LazyIter":
                 return self
 
             def __next__(self) -> dict[str, Any]:
@@ -980,7 +978,7 @@ class LazyAsyncStreamDriver(SQLiteAsyncDriver):
         class _AsyncLazyIter:
             column_types = {"id": "INTEGER", "name": "TEXT"}
 
-            def __aiter__(self) -> _AsyncLazyIter:
+            def __aiter__(self) -> "_AsyncLazyIter":
                 return self
 
             async def __anext__(self) -> dict[str, Any]:

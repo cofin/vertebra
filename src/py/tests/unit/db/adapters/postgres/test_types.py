@@ -1,7 +1,5 @@
 """Unit tests for owned PostgreSQL value records and query result invariants."""
 
-from __future__ import annotations
-
 import socket
 from decimal import Decimal
 from typing import Any, cast

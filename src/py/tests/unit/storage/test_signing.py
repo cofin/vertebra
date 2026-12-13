@@ -1,7 +1,5 @@
 """Unit tests for default UTC timestamp handling across storage URL signing functions."""
 
-from __future__ import annotations
-
 import base64
 import calendar
 import hashlib
@@ -184,7 +182,7 @@ class _KeylessSignBlobServer:
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self.base_url = f"http://127.0.0.1:{self._server.server_port}"
 
-    def __enter__(self) -> _KeylessSignBlobServer:
+    def __enter__(self) -> "_KeylessSignBlobServer":
         self._thread.start()
         return self
 

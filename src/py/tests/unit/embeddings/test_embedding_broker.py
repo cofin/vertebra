@@ -1,7 +1,5 @@
 """Unit tests for EmbeddingBroker, GemmaEmbedder, FastEmbedder, StaticEmbedder, and 3.14t/3.15t quarantine."""
 
-from __future__ import annotations
-
 import asyncio
 import math
 import os

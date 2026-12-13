@@ -1,7 +1,5 @@
 """Unit tests for Cloud SQL and AlloyDB zero-sidecar mTLS dialers."""
 
-from __future__ import annotations
-
 import contextlib
 import socket
 import ssl

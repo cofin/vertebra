@@ -1,7 +1,5 @@
 """Unit tests for Vertebra litestar-email SES backend with native SigV4 signing."""
 
-from __future__ import annotations
-
 import socket
 import subprocess
 import sys

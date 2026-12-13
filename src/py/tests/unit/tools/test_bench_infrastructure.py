@@ -1,7 +1,5 @@
 """Unit tests for benchmark infrastructure."""
 
-from __future__ import annotations
-
 import shlex
 import subprocess
 import sys

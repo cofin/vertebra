@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec Oracle adapter, sessions, cache-hit, ADK, and event stores."""
 
-from __future__ import annotations
-
 import contextlib
 import subprocess
 import sys
@@ -63,7 +61,7 @@ from vertebra.utils.serializers import decode_json, decode_msgpack
 class _FakeOracleCursor:
     """Minimal sync Oracle cursor double backed by `_FakeOracleClient`."""
 
-    def __init__(self, client: _FakeOracleClient) -> None:
+    def __init__(self, client: "_FakeOracleClient") -> None:
         self._client = client
         self.description: tuple[tuple[Any, ...], ...] | None = None
         self.rowcount: int = -1
@@ -128,7 +126,7 @@ class _FakeOracleSessionlessCursor(_FakeOracleCursor):
 class _FakeAsyncOracleCursor:
     """Minimal async Oracle cursor double backed by `_FakeAsyncOracleClient`."""
 
-    def __init__(self, client: _FakeAsyncOracleClient) -> None:
+    def __init__(self, client: "_FakeAsyncOracleClient") -> None:
         self._client = client
         self.description: tuple[tuple[Any, ...], ...] | None = None
         self.rowcount: int = -1

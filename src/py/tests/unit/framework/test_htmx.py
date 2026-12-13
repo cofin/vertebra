@@ -1,7 +1,5 @@
 """Unit tests for HTMXPlugin, HTMXRequest injection, and HTMXResponse header encoding."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import msgspec

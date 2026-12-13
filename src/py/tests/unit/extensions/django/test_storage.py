@@ -1,7 +1,5 @@
 """Unit tests for DjangoStorage integrity digests, file operations, and migrations."""
 
-from __future__ import annotations
-
 import hashlib
 import io
 import subprocess
@@ -42,7 +40,7 @@ class _ChunkRecordingUpload(_UploadedFileBase):
         super().__init__(io.BytesIO(payload), name="upload.bin", size=len(payload))
         self.consumed: list[bytes] = []
 
-    def chunks(self, chunk_size: int | None = None) -> Iterator[bytes]:
+    def chunks(self, chunk_size: int | None = None) -> "Iterator[bytes]":
         """Yield the parent chunks while recording each one."""
         for chunk in super().chunks(chunk_size):
             self.consumed.append(chunk)

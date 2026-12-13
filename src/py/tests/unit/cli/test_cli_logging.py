@@ -1,7 +1,5 @@
 """Tests for Vertebra CLI logging configuration."""
 
-from __future__ import annotations
-
 import logging
 import sys
 from collections.abc import Generator

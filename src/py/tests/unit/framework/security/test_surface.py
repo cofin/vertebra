@@ -1,7 +1,5 @@
 """Unit tests for MCPSurfaceMiddleware and normalized exclude-path matching."""
 
-from __future__ import annotations
-
 from collections.abc import MutableMapping
 from typing import Any
 

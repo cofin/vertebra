@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec Spanner adapter, driver, cursor, and cache-hit execution."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import json
@@ -705,7 +703,7 @@ def _make_spanner_error(message: str, code: int | None = None) -> SpannerError:
 class _RecordingSyncSnapshot:
     """Offline synchronous snapshot handle for ``SpannerSyncConfig.provide_session`` tests."""
 
-    def __init__(self, parent: _RecordingSpannerSyncNative, staleness: StalenessBound | None) -> None:
+    def __init__(self, parent: "_RecordingSpannerSyncNative", staleness: StalenessBound | None) -> None:
         self.parent = parent
         self.staleness = staleness
         self.closed = False
@@ -832,7 +830,7 @@ class _RecordingSpannerSyncNative:
 class _RecordingAsyncSnapshot:
     """Offline asynchronous snapshot handle for ``SpannerAsyncConfig.provide_session`` tests."""
 
-    def __init__(self, parent: _RecordingSpannerAsyncNative, staleness: StalenessBound | None) -> None:
+    def __init__(self, parent: "_RecordingSpannerAsyncNative", staleness: StalenessBound | None) -> None:
         self.parent = parent
         self.staleness = staleness
         self.closed = False

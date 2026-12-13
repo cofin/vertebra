@@ -1,7 +1,5 @@
 """Unit tests for DataFusionEngine configuration, table registration, object store reads, and memfd SCM_RIGHTS."""
 
-from __future__ import annotations
-
 import os
 import re
 import socket
@@ -241,7 +239,7 @@ def test_datafusion_session_config_propagates_partitions_and_memory(
         def __init__(self) -> None:
             self.partitions: int | None = None
 
-        def with_target_partitions(self, partitions: int) -> _FakeSessionConfig:
+        def with_target_partitions(self, partitions: int) -> "_FakeSessionConfig":
             self.partitions = partitions
             return self
 
@@ -249,7 +247,7 @@ def test_datafusion_session_config_propagates_partitions_and_memory(
         def __init__(self) -> None:
             self.memory_bytes: int | None = None
 
-        def with_fair_spill_pool(self, size_bytes: int) -> _FakeRuntimeEnvBuilder:
+        def with_fair_spill_pool(self, size_bytes: int) -> "_FakeRuntimeEnvBuilder":
             self.memory_bytes = size_bytes
             return self
 

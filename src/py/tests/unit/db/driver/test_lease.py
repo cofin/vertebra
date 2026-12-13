@@ -1,7 +1,5 @@
 """Unit tests for sync and async driver broker lease acquisition, attachment, and release."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import time

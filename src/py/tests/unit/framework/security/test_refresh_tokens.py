@@ -1,7 +1,5 @@
 """Public-seam unit tests for refresh-token stores, services, cookies, and token-pair lifecycle."""
 
-from __future__ import annotations
-
 import base64
 import hashlib
 from collections.abc import Awaitable, Callable

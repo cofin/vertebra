@@ -1,7 +1,5 @@
 """Unit tests for Google Cloud Spanner transactions, abort retries, and commit delay propagation."""
 
-from __future__ import annotations
-
 import asyncio
 import time as _time
 from collections.abc import Callable

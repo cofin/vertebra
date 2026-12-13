@@ -1,7 +1,5 @@
 """Unit tests for SQLSpec ObjectStoreProtocol storage, Arrow streaming pipelines, and DirectRouteDispatcher responses."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import hashlib
@@ -123,7 +121,7 @@ class _SQLSpecRangeServer:
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self.endpoint = f"http://127.0.0.1:{self._server.server_port}"
 
-    def __enter__(self) -> _SQLSpecRangeServer:
+    def __enter__(self) -> "_SQLSpecRangeServer":
         self._thread.start()
         return self
 

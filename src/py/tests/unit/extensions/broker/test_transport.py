@@ -1,7 +1,5 @@
 """Tests for SyncBrokerTransport, AsyncBrokerTransport, SyncSessionBroker, and DBRPC wire frames."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import os
@@ -310,7 +308,7 @@ def test_broker_dialect_tags_cover_all_nine_sql_dialects(dialect: str) -> None:
     sql = "SELECT * FROM events WHERE tenant_id = :tenant_id"
     compiled_count = 0
 
-    def _compile_for(target_dialect: str) -> Callable[[str], tuple[str, tuple[str, ...]]]:
+    def _compile_for(target_dialect: str) -> "Callable[[str], tuple[str, tuple[str, ...]]]":
         def _inner(_raw: str) -> tuple[str, tuple[str, ...]]:
             nonlocal compiled_count
             compiled_count += 1

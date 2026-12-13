@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec ChangeFeed event backends and pumps."""
 
-from __future__ import annotations
-
 import asyncio
 import threading
 import time

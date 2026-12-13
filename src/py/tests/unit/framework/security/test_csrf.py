@@ -1,7 +1,5 @@
 """Unit tests for CsrfMiddleware token signing, header/cookie verification, and path exclusions."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import pytest

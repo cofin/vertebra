@@ -1,7 +1,5 @@
 """Unit tests for zero-copy WsgiInput, WsgiFileWrapper pathsend delegation, and WsgiAdapter."""
 
-from __future__ import annotations
-
 import io
 from pathlib import Path
 from typing import Any

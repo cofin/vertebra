@@ -1,7 +1,5 @@
 """Unit tests for Vertebra platform z-pages, health probes, lame-duck handling, and worker loop telemetry."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import http.client
@@ -242,7 +240,7 @@ class _WorkerSignalingRecorder(EventLoopRecorder):
 
     __slots__ = ("first_sample",)
 
-    created: list[_WorkerSignalingRecorder] = []
+    created: "list[_WorkerSignalingRecorder]" = []
 
     def __init__(self, max_samples: int = 1024, *, emit_otel: bool = False) -> None:
         super().__init__(max_samples, emit_otel=emit_otel)
@@ -898,7 +896,7 @@ class _RecordingAdapter:
     """Platform adapter double remembering every registry it configured."""
 
     name = "recording"
-    configured: list[tuple[_RecordingAdapter, ZPagesRegistry]] = []
+    configured: "list[tuple[_RecordingAdapter, ZPagesRegistry]]" = []
 
     def configure_server(self, zpages: ZPagesRegistry, quota: CgroupQuota) -> None:
         assert quota.effective_workers >= 1

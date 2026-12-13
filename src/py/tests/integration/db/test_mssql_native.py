@@ -1,7 +1,5 @@
 """Live SQL Server (TDS 7.4) native protocol, LOB, Arrow BulkLoad, pipeline, savepoint, and ATTENTION suite."""
 
-from __future__ import annotations
-
 import os
 import threading
 import time

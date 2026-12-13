@@ -1,7 +1,5 @@
 """End-to-end tests for BackgroundResponse after-response execution and async on_direct_submit hooks."""
 
-from __future__ import annotations
-
 import asyncio
 import functools
 import inspect

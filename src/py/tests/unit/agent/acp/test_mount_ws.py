@@ -1,7 +1,5 @@
 """In-process WebSocket and HTTP mount tests for ACPMount via SyncTestClient and AsyncTestClient."""
 
-from __future__ import annotations
-
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 

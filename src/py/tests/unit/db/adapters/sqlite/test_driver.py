@@ -1,7 +1,5 @@
 """Unit tests for SQLite sync and async drivers, RETURNING transactions, hydration, and Arrow loads."""
 
-from __future__ import annotations
-
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -147,7 +145,7 @@ async def test_sqlite_fetch_structs(mode: Literal["sync", "async"]) -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_execute_returning_commits_affected_rows(mode: Literal["sync", "async"], tmp_path: Path) -> None:
+async def test_execute_returning_commits_affected_rows(mode: Literal["sync", "async"], tmp_path: "Path") -> None:
     """Complete RETURNING statements before committing and report their affected counts."""
     driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
     config = SQLiteConfig(database=tmp_path / f"returning_{mode}.db")
@@ -176,7 +174,7 @@ async def test_execute_returning_commits_affected_rows(mode: Literal["sync", "as
 @pytest.mark.parametrize("commit_transaction", [False, True], ids=["rollback", "commit"])
 async def test_execute_returning_respects_transaction(
     mode: Literal["sync", "async"],
-    tmp_path: Path,
+    tmp_path: "Path",
     commit_transaction: bool,
 ) -> None:
     """RETURNING reports counts while the transaction retains control of persistence."""
@@ -212,7 +210,7 @@ async def test_execute_returning_respects_transaction(
         await settle(mode, driver.close())
 
 
-def test_sync_sqlite_driver_connect_reopens_closed_connection_and_reapplies_pragmas(tmp_path: Path) -> None:
+def test_sync_sqlite_driver_connect_reopens_closed_connection_and_reapplies_pragmas(tmp_path: "Path") -> None:
     """Reopening a closed SyncSQLiteDriver restores connectivity, persisted rows, and initialization pragmas."""
     db_file = tmp_path / "reopen.db"
     config = SQLiteConfig(path=str(db_file), busy_timeout_ms=2500, foreign_keys=True)
@@ -231,7 +229,7 @@ def test_sync_sqlite_driver_connect_reopens_closed_connection_and_reapplies_prag
         driver.close()
 
 
-def test_sync_sqlite_driver_serializes_concurrent_multithreaded_operations(tmp_path: Path) -> None:
+def test_sync_sqlite_driver_serializes_concurrent_multithreaded_operations(tmp_path: "Path") -> None:
     """Concurrent multi-threaded SyncSQLiteDriver writes and reads serialize cleanly without corruption."""
     config = SQLiteConfig(path=str(tmp_path / "concurrent.db"), busy_timeout_ms=5000)
     driver = SyncSQLiteDriver(config)
@@ -260,7 +258,7 @@ def test_sync_sqlite_driver_serializes_concurrent_multithreaded_operations(tmp_p
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_driver_queries_take_no_lease_or_statement_cache_entry(
     mode: Literal["sync", "async"],
-    tmp_path: Path,
+    tmp_path: "Path",
 ) -> None:
     """Sync and async SQLite driver query methods leave broker lease and statement-cache counters untouched."""
     driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
@@ -394,7 +392,7 @@ async def test_sqlite_driver_cursor_lazy_begin_opens_transaction(mode: Literal["
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_execute_tuples_returning_autocommits_without_implicit_transaction(
     mode: Literal["sync", "async"],
-    tmp_path: Path,
+    tmp_path: "Path",
 ) -> None:
     """Sync and async execute_tuples with RETURNING run in autocommit outside an explicit transaction."""
     driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
@@ -435,7 +433,7 @@ async def test_execute_tuples_returning_autocommits_without_implicit_transaction
 @pytest.mark.parametrize("commit_transaction", [False, True], ids=["rollback", "commit"])
 async def test_execute_tuples_returning_respects_explicit_transaction(
     mode: Literal["sync", "async"],
-    tmp_path: Path,
+    tmp_path: "Path",
     commit_transaction: bool,
 ) -> None:
     """Sync and async execute_tuples preserve active caller transaction scope until commit or rollback."""
@@ -743,7 +741,7 @@ def test_sqlite_driver_base_mro_slots_and_direct_bound_methods() -> None:
 class _MockLeaseGrant:
     __slots__ = ("_broker", "generation", "slot_index")
 
-    def __init__(self, broker: _MockBroker | None = None, slot_index: int = 0, generation: int = 1) -> None:
+    def __init__(self, broker: "_MockBroker | None" = None, slot_index: int = 0, generation: int = 1) -> None:
         self._broker = broker
         self.slot_index = slot_index
         self.generation = generation
@@ -822,7 +820,7 @@ class _MockBroker:
         return self._statement_cache
 
 
-def test_sqlite_initialization_pragmas_and_no_broker_lease(tmp_path: Path) -> None:
+def test_sqlite_initialization_pragmas_and_no_broker_lease(tmp_path: "Path") -> None:
     """Verify SQLite WAL initialization pragmas, zero broker leases on the query path, and the Arrow SHM threshold."""
     db_file = tmp_path / "test_shm.sqlite3"
     cfg = SQLiteConfig(path=str(db_file), mmap_size=67_108_864, busy_timeout_ms=3000)

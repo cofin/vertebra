@@ -1,7 +1,5 @@
 """Unit tests for DuckDB GCS bearer secret providers and token generation rotation."""
 
-from __future__ import annotations
-
 import json
 from pathlib import Path
 from typing import Any, cast

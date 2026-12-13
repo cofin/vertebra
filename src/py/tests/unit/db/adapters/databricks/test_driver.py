@@ -1,7 +1,5 @@
 """Mode-parametrized unit tests for _DatabricksDriverBase, SyncDatabricksDriver, and AsyncDatabricksDriver."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import sys
@@ -76,7 +74,7 @@ class _FakeSyncCursor:
         self,
         sql: str,
         params: str | Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> _FakeSyncCursor:
+    ) -> "_FakeSyncCursor":
         """Record encoded SQL and parameters."""
         encoded_sql, encoded_json = self.param_encoder(sql, params) if self.param_encoder is not None else (sql, None)
         self.executed.append((encoded_sql, encoded_json))
@@ -87,7 +85,7 @@ class _FakeSyncCursor:
         self,
         sql: str,
         seq_of_params: Sequence[str | Sequence[Any] | Mapping[str, Any]],
-    ) -> _FakeSyncCursor:
+    ) -> "_FakeSyncCursor":
         """Record each parameter set in sequence."""
         for params in seq_of_params:
             self.execute(sql, params)
@@ -195,7 +193,7 @@ class _FakeAsyncCursor:
         self,
         sql: str,
         params: str | Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> _FakeAsyncCursor:
+    ) -> "_FakeAsyncCursor":
         """Record encoded SQL and parameters asynchronously."""
         self._inner.execute(sql, params)
         return self
@@ -204,7 +202,7 @@ class _FakeAsyncCursor:
         self,
         sql: str,
         seq_of_params: Sequence[str | Sequence[Any] | Mapping[str, Any]],
-    ) -> _FakeAsyncCursor:
+    ) -> "_FakeAsyncCursor":
         """Record each parameter set asynchronously."""
         self._inner.executemany(sql, seq_of_params)
         return self

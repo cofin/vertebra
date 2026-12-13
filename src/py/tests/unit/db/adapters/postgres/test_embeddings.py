@@ -1,7 +1,5 @@
 """Unit tests for PostgreSQL embedding pushdown and similarity search."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import pytest
@@ -18,7 +16,7 @@ class _NativeEmbeddingQueryCursor:
     lastrowid: Any | None
     arraysize: int
 
-    def __init__(self, port: _NativeEmbeddingQueryPort) -> None:
+    def __init__(self, port: "_NativeEmbeddingQueryPort") -> None:
         self._port = port
         self.description = None
         self.rowcount = -1
@@ -33,7 +31,7 @@ class _NativeEmbeddingQueryCursor:
         *,
         parameter_oids: Any = None,
         timeout: float | None = None,
-    ) -> _NativeEmbeddingQueryCursor:
+    ) -> "_NativeEmbeddingQueryCursor":
         """Record the statement on the owning pool double and buffer its rows."""
         _ = (parameter_oids, timeout)
         self._port.calls.append((sql, tuple(params) if params is not None else ()))
@@ -42,7 +40,7 @@ class _NativeEmbeddingQueryCursor:
         self.rowcount = len(self._rows)
         return self
 
-    def executemany(self, sql: str, seq_of_params: Any) -> _NativeEmbeddingQueryCursor:
+    def executemany(self, sql: str, seq_of_params: Any) -> "_NativeEmbeddingQueryCursor":
         """Record each parameter set and clear buffered result state."""
         for params in seq_of_params:
             self.execute(sql, params)
@@ -86,7 +84,7 @@ class _NativeEmbeddingQueryPort:
         self.rows = tuple(tuple(r) for r in rows)
         self.calls: list[tuple[str, Any]] = []
 
-    def acquire(self) -> _NativeEmbeddingQueryPort:
+    def acquire(self) -> "_NativeEmbeddingQueryPort":
         """Return the pool port itself to satisfy injected pool validation."""
         return self
 

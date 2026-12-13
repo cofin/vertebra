@@ -1,7 +1,5 @@
 """Unit tests for the Python-to-Rust Pub/Sub publish bridge across Embedded and SHM modes."""
 
-from __future__ import annotations
-
 import struct
 from collections.abc import Buffer, Callable
 from typing import Any, cast

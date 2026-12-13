@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec adapter config generics, typing exports, and cloud auth forwarding."""
 
-from __future__ import annotations
-
 import importlib
 import subprocess
 import sys

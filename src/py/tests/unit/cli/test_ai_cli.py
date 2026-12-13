@@ -1,7 +1,5 @@
 """Unit tests for the consolidated vtb ai (models + mcp) CLI command group."""
 
-from __future__ import annotations
-
 import hashlib
 import importlib
 import sys

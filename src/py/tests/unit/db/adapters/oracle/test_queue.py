@@ -1,7 +1,5 @@
 """Unit tests for Oracle sync and async queue stores, fencing, and extra columns."""
 
-from __future__ import annotations
-
 from typing import Any, Literal, cast
 
 import pytest

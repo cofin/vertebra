@@ -1,7 +1,5 @@
 """Unit tests for hierarchical exception_handlers and hook metadata across routing and Vertebra."""
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from typing import Any, cast
 

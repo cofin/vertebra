@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec StatementStack execution and pipelining."""
 
-from __future__ import annotations
-
 from typing import Any, cast
 
 import pyarrow as pa
@@ -400,11 +398,11 @@ class _AsyncNativeBindConnection:
             def lastrowid(self) -> Any:
                 return cursor.lastrowid
 
-            async def execute(self, sql: str, params: Any = None) -> Cursor:
+            async def execute(self, sql: str, params: Any = None) -> "Cursor":
                 cursor.execute(sql, params)
                 return self
 
-            async def executemany(self, sql: str, param_sets: Any) -> Cursor:
+            async def executemany(self, sql: str, param_sets: Any) -> "Cursor":
                 cursor.executemany(sql, param_sets)
                 return self
 

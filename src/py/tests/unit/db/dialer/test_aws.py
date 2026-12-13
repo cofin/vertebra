@@ -1,7 +1,5 @@
 """Unit tests for AWS RDS, Aurora DSQL, and cross-cloud TLS dialers."""
 
-from __future__ import annotations
-
 import contextlib
 import socket
 import ssl

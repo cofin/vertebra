@@ -1,7 +1,5 @@
 """Unit tests for DuckDB configuration, secret validation, bootstrap guards, and error attributes."""
 
-from __future__ import annotations
-
 import math
 from pathlib import Path
 from typing import Any, cast

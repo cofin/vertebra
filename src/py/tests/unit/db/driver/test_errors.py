@@ -1,7 +1,5 @@
 """Unit tests for database error hierarchy exports, defaults, and multi-inheritance."""
 
-from __future__ import annotations
-
 import pytest
 
 import vertebra._vertebra as native_vertebra

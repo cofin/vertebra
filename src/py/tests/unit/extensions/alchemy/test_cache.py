@@ -1,7 +1,5 @@
 """Unit tests for Advanced Alchemy cache regions, serializers, and CacheManager integration."""
 
-from __future__ import annotations
-
 import datetime as dt
 import decimal
 import importlib
@@ -113,7 +111,7 @@ class _SyncUserService(SchemaServiceMixin, SQLAlchemySyncRepositoryService[_Cach
 
 
 @pytest.mark.parametrize("scheme", ["memory", "shm", "file"])
-def test_cache_manager_entity_roundtrip_and_invalidate_all(scheme: str, tmp_path: Path) -> None:
+def test_cache_manager_entity_roundtrip_and_invalidate_all(scheme: str, tmp_path: "Path") -> None:
     """Upstream CacheManager(create_cache_config(...)) supports entity round trips, NO_VALUE misses, and invalidate_all_sync."""
     if scheme == "file":
         url = f"file://{tmp_path / 'aa_cache'}"
@@ -519,7 +517,7 @@ def test_plugin_cache_wiring() -> None:
     assert isinstance(region_cfg.cache_manager, CacheManager)
 
 
-def test_redis_backed_cache_manager_invalidate_all_scoped_to_prefix(resp3_server: Resp3FakeServer) -> None:
+def test_redis_backed_cache_manager_invalidate_all_scoped_to_prefix(resp3_server: "Resp3FakeServer") -> None:
     """CacheManager.invalidate_all_sync clears only keys under the region key_prefix."""
     driver = SyncRedisDriver(RedisConfig(url=resp3_server.redis_url))
     try:
@@ -542,7 +540,7 @@ def test_redis_backed_cache_manager_invalidate_all_scoped_to_prefix(resp3_server
         driver.close()
 
 
-def test_async_redis_driver_direct_cleanup_smoke(resp3_server: Resp3FakeServer) -> None:
+def test_async_redis_driver_direct_cleanup_smoke(resp3_server: "Resp3FakeServer") -> None:
     """Verify SyncCacheStore with resp3_server rejects invalid key prefixes cleanly."""
     with pytest.raises(ValueError, match="key_prefix"):
         create_cache_config(resp3_server.redis_url, key_prefix="bad*")
@@ -593,7 +591,7 @@ def test_zero_copy_service_mixin_delegates_pydantic_dataclass_validation() -> No
 
 
 @pytest.mark.anyio
-async def test_alchemy_cache_region_roundtrip_and_manager_invalidation(tmp_path: Path) -> None:
+async def test_alchemy_cache_region_roundtrip_and_manager_invalidation(tmp_path: "Path") -> None:
     """Alchemy cache regions preserve bytes vs str, wire CacheManager over file/memory/shm, and reject legacy classes."""
     from vertebra.cache import AsyncCacheStore, SyncCacheStore
 

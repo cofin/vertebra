@@ -1,7 +1,5 @@
 """Live PostgreSQL acceptance tests for binary COPY, VTBARROW SHM, LISTEN/NOTIFY, pgvector, and PgBouncer."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import os

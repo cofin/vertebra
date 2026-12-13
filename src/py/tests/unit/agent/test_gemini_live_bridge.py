@@ -1,7 +1,5 @@
 """Unit tests for GeminiLiveBridge ASGI WebSocket mount, security, relay, and tool dispatch."""
 
-from __future__ import annotations
-
 import contextlib
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime

@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec Spanner ADK, event, reconcile, and migration stores."""
 
-from __future__ import annotations
-
 import asyncio
 import re
 import subprocess

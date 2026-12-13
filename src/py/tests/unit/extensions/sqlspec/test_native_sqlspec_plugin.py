@@ -1,7 +1,5 @@
 """Unit tests for native SQLSpecPlugin lifecycle, DI v3 providers, transactions, and Litestar isolation."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import sqlite3
@@ -68,11 +66,11 @@ class _NoTransactionSyncConfig(NoPoolSyncConfig[Any, Any]):
         return object()
 
     @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
         yield object()
 
     @contextmanager
-    def provide_session(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+    def provide_session(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
         yield object()
 
 
@@ -119,7 +117,7 @@ class _FailingSyncConfig(SyncDatabaseConfig[Any, Any, Any]):
         return self.session.connection
 
     @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
         yield self.session.connection
 
     def provide_session(self, *args: Any, **kwargs: Any) -> Any:
@@ -184,7 +182,7 @@ class _FailingAsyncConfig(AsyncDatabaseConfig[Any, Any, Any]):
         return self.session.connection
 
     @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
         yield self.session.connection
 
     def provide_session(self, *args: Any, **kwargs: Any) -> Any:
@@ -297,7 +295,7 @@ class _RecordingSyncConfig(_RecordingConfigMixin, SyncDatabaseConfig[Any, Any, A
         return object()
 
     @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
         yield object()
 
 
@@ -314,7 +312,7 @@ class _RecordingAsyncConfig(_RecordingConfigMixin, AsyncDatabaseConfig[Any, Any,
         return object()
 
     @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
         yield object()
 
 
@@ -485,7 +483,7 @@ def test_extension_config_vertebra_overrides_litestar_per_key() -> None:
 
 
 @pytest.mark.anyio
-async def test_distinct_async_driver_types_inject_by_type(tmp_path: Path) -> None:
+async def test_distinct_async_driver_types_inject_by_type(tmp_path: "Path") -> None:
     """Verify two async configs with distinct driver types both inject by type and commit on HTTP 200."""
     primary_cfg = SQLiteAsyncConfig(path=str(tmp_path / "primary.db"), share_pool=False, bind_key="primary")
     analytics_cfg = AiosqliteConfig(
@@ -569,7 +567,7 @@ def test_sync_and_async_driver_types_inject_by_type() -> None:
 
 
 @pytest.mark.anyio
-async def test_replica_session_reads_without_commit_or_rollback(tmp_path: Path) -> None:
+async def test_replica_session_reads_without_commit_or_rollback(tmp_path: "Path") -> None:
     """Verify a replica read beside a primary write commits the write and only exits the replica session."""
     cfg = SQLiteAsyncConfig(path=str(tmp_path / "app.db"), replicas=True)
     app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
@@ -637,7 +635,7 @@ async def test_secondary_only_request_finalizes_at_response(
 
 
 @pytest.mark.anyio
-async def test_replica_connection_key_exposes_replica_session_connection(tmp_path: Path) -> None:
+async def test_replica_connection_key_exposes_replica_session_connection(tmp_path: "Path") -> None:
     """Verify ``db_replica_connection`` resolves to the replica session's connection."""
     cfg = SQLiteAsyncConfig(path=str(tmp_path / "app.db"), replicas=True)
     app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
@@ -681,7 +679,7 @@ def test_replica_keys_follow_session_key_naming() -> None:
 
 
 @pytest.mark.anyio
-async def test_routing_session_commits_and_rolls_back_with_commit_mode(tmp_path: Path) -> None:
+async def test_routing_session_commits_and_rolls_back_with_commit_mode(tmp_path: "Path") -> None:
     """Verify a routing session commits on HTTP 200 and rolls back when the handler raises."""
     cfg = SQLiteAsyncConfig(
         path=str(tmp_path / "app.db"),
@@ -1527,7 +1525,7 @@ async def test_concurrent_requests_keep_handles_separate() -> None:
 @pytest.mark.parametrize("make_plugin", [SQLSpecPlugin, create_sqlspec_plugin], ids=["class", "factory-default"])
 def test_plugin_boots_and_serves_with_litestar_blocked(
     monkeypatch: pytest.MonkeyPatch,
-    make_plugin: Callable[[SQLiteSyncConfig], SQLSpecPlugin],
+    make_plugin: "Callable[[SQLiteSyncConfig], SQLSpecPlugin]",
 ) -> None:
     """Verify construction, a request, CLI registration, and shutdown with every Litestar module blocked.
 
@@ -1666,7 +1664,7 @@ def test_vtb_cli_coexistence_between_alchemy_and_sqlspec_plugins(
 
 def test_standalone_sqlspec_cli_config_flag_and_pyproject_discovery(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    tmp_path: "Path",
 ) -> None:
     """Verify standalone ``--config``, comma/sequence config resolution, and ``pyproject.toml`` discovery."""
     primary_cfg = SQLiteSyncConfig(
@@ -1756,11 +1754,11 @@ class _LifecycleSyncPoolConfig(SyncDatabaseConfig[Any, Any, Any]):
         return object()
 
     @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
         yield object()
 
     @contextmanager
-    def provide_session(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+    def provide_session(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
         yield object()
 
 
@@ -1801,11 +1799,11 @@ class _LifecycleAsyncPoolConfig(AsyncDatabaseConfig[Any, Any, Any]):
         return object()
 
     @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
         yield object()
 
     @asynccontextmanager
-    async def provide_session(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+    async def provide_session(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
         yield object()
 
 

@@ -1,7 +1,5 @@
 """Live PostgreSQL integration tests for Python query and query_multi command deadlines (`ch17:t02`)."""
 
-from __future__ import annotations
-
 import asyncio
 import os
 import time
@@ -26,7 +24,7 @@ def _postgres_native() -> Any:
 
 
 @pytest.fixture
-def deadline_postgres_service(request: pytest.FixtureRequest) -> PostgresService:
+def deadline_postgres_service(request: pytest.FixtureRequest) -> "PostgresService":
     """Resolve live PostgresService or skip cleanly when no container runtime is reachable offline."""
     try:
         svc: PostgresService = request.getfixturevalue("postgres_service")
@@ -37,7 +35,7 @@ def deadline_postgres_service(request: pytest.FixtureRequest) -> PostgresService
     return svc
 
 
-def _client_kwargs(svc: PostgresService) -> dict[str, Any]:
+def _client_kwargs(svc: "PostgresService") -> dict[str, Any]:
     """Build native client connection kwargs from PostgresService primitives."""
     return {
         "host": svc.host,
@@ -65,7 +63,7 @@ def _client_kwargs(svc: PostgresService) -> dict[str, Any]:
     ],
 )
 def test_invalid_timeout_rejected_before_io_sync_and_async(
-    deadline_postgres_service: PostgresService,
+    deadline_postgres_service: "PostgresService",
     bad_timeout: Any,
     expected_exc: type[Exception],
 ) -> None:
@@ -102,7 +100,7 @@ def test_invalid_timeout_rejected_before_io_sync_and_async(
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_live_client_deadline_cancels_pg_sleep_and_replaces_pooled_backend_pid(
-    deadline_postgres_service: PostgresService,
+    deadline_postgres_service: "PostgresService",
     mode: str,
 ) -> None:
     """Verify timeout=0.1 raises OperationalError(sqlstate=None), cancels pg_sleep, and replaces PID."""
@@ -211,7 +209,7 @@ def test_live_client_deadline_cancels_pg_sleep_and_replaces_pooled_backend_pid(
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_live_shared_query_multi_budget_and_statement_timeout_precedence(
-    deadline_postgres_service: PostgresService,
+    deadline_postgres_service: "PostgresService",
     mode: str,
 ) -> None:
     """Verify query_multi shares one non-renewing budget and statement_timeout surfaces 57014."""

@@ -1,7 +1,5 @@
 """Tests for routing decorators and path parameter extraction."""
 
-from __future__ import annotations
-
 import subprocess
 import sys
 from collections.abc import Callable

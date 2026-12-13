@@ -1,7 +1,5 @@
 """Unit tests for OpenAPI parameter emission, LayerParameters, transitive DI params, and generic schemas."""
 
-from __future__ import annotations
-
 import enum
 import typing
 from typing import Annotated, Any, Literal

@@ -1,7 +1,5 @@
 """Unit tests for DI v3 DIRegistry graph compilation, validation, and divergence checks."""
 
-from __future__ import annotations
-
 import functools
 import inspect
 from collections.abc import AsyncGenerator, Generator

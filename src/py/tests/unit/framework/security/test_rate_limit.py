@@ -1,7 +1,5 @@
 """Unit tests for RateLimitGuard token buckets, eviction, and SecurityPlugin rate-limit enforcement."""
 
-from __future__ import annotations
-
 import time
 from typing import Any
 

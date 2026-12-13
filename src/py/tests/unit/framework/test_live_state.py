@@ -1,7 +1,5 @@
 """Unit tests for Live Event State MessagePack deltas, HLC LWW, and LiveStateRoom."""
 
-from __future__ import annotations
-
 import time
 from typing import Any
 

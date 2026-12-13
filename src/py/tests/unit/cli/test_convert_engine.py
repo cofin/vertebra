@@ -713,7 +713,7 @@ def test_request_body_merges_into_existing_vertebra_import_and_inserts_when_abse
 
     inserted_src = (
         '"""Module docstring."""\n'
-        "from __future__ import annotations\n"
+        "from __future__ import generator_stop\n"
         "import litestar\n"
         "\n"
         "@litestar.post('/b', status_code=201)\n"
@@ -723,7 +723,7 @@ def test_request_body_merges_into_existing_vertebra_import_and_inserts_when_abse
     inserted_out, inserted_res = convert_source(inserted_src, path="inserted.py")
     assert inserted_res.changed is True
     assert (
-        '"""Module docstring."""\nfrom __future__ import annotations\nfrom vertebra import RequestBody\n'
+        '"""Module docstring."""\nfrom __future__ import generator_stop\nfrom vertebra import RequestBody\n'
         in inserted_out
     )
     assert "data: RequestBody[dict[str, str]]" in inserted_out

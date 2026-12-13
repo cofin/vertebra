@@ -1,7 +1,5 @@
 """Tests for the dev CLI command."""
 
-from __future__ import annotations
-
 import importlib
 import sys
 import types
@@ -64,7 +62,7 @@ def test_cli_help_lists_dev_and_js(runner: CliRunner) -> None:
 
 
 @pytest.fixture
-def dev_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+def dev_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: "Path") -> dict[str, Any]:
     """Stub the ``vtb dev`` launch seams inside an empty project directory."""
     dev_module = importlib.import_module("vertebra.cli.dev")
     captured: dict[str, Any] = {}

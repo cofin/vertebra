@@ -1,7 +1,5 @@
 """Unit tests for the centralized exception logging policy and hook execution engine."""
 
-from __future__ import annotations
-
 import logging
 import warnings
 from typing import Any, cast

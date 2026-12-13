@@ -1,7 +1,5 @@
 """Shared loopback MySQL wire helpers and TLS fake server for MySQL adapter unit tests."""
 
-from __future__ import annotations
-
 import hashlib
 import socket
 import ssl

@@ -1,7 +1,5 @@
 """Unit tests for PostgreSQL native Arrow streams and adapter Arrow execution."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import ctypes

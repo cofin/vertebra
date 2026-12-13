@@ -1,7 +1,5 @@
 """Unit tests for WebViewOriginPolicy.allowed_native_origins and WebSocket connect token security."""
 
-from __future__ import annotations
-
 import asyncio
 import struct
 import time

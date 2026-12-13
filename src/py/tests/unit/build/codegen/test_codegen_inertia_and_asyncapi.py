@@ -1,7 +1,5 @@
 """Unit tests for Inertia TypeGen and AsyncAPI 3.0 normalization / channels.ts codegen."""
 
-from __future__ import annotations
-
 import shutil
 import subprocess
 import textwrap

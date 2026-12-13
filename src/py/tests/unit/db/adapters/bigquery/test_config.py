@@ -1,7 +1,5 @@
 """Unit tests for BigQuery configuration, core validation, Arrow IPC coercion, imports, and token caches."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import importlib

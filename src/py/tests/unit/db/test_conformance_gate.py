@@ -1,7 +1,5 @@
 """Unit tests for ``ConformanceGate`` lane selection, zero-skip enforcement, and ``ServiceVersionMatrix``."""
 
-from __future__ import annotations
-
 import ast
 from pathlib import Path
 from types import SimpleNamespace

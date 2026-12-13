@@ -1,7 +1,5 @@
 """Local HTTP/1.1 BigQuery REST v2 server test double."""
 
-from __future__ import annotations
-
 import json
 import threading
 from collections.abc import Mapping, Sequence
@@ -318,7 +316,7 @@ class BigQueryToolClient:
         labels: Mapping[str, str] | None = None,
         param_encoder: Any = None,
         lazy_begin: bool = False,
-    ) -> BigQueryToolCursor:
+    ) -> "BigQueryToolCursor":
         """Create a synchronous cursor backed by this tool client double."""
         return BigQueryToolCursor(
             self,

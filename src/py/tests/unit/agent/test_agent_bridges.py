@@ -1,7 +1,5 @@
 """Unit tests for direct agent bridges (agent_to_a2a, agent_to_mcp, mcp_to_tools, discover_mcp_tools)."""
 
-from __future__ import annotations
-
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, cast
 

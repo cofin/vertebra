@@ -1,7 +1,5 @@
 """Unit tests for Oracle codecs, binds, OSON, vectors, embeddings, UUIDs, and TNS wire helpers."""
 
-from __future__ import annotations
-
 import datetime
 import uuid
 from decimal import Decimal

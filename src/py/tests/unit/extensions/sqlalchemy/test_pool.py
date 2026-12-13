@@ -1,7 +1,5 @@
 """Unit tests for SQLAlchemy SyncBrokerPool, AsyncBrokerPool, and DBAPI broker isolation."""
 
-from __future__ import annotations
-
 import asyncio
 import os
 import warnings

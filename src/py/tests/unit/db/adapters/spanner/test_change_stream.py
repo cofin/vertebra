@@ -1,7 +1,5 @@
 """Unit tests for SpannerChangeStreamSource, partition polling, and ChangeFeed CDC spill."""
 
-from __future__ import annotations
-
 import threading
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor

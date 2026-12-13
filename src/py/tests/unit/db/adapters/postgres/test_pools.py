@@ -1,7 +1,5 @@
 """Unit and loopback tests for SyncPostgresPool and AsyncPostgresPool session leases (`ch15:t01`)."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import socket

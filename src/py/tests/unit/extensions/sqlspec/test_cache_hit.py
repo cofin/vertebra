@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec cached statement executor dispatch."""
 
-from __future__ import annotations
-
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -177,12 +175,12 @@ def test_statement_config_customizations_do_not_pollute_defaults() -> None:
 class _SingleCallSyncCursor(RecordingSyncCursor):
     """Sync cursor double propagating configured errors, rowcount, and lastrowid."""
 
-    _driver: _SingleCallSyncNative
+    _driver: "_SingleCallSyncNative"
 
-    def __init__(self, driver: _SingleCallSyncNative) -> None:
+    def __init__(self, driver: "_SingleCallSyncNative") -> None:
         super().__init__(driver)
 
-    def execute(self, sql: str, parameters: Any = None) -> _SingleCallSyncCursor:
+    def execute(self, sql: str, parameters: Any = None) -> "_SingleCallSyncCursor":
         if self._driver.fail_with is not None:
             raise self._driver.fail_with
         super().execute(sql, parameters)
@@ -195,7 +193,7 @@ class _SingleCallSyncCursor(RecordingSyncCursor):
 class _SingleCallSyncClient:
     """Sync client double recording single-call fetch_rows and execute_dml invocations."""
 
-    def __init__(self, driver: _SingleCallSyncNative) -> None:
+    def __init__(self, driver: "_SingleCallSyncNative") -> None:
         self._driver = driver
 
     def fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
@@ -266,12 +264,12 @@ class _SingleCallSyncNative(RecordingSyncNativeDriver):
 class _SingleCallAsyncCursor(RecordingAsyncCursor):
     """Async cursor double propagating configured errors, rowcount, and lastrowid."""
 
-    _driver: _SingleCallAsyncNative
+    _driver: "_SingleCallAsyncNative"
 
-    def __init__(self, driver: _SingleCallAsyncNative) -> None:
+    def __init__(self, driver: "_SingleCallAsyncNative") -> None:
         super().__init__(driver)
 
-    async def execute(self, sql: str, parameters: Any = None) -> _SingleCallAsyncCursor:
+    async def execute(self, sql: str, parameters: Any = None) -> "_SingleCallAsyncCursor":
         self._driver.awaited += 1
         if self._driver.fail_with is not None:
             raise self._driver.fail_with
@@ -285,7 +283,7 @@ class _SingleCallAsyncCursor(RecordingAsyncCursor):
 class _SingleCallAsyncClient:
     """Async client double recording single-call fetch_rows and execute_dml invocations."""
 
-    def __init__(self, driver: _SingleCallAsyncNative) -> None:
+    def __init__(self, driver: "_SingleCallAsyncNative") -> None:
         self._driver = driver
 
     async def fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:

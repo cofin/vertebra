@@ -1,7 +1,5 @@
 """Unit tests for BigQuery sync and async drivers, Arrow loads, fallbacks, and row hydration."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal

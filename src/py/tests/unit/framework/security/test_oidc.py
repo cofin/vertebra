@@ -1,7 +1,5 @@
 """Unit tests for OidcInvokerGuard token verification and authorization checks."""
 
-from __future__ import annotations
-
 import time
 from typing import Any
 

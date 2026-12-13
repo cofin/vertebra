@@ -1,7 +1,5 @@
 """Unit tests for native SQLite sync and async cursors and single-call client parity."""
 
-from __future__ import annotations
-
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor

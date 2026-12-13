@@ -8,8 +8,6 @@ Covers:
 - Valkey queue backend isolation from ``vertebra.framework.queues.redis``
 """
 
-from __future__ import annotations
-
 import ast
 import subprocess
 import sys

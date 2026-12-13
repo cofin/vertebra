@@ -1,7 +1,5 @@
 """Unit tests for database driver capability protocols and record structs."""
 
-from __future__ import annotations
-
 import gc
 import time
 import weakref

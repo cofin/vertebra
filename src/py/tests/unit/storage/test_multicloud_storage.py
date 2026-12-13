@@ -1,7 +1,5 @@
 """Unit tests for multi-cloud StorageConfig providers, GCP ADC auth/signing, OCI/Azure/R2 signing, and SyncReadableFile."""
 
-from __future__ import annotations
-
 import base64
 import gc
 import subprocess

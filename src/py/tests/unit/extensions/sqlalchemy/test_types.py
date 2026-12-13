@@ -1,7 +1,5 @@
 """Unit tests for SQLAlchemy Vector, StructuredJSON, and Oracle JSONB column types."""
 
-from __future__ import annotations
-
 import array
 import importlib.util
 import warnings

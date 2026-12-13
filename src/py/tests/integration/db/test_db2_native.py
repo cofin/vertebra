@@ -1,7 +1,5 @@
 """Live IBM Db2 LUW (DRDA) native protocol, Arrow streaming, LOB, TLS CA, interrupt, and pool tests."""
 
-from __future__ import annotations
-
 import asyncio
 import concurrent.futures
 import contextlib

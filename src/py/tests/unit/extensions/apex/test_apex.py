@@ -1,7 +1,5 @@
 """Unit tests for Oracle APEX session management, islands, offline sync, federation, and MCP/A2A gateway."""
 
-from __future__ import annotations
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any

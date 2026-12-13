@@ -1,7 +1,5 @@
 """Unit tests for DATABRICKS_DIALECT_TAG and DatabricksConfig."""
 
-from __future__ import annotations
-
 import ast
 import hashlib
 from pathlib import Path

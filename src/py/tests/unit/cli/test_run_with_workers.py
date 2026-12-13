@@ -1,7 +1,5 @@
 """Unit tests for co-located WorkerRunner in vtb run / vtb dev and vtb workers run --oneshot."""
 
-from __future__ import annotations
-
 import asyncio
 import socket
 import sys

@@ -1,7 +1,5 @@
 """Unit tests for native PostgreSQL queue stores."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from typing import Any, Literal, cast
 

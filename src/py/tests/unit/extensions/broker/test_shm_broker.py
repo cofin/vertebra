@@ -1,7 +1,5 @@
 """Unit and cross-process tests for co-located ShmStatementCache, lease reclamation, and SHM channel rings."""
 
-from __future__ import annotations
-
 import logging
 import multiprocessing as mp
 import os

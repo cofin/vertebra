@@ -1,7 +1,5 @@
 """Unit tests for vertebra.utils.dispatch, schema, type_converters, and expanded type_guards."""
 
-from __future__ import annotations
-
 import dataclasses
 import io
 import threading

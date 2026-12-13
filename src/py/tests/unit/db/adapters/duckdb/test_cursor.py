@@ -1,7 +1,5 @@
 """Unit tests for native DuckDB sync and async cursors, single-call parity, weakrefs, and ArrowCursor."""
 
-from __future__ import annotations
-
 import asyncio
 import datetime
 import decimal

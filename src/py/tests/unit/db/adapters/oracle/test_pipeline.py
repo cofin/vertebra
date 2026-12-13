@@ -1,7 +1,5 @@
 """Unit tests for Oracle sync and async pipelines and pipeline exit contracts."""
 
-from __future__ import annotations
-
 import importlib
 from typing import Literal
 
