@@ -20,6 +20,7 @@ from sqlalchemy.pool import StaticPool
 
 from vertebra import Provider, ProxyHeadersConfig, TypeDependency, Vertebra, get, post
 from vertebra._vertebra import GrpcResponseStream, Request, Response, TopicSubscription
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.extensions.alchemy import AlchemyPlugin, AsyncAlchemyConfig
 from vertebra.framework.middleware._types import NextHandler
 from vertebra.framework.queues import BackgroundResponse, QueueConfig, QueuePlugin, task
@@ -750,11 +751,11 @@ async def test_background_response_worker_app_and_route_middleware_runs_after_su
     assert "worker middleware bg failure" in caplog.text
 
     batch_events: list[str] = []
-    batch_submitted: list[Response] = []
     batch_done = threading.Event()
 
     async def batch_bg() -> None:
         await asyncio.sleep(0)
+        assert len(sink.responses) == 1
         batch_events.append("batch_bg")
         batch_done.set()
 
@@ -769,28 +770,25 @@ async def test_background_response_worker_app_and_route_middleware_runs_after_su
     batch_mws = _resolve_app_middlewares(batch_app)
     batch_hid = next(iter(batch_compiled))
 
-    def batch_submit(response: Response) -> None:
-        batch_events.append("batch_submit")
-        batch_submitted.append(response)
-
     loop_pool = EventLoopPool(size=1, inline_single_loop=False)
     try:
         batch_req = Request.from_parts("POST", "/batch-bg", request_id=502, handler_id=batch_hid, app=batch_app)
         plan = partition_batch([batch_req], batch_compiled, ())
-        dispatch_batch(
-            plan,
-            (),
-            loop_pool,
-            submit=batch_submit,
-            exception_context=batch_worker._exception_context,
-            contexts_premerged=True,
-            app_middleware=batch_mws,
-        )
-        assert batch_done.wait(timeout=2.0)
+        with NativeSink() as sink:
+            dispatch_batch(
+                plan,
+                (),
+                loop_pool,
+                exception_context=batch_worker._exception_context,
+                contexts_premerged=True,
+                app_middleware=batch_mws,
+            )
+            assert batch_done.wait(timeout=2.0)
+            batch_submitted = sink.responses
     finally:
         loop_pool.stop()
 
-    assert batch_events == ["batch_handler", "batch_submit", "batch_bg"]
+    assert batch_events == ["batch_handler", "batch_bg"]
     assert len(batch_submitted) == 1
     assert batch_submitted[0].status == 202
 

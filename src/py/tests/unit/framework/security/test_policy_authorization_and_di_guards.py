@@ -10,6 +10,7 @@ import msgspec
 import pytest
 
 from vertebra._vertebra import Request
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotAuthorizedException
 from vertebra.framework._router import Route, Router, get, post
@@ -133,7 +134,9 @@ def _dispatch_one(spec: HandlerSpec, request: Request) -> Any:
         return loop_responses[0]
 
     plan = BatchDispatchPlan(sync_native=[(0, request, spec)])
-    dispatch_batch(plan, [], None, submit=submitted.append)
+    with NativeSink() as sink:
+        dispatch_batch(plan, [], None)
+        submitted = sink.responses
     assert len(submitted) == 1
     return submitted[0]
 

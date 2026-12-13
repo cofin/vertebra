@@ -5,9 +5,9 @@ from typing import Any
 
 import pytest
 
-from tests.unit.server._server_doubles import _SubmitCollector
 from vertebra import FromQuery, NotAuthorizedException, Route, Vertebra, get, post
 from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework.middleware import NextHandler
 from vertebra.server import _responses
 from vertebra.server._asgi._runner import AsgiRunner
@@ -659,12 +659,12 @@ def test_dispatch_batch_schedules_vertebra_mount() -> None:
     """``dispatch_batch`` runs a ``"vertebra"`` mount entry through the runner on the event loop pool."""
     root = _build_wrapped_root(root_middleware=(_path_recorder("x-root-path"),))
     mounts: list[tuple[str, Any, str]] = [("/sub", _root_runner(root), "vertebra")]
-    collector = _SubmitCollector()
     pool = EventLoopPool(size=1)
     try:
         batch = [Request.from_parts("GET", "/sub/ping", request_id=5, handler_id=_MOUNT_HANDLER_MASK | 0)]
-        dispatch_batch(partition_batch(batch, {}, mounts), mounts, pool, submit=collector.append)
-        submitted = collector.wait_for(1)
+        with NativeSink() as collector:
+            dispatch_batch(partition_batch(batch, {}, mounts), mounts, pool)
+            submitted = collector.wait_for(1)
     finally:
         pool.stop()
     assert (submitted[0].request_id, submitted[0].status, bytes(submitted[0].body)) == (5, 200, b"pong")
@@ -676,7 +676,7 @@ def test_dispatch_batch_vertebra_mount_requires_scheduler() -> None:
     mounts: list[tuple[str, Any, str]] = [("/sub", _root_runner(_build_wrapped_root()), "vertebra")]
     batch = [Request.from_parts("GET", "/sub/ping", handler_id=_MOUNT_HANDLER_MASK | 0)]
     with pytest.raises(RuntimeError, match="EventLoopPool"):
-        dispatch_batch(partition_batch(batch, {}, mounts), mounts, None, submit=lambda _r: None)
+        dispatch_batch(partition_batch(batch, {}, mounts), mounts, None)
 
 
 _ROOT_LATE_DOCUMENT = DiscoveryDocument(path="/.well-known/late", body=b'{"doc":"root"}')
@@ -719,17 +719,16 @@ def test_dispatch_batch_serves_root_discovery_document_over_root_mount(
             method, "/.well-known/late", request_id=9, handler_id=_MOUNT_HANDLER_MASK | 0, headers=headers
         )
     ]
-    collector = _SubmitCollector()
     pool = EventLoopPool(size=1)
     try:
-        dispatch_batch(
-            partition_batch(batch, {}, mounts, discovery_documents=root._discovery_documents),
-            mounts,
-            pool,
-            submit=collector.append,
-            exception_context=_build_exception_context(root, None),
-        )
-        submitted = collector.wait_for(1)
+        with NativeSink() as collector:
+            dispatch_batch(
+                partition_batch(batch, {}, mounts, discovery_documents=root._discovery_documents),
+                mounts,
+                pool,
+                exception_context=_build_exception_context(root, None),
+            )
+            submitted = collector.wait_for(1)
     finally:
         pool.stop()
     response = submitted[0]

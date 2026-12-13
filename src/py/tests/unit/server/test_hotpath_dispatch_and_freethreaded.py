@@ -23,6 +23,7 @@ from advanced_alchemy.types.file_object import FileObject
 import vertebra
 import vertebra.framework as vertebra_framework
 from vertebra._vertebra import AsgiScope, Request, Response, drive_native_batch, init_transport
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework.di import DIRegistrationError
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.inertia import InertiaHttpResponse
@@ -670,13 +671,10 @@ def test_dispatch_submits_topic_subscription_marker(
 
     compiled = compile_handler_table({1: handler})
     req = Request.from_parts("GET", "/events", b"", request_id=42, handler_id=1)
-    submitted: list[Response] = []
-
     init_transport()
     _sse_capture()
     try:
-        dispatch_batch(partition_batch([req], compiled, []), [], None, submit=submitted.append)
-        assert submitted == []
+        dispatch_batch(partition_batch([req], compiled, []), [])
         frames = _sse_captured()
         assert [frame["op"] for frame in frames] == ["attach"]
         assert (frames[0]["request_id"], frames[0]["status"]) == (42, expected_status)
@@ -695,13 +693,10 @@ def test_marker_does_not_enter_stream_iteration() -> None:
 
     compiled = compile_handler_table({1: handler})
     req = Request.from_parts("GET", "/events", b"", request_id=3, handler_id=1)
-    submitted: list[Response] = []
-
     init_transport()
     _sse_capture()
     try:
-        dispatch_batch(partition_batch([req], compiled, []), [], None, submit=submitted.append)
-        assert submitted == []
+        dispatch_batch(partition_batch([req], compiled, []), [])
         frames = _sse_captured()
         assert frames
         assert all(frame["op"] == "attach" for frame in frames)
@@ -752,8 +747,9 @@ def test_native_batch_submits_buffered_frontend_response_structs(
 
     compiled = compile_handler_table({1: handler})
     req = Request.from_parts("GET", "/page", b"", request_id=7, handler_id=1)
-    submitted: list[Response] = []
-    dispatch_batch(partition_batch([req], compiled, []), [], None, submit=submitted.append)
+    with NativeSink() as sink:
+        dispatch_batch(partition_batch([req], compiled, []), [], None)
+        submitted = sink.responses
 
     assert [(resp.request_id, resp.status, bytes(resp.body)) for resp in submitted] == [
         (7, expected_status, expected_body)
@@ -770,8 +766,9 @@ def test_native_batch_leaves_plain_struct_for_json_encoding() -> None:
 
     compiled = compile_handler_table({1: handler})
     req = Request.from_parts("GET", "/order", b"", request_id=7, handler_id=1)
-    submitted: list[Response] = []
-    dispatch_batch(partition_batch([req], compiled, []), [], None, submit=submitted.append)
+    with NativeSink() as sink:
+        dispatch_batch(partition_batch([req], compiled, []), [], None)
+        submitted = sink.responses
 
     assert len(submitted) == 1
     assert submitted[0].request_id == 7
@@ -1223,8 +1220,8 @@ def test_worker_multi_loop_pool_spawns_async_coros_without_drive_native_batch(
     assert raw_items == [(501, 200, b"multi-loop-ok")]
 
 
-def test_dispatch_batch_async_mode_rsgi_mount_uses_spawn_batch_and_run_single() -> None:
-    """Verify RSGI mount async dispatch uses spawn_batch for native submit and run_single for custom submit."""
+def test_dispatch_batch_async_mode_rsgi_mount_uses_spawn_batch() -> None:
+    """Verify RSGI mount async dispatch submits the response on the selected event loop."""
     import threading
 
     from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, dispatch_batch, partition_batch
@@ -1250,17 +1247,11 @@ def test_dispatch_batch_async_mode_rsgi_mount_uses_spawn_batch_and_run_single() 
         assert native_done.wait(timeout=2.0)
         assert rsgi_paths == ["/native"]
 
-        done = threading.Event()
-        submitted: list[Response] = []
-
-        def on_submit(resp: Response) -> None:
-            submitted.append(resp)
-            done.set()
-
         custom_req = Request.from_parts("GET", "/rsgi/custom", b"", request_id=602, handler_id=_MOUNT_HANDLER_MASK | 0)
         plan2 = partition_batch([custom_req], {}, mounts)
-        dispatch_batch(plan2, mounts, pool, submit=on_submit)
-        assert done.wait(timeout=2.0)
+        with NativeSink() as sink:
+            dispatch_batch(plan2, mounts, pool)
+            submitted = sink.wait_for(1)
         assert len(submitted) == 1
         assert submitted[0].request_id == 602
         assert bytes(submitted[0].body) == b"rsgi:/custom"

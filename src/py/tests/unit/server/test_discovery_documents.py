@@ -15,6 +15,7 @@ from starlette.applications import Starlette
 
 import vertebra._vertebra as _native_ext
 from vertebra._vertebra import Request, Response, discovery_publish
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework import Vertebra
 from vertebra.framework import _app as app_module
 from vertebra.framework._app import FlattenedMountRoute, HandlerInfo, MountAncestor
@@ -386,18 +387,19 @@ def _serve_single_root_batch(
 
     outcomes: list[tuple[str, int]] = []
 
-    def answer(response: Response) -> None:
-        outcomes.append((f"{response.status} {bytes(response.body).decode()}", response.request_id))
-
     def fast_wsgi(_app: Any, batch: Any, **_kw: Any) -> None:
         outcomes.extend(("mounted", batch[index].request_id) for index in range(len(batch)))
 
     monkeypatch.setattr(worker_module, "RequestBatch", _FakeRequestBatch)
     monkeypatch.setattr(worker_module, "get_batch", next_batch)
     monkeypatch.setattr(worker_module, "drive_wsgi_batch", fast_wsgi)
-    monkeypatch.setattr(worker_module, "submit_response", answer)
 
-    Worker(root, max_batches=1, batch_timeout_ms=10).run()
+    with NativeSink() as sink:
+        Worker(root, max_batches=1, batch_timeout_ms=10).run()
+        outcomes.extend(
+            (f"{response.status} {bytes(response.body).decode()}", response.request_id)
+            for response in sink.wait_for(len(requests) - len(outcomes))
+        )
     return outcomes
 
 

@@ -1105,8 +1105,6 @@ class Worker:
                 mount_runners,
                 loop_pool,
                 mount_lookup=mount_lookup,
-                submit=submit_response,
-                submit_raw=submit_response_raw,
                 executor=executor,
                 exception_context=self._exception_context,
                 contexts_premerged=contexts_premerged,
@@ -1295,12 +1293,12 @@ class Worker:
                         submit_response,
                         submit_response_raw,
                         status_code=status,
+                        type_encoders=effective_ctx.type_encoders,
                         scheduler=loop_pool,
                         on_complete=direct_complete,
                     )
                 else:
-                    encode = content_type.encode
-                    body = encode_json_bytes(raw) if encode is None else encode(raw, effective_ctx.type_encoders)
+                    body = content_type.encode_body(raw, effective_ctx.type_encoders)
                     append_raw((req_id, status, body, content_type.encoded_header))
             except Exception as exc:
                 logger.debug("Worker sync handler raised exception", exc_info=True)

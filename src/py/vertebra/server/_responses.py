@@ -178,6 +178,14 @@ class ResponseContentType(msgspec.Struct, frozen=True):
     encoded_header: bytes = _JSON_CONTENT_TYPE_COMPACT
     """Compact-encoded header for results other than ``str`` and bytes."""
 
+    def encode_body(self, raw: Any, type_encoders: TypeEncoders) -> bytes:
+        """Encode a buffered result using the route format and effective application encoders."""
+        if self.encode is not None:
+            return self.encode(raw, type_encoders)
+        if type_encoders:
+            return encode_json_bytes_with_encoders(raw, type_encoders)
+        return _DEFAULT_JSON_ENCODE(raw)
+
 
 _DEFAULT_CONTENT_TYPE: Final = ResponseContentType()
 
@@ -460,7 +468,7 @@ def _submit_with_before_send(
     """Materialize a successful response, run before_send inline or on the scheduler, and submit it."""
     if _is_background_response(raw):
         bg_tasks = raw.iter_tasks()
-        response = _materialize_background_response(raw, request_id, status_code)
+        response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
     else:
         bg_tasks = ()
         response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
@@ -535,7 +543,7 @@ def _coerce_response(
             raw.request_id = request_id
         return raw
     if _is_background_response(raw):
-        return _materialize_background_response(raw, request_id, status_code)
+        return _materialize_background_response(raw, request_id, status_code, type_encoders)
     if isinstance(raw, bytes):
         body = raw
     elif isinstance(raw, bytearray | memoryview):
@@ -663,10 +671,11 @@ def _materialize_background_response(
     raw: "BackgroundResponse",
     request_id: int,
     status_code: int,
+    type_encoders: TypeEncoders = None,
 ) -> Response:
     """Materialize a ``BackgroundResponse`` inner payload with its status code and header overrides."""
     effective_status = raw.status_code if raw.status_code is not None else status_code
-    response = _materialize_response(raw.content, request_id, effective_status)
+    response = _materialize_response(raw.content, request_id, effective_status, type_encoders)
     return _apply_background_overrides(
         response,
         status_code=raw.status_code,
@@ -891,6 +900,7 @@ def _submit_background_response_sync(
     request_id: int,
     submit: Callable[[Any], None],
     status_code: int = 200,
+    type_encoders: TypeEncoders = None,
     scheduler: "EventLoopPool | None" = None,
     stream_submitter: Callable[..., None] | None = None,
     on_complete: Callable[[], Any] | None = None,
@@ -917,7 +927,7 @@ def _submit_background_response_sync(
                 return
             _run_or_schedule_coro(target_coro)
             return
-    response = _materialize_background_response(raw, request_id, status_code)
+    response = _materialize_background_response(raw, request_id, status_code, type_encoders)
     submit(response)
     _invoke_on_complete(on_complete, scheduler=scheduler)
     _run_background_tasks_sync(bg_tasks, scheduler=scheduler)
@@ -940,7 +950,7 @@ async def _submit_background_response_async(
     effective_status = raw.status_code if raw.status_code is not None else status_code
     if ctx.before_send and _runs_before_send(raw.content):
         resolved_target = err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-        response = _materialize_background_response(raw, request_id, status_code)
+        response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
         active_submit(await _run_before_send_async(response, resolved_target, ctx))
     elif raw.headers is None and not isinstance(raw.content, Response) and _is_potential_special_return(raw.content):
         special_outcome = _dispatch_special_return(
@@ -974,7 +984,7 @@ async def _submit_background_response_async(
                         _direct_submit_status(raw.content, effective_status),
                     )
         else:
-            response = _materialize_background_response(raw, request_id, status_code)
+            response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
             active_submit(response)
             if ctx.before_send:
                 resolved_target = (
@@ -982,7 +992,7 @@ async def _submit_background_response_async(
                 )
                 await _notify_direct_submit_async(ctx, resolved_target, response.status)
     else:
-        response = _materialize_background_response(raw, request_id, status_code)
+        response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
         active_submit(response)
         if ctx.before_send:
             resolved_target = (
@@ -1000,6 +1010,7 @@ def _submit_coerced(
     submit_raw: Callable[..., None] | None = None,
     *,
     status_code: int = 200,
+    type_encoders: TypeEncoders = None,
     scheduler: "EventLoopPool | None" = None,
     stream_submitter: Callable[..., None] | None = None,
     on_complete: Callable[[], None] | None = None,
@@ -1008,9 +1019,14 @@ def _submit_coerced(
     raw_type = type(raw)
     if raw_type is dict or raw_type is list:
         if submit_raw is None:
-            submit(_coerce_response(raw, request_id, status_code=status_code))
+            submit(_coerce_response(raw, request_id, status_code=status_code, type_encoders=type_encoders))
         else:
-            submit_raw(request_id, status_code, _DEFAULT_JSON_ENCODE(raw), _JSON_CONTENT_TYPE_COMPACT)
+            submit_raw(
+                request_id,
+                status_code,
+                _DEFAULT_CONTENT_TYPE.encode_body(raw, type_encoders),
+                _JSON_CONTENT_TYPE_COMPACT,
+            )
         _invoke_on_complete(on_complete, scheduler=scheduler)
         return
     if submit_raw is not None:
@@ -1033,6 +1049,7 @@ def _submit_coerced(
             raw,
             request_id=request_id,
             submit=submit,
+            type_encoders=type_encoders,
             status_code=status_code,
             scheduler=scheduler,
             stream_submitter=stream_submitter,
@@ -1061,11 +1078,13 @@ def _submit_coerced(
         return
 
     if submit_raw is not None:
-        submit_raw(request_id, status_code, _DEFAULT_JSON_ENCODE(raw), _JSON_CONTENT_TYPE_COMPACT)
+        submit_raw(
+            request_id, status_code, _DEFAULT_CONTENT_TYPE.encode_body(raw, type_encoders), _JSON_CONTENT_TYPE_COMPACT
+        )
         _invoke_on_complete(on_complete, scheduler=scheduler)
         return
 
-    submit(_coerce_response(raw, request_id, status_code=status_code))
+    submit(_coerce_response(raw, request_id, status_code=status_code, type_encoders=type_encoders))
     _invoke_on_complete(on_complete, scheduler=scheduler)
 
 

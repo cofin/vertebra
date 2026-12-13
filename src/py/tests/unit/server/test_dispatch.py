@@ -5,14 +5,15 @@ import gc
 import hashlib
 import threading
 import weakref
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, cast
 
 import pytest
 
-from tests.unit.server._server_doubles import _dispatch_collect, _make_request, _SubmitCollector
+from tests.unit.server._server_doubles import _dispatch_collect, _make_request
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response, init_transport
+from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework._app import Vertebra
 from vertebra.framework._router import Router, get
 from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
@@ -35,7 +36,7 @@ from vertebra.server._dispatch import (
 from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._handler_spec import compile_handler_table
 from vertebra.server._loops import EventLoopPool
-from vertebra.server._responses import _JSON_CONTENT_TYPE_COMPACT
+from vertebra.server._wsgi._adapter import WsgiAdapter
 from vertebra.server.worker import Worker
 
 
@@ -138,16 +139,13 @@ def test_dispatch_batch_sync_handlers_produce_responses() -> None:
         _make_request(handler_id=1, request_id=100),
         _make_request(handler_id=2, request_id=200),
     ]
-    raw_items: list[tuple[int, int, bytes, bytes | None]] = []
-
-    def capture_raw(req_id: int, status: int, body: Any, headers: bytes | None = None) -> None:
-        raw_items.append((req_id, status, bytes(body), headers))
-
     plan = partition_batch(batch, handlers, [])
-    dispatch_batch(plan, [], None, submit=lambda _r: None, submit_raw=capture_raw)
-    assert raw_items == [
-        (100, 200, b'{"n":1}', _JSON_CONTENT_TYPE_COMPACT),
-        (200, 200, b"hello", None),
+    with NativeSink() as sink:
+        dispatch_batch(plan, [], None)
+        raw_calls = sink.raw_responses
+    assert raw_calls == [
+        (100, 200, [("content-type", "application/json")], b'{"n":1}'),
+        (200, 200, [], b"hello"),
     ]
 
 
@@ -271,42 +269,35 @@ def test_dispatch_batch_asgi_mount_receives_batch() -> None:
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, {}, mounts)
-        dispatch_batch(plan, mounts, pool, submit=lambda _r: None)
+        dispatch_batch(plan, mounts, pool)
         assert batches_seen == [[1, 2]]
     finally:
         pool.stop()
 
 
-def test_dispatch_batch_wsgi_mount_runs_concurrently() -> None:
-    """Multiple WSGI requests run via ThreadPoolExecutor when an executor is supplied."""
-    caller_tid = threading.get_ident()
-    threads_seen: set[int] = set()
+def test_dispatch_batch_wsgi_mount_correlates_responses() -> None:
+    """The native WSGI pool may run inline or on worker threads."""
 
-    def mock_wsgi_adapter(req: Any) -> Response:
-        threads_seen.add(threading.get_ident())
-        return Response(status=200, body=b"wsgi-ok", request_id=req.request_id)
+    def app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+        start_response("200 OK", [])
+        return [environ["PATH_INFO"].encode()]
 
-    mounts: list[tuple[str, Any, str]] = [("/legacy", mock_wsgi_adapter, "wsgi")]
+    mounts: list[tuple[str, Any, str]] = [("/legacy", WsgiAdapter(app, mount_prefix="/legacy"), "wsgi")]
     batch = [
         Request.from_parts("GET", "/legacy/a", request_id=1, handler_id=_MOUNT_HANDLER_MASK | 0),
         Request.from_parts("GET", "/legacy/b", request_id=2, handler_id=_MOUNT_HANDLER_MASK | 0),
     ]
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        plan = partition_batch(batch, {}, mounts)
-        results = _dispatch_collect(plan, mounts, executor=executor)
-    by_id = {r.request_id: r for r in results}
-    assert by_id[1].body == b"wsgi-ok"
-    assert by_id[2].body == b"wsgi-ok"
-    assert all(tid != caller_tid for tid in threads_seen)
+    results = _dispatch_collect(partition_batch(batch, {}, mounts), mounts)
+    assert {resp.request_id: bytes(resp.body) for resp in results} == {1: b"/a", 2: b"/b"}
 
 
 def test_dispatch_batch_wsgi_mount_exception_returns_500() -> None:
     """A crashing WSGI mount returns 500 for that request."""
 
-    def crashing_wsgi(req: Any) -> Response:
+    def crashing_wsgi(environ: Any, start_response: Any) -> list[bytes]:
         raise RuntimeError("wsgi crash")
 
-    mounts: list[tuple[str, Any, str]] = [("/legacy", crashing_wsgi, "wsgi")]
+    mounts: list[tuple[str, Any, str]] = [("/legacy", WsgiAdapter(crashing_wsgi), "wsgi")]
     batch = [Request.from_parts("GET", "/legacy/crash", request_id=7, handler_id=_MOUNT_HANDLER_MASK | 0)]
     plan = partition_batch(batch, {}, mounts)
     results = _dispatch_collect(plan, mounts)
@@ -316,7 +307,6 @@ def test_dispatch_batch_wsgi_mount_exception_returns_500() -> None:
 
 def test_dispatch_batch_async_mode_spawns_and_submits_independently() -> None:
     """Fast async handlers submit before slow handlers complete."""
-    collector = _SubmitCollector()
 
     async def slow_handler() -> str:
         await asyncio.sleep(0.05)
@@ -334,14 +324,10 @@ def test_dispatch_batch_async_mode_spawns_and_submits_independently() -> None:
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, handlers, [])
-        dispatch_batch(
-            plan,
-            [],
-            pool,
-            submit=collector.append,
-        )
+        with NativeSink() as collector:
+            dispatch_batch(plan, [], pool)
 
-        submitted = collector.wait_for(2)
+            submitted = collector.wait_for(2)
         assert len(submitted) == 2
         assert submitted[0].request_id == 20
         assert submitted[0].body == b"fast"
@@ -363,12 +349,9 @@ def test_dispatch_batch_async_mode_sync_handlers_submit_immediately() -> None:
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, handlers, [])
-        dispatch_batch(
-            plan,
-            [],
-            pool,
-            submit=submitted.append,
-        )
+        with NativeSink() as sink:
+            dispatch_batch(plan, [], pool)
+            submitted = sink.responses
         assert len(submitted) == 1
         assert submitted[0].request_id == 42
         assert submitted[0].body == b'{"ok":true}'
@@ -383,12 +366,9 @@ def test_dispatch_batch_async_mode_unmatched_submits_404() -> None:
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, {}, [])
-        dispatch_batch(
-            plan,
-            [],
-            pool,
-            submit=submitted.append,
-        )
+        with NativeSink() as sink:
+            dispatch_batch(plan, [], pool)
+            submitted = sink.responses
         assert len(submitted) == 1
         assert submitted[0].status == 404
         assert submitted[0].request_id == 77
@@ -398,7 +378,6 @@ def test_dispatch_batch_async_mode_unmatched_submits_404() -> None:
 
 def test_dispatch_batch_async_mode_error_handler_invoked_on_exception() -> None:
     """Custom error_handler in ExceptionDispatchContext is called when an async handler raises."""
-    collector = _SubmitCollector()
 
     async def failing() -> str:
         raise ValueError("bad input")
@@ -411,14 +390,9 @@ def test_dispatch_batch_async_mode_error_handler_invoked_on_exception() -> None:
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, handlers, [])
-        dispatch_batch(
-            plan,
-            [],
-            pool,
-            submit=collector.append,
-            exception_context=ExceptionDispatchContext(error_handler=custom_err),
-        )
-        submitted = collector.wait_for(1)
+        with NativeSink() as collector:
+            dispatch_batch(plan, [], pool, exception_context=ExceptionDispatchContext(error_handler=custom_err))
+            submitted = collector.wait_for(1)
         assert len(submitted) == 1
         assert submitted[0].status == 422
         assert submitted[0].body == b"bad input"
@@ -555,7 +529,6 @@ def test_sync_to_thread_route_executes_once_on_executor() -> None:
     assert compiled[block_id].sync_to_thread is True
     assert compiled[router_id].sync_to_thread is True
 
-    collector = _SubmitCollector()
     exec_spy = _CountingExecutor()
     pool = EventLoopPool(size=1)
     try:
@@ -565,14 +538,9 @@ def test_sync_to_thread_route_executes_once_on_executor() -> None:
             _make_request(handler_id=router_id, request_id=103, path="/v1/slow"),
         ]
         plan = partition_batch(batch, compiled, [])
-        dispatch_batch(
-            plan,
-            [],
-            pool,
-            submit=collector.append,
-            executor=exec_spy,
-        )
-        submitted = collector.wait_for(3)
+        with NativeSink() as collector:
+            dispatch_batch(plan, [], pool, executor=exec_spy)
+            submitted = collector.wait_for(3)
         assert len(submitted) == 3
         assert exec_spy.submit_calls == 2
         assert route_tids["/v1/fast"] == caller_tid
@@ -598,22 +566,13 @@ def test_memoryview_and_bytearray_responses_serialize_zero_copy() -> None:
     req1 = Request.from_parts("POST", "/echo", b"zero-copy-body", request_id=910, handler_id=1)
     req2 = Request.from_parts("GET", "/ba", b"", request_id=911, handler_id=2)
 
-    raw_calls: list[tuple[int, int, bytes]] = []
-
-    def capture_raw(req_id: int, status: int, body: Any, headers: Any = None) -> None:
-        del headers
-        raw_calls.append((req_id, status, bytes(body)))
-
     plan = partition_batch([req1, req2], handlers, [])
-    dispatch_batch(
-        plan,
-        [],
-        None,
-        submit_raw=capture_raw,
-    )
+    with NativeSink() as sink:
+        dispatch_batch(plan, [], None)
+        raw_calls = sink.raw_responses
     assert raw_calls == [
-        (910, 200, b"zero-copy-body"),
-        (911, 200, b"mutable-bytes"),
+        (910, 200, [], b"zero-copy-body"),
+        (911, 200, [], b"mutable-bytes"),
     ]
 
 
@@ -622,7 +581,6 @@ def test_async_dispatch_unpins_request_before_await() -> None:
     entered = threading.Event()
     release_gate: asyncio.Event | None = None
     loop_holder: list[asyncio.AbstractEventLoop] = []
-    collector = _SubmitCollector()
 
     async def waiting_handler() -> bytes:
         nonlocal release_gate
@@ -638,20 +596,16 @@ def test_async_dispatch_unpins_request_before_await() -> None:
         req = _make_request(handler_id=1, request_id=707)
         weak_req = weakref.ref(req)
         plan = partition_batch([req], compiled, [])
-        dispatch_batch(
-            plan,
-            [],
-            pool,
-            submit=collector.append,
-        )
-        del req
-        del plan
-        assert entered.wait(timeout=2.0)
-        gc.collect()
-        assert weak_req() is None
-        assert release_gate is not None
-        loop_holder[0].call_soon_threadsafe(release_gate.set)
-        submitted = collector.wait_for(1)
+        with NativeSink() as collector:
+            dispatch_batch(plan, [], pool)
+            del req
+            del plan
+            assert entered.wait(timeout=2.0)
+            gc.collect()
+            assert weak_req() is None
+            assert release_gate is not None
+            loop_holder[0].call_soon_threadsafe(release_gate.set)
+            submitted = collector.wait_for(1)
         assert len(submitted) == 1
         assert submitted[0].body == b"done"
     finally:
@@ -699,27 +653,21 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
     pool = EventLoopPool(size=1)
     try:
         if workload == "pure_async":
-            collector = _SubmitCollector()
 
             async def async_route() -> bytes:
                 return b"async-ok"
 
             compiled = compile_handler_table({1: async_route})
-            for req_id in (1, 2, 3):
-                plan = partition_batch([_make_request(handler_id=1, request_id=req_id)], compiled, [])
-                dispatch_batch(
-                    plan,
-                    [],
-                    pool,
-                    submit=collector.append,
-                )
+            with NativeSink() as collector:
+                for req_id in (1, 2, 3):
+                    plan = partition_batch([_make_request(handler_id=1, request_id=req_id)], compiled, [])
+                    dispatch_batch(plan, [], pool)
 
-            submitted = collector.wait_for(3)
+                submitted = collector.wait_for(3)
             assert len(submitted) == 3
             assert created_kwargs == []
             assert shutdown_waits == []
         else:
-            sync_collector = _SubmitCollector()
             app = Vertebra()
 
             @app.get("/work", sync_to_thread=True)
@@ -727,19 +675,15 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
                 return b"sync-ok"
 
             compiled = compile_handler_table(app._handlers)
-            handler_id = next(iter(compiled))
-            for req_id in (10, 11, 12):
-                plan = partition_batch(
-                    [_make_request(handler_id=handler_id, request_id=req_id, path="/work")], compiled, []
-                )
-                dispatch_batch(
-                    plan,
-                    [],
-                    pool,
-                    submit=sync_collector.append,
-                )
+            with NativeSink() as sync_collector:
+                handler_id = next(iter(compiled))
+                for req_id in (10, 11, 12):
+                    plan = partition_batch(
+                        [_make_request(handler_id=handler_id, request_id=req_id, path="/work")], compiled, []
+                    )
+                    dispatch_batch(plan, [], pool)
 
-            submitted_sync = sync_collector.wait_for(3)
+                submitted_sync = sync_collector.wait_for(3)
             assert len(submitted_sync) == 3
             assert len(created_kwargs) == 1
             assert created_kwargs[0]["thread_name_prefix"] == "vertebra-worker"
@@ -754,24 +698,7 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
         pool.stop()
 
 
-@pytest.fixture
-def grpc_frames() -> Iterator[list[tuple[int, dict[bytes, bytes], bytes]]]:
-    """Capture embedded stream frames as ``(flags, headers, body)``."""
-    from vertebra._vertebra import _set_stream_sink
-
-    init_transport()
-    frames: list[tuple[int, dict[bytes, bytes], bytes]] = []
-
-    def sink(_req_id: int, _status: int, flags: int, headers: list[tuple[bytes, bytes]], body: bytes) -> bool:
-        frames.append((flags, dict(headers), body))
-        return True
-
-    _set_stream_sink(sink)
-    yield frames
-    _set_stream_sink(None)
-
-
-def _drive_native(stream: Any, via_rust: bool) -> list[Response]:
+def _drive_native(stream: Any, via_rust: bool) -> None:
     from vertebra._vertebra import drive_native_batch
 
     if not via_rust:
@@ -781,45 +708,43 @@ def _drive_native(stream: Any, via_rust: bool) -> list[Response]:
 
         compiled = compile_handler_table({1: sync_handler})
         req = _make_request(handler_id=1, request_id=stream.request_id, path="/grpc")
-        submitted: list[Response] = []
-        dispatch_batch(partition_batch([req], compiled, []), [], None, submit=submitted.append)
-        return submitted
+        dispatch_batch(partition_batch([req], compiled, []), [], None)
+        return
 
     async def handler() -> Any:
         return stream
 
     assert drive_native_batch([(stream.request_id, handler())]) == 1
-    return []
 
 
 @pytest.mark.parametrize("via_rust", [True, False])
-def test_dispatch_treats_grpc_response_stream_as_submitted(
-    grpc_frames: list[tuple[int, dict[bytes, bytes], bytes]], via_rust: bool
-) -> None:
+def test_dispatch_treats_grpc_response_stream_as_submitted(via_rust: bool) -> None:
     """A finished ``GrpcResponseStream`` return submits nothing more."""
     from vertebra._vertebra import GrpcResponseStream
 
-    stream = GrpcResponseStream(4101)
-    stream.reply(b"done")
-    assert len(grpc_frames) == 2
-    assert _drive_native(stream, via_rust) == []
-    assert len(grpc_frames) == 2
+    with NativeSink() as sink:
+        stream = GrpcResponseStream(4101)
+        stream.reply(b"done")
+        assert len(sink.stream_frames) == 2
+        _drive_native(stream, via_rust)
+        assert not sink.responses
+        assert len(sink.stream_frames) == 2
 
 
 @pytest.mark.parametrize("via_rust", [True, False])
-def test_dispatch_finishes_unfinished_grpc_response_stream(
-    grpc_frames: list[tuple[int, dict[bytes, bytes], bytes]], via_rust: bool
-) -> None:
+def test_dispatch_finishes_unfinished_grpc_response_stream(via_rust: bool) -> None:
     """An unfinished ``GrpcResponseStream`` return ends with status 13 trailers."""
     from vertebra._vertebra import STREAM_FLAG_TRAILERS, GrpcResponseStream
 
-    stream = GrpcResponseStream(4102)
-    stream.send(b"partial")
-    _drive_native(stream, via_rust)
-    assert stream.finished
-    flags, trailers, _body = grpc_frames[-1]
-    assert flags & STREAM_FLAG_TRAILERS
-    assert trailers == {b"grpc-status": b"13", b"grpc-message": b"handler%20returned%20an%20unfinished%20stream"}
+    with NativeSink() as sink:
+        stream = GrpcResponseStream(4102)
+        stream.send(b"partial")
+        _drive_native(stream, via_rust)
+        assert stream.finished
+        req_id, _, flags, trailers, _ = sink.stream_frames[-1]
+        assert req_id == 4102
+        assert flags & STREAM_FLAG_TRAILERS
+        assert dict(trailers) == {"grpc-status": "13", "grpc-message": "handler%20returned%20an%20unfinished%20stream"}
 
 
 def test_request_state_mutability_and_isolation() -> None:
@@ -922,16 +847,14 @@ def test_dispatch_batch_raises_without_scheduler_for_async_handlers() -> None:
 
     compiled = compile_handler_table({1: hello})
     plan = partition_batch([_make_request(handler_id=1, request_id=701, path="/hello")], compiled, [])
-    submitted: list[Response] = []
-
     with pytest.raises(RuntimeError, match="EventLoopPool scheduler"):
-        dispatch_batch(plan, [], None, submit=submitted.append)
-
+        dispatch_batch(
+            plan, [], None, exception_context=ExceptionDispatchContext(before_send=(lambda resp, _req: resp,))
+        )
     with pytest.raises(RuntimeError, match="EventLoopPool scheduler"):
         dispatch_batch(plan, [], None, exception_context=ExceptionDispatchContext(debug=True))
 
     assert invoked == []
-    assert submitted == []
 
 
 @pytest.mark.parametrize("use_precompiled", [True, False])
@@ -950,8 +873,11 @@ def test_dispatch_batch_middleware_pipeline_handles_mixed_native_and_mounts(use_
         response.append_header("x-app-mw", "applied")
         return response
 
-    def mock_wsgi_mount(req: Request) -> Response:
-        return Response(status=200, body=b"mount-ok", request_id=req.request_id)
+    def app(_env: Any, start_response: Any) -> list[bytes]:
+        start_response("200 OK", [])
+        return [b"mount-ok"]
+
+    mock_wsgi_mount = WsgiAdapter(app)
 
     handlers = compile_handler_table({1: sync_handler, 2: async_handler})
     mounts: list[tuple[str, Any, str]] = [("/legacy", mock_wsgi_mount, "wsgi")]
@@ -963,37 +889,35 @@ def test_dispatch_batch_middleware_pipeline_handles_mixed_native_and_mounts(use_
     ]
     plan = partition_batch(batch, handlers, mounts)
     dispatch_ctx = ExceptionDispatchContext()
-    collector = _SubmitCollector()
     pool = EventLoopPool(size=1)
     try:
-        if use_precompiled:
-            pipeline = _compile_worker_middleware_pipeline(
-                [tag_middleware],
-                handlers,
-                dispatch_ctx,
-                None,
-                contexts_premerged=False,
-            )
-            dispatch_batch(
-                plan,
-                mounts,
-                pool,
-                submit=collector.append,
-                exception_context=dispatch_ctx,
-                app_middleware=None,
-                app_middleware_pipeline=pipeline,
-            )
-        else:
-            dispatch_batch(
-                plan,
-                mounts,
-                pool,
-                submit=collector.append,
-                exception_context=dispatch_ctx,
-                app_middleware=[tag_middleware],
-                app_middleware_pipeline=None,
-            )
-        responses = collector.wait_for(4)
+        with NativeSink() as collector:
+            if use_precompiled:
+                pipeline = _compile_worker_middleware_pipeline(
+                    [tag_middleware],
+                    handlers,
+                    dispatch_ctx,
+                    None,
+                    contexts_premerged=False,
+                )
+                dispatch_batch(
+                    plan,
+                    mounts,
+                    pool,
+                    exception_context=dispatch_ctx,
+                    app_middleware=None,
+                    app_middleware_pipeline=pipeline,
+                )
+            else:
+                dispatch_batch(
+                    plan,
+                    mounts,
+                    pool,
+                    exception_context=dispatch_ctx,
+                    app_middleware=[tag_middleware],
+                    app_middleware_pipeline=None,
+                )
+            responses = collector.wait_for(4)
     finally:
         pool.stop()
 
@@ -1014,9 +938,7 @@ def test_dispatch_batch_middleware_pipeline_handles_mixed_native_and_mounts(use_
     assert b"x-app-mw" not in dict(by_id[14].headers)
 
 
-def test_worker_process_batch_mixed_mount_reuses_precompiled_middleware_pipeline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_worker_process_batch_mixed_mount_reuses_precompiled_middleware_pipeline() -> None:
     """Worker._process_batch forwards app_middleware_pipeline on mixed-mount batches without recompiling."""
 
     def sync_handler() -> str:
@@ -1036,8 +958,11 @@ def test_worker_process_batch_mixed_mount_reuses_precompiled_middleware_pipeline
         response.append_header("x-mw-source", "recompiled")
         return response
 
-    def mock_wsgi_mount(req: Request) -> Response:
-        return Response(status=200, body=b"mount-body", request_id=req.request_id)
+    def app(_env: Any, start_response: Any) -> list[bytes]:
+        start_response("200 OK", [])
+        return [b"mount-body"]
+
+    mock_wsgi_mount = WsgiAdapter(app)
 
     handlers_map: dict[int, Any] = {1: sync_handler, 2: async_handler}
     compiled = compile_handler_table(handlers_map)
@@ -1058,22 +983,21 @@ def test_worker_process_batch_mixed_mount_reuses_precompiled_middleware_pipeline
         _make_request(handler_id=999, request_id=23, path="/not-found"),
         Request.from_parts("GET", "/mounted/check", request_id=24, handler_id=_MOUNT_HANDLER_MASK | 0),
     ]
-    collector = _SubmitCollector()
-    monkeypatch.setattr(worker_mod, "submit_response", collector.append)
     pool = EventLoopPool(size=1)
     try:
-        worker._process_batch(
-            batch,
-            compiled_handlers=compiled,
-            mount_runners=mounts,
-            mount_lookup=mount_lookup,
-            all_sync_native=False,
-            native_only=False,
-            loop_pool=pool,
-            app_middlewares=(fallback_mw,),
-            app_middleware_pipeline=precompiled_pipeline,
-        )
-        responses = collector.wait_for(4)
+        with NativeSink() as collector:
+            worker._process_batch(
+                batch,
+                compiled_handlers=compiled,
+                mount_runners=mounts,
+                mount_lookup=mount_lookup,
+                all_sync_native=False,
+                native_only=False,
+                loop_pool=pool,
+                app_middlewares=(fallback_mw,),
+                app_middleware_pipeline=precompiled_pipeline,
+            )
+            responses = collector.wait_for(4)
     finally:
         pool.stop()
 
@@ -1158,8 +1082,9 @@ def test_discovery_handler_id_batch_serves_document_and_304_etag() -> None:
     assert [req.request_id for _idx, req, _doc in plan.discovery] == [71, 72]
     assert [req.request_id for _idx, req in plan.unmatched] == [73]
 
-    submitted: list[Response] = []
-    dispatch_batch(plan, (), submit=submitted.append)
+    with NativeSink() as sink:
+        dispatch_batch(plan, ())
+        submitted = sink.responses
     by_id = {resp.request_id: resp for resp in submitted}
     assert by_id[71].status == 200
     assert bytes(by_id[71].body) == body
@@ -1450,3 +1375,27 @@ def test_raw_response_dispatch_preserves_wire_bytes() -> None:
 @pytest.mark.parametrize("data", [(404, "message"), (400, {}, object()), (700, [], b"invalid"), (True, {}, "flag")])
 def test_data_tuple_does_not_override_route_status(data: tuple[Any, ...]) -> None:
     assert _responses._direct_submit_status(data, 201) == 201
+
+
+@pytest.mark.anyio
+async def test_middleware_awaits_mapping_subclasses_and_skips_plain_containers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vertebra.server import _handler_spec
+
+    class Deferred(dict[str, str]):
+        def __await__(self) -> Any:
+            return asyncio.sleep(0, result=b"awaited").__await__()
+
+    for value in ({}, [], "text", b"bytes", Response(200), None):
+        assert not _handler_spec._is_middleware_awaitable(value)
+
+    def handler() -> Any:
+        return Deferred()
+
+    async def unexpected_storage(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("plain response entered asynchronous storage resolution")
+
+    monkeypatch.setattr(_dispatch, "_resolve_async_storage_for_middleware", unexpected_storage)
+    pipeline = _compile_worker_middleware_pipeline(
+        (), compile_handler_table({1: handler}), ExceptionDispatchContext(), None
+    )
+    assert bytes((await pipeline(_make_request())).body) == b"awaited"

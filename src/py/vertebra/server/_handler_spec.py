@@ -1171,6 +1171,20 @@ _ROUTE_MW_SPECIAL: contextvars.ContextVar[list[tuple[Response, Any, int]] | None
 )
 
 
+_NON_AWAITABLE_TYPES = (dict, list, bytes, str, int, float, bool, type(None), Response)
+
+
+def _is_middleware_awaitable(raw: Any) -> bool:
+    """Preserve awaitable subclasses and metaclasses with custom equality."""
+    cls = type(raw)
+    return (type(cls) is not type or cls not in _NON_AWAITABLE_TYPES) and inspect.isawaitable(raw)
+
+
+def _needs_storage_resolution(raw: Any) -> bool:
+    """Only unloaded asynchronous storage requires a coroutine before middleware."""
+    return _is_async_storage_response(raw.content if _is_background_response(raw) else raw)
+
+
 async def _resolve_async_storage_for_middleware(
     raw: Any,
     request_id: int,
@@ -1279,11 +1293,6 @@ def _wrap_route_middleware_spec(
 
     async def _route_endpoint(request: Request) -> Response:
         collected = _ROUTE_MW_BG_TASKS.get()
-        coercer = functools.partial(
-            _coerce_middleware_response,
-            type_encoders=type_encoders,
-            background_tasks=collected,
-        )
         try:
             if base_is_async:
                 raw = await base_invoker(request)
@@ -1294,7 +1303,7 @@ def _wrap_route_middleware_spec(
                 )
             else:
                 raw = base_invoker(request)
-            if inspect.isawaitable(raw):
+            if _is_middleware_awaitable(raw):
                 raw = await raw
             raw = _apply_content_type(raw, request.request_id, status_code, content_type, type_encoders)
         except Exception as exc:
@@ -1306,11 +1315,16 @@ def _wrap_route_middleware_spec(
                     exc,
                     request,
                     effective_ctx,
-                    coerce_response=coercer,
+                    coerce_response=functools.partial(
+                        _coerce_middleware_response,
+                        type_encoders=type_encoders,
+                        background_tasks=collected,
+                    ),
                     run_before_send=False,
                 ),
             )
-        raw = await _resolve_async_storage_for_middleware(raw, request.request_id, background_tasks=collected)
+        if _needs_storage_resolution(raw):
+            raw = await _resolve_async_storage_for_middleware(raw, request.request_id, background_tasks=collected)
         special_slot = _ROUTE_MW_SPECIAL.get()
         if special_slot is not None:
             candidate = raw
