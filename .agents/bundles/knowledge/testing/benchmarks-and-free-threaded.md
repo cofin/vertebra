@@ -13,6 +13,15 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T16:51:29Z"
+    commit: 4b09474a
+  - by: agent:flow-executor
+    at: "2026-12-13T16:51:29Z"
+    commit: 575e35fa
+  - by: agent:flow-executor
+    at: "2026-12-13T16:00:29Z"
+    commit: 575e35fa
   - by: agent:bb-executor
     at: "2026-12-10T01:20:00Z"
     commit: d9d180cf
@@ -41,6 +50,12 @@ verified:
     at: "2026-11-13T00:25:00Z"
     commit: 18baadcd
 sources:
+  - id: sql-comparators
+    resource: repo:tools/benchmarks/adapters/sql/comparators.py::COMPARATOR_ALLOW_LIST
+    title: Measured SQL driver exceptions
+  - id: ft-ci
+    resource: repo:.github/workflows/ci.yml
+    title: Free-threaded compiler flags and dependency groups
   - id: src-makefile
     resource: repo:Makefile
     title: "Canonical polyglot build, test, lint, docs, and benchmark targets"
@@ -142,7 +157,7 @@ sources:
 - Third-party `duckdb>=1.0; python_version < '3.14'` lives in `[dependency-groups].duckdb` and `bench` solely for `tools.benchmarks.store`, third-party comparative SQL/cache/storage/framework drivers live in `[dependency-groups].bench-comparators` (and `psycopg[binary]`/`asyncpg` in `postgres-bench`), and `uvicorn`/`granian`/`spikard` live in `bench`; `make install`, `make upgrade`, `make py-test`, and `make coverage` never sync `--group duckdb` or `bench-comparators`.
 - `tools.benchmarks` stores 8 matrix columns (`adapter`, `protocol`, `transport`, `broker_mode`, `load_mode`, `target_rps`, `pool_size`, `gil_enabled`) in DuckDB with idempotent legacy migration, dispatches closed-loop and open-loop load via `oha`, `h2load`, `ghz`, and `k6` (failing loud with install hints when absent), supervises SHM `BrokerHostHook` lifecycles, and forbids MinIO in favor of `rustfs`, `floci_*`, `azurite`, `local`, and `memory`.
 - `DataBackend` supports `memory`, `sqlite`, and `postgres` (`VTB_BENCH_DB_BACKEND`) across `native`, `sqlspec`, `advanced_alchemy`, and `stdlib` (`VTB_BENCH_DB_ADAPTER`, `VTB_BENCH_DB_ADAPTER_FLAVOR=vertebra|upstream`) backed by `tools/benchmarks/apps/db/` (`core.py`, `seed.py`, `sqlite.py`, `postgres.py`, with single-checkout/single-lease and sorted `row_id` update parity across `PostgresWorldDriver` and `PsycopgWorldDriver`) and `_db_orm_drivers.py`, plus 11 SQLSpec, Advanced Alchemy, and stdlib HTTP data targets on ports `8160`–`8170` (including `granian-rsgi-data-stdlib` on `8170`).
-- Run `make bench`, `make bench-ft`, `make rs-bench`, `make bench-micro`, `make bench-check`, and `make postgres-bench` against release/PGO builds; `tools/benchmarks/micro.py` tracks 15 hot-path samples, Arrow storage/IPC suites, and warm subprocess import latencies (`import_vertebra_ms`: `41.7 ms`, `import_vertebra_framework_ms`: `67.6 ms`, and `import_vertebra_app_ms` reduced from `1,085.5 ms` to `174.26 ms` for `from vertebra import Vertebra, get`, against the `150 ms` stretch target near the `asyncio` floor), while Criterion `--save-baseline` / `--baseline` (for example `pre-ch06` across `server_throughput`, `static_serving`, and `sse_hub`) provides same-machine Rust deltas.
+- Use the same host, toolchain, workers and release profile for both runs. `[profile.release]` in `src/rs/Cargo.toml` uses full LTO, one codegen unit, optimization level 3 and unwind on panic. `make bench-baseline` and `make bench-check` share the default name `pre-refactor`.
 - Run `make postgres-bench-check` and `src/py/tests/unit/tools/test_e2e_benchmarks.py` offline for Criterion test execution, comparator unit gates, standalone SQLite/Memory comparators, and full matrix contract checks.
 - `python -m tools.benchmarks.adapters.sql check` pairs Vertebra cases (including `advanced_alchemy` SQLite and PostgreSQL sync/async via `capture_advanced_alchemy_report`) against comparators through `COMPARATOR_PAIRS`, defaults to `--max-median-ratio 1.0`, prints `[ALLOW]` for `COMPARATOR_ALLOW_LIST` drivers and `[SKIP]` for `COMPARATORLESS_CASES`, and exits non-zero on any slower unlisted case or missing comparator unless `--allow-missing` is set.
 <!-- truth: end -->
@@ -150,6 +165,8 @@ sources:
 Vertebra has Rust Criterion microbenchmarks (`src/rs/vertebra-core/benches/`, `src/rs/vertebra-http/benches/`, `src/rs/vertebra-postgres/benches/`), standalone adapter comparators in [`tools/benchmarks/adapters/`](../../../../tools/benchmarks/adapters/base.py)[^src-tools-benchmarks-adapters-base-py] and [`tools/benchmarks/postgres.py`](../../../../tools/benchmarks/postgres.py)[^src-tools-benchmarks-postgres-py], and a full-stack HTTP/1.1, HTTP/2, HTTP/3, and gRPC harness in [`tools/benchmarks/`](../../../../tools/benchmarks/cli.py)[^src-tools-benchmarks-cli-py]. No throughput figures are recorded in the repository outside `tools/benchmarks/results/`.
 
 ## 1. Benchmark Targets (`Makefile` & `tools.benchmarks`)
+
+For HTTP/2, use `make bench TARGETS=vtb-h2c,vtb-h2-tls SCENARIOS=plaintext`. Both targets use `h2load`. The cleartext target enables prior knowledge. The TLS hook creates a temporary certificate and removes it when the server stops. Keep `openssl` on `PATH` for the TLS hook. Check that each requested target appears in the JSONL results with positive throughput and zero errors. A successful run can include fewer targets than requested. On older `h2load` summaries, the parser uses the mean for p50 and the maximum for p95 and p99. Inspect the raw summary before reporting percentiles [^src-tools-benchmarks-drivers-py].
 
 | Target | Command | Scope |
 |---|---|---|
@@ -159,9 +176,12 @@ Vertebra has Rust Criterion microbenchmarks (`src/rs/vertebra-core/benches/`, `s
 | `make bench-ft` | Resolves `FT_PYTHON` (`3.15t` if installed, else `3.14t`), syncs `.venv-ft`, builds `src/rs/target-ft`, then `... run -t freethreaded -s ${SCENARIOS:-multiworker}` | Free-threaded Python `3.15t`/`3.14t` (`Py_GIL_DISABLED`). `multiworker` = `hello`, `json`, `echo`, `io_10ms`. |
 | `make postgres-bench` | `cd src/rs && cargo bench -p vertebra-postgres --bench postgres_native --locked`, then `uv run --no-sync --group postgres-bench pytest -m postgres_benchmark` | Native codecs/wire/`PGCOPY`/`pgoutput` Criterion benches plus live `vertebra` vs `psycopg`/`asyncpg` throughput and latency (`schema_version=1`). |
 | `make postgres-bench-check` | `PYTHONPATH="$(CURDIR)/src/py" cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres --bench postgres_native --locked` + `uv run --no-sync pytest src/py/tests/unit/tools/test_postgres_benchmarks.py -q` | Offline Criterion test execution and comparator threshold unit gate. |
-| `make bench-micro` | `uv run --no-sync python -m tools.benchmarks.micro` | 15 Python hot-path microbenchmarks, Arrow storage/IPC microbenchmarks, and warm subprocess import timings (`import_vertebra_ms`: `41.7 ms`, `import_vertebra_framework_ms`: `67.6 ms`, `import_vertebra_app_ms`: `1,085.5 ms` → `174.26 ms` for `from vertebra import Vertebra, get`, noting the `150 ms` stretch target and `asyncio` floor)[^src-tools-benchmarks-micro-py]. |
+| `make bench-micro` | `uv run --no-sync --group bench python -m tools.benchmarks.micro` | Python hot paths, Arrow IPC and storage, and import latency. After one warmup, report median wall time for five fresh interpreter processes including startup and shutdown. The three probes import `vertebra`, `vertebra.framework` and `from vertebra import Vertebra, get` [^src-tools-benchmarks-micro-py]. |
 | `make bench-report` | `uv run --no-sync --group bench python -m tools.benchmarks report` | Latest run summary (`make bench-diff` compares against previous). |
+| `make rs-bench` | `cargo bench` with the feature sets in the Makefile | Run core benches with compression, HTTP `server_throughput` (including `Router::resolve_method`), `static_serving` and `sse_hub` with Python, TLS, HTTP/3 and compression, then `postgres_native`. |
 | `cargo bench` | `cd src/rs && cargo bench` | Criterion: `spsc`, `guards`, `ring_throughput`, `codec`, `shm_transport` (`vertebra-core`), `put_checksum` (`vertebra-storage`), `ssr_render` (`vertebra-bundler`), `server_throughput`, `static_serving`, `sse_hub` (`vertebra-http`[^src-vertebra-http-cargo-toml]), and `postgres_native` (`vertebra-postgres`)[^src-vertebra-postgres-cargo-toml] [^src-postgres-native-bench-rs]. Save and compare same-machine HTTP baselines (such as `pre-ch06`) via `cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench server_throughput --bench static_serving --bench sse_hub -- --save-baseline pre-ch06` and `--baseline pre-ch06`. |
+
+On an Apple M1 Max running CPython 3.12.13, the median of five fresh processes after warmup was 25.65 ms for `import vertebra`, 36.62 ms for `import vertebra.framework` and 88.25 ms for `from vertebra import Vertebra, get`. These samples include interpreter startup and shutdown during a concurrent release build. Use an idle host for regression thresholds [^src-tools-benchmarks-micro-py].
 
 `FREETHREADED_TARGETS` and `DATA_FREETHREADED_TARGETS` require `src/rs/target-ft/release/vertebra-server` and raise `FileNotFoundError` immediately if `make bench-ft` has not built the free-threaded binary.
 
@@ -181,14 +201,7 @@ Vertebra has Rust Criterion microbenchmarks (`src/rs/vertebra-core/benches/`, `s
 - [`adapters/sql/`](../../../../tools/benchmarks/adapters/sql/__init__.py)[^src-tools-benchmarks-adapters-sql-py]: Measures Vertebra SQL and ORM drivers against external comparators (`psycopg`, `asyncpg`, `sqlite3`/`aiosqlite`, `duckdb`, `pymysql`/`aiomysql`, `oracledb`, `pymssql`, SQLAlchemy, upstream SQLSpec, and Advanced Alchemy via `capture_advanced_alchemy_report` and `--engine advanced_alchemy --aa-engine sqlite|postgres`, registering `vertebra-aa-{sqlite,postgres}-{sync,async}` in `COMPARATOR_PAIRS`); SQLite (`:memory:` and file-backed) runs completely offline.
   - The `check` subcommand reads one or more captured reports and pairs each Vertebra driver with its comparators through `COMPARATOR_PAIRS`. It exits non-zero when a Vertebra median exceeds a comparator median outside `COMPARATOR_ALLOW_LIST`.
   - Flags: `--max-median-ratio` sets the allowed ratio ceiling (default `1.0`), `--allow-missing` suppresses failure on missing comparators, and `capture --oracle-reset-relay {on,off}` controls the Oracle TNS reset relay during capture.
-  - `COMPARATOR_ALLOW_LIST` holds seven user-approved drivers that are still measured and print `[ALLOW]` when slower or `[PASS]` when at or ahead:
-    - `vertebra-bigquery-sync`: emulator round trip dominates and drifts with job history.
-    - `vertebra-spanner-sync`: emulator round trip dominates the measurement.
-    - `vertebra-mssql-sync`: nearly all time is inside the engine round trip, and results sit within run-to-run variation.
-    - `vertebra-duckdb-sync`: user decision; each call re-parses and re-prepares its SQL because the driver does not reuse prepared statements.
-    - `vertebra-sqlspec-duckdb-sync`: user decision; each call re-parses and re-prepares its SQL because the driver does not reuse prepared statements.
-    - `vertebra-oracle-sync`: user decision; upstream `oracle/rust-oracledb#101` clears the statement cache when `AUTH_MAX_OPEN_CURSORS` is absent.
-    - `vertebra-oracle-async`: user decision; upstream `oracle/rust-oracledb#101` clears the statement cache when `AUTH_MAX_OPEN_CURSORS` is absent.
+  - Six drivers allow slower medians [^sql-comparators]. The BigQuery and Spanner emulators vary with service latency. SQL Server measurements include the engine round trip. Oracle sync and async can lose cached statements when `AUTH_MAX_OPEN_CURSORS` is absent. Native DuckDB reuses prepared statements but still pays C API parameter binding costs. SQLSpec DuckDB must meet its comparator threshold.
   - `COMPARATORLESS_CASES` maps `(driver, case)` to a reason; a listed case with no comparator prints `[SKIP]` and does not fail `check`, whereas an unlisted one prints `[MISSING]` and fails. It currently lists `("vertebra-async", "pipeline_select_16")`.
   - The SQLite capture includes `cursor_point_select_1`, where `vertebra-sqlite-sync` and `sqlite3` each run `execute` plus `fetchone` on one reused cursor. That case compares native statement cost like for like, whereas `point_select_1` includes each driver's convenience layer.
 
@@ -239,6 +252,50 @@ Keep benchmark-only dependencies strictly in `[dependency-groups]` in [`pyprojec
 
 ## 7. Free-Threaded Build (`make bench-ft`)
 
+### Verify extensions before benchmarking
+
+Run these checks in a separate checkout for each Python ABI. Use the exact patch version in the report. The Linux x86_64 CI job includes `x86gprintrin.h` for the grpcio source build. Selecting just the build and test groups avoids requiring optional embedding wheels. `--no-install-local` leaves the native builds to maturin [^ft-ci].
+
+```bash
+set -e
+export FT_PY=3.15t
+(
+  if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+    CXXFLAGS="$(uv run --no-project --python "$FT_PY" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
+    export CXXFLAGS
+  fi
+  UV_PROJECT_ENVIRONMENT=.venv-ft uv sync --frozen --python "$FT_PY" --no-install-local --group build --group test
+)
+(
+  export UV_PROJECT_ENVIRONMENT=.venv-ft VIRTUAL_ENV="$PWD/.venv-ft"
+  export PYO3_PYTHON="$VIRTUAL_ENV/bin/python" CARGO_TARGET_DIR="$PWD/src/rs/target-ft"
+  uv run --no-sync maturin develop --uv --locked
+  for ext in bundler storage mysql bigquery databricks db2 mssql spanner duckdb oracle postgres sqlite redis valkey mongodb sybase; do
+    flags=()
+    if [ "$ext" = mysql ]; then flags=(--features test-server); fi
+    uv run --no-sync maturin develop --uv --locked -m "src/rs/vertebra-$ext/Cargo.toml" "${flags[@]}"
+  done
+  "$PYO3_PYTHON" -X gil=0 - <<'PYTHON'
+import importlib
+import sys
+
+for name in (
+    "vertebra", "bundler", "storage", "mysql", "bigquery", "databricks", "db2", "mssql", "spanner",
+    "duckdb", "oracle", "postgres", "sqlite", "redis", "valkey", "mongodb", "sybase",
+):
+    importlib.import_module(f"vertebra._{name}")
+assert sys._is_gil_enabled() is False
+PYTHON
+  "$PYO3_PYTHON" -X gil=0 -m pytest -q -rs src/py/tests/unit/test_freethreaded_gil.py src/py/tests/unit/server/test_hotpath_dispatch_and_freethreaded.py
+)
+```
+
+Before pytest, import all 17 modules listed below under `-X gil=0` and check `sys._is_gil_enabled() is False`. Require zero skips in these two suites. Run `make bench-ft FT_PYTHON="$FT_PY"` afterward. Its `--no-dev` sync can remove pytest [^src-makefile].
+
+If an async test crashes on macOS arm64, isolate the stack switch with `.venv-ft/bin/python -X gil=0 -c 'import greenlet; print(greenlet.greenlet(lambda: 42).switch())'`. With greenlet 3.5.6 this crashed on CPython 3.14.3t and returned 42 on 3.14.10t. Changing only the interpreter patch was enough to isolate the failure.
+
+### Server benchmarks
+
 PyO3 links different CPython ABI symbols when `Py_GIL_DISABLED` is set, so free-threaded artifacts use their own environment and target directory:
 
 1. The target resolves a free-threaded interpreter and checks `Py_GIL_DISABLED`. It runs `uv sync --locked --no-dev --no-install-project` in `.venv-ft` with that interpreter.
@@ -288,3 +345,5 @@ Provenance sources: [^src-makefile], [^src-pyproject-toml], [^src-tools-benchmar
 [^src-vertebra-http-cargo-toml]: `src/rs/vertebra-http/Cargo.toml` — Rust crate manifest (src/rs/vertebra-http/Cargo.toml).
 [^src-vertebra-postgres-cargo-toml]: `src/rs/vertebra-postgres/Cargo.toml` — Rust crate manifest (src/rs/vertebra-postgres/Cargo.toml).
 [^src-postgres-native-bench-rs]: `src/rs/vertebra-postgres/benches/postgres_native.rs` — PostgreSQL native codec, wire bind, PGCOPY, and pgoutput Criterion benches.
+[^ft-ci]: `.github/workflows/ci.yml` — Free-threaded compiler flags and dependency groups.
+[^sql-comparators]: `tools/benchmarks/adapters/sql/comparators.py::COMPARATOR_ALLOW_LIST` — Measured SQL driver exceptions.
