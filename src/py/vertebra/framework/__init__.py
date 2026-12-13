@@ -31,6 +31,11 @@ if TYPE_CHECKING:
         stores,
         vite,
     )
+    from vertebra.framework._cache import (
+        CACHE_FOREVER,
+        ResponseCacheConfig,
+        default_cache_key_builder,
+    )
     from vertebra.framework._config import AppConfig, CrossOriginIsolationPolicy
     from vertebra.framework._exceptions import (
         BadGatewayException,
@@ -80,12 +85,14 @@ if TYPE_CHECKING:
     )
     from vertebra.framework._router import (
         Controller,
+        ResponseSpec,
         Route,
         Router,
         WebSocketRouteOptions,
         delete,
         get,
         head,
+        http_query,
         options,
         patch,
         post,
@@ -141,6 +148,7 @@ if TYPE_CHECKING:
         RawBody,
         RequestBody,
         SkipValidation,
+        UploadFile,
     )
     from vertebra.framework.problem_details import (
         ProblemDetailsConfig,
@@ -169,6 +177,7 @@ if TYPE_CHECKING:
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = (
+    "CACHE_FOREVER",
     "AllowedHostsConfig",
     "AppConfig",
     "BadGatewayException",
@@ -238,6 +247,8 @@ __all__ = (
     "ReceiveRoutePlugin",
     "RequestBody",
     "RequestLoggingConfig",
+    "ResponseCacheConfig",
+    "ResponseSpec",
     "Route",
     "RouteNameCollisionError",
     "Router",
@@ -258,6 +269,7 @@ __all__ = (
     "TypeDependency",
     "UnprocessableEntityException",
     "UnsupportedMediaTypeException",
+    "UploadFile",
     "ValidationException",
     "Vertebra",
     "WebSocket",
@@ -275,6 +287,7 @@ __all__ = (
     "create_debug_response",
     "create_exception_response",
     "database",
+    "default_cache_key_builder",
     "delete",
     "di",
     "email",
@@ -282,6 +295,7 @@ __all__ = (
     "get_exception_handler",
     "head",
     "htmx",
+    "http_query",
     "inertia",
     "live",
     "log_traceback_opt_in",
@@ -313,6 +327,7 @@ __all__ = (
 
 __lazy_modules__ = [
     "vertebra.framework.app",
+    "vertebra.framework._cache",
     "vertebra.framework._config",
     "vertebra.framework._exceptions",
     "vertebra.framework._plugins",
@@ -351,6 +366,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "BadRequestException": ("vertebra.framework._exceptions", "BadRequestException"),
     "Body": ("vertebra.framework.params", "Body"),
     "BodyKwarg": ("vertebra.framework.params", "BodyKwarg"),
+    "CACHE_FOREVER": ("vertebra.framework._cache", "CACHE_FOREVER"),
     "CLIPlugin": ("vertebra.framework._plugins", "CLIPlugin"),
     "CLIPluginProtocol": ("vertebra.framework._plugins", "CLIPluginProtocol"),
     "CORSConfig": ("vertebra.framework.middleware", "CORSConfig"),
@@ -414,6 +430,8 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "ReceiveRoutePlugin": ("vertebra.framework._plugins", "ReceiveRoutePlugin"),
     "RequestBody": ("vertebra.framework.params", "RequestBody"),
     "RequestLoggingConfig": ("vertebra.telemetry.logger", "RequestLoggingConfig"),
+    "ResponseCacheConfig": ("vertebra.framework._cache", "ResponseCacheConfig"),
+    "ResponseSpec": ("vertebra.framework._router", "ResponseSpec"),
     "Route": ("vertebra.framework._router", "Route"),
     "RouteNameCollisionError": ("vertebra.framework._exceptions", "RouteNameCollisionError"),
     "Router": ("vertebra.framework._router", "Router"),
@@ -434,6 +452,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "TypeDependency": ("vertebra.framework.di", "TypeDependency"),
     "UnprocessableEntityException": ("vertebra.framework._exceptions", "UnprocessableEntityException"),
     "UnsupportedMediaTypeException": ("vertebra.framework._exceptions", "UnsupportedMediaTypeException"),
+    "UploadFile": ("vertebra.framework.params", "UploadFile"),
     "ValidationException": ("vertebra.framework._exceptions", "ValidationException"),
     "Vertebra": ("vertebra.framework.app", "Vertebra"),
     "WebSocket": ("vertebra.framework._websocket", "WebSocket"),
@@ -446,10 +465,12 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "compile_middleware_chain": ("vertebra.framework.middleware", "compile_middleware_chain"),
     "create_debug_response": ("vertebra.framework._exceptions", "create_debug_response"),
     "create_exception_response": ("vertebra.framework._exceptions", "create_exception_response"),
+    "default_cache_key_builder": ("vertebra.framework._cache", "default_cache_key_builder"),
     "delete": ("vertebra.framework._router", "delete"),
     "get": ("vertebra.framework._router", "get"),
     "get_exception_handler": ("vertebra.framework._exceptions", "get_exception_handler"),
     "head": ("vertebra.framework._router", "head"),
+    "http_query": ("vertebra.framework._router", "http_query"),
     "log_traceback_opt_in": ("vertebra.framework._exceptions", "log_traceback_opt_in"),
     "mutation": ("vertebra.framework.procedures", "mutation"),
     "options": ("vertebra.framework._router", "options"),

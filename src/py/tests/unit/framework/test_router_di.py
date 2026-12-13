@@ -1,21 +1,32 @@
 """Unit tests for DI v3 integration across Route, Router, Controller, and ProcedureRouter."""
 
 import asyncio
+import inspect
+import subprocess
+import sys
+from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Generator
-from typing import Any, cast
+from types import MappingProxyType
+from typing import Annotated, Any, Generic, TypeVar, cast
 
 import msgspec
 import pytest
 
+import vertebra
+import vertebra.framework
+from vertebra import Vertebra
 from vertebra._vertebra import Request
+from vertebra.framework import _router, procedures
 from vertebra.framework._exceptions import RouteNameCollisionError
 from vertebra.framework._router import (
     Controller,
+    ResponseSpec,
     Route,
     Router,
     delete,
     get,
     head,
+    http_query,
     options,
     patch,
     post,
@@ -36,6 +47,8 @@ from vertebra.framework.di import (
     inspect_callable_bindings,
     provide,
 )
+from vertebra.framework.openapi import OpenAPISpecBuilder
+from vertebra.framework.params import Body, FromQuery, ParameterKwarg
 from vertebra.framework.procedures import (
     Procedure,
     ProcedureRouter,
@@ -44,6 +57,7 @@ from vertebra.framework.procedures import (
     subscription,
 )
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext, requires_role
+from vertebra.testing import SyncTestClient
 from vertebra.utils.serializers import encode_grpc_frame_into, encode_json_bytes
 
 
@@ -895,3 +909,525 @@ def test_route_name_and_include_in_schema_propagate_across_layers() -> None:
     assert prefixed.name == "ping"
     assert prefixed.include_in_schema is False
     assert prefixed.path == "/api/ping"
+
+
+class ErrorBody(msgspec.Struct, frozen=True):
+    """Sample structured error payload for ResponseSpec tests."""
+
+    detail: str
+
+
+def test_response_spec_construction_immutability_and_normalization() -> None:
+    """ResponseSpec supports positional and keyword construction, freezing, and container normalization."""
+    positional = ResponseSpec(ErrorBody, "Not Found")
+    keyword = ResponseSpec(data_container=ErrorBody, description="Not Found")
+    assert positional == keyword
+    assert positional.data_container is ErrorBody
+    assert positional.description == "Not Found"
+    assert positional.media_type is None
+    assert positional.examples is None
+    assert positional.headers is None
+    assert positional.generate_examples is False
+
+    with pytest.raises(AttributeError):
+        cast("Any", positional).description = "Mutated"
+
+    seq_examples: Any = [{"detail": "missing"}]
+    map_examples: Any = MappingProxyType({"not_found": {"value": {"detail": "missing"}}})
+    map_headers: Any = OrderedDict([("X-Trace-Id", {"schema": {"type": "string"}})])
+    with_seq = ResponseSpec(ErrorBody, examples=seq_examples, headers=map_headers, generate_examples=True)
+    with_map = ResponseSpec(ErrorBody, examples=map_examples)
+    with_text = ResponseSpec(ErrorBody, examples=cast("Any", "raw-example"))
+
+    assert with_seq.examples == ({"detail": "missing"},)
+    assert isinstance(with_seq.examples, tuple)
+    assert with_seq.headers == {"X-Trace-Id": {"schema": {"type": "string"}}}
+    assert type(with_seq.headers) is dict
+    assert with_seq.generate_examples is True
+    assert with_map.examples == {"not_found": {"value": {"detail": "missing"}}}
+    assert type(with_map.examples) is dict
+    raw_text_example: Any = with_text.examples
+    assert raw_text_example == "raw-example"
+
+
+@pytest.mark.parametrize("bad_media_type", ["", "   ", "\t\n"])
+def test_response_spec_rejects_empty_media_type(bad_media_type: str) -> None:
+    """ResponseSpec rejects empty or whitespace-only media_type strings."""
+    with pytest.raises(ValueError, match="media_type"):
+        ResponseSpec(ErrorBody, media_type=bad_media_type)
+
+
+@pytest.mark.parametrize("valid_key", [100, 200, 404, 599, "201", "1XX", "2XX", "3XX", "4XX", "5XX", "default"])
+def test_route_responses_accepts_valid_keys(valid_key: int | str) -> None:
+    """Route accepts valid HTTP status codes, status ranges, and 'default'."""
+    spec = ResponseSpec(ErrorBody, description="Problem")
+    entry = Route(method="GET", path="/items", handler=lambda: "ok", responses={valid_key: spec})
+    assert entry.responses == {valid_key: spec}
+
+
+@pytest.mark.parametrize(
+    "invalid_key",
+    [True, False, 99, 600, "0XX", "6XX", "4xx", "99", "600", "2000", "", "invalid", "abc", "\u0662\u0660\u0660"],
+)
+def test_route_responses_rejects_invalid_keys(invalid_key: Any) -> None:
+    """Route rejects booleans, out-of-range status codes, and malformed range strings."""
+    with pytest.raises(ValueError, match="response"):
+        Route(method="GET", path="/items", handler=lambda: "ok", responses={invalid_key: ResponseSpec()})
+
+
+def test_route_responses_rejects_duplicate_equivalent_keys_and_invalid_types() -> None:
+    """Route rejects int/str status collisions, non-ResponseSpec values, and non-Mapping inputs."""
+    with pytest.raises(ValueError, match="Duplicate"):
+        Route(method="GET", path="/items", handler=lambda: "ok", responses={404: ResponseSpec(), "404": ResponseSpec()})
+
+    with pytest.raises(TypeError, match="ResponseSpec"):
+        Route(
+            method="GET",
+            path="/items",
+            handler=lambda: "ok",
+            responses=cast("Any", {404: "invalid-spec"}),
+        )
+
+    with pytest.raises(TypeError, match="Mapping"):
+        Route(
+            method="GET",
+            path="/items",
+            handler=lambda: "ok",
+            responses=cast("Any", [404]),
+        )
+
+    none_route = Route(method="GET", path="/items", handler=lambda: "ok", responses=cast("Any", None))
+    assert none_route.responses == {}
+
+
+@pytest.mark.parametrize(
+    ("decorator", "expected_method"),
+    [
+        (get, "GET"),
+        (post, "POST"),
+        (put, "PUT"),
+        (delete, "DELETE"),
+        (patch, "PATCH"),
+        (head, "HEAD"),
+        (options, "OPTIONS"),
+        (http_query, "QUERY"),
+    ],
+)
+def test_route_decorators_forward_responses_and_propagate_across_layers(
+    decorator: Callable[..., Callable[[Callable[..., Any]], Callable[..., Any]]],
+    expected_method: str,
+) -> None:
+    """All HTTP route decorators store responses and preserve them across Controller, Router, and with_context."""
+    not_found = ResponseSpec(ErrorBody, description="Not Found")
+
+    @decorator("/items", responses={404: not_found, "default": ResponseSpec(description="Fallback")})
+    def handler() -> str:
+        return "ok"
+
+    routes: list[Route] = getattr(handler, "__vertebra_routes__", [])
+    assert len(routes) == 1
+    assert routes[0].method == expected_method
+    assert routes[0].responses == {404: not_found, "default": ResponseSpec(description="Fallback")}
+
+    copied = routes[0].with_context(prefix="/v1")
+    assert copied.responses == routes[0].responses
+    assert copied.responses is not routes[0].responses
+
+
+def test_controller_and_route_function_preserve_responses() -> None:
+    """route() and Controller propagate validated responses into mounted Router routes."""
+    bad_request = ResponseSpec(ErrorBody, description="Bad Request")
+
+    @route("/batch", http_method=("POST", "QUERY"), responses={400: bad_request})
+    def batch_handler() -> str:
+        return "ok"
+
+    attached: list[Route] = getattr(batch_handler, "__vertebra_routes__", [])
+    assert [entry.method for entry in attached] == ["POST", "QUERY"]
+    assert all(entry.responses == {400: bad_request} for entry in attached)
+
+    class ItemController(Controller):
+        path = "/items"
+
+        @http_query("/search", responses={"4XX": bad_request})
+        def search(self) -> str:
+            return "found"
+
+    router = Router("/api", route_handlers=[ItemController])
+    assert len(router.routes) == 1
+    assert router.routes[0].method == "QUERY"
+    assert router.routes[0].path == "/api/items/search"
+    assert router.routes[0].responses == {"4XX": bad_request}
+
+
+def test_router_query_decorator_layers_context_and_preserves_handler() -> None:
+    """Router.query registers a QUERY route with router context, forwards responses, and returns handler."""
+
+    def router_guard(_req: Any) -> None:
+        return None
+
+    def route_guard(_req: Any) -> None:
+        return None
+
+    async def router_mw(request: Any, call_next: Any) -> Any:
+        return await call_next(request)
+
+    def handle_value_error(_request: Any, _exc: Exception) -> str:
+        return "err"
+
+    def encode_custom(val: Any) -> str:
+        return str(val)
+
+    api = Router(
+        "/api",
+        dependencies={"repo": _provide_repo},
+        guards=[router_guard],
+        middleware=[router_mw],
+        tags=["api"],
+        parameters=[ParameterKwarg(name="x-tenant", param_type="header", required=False)],
+        exception_handlers={ValueError: handle_value_error},
+        opt={"router_flag": True},
+        type_encoders={ErrorBody: encode_custom},
+        include_in_schema=False,
+    )
+    not_found = ResponseSpec(ErrorBody, description="Missing")
+
+    def search_items() -> str:
+        return "results"
+
+    returned = api.query(
+        "/search",
+        name="api.search",
+        guards=[route_guard],
+        tags=["search"],
+        opt={"route_flag": "yes"},
+        responses={404: not_found},
+    )(search_items)
+
+    assert returned is search_items
+    assert not hasattr(search_items, "__vertebra_routes__")
+    assert len(api.routes) == 1
+    registered = api.routes[0]
+    assert registered.method == "QUERY"
+    assert registered.path == "/api/search"
+    assert registered.name == "api.search"
+    assert "repo" in registered.dependencies
+    assert registered.guards == (router_guard, route_guard)
+    assert registered.middleware == (router_mw,)
+    assert registered.tags == ("api", "search")
+    assert registered.parameters.get("header", "x-tenant") is not None
+    assert registered.exception_handlers == {ValueError: handle_value_error}
+    assert registered.opt == {"router_flag": True, "route_flag": "yes"}
+    assert registered.type_encoders == {ErrorBody: encode_custom}
+    assert registered.include_in_schema is False
+    assert registered.responses == {404: not_found}
+
+    with pytest.raises(ValueError, match="non-empty"):
+        api.query("/bad", name="   ")
+
+
+def test_http_query_and_response_spec_lazy_exports_preserve_procedure_query() -> None:
+    """vertebra and vertebra.framework expose http_query and ResponseSpec without shadowing procedures.query."""
+    assert "ResponseSpec" in vertebra.__all__
+    assert "http_query" in vertebra.__all__
+    assert "ResponseSpec" in vertebra.framework.__all__
+    assert "http_query" in vertebra.framework.__all__
+
+    assert vertebra.ResponseSpec is _router.ResponseSpec
+    assert vertebra.http_query is _router.http_query
+    assert vertebra.framework.ResponseSpec is _router.ResponseSpec
+    assert vertebra.framework.http_query is _router.http_query
+    assert vertebra.query is procedures.query
+    assert vertebra.framework.query is procedures.query
+
+    code = (
+        "import sys\n"
+        "from vertebra import ResponseSpec, http_query, query\n"
+        "from vertebra.framework import ResponseSpec as fw_spec, http_query as fw_http_query, query as fw_query\n"
+        "assert 'vertebra.framework.openapi' not in sys.modules\n"
+        "assert ResponseSpec is fw_spec\n"
+        "assert http_query is fw_http_query\n"
+        "assert query is fw_query\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Subprocess failed:\n{res.stderr}\n{res.stdout}"
+
+
+class _UserModel(msgspec.Struct, frozen=True):
+    """Sample user payload struct for generic controller tests."""
+
+    username: str
+    active: bool = True
+
+
+class _OrderModel(msgspec.Struct, frozen=True):
+    """Sample order payload struct for generic controller tests."""
+
+    order_id: int
+    total_cents: int
+
+
+class _GenericStore[T]:
+    """Generic repository wrapper for constructor DI tests."""
+
+    def __init__(self, label: str, model_type: type[T] | None = None) -> None:
+        """Store repository label and optional model type."""
+        self.label = label
+        self.model_type = model_type
+
+
+def test_generic_controller_sibling_subclasses_dispatch_and_openapi() -> None:
+    """Sibling PEP 695 generic controllers coexist with independent request decoding and OpenAPI schemas."""
+
+    class CRUDController[T](Controller):
+        @post("/")
+        async def create(self, data: T) -> T:
+            """Create an item from a concrete generic payload."""
+            return data
+
+        @get("/sample")
+        def sample(self) -> T | None:
+            """Return an optional item."""
+            return None
+
+        @get("/health")
+        def health(self) -> str:
+            """Non-generic method incurs no wrapper overhead."""
+            return "ok"
+
+    class UserController(CRUDController[_UserModel]):
+        path = "/users"
+
+    class OrderController(CRUDController[_OrderModel]):
+        path = "/orders"
+
+    base_annotations = dict(CRUDController.create.__annotations__)
+    assert set(base_annotations) == {"data", "return"}
+    assert base_annotations["data"] is not _UserModel
+    assert base_annotations["data"] is not _OrderModel
+
+    user_routes = {r.path: r for r in UserController.get_routes()}
+    order_routes = {r.path: r for r in OrderController.get_routes()}
+    assert inspect.iscoroutinefunction(user_routes["/users"].handler)
+    assert inspect.iscoroutinefunction(order_routes["/orders"].handler)
+    assert user_routes["/users"].handler.__doc__ == "Create an item from a concrete generic payload."
+    assert order_routes["/orders"].handler.__doc__ == "Create an item from a concrete generic payload."
+    assert inspect.ismethod(user_routes["/users/health"].handler)
+    assert inspect.ismethod(order_routes["/orders/health"].handler)
+
+    app = Vertebra(route_handlers=[UserController, OrderController])
+    with SyncTestClient(app) as client:
+        user_resp = client.post("/users", json={"username": "ada", "active": True})
+        assert user_resp.status_code == 200
+        assert user_resp.json() == {"username": "ada", "active": True}
+
+        order_resp = client.post("/orders", json={"order_id": 42, "total_cents": 1995})
+        assert order_resp.status_code == 200
+        assert order_resp.json() == {"order_id": 42, "total_cents": 1995}
+
+        sample_resp = client.get("/users/sample")
+        assert sample_resp.status_code == 200
+        assert sample_resp.json() is None
+
+        health_resp = client.get("/orders/health")
+        assert health_resp.status_code == 200
+        assert health_resp.text == "ok"
+
+    assert dict(CRUDController.create.__annotations__) == base_annotations
+
+    spec = OpenAPISpecBuilder.from_app(app).build()
+    schemas = spec["components"]["schemas"]
+    assert "_UserModel" in schemas
+    assert "_OrderModel" in schemas
+
+    user_post = spec["paths"]["/users"]["post"]
+    order_post = spec["paths"]["/orders"]["post"]
+    assert user_post["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/_UserModel"
+    }
+    assert user_post["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/_UserModel"
+    }
+    assert order_post["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/_OrderModel"
+    }
+    assert order_post["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/_OrderModel"
+    }
+
+
+def test_generic_controller_partial_and_multilevel_specialization() -> None:
+    """Multi-level and partial specialization substitutes Annotated, unions, containers, and Callables."""
+    key_t = TypeVar("key_t")
+    val_t = TypeVar("val_t")
+
+    class PairController(Controller, Generic[key_t, val_t]):
+        @post("/batch")
+        def batch(
+            self,
+            key: FromQuery[key_t],
+            payload: Annotated[val_t, Body(description="Entity")],
+            tags: FromQuery[list[val_t]] | None = None,
+        ) -> list[val_t]:
+            return [payload]
+
+        @post("/map")
+        def map_values(self, data: Annotated[dict[str, val_t], Body()]) -> dict[str, val_t]:
+            return data
+
+        @get("/optional")
+        def optional_item(self) -> val_t | None:
+            return None
+
+    class StrKeyController(PairController[str, val_t], Generic[val_t]):
+        pass
+
+    class StrIntController(StrKeyController[int]):
+        path = "/pairs"
+
+    class Mid[U](PairController[str, U]):
+        def mapper(self, transform: Callable[[U], list[U]]) -> Callable[[U], list[U]]:
+            return transform
+
+    class Leaf(Mid[_UserModel]):
+        path = "/leaf"
+
+    routes = {r.path: r for r in StrIntController.get_routes()}
+    batch_bindings = {b.name: b for b in inspect_callable_bindings(routes["/pairs/batch"].handler)}
+    assert batch_bindings["key"].annotation is str
+    assert "BodyKwarg" in repr(batch_bindings["payload"].raw_annotation)
+    assert batch_bindings["payload"].annotation is int
+    assert batch_bindings["tags"].annotation == FromQuery[list[int]] | None
+
+    map_bindings = {b.name: b for b in inspect_callable_bindings(routes["/pairs/map"].handler)}
+    assert map_bindings["data"].annotation == dict[str, int]
+
+    leaf_map = _router._resolve_controller_typevar_map(Leaf)
+    assert len(leaf_map) == 3
+    substituted_cb = _router._substitute_controller_type_params(
+        Callable[[key_t], val_t],
+        {key_t: str, val_t: _UserModel},
+    )
+    assert substituted_cb == Callable[[str], _UserModel]
+
+    app = Vertebra(route_handlers=[StrIntController])
+    with SyncTestClient(app) as client:
+        resp = client.post("/pairs/batch?key=alpha", json=7)
+        assert resp.status_code == 200
+        assert resp.json() == [7]
+
+        map_resp = client.post("/pairs/map", json={"a": 1, "b": 2})
+        assert map_resp.status_code == 200
+        assert map_resp.json() == {"a": 1, "b": 2}
+
+        opt_resp = client.get("/pairs/optional")
+        assert opt_resp.status_code == 200
+        assert opt_resp.json() is None
+
+    spec = OpenAPISpecBuilder.from_app(app).build()
+    batch_op = spec["paths"]["/pairs/batch"]["post"]
+    assert batch_op["parameters"][0]["name"] == "key"
+    assert batch_op["parameters"][0]["schema"] == {"type": "string"}
+    assert batch_op["requestBody"]["description"] == "Entity"
+    assert batch_op["requestBody"]["content"]["application/json"]["schema"] == {
+        "type": "integer",
+        "description": "Entity",
+    }
+
+    leaf_routes = {r.path: r for r in Leaf.get_routes()}
+    leaf_batch_bindings = {b.name: b for b in inspect_callable_bindings(leaf_routes["/leaf/batch"].handler)}
+    assert leaf_batch_bindings["key"].annotation is str
+    assert leaf_batch_bindings["payload"].annotation is _UserModel
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_generic_controller_constructor_di_and_procedures(use_async: bool) -> None:
+    """Generic Controller[T] constructor DI and RPC procedures resolve concrete request-scoped dependencies."""
+
+    class StoreController[T](Controller):
+        def __init__(self, store: TypeDependency[_GenericStore[T]], direct: TypeDependency[T]) -> None:
+            self.store = store
+            self.direct = direct
+
+        if use_async:
+
+            @post("/echo")
+            async def echo(self, payload: _UserModel) -> dict[str, Any]:
+                """Async DI-bound generic handler."""
+                return {
+                    "store": self.store.label,
+                    "direct_type": type(self.direct).__name__,
+                    "username": payload.username,
+                }
+
+        else:
+
+            @post("/echo")
+            def echo(self, payload: _UserModel) -> dict[str, Any]:
+                """Sync DI-bound generic handler."""
+                return {
+                    "store": self.store.label,
+                    "direct_type": type(self.direct).__name__,
+                    "username": payload.username,
+                }
+
+        @mutation(name="save_item")
+        async def save_item(self, item: T) -> T:
+            return item
+
+    class UserStoreController(StoreController[_UserModel]):
+        path = "/di-users"
+
+    @provide(key=_GenericStore, scope="request")
+    def provide_store() -> _GenericStore[_UserModel]:
+        return _GenericStore("users-store", _UserModel)
+
+    @provide(key=_UserModel, scope="request")
+    def provide_default_user() -> _UserModel:
+        return _UserModel(username="seeded")
+
+    routes = UserStoreController.get_routes()
+    assert len(routes) == 1
+    echo_route = routes[0]
+    assert inspect.iscoroutinefunction(echo_route.handler) is use_async
+
+    ctrl_key = f"__controller_{UserStoreController.__qualname__}__"
+    ctrl_provider = echo_route.dependencies[ctrl_key]
+    assert ctrl_provider.return_type is UserStoreController
+    assert ctrl_provider.fn is not None
+
+    registry = DIRegistry()
+    ctor_bindings = {
+        b.name: b for b in registry.resolve_callable_bindings(ctrl_provider.fn, signature=ctrl_provider.signature)
+    }
+    assert ctor_bindings["store"].annotation == _GenericStore[_UserModel]
+    assert ctor_bindings["store"].dependency_key is _GenericStore
+    assert ctor_bindings["direct"].annotation is _UserModel
+    assert ctor_bindings["direct"].dependency_key is _UserModel
+
+    app = Vertebra(
+        route_handlers=[UserStoreController],
+        dependencies=[provide_store, provide_default_user],
+    )
+    with SyncTestClient(app) as client:
+        resp = client.post("/di-users/echo", json={"username": "grace", "active": True})
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "store": "users-store",
+            "direct_type": "_UserModel",
+            "username": "grace",
+        }
+
+    procs = UserStoreController.get_procedures()
+    assert len(procs) == 1
+    assert procs[0].input_type is _UserModel
+    assert procs[0].output_type is _UserModel
+
+    rpc_router = ProcedureRouter(dependencies=[provide_store, provide_default_user])
+    rpc_router.register(UserStoreController)
+    rpc_req = _make_rpc_request(
+        path="/_rpc/save_item",
+        body=encode_json_bytes({"username": "linus", "active": False}),
+    )
+    rpc_result = asyncio.run(rpc_router.call("save_item", {"username": "linus", "active": False}, request=rpc_req))
+    assert rpc_result == _UserModel(username="linus", active=False)

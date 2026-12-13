@@ -7,7 +7,7 @@ import inspect
 import types
 import typing
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 import msgspec
@@ -15,6 +15,11 @@ from msgspec.inspect import is_struct_type, type_info
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.build._assets import escape_html_json
+from vertebra.framework._openapi_pydantic import (
+    SchemaMode,
+    build_pydantic_json_schemas,
+    is_pydantic_schema_type,
+)
 from vertebra.framework._plugins import (
     DIPlugin,
     FieldDefinition,
@@ -23,7 +28,15 @@ from vertebra.framework._plugins import (
     OpenAPISchemaPlugin,
     ReceiveRoutePlugin,
 )
-from vertebra.framework._router import WEBSOCKET_METHOD, Controller, ParamSpec, Route, Router, normalize_path
+from vertebra.framework._router import (
+    WEBSOCKET_METHOD,
+    Controller,
+    ParamSpec,
+    ResponseSpec,
+    Route,
+    Router,
+    normalize_path,
+)
 from vertebra.framework.app import State, Vertebra, _make_handler_id
 from vertebra.framework.di import (
     DEFAULT_SCOPES,
@@ -36,6 +49,7 @@ from vertebra.framework.di import (
     inspect_callable_bindings,
 )
 from vertebra.framework.params import (
+    BodyKwarg,
     ParamDeclaration,
     ParameterKwarg,
     RawBody,
@@ -43,6 +57,7 @@ from vertebra.framework.params import (
     extract_param_declaration,
     merge_parameter_kwargs,
 )
+from vertebra.framework.params._declaration import _attach_merged_meta
 from vertebra.framework.security import AuthorizationSnapshot, Principal, SecurityContext
 from vertebra.framework.security._policy import (
     RUNTIME_PLAN_OPT_KEY,
@@ -67,6 +82,7 @@ __all__ = (
     "OpenAPISpecBuilder",
     "RapiDocDocsConfig",
     "RedocDocsConfig",
+    "ResponseSpec",
     "ScalarDocsConfig",
     "ScalarSpecSource",
     "SwaggerDocsConfig",
@@ -223,9 +239,9 @@ class AsyncAPIDocsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     bundle_css_path: str = "/_vertebra/asyncapi/default.min.css"
     ws_playground: bool = True
 
-    def render_html(self, title: str = "Vertebra Realtime API") -> str:
+    def render_html(self, title: str = "Vertebra Realtime API", schema_url: str | None = None) -> str:
         """Render the HTML document for the AsyncAPI 3.0 documentation viewer."""
-        return render_asyncapi_html(self, title=title)
+        return render_asyncapi_html(self, title=title, schema_url=schema_url)
 
 
 def render_scalar_html(
@@ -403,7 +419,7 @@ def render_asyncapi_html(
     )
 
 
-class OpenAPIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class OpenAPIConfig(msgspec.Struct, frozen=True, kw_only=True):
     """OpenAPI 3.1/3.2 document and multi-backend interactive UI configuration."""
 
     title: str = "Vertebra API"
@@ -411,6 +427,8 @@ class OpenAPIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     description: str = ""
     openapi_version: str = "3.1.0"
     schema_path: str = "/openapi.json"
+    servers: Sequence[Mapping[str, Any] | str] = ()
+    root_path: str = ""
     default_docs: DocsBackendType = "scalar"
     enabled_docs: tuple[DocsBackendType, ...] = ("scalar", "swagger", "asyncapi")
     scalar: ScalarDocsConfig = msgspec.field(default_factory=ScalarDocsConfig)
@@ -421,7 +439,7 @@ class OpenAPIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     asyncapi: AsyncAPIDocsConfig = msgspec.field(default_factory=AsyncAPIDocsConfig)
 
     def __post_init__(self) -> None:
-        """Validate default_docs and enabled_docs backend identifiers."""
+        """Validate docs backends and normalize servers and root_path."""
         if self.default_docs not in _VALID_DOCS_BACKENDS:
             msg = f"Unsupported docs backend {self.default_docs!r}; expected one of {sorted(_VALID_DOCS_BACKENDS)}"
             raise ValueError(msg)
@@ -429,38 +447,75 @@ class OpenAPIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             if backend not in _VALID_DOCS_BACKENDS:
                 msg = f"Unsupported docs backend {backend!r}; expected one of {sorted(_VALID_DOCS_BACKENDS)}"
                 raise ValueError(msg)
+        raw_servers: Any = self.servers
+        if isinstance(raw_servers, (str, bytes, bytearray, Mapping)) or not isinstance(raw_servers, Iterable):
+            msg = "OpenAPIConfig servers must be a sequence of URL strings or server mappings"
+            raise ValueError(msg)
+        normalized_servers: list[dict[str, Any]] = []
+        for item in raw_servers:
+            raw_item: Any = item
+            if isinstance(raw_item, str):
+                if not raw_item.strip():
+                    msg = "OpenAPIConfig server URL must be a non-empty string"
+                    raise ValueError(msg)
+                normalized_servers.append({"url": raw_item})
+            elif isinstance(raw_item, Mapping):
+                server_dict = {str(k): v for k, v in raw_item.items()}
+                url = server_dict.get("url")
+                if not isinstance(url, str) or not url.strip():
+                    msg = "OpenAPIConfig server mapping must include a non-empty 'url' string"
+                    raise ValueError(msg)
+                normalized_servers.append(server_dict)
+            else:
+                msg = f"OpenAPIConfig server entries must be str or Mapping, got {type(raw_item).__name__}"
+                raise ValueError(msg)
+        msgspec.structs.force_setattr(self, "servers", tuple(normalized_servers))
+
+        raw_root: Any = self.root_path
+        if not isinstance(raw_root, str):
+            msg = f"OpenAPIConfig root_path must be a string, got {type(raw_root).__name__}"
+            raise ValueError(msg)
+        stripped_root = raw_root.strip().strip("/")
+        normalized_root = f"/{stripped_root}" if stripped_root else ""
+        if normalized_root != self.root_path:
+            msgspec.structs.force_setattr(self, "root_path", normalized_root)
 
     def render_docs_routes(self) -> dict[str, str]:
         """Return a mapping of route path to rendered HTML for all enabled documentation backends."""
         rendered: dict[str, str] = {}
         active = set(self.enabled_docs) | {self.default_docs}
+        effective_schema_url = _prefix_root_path(self.root_path, self.schema_path)
+        effective_asyncapi_url = _prefix_root_path(self.root_path, self.asyncapi.schema_path)
         if "scalar" in active:
             rendered[self.scalar.path] = self.scalar.render_html(
                 title=self.title,
-                default_schema_url=self.schema_path,
+                default_schema_url=effective_schema_url,
             )
         if "swagger" in active:
             rendered[self.swagger.path] = self.swagger.render_html(
                 title=self.title,
-                schema_url=self.schema_path,
+                schema_url=effective_schema_url,
             )
         if "redoc" in active:
             rendered[self.redoc.path] = self.redoc.render_html(
                 title=self.title,
-                schema_url=self.schema_path,
+                schema_url=effective_schema_url,
             )
         if "elements" in active:
             rendered[self.elements.path] = self.elements.render_html(
                 title=self.title,
-                schema_url=self.schema_path,
+                schema_url=effective_schema_url,
             )
         if "rapidoc" in active:
             rendered[self.rapidoc.path] = self.rapidoc.render_html(
                 title=self.title,
-                schema_url=self.schema_path,
+                schema_url=effective_schema_url,
             )
         if "asyncapi" in active:
-            rendered[self.asyncapi.path] = self.asyncapi.render_html(title=self.title)
+            rendered[self.asyncapi.path] = self.asyncapi.render_html(
+                title=self.title,
+                schema_url=effective_asyncapi_url,
+            )
         return rendered
 
 
@@ -477,12 +532,24 @@ class _PendingRouteSpec(msgspec.Struct, frozen=True, kw_only=True):
     param_decls: tuple[ParamDeclaration, ...]
     tags: tuple[str, ...]
     security: list[dict[str, list[str]]] | None
+    request_body_kwarg: BodyKwarg | None = None
+    request_body_required: bool = True
+    media_type: str | None = None
+    responses: dict[str, ResponseSpec] = msgspec.field(default_factory=dict)
 
 
 class OpenAPISpecBuilder:
-    """Constructs OpenAPI 3.1/3.2 documents from route metadata and msgspec.Struct types."""
+    """Constructs OpenAPI 3.1/3.2 documents from route metadata, Pydantic models, and msgspec.Struct types."""
 
-    __slots__ = ("_config", "_paths", "_resolved_batch_schemas", "_schemas", "_security_schemes")
+    __slots__ = (
+        "_config",
+        "_paths",
+        "_pydantic_dirty",
+        "_pydantic_entries",
+        "_resolved_batch_schemas",
+        "_schemas",
+        "_security_schemes",
+    )
 
     def __init__(self, config: OpenAPIConfig | None = None) -> None:
         """Initialize builder with OpenAPI configuration."""
@@ -491,6 +558,8 @@ class OpenAPISpecBuilder:
         self._schemas: dict[str, dict[str, Any]] = {}
         self._security_schemes: dict[str, dict[str, Any]] = {}
         self._resolved_batch_schemas: dict[Any, dict[str, Any]] = {}
+        self._pydantic_dirty = False
+        self._pydantic_entries: list[tuple[str, SchemaMode, Any, dict[str, Any], dict[str, Any]]] = []
 
     @property
     def config(self) -> OpenAPIConfig:
@@ -522,9 +591,19 @@ class OpenAPISpecBuilder:
                 continue
             pending_specs.append(spec)
             if spec.request_body_schema is not None:
-                schema_targets.append(spec.request_body_schema)
+                body_meta = spec.request_body_kwarg._msgspec_meta() if spec.request_body_kwarg is not None else None
+                schema_targets.append(
+                    _attach_merged_meta(spec.request_body_schema, body_meta)
+                    if body_meta is not None
+                    else spec.request_body_schema
+                )
             if spec.response_schema is not None:
                 schema_targets.append(spec.response_schema)
+            schema_targets.extend(
+                resp_spec.data_container
+                for resp_spec in spec.responses.values()
+                if resp_spec.data_container is not None
+            )
             schema_targets.extend(builder._parameter_schema_target(decl) for decl in spec.param_decls)
         builder._prewarm_schemas(schema_targets, schema_plugins=schema_plugins)
         for spec in pending_specs:
@@ -571,6 +650,8 @@ class OpenAPISpecBuilder:
         """Inspect a single Route into pending operation metadata without resolving schemas yet."""
         if not route.include_in_schema or route.opt.get("exclude_from_schema"):
             return None
+        if route.method.upper() == "QUERY" and _openapi_version_tuple(self._config.openapi_version) < (3, 2):
+            return None
         effective_excluded = _excluded_paths_for_config(self._config) if excluded_paths is None else excluded_paths
         if normalize_path(route.path) in effective_excluded:
             return None
@@ -593,6 +674,9 @@ class OpenAPISpecBuilder:
         path_param_names = frozenset(path_spec_types)
         custom_schema_plugins = tuple(p for p in schema_plugins if not isinstance(p, MsgspecDIPlugin))
         request_body_schema: Any = None
+        request_body_kwarg: BodyKwarg | None = None
+        request_body_required = True
+        body_seen = False
         handler_param_decls: list[ParamDeclaration] = []
         di_keys: list[DependencyKey] = []
 
@@ -620,8 +704,20 @@ class OpenAPISpecBuilder:
             )
             if param_decl is not None:
                 if param_decl.location == "body":
-                    if request_body_schema is None:
-                        request_body_schema = param_decl.annotation
+                    if not body_seen and request_body_schema is None:
+                        body_seen = True
+                        if param_decl.body_kwarg is not None and param_decl.body_kwarg.include_in_schema is False:
+                            request_body_schema = None
+                        else:
+                            request_body_schema = param_decl.annotation
+                            request_body_kwarg = param_decl.body_kwarg
+                            if (
+                                request_body_kwarg is None
+                                and param_decl.media_type is not None
+                                and param_decl.media_type != "application/json"
+                            ):
+                                request_body_kwarg = BodyKwarg(media_type=param_decl.media_type)
+                            request_body_required = not param_decl.has_default
                     continue
                 if (
                     param_decl.location == "path"
@@ -634,18 +730,30 @@ class OpenAPISpecBuilder:
                     )
                 handler_param_decls.append(param_decl)
                 continue
-            if request_body_schema is None:
+            if not body_seen and request_body_schema is None:
                 if is_struct_type(binding.annotation):
+                    body_seen = True
                     request_body_schema = binding.annotation
+                    request_body_required = not binding.has_default
                     continue
                 if custom_schema_plugins and binding.annotation is not inspect.Parameter.empty:
                     candidate = binding.raw_annotation if binding.raw_annotation is not Any else binding.annotation
                     field_def = FieldDefinition.from_annotation(candidate, name=binding.name)
                     if any(plugin.is_plugin_supported_field(field_def) for plugin in custom_schema_plugins):
+                        body_seen = True
                         request_body_schema = candidate
+                        request_body_required = not binding.has_default
                         continue
+                candidate_body = binding.raw_annotation if binding.raw_annotation is not Any else binding.annotation
+                if is_pydantic_schema_type(binding.annotation) or is_pydantic_schema_type(candidate_body):
+                    body_seen = True
+                    request_body_schema = candidate_body
+                    request_body_required = not binding.has_default
+                    continue
                 if self._is_structured_generic_body_type(binding.annotation):
+                    body_seen = True
                     request_body_schema = binding.annotation
+                    request_body_required = not binding.has_default
 
         if route.guards:
             _, guard_decls, guard_keys = _compile_guard_plans(
@@ -696,6 +804,10 @@ class OpenAPISpecBuilder:
             param_decls=visible_decls,
             tags=route.tags,
             security=security,
+            request_body_kwarg=request_body_kwarg,
+            request_body_required=request_body_required,
+            media_type=route.media_type,
+            responses={str(k): v for k, v in route.responses.items()},
         )
 
     def _register_route_spec(
@@ -718,6 +830,10 @@ class OpenAPISpecBuilder:
             tags=spec.tags,
             schema_plugins=schema_plugins,
             security=spec.security,
+            request_body_kwarg=spec.request_body_kwarg,
+            request_body_required=spec.request_body_required,
+            media_type=spec.media_type,
+            responses=spec.responses,
         )
 
     def add_operation(
@@ -734,14 +850,24 @@ class OpenAPISpecBuilder:
         tags: tuple[str, ...] = (),
         schema_plugins: Sequence[OpenAPISchemaPlugin] = (),
         security: list[dict[str, list[str]]] | None = None,
+        request_body_kwarg: BodyKwarg | None = None,
+        request_body_required: bool = True,
+        media_type: str | None = None,
+        responses: Mapping[int | str, ResponseSpec]
+        | Mapping[str, ResponseSpec]
+        | Mapping[int, ResponseSpec]
+        | None = None,
     ) -> None:
         """Register an HTTP operation in the OpenAPI path map."""
         method_lower = method.lower()
+        if method_lower == "query" and _openapi_version_tuple(self._config.openapi_version) < (3, 2):
+            return
         response: dict[str, Any] = {"description": "Successful Response"}
+        primary_key = str(status_code)
         op: dict[str, Any] = {
             "summary": summary,
             "operationId": operation_id or f"{method_lower}_{path.strip('/').replace('/', '_') or 'root'}",
-            "responses": {str(status_code): response},
+            "responses": {primary_key: response},
         }
         if tags:
             op["tags"] = list(tags)
@@ -751,32 +877,47 @@ class OpenAPISpecBuilder:
             op["security"] = [
                 {scheme_name: list(scopes) for scheme_name, scopes in entry.items()} for entry in security
             ]
-        resolved_body = self._resolve_schema_object(
+
+        request_body_obj = self._build_request_body_object(
             request_body_schema,
             schema_plugins=schema_plugins,
-            default_name="RequestModel",
+            request_body_kwarg=request_body_kwarg,
+            request_body_required=request_body_required,
         )
-        if resolved_body is not None:
-            op["requestBody"] = {
-                "required": True,
-                "content": {"application/json": {"schema": resolved_body}},
-            }
+        if request_body_obj is not None:
+            op["requestBody"] = request_body_obj
+
+        primary_media_type = media_type or "application/json"
         if response_schema is RawJsonResponse:
-            response["content"] = {"application/json": {}}
+            response["content"] = {media_type or "application/json": {}}
         elif response_schema is RawMsgPackResponse:
-            response["content"] = {"application/x-msgpack": {}}
+            response["content"] = {media_type or "application/x-msgpack": {}}
         else:
             resolved_response = self._resolve_schema_object(
                 response_schema,
                 schema_plugins=schema_plugins,
                 default_name="ResponseModel",
+                mode="serialization",
             )
             if resolved_response is not None:
-                response["content"] = {"application/json": {"schema": resolved_response}}
+                response["content"] = {primary_media_type: {"schema": resolved_response}}
+
+        if responses:
+            self._apply_response_specs(
+                op["responses"],
+                primary_key=primary_key,
+                primary_response=response,
+                primary_media_type=primary_media_type,
+                default_media_type=media_type,
+                responses=responses,
+                schema_plugins=schema_plugins,
+            )
+
         self._paths.setdefault(path, {})[method_lower] = op
 
     def build(self) -> dict[str, Any]:
         """Build and return the complete OpenAPI specification dictionary."""
+        self._finalize_pydantic_schemas()
         doc: dict[str, Any] = {
             "openapi": self._config.openapi_version,
             "info": {
@@ -786,6 +927,12 @@ class OpenAPISpecBuilder:
             },
             "paths": dict(self._paths),
         }
+        if self._config.servers:
+            doc["servers"] = [
+                dict(server) if isinstance(server, Mapping) else {"url": server} for server in self._config.servers
+            ]
+        elif self._config.root_path:
+            doc["servers"] = [{"url": self._config.root_path}]
         components: dict[str, Any] = {}
         if self._schemas:
             components["schemas"] = dict(self._schemas)
@@ -847,6 +994,8 @@ class OpenAPISpecBuilder:
                 continue
             field_def = FieldDefinition.from_annotation(schema_type)
             if custom_plugins and any(plugin.is_plugin_supported_field(field_def) for plugin in custom_plugins):
+                continue
+            if is_pydantic_schema_type(schema_type):
                 continue
             extracted = self._extract_msgspec_target(schema_type, field_def)
             if extracted is None:
@@ -922,14 +1071,181 @@ class OpenAPISpecBuilder:
             return
         self._record_batch_schemas(targets, schemas, components)
 
+    def _build_request_body_object(
+        self,
+        request_body_schema: Any,
+        *,
+        schema_plugins: Sequence[OpenAPISchemaPlugin],
+        request_body_kwarg: BodyKwarg | None,
+        request_body_required: bool,
+    ) -> dict[str, Any] | None:
+        """Build an OpenAPI RequestBody Object preserving ``BodyKwarg`` metadata and constraints."""
+        if request_body_schema is None:
+            return None
+        if request_body_kwarg is not None and request_body_kwarg.include_in_schema is False:
+            return None
+
+        body_meta = request_body_kwarg._msgspec_meta() if request_body_kwarg is not None else None
+        body_target = (
+            _attach_merged_meta(request_body_schema, body_meta) if body_meta is not None else request_body_schema
+        )
+        resolved_body = self._resolve_schema_object(
+            body_target,
+            schema_plugins=schema_plugins,
+            default_name="RequestModel",
+            mode="validation",
+        )
+        if resolved_body is None and body_meta is not None:
+            resolved_body = self._resolve_schema_object(
+                request_body_schema,
+                schema_plugins=schema_plugins,
+                default_name="RequestModel",
+                mode="validation",
+            )
+        if resolved_body is None:
+            return None
+
+        use_site_meta: dict[str, Any] = {}
+        if request_body_kwarg is not None:
+            if request_body_kwarg.title:
+                use_site_meta["title"] = request_body_kwarg.title
+            if request_body_kwarg.read_only is True:
+                use_site_meta["readOnly"] = True
+            if request_body_kwarg.const is not None:
+                use_site_meta["const"] = request_body_kwarg.const
+            if request_body_kwarg.deprecated is True:
+                use_site_meta["deprecated"] = True
+            if request_body_kwarg.description:
+                use_site_meta["description"] = request_body_kwarg.description
+
+        if not self._attach_pydantic_use_site_meta(resolved_body, use_site_meta):
+            resolved_body = _apply_use_site_metadata(resolved_body, use_site_meta)
+
+        body_media_type = (
+            request_body_kwarg.media_type
+            if request_body_kwarg is not None and request_body_kwarg.media_type
+            else "application/json"
+        )
+        media_obj: dict[str, Any] = {"schema": resolved_body}
+        if request_body_kwarg is not None and request_body_kwarg.examples:
+            self._attach_parameter_examples(media_obj, request_body_kwarg.examples)
+        request_body_obj: dict[str, Any] = {
+            "required": request_body_required,
+            "content": {body_media_type: media_obj},
+        }
+        if request_body_kwarg is not None and request_body_kwarg.description:
+            request_body_obj["description"] = request_body_kwarg.description
+        return request_body_obj
+
+    def _apply_response_specs(
+        self,
+        op_responses: dict[str, Any],
+        *,
+        primary_key: str,
+        primary_response: dict[str, Any],
+        primary_media_type: str,
+        default_media_type: str | None,
+        responses: Mapping[int | str, ResponseSpec] | Mapping[str, ResponseSpec] | Mapping[int, ResponseSpec],
+        schema_plugins: Sequence[OpenAPISchemaPlugin],
+    ) -> None:
+        """Apply declared ``ResponseSpec`` entries onto an operation's ``responses`` map."""
+        for code_key, resp_spec in responses.items():
+            key = str(code_key)
+            resp_obj: dict[str, Any] = {"description": resp_spec.description}
+            if resp_spec.headers:
+                resp_obj["headers"] = {
+                    name: dict(val) if isinstance(val, Mapping) else {"description": str(val)}
+                    for name, val in resp_spec.headers.items()
+                }
+            if resp_spec.data_container is RawJsonResponse:
+                spec_media_type = resp_spec.media_type or default_media_type or "application/json"
+                media_obj: dict[str, Any] = {}
+                if resp_spec.examples:
+                    self._attach_parameter_examples(media_obj, resp_spec.examples)
+                resp_obj["content"] = {spec_media_type: media_obj}
+            elif resp_spec.data_container is RawMsgPackResponse:
+                spec_media_type = resp_spec.media_type or default_media_type or "application/x-msgpack"
+                media_obj = {}
+                if resp_spec.examples:
+                    self._attach_parameter_examples(media_obj, resp_spec.examples)
+                resp_obj["content"] = {spec_media_type: media_obj}
+            elif resp_spec.data_container is not None:
+                resolved_spec = self._resolve_schema_object(
+                    resp_spec.data_container,
+                    schema_plugins=schema_plugins,
+                    default_name="ResponseModel",
+                    mode="serialization",
+                )
+                if resolved_spec is not None:
+                    spec_media_type = resp_spec.media_type or default_media_type or "application/json"
+                    media_obj = {"schema": resolved_spec}
+                    if resp_spec.examples:
+                        self._attach_parameter_examples(media_obj, resp_spec.examples)
+                    resp_obj["content"] = {spec_media_type: media_obj}
+
+            if key == primary_key:
+                primary_response["description"] = resp_obj["description"]
+                if "headers" in resp_obj:
+                    primary_response["headers"] = resp_obj["headers"]
+                if "content" in resp_obj:
+                    primary_response["content"] = resp_obj["content"]
+                else:
+                    existing_content = primary_response.get("content")
+                    if isinstance(existing_content, dict):
+                        if (
+                            resp_spec.media_type
+                            and primary_media_type in existing_content
+                            and resp_spec.media_type != primary_media_type
+                        ):
+                            existing_content[resp_spec.media_type] = existing_content.pop(primary_media_type)
+                        if resp_spec.examples:
+                            for media_entry in existing_content.values():
+                                self._attach_parameter_examples(media_entry, resp_spec.examples)
+            else:
+                op_responses[key] = resp_obj
+
+    def _attach_pydantic_use_site_meta(
+        self,
+        target_schema: dict[str, Any],
+        use_site_meta: Mapping[str, Any],
+    ) -> bool:
+        """Attach ``use_site_meta`` to the deferred Pydantic entry owning ``target_schema``."""
+        for idx in range(len(self._pydantic_entries) - 1, -1, -1):
+            key, mode, annotation, placeholder, existing_meta = self._pydantic_entries[idx]
+            if placeholder is target_schema:
+                if use_site_meta:
+                    merged_meta = dict(existing_meta)
+                    merged_meta.update(use_site_meta)
+                    self._pydantic_entries[idx] = (key, mode, annotation, placeholder, merged_meta)
+                    self._pydantic_dirty = True
+                return True
+        return False
+
+    def _finalize_pydantic_schemas(self) -> None:
+        """Resolve deferred Pydantic schema targets in a single batched pass when dirty."""
+        if not self._pydantic_dirty:
+            return
+        if self._pydantic_entries:
+            keyed, definitions = build_pydantic_json_schemas(
+                [(key, mode, annotation) for key, mode, annotation, _, _ in self._pydantic_entries]
+            )
+            self._schemas.update(definitions)
+            for key, _, _, placeholder, use_site_meta in self._pydantic_entries:
+                resolved = dict(keyed.get(key, {}))
+                final_schema = _apply_use_site_metadata(resolved, use_site_meta)
+                placeholder.clear()
+                placeholder.update(final_schema)
+        self._pydantic_dirty = False
+
     def _resolve_schema_object(
         self,
         schema_type: Any,
         *,
         schema_plugins: Sequence[OpenAPISchemaPlugin],
         default_name: str,
+        mode: SchemaMode = "validation",
     ) -> dict[str, Any] | None:
-        """Resolve an OpenAPI JSON Schema dict for ``schema_type`` using custom plugins or msgspec."""
+        """Resolve an OpenAPI JSON Schema dict for ``schema_type`` using custom plugins, Pydantic, or msgspec."""
         if schema_type is None or schema_type is type(None):
             return None
 
@@ -939,6 +1255,13 @@ class OpenAPISpecBuilder:
                 continue
             if plugin.is_plugin_supported_field(field_def):
                 return dict(plugin.to_openapi_schema(field_def, schema_creator=self))
+
+        if is_pydantic_schema_type(schema_type):
+            placeholder: dict[str, Any] = {}
+            entry_key = f"p_{len(self._pydantic_entries)}"
+            self._pydantic_entries.append((entry_key, mode, schema_type, placeholder, {}))
+            self._pydantic_dirty = True
+            return placeholder
 
         extracted = self._extract_msgspec_target(schema_type, field_def)
         if extracted is None:
@@ -1032,7 +1355,7 @@ class OpenAPISpecBuilder:
         """Return the effective parameter annotation with ``msgspec.Meta`` constraints applied."""
         constraints = decl.constraints
         meta = constraints._msgspec_meta() if constraints is not None else None
-        return cls._apply_msgspec_meta(decl.annotation, meta) if meta is not None else decl.annotation
+        return _attach_merged_meta(decl.annotation, meta) if meta is not None else decl.annotation
 
     def _resolve_parameter_schema(
         self,
@@ -1043,36 +1366,40 @@ class OpenAPISpecBuilder:
         """Build the JSON Schema object for a request parameter, applying ``msgspec.Meta`` constraints."""
         constraints = decl.constraints
         meta = constraints._msgspec_meta() if constraints is not None else None
-        constrained_type = self._apply_msgspec_meta(decl.annotation, meta) if meta is not None else decl.annotation
+        constrained_type = _attach_merged_meta(decl.annotation, meta) if meta is not None else decl.annotation
         resolved = self._resolve_schema_object(
             constrained_type,
             schema_plugins=schema_plugins,
             default_name=decl.wire_name,
+            mode="validation",
         )
         if resolved is None and meta is not None:
             resolved = self._resolve_schema_object(
                 decl.annotation,
                 schema_plugins=schema_plugins,
                 default_name=decl.wire_name,
+                mode="validation",
             )
-        schema = dict(resolved) if resolved is not None else {}
-        if "$ref" not in schema:
-            if constraints is not None:
-                if constraints.title:
-                    schema.setdefault("title", constraints.title)
-                if constraints.read_only is True:
-                    schema["readOnly"] = True
-            if (
-                decl.location != "path"
-                and decl.has_default
-                and decl.default_factory is None
-                and decl.default is not None
-            ):
-                if isinstance(decl.default, enum.Enum):
-                    schema.setdefault("default", decl.default.value)
-                elif isinstance(decl.default, (str, int, float, bool)):
-                    schema.setdefault("default", decl.default)
-        return schema
+        if resolved is None:
+            return {}
+
+        use_site_meta: dict[str, Any] = {}
+        if constraints is not None:
+            if constraints.title:
+                use_site_meta["title"] = constraints.title
+            if constraints.read_only is True:
+                use_site_meta["readOnly"] = True
+            if constraints.const is not None:
+                use_site_meta["const"] = constraints.const
+        if decl.location != "path" and decl.has_default and decl.default_factory is None and decl.default is not None:
+            if isinstance(decl.default, enum.Enum):
+                use_site_meta["default"] = decl.default.value
+            elif isinstance(decl.default, (str, int, float, bool)):
+                use_site_meta["default"] = decl.default
+
+        if self._attach_pydantic_use_site_meta(resolved, use_site_meta):
+            return resolved
+        return _apply_use_site_metadata(resolved, use_site_meta)
 
     @classmethod
     def _collect_route_param_declarations(
@@ -1175,18 +1502,6 @@ class OpenAPISpecBuilder:
             f"example_{idx}": (dict(item) if isinstance(item, Mapping) and "value" in item else {"value": item})
             for idx, item in enumerate(examples)
         }
-
-    @staticmethod
-    def _apply_msgspec_meta(annotation: Any, meta: msgspec.Meta) -> Any:
-        """Attach ``msgspec.Meta`` onto ``annotation``, pushing it inside Optional unions."""
-        origin = typing.get_origin(annotation)
-        if origin is typing.Union or origin is types.UnionType:
-            args = typing.get_args(annotation)
-            non_none = [arg for arg in args if arg is not type(None)]
-            if len(non_none) == 1 and len(non_none) < len(args):
-                constrained: Any = Annotated[non_none[0], meta]
-                return constrained | None
-        return Annotated[annotation, meta]
 
     @staticmethod
     def _resolve_effective_di_registry(
@@ -1548,6 +1863,51 @@ _PATH_PARAM_TYPES: dict[str, type[Any]] = {
     "string": str,
     "path": str,
 }
+
+
+def _prefix_root_path(root_path: str, path: str) -> str:
+    """Prefix a relative schema path with ``root_path`` unless it is empty or an HTTP(S) URL."""
+    if not root_path or path.startswith(("http://", "https://")):
+        return path
+    return f"{root_path}/{path.lstrip('/')}"
+
+
+def _openapi_version_tuple(version: str) -> tuple[int, int]:
+    """Parse ``major.minor`` from an OpenAPI version string, defaulting to ``(3, 1)``."""
+    parts = version.strip().split(".")
+    if not parts or not parts[0].isdigit():
+        return (3, 1)
+    major = int(parts[0])
+    if len(parts) < 2:
+        return (major, 0)
+    if not parts[1].isdigit():
+        return (3, 1)
+    return (major, int(parts[1]))
+
+
+def _apply_use_site_metadata(schema: dict[str, Any], metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Apply use-site schema metadata, wrapping ``$ref`` schemas in ``allOf`` when non-empty."""
+    is_ref = "$ref" in schema
+    filtered: dict[str, Any] = {}
+    for key, value in metadata.items():
+        if value is None:
+            continue
+        if key in ("title", "description") and value == "":
+            continue
+        if not is_ref and key in schema and schema[key] == value:
+            continue
+        filtered[key] = value
+    if not filtered:
+        return dict(schema)
+    if is_ref:
+        return {"allOf": [dict(schema)], **filtered}
+    merged = dict(schema)
+    for key, value in filtered.items():
+        if key in ("title", "default"):
+            merged.setdefault(key, value)
+        else:
+            merged[key] = value
+    return merged
 
 
 def _excluded_paths_for_config(cfg: OpenAPIConfig) -> frozenset[str]:

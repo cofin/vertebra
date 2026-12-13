@@ -16,7 +16,44 @@ pub(crate) enum ResponseCodec {
 }
 
 impl ResponseCodec {
-    fn priority(self) -> u8 {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::Brotli => "br",
+            Self::Gzip => "gzip",
+        }
+    }
+
+    pub(crate) const fn sidecar_extension(self) -> &'static str {
+        match self {
+            Self::Zstd => ".zst",
+            Self::Brotli => ".br",
+            Self::Gzip => ".gz",
+        }
+    }
+
+    pub(crate) fn from_encoding(encoding: &str) -> Option<Self> {
+        let encoding = encoding.trim();
+        if encoding.eq_ignore_ascii_case("zstd") {
+            Some(Self::Zstd)
+        } else if encoding.eq_ignore_ascii_case("br") {
+            Some(Self::Brotli)
+        } else if encoding.eq_ignore_ascii_case("gzip") || encoding.eq_ignore_ascii_case("x-gzip") {
+            Some(Self::Gzip)
+        } else {
+            None
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Zstd => 0,
+            Self::Brotli => 1,
+            Self::Gzip => 2,
+        }
+    }
+
+    const fn priority(self) -> u8 {
         match self {
             Self::Zstd => 3,
             Self::Brotli => 2,
@@ -25,67 +62,149 @@ impl ResponseCodec {
     }
 }
 
-fn negotiate_response_codec_for(
-    accept_encoding: &str,
-    allowed: &[ResponseCodec],
-) -> Option<ResponseCodec> {
-    let mut scores: [Option<f32>; 3] = [None; 3];
-    let slot_of = |codec: ResponseCodec| match codec {
-        ResponseCodec::Zstd => 0,
-        ResponseCodec::Brotli => 1,
-        ResponseCodec::Gzip => 2,
-    };
+fn parse_qvalue(raw: &str) -> Option<f32> {
+    let q = raw.trim().parse::<f32>().ok()?;
+    if q.is_finite() && (0.0..=1.0).contains(&q) {
+        Some(q)
+    } else {
+        None
+    }
+}
+
+fn score_accept_encoding(accept_encoding: &str) -> [Option<f32>; 3] {
+    let mut explicit: [Option<f32>; 3] = [None; 3];
+    let mut wildcard: Option<f32> = None;
 
     for raw_part in accept_encoding.split(',') {
         let mut segments = raw_part.trim().split(';');
         let token = segments.next().unwrap_or("").trim();
-        let codec = if token.eq_ignore_ascii_case("zstd") {
-            ResponseCodec::Zstd
-        } else if token.eq_ignore_ascii_case("br") {
-            ResponseCodec::Brotli
-        } else if token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip") {
-            ResponseCodec::Gzip
+        let is_wildcard = token == "*";
+        let codec = if is_wildcard {
+            None
         } else {
-            continue;
+            match ResponseCodec::from_encoding(token) {
+                Some(codec) => Some(codec),
+                None => continue,
+            }
         };
-        if !allowed.contains(&codec) {
-            continue;
-        }
-        let mut q = 1.0f32;
+
+        let mut q: Option<f32> = None;
+        let mut invalid = false;
         for param in segments {
             let trimmed = param.trim();
             if let Some(val) = trimmed
                 .strip_prefix("q=")
                 .or_else(|| trimmed.strip_prefix("Q="))
-                && let Ok(parsed) = val.trim().parse::<f32>()
             {
-                q = parsed;
+                match parse_qvalue(val) {
+                    Some(parsed) => {
+                        q = Some(if parsed == 0.0 || q == Some(0.0) {
+                            0.0
+                        } else {
+                            q.map_or(parsed, |prev| prev.max(parsed))
+                        });
+                    }
+                    None => {
+                        invalid = true;
+                        break;
+                    }
+                }
             }
         }
-        let idx = slot_of(codec);
-        if !q.is_finite() || q <= 0.0 {
-            scores[idx] = Some(0.0);
-        } else if scores[idx] != Some(0.0) {
-            scores[idx] = Some(scores[idx].map_or(q, |prev| prev.max(q)));
+        if invalid {
+            continue;
+        }
+        let q = q.unwrap_or(1.0);
+
+        if is_wildcard {
+            if q == 0.0 {
+                wildcard = Some(0.0);
+            } else if wildcard != Some(0.0) {
+                wildcard = Some(wildcard.map_or(q, |prev| prev.max(q)));
+            }
+        } else if let Some(codec) = codec {
+            let idx = codec.index();
+            if q == 0.0 {
+                explicit[idx] = Some(0.0);
+            } else if explicit[idx] != Some(0.0) {
+                explicit[idx] = Some(explicit[idx].map_or(q, |prev| prev.max(q)));
+            }
         }
     }
 
+    if let Some(w) = wildcard
+        && w > 0.0
+    {
+        for slot in &mut explicit {
+            if slot.is_none() {
+                *slot = Some(w);
+            }
+        }
+    }
+
+    explicit
+}
+
+pub(crate) fn negotiate_accept_encoding(
+    accept_encoding: &str,
+    available: &[ResponseCodec],
+) -> Option<ResponseCodec> {
+    if accept_encoding.trim().is_empty() || available.is_empty() {
+        return None;
+    }
+    let scores = score_accept_encoding(accept_encoding);
     let mut best: Option<(ResponseCodec, f32)> = None;
-    for &codec in allowed {
-        let Some(q) = scores[slot_of(codec)] else {
+    for &codec in available {
+        let Some(q) = scores[codec.index()] else {
             continue;
         };
         if q <= 0.0 {
             continue;
         }
         if best.is_none_or(|(best_codec, best_q)| {
-            q > best_q
-                || ((q - best_q).abs() < f32::EPSILON && codec.priority() > best_codec.priority())
+            if (q - best_q).abs() < f32::EPSILON {
+                codec.priority() > best_codec.priority()
+            } else {
+                q > best_q
+            }
         }) {
             best = Some((codec, q));
         }
     }
-    best.map(|(c, _)| c)
+    best.map(|(codec, _)| codec)
+}
+
+pub(crate) fn rank_accepted_encodings(accept_encoding: &str) -> ([ResponseCodec; 3], usize) {
+    let mut ranked = [ResponseCodec::Zstd; 3];
+    if accept_encoding.trim().is_empty() {
+        return (ranked, 0);
+    }
+    let scores = score_accept_encoding(accept_encoding);
+    let mut entries = [(ResponseCodec::Zstd, 0.0f32); 3];
+    let mut count = 0usize;
+    for codec in [
+        ResponseCodec::Zstd,
+        ResponseCodec::Brotli,
+        ResponseCodec::Gzip,
+    ] {
+        if let Some(q) = scores[codec.index()]
+            && q > 0.0
+        {
+            entries[count] = (codec, q);
+            count += 1;
+        }
+    }
+    entries[..count].sort_unstable_by(|(a_codec, a_q), (b_codec, b_q)| {
+        if (a_q - b_q).abs() < f32::EPSILON {
+            b_codec.priority().cmp(&a_codec.priority())
+        } else {
+            b_q.total_cmp(a_q)
+        }
+    });
+    for (dst, (codec, _)) in ranked[..count].iter_mut().zip(&entries[..count]) {
+        *dst = *codec;
+    }
+    (ranked, count)
 }
 
 fn is_compressible_content_type(content_type: &str) -> bool {
@@ -274,7 +393,7 @@ impl CompressionOffloadConfig {
             CompressionBackend::Gzip => ResponseCodec::Gzip,
             CompressionBackend::Brotli => ResponseCodec::Brotli,
         };
-        let Some(negotiated) = negotiate_response_codec_for(accept, &[target_codec]) else {
+        let Some(negotiated) = negotiate_accept_encoding(accept, &[target_codec]) else {
             return body;
         };
 
@@ -287,12 +406,10 @@ impl CompressionOffloadConfig {
         ) else {
             return body;
         };
-        let encoding = match negotiated {
-            ResponseCodec::Zstd => "zstd",
-            ResponseCodec::Gzip => "gzip",
-            ResponseCodec::Brotli => "br",
-        };
-        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
+        headers.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static(negotiated.as_str()),
+        );
         weaken_strong_etag(headers);
         headers.remove(header::CONTENT_LENGTH);
         compressed
@@ -468,5 +585,82 @@ mod tests {
         );
         assert_eq!(unchanged, raw);
         assert!(json_hdrs.get(header::CONTENT_ENCODING).is_none());
+    }
+
+    #[test]
+    fn negotiate_and_rank_accept_encoding_enforces_rfc_9110_qvalues() {
+        let all = [
+            ResponseCodec::Zstd,
+            ResponseCodec::Brotli,
+            ResponseCodec::Gzip,
+        ];
+
+        assert_eq!(
+            negotiate_accept_encoding("br;q=0.5, gzip;q=0.9", &all),
+            Some(ResponseCodec::Gzip)
+        );
+        assert_eq!(
+            negotiate_accept_encoding("zstd;q=0, br;q=0.8, gzip", &all),
+            Some(ResponseCodec::Gzip)
+        );
+        assert_eq!(
+            negotiate_accept_encoding("zstd;q=0, *", &all),
+            Some(ResponseCodec::Brotli)
+        );
+        assert_eq!(negotiate_accept_encoding("*;q=0", &all), None);
+        assert_eq!(
+            negotiate_accept_encoding("x-gzip", &all),
+            Some(ResponseCodec::Gzip)
+        );
+        assert_eq!(
+            negotiate_accept_encoding("x-gzip;q=0.7, br;q=0.4", &all),
+            Some(ResponseCodec::Gzip)
+        );
+        assert_eq!(
+            negotiate_accept_encoding("gzip;q=0.5, br;q=0.5, zstd;q=0.5", &all),
+            Some(ResponseCodec::Zstd)
+        );
+        assert_eq!(
+            negotiate_accept_encoding("gzip;q=0, gzip;q=1.0", &all),
+            None
+        );
+        assert_eq!(
+            negotiate_accept_encoding("gzip;q=0, *", &[ResponseCodec::Gzip]),
+            None
+        );
+
+        for malformed in [
+            "",
+            "   ",
+            "gzip;q=1.5",
+            "gzip;q=-0.1",
+            "gzip;q=NaN",
+            "gzip;q=inf",
+            "gzip;q=invalid",
+        ] {
+            assert_eq!(
+                negotiate_accept_encoding(malformed, &all),
+                None,
+                "malformed={malformed:?}"
+            );
+            let (_, count) = rank_accepted_encodings(malformed);
+            assert_eq!(count, 0, "malformed={malformed:?}");
+        }
+
+        let (ranked, count) = rank_accepted_encodings("br;q=0.5, gzip;q=0.9, zstd;q=0.5");
+        assert_eq!(
+            &ranked[..count],
+            &[
+                ResponseCodec::Gzip,
+                ResponseCodec::Zstd,
+                ResponseCodec::Brotli,
+            ]
+        );
+
+        let (ranked_wildcard, count_wildcard) = rank_accepted_encodings("zstd;q=0, *");
+        assert_eq!(
+            &ranked_wildcard[..count_wildcard],
+            &[ResponseCodec::Brotli, ResponseCodec::Gzip]
+        );
     }
 }

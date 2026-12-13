@@ -19,6 +19,7 @@ from vertebra.framework.security import (
     public,
 )
 from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.testing import SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 
 _CSRF_EXCLUDES = ("/webhook", "/hooks/*")
@@ -289,3 +290,57 @@ def test_cookieless_exempt_opt_rejects_non_bool() -> None:
         @app.post("/auth/refresh", auth=public(), opt={"csrf_required": True, "csrf_exempt_cookieless": "yes"})
         def refresh() -> dict[str, str]:
             return {"status": "ok"}
+
+
+def test_csrf_config_safe_methods_includes_query_and_allows_override() -> None:
+    """``CsrfConfig.safe_methods`` includes ``QUERY`` by default while preserving caller overrides."""
+    default_cfg = CsrfConfig(secret=_CSRF_SECRET)
+    assert "QUERY" in default_cfg.safe_methods
+    assert {"GET", "HEAD", "OPTIONS", "TRACE", "QUERY"}.issubset(default_cfg.safe_methods)
+    custom_cfg = CsrfConfig(secret=_CSRF_SECRET, safe_methods=frozenset({"GET"}))
+    assert custom_cfg.safe_methods == frozenset({"GET"})
+
+
+@pytest.mark.parametrize(
+    ("method", "expected_status"),
+    [
+        pytest.param("QUERY", 200, id="query-admitted"),
+        pytest.param("POST", 403, id="post-rejected"),
+    ],
+)
+def test_security_plugin_csrf_treats_query_as_safe_and_enforces_post(method: str, expected_status: int) -> None:
+    """``CsrfMiddleware`` admits tokenless ``QUERY`` JSON requests while still rejecting tokenless ``POST``."""
+    plugin = SecurityPlugin(SecurityConfig(csrf=CsrfConfig(secret=_CSRF_SECRET)))
+    app = Vertebra(plugins=[plugin])
+
+    @app.query("/search", auth=exclude())
+    def search_query(request: Request) -> dict[str, str]:
+        return {"method": request.method, "body": (request.body or b"").decode("utf-8")}
+
+    @app.post("/search", auth=exclude())
+    def search_post(request: Request) -> dict[str, str]:
+        return {"method": request.method, "body": (request.body or b"").decode("utf-8")}
+
+    spec = compile_handler_spec(app._handlers[_make_handler_id(method, "/search")])
+    raw_request = Request.from_parts(
+        method,
+        "/search",
+        b'{"q":"widget"}',
+        handler_id=_make_handler_id(method, "/search"),
+    )
+    if expected_status == 200:
+        assert spec.invoker(raw_request) == {"method": "QUERY", "body": '{"q":"widget"}'}
+    else:
+        with pytest.raises(PermissionDeniedError) as exc_info:
+            spec.invoker(raw_request)
+        assert exc_info.value.status_code == 403
+
+    with SyncTestClient(app) as client:
+        res = (
+            client.query("/search", json={"q": "widget"})
+            if method == "QUERY"
+            else client.post("/search", json={"q": "widget"})
+        )
+        assert res.status_code == expected_status
+        if expected_status == 200:
+            assert res.json() == {"method": "QUERY", "body": '{"q":"widget"}'}

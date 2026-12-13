@@ -466,6 +466,12 @@ async fn indexed_sidecar_negotiation() {
         ("identity", None),
         ("br;q=0, gzip", Some("gzip")),
         ("gzip, br, zstd", Some("zstd")),
+        ("br;q=0.5, gzip;q=0.9", Some("gzip")),
+        ("zstd;q=0, br;q=0.8, gzip", Some("gzip")),
+        ("x-gzip", Some("gzip")),
+        ("zstd;q=0, *", Some("br")),
+        ("*;q=0", None),
+        ("gzip;q=1.5", None),
     ] {
         let mut seen = Vec::new();
         for mgr in [&indexed, &live] {
@@ -485,6 +491,36 @@ async fn indexed_sidecar_negotiation() {
         }
         assert_eq!(seen[0], seen[1], "{accept:?}");
     }
+}
+
+#[tokio::test]
+async fn partial_sidecar_fallback_respects_qvalue_ranking() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("app.js"), "identity").unwrap();
+    fs::write(dir.path().join("app.js.gz"), "gzip body").unwrap();
+    let indexed = manager(dir.path(), AssetDirectoryMode::Indexed);
+    let live = manager(dir.path(), AssetDirectoryMode::Live);
+    let mut seen = Vec::new();
+    for mgr in [&indexed, &live] {
+        let asset = request(
+            mgr,
+            "/app.js",
+            &[(header::ACCEPT_ENCODING, "zstd;q=1.0, br;q=0.8, gzip;q=0.2")],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            header_text(&asset, header::CONTENT_ENCODING).as_deref(),
+            Some("gzip")
+        );
+        seen.push((
+            body_bytes(&asset),
+            header_text(&asset, header::ETAG),
+            header_text(&asset, header::CONTENT_LENGTH),
+        ));
+    }
+    assert_eq!(seen[0], seen[1]);
 }
 
 #[cfg(unix)]

@@ -829,3 +829,162 @@ async fn tds8_strict_encryption_applies_the_tls_profile_before_prelogin() {
         Some(rustls::ProtocolVersion::TLSv1_2)
     );
 }
+
+fn extract_prelogin_instopt(payload: &[u8]) -> Option<Vec<u8>> {
+    let mut idx = 0;
+    while idx < payload.len() {
+        let token = payload[idx];
+        if token == 0xFF {
+            break;
+        }
+        if idx + 5 > payload.len() {
+            return None;
+        }
+        let offset = usize::from(u16::from_be_bytes([payload[idx + 1], payload[idx + 2]]));
+        let len = usize::from(u16::from_be_bytes([payload[idx + 3], payload[idx + 4]]));
+        if token == 0x02 {
+            return payload.get(offset..offset + len).map(<[u8]>::to_vec);
+        }
+        idx += 5;
+    }
+    None
+}
+
+async fn spawn_named_instance_tds_server()
+-> (std::net::SocketAddr, Arc<std::sync::Mutex<Option<Vec<u8>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let captured_instopt = Arc::new(std::sync::Mutex::new(None));
+    let captured_clone = Arc::clone(&captured_instopt);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let instopt_slot = Arc::clone(&captured_clone);
+            tokio::spawn(async move {
+                let Ok((pkt_ty, prelogin_payload)) = read_tds_message(&mut stream).await else {
+                    return;
+                };
+                assert_eq!(pkt_ty, PKT_PRELOGIN);
+                if let Ok(mut guard) = instopt_slot.lock() {
+                    *guard = extract_prelogin_instopt(&prelogin_payload);
+                }
+                let _ = stream
+                    .write_all(&build_prelogin_response_not_supported())
+                    .await;
+
+                let Ok((pkt_ty, _)) = read_tds_message(&mut stream).await else {
+                    return;
+                };
+                assert_eq!(pkt_ty, PKT_LOGIN7);
+
+                let mut login_resp = Vec::new();
+                append_loginack_token(&mut login_resp);
+                append_done_token(&mut login_resp, 0xFD, 0, 0, 0);
+                let _ = stream
+                    .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &login_resp))
+                    .await;
+            });
+        }
+    });
+
+    (addr, captured_instopt)
+}
+
+async fn spawn_mock_sql_browser(
+    instance_name: &str,
+    live_port: u16,
+) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind udp");
+    let addr = socket.local_addr().expect("udp local_addr");
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+    let instance_owned = instance_name.to_string();
+
+    tokio::spawn(async move {
+        let mut buf = [0_u8; 512];
+        while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+            let req = &buf[..len];
+            assert_eq!(req.first().copied(), Some(_mssql::browser::CLNT_UCAST_INST));
+            assert_eq!(req.last().copied(), Some(0x00));
+            counter_clone.fetch_add(1, Ordering::SeqCst);
+
+            let payload = format!(
+                "ServerName;127.0.0.1;InstanceName;{instance_owned};IsClustered;No;Version;16.0.1000.0;tcp;{live_port};;"
+            );
+            let payload_bytes = payload.as_bytes();
+            let resp_len = u16::try_from(payload_bytes.len()).expect("len fits u16");
+            let mut resp = Vec::with_capacity(3 + payload_bytes.len());
+            resp.push(_mssql::browser::SVR_RESP);
+            resp.extend_from_slice(&resp_len.to_le_bytes());
+            resp.extend_from_slice(payload_bytes);
+            let _ = socket.send_to(&resp, peer).await;
+        }
+    });
+
+    (addr, counter)
+}
+
+#[tokio::test]
+async fn tds_named_instance_browser_resolution_stale_cache_retry_and_explicit_port_bypass() {
+    _mssql::browser::clear_browser_cache();
+
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
+    let dead_port = dead_listener.local_addr().expect("dead addr").port();
+    drop(dead_listener);
+
+    let (live_addr, captured_instopt) = spawn_named_instance_tds_server().await;
+    let live_port = live_addr.port();
+    let (browser_addr, udp_requests) = spawn_mock_sql_browser("SQLEXPRESS", live_port).await;
+
+    _mssql::browser::cache_instance_port("127.0.0.1", "SQLEXPRESS", dead_port);
+
+    let mut cfg = MssqlClientConfig::from_dsn(
+        r"mssql://sa:Secret123!@127.0.0.1\SQLEXPRESS/tempdb?encrypt=not_supported",
+    )
+    .expect("valid named-instance DSN");
+    cfg.browser_port = browser_addr.port();
+    cfg.encryption = MssqlEncryptionMode::Disabled;
+    cfg.connect_timeout = Duration::from_secs(2);
+    cfg.query_timeout = Duration::from_secs(5);
+
+    let session = MssqlSession::connect(&cfg).await.expect(
+        "connect should invalidate stale cached port, re-query Browser, and dial live_port",
+    );
+    assert_eq!(session.routed_port(), live_port);
+    assert_eq!(udp_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        captured_instopt.lock().unwrap().as_deref(),
+        Some(b"SQLEXPRESS\0".as_slice())
+    );
+    assert_eq!(
+        _mssql::browser::resolve_instance_port(
+            "127.0.0.1",
+            "SQLEXPRESS",
+            browser_addr.port(),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("cache should hold refreshed live_port"),
+        (live_port, true)
+    );
+
+    if let Ok(mut guard) = captured_instopt.lock() {
+        *guard = None;
+    }
+
+    let mut explicit_cfg = cfg.clone();
+    explicit_cfg.port = Some(live_port);
+    let explicit_session = MssqlSession::connect(&explicit_cfg)
+        .await
+        .expect("explicit port should connect directly with zero UDP queries");
+    assert_eq!(explicit_session.routed_port(), live_port);
+    assert_eq!(udp_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        captured_instopt.lock().unwrap().as_deref(),
+        Some(b"SQLEXPRESS\0".as_slice())
+    );
+
+    _mssql::browser::clear_browser_cache();
+}

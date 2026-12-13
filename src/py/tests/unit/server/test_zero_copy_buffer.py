@@ -1,18 +1,29 @@
 """Unit tests for zero-copy Py_buffer response submission and Request.body_view."""
 
+import dataclasses
 import gc
 import itertools
 import os
 import struct
+import subprocess
+import sys
 import weakref
+from collections import deque
 from collections.abc import Buffer, Iterator, Mapping
 from typing import Any, cast
 
+import attrs
 import msgspec
 import pydantic
 import pytest
+import sqlalchemy as sa
+from django.db.models.fields.related_descriptors import ForwardManyToOneDescriptor
+from django.db.models.query_utils import DeferredAttribute
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, selectinload
 
 from vertebra._storage import StorageBuffer
+from vertebra._typing import LazyLoadError as InternalLazyLoadError
+from vertebra._typing import VertebraError
 from vertebra._vertebra import (
     STREAM_FLAG_FINAL,
     STREAM_FLAG_HEADERS_SENT,
@@ -23,14 +34,19 @@ from vertebra._vertebra import (
     Response,
     WsgiInput,
     _set_stream_sink,
+    hydrate_one_vectorcall,
     hydrate_rows_vectorcall,
     init_transport,
     max_stream_frame_payload,
+    orm_to_struct_vectorcall,
     submit_batch_raw,
     submit_stream_frame,
 )
 from vertebra._vertebra import (
     ArrowCursor as RustArrowCursor,
+)
+from vertebra._vertebra import (
+    LazyLoadError as NativeLazyLoadError,
 )
 from vertebra.db.arrow import ArrowCursor
 from vertebra.server._fastpath import (
@@ -38,6 +54,7 @@ from vertebra.server._fastpath import (
     serialize_fastpath_special_result,
 )
 from vertebra.storage import AsyncObjectStore, StreamingStorageResponse
+from vertebra.typing import LazyLoadError
 
 _COUNTER = itertools.count(1)
 
@@ -492,6 +509,62 @@ class _KwOnlyRow(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     last: int
 
 
+@dataclasses.dataclass
+class _SafeDataclassRow:
+    a: int
+    b: str = "default-b"
+    c: int = 99
+
+
+@dataclasses.dataclass(kw_only=True)
+class _KwOnlyDataclassRow:
+    first: int
+    middle: str = "mid"
+    last: int
+
+
+@dataclasses.dataclass
+class _CustomInitDataclassRow:
+    a: int
+    b: str
+
+    def __init__(self, a: int, b: str) -> None:
+        self.a = a + 1
+        self.b = b
+
+
+@pydantic.dataclasses.dataclass
+class _PydanticDataclassRow:
+    id: int
+    name: str
+
+
+@attrs.define
+class _SafeAttrsRow:
+    a: int
+    b: str = "default-b"
+    c: int = 99
+
+
+@attrs.define(kw_only=True)
+class _KwOnlyAttrsRow:
+    first: int
+    middle: str = "mid"
+    last: int
+
+
+@attrs.define
+class _ValidatedAttrsRow:
+    a: int = attrs.field(validator=attrs.validators.instance_of(int))
+    b: str
+
+
+@attrs.define
+class _PrivateAliasAttrsRow:
+    _a: int
+    b: str
+
+
 class _ExplodingMapping(Mapping[str, Any]):
     def __init__(self, data: dict[str, Any], fail_key: str | None = None, *, b: str | None = None) -> None:
         self._data = data
@@ -806,6 +879,90 @@ def test_wsgi_input_decode_pydantic_json_passes_unread_memoryview(prefix_len: in
             [("custom", 40, 6)],
             [_KwOnlyRow(first=6, middle="custom", last=40)],
         ),
+        (
+            _SafeDataclassRow,
+            ["a", "b", "c"],
+            [(1, "x", 2), (3, "y", 4)],
+            [_SafeDataclassRow(a=1, b="x", c=2), _SafeDataclassRow(a=3, b="y", c=4)],
+        ),
+        (
+            _SafeDataclassRow,
+            ["c", "a", "b"],
+            [(20, 10, "perm")],
+            [_SafeDataclassRow(a=10, b="perm", c=20)],
+        ),
+        (
+            _SafeDataclassRow,
+            ["a"],
+            [(7,)],
+            [_SafeDataclassRow(a=7, b="default-b", c=99)],
+        ),
+        (
+            _SafeDataclassRow,
+            ["a", "c"],
+            [(8, 12)],
+            [_SafeDataclassRow(a=8, b="default-b", c=12)],
+        ),
+        (
+            _KwOnlyDataclassRow,
+            ["last", "first"],
+            [(30, 5)],
+            [_KwOnlyDataclassRow(first=5, middle="mid", last=30)],
+        ),
+        (
+            _CustomInitDataclassRow,
+            ["b", "a"],
+            [("custom", 10)],
+            [_CustomInitDataclassRow(a=10, b="custom")],
+        ),
+        (
+            _PydanticDataclassRow,
+            ["name", "id"],
+            [("ada", 1)],
+            [_PydanticDataclassRow(id=1, name="ada")],
+        ),
+        (
+            _SafeAttrsRow,
+            ["a", "b", "c"],
+            [(1, "x", 2), (3, "y", 4)],
+            [_SafeAttrsRow(a=1, b="x", c=2), _SafeAttrsRow(a=3, b="y", c=4)],
+        ),
+        (
+            _SafeAttrsRow,
+            ["c", "a", "b"],
+            [(20, 10, "perm")],
+            [_SafeAttrsRow(a=10, b="perm", c=20)],
+        ),
+        (
+            _SafeAttrsRow,
+            ["a"],
+            [(7,)],
+            [_SafeAttrsRow(a=7, b="default-b", c=99)],
+        ),
+        (
+            _SafeAttrsRow,
+            ["a", "c"],
+            [(8, 12)],
+            [_SafeAttrsRow(a=8, b="default-b", c=12)],
+        ),
+        (
+            _KwOnlyAttrsRow,
+            ["last", "first"],
+            [(30, 5)],
+            [_KwOnlyAttrsRow(first=5, middle="mid", last=30)],
+        ),
+        (
+            _ValidatedAttrsRow,
+            ["b", "a"],
+            [("ok", 42)],
+            [_ValidatedAttrsRow(a=42, b="ok")],
+        ),
+        (
+            _PrivateAliasAttrsRow,
+            ["b", "a"],
+            [("alias", 15)],
+            [_PrivateAliasAttrsRow(a=15, b="alias")],
+        ),
     ],
 )
 def test_hydrate_rows_vectorcall_column_permutations_and_defaults(
@@ -816,6 +973,35 @@ def test_hydrate_rows_vectorcall_column_permutations_and_defaults(
 ) -> None:
     """Verify hydrate_rows_vectorcall handles identity, permuted, trailing-default, middle-default, and kw_only rows."""
     assert hydrate_rows_vectorcall(schema_type, rows, columns) == expected
+
+
+@pytest.mark.parametrize("schema_type", [_PydanticItem, _PydanticDataclassRow])
+@pytest.mark.parametrize("container_kind", ["list", "tuple", "generator", "empty_list", "empty_tuple"])
+def test_hydrate_rows_vectorcall_batch_pydantic_containers(
+    schema_type: type[Any],
+    container_kind: str,
+) -> None:
+    """Verify hydrate_rows_vectorcall validates Pydantic BaseModel and dataclass batches via cached TypeAdapter(list[T])."""
+    raw_items = [{"id": 1, "name": "ada"}, {"id": 2, "name": "grace"}]
+    if container_kind == "empty_list":
+        assert hydrate_rows_vectorcall(schema_type, []) == []
+        return
+    if container_kind == "empty_tuple":
+        assert hydrate_rows_vectorcall(schema_type, ()) == []
+        return
+    rows: Any
+    if container_kind == "list":
+        rows = raw_items
+    elif container_kind == "tuple":
+        rows = tuple(raw_items)
+    else:
+        rows = (item for item in raw_items)
+
+    expected = [schema_type(id=1, name="ada"), schema_type(id=2, name="grace")]
+    assert hydrate_rows_vectorcall(schema_type, rows) == expected
+
+    with pytest.raises(pydantic.ValidationError):
+        hydrate_rows_vectorcall(schema_type, [{"id": "bad", "name": "oops"}])
 
 
 def test_hydrate_rows_vectorcall_40_field_mapping_and_error_propagation() -> None:
@@ -880,3 +1066,316 @@ def test_raw_response_text_and_header_overrides() -> None:
     assert view == '"café"'.encode()
     with pytest.raises(TypeError):
         RawMsgPackResponse(cast("Any", "text"))
+
+
+def test_lazy_load_error_hierarchy_and_exports() -> None:
+    """Verify LazyLoadError inherits RuntimeError and VertebraError across _typing, typing, and _vertebra."""
+    assert LazyLoadError is InternalLazyLoadError
+    assert NativeLazyLoadError is LazyLoadError
+    assert issubclass(LazyLoadError, RuntimeError)
+    assert issubclass(LazyLoadError, VertebraError)
+    err = LazyLoadError("relation unloaded")
+    assert isinstance(err, RuntimeError)
+    assert isinstance(err, VertebraError)
+
+
+@pytest.mark.parametrize("schema_type", [_DefaultedRow, _SafeDataclassRow, _SafeAttrsRow])
+@pytest.mark.parametrize(
+    ("columns", "row_dict", "expected"),
+    [
+        (["a", "b", "c"], {"a": 1, "b": "x", "c": 2, "extra": 99}, (1, "x", 2)),
+        (["c", "a", "b"], {"b": "perm", "c": 20, "a": 10, "extra": "ignored"}, (10, "perm", 20)),
+        (["a", "b", "c"], {"a": 7, "extra": 99}, (7, "default-b", 99)),
+        (["a", "c"], {"a": 8, "c": 12, "extra": 123}, (8, "default-b", 12)),
+    ],
+)
+def test_hydrate_vectorcall_projected_dict_extra_keys_and_defaults(
+    schema_type: type[Any],
+    columns: list[str],
+    row_dict: dict[str, Any],
+    expected: tuple[int, str, int],
+) -> None:
+    """Verify explicit columns project dicts directly without copying extra keys while honoring defaults."""
+    expected_obj = schema_type(*expected)
+    assert hydrate_one_vectorcall(schema_type, row_dict, columns) == expected_obj
+    assert hydrate_rows_vectorcall(schema_type, [row_dict], columns) == [expected_obj]
+
+
+@pytest.mark.parametrize("schema_type", [_DefaultedRow, _SafeDataclassRow, _SafeAttrsRow])
+def test_hydrate_vectorcall_dict_without_columns_preserves_unknown_key_error(
+    schema_type: type[Any],
+) -> None:
+    """Verify dicts with extra keys still raise TypeError when columns is None."""
+    with pytest.raises(TypeError):
+        hydrate_one_vectorcall(schema_type, {"a": 1, "b": "x", "c": 2, "extra": 99})
+    with pytest.raises(TypeError):
+        hydrate_rows_vectorcall(schema_type, [{"a": 1, "b": "x", "c": 2, "extra": 99}])
+
+
+@pytest.mark.parametrize("use_mapping", [False, True])
+@pytest.mark.parametrize(
+    ("sql", "columns"),
+    [
+        ("SELECT 1 AS a, 'exact' AS b, 2 AS c", None),
+        ("SELECT 20 AS c, 'rev' AS b, 10 AS a", ["a", "b", "c"]),
+        ("SELECT 'drop' AS extra_head, 30 AS c, 'extra' AS b, 5 AS a, 999 AS extra_tail", ["a", "b", "c"]),
+    ],
+)
+def test_hydrate_vectorcall_sqlalchemy_sqlite_baserow_and_rowmapping(
+    use_mapping: bool,
+    sql: str,
+    columns: list[str] | None,
+) -> None:
+    """Verify SQLAlchemy Row and RowMapping unpack _data tuples across exact, reversed, and extra SQL columns."""
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        result = conn.execute(sa.text(sql))
+        sa_rows: list[Any] = list(result.mappings() if use_mapping else result)
+        assert len(sa_rows) == 1
+        row_obj = sa_rows[0]
+        expected = _DefaultedRow(
+            a=row_obj["a"] if use_mapping else row_obj.a,
+            b=row_obj["b"] if use_mapping else row_obj.b,
+            c=row_obj["c"] if use_mapping else row_obj.c,
+        )
+        assert hydrate_one_vectorcall(_DefaultedRow, row_obj, columns) == expected
+        assert hydrate_rows_vectorcall(_DefaultedRow, sa_rows, columns) == [expected]
+
+
+def test_hydrate_vectorcall_does_not_import_sqlalchemy_when_absent() -> None:
+    """Verify BaseRow detection checks sys.modules without importing sqlalchemy."""
+    script = (
+        "import sys, msgspec; "
+        "from vertebra._vertebra import hydrate_one_vectorcall, hydrate_rows_vectorcall; "
+        "Row = msgspec.defstruct('Row', [('a', int), ('b', str)]); "
+        "assert hydrate_one_vectorcall(Row, {'a': 1, 'b': 'x', 'c': 3}, ['a', 'b']) == Row(1, 'x'); "
+        "assert hydrate_rows_vectorcall(Row, [{'a': 2, 'b': 'y', 'c': 4}], ['a', 'b']) == [Row(2, 'y')]; "
+        "assert 'sqlalchemy' not in sys.modules"
+    )
+    completed = subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
+    assert completed.returncode == 0
+
+
+class _OrmBase(DeclarativeBase):
+    pass
+
+
+class _SaChild(_OrmBase):
+    __tablename__ = "t06_child"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    label: Mapped[str] = mapped_column()
+    parent_id: Mapped[int] = mapped_column(sa.ForeignKey("t06_parent.id"))
+    parent: Mapped["_SaParent"] = relationship(back_populates="children")
+
+
+class _SaParent(_OrmBase):
+    __tablename__ = "t06_parent"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column()
+    secret: Mapped[str] = mapped_column(sa.String, deferred=True, default="hidden")
+    children: Mapped[list[_SaChild]] = relationship(back_populates="parent")
+
+
+class _ParentScalarOut(msgspec.Struct, frozen=True, gc=False):
+    id: int
+    name: str
+
+
+class _ParentWithSecretOut(msgspec.Struct, frozen=True, gc=False):
+    id: int
+    name: str
+    secret: str
+
+
+class _ParentWithChildrenOut(msgspec.Struct, frozen=True, gc=False):
+    id: int
+    name: str
+    children: list[Any]
+
+
+@dataclasses.dataclass(frozen=True)
+class _ParentScalarDataclass:
+    id: int
+    name: str
+
+
+@attrs.define(frozen=True)
+class _ParentScalarAttrs:
+    id: int
+    name: str
+
+
+class _PydanticSingleOrm(pydantic.BaseModel):
+    id: int
+    name: str
+
+
+def _create_seeded_parent_engine() -> sa.Engine:
+    engine = sa.create_engine("sqlite://")
+    _OrmBase.metadata.create_all(engine)
+    with Session(engine) as session:
+        p1 = _SaParent(name="ada", secret="alpha", children=[_SaChild(label="c1"), _SaChild(label="c2")])
+        p2 = _SaParent(name="grace", secret="beta", children=[_SaChild(label="c3")])
+        session.add_all([p1, p2])
+        session.commit()
+    return engine
+
+
+@pytest.mark.parametrize("schema_type", [_ParentScalarOut, _ParentScalarDataclass, _ParentScalarAttrs])
+def test_orm_to_struct_vectorcall_scalar_projection_and_iterables(schema_type: type[Any]) -> None:
+    """Verify scalar ColumnProperty projection, ScalarResult, generator, deque, and single BaseModel paths."""
+    engine = _create_seeded_parent_engine()
+    with Session(engine) as session:
+        scalar_result = session.scalars(sa.select(_SaParent).order_by(_SaParent.id))
+        projected_sr = orm_to_struct_vectorcall(schema_type, scalar_result, no_lazy_load=True)
+        assert projected_sr == [schema_type(id=1, name="ada"), schema_type(id=2, name="grace")]
+
+        parents = list(session.scalars(sa.select(_SaParent).order_by(_SaParent.id)))
+        assert orm_to_struct_vectorcall(schema_type, (p for p in parents), ("name", "id")) == [
+            schema_type(id=1, name="ada"),
+            schema_type(id=2, name="grace"),
+        ]
+        assert orm_to_struct_vectorcall(schema_type, deque(parents), ["id", "name"]) == [
+            schema_type(id=1, name="ada"),
+            schema_type(id=2, name="grace"),
+        ]
+
+    single_pydantic = _PydanticSingleOrm(id=77, name="single-pydantic")
+    assert orm_to_struct_vectorcall(_ParentScalarOut, cast("object", single_pydantic)) == _ParentScalarOut(
+        id=77, name="single-pydantic"
+    )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "schema_type"),
+    [
+        ("deferred_column", _ParentWithSecretOut),
+        ("unloaded_relationship", _ParentWithChildrenOut),
+        ("expired_after_commit", _ParentScalarOut),
+    ],
+)
+def test_orm_to_struct_vectorcall_sqlalchemy_no_lazy_load_blocks_queries(
+    scenario: str,
+    schema_type: type[Any],
+) -> None:
+    """Verify no_lazy_load=True raises LazyLoadError with zero SQL queries, while False loads normally."""
+    engine = _create_seeded_parent_engine()
+    sql_count = 0
+
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    sa.event.listen(engine, "before_cursor_execute", _count_sql)
+
+    with Session(engine) as session:
+        parent = session.scalars(sa.select(_SaParent).order_by(_SaParent.id)).first()
+        assert parent is not None
+        if scenario == "expired_after_commit":
+            session.commit()
+
+        sql_count = 0
+        with pytest.raises(NativeLazyLoadError):
+            orm_to_struct_vectorcall(schema_type, parent, no_lazy_load=True)
+        assert sql_count == 0
+
+        hydrated = orm_to_struct_vectorcall(schema_type, parent, no_lazy_load=False)
+        assert sql_count >= 1
+        assert hydrated.id == 1
+        assert hydrated.name == "ada"
+
+
+def test_orm_to_struct_vectorcall_sqlalchemy_selectinload_succeeds_with_no_lazy_load() -> None:
+    """Verify eagerly loaded SQLAlchemy relationships succeed under no_lazy_load=True with zero extra SQL."""
+    engine = _create_seeded_parent_engine()
+    sql_count = 0
+
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    sa.event.listen(engine, "before_cursor_execute", _count_sql)
+
+    with Session(engine) as session:
+        parent = session.scalars(
+            sa.select(_SaParent).options(selectinload(_SaParent.children)).order_by(_SaParent.id)
+        ).first()
+        assert parent is not None
+        sql_count = 0
+        hydrated = orm_to_struct_vectorcall(_ParentWithChildrenOut, parent, no_lazy_load=True)
+        assert sql_count == 0
+        assert hydrated.id == 1
+        assert hydrated.name == "ada"
+        assert len(hydrated.children) == 2
+
+
+def test_orm_to_struct_vectorcall_synthetic_django_descriptors_no_lazy_load() -> None:
+    """Verify Django DeferredAttribute and ForwardManyToOneDescriptor enforce no_lazy_load=True."""
+
+    class _DummyField:
+        attname = "name"
+
+        def get_attname(self) -> str:
+            return "name"
+
+    class _DummyRel:
+        name = "parent"
+        cache_name = "parent"
+        attname = "parent_id"
+        related_model = object
+
+        def is_cached(self, instance: Any) -> bool:
+            return self.cache_name in instance._state.fields_cache
+
+        def get_cached_value(self, instance: Any) -> Any:
+            return instance._state.fields_cache[self.cache_name]
+
+    class _DummyState:
+        def __init__(self, fields_cache: dict[str, Any]) -> None:
+            self.fields_cache = fields_cache
+
+    class _DjangoTarget(msgspec.Struct, frozen=True, gc=False):
+        id: int
+        name: str
+        parent: Any
+
+    class _FakeDjangoModel:
+        name = DeferredAttribute(cast("Any", _DummyField()))
+        parent = ForwardManyToOneDescriptor(cast("Any", _DummyRel()))
+
+        def __init__(self, obj_id: int, *, loaded_name: str | None = None, cached_parent: Any = None) -> None:
+            self.id = obj_id
+            fields_cache: dict[str, Any] = {}
+            if loaded_name is not None:
+                self.__dict__["name"] = loaded_name
+            if cached_parent is not None:
+                fields_cache["parent"] = cached_parent
+            self._state = _DummyState(fields_cache)
+
+    loaded = _FakeDjangoModel(1, loaded_name="ready", cached_parent="parent-obj")
+    assert orm_to_struct_vectorcall(_DjangoTarget, loaded, no_lazy_load=True) == _DjangoTarget(
+        id=1, name="ready", parent="parent-obj"
+    )
+
+    missing_deferred = _FakeDjangoModel(2, cached_parent="parent-obj")
+    with pytest.raises(NativeLazyLoadError):
+        orm_to_struct_vectorcall(_DjangoTarget, missing_deferred, no_lazy_load=True)
+
+    missing_relation = _FakeDjangoModel(3, loaded_name="ready")
+    with pytest.raises(NativeLazyLoadError):
+        orm_to_struct_vectorcall(_DjangoTarget, missing_relation, no_lazy_load=True)
+
+
+def test_orm_to_struct_vectorcall_dynamic_class_gc_invalidation() -> None:
+    """Verify dynamically created ORM and schema classes invalidate cached plans cleanly after gc.collect()."""
+    for idx in range(6):
+        dyn_schema = msgspec.defstruct(f"DynOrmSchema_{idx}", [("id", int), ("name", str)])
+        dyn_orm = type(f"DynOrmModel_{idx}", (), {})
+        obj = dyn_orm()
+        obj.id = idx
+        obj.name = f"row-{idx}"
+        hydrated = orm_to_struct_vectorcall(dyn_schema, obj)
+        assert hydrated.id == idx
+        assert hydrated.name == f"row-{idx}"
+        del obj, dyn_orm, dyn_schema
+        gc.collect()

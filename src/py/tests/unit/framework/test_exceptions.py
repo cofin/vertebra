@@ -356,6 +356,29 @@ def test_create_debug_response_content_negotiation(accept_header: str, expect_pl
         assert not any(ch in joined for ch in box_chars)
 
 
+@pytest.mark.parametrize(
+    ("accept", "expected_content_type"),
+    [
+        ("", "application/json"),
+        ("*/*", "application/json"),
+        ("text/plain", "text/plain; charset=utf-8"),
+        ("text/plain, */*;q=0.5", "text/plain; charset=utf-8"),
+        ("text/plain;q=0.9, application/json;q=0.2", "text/plain; charset=utf-8"),
+        ("text/plain;q=0.2, application/json;q=0.9", "application/json"),
+        ("application/json;q=0, text/plain", "text/plain; charset=utf-8"),
+        ("text/plain;q=0", "application/json"),
+        ("text/*", "text/plain; charset=utf-8"),
+        ("text/html, application/xml;q=0.9, */*;q=0.8", "application/json"),
+    ],
+)
+def test_create_debug_response_accept_negotiation(accept: str, expected_content_type: str) -> None:
+    """create_debug_response negotiates Accept quality values, q=0 exclusions, and wildcards."""
+    request = Request.from_parts("GET", "/boom", b"", headers=[("accept", accept)])
+    response = create_debug_response(request, RuntimeError("boom"))
+    assert response.status == 500
+    assert _header_map(response)["content-type"] == expected_content_type
+
+
 def test_create_debug_response_none_and_async_error_stub() -> None:
     """create_debug_response handles None and _AsyncErrorStub request carriers."""
     exc = _raise_runtime_error("stub-boom")

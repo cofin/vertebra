@@ -4,6 +4,7 @@ import asyncio
 import functools
 import inspect
 import urllib.parse
+import uuid
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -75,6 +76,7 @@ __all__ = (
     "_BaseTestClient",
     "_BodyContentInput",
     "_CookiesInput",
+    "_FilesInput",
     "_FormDataInput",
     "_HeadersInput",
     "_QueryParamsInput",
@@ -133,6 +135,9 @@ type _BodyContentInput = bytes | bytearray | memoryview | str | None
 
 
 type _FormDataInput = Mapping[str, Any] | bytes | bytearray | memoryview | str | None
+
+
+type _FilesInput = Mapping[str, Any] | Sequence[tuple[str, Any]] | None
 
 
 class _BaseTestClient:
@@ -240,7 +245,7 @@ class _BaseTestClient:
         self._nested_clients: dict[int, _BaseTestClient]
         self._app_middleware_pipeline: NextHandler | None
         self._router: Router
-        self._table_signature: tuple[int, int, int, int, bool]
+        self._table_signature: tuple[int, int, int, int, bool, bool]
         self._websocket_router: WebSocketTestRouter | None = None
         self._compile_tables()
 
@@ -317,13 +322,14 @@ class _BaseTestClient:
         )
         self._table_signature = self._current_table_signature(offload_active)
 
-    def _current_table_signature(self, offload_active: bool) -> tuple[int, int, int, int, bool]:
+    def _current_table_signature(self, offload_active: bool) -> tuple[int, int, int, int, bool, bool]:
         return (
             len(self._app._handlers),
             len(self._app.websocket_routes),
             self._app._discovery_revision,
             len(self._app.mounts),
             offload_active,
+            self._app.debug,
         )
 
     def _refresh_tables_if_changed(self) -> None:
@@ -457,13 +463,19 @@ class _BaseTestClient:
         content: "_BodyContentInput" = None,
         data: "_FormDataInput" = None,
         json: Any = None,
+        files: "_FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> tuple[str, _HttpResolution, Request, str, str]:
         """Build the resolved route match, native ``Request``, and per-request URL authority."""
         self._refresh_tables_if_changed()
         method_upper = method.upper()
         scheme, netloc, path, path_with_query = self._resolve_url(url, params=params)
-        body_bytes, default_content_type = self._encode_request_body(content=content, data=data, json=json)
+        body_bytes, default_content_type = self._encode_request_body(
+            content=content,
+            data=data,
+            json=json,
+            files=files,
+        )
         merged_headers = self._merge_headers(
             netloc=netloc,
             request_headers=headers,
@@ -1777,8 +1789,14 @@ class _BaseTestClient:
         content: "_BodyContentInput",
         data: "_FormDataInput",
         json: Any,
+        files: "_FilesInput" = None,
     ) -> tuple[bytes, str | None]:
         """Encode request body bytes and return an optional default ``content-type`` header."""
+        if files is not None:
+            if content is not None or json is not None:
+                msg = "Cannot combine 'files' with 'content' or 'json'"
+                raise ValueError(msg)
+            return _BaseTestClient._encode_multipart_body(data=data, files=files)
         provided = sum(item is not None for item in (content, data, json))
         if provided > 1:
             msg = "Specify at most one of 'content', 'data', or 'json'"
@@ -1796,6 +1814,109 @@ class _BaseTestClient:
                 return data.encode("utf-8"), None
             return bytes(data), None
         return b"", None
+
+    @staticmethod
+    def _escape_multipart_param(value: str) -> str:
+        """Escape quotes, backslashes, and line breaks inside RFC 7578 header parameters."""
+        return value.replace("\r", "").replace("\n", "").replace("\\", "\\\\").replace('"', '\\"')
+
+    @staticmethod
+    def _normalize_file_part(
+        spec: Any,
+        default_filename: str,
+    ) -> tuple[str | None, bytes, str, Mapping[str, str] | None]:
+        """Normalize a ``files=`` entry into ``(filename, payload_bytes, content_type, headers)``."""
+        filename: str | None
+        raw_content: Any
+        content_type: str | None = None
+        extra_headers: Mapping[str, str] | None = None
+
+        if isinstance(spec, tuple):
+            if len(spec) == 2:
+                filename, raw_content = spec
+            elif len(spec) == 3:
+                filename, raw_content, content_type = spec
+            elif len(spec) == 4:
+                filename, raw_content, content_type, extra_headers = spec
+            else:
+                msg = f"Expected 2-, 3-, or 4-tuple for multipart file entry, got length {len(spec)}"
+                raise ValueError(msg)
+        else:
+            filename = default_filename
+            raw_content = spec
+
+        if hasattr(raw_content, "read"):
+            raw_content = raw_content.read()
+
+        if isinstance(raw_content, str):
+            file_bytes = raw_content.encode("utf-8")
+            resolved_ct = content_type if content_type is not None else "text/plain; charset=utf-8"
+        else:
+            file_bytes = bytes(raw_content)
+            resolved_ct = content_type if content_type is not None else "application/octet-stream"
+
+        return (str(filename) if filename is not None else None, file_bytes, resolved_ct, extra_headers)
+
+    @staticmethod
+    def _encode_multipart_body(
+        *,
+        data: "_FormDataInput",
+        files: "_FilesInput",
+    ) -> tuple[bytes, str]:
+        """Encode ``data`` form fields and ``files`` parts into an RFC 7578 ``multipart/form-data`` payload."""
+        boundary = f"----vertebra-{uuid.uuid4().hex}"
+        boundary_line = f"--{boundary}\r\n".encode("ascii")
+        chunks: list[bytes] = []
+
+        if data is not None:
+            if not isinstance(data, Mapping):
+                msg = "Combining 'files' with 'data' requires a mapping of form fields"
+                raise ValueError(msg)
+
+            for key, value in data.items():
+                escaped_name = _BaseTestClient._escape_multipart_param(str(key))
+                values = value if isinstance(value, (list, tuple)) else (value,)
+                for item in values:
+                    chunks.append(boundary_line)
+                    chunks.append(f'Content-Disposition: form-data; name="{escaped_name}"\r\n\r\n'.encode())
+                    chunks.append(str(item).encode())
+                    chunks.append(b"\r\n")
+
+        if files is not None:
+            file_entries: list[tuple[str, Any]] = []
+            if isinstance(files, Mapping):
+                for field_name, spec in files.items():
+                    if isinstance(spec, list):
+                        file_entries.extend((str(field_name), item) for item in spec)
+                    else:
+                        file_entries.append((str(field_name), spec))
+            else:
+                file_entries.extend((str(field_name), spec) for field_name, spec in files)
+
+            for field_name, spec in file_entries:
+                filename, file_bytes, content_type, extra_headers = _BaseTestClient._normalize_file_part(
+                    spec, field_name
+                )
+                escaped_name = _BaseTestClient._escape_multipart_param(field_name)
+                chunks.append(boundary_line)
+                if filename is not None:
+                    escaped_filename = _BaseTestClient._escape_multipart_param(filename)
+                    chunks.append(
+                        f'Content-Disposition: form-data; name="{escaped_name}"; filename="{escaped_filename}"\r\n'.encode()
+                    )
+                else:
+                    chunks.append(f'Content-Disposition: form-data; name="{escaped_name}"\r\n'.encode())
+                if content_type:
+                    chunks.append(f"Content-Type: {content_type}\r\n".encode())
+                if extra_headers is not None:
+                    for hdr_name, hdr_val in extra_headers.items():
+                        chunks.append(f"{hdr_name}: {hdr_val}\r\n".encode())
+                chunks.append(b"\r\n")
+                chunks.append(file_bytes)
+                chunks.append(b"\r\n")
+
+        chunks.append(f"--{boundary}--\r\n".encode("ascii"))
+        return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
     @staticmethod
     def _normalize_query_params(params: Mapping[str, Any] | Sequence[tuple[str, Any]] | str) -> list[tuple[str, str]]:

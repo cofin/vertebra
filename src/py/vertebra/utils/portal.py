@@ -9,6 +9,7 @@ import atexit
 import concurrent.futures
 import contextlib
 import logging
+import math
 import os
 import threading
 from collections.abc import Callable, Coroutine
@@ -17,6 +18,8 @@ from typing import Any, ClassVar
 __all__ = ("Portal", "PortalProvider")
 
 logger = logging.getLogger("vertebra.utils.portal")
+
+DEFAULT_CALL_TIMEOUT_SECONDS: float = 300.0
 
 
 class PortalProvider:
@@ -120,7 +123,27 @@ class PortalProvider:
 
     def call[R](self, func: Callable[..., Coroutine[Any, Any, R]], *args: Any, **kwargs: Any) -> R:
         """Call an async function from a synchronous context with a single loop wakeup."""
-        timeout: float = float(kwargs.pop("timeout", 300.0))
+        return self.call_with_timeout(func, DEFAULT_CALL_TIMEOUT_SECONDS, *args, **kwargs)
+
+    def call_with_timeout[R](
+        self,
+        func: Callable[..., Coroutine[Any, Any, R]],
+        timeout: float,
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> R:
+        """Call an async function from a synchronous context with an explicit timeout."""
+        raw_timeout: Any = timeout
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+            msg = "Portal timeout must be a positive finite number"
+            raise ValueError(msg)
+
+        resolved_timeout = float(raw_timeout)
+        if not math.isfinite(resolved_timeout) or resolved_timeout <= 0.0:
+            msg = "Portal timeout must be a positive finite number"
+            raise ValueError(msg)
+
         if self._loop is None or not self.is_running:
             msg = "Portal provider not running. Call start() first."
             raise RuntimeError(msg)
@@ -128,10 +151,10 @@ class PortalProvider:
         coro = self._async_caller(func, args, kwargs)
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:
-            return future.result(timeout=timeout)
+            return future.result(timeout=resolved_timeout)
         except concurrent.futures.TimeoutError:
             future.cancel()
-            msg = f"Portal call timed out after {timeout} seconds"
+            msg = f"Portal call timed out after {resolved_timeout} seconds"
             raise RuntimeError(msg) from None
 
     def _run_event_loop(self) -> None:
@@ -162,3 +185,14 @@ class Portal:
     def call[R](self, func: Callable[..., Coroutine[Any, Any, R]], *args: Any, **kwargs: Any) -> R:
         """Call an async function using the portal provider."""
         return self._provider.call(func, *args, **kwargs)
+
+    def call_with_timeout[R](
+        self,
+        func: Callable[..., Coroutine[Any, Any, R]],
+        timeout: float,
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> R:
+        """Call an async function using the portal provider with an explicit timeout."""
+        return self._provider.call_with_timeout(func, timeout, *args, **kwargs)

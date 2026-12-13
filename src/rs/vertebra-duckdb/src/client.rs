@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyTuple};
+use pyo3::types::{PyBool, PyList, PyTuple};
 use vertebra_db::py_async::{
     TaskAwaitable, WireResult, raw_status, spawn_blocking_completion,
     spawn_blocking_completion_with_cancel, spawn_rust_db_task_with_attr,
@@ -22,6 +22,28 @@ use crate::values::{
     extract_parameter_sets, shm_payloads_to_py_list,
 };
 use crate::wire_encode::{encode_duck_rows, extract_raw_json_value};
+
+fn extract_strict_int(obj: &Bound<'_, PyAny>) -> PyResult<i64> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(DuckDBClientError::InvalidInput(
+            "DuckDB integer pool parameter must not be a bool".to_string(),
+        )
+        .into_py_err(obj.py()));
+    }
+    obj.extract::<i64>().map_err(|_| {
+        DuckDBClientError::InvalidInput(
+            "DuckDB integer pool parameter must be an integer".to_string(),
+        )
+        .into_py_err(obj.py())
+    })
+}
+
+fn extract_optional_strict_int(obj: &Bound<'_, PyAny>) -> PyResult<Option<i64>> {
+    if obj.is_none() {
+        return Ok(None);
+    }
+    extract_strict_int(obj).map(Some)
+}
 
 #[derive(Clone, Copy)]
 enum WireQuery {
@@ -70,6 +92,8 @@ macro_rules! impl_duckdb_client_pymethods {
                 *,
                 read_only = false,
                 max_connections = 4,
+                min_connections = 1,
+                pool_recycle_seconds = None,
                 max_memory_bytes = None,
                 threads = None,
                 temp_directory = None,
@@ -85,7 +109,12 @@ macro_rules! impl_duckdb_client_pymethods {
                 py: Python<'_>,
                 database: &str,
                 read_only: bool,
-                max_connections: usize,
+                #[pyo3(from_py_with = extract_strict_int)]
+                max_connections: i64,
+                #[pyo3(from_py_with = extract_strict_int)]
+                min_connections: i64,
+                #[pyo3(from_py_with = extract_optional_strict_int)]
+                pool_recycle_seconds: Option<i64>,
                 max_memory_bytes: Option<u64>,
                 threads: Option<usize>,
                 temp_directory: Option<String>,
@@ -97,10 +126,49 @@ macro_rules! impl_duckdb_client_pymethods {
                 init_statements: Option<Vec<String>>,
                 statement_cache_size: usize,
             ) -> PyResult<Self> {
+                if max_connections < 1 {
+                    return Err(DuckDBClientError::InvalidInput(
+                        "DuckDB max_connections must be >= 1".to_string(),
+                    )
+                    .into_py_err(py));
+                }
+                if min_connections < 1 {
+                    return Err(DuckDBClientError::InvalidInput(
+                        "DuckDB min_connections must be >= 1".to_string(),
+                    )
+                    .into_py_err(py));
+                }
+                let max_connections = usize::try_from(max_connections).map_err(|_| {
+                    DuckDBClientError::InvalidInput(
+                        "DuckDB max_connections out of range".to_string(),
+                    )
+                    .into_py_err(py)
+                })?;
+                let min_connections = usize::try_from(min_connections).map_err(|_| {
+                    DuckDBClientError::InvalidInput(
+                        "DuckDB min_connections out of range".to_string(),
+                    )
+                    .into_py_err(py)
+                })?;
+                let pool_recycle_seconds = match pool_recycle_seconds {
+                    None => None,
+                    Some(secs) if secs < 1 => {
+                        return Err(DuckDBClientError::InvalidInput(
+                            "DuckDB pool_recycle_seconds must be >= 1".to_string(),
+                        )
+                        .into_py_err(py));
+                    }
+                    Some(secs) => Some(u64::try_from(secs).map_err(|_| {
+                        DuckDBClientError::InvalidInput(
+                            "DuckDB pool_recycle_seconds out of range".to_string(),
+                        )
+                        .into_py_err(py)
+                    })?),
+                };
                 let db_str = database.to_string();
                 let inner = py
                     .detach(move || {
-                        DuckDBInner::open_with_statement_cache_size(
+                        DuckDBInner::open_with_pool_options(
                             &db_str,
                             read_only,
                             max_connections,
@@ -114,6 +182,8 @@ macro_rules! impl_duckdb_client_pymethods {
                             extensions,
                             init_statements,
                             statement_cache_size,
+                            min_connections,
+                            pool_recycle_seconds,
                         )
                     })
                     .map_err(|e| e.into_py_err(py))?;
@@ -138,6 +208,21 @@ macro_rules! impl_duckdb_client_pymethods {
             #[getter]
             pub fn max_connections(&self) -> usize {
                 self.inner.max_connections
+            }
+
+            #[getter]
+            pub fn min_connections(&self) -> usize {
+                self.inner.min_connections
+            }
+
+            #[getter]
+            pub fn pool_recycle_seconds(&self) -> Option<u64> {
+                self.inner.pool_recycle_seconds
+            }
+
+            #[getter]
+            pub fn open_connections(&self) -> usize {
+                self.inner.open_connections()
             }
 
             #[getter]

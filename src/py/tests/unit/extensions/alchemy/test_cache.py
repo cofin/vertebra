@@ -1,29 +1,38 @@
 """Unit tests for Advanced Alchemy cache regions, serializers, and CacheManager integration."""
 
+import dataclasses
 import datetime as dt
 import decimal
 import importlib
 import importlib.util
 import time
 import uuid
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
+import attrs
 import msgspec
 import pydantic
 import pytest
+from advanced_alchemy.base import UUIDBase
 from advanced_alchemy.cache import NO_VALUE, CacheManager, SyncCacheRegionProtocol
 from advanced_alchemy.filters import LimitOffsetFilter
 from advanced_alchemy.repository import SQLAlchemyAsyncRepository, SQLAlchemySyncRepository
 from advanced_alchemy.service import (
+    CursorPagination,
     OffsetPagination,
     SQLAlchemyAsyncRepositoryService,
     SQLAlchemySyncRepositoryService,
 )
-from sqlalchemy import Date, DateTime, Integer, Numeric, String, Time, Uuid, create_engine
+from sqlalchemy import Date, DateTime, Integer, Numeric, String, Time, Uuid, create_engine, literal, select
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Mapped, defer, load_only, mapped_column, sessionmaker
 
+import vertebra.extensions.alchemy.cache as alchemy_cache_mod
 import vertebra.extensions.django.cache as django_cache_mod
+import vertebra.utils.serializers._zero_copy as zero_copy_mod
+from vertebra._vertebra import hydrate_rows_vectorcall
 from vertebra.cache import AsyncCacheStore, CacheStats, SyncCacheStore
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig, SyncRedisDriver
 from vertebra.extensions.alchemy import (
@@ -92,6 +101,55 @@ class _DomainRecordDto(msgspec.Struct, frozen=True, gc=False):
 class _ValidatedUserDataclass:
     id: Annotated[int, pydantic.Field(gt=0)]
     name: Annotated[str, pydantic.Field(min_length=2)]
+
+
+class _ValidatedUserBaseModel(pydantic.BaseModel):
+    id: Annotated[int, pydantic.Field(gt=0)]
+    name: Annotated[str, pydantic.Field(min_length=2)]
+
+
+class _RenamedUserDto(msgspec.Struct, frozen=True, gc=False, rename="camel"):
+    id: int
+    user_name: str
+
+
+class _InnerAddressDto(msgspec.Struct, frozen=True, gc=False):
+    city: str
+
+
+class _NestedUserDto(msgspec.Struct, frozen=True, gc=False):
+    id: int
+    address: _InnerAddressDto
+
+
+@dataclasses.dataclass(frozen=True)
+class _FlatUserDataclass:
+    id: int
+    name: str
+
+
+@attrs.define(frozen=True)
+class _FlatUserAttrs:
+    id: int
+    name: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _InnerAddressDataclass:
+    city: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _NestedUserDataclass:
+    id: int
+    address: _InnerAddressDataclass
+
+
+class _CachedArticle(UUIDBase):
+    __tablename__ = "cached_articles"
+
+    title: Mapped[str] = mapped_column("db_title", String(64))
+    summary: Mapped[str] = mapped_column(String(128))
 
 
 class _AsyncUserRepository(SQLAlchemyAsyncRepository[_CachedUser]):
@@ -621,3 +679,275 @@ async def test_alchemy_cache_region_roundtrip_and_manager_invalidation(tmp_path:
     assert manager.get_sync("k1") == {"ok": True}
     manager.invalidate_all_sync()
     assert manager.get_sync("k1") is NO_VALUE
+
+
+@pytest.mark.parametrize("fmt", ["msgpack", "json"])
+def test_msgspec_model_serializer_caches_columns_and_skips_unloaded(
+    fmt: Literal["msgpack", "json"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Model serializer caches non-sentinel column_attrs keys and skips unloaded attributes without lazy loads."""
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        _CacheBase.metadata.create_all(engine)
+        _CachedArticle.metadata.create_all(engine)
+        session_factory = sessionmaker(engine, expire_on_commit=False)
+        with session_factory() as session:
+            session.add(_CachedUser(id=1, name="Ada Lovelace"))
+            article_id = uuid.uuid4()
+            session.add(_CachedArticle(id=article_id, title="Zero Copy", summary="Details"))
+            session.commit()
+
+        with session_factory() as session:
+            load_only_user = session.scalars(select(_CachedUser).options(load_only(_CachedUser.id))).one()
+            session.expunge(load_only_user)
+
+        encoded_load_only = msgspec_model_serializer(load_only_user, format=fmt)
+        assert msgspec_model_deserializer(encoded_load_only, None, format=fmt) == {"id": 1}
+
+        with session_factory() as session:
+            deferred_user = session.scalars(select(_CachedUser).options(defer(_CachedUser.name))).one()
+            session.expunge(deferred_user)
+
+        encoded_deferred = msgspec_model_serializer(deferred_user, format=fmt)
+        assert msgspec_model_deserializer(encoded_deferred, None, format=fmt) == {"id": 1}
+
+        with session_factory() as session:
+            loaded_article = session.scalars(select(_CachedArticle)).one()
+            session.expunge(loaded_article)
+
+        monkeypatch.setattr(alchemy_cache_mod, "_MODEL_COLUMNS_CACHE", {})
+        inspect_calls = 0
+
+        def _spy_inspect(subject: object, *, raiseerr: bool = True) -> object:
+            nonlocal inspect_calls
+            inspect_calls += 1
+            return sa_inspect(subject, raiseerr=raiseerr)
+
+        monkeypatch.setattr(alchemy_cache_mod, "sa_inspect", _spy_inspect)
+
+        encoded_first = msgspec_model_serializer(loaded_article, format=fmt)
+        encoded_second = msgspec_model_serializer(loaded_article, format=fmt)
+        assert inspect_calls == 1
+        assert encoded_first == encoded_second
+
+        decoded_article = msgspec_model_deserializer(encoded_first, None, format=fmt)
+        assert decoded_article == {"id": article_id, "title": "Zero Copy", "summary": "Details"}
+        assert "_sentinel" not in decoded_article
+        assert "sa_orm_sentinel" not in decoded_article
+        assert "db_title" not in decoded_article
+
+        msgspec_model_serializer({"plain": "dict"}, format=fmt)
+        assert inspect_calls == 1
+        assert dict not in alchemy_cache_mod._MODEL_COLUMNS_CACHE
+    finally:
+        engine.dispose()
+
+
+def test_schema_service_mixin_row_and_row_mapping_batch_and_single(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SchemaServiceMixin distinguishes single Row from Sequence[Row] and batches Row/RowMapping via hydrate_rows."""
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        _CacheBase.metadata.create_all(engine)
+        session_factory = sessionmaker(engine, expire_on_commit=False)
+        with session_factory() as session:
+            service = _SyncUserService(session=session)
+            service.create_many(
+                [_CachedUser(id=1, name="Ada Lovelace"), _CachedUser(id=2, name="Grace Hopper")],
+                auto_commit=True,
+            )
+            rows = list(session.execute(select(_CachedUser.id, _CachedUser.name).order_by(_CachedUser.id)).all())
+            permuted_rows = list(
+                session.execute(
+                    select(_CachedUser.name, _CachedUser.id, literal("extra").label("extra")).order_by(_CachedUser.id)
+                ).all()
+            )
+            mappings = list(
+                session.execute(select(_CachedUser.id, _CachedUser.name).order_by(_CachedUser.id)).mappings().all()
+            )
+            permuted_mappings = list(
+                session.execute(
+                    select(_CachedUser.name, _CachedUser.id, literal("extra").label("extra")).order_by(_CachedUser.id)
+                )
+                .mappings()
+                .all()
+            )
+
+            assert isinstance(rows[0], Row)
+            single_row_input: Any = rows[0]
+            single_row_raw = service.to_schema(single_row_input)
+            assert single_row_raw is rows[0]
+
+            assert service.to_schema(rows[0], schema_type=_UserDto) == _UserDto(id=1, name="Ada Lovelace")
+            assert service.to_schema(permuted_rows[1], schema_type=_UserDto) == _UserDto(id=2, name="Grace Hopper")
+            assert service.to_schema(mappings[0], schema_type=_UserDto) == _UserDto(id=1, name="Ada Lovelace")
+            assert service.to_schema(permuted_mappings[1], schema_type=_UserDto) == _UserDto(id=2, name="Grace Hopper")
+
+            hydrate_batch_calls = 0
+
+            def _spy_hydrate_rows(
+                target_type: type[Any],
+                items: Any,
+                columns: Any = None,
+            ) -> list[Any]:
+                nonlocal hydrate_batch_calls
+                hydrate_batch_calls += 1
+                return hydrate_rows_vectorcall(target_type, items, columns)
+
+            monkeypatch.setattr(zero_copy_mod, "hydrate_rows_vectorcall", _spy_hydrate_rows)
+
+            expected = [_UserDto(id=1, name="Ada Lovelace"), _UserDto(id=2, name="Grace Hopper")]
+            for batch in (rows, permuted_rows, mappings, permuted_mappings):
+                hydrate_batch_calls = 0
+                page = service.to_schema(
+                    batch,
+                    total=2,
+                    filters=[LimitOffsetFilter(limit=10, offset=0)],
+                    schema_type=_UserDto,
+                )
+                assert isinstance(page, OffsetPagination)
+                assert page.items == expected
+                assert page.total == 2
+                assert hydrate_batch_calls == 1
+
+            hydrate_batch_calls = 0
+            cursor_page = service.to_schema(
+                CursorPagination(
+                    items=rows, limit=10, next_cursor=None, previous_cursor=None, has_next=False, has_previous=False
+                ),
+                schema_type=_UserDto,
+            )
+            assert isinstance(cursor_page, CursorPagination)
+            assert cursor_page.items == expected
+            assert hydrate_batch_calls == 1
+    finally:
+        engine.dispose()
+
+
+def test_schema_service_mixin_pydantic_basemodel_and_non_vectorcall_guards() -> None:
+    """SchemaServiceMixin batches BaseModel via cached TypeAdapter and guards non-vectorcall schemas cleanly."""
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        _CacheBase.metadata.create_all(engine)
+        session_factory = sessionmaker(engine, expire_on_commit=False)
+        with session_factory() as session:
+            service = _SyncUserService(session=session)
+            users = [_CachedUser(id=1, name="Ada Lovelace"), _CachedUser(id=2, name="Grace Hopper")]
+            service.create_many(users, auto_commit=True)
+            rows = list(session.execute(select(_CachedUser.id, _CachedUser.name).order_by(_CachedUser.id)).all())
+            mappings = list(
+                session.execute(select(_CachedUser.id, _CachedUser.name).order_by(_CachedUser.id)).mappings().all()
+            )
+            dicts = [{"id": 1, "name": "Ada Lovelace"}, {"id": 2, "name": "Grace Hopper"}]
+            expected_bm = [
+                _ValidatedUserBaseModel(id=1, name="Ada Lovelace"),
+                _ValidatedUserBaseModel(id=2, name="Grace Hopper"),
+            ]
+
+            assert service.to_schema(users[0], schema_type=_ValidatedUserBaseModel) == expected_bm[0]
+            assert service.to_schema(rows[0], schema_type=_ValidatedUserBaseModel) == expected_bm[0]
+            assert service.to_schema(mappings[0], schema_type=_ValidatedUserBaseModel) == expected_bm[0]
+            assert service.to_schema(dicts[0], schema_type=_ValidatedUserBaseModel) == expected_bm[0]
+
+            for bm_page in (
+                service.to_schema(
+                    users,
+                    total=2,
+                    filters=[LimitOffsetFilter(limit=5, offset=1)],
+                    schema_type=_ValidatedUserBaseModel,
+                ),
+                service.to_schema(
+                    rows,
+                    total=2,
+                    filters=[LimitOffsetFilter(limit=5, offset=1)],
+                    schema_type=_ValidatedUserBaseModel,
+                ),
+                service.to_schema(
+                    mappings,
+                    total=2,
+                    filters=[LimitOffsetFilter(limit=5, offset=1)],
+                    schema_type=_ValidatedUserBaseModel,
+                ),
+                service.to_schema(
+                    dicts,
+                    total=2,
+                    filters=[LimitOffsetFilter(limit=5, offset=1)],
+                    schema_type=_ValidatedUserBaseModel,
+                ),
+            ):
+                assert isinstance(bm_page, OffsetPagination)
+                assert bm_page.items == expected_bm
+                assert bm_page.limit == 5
+                assert bm_page.offset == 1
+                assert bm_page.total == 2
+
+            empty_bm_page = service.to_schema(
+                [],
+                total=7,
+                filters=[LimitOffsetFilter(limit=10, offset=20)],
+                schema_type=_ValidatedUserBaseModel,
+            )
+            assert isinstance(empty_bm_page, OffsetPagination)
+            assert empty_bm_page.items == []
+            assert empty_bm_page.limit == 10
+            assert empty_bm_page.offset == 20
+            assert empty_bm_page.total == 7
+
+            with pytest.raises(pydantic.ValidationError) as exc_info:
+                service.to_schema(
+                    [{"id": 1, "name": "Ada"}, {"id": 0, "name": "X"}],
+                    total=2,
+                    schema_type=_ValidatedUserBaseModel,
+                )
+            error_locs = {err["loc"] for err in exc_info.value.errors()}
+            assert (1, "id") in error_locs
+            assert (1, "name") in error_locs
+
+            assert service.to_schema(users[0], schema_type=_FlatUserDataclass) == _FlatUserDataclass(
+                id=1, name="Ada Lovelace"
+            )
+            flat_dc_page = service.to_schema(users, total=2, schema_type=_FlatUserDataclass)
+            assert isinstance(flat_dc_page, OffsetPagination)
+            assert flat_dc_page.items == [
+                _FlatUserDataclass(id=1, name="Ada Lovelace"),
+                _FlatUserDataclass(id=2, name="Grace Hopper"),
+            ]
+
+            assert service.to_schema(users[0], schema_type=_FlatUserAttrs) == _FlatUserAttrs(id=1, name="Ada Lovelace")
+            flat_attrs_page = service.to_schema(users, total=2, schema_type=_FlatUserAttrs)
+            assert isinstance(flat_attrs_page, OffsetPagination)
+            assert flat_attrs_page.items == [
+                _FlatUserAttrs(id=1, name="Ada Lovelace"),
+                _FlatUserAttrs(id=2, name="Grace Hopper"),
+            ]
+
+            renamed_single = service.to_schema({"id": 1, "userName": "Ada"}, schema_type=_RenamedUserDto)
+            assert renamed_single == _RenamedUserDto(id=1, user_name="Ada")
+            renamed_page = service.to_schema([{"id": 1, "userName": "Ada"}], total=1, schema_type=_RenamedUserDto)
+            assert isinstance(renamed_page, OffsetPagination)
+            assert renamed_page.items == [_RenamedUserDto(id=1, user_name="Ada")]
+
+            nested_struct = service.to_schema(
+                {"id": 1, "address": {"city": "London"}},
+                schema_type=_NestedUserDto,
+            )
+            assert nested_struct == _NestedUserDto(id=1, address=_InnerAddressDto(city="London"))
+
+            nested_dc = service.to_schema(
+                {"id": 1, "address": {"city": "Boston"}},
+                schema_type=_NestedUserDataclass,
+            )
+            assert nested_dc == _NestedUserDataclass(id=1, address=_InnerAddressDataclass(city="Boston"))
+
+            encoded_renamed = msgspec_model_serializer({"id": 3, "userName": "Mary"}, format="json")
+            assert msgspec_model_deserializer(encoded_renamed, _RenamedUserDto, format="json") == _RenamedUserDto(
+                id=3, user_name="Mary"
+            )
+            encoded_nested = msgspec_model_serializer({"id": 4, "address": {"city": "Paris"}}, format="msgpack")
+            assert msgspec_model_deserializer(encoded_nested, _NestedUserDto, format="msgpack") == _NestedUserDto(
+                id=4, address=_InnerAddressDto(city="Paris")
+            )
+    finally:
+        engine.dispose()

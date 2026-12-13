@@ -16,8 +16,14 @@ from vertebra._vertebra import (
     orm_to_struct_vectorcall,
     pack_grpc_lpm_frame,
 )
-from vertebra.utils.serializers._json import _normalize_supported_value
+from vertebra.typing import PYDANTIC_INSTALLED
+from vertebra.utils.serializers._json import _normalize_json_bytes_value, _write_bytes_into
 from vertebra.utils.serializers._msgpack import _normalize_msgpack_enc_value
+from vertebra.utils.serializers._pydantic import (
+    get_pydantic_serializer,
+    get_pydantic_type_adapter,
+    is_pydantic_schema_type,
+)
 from vertebra.utils.serializers._schema import (
     get_thread_json_encoder,
     get_thread_msgpack_encoder,
@@ -62,8 +68,15 @@ def encode_json_into_arena(
     offset: int = 0,
 ) -> memoryview:
     """Encode value into the thread-local JSON bytearray arena at offset and return a memoryview."""
-    active_hook = _normalize_supported_value if enc_hook is None else enc_hook
     buf = _acquire_writable_arena_buf("json_buf", offset)
+    if (
+        enc_hook is None
+        and not isinstance(value, type)
+        and (pydantic_ser := get_pydantic_serializer(value)) is not None
+    ):
+        _write_bytes_into(buf, cast("bytes", pydantic_ser.to_json(value)), offset)
+        return memoryview(buf)
+    active_hook = _normalize_json_bytes_value if enc_hook is None else enc_hook
     enc = get_thread_json_encoder(enc_hook=active_hook)
     enc.encode_into(value, buf, offset)
     return memoryview(buf)
@@ -110,19 +123,23 @@ def encode_grpc_frame_into(
         _LPM_STRUCT.pack_into(buf, 0, int(compressed), len(proto_bytes))
         return memoryview(buf)
 
-    pydantic_ser = getattr(value, "__pydantic_serializer__", None)
-    if pydantic_ser is not None and "json" in format:
-        json_bytes: bytes = pydantic_ser.to_json(value)
+    if (
+        not isinstance(value, type)
+        and (pydantic_ser := get_pydantic_serializer(value)) is not None
+        and "json" in format
+    ):
+        json_bytes = cast("bytes", pydantic_ser.to_json(value))
         del buf[GRPC_LPM_HEADER_LEN:]
         buf.extend(json_bytes)
         _LPM_STRUCT.pack_into(buf, 0, int(compressed), len(json_bytes))
         return memoryview(buf)
 
-    active_hook = _default_zero_copy_enc_hook if enc_hook is None else enc_hook
     if "json" in format:
+        active_hook = _default_zero_copy_json_enc_hook if enc_hook is None else enc_hook
         enc_json = get_thread_json_encoder(enc_hook=active_hook)
         enc_json.encode_into(value, buf, GRPC_LPM_HEADER_LEN)
     else:
+        active_hook = _default_zero_copy_msgpack_enc_hook if enc_hook is None else enc_hook
         enc_mp = get_thread_msgpack_encoder(enc_hook=active_hook)
         enc_mp.encode_into(value, buf, GRPC_LPM_HEADER_LEN)
 
@@ -275,9 +292,15 @@ class TypeCodecPlan(msgspec.Struct, frozen=True):
             return list(rows)
         return hydrate_rows_vectorcall(self.target_type, rows, columns)
 
-    def orm_to_struct(self, orm_obj: Any, fields: tuple[str, ...] | None = None) -> Any:
-        """Project an ORM model (or sequence of ORM models) into target_type via C-API vectorcall."""
-        return orm_to_struct_vectorcall(self.target_type, orm_obj, fields)
+    def orm_to_struct(
+        self,
+        orm_obj: Any,
+        fields: "Sequence[str] | tuple[str, ...] | None" = None,
+        *,
+        no_lazy_load: bool = False,
+    ) -> Any:
+        """Project an ORM model (or iterable of ORM models) into target_type via C-API vectorcall."""
+        return orm_to_struct_vectorcall(self.target_type, orm_obj, fields, no_lazy_load=no_lazy_load)
 
 
 class TypeCodecRegistry:
@@ -362,7 +385,7 @@ class TypeCodecRegistry:
                 return _vp(_md(buf))
 
             def _pyd_mp_enc(v: Any, _ps: Any = pyd_serializer) -> bytes:
-                return get_thread_msgpack_encoder(enc_hook=_default_zero_copy_enc_hook).encode(
+                return get_thread_msgpack_encoder(enc_hook=_default_zero_copy_msgpack_enc_hook).encode(
                     _ps.to_python(v, mode="json")
                 )
 
@@ -417,8 +440,8 @@ class TypeCodecRegistry:
                 kind="attrs",
                 json_decoder=json_dec,
                 msgpack_decoder=mp_dec,
-                json_encoder=_encode_attrs_json,
-                msgpack_encoder=_encode_attrs_msgpack,
+                json_encoder=_encode_zero_copy_json,
+                msgpack_encoder=_encode_zero_copy_msgpack,
             )
 
         if is_cls and dataclasses.is_dataclass(target_type):
@@ -441,6 +464,36 @@ class TypeCodecRegistry:
                 msgpack_decoder=msgspec.msgpack.decode,
                 json_encoder=_encode_zero_copy_json,
                 msgpack_encoder=_encode_zero_copy_msgpack,
+            )
+
+        if is_pydantic_schema_type(target_type):
+            adapter = get_pydantic_type_adapter(target_type)
+            validate_json = adapter.validate_json
+            validate_python = adapter.validate_python
+            dump_json = adapter.dump_json
+            dump_python = adapter.dump_python
+            mp_raw_dec = msgspec.msgpack.decode
+
+            def _adapter_json_dec(buf: Any, _vj: Any = validate_json) -> Any:
+                if isinstance(buf, bytes | bytearray | str):
+                    return _vj(buf)
+                return _vj(bytes(buf))
+
+            def _adapter_mp_dec(buf: Any, _vp: Any = validate_python, _md: Any = mp_raw_dec) -> Any:
+                return _vp(_md(buf))
+
+            def _adapter_mp_enc(v: Any, _dp: Any = dump_python) -> bytes:
+                return get_thread_msgpack_encoder(enc_hook=_default_zero_copy_msgpack_enc_hook).encode(
+                    _dp(v, mode="json")
+                )
+
+            return TypeCodecPlan(
+                target_type=target_type,
+                kind="pydantic",
+                json_decoder=_adapter_json_dec,
+                msgpack_decoder=_adapter_mp_dec,
+                json_encoder=dump_json,
+                msgpack_encoder=_adapter_mp_enc,
             )
 
         try:
@@ -516,36 +569,16 @@ def _acquire_writable_grpc_buf(target_buf: bytearray | None) -> bytearray:
 
 def _encode_zero_copy_json(value: Any) -> bytes:
     """Encode value to JSON bytes using the calling thread's pooled encoder."""
-    return get_thread_json_encoder(enc_hook=_default_zero_copy_enc_hook).encode(value)
+    return get_thread_json_encoder(enc_hook=_default_zero_copy_json_enc_hook).encode(value)
 
 
 def _encode_zero_copy_msgpack(value: Any) -> bytes:
     """Encode value to MessagePack bytes using the calling thread's pooled encoder."""
-    return get_thread_msgpack_encoder(enc_hook=_default_zero_copy_enc_hook).encode(value)
+    return get_thread_msgpack_encoder(enc_hook=_default_zero_copy_msgpack_enc_hook).encode(value)
 
 
-def _attrs_enc_hook(obj: Any) -> Any:
-    """Fallback encoder hook converting attrs instances into field mappings."""
-    if hasattr(obj, "__attrs_attrs__"):
-        return {a.name: getattr(obj, a.name) for a in obj.__attrs_attrs__}
-    return _default_zero_copy_enc_hook(obj)
-
-
-def _encode_attrs_json(value: Any) -> bytes:
-    """Encode attrs value to JSON bytes using the calling thread's pooled encoder."""
-    return get_thread_json_encoder(enc_hook=_attrs_enc_hook).encode(value)
-
-
-def _encode_attrs_msgpack(value: Any) -> bytes:
-    """Encode attrs value to MessagePack bytes using the calling thread's pooled encoder."""
-    return get_thread_msgpack_encoder(enc_hook=_attrs_enc_hook).encode(value)
-
-
-def _default_zero_copy_enc_hook(val: Any) -> Any:
-    """Fallback encoder hook for Pydantic models, Protobuf messages, Arrow tables, and Polars DataFrames."""
-    model_dump = getattr(val, "model_dump", None)
-    if callable(model_dump):
-        return model_dump(mode="json")
+def _fallback_table_enc_hook(val: Any) -> Any:
+    """Fallback encoder hook for Arrow tables and Polars DataFrames."""
     to_pylist = getattr(val, "to_pylist", None)
     if callable(to_pylist):
         return to_pylist()
@@ -554,3 +587,27 @@ def _default_zero_copy_enc_hook(val: Any) -> Any:
         return to_dicts()
     msg = f"Object of type {type(val).__name__} is not serializable"
     raise TypeError(msg)
+
+
+def _default_zero_copy_json_enc_hook(val: Any) -> Any:
+    """Fallback JSON encoder hook emitting ``msgspec.Raw`` for Pydantic v2 values, attrs, and table types."""
+    if not isinstance(val, type) and (pydantic_ser := get_pydantic_serializer(val)) is not None:
+        return msgspec.Raw(pydantic_ser.to_json(val))
+    val_type = type(val)
+    if PYDANTIC_INSTALLED and hasattr(val_type, "__get_pydantic_core_schema__"):
+        return msgspec.Raw(get_pydantic_type_adapter(val_type).dump_json(val))
+    if (attrs_fields := getattr(val_type, "__attrs_attrs__", None)) is not None:
+        return {a.name: getattr(val, a.name) for a in attrs_fields}
+    return _fallback_table_enc_hook(val)
+
+
+def _default_zero_copy_msgpack_enc_hook(val: Any) -> Any:
+    """Fallback MessagePack encoder hook converting Pydantic v2 values without ``msgspec.Raw``, attrs, and table types."""
+    if not isinstance(val, type) and (pydantic_ser := get_pydantic_serializer(val)) is not None:
+        return pydantic_ser.to_python(val, mode="json")
+    val_type = type(val)
+    if PYDANTIC_INSTALLED and hasattr(val_type, "__get_pydantic_core_schema__"):
+        return get_pydantic_type_adapter(val_type).dump_python(val, mode="json")
+    if (attrs_fields := getattr(val_type, "__attrs_attrs__", None)) is not None:
+        return {a.name: getattr(val, a.name) for a in attrs_fields}
+    return _fallback_table_enc_hook(val)

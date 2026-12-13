@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
@@ -24,6 +25,8 @@ use crate::sql::{
 pub const STATEMENT_FACTS_CAPACITY: usize = 256;
 /// Number of prepared statements retained on each connection by default.
 pub const DEFAULT_STATEMENT_CACHE_SIZE: usize = 256;
+/// Default idle duration before excess reader connections are shrunk opportunistically.
+const DEFAULT_IDLE_SHRINK_SECONDS: u64 = 60;
 
 /// Parameter collection accepted by DuckDB statement execution.
 #[derive(Clone, Debug, Default)]
@@ -190,22 +193,62 @@ pub(crate) enum TxBulkLoadSource {
 
 struct WorkerSlot {
     conn: Mutex<Option<Connection>>,
-    interrupt_handle: Arc<InterruptHandle>,
+    interrupt_handle: Mutex<Arc<InterruptHandle>>,
     observed_epoch: AtomicU64,
     busy: AtomicBool,
+    active_checkouts: AtomicUsize,
     active_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    created_at: Mutex<Instant>,
+    last_used_at: Mutex<Instant>,
 }
 
 impl WorkerSlot {
     fn spawn(conn: Connection) -> Self {
+        let now = Instant::now();
         let interrupt_handle = conn.interrupt_handle();
         Self {
             conn: Mutex::new(Some(conn)),
-            interrupt_handle,
+            interrupt_handle: Mutex::new(interrupt_handle),
             observed_epoch: AtomicU64::new(0),
             busy: AtomicBool::new(false),
+            active_checkouts: AtomicUsize::new(0),
             active_cancel: Mutex::new(None),
+            created_at: Mutex::new(now),
+            last_used_at: Mutex::new(now),
         }
+    }
+
+    fn touch_last_used(&self, now: Instant) {
+        *self
+            .last_used_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+    }
+
+    fn age_exceeded(&self, now: Instant, max_age: Duration) -> bool {
+        let created_at = *self
+            .created_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        now.saturating_duration_since(created_at) >= max_age
+    }
+
+    fn idle_exceeded(&self, now: Instant, max_idle: Duration) -> bool {
+        let last_used_at = *self
+            .last_used_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        now.saturating_duration_since(last_used_at) >= max_idle
+    }
+
+    fn interrupt_now(&self) {
+        let handle = Arc::clone(
+            &self
+                .interrupt_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        handle.interrupt();
     }
 
     fn interrupt_if_matching(&self, cancel_flag: &Arc<AtomicBool>) -> bool {
@@ -216,8 +259,9 @@ impl WorkerSlot {
         let matches = active
             .as_ref()
             .is_some_and(|flag| Arc::ptr_eq(flag, cancel_flag));
+        drop(active);
         if matches {
-            self.interrupt_handle.interrupt();
+            self.interrupt_now();
         }
         matches
     }
@@ -293,12 +337,42 @@ impl WorkerSlot {
     }
 
     fn shutdown(&self) {
-        self.interrupt_handle.interrupt();
+        self.interrupt_now();
         let _ = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+    }
+}
+
+struct CheckedOutWorker {
+    slot: Arc<WorkerSlot>,
+    is_reader: bool,
+}
+
+impl CheckedOutWorker {
+    fn writer(slot: Arc<WorkerSlot>) -> Self {
+        Self {
+            slot,
+            is_reader: false,
+        }
+    }
+
+    fn reader(slot: Arc<WorkerSlot>) -> Self {
+        slot.active_checkouts.fetch_add(1, Ordering::AcqRel);
+        Self {
+            slot,
+            is_reader: true,
+        }
+    }
+}
+
+impl Drop for CheckedOutWorker {
+    fn drop(&mut self) {
+        if self.is_reader {
+            self.slot.active_checkouts.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -332,8 +406,14 @@ pub struct DuckDBInner {
     pub(crate) read_only: bool,
     pub(crate) is_in_memory: bool,
     pub(crate) max_connections: usize,
+    pub(crate) min_connections: usize,
+    pub(crate) pool_recycle_seconds: Option<u64>,
     pub(crate) bootstrap_statements: Vec<String>,
-    workers: Vec<Arc<WorkerSlot>>,
+    extensions: Option<Vec<String>>,
+    init_statements: Option<Vec<String>>,
+    writer: Arc<WorkerSlot>,
+    readers: RwLock<Vec<Arc<WorkerSlot>>>,
+    clone_seed: Mutex<Option<Connection>>,
     reader_cursor: AtomicUsize,
     pub(crate) in_transaction: AtomicBool,
     pub(crate) closed: AtomicBool,
@@ -351,6 +431,8 @@ impl std::fmt::Debug for DuckDBInner {
             .field("read_only", &self.read_only)
             .field("is_in_memory", &self.is_in_memory)
             .field("max_connections", &self.max_connections)
+            .field("min_connections", &self.min_connections)
+            .field("pool_recycle_seconds", &self.pool_recycle_seconds)
             .field(
                 "in_transaction",
                 &self.in_transaction.load(Ordering::Acquire),
@@ -407,6 +489,42 @@ impl DuckDBInner {
         init_statements: Option<Vec<String>>,
         statement_cache_size: usize,
     ) -> Result<Arc<Self>, DuckDBClientError> {
+        Self::open_with_pool_options(
+            database,
+            read_only,
+            max_connections,
+            max_memory_bytes,
+            threads,
+            temp_directory,
+            parquet_metadata_cache,
+            httpfs_connection_caching,
+            enable_http_metadata_cache,
+            custom_config,
+            extensions,
+            init_statements,
+            statement_cache_size,
+            1,
+            None,
+        )
+    }
+
+    pub fn open_with_pool_options(
+        database: &str,
+        read_only: bool,
+        max_connections: usize,
+        max_memory_bytes: Option<u64>,
+        threads: Option<usize>,
+        temp_directory: Option<String>,
+        parquet_metadata_cache: bool,
+        httpfs_connection_caching: bool,
+        enable_http_metadata_cache: bool,
+        custom_config: Option<HashMap<String, String>>,
+        extensions: Option<Vec<String>>,
+        init_statements: Option<Vec<String>>,
+        statement_cache_size: usize,
+        min_connections: usize,
+        pool_recycle_seconds: Option<u64>,
+    ) -> Result<Arc<Self>, DuckDBClientError> {
         if database.contains('\0') {
             return Err(DuckDBClientError::InvalidInput(
                 "DuckDB database path must not contain NUL bytes".to_string(),
@@ -415,6 +533,21 @@ impl DuckDBInner {
         if max_connections == 0 {
             return Err(DuckDBClientError::InvalidInput(
                 "DuckDB max_connections must be >= 1".to_string(),
+            ));
+        }
+        if min_connections == 0 {
+            return Err(DuckDBClientError::InvalidInput(
+                "DuckDB min_connections must be >= 1".to_string(),
+            ));
+        }
+        if min_connections > max_connections {
+            return Err(DuckDBClientError::InvalidInput(
+                "DuckDB min_connections must be <= max_connections".to_string(),
+            ));
+        }
+        if matches!(pool_recycle_seconds, Some(0)) {
+            return Err(DuckDBClientError::InvalidInput(
+                "DuckDB pool_recycle_seconds must be >= 1".to_string(),
             ));
         }
         if let Some(ref td) = temp_directory
@@ -505,7 +638,7 @@ impl DuckDBInner {
             }
         }
 
-        let primary_conn = if is_in_memory {
+        let mut primary_conn = if is_in_memory {
             Connection::open_in_memory_with_flags(engine_config)
                 .map_err(DuckDBClientError::from_duckdb)?
         } else {
@@ -513,37 +646,39 @@ impl DuckDBInner {
                 .map_err(DuckDBClientError::from_duckdb)?
         };
 
-        let mut connections = Vec::with_capacity(pool_size);
-        connections.push(primary_conn);
-        for _ in 1..pool_size {
-            let cloned = connections[0]
+        let clone_seed = if pool_size > 1 {
+            let seed = primary_conn
                 .try_clone()
                 .map_err(DuckDBClientError::from_duckdb)?;
-            connections.push(cloned);
-        }
+            seed.set_prepared_statement_cache_capacity(0);
+            Some(seed)
+        } else {
+            None
+        };
 
-        for conn in &mut connections {
-            apply_session_bootstrap(
-                conn,
-                &bootstrap_stmts,
-                extensions.as_deref(),
-                init_statements.as_deref(),
-            )?;
-            conn.set_prepared_statement_cache_capacity(statement_cache_size);
-        }
+        apply_session_bootstrap(
+            &mut primary_conn,
+            &bootstrap_stmts,
+            extensions.as_deref(),
+            init_statements.as_deref(),
+        )?;
+        primary_conn.set_prepared_statement_cache_capacity(statement_cache_size);
 
-        let workers = connections
-            .into_iter()
-            .map(|c| Arc::new(WorkerSlot::spawn(c)))
-            .collect();
+        let writer = Arc::new(WorkerSlot::spawn(primary_conn));
 
         Ok(Arc::new(Self {
             database: normalized_db,
             read_only,
             is_in_memory,
             max_connections: pool_size,
+            min_connections,
+            pool_recycle_seconds,
             bootstrap_statements: bootstrap_stmts,
-            workers,
+            extensions,
+            init_statements,
+            writer,
+            readers: RwLock::new(Vec::new()),
+            clone_seed: Mutex::new(clone_seed),
             reader_cursor: AtomicUsize::new(0),
             in_transaction: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -553,6 +688,123 @@ impl DuckDBInner {
             schema_epoch: AtomicU64::new(0),
             statement_facts: RwLock::new(HashMap::new()),
         }))
+    }
+
+    pub fn open_connections(&self) -> usize {
+        if self.closed.load(Ordering::Acquire) {
+            return 0;
+        }
+        1 + self
+            .readers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    fn idle_shrink_duration(&self) -> Duration {
+        Duration::from_secs(
+            self.pool_recycle_seconds
+                .unwrap_or(DEFAULT_IDLE_SHRINK_SECONDS),
+        )
+    }
+
+    pub(crate) fn evict_idle_readers_at(&self, now: Instant) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut evicted = Vec::new();
+        {
+            let mut readers = self
+                .readers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(recycle_secs) = self.pool_recycle_seconds {
+                let max_age = Duration::from_secs(recycle_secs);
+                let mut idx = 0;
+                while idx < readers.len() {
+                    let is_idle = !readers[idx].busy.load(Ordering::Acquire)
+                        && readers[idx].active_checkouts.load(Ordering::Acquire) == 0;
+                    if is_idle && readers[idx].age_exceeded(now, max_age) {
+                        evicted.push(readers.swap_remove(idx));
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            let max_idle = self.idle_shrink_duration();
+            let mut idx = 0;
+            while 1 + readers.len() > self.min_connections && idx < readers.len() {
+                let is_idle = !readers[idx].busy.load(Ordering::Acquire)
+                    && readers[idx].active_checkouts.load(Ordering::Acquire) == 0;
+                if is_idle && readers[idx].idle_exceeded(now, max_idle) {
+                    evicted.push(readers.swap_remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        for reader in evicted {
+            reader.shutdown();
+        }
+    }
+
+    fn maybe_recycle_writer_at(&self, now: Instant) -> Result<(), DuckDBClientError> {
+        let Some(recycle_secs) = self.pool_recycle_seconds else {
+            return Ok(());
+        };
+        if self.in_transaction.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let max_age = Duration::from_secs(recycle_secs);
+        if !self.writer.age_exceeded(now, max_age) {
+            return Ok(());
+        }
+        let mut guard = self
+            .writer
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.in_transaction.load(Ordering::Acquire)
+            || self.closed.load(Ordering::Acquire)
+            || !self.writer.age_exceeded(now, max_age)
+        {
+            return Ok(());
+        }
+        let Some(existing_conn) = guard.as_ref() else {
+            return Ok(());
+        };
+        let mut fresh = existing_conn
+            .try_clone()
+            .map_err(DuckDBClientError::from_duckdb)?;
+        apply_session_bootstrap(
+            &mut fresh,
+            &self.bootstrap_statements,
+            self.extensions.as_deref(),
+            self.init_statements.as_deref(),
+        )?;
+        fresh.set_prepared_statement_cache_capacity(self.statement_cache_size);
+        let new_interrupt_handle = fresh.interrupt_handle();
+        *guard = Some(fresh);
+        drop(guard);
+        *self
+            .writer
+            .interrupt_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new_interrupt_handle;
+        *self
+            .writer
+            .created_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+        *self
+            .writer
+            .last_used_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+        self.writer
+            .observed_epoch
+            .store(self.schema_epoch.load(Ordering::Acquire), Ordering::Release);
+        Ok(())
     }
 
     fn ensure_open(&self) -> Result<(), DuckDBClientError> {
@@ -596,8 +848,14 @@ impl DuckDBInner {
 
     pub fn interrupt_matching(&self, cancel_flag: &Arc<AtomicBool>) {
         cancel_flag.store(true, Ordering::Release);
-        for worker in &self.workers {
-            worker.interrupt_if_matching(cancel_flag);
+        self.writer.interrupt_if_matching(cancel_flag);
+        let readers = self
+            .readers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for reader in &readers {
+            reader.interrupt_if_matching(cancel_flag);
         }
     }
 
@@ -611,8 +869,14 @@ impl DuckDBInner {
                 flag.store(true, Ordering::Release);
             }
         }
-        for worker in &self.workers {
-            worker.interrupt_handle.interrupt();
+        self.writer.interrupt_now();
+        let readers = self
+            .readers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for reader in &readers {
+            reader.interrupt_now();
         }
     }
 
@@ -621,32 +885,148 @@ impl DuckDBInner {
             self.in_transaction.store(false, Ordering::Release);
             self.clear_tx_journal();
             self.interrupt_all();
-            for worker in &self.workers {
-                worker.shutdown();
+            let _ = self
+                .clone_seed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            self.writer.shutdown();
+            let drained = {
+                let mut readers = self
+                    .readers
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::take(&mut *readers)
+            };
+            for reader in drained {
+                reader.shutdown();
             }
         }
     }
 
-    fn select_worker(&self, is_read_only_query: bool) -> &Arc<WorkerSlot> {
+    fn clone_reader_connection(&self) -> Result<Option<Connection>, DuckDBClientError> {
+        let mut conn = {
+            let guard = self
+                .clone_seed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(seed) = guard.as_ref() else {
+                return Ok(None);
+            };
+            seed.try_clone().map_err(DuckDBClientError::from_duckdb)?
+        };
+        apply_session_bootstrap(
+            &mut conn,
+            &self.bootstrap_statements,
+            self.extensions.as_deref(),
+            self.init_statements.as_deref(),
+        )?;
+        conn.set_prepared_statement_cache_capacity(self.statement_cache_size);
+        Ok(Some(conn))
+    }
+
+    fn select_worker(
+        &self,
+        is_read_only_query: bool,
+    ) -> Result<CheckedOutWorker, DuckDBClientError> {
+        let now = Instant::now();
+        self.evict_idle_readers_at(now);
         if !is_read_only_query
             || self.in_transaction.load(Ordering::Acquire)
-            || self.workers.len() == 1
+            || self.max_connections == 1
         {
-            return &self.workers[0];
+            self.maybe_recycle_writer_at(now)?;
+            return Ok(CheckedOutWorker::writer(Arc::clone(&self.writer)));
         }
-        if !self.workers[0].busy.load(Ordering::Acquire) {
-            return &self.workers[0];
+        if !self.writer.busy.load(Ordering::Acquire) {
+            self.maybe_recycle_writer_at(now)?;
+            return Ok(CheckedOutWorker::writer(Arc::clone(&self.writer)));
         }
-        let reader_count = self.workers.len() - 1;
-        let start = self.reader_cursor.fetch_add(1, Ordering::Relaxed) % reader_count;
-        for offset in 0..reader_count {
-            let idx = 1 + ((start + offset) % reader_count);
-            if !self.workers[idx].busy.load(Ordering::Acquire) {
-                return &self.workers[idx];
+
+        let mut can_grow = false;
+        {
+            let readers = self
+                .readers
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !readers.is_empty() {
+                let start = self.reader_cursor.fetch_add(1, Ordering::Relaxed) % readers.len();
+                for offset in 0..readers.len() {
+                    let reader = &readers[(start + offset) % readers.len()];
+                    if !reader.busy.load(Ordering::Acquire)
+                        && reader.active_checkouts.load(Ordering::Acquire) == 0
+                    {
+                        return Ok(CheckedOutWorker::reader(Arc::clone(reader)));
+                    }
+                }
+            }
+            if 1 + readers.len() < self.max_connections {
+                can_grow = true;
             }
         }
-        let fallback_idx = 1 + (start % reader_count);
-        &self.workers[fallback_idx]
+
+        if can_grow && let Some(fresh_conn) = self.clone_reader_connection()? {
+            let mut readers = self
+                .readers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.closed.load(Ordering::Acquire) {
+                drop(fresh_conn);
+                return Err(DuckDBClientError::InvalidInput(
+                    "DuckDB client is closed".to_string(),
+                ));
+            }
+            if 1 + readers.len() < self.max_connections {
+                let slot = Arc::new(WorkerSlot::spawn(fresh_conn));
+                let checkout = CheckedOutWorker::reader(Arc::clone(&slot));
+                readers.push(slot);
+                return Ok(checkout);
+            }
+            drop(fresh_conn);
+            if !readers.is_empty() {
+                let start = self.reader_cursor.fetch_add(1, Ordering::Relaxed) % readers.len();
+                for offset in 0..readers.len() {
+                    let reader = &readers[(start + offset) % readers.len()];
+                    if !reader.busy.load(Ordering::Acquire)
+                        && reader.active_checkouts.load(Ordering::Acquire) == 0
+                    {
+                        return Ok(CheckedOutWorker::reader(Arc::clone(reader)));
+                    }
+                }
+                return Ok(CheckedOutWorker::reader(Arc::clone(&readers[start])));
+            }
+        }
+
+        let readers = self
+            .readers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if readers.is_empty() {
+            return Ok(CheckedOutWorker::writer(Arc::clone(&self.writer)));
+        }
+        let idx = self.reader_cursor.fetch_add(1, Ordering::Relaxed) % readers.len();
+        Ok(CheckedOutWorker::reader(Arc::clone(&readers[idx])))
+    }
+
+    fn run_with_worker<T, F>(
+        &self,
+        is_read_only_query: bool,
+        invalidates: bool,
+        cancel_flag: &Arc<AtomicBool>,
+        f: F,
+    ) -> Result<T, DuckDBClientError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, DuckDBClientError>,
+    {
+        let checkout = self.select_worker(is_read_only_query)?;
+        let outcome = checkout
+            .slot
+            .execute(cancel_flag, &self.schema_epoch, invalidates, f);
+        let now = Instant::now();
+        checkout.slot.touch_last_used(now);
+        drop(checkout);
+        self.evict_idle_readers_at(now);
+        outcome
     }
 
     pub fn run_on_pool<T, F>(
@@ -660,8 +1040,7 @@ impl DuckDBInner {
         F: FnOnce(&mut Connection) -> Result<T, DuckDBClientError> + Send + 'static,
     {
         self.ensure_open()?;
-        let worker = self.select_worker(is_read_only_query);
-        worker.execute(cancel_flag, &self.schema_epoch, !is_read_only_query, f)
+        self.run_with_worker(is_read_only_query, !is_read_only_query, cancel_flag, f)
     }
 
     /// Return the cached facts for `sql`, scanning the text only on a cache miss.
@@ -766,10 +1145,10 @@ impl DuckDBInner {
         facts: &StatementFacts,
         run: impl FnOnce(&mut Connection, &str, &BoundParams, bool) -> Result<T, DuckDBClientError>,
     ) -> Result<T, DuckDBClientError> {
-        let result = self.select_worker(facts.read_only).execute(
-            cancel_flag,
-            &self.schema_epoch,
+        let result = self.run_with_worker(
+            facts.read_only,
             facts.invalidates_schema,
+            cancel_flag,
             |conn| {
                 run(
                     conn,
@@ -871,28 +1250,23 @@ impl DuckDBInner {
         }
         let named_sql = facts.named_sql;
         let use_cache = self.statement_cache_size > 0 && facts.cacheable;
-        let total = self.select_worker(false).execute(
-            cancel_flag,
-            &self.schema_epoch,
-            facts.invalidates_schema,
-            |conn| {
-                let mut total: i64 = 0;
-                for params in &param_sets {
-                    if cancel_flag.load(Ordering::Acquire) {
-                        return Err(DuckDBClientError::QueryTimeout(
-                            "DuckDB execute_many interrupted".to_string(),
-                        ));
-                    }
-                    total += execute_statement_on_conn(
-                        conn,
-                        params.effective_sql(&sql, &named_sql),
-                        params,
-                        use_cache,
-                    )?;
+        let total = self.run_with_worker(false, facts.invalidates_schema, cancel_flag, |conn| {
+            let mut total: i64 = 0;
+            for params in &param_sets {
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Err(DuckDBClientError::QueryTimeout(
+                        "DuckDB execute_many interrupted".to_string(),
+                    ));
                 }
-                Ok(total)
-            },
-        )?;
+                total += execute_statement_on_conn(
+                    conn,
+                    params.effective_sql(&sql, &named_sql),
+                    params,
+                    use_cache,
+                )?;
+            }
+            Ok(total)
+        })?;
         self.record_tx_op(TxLogOp::ExecuteMany { sql, param_sets });
         Ok(total)
     }
@@ -1026,18 +1400,23 @@ impl DuckDBInner {
         let record_tx = self.in_transaction.load(Ordering::Acquire);
         let log_table = if record_tx { Some(table.clone()) } else { None };
         let log_cols = if record_tx { columns.clone() } else { None };
+        if !record_tx {
+            self.maybe_recycle_writer_at(Instant::now())?;
+        }
         let (loaded, tx_source) =
-            self.workers[0].execute(cancel_flag, &self.schema_epoch, true, |conn| {
-                load_arrow_on_conn(
-                    conn,
-                    &table,
-                    source,
-                    columns.as_deref(),
-                    create_if_missing,
-                    record_tx,
-                    cancel_flag,
-                )
-            })?;
+            self.writer
+                .execute(cancel_flag, &self.schema_epoch, true, |conn| {
+                    load_arrow_on_conn(
+                        conn,
+                        &table,
+                        source,
+                        columns.as_deref(),
+                        create_if_missing,
+                        record_tx,
+                        cancel_flag,
+                    )
+                })?;
+        self.writer.touch_last_used(Instant::now());
         if let (Some(table_for_log), Some(source_for_log)) = (log_table, tx_source) {
             self.record_tx_op(TxLogOp::LoadArrow {
                 table: table_for_log,
@@ -1056,10 +1435,13 @@ impl DuckDBInner {
                 "Cannot start a transaction within an active transaction".to_string(),
             ));
         }
-        self.workers[0].execute(cancel_flag, &self.schema_epoch, false, |conn| {
-            conn.execute_batch("BEGIN TRANSACTION")
-                .map_err(DuckDBClientError::from_duckdb)
-        })?;
+        self.maybe_recycle_writer_at(Instant::now())?;
+        self.writer
+            .execute(cancel_flag, &self.schema_epoch, false, |conn| {
+                conn.execute_batch("BEGIN TRANSACTION")
+                    .map_err(DuckDBClientError::from_duckdb)
+            })?;
+        self.writer.touch_last_used(Instant::now());
         self.clear_tx_journal();
         self.in_transaction.store(true, Ordering::Release);
         Ok(())
@@ -1067,10 +1449,14 @@ impl DuckDBInner {
 
     pub fn commit_tx(&self, cancel_flag: &Arc<AtomicBool>) -> Result<(), DuckDBClientError> {
         self.ensure_open()?;
-        let res = self.workers[0].execute(cancel_flag, &self.schema_epoch, true, |conn| {
-            conn.execute_batch("COMMIT")
-                .map_err(DuckDBClientError::from_duckdb)
-        });
+        let res = self
+            .writer
+            .execute(cancel_flag, &self.schema_epoch, true, |conn| {
+                conn.execute_batch("COMMIT")
+                    .map_err(DuckDBClientError::from_duckdb)
+            });
+        let now = Instant::now();
+        self.writer.touch_last_used(now);
         let should_clear = match &res {
             Ok(()) => true,
             Err(err) => err
@@ -1082,15 +1468,20 @@ impl DuckDBInner {
             self.clear_tx_journal();
             self.in_transaction.store(false, Ordering::Release);
         }
+        self.evict_idle_readers_at(now);
         res
     }
 
     pub fn rollback_tx(&self, cancel_flag: &Arc<AtomicBool>) -> Result<(), DuckDBClientError> {
         self.ensure_open()?;
-        let res = self.workers[0].execute(cancel_flag, &self.schema_epoch, true, |conn| {
-            conn.execute_batch("ROLLBACK")
-                .map_err(DuckDBClientError::from_duckdb)
-        });
+        let res = self
+            .writer
+            .execute(cancel_flag, &self.schema_epoch, true, |conn| {
+                conn.execute_batch("ROLLBACK")
+                    .map_err(DuckDBClientError::from_duckdb)
+            });
+        let now = Instant::now();
+        self.writer.touch_last_used(now);
         let should_clear = match &res {
             Ok(()) => true,
             Err(err) => err
@@ -1102,6 +1493,7 @@ impl DuckDBInner {
             self.clear_tx_journal();
             self.in_transaction.store(false, Ordering::Release);
         }
+        self.evict_idle_readers_at(now);
         res
     }
 
@@ -1193,66 +1585,72 @@ impl DuckDBInner {
                 (op, named_sql)
             })
             .collect();
-        self.workers[0].execute(cancel_flag, &self.schema_epoch, true, move |conn| {
-            conn.execute_batch("ROLLBACK; BEGIN TRANSACTION")
-                .map_err(DuckDBClientError::from_duckdb)?;
-            for (op, named_sql) in replay_ops {
-                let named_sql = named_sql.as_deref().unwrap_or_default();
-                match op {
-                    TxLogOp::Execute { sql, params } => {
-                        execute_statement_on_conn(
-                            conn,
-                            params.effective_sql(&sql, named_sql),
-                            &params,
-                            false,
-                        )?;
-                    }
-                    TxLogOp::ExecuteMany { sql, param_sets } => {
-                        for params in &param_sets {
+        let res = self
+            .writer
+            .execute(cancel_flag, &self.schema_epoch, true, move |conn| {
+                conn.execute_batch("ROLLBACK; BEGIN TRANSACTION")
+                    .map_err(DuckDBClientError::from_duckdb)?;
+                for (op, named_sql) in replay_ops {
+                    let named_sql = named_sql.as_deref().unwrap_or_default();
+                    match op {
+                        TxLogOp::Execute { sql, params } => {
                             execute_statement_on_conn(
                                 conn,
                                 params.effective_sql(&sql, named_sql),
-                                params,
+                                &params,
                                 false,
                             )?;
                         }
-                    }
-                    TxLogOp::LoadArrow {
-                        table,
-                        source,
-                        columns,
-                        create_if_missing,
-                    } => {
-                        let replay_source = match source {
-                            TxBulkLoadSource::ArrowBatches { schema, batches } => {
-                                BulkLoadSource::ArrowStream(ArrowFfiInput::from_batches(
-                                    schema,
-                                    (*batches).clone(),
-                                ))
+                        TxLogOp::ExecuteMany { sql, param_sets } => {
+                            for params in &param_sets {
+                                execute_statement_on_conn(
+                                    conn,
+                                    params.effective_sql(&sql, named_sql),
+                                    params,
+                                    false,
+                                )?;
                             }
-                            TxBulkLoadSource::ArrowIpc(bytes) => BulkLoadSource::ArrowIpc(bytes),
-                            TxBulkLoadSource::Rows {
-                                columns: cols,
-                                rows,
-                            } => BulkLoadSource::Rows {
-                                columns: cols,
-                                rows,
-                            },
-                        };
-                        let _ = load_arrow_on_conn(
-                            conn,
-                            &table,
-                            replay_source,
-                            columns.as_deref(),
+                        }
+                        TxLogOp::LoadArrow {
+                            table,
+                            source,
+                            columns,
                             create_if_missing,
-                            false,
-                            cancel_flag,
-                        )?;
+                        } => {
+                            let replay_source = match source {
+                                TxBulkLoadSource::ArrowBatches { schema, batches } => {
+                                    BulkLoadSource::ArrowStream(ArrowFfiInput::from_batches(
+                                        schema,
+                                        (*batches).clone(),
+                                    ))
+                                }
+                                TxBulkLoadSource::ArrowIpc(bytes) => {
+                                    BulkLoadSource::ArrowIpc(bytes)
+                                }
+                                TxBulkLoadSource::Rows {
+                                    columns: cols,
+                                    rows,
+                                } => BulkLoadSource::Rows {
+                                    columns: cols,
+                                    rows,
+                                },
+                            };
+                            let _ = load_arrow_on_conn(
+                                conn,
+                                &table,
+                                replay_source,
+                                columns.as_deref(),
+                                create_if_missing,
+                                false,
+                                cancel_flag,
+                            )?;
+                        }
                     }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            });
+        self.writer.touch_last_used(Instant::now());
+        res
     }
 }
 
@@ -1397,8 +1795,8 @@ mod tests {
                 .unwrap()
         };
         let read = || {
-            // Hold the writer while routing the read through the other connection.
-            pool.workers[0]
+            // Hold the writer while routing the read through a lazily cloned reader.
+            pool.writer
                 .execute(&flag, &pool.schema_epoch, false, |_| {
                     pool.query_sql("SELECT * FROM t".into(), BoundParams::Empty, &flag)
                 })
@@ -1415,10 +1813,13 @@ mod tests {
         execute("CREATE TABLE t(a VARCHAR)");
         execute("INSERT INTO t VALUES ('new')");
         assert_eq!(read().rows[0], [DuckValue::Text("new".into())]);
-        assert_eq!(
-            pool.workers[1].observed_epoch.load(Ordering::Relaxed),
-            pool.schema_epoch.load(Ordering::Acquire)
-        );
+        let reader_epoch = pool
+            .readers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+            .observed_epoch
+            .load(Ordering::Relaxed);
+        assert_eq!(reader_epoch, pool.schema_epoch.load(Ordering::Acquire));
     }
 
     #[test]
@@ -2131,6 +2532,291 @@ mod tests {
                 vec![DuckValue::BigInt(1), DuckValue::Text("a".to_string())],
                 vec![DuckValue::BigInt(2), DuckValue::Text("b".to_string())],
             ]
+        );
+    }
+
+    #[test]
+    fn test_lazy_pool_startup_opens_single_writer_and_validates_options() {
+        let pool = DuckDBInner::open_with_pool_options(
+            ":memory:",
+            false,
+            6,
+            Some(256 * 1024 * 1024),
+            Some(2),
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            DEFAULT_STATEMENT_CACHE_SIZE,
+            3,
+            None,
+        )
+        .expect("lazy pool should open");
+        assert_eq!(pool.open_connections(), 1);
+        assert_eq!(pool.min_connections, 3);
+        assert_eq!(pool.pool_recycle_seconds, None);
+        pool.close_all();
+        assert_eq!(pool.open_connections(), 0);
+
+        for (max_c, min_c, recycle) in [(0, 1, None), (4, 0, None), (4, 5, None), (4, 1, Some(0))] {
+            let err = DuckDBInner::open_with_pool_options(
+                ":memory:",
+                false,
+                max_c,
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                DEFAULT_STATEMENT_CACHE_SIZE,
+                min_c,
+                recycle,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, DuckDBClientError::InvalidInput(_)),
+                "max={max_c}, min={min_c}, recycle={recycle:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_lazy_pool_contention_scales_readers_with_bootstrap() {
+        let pool = DuckDBInner::open_with_pool_options(
+            ":memory:",
+            false,
+            4,
+            Some(256 * 1024 * 1024),
+            Some(2),
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            Some(vec!["SET default_null_order = 'nulls_first'".to_string()]),
+            DEFAULT_STATEMENT_CACHE_SIZE,
+            2,
+            None,
+        )
+        .expect("pool with init_statements should open");
+        assert_eq!(pool.open_connections(), 1);
+        let flag = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        pool.writer
+            .execute(&flag, &pool.schema_epoch, false, |_| {
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for _ in 0..2 {
+                        let pool = Arc::clone(&pool);
+                        let flag = Arc::clone(&flag);
+                        let barrier = Arc::clone(&barrier);
+                        handles.push(scope.spawn(move || {
+                            barrier.wait();
+                            pool.query_sql(
+                                "SELECT current_setting('default_null_order')".to_string(),
+                                BoundParams::Empty,
+                                &flag,
+                            )
+                            .expect("concurrent reader query should succeed")
+                        }));
+                    }
+                    barrier.wait();
+                    for handle in handles {
+                        let res = handle.join().expect("thread should join");
+                        assert_eq!(res.rows[0], [DuckValue::Text("NULLS_FIRST".to_string())]);
+                    }
+                });
+                Ok(())
+            })
+            .expect("writer execute should succeed");
+        let open = pool.open_connections();
+        assert!(
+            (2..=4).contains(&open),
+            "expected reader scale-up between 2 and 4, got {open}"
+        );
+    }
+
+    #[test]
+    fn test_opportunistic_idle_shrink_with_synthetic_instant() {
+        let pool = DuckDBInner::open_with_pool_options(
+            ":memory:",
+            false,
+            4,
+            Some(256 * 1024 * 1024),
+            Some(2),
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            DEFAULT_STATEMENT_CACHE_SIZE,
+            2,
+            None,
+        )
+        .expect("pool should open");
+        let flag = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        pool.writer
+            .execute(&flag, &pool.schema_epoch, false, |_| {
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for _ in 0..3 {
+                        let pool = Arc::clone(&pool);
+                        let flag = Arc::clone(&flag);
+                        let barrier = Arc::clone(&barrier);
+                        handles.push(scope.spawn(move || {
+                            let checkout = pool.select_worker(true).expect("reader checkout");
+                            checkout
+                                .slot
+                                .execute(&flag, &pool.schema_epoch, false, |_| {
+                                    barrier.wait();
+                                    Ok(())
+                                })
+                                .expect("reader execute");
+                        }));
+                    }
+                    barrier.wait();
+                    for handle in handles {
+                        handle.join().expect("thread should join");
+                    }
+                });
+                Ok(())
+            })
+            .expect("writer execute should succeed");
+        assert_eq!(pool.open_connections(), 4);
+
+        let pinned_reader = {
+            let readers = pool
+                .readers
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(&readers[0])
+        };
+        pinned_reader.busy.store(true, Ordering::Release);
+        let expired_now = Instant::now() + Duration::from_secs(DEFAULT_IDLE_SHRINK_SECONDS + 1);
+        pool.evict_idle_readers_at(expired_now);
+        assert_eq!(pool.open_connections(), 2);
+        {
+            let readers = pool
+                .readers
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(readers.len(), 1);
+            assert!(Arc::ptr_eq(&readers[0], &pinned_reader));
+        }
+
+        pinned_reader.busy.store(false, Ordering::Release);
+        pool.evict_idle_readers_at(expired_now);
+        assert_eq!(pool.open_connections(), 2);
+    }
+
+    #[test]
+    fn test_opportunistic_age_recycle_and_writer_tx_guard() {
+        let pool = DuckDBInner::open_with_pool_options(
+            ":memory:",
+            false,
+            4,
+            Some(256 * 1024 * 1024),
+            Some(2),
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            DEFAULT_STATEMENT_CACHE_SIZE,
+            2,
+            Some(5),
+        )
+        .expect("pool with recycle should open");
+        let flag = Arc::new(AtomicBool::new(false));
+        run(
+            &pool,
+            "CREATE TABLE mem_keep (id INTEGER)",
+            BoundParams::Empty,
+        );
+        run(
+            &pool,
+            "INSERT INTO mem_keep VALUES (42)",
+            BoundParams::Empty,
+        );
+
+        pool.writer
+            .execute(&flag, &pool.schema_epoch, false, |_| {
+                pool.query_sql(
+                    "SELECT count(*) FROM mem_keep".to_string(),
+                    BoundParams::Empty,
+                    &flag,
+                )
+            })
+            .expect("reader query should succeed");
+        assert_eq!(pool.open_connections(), 2);
+
+        let after_recycle = Instant::now() + Duration::from_secs(6);
+        pool.evict_idle_readers_at(after_recycle);
+        assert_eq!(pool.open_connections(), 1);
+
+        let initial_handle = Arc::clone(
+            &pool
+                .writer
+                .interrupt_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        pool.begin_tx(&flag).expect("begin_tx should succeed");
+        run(
+            &pool,
+            "INSERT INTO mem_keep VALUES (99)",
+            BoundParams::Empty,
+        );
+        pool.maybe_recycle_writer_at(after_recycle)
+            .expect("writer recycle check inside tx should succeed as no-op");
+        let mid_tx_handle = Arc::clone(
+            &pool
+                .writer
+                .interrupt_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        assert!(
+            Arc::ptr_eq(&initial_handle, &mid_tx_handle),
+            "writer must never recycle mid-transaction"
+        );
+        pool.commit_tx(&flag).expect("commit_tx should succeed");
+
+        pool.maybe_recycle_writer_at(after_recycle)
+            .expect("writer recycle after commit should succeed");
+        let recycled_handle = Arc::clone(
+            &pool
+                .writer
+                .interrupt_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        assert!(
+            !Arc::ptr_eq(&initial_handle, &recycled_handle),
+            "writer interrupt handle should refresh on recycle"
+        );
+
+        let res = run(
+            &pool,
+            "SELECT id FROM mem_keep ORDER BY id",
+            BoundParams::Empty,
+        );
+        assert_eq!(
+            res.rows,
+            vec![vec![DuckValue::Int(42)], vec![DuckValue::Int(99)]]
         );
     }
 }

@@ -6,14 +6,18 @@ from functools import partial
 from threading import Barrier
 from typing import Any, Literal, cast
 
+import msgspec
 import pytest
+from sqlspec import SQLResult
 from sqlspec.core import DriverParameterProfile, ParameterStyle, ParameterStyleConfig, StatementConfig
 from sqlspec.core.cache import get_cache_config
 from sqlspec.driver import (
     AsyncCachedStatementExecutor,
     SyncCachedStatementExecutor,
 )
+from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import (
+    ImproperConfigurationError,
     OperationalError,
     OperationCancelledError,
     SQLParsingError,
@@ -1175,3 +1179,206 @@ async def test_cache_hit_normalizes_rowcount_and_lastrowid(
     assert method_res.rows_affected == expected_rc
     assert exec_res.last_inserted_id == expected_id
     assert method_res.last_inserted_id == expected_id
+
+
+class _RawSelectSyncAdapter(SampleSyncAdapter):
+    """Sync adapter opting into the zero-SQLResult raw select executor."""
+
+    _enable_raw_select_executor = True
+
+
+class _RawSelectAsyncAdapter(SampleAsyncAdapter):
+    """Async adapter opting into the zero-SQLResult raw select executor."""
+
+    _enable_raw_select_executor = True
+
+
+_RAW_SELECT_ADAPTER_BY_MODE: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": _RawSelectSyncAdapter,
+    "async": _RawSelectAsyncAdapter,
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("method_name", "expected"),
+    [
+        pytest.param("select", [{"a": 1}], id="select"),
+        pytest.param("select_one", {"a": 1}, id="select_one"),
+        pytest.param("select_one_or_none", {"a": 1}, id="select_one_or_none"),
+        pytest.param("select_value", 1, id="select_value"),
+        pytest.param("select_value_or_none", 1, id="select_value_or_none"),
+    ],
+)
+async def test_raw_select_executor_skips_sql_result_allocation(
+    mode: Literal["sync", "async"],
+    method_name: str,
+    expected: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opt-in raw select executor runs state[0] directly without allocating SQLResult on warm select calls."""
+    native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": 1}], columns=["a"])
+    adapter = _RAW_SELECT_ADAPTER_BY_MODE[mode](native)
+    original_create = SQLResult.create_cached_select
+    create_calls = 0
+
+    def _spy_create_cached_select(*args: Any, **kwargs: Any) -> Any:
+        nonlocal create_calls
+        create_calls += 1
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(SQLResult, "create_cached_select", staticmethod(_spy_create_cached_select))
+
+    await settle(mode, getattr(adapter, method_name)("SELECT 1 AS a"))
+    native.calls.clear()
+    create_calls = 0
+
+    result = await settle(mode, getattr(adapter, method_name)("SELECT 1 AS a"))
+    assert result == expected
+    assert create_calls == 0
+    assert native.calls == [("execute_with_description", "SELECT 1 AS a", ())]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_raw_select_with_active_observability_declines_fast_path(mode: Literal["sync", "async"]) -> None:
+    """Active statement observers decline _try_raw_select_hit and record observer events on every call."""
+    events: list[Any] = []
+    native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": 1}], columns=["a"])
+    adapter = _RAW_SELECT_ADAPTER_BY_MODE[mode](
+        native,
+        observability=ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,))),
+    )
+
+    await settle(mode, adapter.select_value("SELECT 1 AS a"))
+    native.calls.clear()
+
+    assert await settle(mode, adapter.select_value("SELECT 1 AS a")) == 1
+    call_names = [entry[0] for entry in native.calls]
+    assert "cursor" in call_names
+    assert "execute_with_description" not in call_names
+    assert len(events) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_raw_select_declines_json_decode_mode_raw_and_execute_override(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Passing json_decode_mode='raw' or overriding execute declines _try_raw_select_hit."""
+    raw_native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": '{"x": 1}'}], columns=["a"])
+    raw_adapter = _RAW_SELECT_ADAPTER_BY_MODE[mode](raw_native)
+    raw_executor_calls = 0
+    original_raw_executor = raw_adapter._raw_select_executor
+    assert original_raw_executor is not None
+
+    def _spy_raw_executor(*args: Any, **kwargs: Any) -> Any:
+        nonlocal raw_executor_calls
+        raw_executor_calls += 1
+        return original_raw_executor(*args, **kwargs)
+
+    monkeypatch.setattr(raw_adapter, "_raw_select_executor", _spy_raw_executor)
+
+    await settle(mode, raw_adapter.select_one("SELECT 1 AS a"))
+    raw_executor_calls = 0
+    raw_row = await settle(mode, raw_adapter.select_one("SELECT 1 AS a", json_decode_mode="raw"))
+    assert isinstance(raw_row["a"], msgspec.Raw)
+    assert raw_executor_calls == 0
+
+    execute_calls = 0
+    if mode == "sync":
+
+        class _SubSync(_RawSelectSyncAdapter):
+            def execute(self, statement: Any, /, *parameters: Any, **kwargs: Any) -> Any:
+                nonlocal execute_calls
+                execute_calls += 1
+                return super().execute(statement, *parameters, **kwargs)
+
+        sub_cls: type[Any] = _SubSync
+    else:
+
+        class _SubAsync(_RawSelectAsyncAdapter):
+            async def execute(self, statement: Any, /, *parameters: Any, **kwargs: Any) -> Any:
+                nonlocal execute_calls
+                execute_calls += 1
+                return await super().execute(statement, *parameters, **kwargs)
+
+        sub_cls = _SubAsync
+
+    sub_native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": 1}], columns=["a"])
+    sub_adapter = sub_cls(sub_native)
+    await settle(mode, sub_adapter.select_one("SELECT 1 AS a"))
+    execute_calls = 0
+    sub_native.calls.clear()
+    assert await settle(mode, sub_adapter.select_one("SELECT 1 AS a")) == {"a": 1}
+    assert execute_calls == 1
+    assert "cursor" in [entry[0] for entry in sub_native.calls]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_raw_select_set_cached_statement_executor_none_uses_cursor_path(mode: Literal["sync", "async"]) -> None:
+    """Calling set_cached_statement_executor(None) clears _raw_select_executor and uses the cursor path."""
+    native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": 1}], columns=["a"])
+    adapter = _RAW_SELECT_ADAPTER_BY_MODE[mode](native)
+
+    await settle(mode, adapter.select_value("SELECT 1 AS a"))
+    adapter.set_cached_statement_executor(None)
+    assert adapter._raw_select_executor is None
+    native.calls.clear()
+
+    assert await settle(mode, adapter.select_value("SELECT 1 AS a")) == 1
+    call_names = [entry[0] for entry in native.calls]
+    assert "cursor" in call_names
+    assert "execute_with_description" not in call_names
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_cls"),
+    [
+        pytest.param(
+            lambda: NativeIntegrityError("UNIQUE constraint failed: t.a"),
+            UniqueViolationError,
+            id="unique-violation",
+        ),
+        pytest.param(
+            lambda: ProgrammingError("syntax error"),
+            SQLParsingError,
+            id="sql-parsing",
+        ),
+    ],
+)
+async def test_raw_select_maps_native_errors_and_preserves_cause(
+    mode: Literal["sync", "async"],
+    exc_factory: Any,
+    expected_cls: type[Exception],
+) -> None:
+    """Native database errors raised inside _run_raw_select map to SQLSpec exceptions with __cause__ preserved."""
+    native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": 1}], columns=["a"])
+    adapter = _RAW_SELECT_ADAPTER_BY_MODE[mode](native)
+
+    assert await settle(mode, adapter.select_value("SELECT 1 AS a")) == 1
+    native_error = exc_factory()
+    native.fail_with = native_error
+
+    with pytest.raises(expected_cls) as exc_info:
+        await settle(mode, adapter.select_value("SELECT 1 AS a"))
+    assert exc_info.value.__cause__ is native_error
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_raw_select_closed_connection_raises_improper_configuration(mode: Literal["sync", "async"]) -> None:
+    """Closed sessions raise ImproperConfigurationError inside _try_raw_select_hit."""
+    native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": 1}], columns=["a"])
+    adapter = _RAW_SELECT_ADAPTER_BY_MODE[mode](native)
+
+    assert await settle(mode, adapter.select_value("SELECT 1 AS a")) == 1
+    adapter.connection = _CLOSED_CONNECTION
+
+    with pytest.raises(ImproperConfigurationError):
+        await settle(mode, adapter.select_value("SELECT 1 AS a"))

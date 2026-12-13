@@ -41,7 +41,7 @@ class CsrfConfig(msgspec.Struct, frozen=True, kw_only=True):
     secret: str
     cookie_name: str = "vtb_csrf"
     header_name: str = "x-csrf-token"
-    safe_methods: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
+    safe_methods: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS", "TRACE", "QUERY"})
     exclude_paths: tuple[str, ...] = ()
     secure: bool = True
     samesite: CsrfSameSite = "lax"

@@ -16,6 +16,15 @@ from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
 from vertebra.extensions.sqlspec.store import SQLSpecStore
+from vertebra.framework._cache import (
+    CACHE_FOREVER,
+    ResponseCacheConfig,
+    _CachedResponseEnvelope,
+    decode_cached_response,
+    default_cache_key_builder,
+    default_cache_response_filter,
+    encode_cached_response,
+)
 from vertebra.framework.app import Vertebra
 from vertebra.framework.storage import MemoryConfig, StoragePlugin
 from vertebra.framework.stores import (
@@ -29,6 +38,9 @@ from vertebra.framework.stores import (
     ValkeyStore,
 )
 from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
+from vertebra.testing import AsyncTestClient, SyncTestClient
+from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_msgpack
 
 if TYPE_CHECKING:
     from tests.unit.conftest import Resp3FakeServer
@@ -534,3 +546,316 @@ print(json.dumps({{
         "KeyValueStore": True,
         "NamespacedStore": True,
     }
+
+
+def _make_cache_request(
+    method: str,
+    target: str,
+    *,
+    headers: list[tuple[str, str]] | None = None,
+    tls: bool = False,
+) -> Any:
+    """Construct a native Request for cache key builder tests."""
+    from vertebra._vertebra import Request
+
+    return Request.from_parts(method, target, headers=headers, tls=tls)
+
+
+@pytest.mark.parametrize(
+    ("lhs_args", "rhs_args"),
+    [
+        (
+            ("GET", "/items", [("Host", "a.example")], False),
+            ("GET", "/items", [("Host", "b.example")], False),
+        ),
+        (
+            ("GET", "/items", [("Host", "a.example")], False),
+            ("GET", "/items", [("Host", "a.example")], True),
+        ),
+        (
+            ("GET", "/a/b?c=1", None, False),
+            ("GET", "/a?b=c=1", None, False),
+        ),
+        (
+            ("GET", "/items?a=1", None, False),
+            ("GET", "/items?a=1&a=2", None, False),
+        ),
+        (
+            ("GET", "/items", None, False),
+            ("HEAD", "/items", None, False),
+        ),
+    ],
+    ids=[
+        "distinct-host",
+        "distinct-scheme",
+        "swapped-path-query-delimiters",
+        "repeated-query-key-count",
+        "distinct-method",
+    ],
+)
+def test_default_cache_key_builder_prevents_collisions(
+    lhs_args: tuple[str, str, list[tuple[str, str]] | None, bool],
+    rhs_args: tuple[str, str, list[tuple[str, str]] | None, bool],
+) -> None:
+    """default_cache_key_builder emits distinct v2 keys across hosts, schemes, methods, and delimiter boundaries."""
+    lhs = _make_cache_request(lhs_args[0], lhs_args[1], headers=lhs_args[2], tls=lhs_args[3])
+    rhs = _make_cache_request(rhs_args[0], rhs_args[1], headers=rhs_args[2], tls=rhs_args[3])
+
+    lhs_key = default_cache_key_builder(lhs)
+    rhs_key = default_cache_key_builder(rhs)
+
+    assert lhs_key.startswith("v2:")
+    assert rhs_key.startswith("v2:")
+    assert lhs_key != rhs_key
+
+
+@pytest.mark.parametrize(
+    ("lhs_args", "rhs_args"),
+    [
+        (
+            ("GET", "/items?b=2&a=1", None, False),
+            ("GET", "/items?a=1&b=2", None, False),
+        ),
+        (
+            ("GET", "/items?a=2&a=1", None, False),
+            ("GET", "/items?a=1&a=2", None, False),
+        ),
+        (
+            ("GET", "/items?flag=", None, False),
+            ("GET", "/items?flag", None, False),
+        ),
+        (
+            ("get", "/items", [("Host", "A.Example")], False),
+            ("GET", "/items", [("Host", "a.example")], False),
+        ),
+    ],
+    ids=[
+        "reordered-query-params",
+        "reordered-repeated-keys",
+        "blank-query-value",
+        "case-normalized-method-and-host",
+    ],
+)
+def test_default_cache_key_builder_canonicalizes_equivalent_requests(
+    lhs_args: tuple[str, str, list[tuple[str, str]] | None, bool],
+    rhs_args: tuple[str, str, list[tuple[str, str]] | None, bool],
+) -> None:
+    """default_cache_key_builder canonicalizes query order, method casing, and Host casing."""
+    lhs = _make_cache_request(lhs_args[0], lhs_args[1], headers=lhs_args[2], tls=lhs_args[3])
+    rhs = _make_cache_request(rhs_args[0], rhs_args[1], headers=rhs_args[2], tls=rhs_args[3])
+
+    assert default_cache_key_builder(lhs) == default_cache_key_builder(rhs)
+
+
+def test_response_cache_config_validation_and_defaults() -> None:
+    """ResponseCacheConfig provides safe defaults and rejects negative or boolean expirations."""
+    cfg = ResponseCacheConfig()
+    assert cfg.default_expiration == 60
+    assert cfg.store == "response_cache"
+    assert cfg.key_builder is default_cache_key_builder
+    assert cfg.cache_response_filter is default_cache_response_filter
+    assert default_cache_response_filter(200) is True
+    assert default_cache_response_filter(304) is True
+    assert default_cache_response_filter(400) is False
+    assert CACHE_FOREVER == "forever"
+
+    with pytest.raises(ImproperConfigurationError, match=">= 0"):
+        ResponseCacheConfig(default_expiration=-1)
+    with pytest.raises(ImproperConfigurationError, match="int"):
+        ResponseCacheConfig(default_expiration=True)
+    with pytest.raises(ImproperConfigurationError, match="non-empty"):
+        ResponseCacheConfig(store=" ")
+
+
+@pytest.mark.anyio
+async def test_cached_response_envelope_msgpack_roundtrip_in_memory_store() -> None:
+    """_CachedResponseEnvelope encodes compactly through serializers and roundtrips via MemoryStore."""
+    store = MemoryStore()
+    payload = encode_cached_response(
+        200,
+        (("content-type", "application/json"), ("x-cache", "miss")),
+        b'{"ok":true}',
+    )
+    await store.set("v2:key", payload, expires_in=30)
+    raw = await store.get("v2:key")
+    assert raw is not None
+
+    decoded = decode_cached_response(raw)
+    assert isinstance(decoded, _CachedResponseEnvelope)
+    assert decoded.status == 200
+    assert decoded.headers == (("content-type", "application/json"), ("x-cache", "miss"))
+    assert decoded.body == b'{"ok":true}'
+
+
+class _AsyncRecordingStore:
+    """In-process KeyValueStoreProtocol test double exercising the async cache wrapper path."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, tuple[bytes, int | timedelta | None]] = {}
+        self.gets: list[str] = []
+        self.sets: list[tuple[str, int | timedelta | None]] = []
+        self.deletes: list[str] = []
+
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        del renew_for
+        self.gets.append(key)
+        entry = self.entries.get(key)
+        return entry[0] if entry is not None else None
+
+    async def set(
+        self,
+        key: str,
+        value: str | bytes,
+        expires_in: int | timedelta | None = None,
+    ) -> None:
+        payload = value.encode("utf-8") if isinstance(value, str) else bytes(value)
+        self.entries[key] = (payload, expires_in)
+        self.sets.append((key, expires_in))
+
+    async def delete(self, key: str) -> None:
+        self.deletes.append(key)
+        self.entries.pop(key, None)
+
+    async def delete_all(self) -> None:
+        self.entries.clear()
+
+    async def exists(self, key: str) -> bool:
+        return key in self.entries
+
+    async def expires_in(self, key: str) -> int | None:
+        entry = self.entries.get(key)
+        if entry is None or entry[1] is None:
+            return None
+        ttl = entry[1]
+        return int(ttl.total_seconds()) if isinstance(ttl, timedelta) else ttl
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "sync-thread", "async"])
+async def test_response_cache_async_store_protocol_with_sync_threaded_and_async_routes(mode: str) -> None:
+    """Custom KeyValueStoreProtocol stores route through the async cache wrapper for all handler kinds."""
+    custom_store = _AsyncRecordingStore()
+    calls = 0
+
+    def sync_handler() -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"mode": mode, "calls": calls}
+
+    async def async_handler() -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"mode": mode, "calls": calls}
+
+    app = Vertebra(
+        response_cache_config=ResponseCacheConfig(
+            store="edge_cache",
+            default_expiration=45,
+            cache_response_filter=lambda status: status == 200,
+        ),
+        stores={"edge_cache": custom_store},
+    )
+    if mode == "async":
+        app.get("/edge", cache=True)(async_handler)
+    else:
+        app.get("/edge", cache=True, sync_to_thread=(mode == "sync-thread"))(sync_handler)
+
+    @app.get("/filtered", status_code=202, cache=True)
+    def filtered_route() -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        return {"filtered": calls}
+
+    async with AsyncTestClient(app) as client:
+        r1 = await client.get("/edge")
+        r2 = await client.get("/edge")
+        f1 = await client.get("/filtered")
+        f2 = await client.get("/filtered")
+
+    assert r1.json() == {"mode": mode, "calls": 1}
+    assert r2.json() == {"mode": mode, "calls": 1}
+    assert f1.status_code == 202 and f1.json() == {"filtered": 2}
+    assert f2.status_code == 202 and f2.json() == {"filtered": 3}
+    assert calls == 3
+    assert len(custom_store.sets) == 1
+    stored_key, stored_ttl = custom_store.sets[0]
+    assert stored_key.startswith("v2:")
+    assert stored_ttl == 45
+
+    custom_store.entries[stored_key] = (b"\xff\x00corrupt", 45)
+    async with AsyncTestClient(app) as client:
+        repaired = await client.get("/edge")
+        rehit = await client.get("/edge")
+    assert repaired.json() == {"mode": mode, "calls": 4}
+    assert rehit.json() == {"mode": mode, "calls": 4}
+    assert stored_key in custom_store.deletes
+
+
+@pytest.mark.parametrize("sync_to_thread", [False, True], ids=["sync-inline", "sync-thread"])
+def test_response_cache_async_store_protocol_via_sync_test_client(sync_to_thread: bool) -> None:
+    """SyncTestClient executes sync routes backed by an async KeyValueStoreProtocol store."""
+    custom_store = _AsyncRecordingStore()
+    calls = 0
+    app = Vertebra(
+        response_cache_config=ResponseCacheConfig(store="edge_cache", default_expiration=45),
+        stores={"edge_cache": custom_store},
+    )
+
+    @app.get("/edge", cache=True, sync_to_thread=sync_to_thread)
+    def sync_handler() -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        return {"calls": calls}
+
+    with SyncTestClient(app) as client:
+        r1 = client.get("/edge")
+        r2 = client.get("/edge")
+
+    assert r1.json() == {"calls": 1}
+    assert r2.json() == {"calls": 1}
+    assert calls == 1
+    assert len(custom_store.sets) == 1
+
+
+@pytest.mark.anyio
+async def test_response_cache_preserves_media_type_status_and_empty_204() -> None:
+    """Cached responses preserve route content-type, custom status codes, msgpack bodies, and 204 empty payloads."""
+    calls = {"text": 0, "msgpack": 0, "empty": 0}
+    app = Vertebra()
+
+    @app.get("/text", status_code=201, cache=True)
+    def text_route() -> str:
+        calls["text"] += 1
+        return f"hello-{calls['text']}"
+
+    @app.get("/msgpack", media_type="application/x-msgpack", cache=True)
+    def msgpack_route() -> dict[str, int]:
+        calls["msgpack"] += 1
+        return {"seq": calls["msgpack"]}
+
+    @app.get("/empty", status_code=204, cache=True)
+    def empty_route() -> None:
+        calls["empty"] += 1
+
+    async with AsyncTestClient(app) as client:
+        t1 = await client.get("/text")
+        t2 = await client.get("/text")
+        m1 = await client.get("/msgpack")
+        m2 = await client.get("/msgpack")
+        e1 = await client.get("/empty")
+        e2 = await client.get("/empty")
+
+    assert (t1.status_code, t2.status_code) == (201, 201)
+    assert t1.headers["content-type"] == "text/plain; charset=utf-8"
+    assert t2.headers["content-type"] == "text/plain; charset=utf-8"
+    assert (t1.text, t2.text) == ("hello-1", "hello-1")
+
+    assert (m1.status_code, m2.status_code) == (200, 200)
+    assert m1.headers["content-type"] == "application/x-msgpack"
+    assert m2.headers["content-type"] == "application/x-msgpack"
+    assert decode_msgpack(m1.content) == {"seq": 1}
+    assert decode_msgpack(m2.content) == {"seq": 1}
+
+    assert (e1.status_code, e2.status_code) == (204, 204)
+    assert (e1.content, e2.content) == (b"", b"")
+    assert calls == {"text": 1, "msgpack": 1, "empty": 1}

@@ -78,7 +78,7 @@ describe("CSRF helpers (@vertebra/client/csrf)", () => {
   it("exports canonical defaults and re-exports from root barrel", () => {
     expect(DEFAULT_CSRF_COOKIE_NAME).toBe("vtb_csrf");
     expect(DEFAULT_CSRF_HEADER_NAME).toBe("x-csrf-token");
-    expect(Array.from(CSRF_SAFE_METHODS).sort()).toEqual(["GET", "HEAD", "OPTIONS", "TRACE"]);
+    expect(Array.from(CSRF_SAFE_METHODS).sort()).toEqual(["GET", "HEAD", "OPTIONS", "QUERY", "TRACE"]);
 
     expect(rootExports.DEFAULT_CSRF_COOKIE_NAME).toBe(DEFAULT_CSRF_COOKIE_NAME);
     expect(rootExports.DEFAULT_CSRF_HEADER_NAME).toBe(DEFAULT_CSRF_HEADER_NAME);
@@ -336,9 +336,42 @@ describe("CSRF helpers (@vertebra/client/csrf)", () => {
       expect(fetchMock.mock.calls[1]).toEqual([getReq]);
     });
 
+    it("does not inject CSRF header on QUERY or query requests even with a body and token present", async () => {
+      (globalThis as Record<string, unknown>).__VERTEBRA_CSRF_TOKEN__ = "global-tok";
+      stubBrowserGlobals({ cookie: "vtb_csrf=secret-tok", origin: "https://app.example" });
+      const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ ok: true }));
+
+      await csrfFetch("/search", {
+        method: "QUERY",
+        body: JSON.stringify({ q: "x" }),
+        fetch: fetchMock,
+      });
+      await csrfFetch("/search", {
+        method: "query",
+        fetch: fetchMock,
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      for (const call of fetchMock.mock.calls) {
+        const headers = new Headers(call[1]?.headers);
+        expect(headers.has("x-csrf-token")).toBe(false);
+      }
+
+      for (const unsafeMethod of ["POST", "PUT", "PATCH", "DELETE"]) {
+        await csrfFetch("/search", { method: unsafeMethod, fetch: fetchMock });
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+      for (const call of fetchMock.mock.calls.slice(2)) {
+        const headers = new Headers(call[1]?.headers);
+        expect(headers.get("x-csrf-token")).toBe("secret-tok");
+      }
+    });
+
     it("exports isSafeMethod for shared case-insensitive safe HTTP method checks", () => {
       expect(isSafeMethod("get")).toBe(true);
       expect(isSafeMethod("OPTIONS")).toBe(true);
+      expect(isSafeMethod("QUERY")).toBe(true);
+      expect(isSafeMethod("query")).toBe(true);
       expect(isSafeMethod("POST")).toBe(false);
       expect(isSafeMethod("post", ["post"])).toBe(true);
     });

@@ -18,6 +18,11 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
     from vertebra.embeddings import Embedder, VectorBatchView, VectorView
+    from vertebra.framework._cache import (
+        CACHE_FOREVER,
+        ResponseCacheConfig,
+        default_cache_key_builder,
+    )
     from vertebra.framework._config import AppConfig, CrossOriginIsolationPolicy
     from vertebra.framework._exceptions import (
         BadGatewayException,
@@ -59,6 +64,7 @@ if TYPE_CHECKING:
     )
     from vertebra.framework._router import (
         Controller,
+        ResponseSpec,
         Route,
         Router,
         WebSocketRouteOptions,
@@ -67,6 +73,7 @@ if TYPE_CHECKING:
         get,
         handler_id,
         head,
+        http_query,
         options,
         patch,
         post,
@@ -117,6 +124,7 @@ if TYPE_CHECKING:
         RawBody,
         RequestBody,
         SkipValidation,
+        UploadFile,
     )
     from vertebra.framework.problem_details import (
         ProblemDetailsConfig,
@@ -138,6 +146,7 @@ if TYPE_CHECKING:
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = (
+    "CACHE_FOREVER",
     "AllowedHostsConfig",
     "AppConfig",
     "BadGatewayException",
@@ -207,6 +216,8 @@ __all__ = (
     "ReceiveRoutePlugin",
     "RequestBody",
     "RequestLoggingConfig",
+    "ResponseCacheConfig",
+    "ResponseSpec",
     "Route",
     "RouteNameCollisionError",
     "Router",
@@ -222,6 +233,7 @@ __all__ = (
     "TypeDependency",
     "UnprocessableEntityException",
     "UnsupportedMediaTypeException",
+    "UploadFile",
     "ValidationException",
     "VectorBatchView",
     "VectorView",
@@ -233,11 +245,13 @@ __all__ = (
     "__version__",
     "_make_handler_id",
     "compile_middleware_chain",
+    "default_cache_key_builder",
     "delete",
     "extract_path_params",
     "get",
     "handler_id",
     "head",
+    "http_query",
     "mutation",
     "options",
     "patch",
@@ -270,6 +284,7 @@ __lazy_modules__ = [
 ]
 
 _APP_EXPORTS = frozenset({"HandlerInfo", "State", "Vertebra", "_make_handler_id"})
+_CACHE_EXPORTS = frozenset({"CACHE_FOREVER", "ResponseCacheConfig", "default_cache_key_builder"})
 _CONFIG_EXPORTS = frozenset({"AppConfig", "CrossOriginIsolationPolicy"})
 _EXCEPTION_EXPORTS = frozenset(
     {
@@ -323,6 +338,7 @@ _PLUGIN_EXPORTS = frozenset(
 _ROUTER_EXPORTS = frozenset(
     {
         "Controller",
+        "ResponseSpec",
         "Route",
         "Router",
         "delete",
@@ -330,6 +346,7 @@ _ROUTER_EXPORTS = frozenset(
         "get",
         "handler_id",
         "head",
+        "http_query",
         "options",
         "patch",
         "post",
@@ -374,6 +391,7 @@ _PARAM_EXPORTS = frozenset(
         "RawBody",
         "RequestBody",
         "SkipValidation",
+        "UploadFile",
     }
 )
 _PROCEDURE_EXPORTS = frozenset(
@@ -414,6 +432,12 @@ def __getattr__(name: str) -> Any:
         from vertebra.framework import app
 
         value = getattr(app, name)
+        globals()[name] = value
+        return value
+    if name in _CACHE_EXPORTS:
+        from vertebra.framework import _cache
+
+        value = getattr(_cache, name)
         globals()[name] = value
         return value
     if name in _CONFIG_EXPORTS:

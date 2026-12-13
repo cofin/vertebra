@@ -31,6 +31,11 @@ from vertebra.server._fastpath_core import (
 )
 from vertebra.typing import Empty
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers._pydantic import (
+    get_pydantic_type_adapter,
+    get_pydantic_validator,
+    is_pydantic_schema_type,
+)
 from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
@@ -339,10 +344,26 @@ def _extract_json_body_annotation(ann: Any) -> tuple[bool, Any]:
     return False, None
 
 
+class _PydanticBodyDecoder:
+    """Thin callable-slot wrapper matching ``msgspec.json.Decoder.decode`` for Pydantic types."""
+
+    __slots__ = ("decode",)
+
+    def __init__(self, validate_json: Callable[[Any], Any]) -> None:
+        self.decode = validate_json
+
+
 def _build_body_decoder(body_type: Any) -> Any:
-    """Compile a cached typed ``msgspec.json.Decoder`` when ``body_type`` is natively supported."""
+    """Compile a cached typed ``msgspec.json.Decoder`` or Pydantic validator wrapper for ``body_type``."""
     if body_type is Any or body_type is inspect.Parameter.empty:
         return None
+    if is_pydantic_schema_type(body_type):
+        validator = get_pydantic_validator(body_type)
+        if validator is not None:
+            validate_json = getattr(validator, "validate_json", None)
+            if callable(validate_json):
+                return _PydanticBodyDecoder(validate_json)
+        return _PydanticBodyDecoder(get_pydantic_type_adapter(body_type).validate_json)
     try:
         return msgspec.json.Decoder(body_type)
     except (TypeError, ValueError):

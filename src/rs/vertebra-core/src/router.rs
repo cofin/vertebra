@@ -1,6 +1,6 @@
 //! Matchit-based native HTTP routing with method-tag indexed dispatch.
 //!
-//! Provides `Router` indexed by standard HTTP method tags `0..=8`, an `ANY`
+//! Provides `Router` indexed by standard HTTP method tags `0..=9`, an `ANY`
 //! wildcard tree, and an extension vector for custom methods, along with
 //! `RouteTable` for route collection. Mounted sub-application prefixes sit
 //! beside the matchit trees and resolve by specificity, supporting both static
@@ -63,12 +63,12 @@ pub const fn mount_handler_id(mount_index: usize) -> HandlerId {
     MOUNT_HANDLER_BASE | ((mount_index as u64) & 0x0000_FFFF_FFFF_FFFF)
 }
 
-/// Standard HTTP method names in tag order (0..=8).
-pub const STANDARD_METHODS: [&str; 9] = [
-    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT",
+/// Standard HTTP method names in tag order (0..=9).
+pub const STANDARD_METHODS: [&str; 10] = [
+    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT", "QUERY",
 ];
 
-/// Map a standard HTTP method name to its tag (0..=8), or 255 for custom.
+/// Map a standard HTTP method name to its tag (0..=9), or 255 for custom.
 #[inline]
 pub fn standard_method_tag(method: &str) -> u8 {
     match method {
@@ -81,6 +81,8 @@ pub fn standard_method_tag(method: &str) -> u8 {
         "OPTIONS" | "options" => 6,
         "TRACE" | "trace" => 7,
         "CONNECT" | "connect" => 8,
+        "QUERY" | "query" => 9,
+        _ if method.eq_ignore_ascii_case("QUERY") => 9,
         _ => 255,
     }
 }
@@ -781,7 +783,7 @@ fn matched(found: MatchedTarget<'_>) -> RouteResolution<'_> {
 /// Method-tag-indexed HTTP router with `ANY` wildcard fallback and mount support.
 #[derive(Default)]
 pub struct Router {
-    standard: [Option<MatchitRouter<RouteTarget>>; 9],
+    standard: [Option<MatchitRouter<RouteTarget>>; 10],
     custom: Vec<(Box<str>, MatchitRouter<RouteTarget>)>,
     any: Option<MatchitRouter<RouteTarget>>,
     /// Mount prefixes, sorted by specificity and registration order on ties.
@@ -814,7 +816,7 @@ impl Router {
             mr.insert(normalized.as_str(), target)?;
         } else {
             let tag = standard_method_tag(method);
-            if (tag as usize) < 9 {
+            if (tag as usize) < STANDARD_METHODS.len() {
                 let mr = self.standard[tag as usize].get_or_insert_with(MatchitRouter::new);
                 mr.insert(normalized.as_str(), target)?;
             } else {
@@ -994,7 +996,7 @@ impl Router {
     /// Return the parent route tree for a method.
     #[inline]
     fn tree(&self, tag: u8, method: &str) -> Option<&MatchitRouter<RouteTarget>> {
-        if (tag as usize) < 9 {
+        if (tag as usize) < STANDARD_METHODS.len() {
             self.standard[tag as usize].as_ref()
         } else {
             self.custom
@@ -1495,5 +1497,32 @@ mod tests {
         }
         let health_allowed = router.allowed_methods("/health");
         assert_eq!(health_allowed.len(), STANDARD_METHODS.len());
+    }
+
+    #[test]
+    fn test_query_standard_method() {
+        assert_eq!(standard_method_tag("QUERY"), 9);
+        assert_eq!(standard_method_tag("query"), 9);
+        assert_eq!(standard_method_tag("Query"), 9);
+
+        let mut router = Router::new();
+        router.add_route("QUERY", "/search/{scope}", 301).unwrap();
+        router.add_route("GET", "/search/{scope}", 302).unwrap();
+
+        assert!(router.custom.is_empty());
+
+        let matched = router.lookup("QUERY", "/search/docs").unwrap();
+        assert_eq!(matched.handler_id, 301);
+        assert_eq!(matched.params.get("scope"), Some("docs"));
+
+        let matched_mixed = router.lookup("Query", "/search/docs").unwrap();
+        assert_eq!(matched_mixed.handler_id, 301);
+
+        match router.resolve_str("POST", "/search/docs") {
+            RouteResolution::MethodNotAllowed(allowed) => {
+                assert_eq!(allowed, vec!["GET", "QUERY"]);
+            }
+            other => panic!("expected MethodNotAllowed, got {other:?}"),
+        }
     }
 }

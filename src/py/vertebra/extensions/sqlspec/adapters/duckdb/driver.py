@@ -1,7 +1,7 @@
 """DuckDB synchronous and asynchronous SQLSpec driver adapters over `vertebra._duckdb`."""
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlspec.core import ParameterStyle, StatementConfig
 from sqlspec.driver import validate_savepoint_name
@@ -30,6 +30,8 @@ class _DuckDBDriverMixin:
     """Shared pure-Python DuckDB driver metadata, COPY SQL compiler, and exception hook."""
 
     __slots__ = ()
+
+    _enable_raw_select_executor: ClassVar[bool] = True
 
     if TYPE_CHECKING:
         connection: Any

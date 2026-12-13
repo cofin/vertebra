@@ -5,6 +5,7 @@ import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -38,6 +39,7 @@ from vertebra import (
     delete,
     get,
     head,
+    http_query,
     options,
     patch,
     post,
@@ -3339,3 +3341,240 @@ def test_mount_precedence_ignores_parameter_name_length() -> None:
     app.mount("/{username}/bob", _make_wsgi_echo_app("second"), protocol="wsgi")
     with SyncTestClient(app) as client:
         assert client.get("/org/bob/files").json()["label"] == "first"
+
+
+@pytest.mark.parametrize("registration", ["app_decorator", "router_decorator", "standalone_decorator"])
+def test_sync_test_client_query_routes_and_payload(registration: str) -> None:
+    """Verify ``SyncTestClient.query`` delivers typed JSON payloads and query params and enforces 405 Allow."""
+    app = Vertebra()
+
+    if registration == "app_decorator":
+
+        @app.query("/search")
+        def search(data: JSONBody[ItemPayload], limit: FromQuery[str], request: Request) -> dict[str, Any]:
+            return {"method": request.method, "name": data.name, "qty": data.qty, "limit": limit}
+
+    elif registration == "router_decorator":
+        router = Router(path="/api")
+
+        @router.query("/search")
+        def search_router(data: JSONBody[ItemPayload], limit: FromQuery[str], request: Request) -> dict[str, Any]:
+            return {"method": request.method, "name": data.name, "qty": data.qty, "limit": limit}
+
+        app.register(router)
+    else:
+
+        @http_query("/search")
+        def search_standalone(data: JSONBody[ItemPayload], limit: FromQuery[str], request: Request) -> dict[str, Any]:
+            return {"method": request.method, "name": data.name, "qty": data.qty, "limit": limit}
+
+        app.register(search_standalone)
+
+    target = "/api/search" if registration == "router_decorator" else "/search"
+    with SyncTestClient(app) as client:
+        res = client.query(target, json={"name": "widget", "qty": 3}, params={"limit": "5"})
+        assert res.status_code == 200
+        assert res.json() == {"method": "QUERY", "name": "widget", "qty": 3, "limit": "5"}
+
+        disallowed = client.post(target, json={"name": "widget", "qty": 3})
+        assert disallowed.status_code == 405
+        assert "QUERY" in disallowed.headers["allow"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("payload_mode", "kwargs", "expected_body"),
+    [
+        pytest.param("json", {"json": {"name": "widget", "qty": 3}}, '{"name":"widget","qty":3}', id="json"),
+        pytest.param("content", {"content": b"filter=active"}, "filter=active", id="content"),
+        pytest.param("data", {"data": {"q": "status"}}, "q=status", id="form-data"),
+    ],
+)
+async def test_async_test_client_query_preserves_payload_and_metadata(
+    payload_mode: str,
+    kwargs: dict[str, Any],
+    expected_body: str,
+) -> None:
+    """Verify ``AsyncTestClient.query`` forwards body payloads, params, headers, cookies, and client info."""
+
+    @http_query("/search")
+    async def search(
+        request: Request,
+        limit: FromQuery[str],
+        x_trace: FromHeader[str],
+        session: FromCookie[str],
+    ) -> dict[str, Any]:
+        return {
+            "mode": payload_mode,
+            "method": request.method,
+            "body": (request.body or b"").decode("utf-8"),
+            "limit": limit,
+            "trace": x_trace,
+            "cookie": session,
+            "client": list(request.client) if request.client is not None else None,
+        }
+
+    app = Vertebra(route_handlers=[search])
+    async with AsyncTestClient(app) as client:
+        res = await client.query(
+            "/search",
+            params={"limit": "10"},
+            headers={"x-trace": "test-token-placeholder"},
+            cookies={"session": "test-token-placeholder"},
+            client=("10.0.0.9", 4321),
+            **kwargs,
+        )
+        assert res.status_code == 200
+        assert res.json() == {
+            "mode": payload_mode,
+            "method": "QUERY",
+            "body": expected_body,
+            "limit": "10",
+            "trace": "test-token-placeholder",
+            "cookie": "test-token-placeholder",
+            "client": ["10.0.0.9", 4321],
+        }
+
+
+@pytest.mark.parametrize(
+    ("files_factory", "data_arg", "expected_files", "expected_fields"),
+    [
+        pytest.param(
+            lambda: {"doc": b"raw-bytes"},
+            None,
+            [{"name": "doc", "filename": "doc", "content_type": "application/octet-stream", "content": "raw-bytes"}],
+            {},
+            id="raw-bytes",
+        ),
+        pytest.param(
+            lambda: {"doc": ("hello.txt", "hello-text", "text/plain")},
+            {"author": "ada"},
+            [{"name": "doc", "filename": "hello.txt", "content_type": "text/plain", "content": "hello-text"}],
+            {"author": "ada"},
+            id="tuple-with-data",
+        ),
+        pytest.param(
+            lambda: {
+                "stream": (
+                    "io.bin",
+                    BytesIO(b"streamed"),
+                    "application/octet-stream",
+                    {"x-part": "test-token-placeholder"},
+                )
+            },
+            {"tags": ["alpha", "beta"]},
+            [
+                {
+                    "name": "stream",
+                    "filename": "io.bin",
+                    "content_type": "application/octet-stream",
+                    "content": "streamed",
+                }
+            ],
+            {"tags": ["alpha", "beta"]},
+            id="bytesio-4tuple-and-list-data",
+        ),
+        pytest.param(
+            lambda: [("items", ("one.txt", b"1")), ("items", ("two.txt", b"2", "text/plain"))],
+            None,
+            [
+                {"name": "items", "filename": "one.txt", "content_type": "application/octet-stream", "content": "1"},
+                {"name": "items", "filename": "two.txt", "content_type": "text/plain", "content": "2"},
+            ],
+            {},
+            id="sequence-of-tuples",
+        ),
+    ],
+)
+def test_sync_client_encodes_multipart_files_and_form_data(
+    files_factory: Callable[[], Any],
+    data_arg: dict[str, Any] | None,
+    expected_files: list[dict[str, Any]],
+    expected_fields: dict[str, Any],
+) -> None:
+    """Verify SyncTestClient encodes RFC 7578 multipart payloads from ``files=`` and ``data=``."""
+    from vertebra import UploadFile
+
+    @post("/inspect-upload")
+    def inspect_upload(request: Request) -> dict[str, Any]:
+        parts = request.parse_multipart()
+        files_out: list[dict[str, Any]] = []
+        fields_out: dict[str, Any] = {}
+        for name, filename, content_type, value, is_file in parts:
+            if is_file:
+                assert isinstance(value, bytes)
+                files_out.append(
+                    {
+                        "name": name,
+                        "filename": filename,
+                        "content_type": content_type,
+                        "content": value.decode("utf-8"),
+                    }
+                )
+            elif name in fields_out:
+                existing = fields_out[name]
+                if isinstance(existing, list):
+                    existing.append(value)
+                else:
+                    fields_out[name] = [existing, value]
+            else:
+                fields_out[name] = value
+        return {"files": files_out, "fields": fields_out, "ct": request.headers.get("content-type", "")}
+
+    @post("/upload-file")
+    def upload_file(file: UploadFile) -> dict[str, Any]:
+        return {"filename": file.filename, "size": file.size}
+
+    app = Vertebra(route_handlers=[inspect_upload, upload_file])
+
+    with SyncTestClient(app) as sync_client:
+        res_sync = sync_client.post("/inspect-upload", data=data_arg, files=files_factory())
+        assert res_sync.status_code == 200
+        payload = res_sync.json()
+        assert payload["ct"].startswith("multipart/form-data; boundary=")
+        assert payload["files"] == expected_files
+        assert payload["fields"] == expected_fields
+
+        with pytest.raises(ValueError, match="Cannot combine 'files' with 'content' or 'json'"):
+            sync_client.post("/upload-file", json={"a": 1}, files={"file": b"x"})
+
+
+@pytest.mark.anyio
+async def test_async_client_encodes_multipart_files_and_form_data() -> None:
+    """Verify AsyncTestClient encodes RFC 7578 multipart payloads from ``files=`` and ``data=``."""
+
+    @post("/inspect-upload")
+    async def inspect_upload(request: Request) -> dict[str, Any]:
+        parts = request.parse_multipart()
+        files_out: list[dict[str, Any]] = []
+        fields_out: dict[str, Any] = {}
+        for name, filename, content_type, value, is_file in parts:
+            if is_file:
+                assert isinstance(value, bytes)
+                files_out.append(
+                    {
+                        "name": name,
+                        "filename": filename,
+                        "content_type": content_type,
+                        "content": value.decode("utf-8"),
+                    }
+                )
+            else:
+                fields_out[name] = value
+        return {"files": files_out, "fields": fields_out, "ct": request.headers.get("content-type", "")}
+
+    app = Vertebra(route_handlers=[inspect_upload])
+
+    async with AsyncTestClient(app) as async_client:
+        res_async = await async_client.post(
+            "/inspect-upload",
+            data={"author": "ada"},
+            files={"doc": ("hello.txt", "hello-text", "text/plain")},
+        )
+        assert res_async.status_code == 200
+        payload = res_async.json()
+        assert payload["ct"].startswith("multipart/form-data; boundary=")
+        assert payload["files"] == [
+            {"name": "doc", "filename": "hello.txt", "content_type": "text/plain", "content": "hello-text"}
+        ]
+        assert payload["fields"] == {"author": "ada"}

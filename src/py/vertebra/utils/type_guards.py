@@ -107,7 +107,10 @@ def is_dataclass(obj: Any) -> TypeGuard[type[DataclassProtocol]]:
 
 
 def is_pydantic_model(obj: Any) -> TypeGuard["BaseModel"]:
-    """Check if a value is a Pydantic BaseModel class or instance."""
+    """Check if a value is a Pydantic BaseModel or Pydantic dataclass class or instance."""
+    target = obj if isinstance(obj, type) else type(obj)
+    if hasattr(target, "__pydantic_validator__"):
+        return True
     if not PYDANTIC_INSTALLED:
         return False
     base_model = vertebra_typing.BaseModel

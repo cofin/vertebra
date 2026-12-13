@@ -32,6 +32,7 @@ pub struct SybaseSession {
     pub(crate) broken: bool,
     pub(crate) query_timeout: Duration,
     pub(crate) attention_drain_timeout: Duration,
+    pub(crate) enable_lowercase_column_names: bool,
 }
 
 enum LoginAttemptOutcome {
@@ -249,6 +250,7 @@ async fn connect_attempt(
         broken: false,
         query_timeout: config.query_timeout,
         attention_drain_timeout: DEFAULT_ATTENTION_DRAIN_TIMEOUT,
+        enable_lowercase_column_names: config.enable_lowercase_column_names,
     };
 
     if !config.database.is_empty() && config.database != session.database {

@@ -161,7 +161,13 @@ impl SybaseSession {
         loop {
             let token = self.next_token_cancellable().await?;
             match token {
-                TdsToken::RowFmt(cols) => {
+                TdsToken::RowFmt(mut cols) => {
+                    if self.enable_lowercase_column_names {
+                        for col in &mut cols {
+                            col.label = col.label.to_lowercase();
+                            col.name = col.name.to_lowercase();
+                        }
+                    }
                     columns = cols;
                     if first_error.is_none()
                         && callback_error.is_none()
@@ -452,10 +458,11 @@ mod tests {
         buf.extend_from_slice(&body);
     }
 
-    async fn connected_pair(
+    async fn connected_pair_with_lowercase(
         cancel: Arc<SybaseCancelState>,
         query_timeout: Duration,
         attention_drain_timeout: Duration,
+        enable_lowercase_column_names: bool,
     ) -> (SybaseSession, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -472,8 +479,17 @@ mod tests {
             broken: false,
             query_timeout,
             attention_drain_timeout,
+            enable_lowercase_column_names,
         };
         (session, server_sock)
+    }
+
+    async fn connected_pair(
+        cancel: Arc<SybaseCancelState>,
+        query_timeout: Duration,
+        attention_drain_timeout: Duration,
+    ) -> (SybaseSession, TcpStream) {
+        connected_pair_with_lowercase(cancel, query_timeout, attention_drain_timeout, false).await
     }
 
     #[tokio::test]
@@ -744,5 +760,187 @@ mod tests {
             .expect("exec");
         assert_eq!(res.rows, vec![vec![SybaseCellValue::Int64(42)]]);
         server.await.expect("server join");
+    }
+
+    fn push_u8_str(buf: &mut Vec<u8>, value: &str) {
+        buf.push(value.len() as u8);
+        buf.extend_from_slice(value.as_bytes());
+    }
+
+    fn build_mixed_case_rowfmt_reply() -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&4_u16.to_le_bytes());
+
+        // 1. "USER_ID"
+        push_u8_str(&mut fmt, "USER_ID");
+        fmt.push(0x00);
+        fmt.extend_from_slice(&0_u32.to_le_bytes());
+        fmt.push(SybaseTypeId::Int4 as u8);
+        fmt.push(0);
+
+        // 2. "DisplayName"
+        push_u8_str(&mut fmt, "DisplayName");
+        fmt.push(0x00);
+        fmt.extend_from_slice(&0_u32.to_le_bytes());
+        fmt.push(SybaseTypeId::Int4 as u8);
+        fmt.push(0);
+
+        // 3. "ÜBER_COL" (non-ASCII Unicode)
+        push_u8_str(&mut fmt, "ÜBER_COL");
+        fmt.push(0x00);
+        fmt.extend_from_slice(&0_u32.to_le_bytes());
+        fmt.push(SybaseTypeId::Int4 as u8);
+        fmt.push(0);
+
+        // 4. "" (unnamed expression column)
+        push_u8_str(&mut fmt, "");
+        fmt.push(0x00);
+        fmt.extend_from_slice(&0_u32.to_le_bytes());
+        fmt.push(SybaseTypeId::Int4 as u8);
+        fmt.push(0);
+
+        let mut reply = Vec::new();
+        reply.push(0xEE);
+        reply.extend_from_slice(&(fmt.len() as u16).to_le_bytes());
+        reply.extend_from_slice(&fmt);
+        reply.push(0xD1);
+        reply.extend_from_slice(&1_i32.to_le_bytes());
+        reply.extend_from_slice(&2_i32.to_le_bytes());
+        reply.extend_from_slice(&3_i32.to_le_bytes());
+        reply.extend_from_slice(&4_i32.to_le_bytes());
+        push_done(&mut reply, DoneStatus::COUNT, 1);
+        reply
+    }
+
+    fn build_mixed_case_rowfmt2_reply() -> Vec<u8> {
+        let mut fmt2 = Vec::new();
+        fmt2.extend_from_slice(&3_u16.to_le_bytes());
+
+        for (label, name) in [
+            ("USER_ID", "USER_ID"),
+            ("DisplayName", "DisplayName"),
+            ("TotalCount", "RAW_COL"),
+        ] {
+            push_u8_str(&mut fmt2, label);
+            push_u8_str(&mut fmt2, "");
+            push_u8_str(&mut fmt2, "");
+            push_u8_str(&mut fmt2, "");
+            push_u8_str(&mut fmt2, name);
+            fmt2.extend_from_slice(&0_u32.to_le_bytes());
+            fmt2.extend_from_slice(&0_u32.to_le_bytes());
+            fmt2.push(SybaseTypeId::Int4 as u8);
+            fmt2.push(0);
+        }
+
+        let mut reply = Vec::new();
+        reply.push(0x61);
+        reply.extend_from_slice(&(fmt2.len() as u32).to_le_bytes());
+        reply.extend_from_slice(&fmt2);
+        reply.push(0xD1);
+        reply.extend_from_slice(&10_i32.to_le_bytes());
+        reply.extend_from_slice(&20_i32.to_le_bytes());
+        reply.extend_from_slice(&30_i32.to_le_bytes());
+        push_done(&mut reply, DoneStatus::COUNT, 1);
+        reply
+    }
+
+    #[tokio::test]
+    async fn rowfmt_lowercase_flag_controls_column_names_and_streaming_schema() {
+        for (lowercase, expected_rowfmt, expected_rowfmt2) in [
+            (
+                false,
+                vec!["USER_ID", "DisplayName", "ÜBER_COL", ""],
+                vec![
+                    ("USER_ID", "USER_ID"),
+                    ("DisplayName", "DisplayName"),
+                    ("TotalCount", "RAW_COL"),
+                ],
+            ),
+            (
+                true,
+                vec!["user_id", "displayname", "über_col", ""],
+                vec![
+                    ("user_id", "user_id"),
+                    ("displayname", "displayname"),
+                    ("totalcount", "raw_col"),
+                ],
+            ),
+        ] {
+            let cancel = Arc::new(SybaseCancelState::new());
+            let (mut session, mut peer) = connected_pair_with_lowercase(
+                cancel,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+                lowercase,
+            )
+            .await;
+
+            let server = tokio::spawn(async move {
+                let mut pkt = TdsPacketStream::new();
+                for reply in [
+                    build_mixed_case_rowfmt_reply(),
+                    build_mixed_case_rowfmt2_reply(),
+                    build_mixed_case_rowfmt2_reply(),
+                ] {
+                    let _ = pkt
+                        .read_full_message(&mut peer, DEFAULT_MAX_MESSAGE_BYTES)
+                        .await
+                        .expect("req");
+                    write_tds_message(&mut peer, PacketType::Reply, &reply, 4096)
+                        .await
+                        .expect("reply");
+                }
+            });
+
+            let mut streamed_rowfmt = Vec::new();
+            let summary1 = session
+                .execute_language_streaming(
+                    "SELECT USER_ID, DisplayName, ÜBER_COL, 4 FROM t",
+                    |cols| {
+                        streamed_rowfmt = cols.iter().map(|c| c.name.clone()).collect();
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .await
+                .expect("rowfmt query");
+            assert_eq!(streamed_rowfmt, expected_rowfmt);
+            let res_names1: Vec<&str> = summary1.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(res_names1, expected_rowfmt);
+
+            let mut streamed_rowfmt2 = Vec::new();
+            let _ = session
+                .execute_language_streaming(
+                    "SELECT USER_ID, DisplayName, RAW_COL AS TotalCount FROM t",
+                    |cols| {
+                        streamed_rowfmt2 = cols
+                            .iter()
+                            .map(|c| (c.label.clone(), c.name.clone()))
+                            .collect();
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .await
+                .expect("rowfmt2 streaming query");
+            let streamed_pairs2: Vec<(&str, &str)> = streamed_rowfmt2
+                .iter()
+                .map(|(l, n)| (l.as_str(), n.as_str()))
+                .collect();
+            assert_eq!(streamed_pairs2, expected_rowfmt2);
+
+            let res2 = session
+                .execute_language("SELECT USER_ID, DisplayName, RAW_COL AS TotalCount FROM t")
+                .await
+                .expect("rowfmt2 query");
+            let pairs2: Vec<(&str, &str)> = res2
+                .columns
+                .iter()
+                .map(|c| (c.label.as_str(), c.name.as_str()))
+                .collect();
+            assert_eq!(pairs2, expected_rowfmt2);
+
+            server.await.expect("server join");
+        }
     }
 }

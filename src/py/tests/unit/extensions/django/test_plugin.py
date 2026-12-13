@@ -9,7 +9,7 @@ import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from email.message import MIMEPart
-from types import ModuleType, SimpleNamespace
+from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import django
@@ -70,7 +70,11 @@ from vertebra.extensions.django import (
     offload_middlewares,
     vertebra_view,
 )
-from vertebra.extensions.django.fastpath import http_status_line
+from vertebra.extensions.django.fastpath import (
+    CompiledRoute,
+    dispatch_django_direct,
+    http_status_line,
+)
 from vertebra.extensions.django.mail import EmailConfig
 from vertebra.extensions.django.mcp import ToolRegistry, dispatch_mcp_request
 from vertebra.extensions.django.templatetags.vertebra_vite import vite_asset, vite_hmr_client
@@ -1462,3 +1466,104 @@ def test_vite_bridges_concurrent_register_get_and_clear() -> None:
                 future.result(timeout=15)
     finally:
         clear_vite_bridges()
+
+
+@pytest.mark.parametrize(
+    ("case_id", "pattern", "request_path", "expected_converters", "dispatch_params", "expected_body"),
+    [
+        (
+            "compiled_parameterized",
+            "orders/<int:order_id>/<slug:code>/",
+            "/orders/42/spring-sale/",
+            {"order_id": "int", "code": "slug"},
+            None,
+            {"order_id": 42, "order_id_type": "int", "code": "spring-sale", "code_type": "str"},
+        ),
+        (
+            "compiled_static",
+            "ping/",
+            "/ping/",
+            {},
+            None,
+            {"pong": True},
+        ),
+        (
+            "direct_construction",
+            "items/<int:item_id>/",
+            "/items/7/",
+            {"item_id": "int"},
+            {"item_id": "7"},
+            {"item_id": 7, "item_id_type": "int"},
+        ),
+        (
+            "unknown_path_param",
+            "extra/",
+            "/extra/",
+            {"known_id": "int"},
+            {"extra": "abc"},
+            {"extra": "abc", "extra_type": "str"},
+        ),
+    ],
+)
+def test_django_compiled_route_caches_immutable_param_converters_map(
+    case_id: str,
+    pattern: str,
+    request_path: str,
+    expected_converters: dict[str, str],
+    dispatch_params: dict[str, str] | None,
+    expected_body: dict[str, Any],
+) -> None:
+    """Verify CompiledRoute caches an immutable MappingProxyType converter map and skips empty path_params coercion."""
+
+    @vertebra_view(methods=("GET",))
+    def order_view(request: Request, order_id: int, code: str) -> dict[str, Any]:
+        _ = request
+        return {
+            "order_id": order_id,
+            "order_id_type": type(order_id).__name__,
+            "code": code,
+            "code_type": type(code).__name__,
+        }
+
+    @vertebra_view(methods=("GET",))
+    def ping_view(request: Request) -> dict[str, Any]:
+        _ = request
+        return {"pong": True}
+
+    @vertebra_view(methods=("GET",))
+    def direct_item_view(item_id: int) -> dict[str, Any]:
+        return {"item_id": item_id, "item_id_type": type(item_id).__name__}
+
+    @vertebra_view(methods=("GET",))
+    def extra_param_view(extra: str) -> dict[str, Any]:
+        return {"extra": extra, "extra_type": type(extra).__name__}
+
+    if case_id in {"compiled_parameterized", "compiled_static"}:
+        view_fn = order_view if case_id == "compiled_parameterized" else ping_view
+        dispatcher = DirectRouteDispatcher.from_app(
+            SimpleNamespace(urlpatterns=[_MockURLPattern(pattern, view_fn, name=case_id)])
+        )
+        assert dispatcher is not None
+        compiled = next(iter(dispatcher.routes.values()))
+        resp = dispatcher.dispatch(Request.from_parts(method="GET", path=request_path))
+    else:
+        target_view = direct_item_view if case_id == "direct_construction" else extra_param_view
+        converters = tuple(expected_converters.items())
+        compiled = CompiledRoute(
+            handler_id=99,
+            name=case_id,
+            pattern=pattern,
+            callback=target_view,
+            param_converters=converters,
+            accepts_request=False,
+            is_fastpath_eligible=True,
+        )
+        assert dispatch_params is not None
+        resp = dispatch_django_direct(compiled, Request.from_parts(method="GET", path=request_path), dispatch_params)
+
+    assert isinstance(compiled.param_converters_map, MappingProxyType)
+    assert dict(compiled.param_converters_map) == expected_converters
+    with pytest.raises(TypeError):
+        cast("Any", compiled.param_converters_map)["mutated"] = "str"
+    assert resp is not None
+    assert decode_json(bytes(resp.body)) == expected_body

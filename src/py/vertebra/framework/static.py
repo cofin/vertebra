@@ -17,6 +17,7 @@ from vertebra.build._assets import (
     is_protected_build_metadata_path,
 )
 from vertebra.framework._exceptions import NotFoundException
+from vertebra.framework._negotiation import rank_accepted_encodings
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework._router import Route
 from vertebra.server._offload import StaticMountOffloadSpec
@@ -35,11 +36,13 @@ __all__ = (
 
 _ROOT_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9:._-]*")
 
-_SIDECARS: tuple[tuple[str, str], ...] = (
-    (".zst", "zstd"),
-    (".br", "br"),
-    (".gz", "gzip"),
-)
+_SUPPORTED_ENCODINGS: tuple[str, ...] = ("zstd", "br", "gzip")
+
+_ENCODING_SUFFIXES: dict[str, str] = {
+    "zstd": ".zst",
+    "br": ".br",
+    "gzip": ".gz",
+}
 
 _MIME_TYPES: Final[dict[str, str]] = {
     ".html": "text/html; charset=utf-8",
@@ -267,33 +270,6 @@ def _resolve_safe_file(
     return None
 
 
-def _accepts_encoding(accept_encoding: str | None, target: str) -> bool:
-    """Return True when an Accept-Encoding header allows ``target`` with a positive q-value."""
-    if not accept_encoding:
-        return False
-    target_lower = target.lower()
-    for raw_item in accept_encoding.split(","):
-        segments = raw_item.strip().split(";")
-        token = segments[0].strip().lower()
-        if token != target_lower:
-            continue
-        allowed = True
-        for param in segments[1:]:
-            trimmed = param.strip()
-            if len(trimmed) >= 2 and trimmed[0] in ("q", "Q") and trimmed[1] == "=":
-                try:
-                    q_value = float(trimmed[2:].strip())
-                except ValueError:
-                    allowed = False
-                    break
-                if q_value <= 0.0:
-                    allowed = False
-                    break
-        if allowed:
-            return True
-    return False
-
-
 def _validate_sidecar_candidate(
     candidate: Path,
     canonical_root: Path,
@@ -324,12 +300,11 @@ def _negotiate_sidecar(
     *,
     follow_symlinks: bool = False,
 ) -> tuple[Path, str] | None:
-    """Select the highest-priority accepted precompressed sidecar (zstd > br > gzip)."""
+    """Select the highest-priority accepted precompressed sidecar by RFC 9110 q-value and zstd > br > gzip order."""
     if not accept_encoding:
         return None
-    for suffix, encoding in _SIDECARS:
-        if not _accepts_encoding(accept_encoding, encoding):
-            continue
+    for encoding in rank_accepted_encodings(accept_encoding, _SUPPORTED_ENCODINGS):
+        suffix = _ENCODING_SUFFIXES[encoding]
         logical_candidate = Path(f"{logical_path}{suffix}")
         verified = _validate_sidecar_candidate(
             logical_candidate,

@@ -150,6 +150,7 @@ pub struct SybaseClientConfig {
     pub connect_timeout: Duration,
     pub query_timeout: Duration,
     pub statement_cache_capacity: usize,
+    pub enable_lowercase_column_names: bool,
 }
 
 impl Default for SybaseClientConfig {
@@ -174,6 +175,7 @@ impl Default for SybaseClientConfig {
             connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
             query_timeout: Duration::from_millis(DEFAULT_QUERY_TIMEOUT_MS),
             statement_cache_capacity: 128,
+            enable_lowercase_column_names: false,
         }
     }
 }
@@ -198,6 +200,10 @@ impl fmt::Debug for SybaseClientConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("query_timeout", &self.query_timeout)
             .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .field(
+                "enable_lowercase_column_names",
+                &self.enable_lowercase_column_names,
+            )
             .finish()
     }
 }
@@ -256,6 +262,16 @@ fn hex_nibble(byte: u8) -> Result<u8, SybaseError> {
     }
 }
 
+fn parse_dsn_bool(raw: &str) -> Result<bool, SybaseError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(SybaseError::config(format!(
+            "invalid enable_lowercase_column_names value `{raw}`: expected true/false, 1/0, yes/no, or on/off"
+        ))),
+    }
+}
+
 impl SybaseClientConfig {
     /// Parse and validate a `sybase://` or `sybases://` DSN.
     pub fn from_dsn(dsn: &str) -> Result<Self, SybaseError> {
@@ -299,7 +315,7 @@ impl SybaseClientConfig {
         }
 
         for (key, value) in parsed.query_pairs() {
-            match key.as_ref() {
+            match key.to_ascii_lowercase().as_str() {
                 "tls_mode" | "sslmode" => {
                     cfg.tls_mode = SybaseTlsMode::parse(&value)?;
                 }
@@ -340,6 +356,9 @@ impl SybaseClientConfig {
                         ))
                     })?;
                     cfg.query_timeout = Duration::from_millis(ms);
+                }
+                "enable_lowercase_column_names" => {
+                    cfg.enable_lowercase_column_names = parse_dsn_bool(&value)?;
                 }
                 _ => {}
             }
@@ -522,5 +541,53 @@ mod tests {
                 .set_sql(),
             "SET TRANSACTION ISOLATION LEVEL 3"
         );
+    }
+
+    #[test]
+    fn enable_lowercase_column_names_defaults_to_false_and_parses_dsn_variants() {
+        assert!(!SybaseClientConfig::default().enable_lowercase_column_names);
+        let default_cfg = SybaseClientConfig::from_dsn("sybase://sa@db.local/master").unwrap();
+        assert!(!default_cfg.enable_lowercase_column_names);
+
+        for raw in ["true", "1", "yes", "on", "TRUE", "On"] {
+            let cfg = SybaseClientConfig::from_dsn(&format!(
+                "sybase://sa@db.local/master?enable_lowercase_column_names={raw}"
+            ))
+            .unwrap();
+            assert!(
+                cfg.enable_lowercase_column_names,
+                "expected `{raw}` to parse as true"
+            );
+        }
+
+        for raw in ["false", "0", "no", "off", "FALSE", "Off"] {
+            let cfg = SybaseClientConfig::from_dsn(&format!(
+                "sybase://sa@db.local/master?enable_lowercase_column_names={raw}"
+            ))
+            .unwrap();
+            assert!(
+                !cfg.enable_lowercase_column_names,
+                "expected `{raw}` to parse as false"
+            );
+        }
+
+        let upper_key = SybaseClientConfig::from_dsn(
+            "sybase://sa@db.local/master?ENABLE_LOWERCASE_COLUMN_NAMES=yes",
+        )
+        .unwrap();
+        assert!(upper_key.enable_lowercase_column_names);
+        assert!(format!("{upper_key:?}").contains("enable_lowercase_column_names: true"));
+
+        for bad in ["invalid", "maybe", "2", ""] {
+            let err = SybaseClientConfig::from_dsn(&format!(
+                "sybase://sa@db.local/master?enable_lowercase_column_names={bad}"
+            ))
+            .unwrap_err();
+            assert_eq!(err.kind, SybaseErrorKind::Interface);
+            assert!(
+                err.message
+                    .contains("invalid enable_lowercase_column_names value")
+            );
+        }
     }
 }

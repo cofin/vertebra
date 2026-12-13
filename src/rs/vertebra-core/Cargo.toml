@@ -28,7 +28,9 @@ twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_64
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true }
 crc32fast = { workspace = true, optional = true }
+futures = { workspace = true }
 http = { workspace = true }
+multer = { workspace = true }
 chrono = { workspace = true, optional = true }
 jsonwebtoken = { workspace = true }
 lz4_flex = { workspace = true, optional = true }

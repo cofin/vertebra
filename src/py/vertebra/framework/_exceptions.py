@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final
 
 from vertebra._vertebra import Headers, Request, Response
+from vertebra.framework._negotiation import negotiate_media_type
 from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
 
@@ -348,9 +349,14 @@ def create_debug_response(
     path = (request.path or "-") if request is not None else "-"
     req_id = _extract_request_id(request)
     lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
-    accept = _extract_header(request.headers, "accept").lower() if isinstance(request, Request) else ""
+    accept = _extract_header(request.headers, "accept") if isinstance(request, Request) else ""
+    media_type = negotiate_media_type(
+        accept,
+        ("application/json", "text/plain"),
+        default="application/json",
+    )
 
-    if "text/plain" in accept and "application/json" not in accept:
+    if media_type == "text/plain":
         text_body = f"{method} {path} -> {status} {type(exc).__qualname__}: {exc}\n\n{''.join(lines)}"
         return Response(
             status=status,

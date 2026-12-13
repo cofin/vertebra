@@ -10,6 +10,7 @@ import pytest
 from anyio import Event, create_task_group
 
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
+from vertebra._sybase import AsyncSybaseClient, SyncSybaseClient
 from vertebra._vertebra import NotFoundError, NotSupportedError, OperationalError, PoolExhaustedError
 from vertebra.db.adapters.sybase._async import AsyncSybaseDriver
 from vertebra.db.adapters.sybase._base import _SybaseDriverBase
@@ -631,3 +632,40 @@ def test_sybase_package_lazy_exports_do_not_import_native_module(
         assert callable(pkg.rewrite_sybase_placeholders)
     finally:
         reset_dependency_cache("vertebra._sybase")
+
+
+@pytest.mark.parametrize("client_cls", [SyncSybaseClient, AsyncSybaseClient])
+@pytest.mark.parametrize(
+    ("dsn", "kwargs", "expected"),
+    [
+        pytest.param(None, {}, False, id="default-opt-out"),
+        pytest.param(None, {"enable_lowercase_column_names": True}, True, id="explicit-true-kwarg"),
+        pytest.param(
+            "sybase://sa@127.0.0.1:5000/master?enable_lowercase_column_names=true",
+            {},
+            True,
+            id="dsn-query-param",
+        ),
+        pytest.param(
+            "sybase://sa@127.0.0.1:5000/master?enable_lowercase_column_names=true",
+            {"enable_lowercase_column_names": None},
+            True,
+            id="none-kwarg-preserves-dsn",
+        ),
+        pytest.param(
+            "sybase://sa@127.0.0.1:5000/master?enable_lowercase_column_names=true",
+            {"enable_lowercase_column_names": False},
+            False,
+            id="kwarg-overrides-dsn",
+        ),
+    ],
+)
+def test_native_sybase_client_enable_lowercase_column_names(
+    client_cls: type[SyncSybaseClient | AsyncSybaseClient],
+    dsn: str | None,
+    kwargs: dict[str, Any],
+    expected: bool,
+) -> None:
+    """Native Sybase clients default enable_lowercase_column_names to False and let kwargs override DSN."""
+    client = client_cls(**kwargs) if dsn is None else client_cls(dsn, **kwargs)
+    assert client.enable_lowercase_column_names is expected

@@ -1,16 +1,28 @@
 """Handler dispatch specification compilation, invoker builders, and protocol wrappers."""
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import inspect
 import types
-from collections.abc import Callable, Mapping, Sequence
-from typing import Annotated, Any, AnyStr, Literal, Union, cast, get_args, get_origin, get_type_hints
+from collections.abc import AsyncIterable, Callable, Iterator, Mapping, Sequence
+from datetime import timedelta
+from typing import Annotated, Any, AnyStr, Final, Literal, Union, cast, get_args, get_origin, get_type_hints
 
 import msgspec
 
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import GrpcResponseStream, Request, Response, TopicSubscription
+from vertebra.cache._backends import ttl_seconds
+from vertebra.framework._cache import (
+    CACHE_FOREVER,
+    CacheExpiration,
+    CompiledRouteCache,
+    ResponseCacheConfig,
+    _CachedResponseEnvelope,
+    decode_cached_response,
+    encode_cached_response,
+)
 from vertebra.framework._exceptions import HTTPException
 from vertebra.framework._router import (
     WEBSOCKET_METHOD,
@@ -33,6 +45,7 @@ from vertebra.framework.params import (
     apply_layer_parameters,
     compile_request_params,
 )
+from vertebra.framework.stores import BaseKeyValueStore, MemoryStore
 from vertebra.server._args import (
     _assemble_async_args,
     _assemble_sync_args,
@@ -73,11 +86,15 @@ from vertebra.server.responses import (
     _is_async_storage_response,
     _is_background_response,
     _make_special_middleware_sentinel,
+    _materialize_response,
     _media_type_content_type,
     _merge_special_response_headers,
     _to_str_header_pairs,
     get_worker_executor,
 )
+from vertebra.server.responses.media import TypeEncoders
+from vertebra.server.responses.streaming import _extract_streaming_response
+from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
 from vertebra.utils.type_guards import unwrap_type_alias
@@ -157,11 +174,14 @@ def compile_handler_spec(
             error_path=bound_route.path,
         )
     if bound_route is not None and bound_route.middleware:
-        return _wrap_route_middleware_spec(
+        spec = _wrap_route_middleware_spec(
             spec,
             bound_route.middleware,
             raise_server_exceptions=raise_server_exceptions,
         )
+    route_cache = _resolve_route_cache(handler, bound_route)
+    if route_cache is not None:
+        return _wrap_response_cache_spec(spec, route_cache)
     return spec
 
 
@@ -1393,4 +1413,283 @@ def _wrap_route_middleware_spec(
         is_async=True,
         sync_to_thread=False,
         invoker=_invoke_route_middleware,
+    )
+
+
+_CACHEABLE_FAST_TYPES: Final[tuple[type[Any], ...]] = (dict, list, str, bytes, int, float, bool)
+
+_UNCACHEABLE_RESPONSE_TYPE_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "ASGIFileResponse",
+        "ASGIStreamingResponse",
+        "ASGIStreamingSSEResponse",
+        "EventStream",
+        "FileResponse",
+        "PathSendResponse",
+        "SseResponse",
+        "StreamingResponse",
+        "StreamingStorageResponse",
+        "ZeroCopySendResponse",
+    }
+)
+
+
+def _resolve_route_cache(handler: Callable[..., Any], bound_route: Route | None) -> CompiledRouteCache | None:
+    """Resolve compiled route cache configuration from the handler or bound route."""
+    if bound_route is not None and bound_route.method == WEBSOCKET_METHOD:
+        return None
+    attached = getattr(handler, "__vertebra_response_cache__", None)
+    if isinstance(attached, CompiledRouteCache):
+        return attached
+    if bound_route is not None and bound_route.cache is not False:
+        config = ResponseCacheConfig()
+        return CompiledRouteCache(
+            config=config,
+            store=MemoryStore(),
+            expiration=bound_route.cache,
+            key_builder=bound_route.cache_key_builder or config.key_builder,
+        )
+    return None
+
+
+def _resolve_sync_memory_store(store: Any) -> tuple[Any, Any] | None:
+    """Return ``(backend, state)`` when ``store`` supports direct synchronous ``MemoryStore`` access."""
+    if not isinstance(store, MemoryStore) or store.driver is not None:
+        return None
+    store_type = type(store)
+    if (
+        store_type.get is not BaseKeyValueStore.get
+        or store_type.set is not BaseKeyValueStore.set
+        or store_type.delete is not BaseKeyValueStore.delete
+    ):
+        return None
+    instance_dict = getattr(store, "__dict__", None)
+    if instance_dict and ("get" in instance_dict or "set" in instance_dict or "delete" in instance_dict):
+        return None
+    cache = getattr(store, "_cache", None)
+    backend = getattr(cache, "_backend", None)
+    state = getattr(cache, "_state", None)
+    if backend is None or state is None or not hasattr(backend, "_get_sync"):
+        return None
+    return backend, state
+
+
+def _is_uncacheable_result(raw: Any, status_code: int) -> bool:
+    """Return True when ``raw`` is a stream, file, background, or offload return that must bypass caching."""
+    if raw is None or type(raw) in _CACHEABLE_FAST_TYPES or type(raw) is Response:
+        return False
+    if inspect.isgenerator(raw) or inspect.isasyncgen(raw) or isinstance(raw, AsyncIterable):
+        return True
+    if isinstance(raw, Iterator) and not isinstance(raw, (*_RAW_BUFFER_TYPES, str, Mapping, Sequence)):
+        return True
+    if isinstance(raw, (GrpcResponseStream, TopicSubscription, StreamingStorageResponse)):
+        return True
+    if isinstance(raw, tuple) and len(raw) == 3 and isinstance(raw[2], TopicSubscription):
+        return True
+    if _is_background_response(raw):
+        return True
+    if any(cls.__name__ in _UNCACHEABLE_RESPONSE_TYPE_NAMES for cls in type(raw).__mro__):
+        return True
+    return _extract_streaming_response(raw, default_status=status_code) is not None
+
+
+def _has_set_cookie_header(headers: Sequence[tuple[bytes, bytes]]) -> bool:
+    """Return True when any response header is ``set-cookie`` (case-insensitive)."""
+    return any(name.lower() == b"set-cookie" for name, _ in headers)
+
+
+def _resolve_cache_ttl(
+    expiration: CacheExpiration,
+    default_expiration: int,
+    request: Request,
+) -> int | timedelta | Literal[False] | None:
+    """Resolve effective TTL in seconds/timedelta, ``None`` for no expiry, or ``False`` to skip caching."""
+    if isinstance(expiration, bool):
+        return default_expiration if expiration else False
+    if expiration == CACHE_FOREVER:
+        return None
+    if isinstance(expiration, int):
+        return expiration
+    if callable(expiration):
+        resolved: Any = expiration(request)
+        if resolved is False:
+            return False
+        if resolved is True:
+            return default_expiration
+        if resolved is None or resolved == CACHE_FOREVER:
+            return None
+        if isinstance(resolved, (int, timedelta)):
+            return resolved
+    return False
+
+
+def _is_non_positive_ttl(ttl: int | timedelta) -> bool:
+    """Return True when ``ttl`` is zero or negative."""
+    if isinstance(ttl, timedelta):
+        return ttl.total_seconds() <= 0
+    return ttl <= 0
+
+
+def _decode_cached_envelope(raw_cached: Any) -> _CachedResponseEnvelope | None:
+    """Decode cached bytes into ``_CachedResponseEnvelope``, returning ``None`` on corrupt payloads."""
+    if not isinstance(raw_cached, (bytes, bytearray, memoryview)):
+        return None
+    try:
+        envelope = decode_cached_response(raw_cached)
+    except (msgspec.MsgspecError, TypeError, ValueError):
+        return None
+    if not (100 <= envelope.status <= 599):
+        return None
+    return envelope
+
+
+def _build_cached_hit_response(raw_cached: Any, request_id: int) -> Response | None:
+    """Reconstruct a native ``Response`` from valid cached bytes, or ``None`` when corrupt."""
+    envelope = _decode_cached_envelope(raw_cached)
+    if envelope is None:
+        return None
+    headers = list(envelope.headers) if envelope.headers else None
+    return Response(
+        status=envelope.status,
+        body=envelope.body,
+        headers=headers,
+        request_id=request_id,
+    )
+
+
+def _materialize_cached_response(
+    raw: Any,
+    request_id: int,
+    status_code: int,
+    content_type: ResponseContentType,
+    type_encoders: TypeEncoders,
+) -> Response:
+    """Materialize a cacheable handler result into a native ``Response`` with route content types."""
+    prepared = _apply_content_type(raw, request_id, status_code, content_type, type_encoders)
+    if prepared is None and status_code in {204, 304}:
+        return Response(status=status_code, body=b"", request_id=request_id)
+    return _materialize_response(prepared, request_id, status_code, type_encoders)
+
+
+def _prepare_cache_write(
+    raw: Any,
+    request: Request,
+    *,
+    status_code: int,
+    content_type: ResponseContentType,
+    type_encoders: TypeEncoders,
+    response_filter: Callable[[int], bool],
+    expiration: CacheExpiration,
+    default_expiration: int,
+) -> tuple[Any, bytes | None, int | timedelta | None]:
+    """Return ``(dispatch_value, encoded_payload, ttl)`` skipping uncacheable or filtered responses."""
+    if _is_uncacheable_result(raw, status_code):
+        return raw, None, None
+    response = _materialize_cached_response(
+        raw,
+        request.request_id,
+        status_code,
+        content_type,
+        type_encoders,
+    )
+    raw_headers = response.headers
+    if not response_filter(response.status) or _has_set_cookie_header(raw_headers):
+        return response, None, None
+    ttl = _resolve_cache_ttl(expiration, default_expiration, request)
+    if ttl is False or (ttl is not None and _is_non_positive_ttl(ttl)):
+        return response, None, None
+    str_headers = _to_str_header_pairs(raw_headers)
+    payload = encode_cached_response(response.status, str_headers, response.body)
+    return response, payload, ttl
+
+
+def _wrap_response_cache_spec(spec: HandlerSpec, route_cache: CompiledRouteCache) -> HandlerSpec:
+    """Wrap a compiled ``HandlerSpec`` invoker with sync-memory or async store response caching."""
+    base_invoker = spec.invoker
+    base_is_async = spec.is_async
+    base_in_thread = spec.sync_to_thread
+    status_code = spec.status_code
+    content_type = spec.content_type
+    type_encoders = spec.exception_context.type_encoders if spec.exception_context is not None else None
+    config = route_cache.config
+    store = route_cache.store
+    expiration = route_cache.expiration
+    key_builder = route_cache.key_builder
+    response_filter = config.cache_response_filter
+    default_expiration = config.default_expiration
+
+    sync_memory = None if base_is_async else _resolve_sync_memory_store(store)
+    if sync_memory is not None:
+        memory_backend, memory_state = sync_memory
+
+        def _invoke_cached_sync(request: Request) -> Any:
+            key = key_builder(request)
+            raw_cached = memory_backend._get_sync(key)
+            if raw_cached is not None:
+                cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
+                if cached_resp is not None:
+                    return cached_resp
+                with contextlib.suppress(Exception):
+                    memory_state.delete(key)
+            raw = base_invoker(request)
+            result, payload, ttl = _prepare_cache_write(
+                raw,
+                request,
+                status_code=status_code,
+                content_type=content_type,
+                type_encoders=type_encoders,
+                response_filter=response_filter,
+                expiration=expiration,
+                default_expiration=default_expiration,
+            )
+            if payload is not None:
+                memory_state.set(key, payload, ttl_seconds(ttl) if ttl is not None else None)
+            return result
+
+        return msgspec.structs.replace(
+            spec,
+            invoker=_name_invoker(_invoke_cached_sync, "_invoke_cached_sync"),
+            arg_resolver=None,
+        )
+
+    async def _invoke_cached_async(request: Request) -> Any:
+        key = key_builder(request)
+        raw_cached = await store.get(key)
+        if raw_cached is not None:
+            cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
+            if cached_resp is not None:
+                return cached_resp
+            with contextlib.suppress(Exception):
+                await store.delete(key)
+        if base_is_async:
+            raw = await base_invoker(request)
+        elif base_in_thread:
+            raw = await asyncio.get_running_loop().run_in_executor(
+                get_worker_executor(),
+                functools.partial(contextvars.copy_context().run, base_invoker, request),
+            )
+        else:
+            raw = base_invoker(request)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        result, payload, ttl = _prepare_cache_write(
+            raw,
+            request,
+            status_code=status_code,
+            content_type=content_type,
+            type_encoders=type_encoders,
+            response_filter=response_filter,
+            expiration=expiration,
+            default_expiration=default_expiration,
+        )
+        if payload is not None:
+            await store.set(key, payload, expires_in=ttl)
+        return result
+
+    return msgspec.structs.replace(
+        spec,
+        is_async=True,
+        sync_to_thread=False,
+        invoker=_name_invoker(_invoke_cached_async, "_invoke_cached_async"),
+        arg_resolver=None,
     )

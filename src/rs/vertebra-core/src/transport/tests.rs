@@ -86,6 +86,7 @@ fn transport_node_method_names() {
         (6, "OPTIONS"),
         (7, "TRACE"),
         (8, "CONNECT"),
+        (9, "QUERY"),
         (255, "UNKNOWN"),
     ] {
         let node = TransportNode {
@@ -790,6 +791,9 @@ fn custom_method_tags_roundtrip_and_validation() {
         ("trace", 7),
         ("CONNECT", 8),
         ("connect", 8),
+        ("QUERY", 9),
+        ("query", 9),
+        ("Query", 9),
         ("PROPFIND", METHOD_TAG_CUSTOM),
         ("MKCOL", METHOD_TAG_CUSTOM),
         ("PURGE", METHOD_TAG_CUSTOM),
@@ -980,4 +984,46 @@ fn custom_method_tags_roundtrip_and_validation() {
             "custom method out of bounds"
         ))
     ));
+}
+
+#[test]
+fn query_method_tag_and_body_roundtrip() {
+    let body = bytes::Bytes::from_static(br#"{"filter":{"active":true}}"#);
+    let req = InProcessRequest::new(
+        method_tag_from_str("QUERY"),
+        1,
+        7,
+        21,
+        bytes::Bytes::from_static(b"/search"),
+        bytes::Bytes::new(),
+        bytes::Bytes::new(),
+        body.clone(),
+        bytes::Bytes::new(),
+    );
+    assert_eq!(req.node.method_tag, 9);
+    assert_eq!(req.node.custom_method_len, 0);
+
+    let inproc = BatchSnapshot::from_inprocess(vec![req]);
+    assert_eq!(inproc.node(0).method_tag, 9);
+    assert_eq!(inproc.node(0).custom_method_len, 0);
+    assert_eq!(inproc.method(0), "QUERY");
+    assert!(matches!(
+        inproc.method_cow(0),
+        std::borrow::Cow::Borrowed("QUERY")
+    ));
+    assert_eq!(inproc.body(0), body.as_ref());
+
+    let mut wire = vec![0u8; inproc.serialized_size()];
+    let written = inproc.serialize_into(&mut wire);
+    assert_eq!(written, wire.len());
+
+    let slab_snap = BatchSnapshot::deserialize_from(&wire).expect("slab deserialize");
+    assert_eq!(slab_snap.node(0).method_tag, 9);
+    assert_eq!(slab_snap.node(0).custom_method_len, 0);
+    assert_eq!(slab_snap.method(0), "QUERY");
+    assert!(matches!(
+        slab_snap.method_cow(0),
+        std::borrow::Cow::Borrowed("QUERY")
+    ));
+    assert_eq!(slab_snap.body(0), body.as_ref());
 }

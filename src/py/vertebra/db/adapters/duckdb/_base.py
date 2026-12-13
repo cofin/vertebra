@@ -98,8 +98,30 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
     ) -> tuple[DuckDBConfig, tuple[DuckDBSecretConfig, ...], tuple[DuckDBSecretConfig, ...], tuple[str, ...]]:
         """Validate `config` and return `(resolved, normalized_secrets, dynamic_secrets, bootstrap_statements)`."""
         resolved = config or DuckDBConfig()
-        if int(resolved.pool_max_size) <= 0:
+        raw_max = resolved.pool_max_size
+        if isinstance(raw_max, bool):
+            msg = "DuckDB pool_max_size must be a positive integer"
+            raise InterfaceError(msg)
+        max_size = int(raw_max)
+        if max_size <= 0:
             msg = "DuckDB pool_max_size must be at least 1"
+            raise InterfaceError(msg)
+        raw_min = resolved.pool_min_size
+        if isinstance(raw_min, bool):
+            msg = "DuckDB pool_min_size must be a positive integer"
+            raise InterfaceError(msg)
+        min_size = int(raw_min)
+        if min_size < 1:
+            msg = "DuckDB pool_min_size must be at least 1"
+            raise InterfaceError(msg)
+        if min_size > max_size:
+            msg = "DuckDB pool_min_size must not exceed pool_max_size"
+            raise InterfaceError(msg)
+        raw_recycle: Any = resolved.pool_recycle_seconds
+        if raw_recycle is not None and (
+            isinstance(raw_recycle, bool) or not isinstance(raw_recycle, int) or raw_recycle < 1
+        ):
+            msg = "DuckDB pool_recycle_seconds must be a positive integer"
             raise InterfaceError(msg)
         normalized_secrets = resolved.normalized_secrets()
         dynamic_secrets = tuple(s for s in normalized_secrets if s.value_provider is not None)
@@ -115,7 +137,9 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
         init_stmts.extend(self.config.init_statements)
         return {
             "read_only": self.config.read_only,
+            "min_connections": int(self.config.pool_min_size),
             "max_connections": int(self.config.pool_max_size),
+            "pool_recycle_seconds": self.config.pool_recycle_seconds,
             "max_memory_bytes": max(1, int(self.config.memory_limit_mb)) * 1024 * 1024,
             "threads": max(1, int(self.config.threads)),
             "temp_directory": self.config.temp_directory,

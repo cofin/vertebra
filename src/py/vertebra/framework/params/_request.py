@@ -2,14 +2,15 @@
 
 import operator
 import re
-import types
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, Final, NewType, TypeAliasType, get_args, get_origin
 from urllib.parse import parse_qsl
 
 import msgspec
 
-from vertebra.framework.params._declaration import _allows_none, _is_sequence_type
+from vertebra.framework._exceptions import PayloadTooLargeException
+from vertebra.framework.params._declaration import _allows_none, _attach_merged_meta, _is_sequence_type
 from vertebra.framework.params._markers import (
     _DEFAULT_BODY_MEDIA_TYPE,
     ParamConflictError,
@@ -18,23 +19,25 @@ from vertebra.framework.params._markers import (
     _constraint_signature,
     _parse_msgspec_error,
 )
+from vertebra.framework.params._multipart import decode_multipart_body, is_multipart_upload_annotation
 from vertebra.framework.security._surface import _parse_cookies
-from vertebra.utils.serializers import TypeCodecRegistry
+from vertebra.utils.serializers import TypeCodecRegistry, get_pydantic_type_adapter
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
-
     from vertebra._vertebra import Request
     from vertebra.framework.params._declaration import ParamDeclaration
     from vertebra.framework.params._markers import ParameterKwarg, ParamKey
     from vertebra.utils.serializers import TypeCodecPlan
+
+type TypeDecoderEntry = tuple[Callable[[Any], bool], Callable[[Any, Any], Any]]
+type TypeDecodersInput = Sequence[TypeDecoderEntry] | Mapping[Any, Callable[[Any], Any]] | None
 
 __all__ = (
     "RequestParams",
     "compile_request_params",
 )
 
-_EMPTY_MAPPING: "Final[Mapping[str, Any]]" = MappingProxyType({})
+_EMPTY_MAPPING: Final[Mapping[str, Any]] = MappingProxyType({})
 _DIRECT_HEADER_LOOKUP_LIMIT: Final[int] = 4
 
 
@@ -44,6 +47,7 @@ class RequestParams:
     __slots__ = (
         "_body_plan",
         "_cookie_decls",
+        "_dec_hook",
         "_field_keys_by_name",
         "_header_decls",
         "_path_decls",
@@ -80,6 +84,7 @@ class RequestParams:
         validation_struct: type[msgspec.Struct] | None,
         body_declaration: "ParamDeclaration | None",
         body_plan: "TypeCodecPlan | None",
+        dec_hook: Callable[[type[Any], Any], Any] | None = None,
     ) -> None:
         """Initialize the precompiled parameter extraction and validation plan."""
         self.declarations = declarations
@@ -88,6 +93,7 @@ class RequestParams:
         self.validation_struct = validation_struct
         self.body_declaration = body_declaration
         self._body_plan = body_plan
+        self._dec_hook = dec_hook
         self._field_keys_by_name: dict[str, ParamKey] = {
             field_name: key for key, field_name in self.field_names_by_key.items()
         }
@@ -190,8 +196,12 @@ class RequestParams:
             _assign_map(cookie_decls, _parse_cookies(request.headers.get_all("cookie")), raw, result)
 
         if validation_struct is not None:
+            dec_hook = self._dec_hook
             try:
-                validated_obj = msgspec.convert(raw, type=validation_struct, strict=False)
+                if dec_hook is None:
+                    validated_obj = msgspec.convert(raw, type=validation_struct, strict=False)
+                else:
+                    validated_obj = msgspec.convert(raw, type=validation_struct, strict=False, dec_hook=dec_hook)
             except msgspec.ValidationError as exc:
                 raise _build_param_validation_error(exc, self._field_keys_by_name) from exc
             for key, field_name in self._validated_entries:
@@ -248,6 +258,7 @@ class RequestParams:
         )
         use_direct_headers = len(header_fields) <= _DIRECT_HEADER_LOOKUP_LIMIT
         field_keys_by_name = self._field_keys_by_name
+        dec_hook = self._dec_hook
         convert = msgspec.convert
         validation_error = msgspec.ValidationError
 
@@ -304,7 +315,10 @@ class RequestParams:
                             raw[field_name] = val
 
             try:
-                validated_obj = convert(raw, type=validation_struct, strict=False)
+                if dec_hook is None:
+                    validated_obj = convert(raw, type=validation_struct, strict=False)
+                else:
+                    validated_obj = convert(raw, type=validation_struct, strict=False, dec_hook=dec_hook)
             except validation_error as exc:
                 raise _build_param_validation_error(exc, field_keys_by_name) from exc
 
@@ -349,14 +363,31 @@ class RequestParams:
             return None
 
         effective_media = decl.media_type or _lookup_request_content_type(request)
+        request_ct = _lookup_request_content_type(request)
+        is_multipart = (
+            "multipart/form-data" in effective_media.lower()
+            or is_multipart_upload_annotation(target_type)
+            or (decl.multipart_form_part_limit is not None and "multipart/form-data" in request_ct.lower())
+        )
 
         if len(request.body_view) == 0:
-            if decl.has_default:
-                return decl.default if decl.default_factory is None else decl.default_factory()
-            if _allows_none(target_type):
-                return None
+            has_missing_boundary_ct = (
+                is_multipart and "multipart/form-data" in request_ct.lower() and "boundary=" not in request_ct.lower()
+            )
+            if not has_missing_boundary_ct:
+                if decl.has_default:
+                    return decl.default if decl.default_factory is None else decl.default_factory()
+                if _allows_none(target_type):
+                    return None
 
         try:
+            if is_multipart:
+                return decode_multipart_body(
+                    request,
+                    target_type,
+                    part_limit=decl.multipart_form_part_limit,
+                    optional=_allows_none(target_type) or (decl.has_default and decl.default is None),
+                )
             if "x-www-form-urlencoded" in effective_media:
                 raw_bytes = bytes(request.body_view)
                 form_dict = dict(parse_qsl(raw_bytes.decode("utf-8"), keep_blank_values=True))
@@ -364,9 +395,16 @@ class RequestParams:
                     return form_dict
                 return msgspec.convert(form_dict, type=target_type, strict=False)
             return plan.decode_request(request, format=effective_media)
-        except ParamValidationError:
+        except (ParamValidationError, PayloadTooLargeException):
             raise
         except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError, UnicodeDecodeError) as exc:
+            pydantic_entries = _extract_pydantic_validation_entries(exc, source="body")
+            if pydantic_entries:
+                raise ParamValidationError(
+                    pydantic_entries[0]["message"],
+                    errors=pydantic_entries,
+                    status_code=400,
+                ) from exc
             raw_message = str(exc)
             if isinstance(exc, msgspec.ValidationError):
                 clean_message, key = _parse_msgspec_error(raw_message)
@@ -384,6 +422,8 @@ class RequestParams:
 
 def compile_request_params(
     declarations: "Sequence[ParamDeclaration]",
+    *,
+    type_decoders: TypeDecodersInput = None,
 ) -> RequestParams:
     """Merge declarations across handlers, providers, and layers into one startup validation plan."""
     all_decls = tuple(declarations)
@@ -404,6 +444,7 @@ def compile_request_params(
     struct_fields: list[tuple[Any, ...]] = []
     body_declaration: ParamDeclaration | None = None
     body_plan: TypeCodecPlan | None = None
+    needs_custom_dec_hook = bool(type_decoders)
 
     for idx, decl in enumerate(canonical_decls):
         if decl.location == "body":
@@ -417,6 +458,9 @@ def compile_request_params(
 
         if decl.skip_validation:
             continue
+
+        if not needs_custom_dec_hook and _contains_custom_pydantic_param_type(decl.annotation):
+            needs_custom_dec_hook = True
 
         field_name = f"p_{idx}"
         field_names_by_key[decl.param_key] = field_name
@@ -439,6 +483,8 @@ def compile_request_params(
             kw_only=True,
         )
 
+    dec_hook = _build_dec_hook(type_decoders) if needs_custom_dec_hook else None
+
     return RequestParams(
         declarations=all_decls,
         canonical_declarations=canonical_decls,
@@ -446,6 +492,7 @@ def compile_request_params(
         validation_struct=validation_struct,
         body_declaration=body_declaration,
         body_plan=body_plan,
+        dec_hook=dec_hook,
     )
 
 
@@ -499,8 +546,32 @@ def _merge_compatible_declarations(
         if existing_mt != incoming_mt:
             msg = f"Conflicting body media types: {existing_mt!r} vs {incoming_mt!r}"
             raise ParamConflictError(msg)
-        if existing.media_type is None and incoming.media_type is not None:
-            return incoming
+        if (
+            existing.body_kwarg is not None
+            and incoming.body_kwarg is not None
+            and existing.body_kwarg != incoming.body_kwarg
+        ):
+            msg = f"Conflicting BodyKwarg descriptors: {existing.body_kwarg!r} vs {incoming.body_kwarg!r}"
+            raise ParamConflictError(msg)
+        merged_media_type = existing.media_type if existing.media_type is not None else incoming.media_type
+        merged_body_kwarg = existing.body_kwarg if existing.body_kwarg is not None else incoming.body_kwarg
+        merged_limit = (
+            existing.multipart_form_part_limit
+            if existing.multipart_form_part_limit is not None
+            else incoming.multipart_form_part_limit
+        )
+        if (
+            merged_media_type == existing.media_type
+            and merged_body_kwarg == existing.body_kwarg
+            and merged_limit == existing.multipart_form_part_limit
+        ):
+            return existing
+        return msgspec.structs.replace(
+            existing,
+            media_type=merged_media_type,
+            body_kwarg=merged_body_kwarg,
+            multipart_form_part_limit=merged_limit,
+        )
 
     return existing
 
@@ -509,18 +580,82 @@ def _build_constrained_field_type(annotation: Any, marker: "ParameterKwarg | Non
     """Attach cached ``msgspec.Meta`` validation constraints onto annotation when present."""
     if marker is None:
         return annotation
-    meta = marker._msgspec_meta()
-    if meta is None:
-        return annotation
+    return _attach_merged_meta(annotation, marker._msgspec_meta())
+
+
+def _contains_custom_pydantic_param_type(annotation: Any, seen: set[int] | None = None) -> bool:
+    """Return True when ``annotation`` or a nested arm/element defines a Pydantic validator or core schema."""
+    if seen is None:
+        seen = set()
+    obj_id = id(annotation)
+    if obj_id in seen:
+        return False
+    seen.add(obj_id)
+
+    if isinstance(annotation, TypeAliasType):
+        return _contains_custom_pydantic_param_type(annotation.__value__, seen)
+    if isinstance(annotation, NewType):
+        return _contains_custom_pydantic_param_type(annotation.__supertype__, seen)
 
     origin = get_origin(annotation)
-    if origin in (Union, types.UnionType):
+    if origin is Annotated:
         args = get_args(annotation)
-        non_none = [arg for arg in args if arg is not type(None)]
-        if len(non_none) == 1 and len(non_none) < len(args):
-            constrained: Any = Annotated[non_none[0], meta]
-            return constrained | None
-    return Annotated[annotation, meta]
+        return bool(args) and _contains_custom_pydantic_param_type(args[0], seen)
+    if isinstance(origin, TypeAliasType):
+        return _contains_custom_pydantic_param_type(origin.__value__, seen) or any(
+            _contains_custom_pydantic_param_type(arg, seen)
+            for arg in get_args(annotation)
+            if arg is not type(None) and arg is not Ellipsis
+        )
+
+    if isinstance(annotation, type):
+        return hasattr(annotation, "__get_pydantic_core_schema__") or hasattr(annotation, "__pydantic_validator__")
+
+    if origin is not None:
+        if isinstance(origin, type) and (
+            hasattr(origin, "__get_pydantic_core_schema__") or hasattr(origin, "__pydantic_validator__")
+        ):
+            return True
+        return any(
+            _contains_custom_pydantic_param_type(arg, seen)
+            for arg in get_args(annotation)
+            if arg is not type(None) and arg is not Ellipsis
+        )
+    return False
+
+
+def _build_dec_hook(type_decoders: TypeDecodersInput) -> Callable[[type[Any], Any], Any]:
+    """Build a msgspec ``dec_hook`` evaluating ``type_decoders`` before Pydantic lax decoding."""
+    if isinstance(type_decoders, Mapping):
+        decoder_map: dict[Any, Callable[[Any], Any]] = dict(type_decoders)
+        decoder_entries: tuple[TypeDecoderEntry, ...] = ()
+    elif type_decoders is not None:
+        decoder_map = {}
+        decoder_entries = tuple(type_decoders)
+    else:
+        decoder_map = {}
+        decoder_entries = ()
+
+    def _dec_hook(target_type: type[Any], obj: Any) -> Any:
+        if decoder_map:
+            exact_decoder = decoder_map.get(target_type)
+            if exact_decoder is not None:
+                return exact_decoder(obj)
+        if decoder_entries:
+            for predicate, decoder in decoder_entries:
+                if predicate(target_type):
+                    return decoder(target_type, obj)
+
+        validator = getattr(target_type, "__pydantic_validator__", None)
+        if validator is not None:
+            return validator.validate_python(obj, strict=False)
+        if hasattr(target_type, "__get_pydantic_core_schema__"):
+            return get_pydantic_type_adapter(target_type).validate_python(obj, strict=False)
+
+        msg = f"Objects of type {target_type!r} are not supported"
+        raise NotImplementedError(msg)
+
+    return _dec_hook
 
 
 def _copy_default_factory(snapshot: Any) -> "Callable[[], Any]":
@@ -588,6 +723,48 @@ def _resolve_missing_skip_validation(decl: "ParamDeclaration") -> Any:
     )
 
 
+def _format_pydantic_loc(loc: Sequence[Any], *, prefix: str | None = None) -> str | None:
+    """Format a Pydantic ``ValidationError`` ``loc`` tuple into bracketed dot notation."""
+    parts: list[str] = [prefix] if prefix else []
+    for segment in loc:
+        if isinstance(segment, int) and not isinstance(segment, bool):
+            if parts:
+                parts[-1] = f"{parts[-1]}[{segment}]"
+            else:
+                parts.append(f"[{segment}]")
+        else:
+            parts.append(str(segment))
+    return ".".join(parts) if parts else None
+
+
+def _extract_pydantic_validation_entries(
+    exc: BaseException,
+    *,
+    source: str,
+    prefix: str | None = None,
+) -> tuple[dict[str, Any], ...] | None:
+    """Extract structured Litestar-compatible error entries from a Pydantic ``ValidationError``."""
+    if type(exc).__name__ != "ValidationError":
+        return None
+    errors_fn = getattr(exc, "errors", None)
+    if not callable(errors_fn):
+        return None
+    raw_errors: Any = errors_fn()
+    if not raw_errors:
+        return None
+    entries: list[dict[str, Any]] = []
+    for item in raw_errors:
+        entry: dict[str, Any] = {
+            "message": str(item.get("msg", "")),
+            "source": source,
+        }
+        key = _format_pydantic_loc(item.get("loc", ()), prefix=prefix)
+        if key is not None:
+            entry["key"] = key
+        entries.append(entry)
+    return tuple(entries) if entries else None
+
+
 def _build_param_validation_error(
     exc: msgspec.ValidationError,
     field_keys_by_name: "Mapping[str, ParamKey]",
@@ -603,6 +780,18 @@ def _build_param_validation_error(
             if field_name in field_keys_by_name and (not subpath or subpath[0] in ".["):
                 location, wire_name = field_keys_by_name[field_name]
                 resolved_key = f"{wire_name}{subpath}"
+                if exc.__cause__ is not None:
+                    pydantic_entries = _extract_pydantic_validation_entries(
+                        exc.__cause__,
+                        source=location,
+                        prefix=resolved_key,
+                    )
+                    if pydantic_entries:
+                        return ParamValidationError(
+                            pydantic_entries[0]["message"],
+                            errors=pydantic_entries,
+                            status_code=400,
+                        )
                 resolved_message = clean_message.replace(f"`{field_name}`", f"`{wire_name}`")
                 return ParamValidationError(
                     resolved_message,

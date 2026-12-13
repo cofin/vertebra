@@ -9,12 +9,14 @@ from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, NotRequired, TypedDict, cast
+from typing import Annotated, Any, NotRequired, TypedDict, cast
 from uuid import UUID
 
+import attrs
 import msgspec
 import pydantic
 import pytest
+from pydantic_core import core_schema
 
 from vertebra.db.adapters.bigquery.core import BigQueryCore
 from vertebra.db.adapters.spanner.core import SpannerCore
@@ -35,11 +37,21 @@ from vertebra.framework.openapi import (
     render_scalar_html,
     render_swagger_html,
 )
-from vertebra.typing import UNSET, CamelizedBaseStruct, Empty
+from vertebra.typing import UNSET, CamelizedBaseStruct, Empty, MissingDependencyError
 from vertebra.utils import schema as schema_mod
 from vertebra.utils.dispatch import TypeDispatcher
 from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema, to_value_type, transform_dict_keys
+from vertebra.utils.serializers import _pydantic as pydantic_mod
 from vertebra.utils.serializers import schema_components
+from vertebra.utils.serializers._pydantic import (
+    get_pydantic_list_adapter,
+    get_pydantic_serializer,
+    get_pydantic_type_adapter,
+    get_pydantic_validator,
+    has_pydantic_core_schema,
+    is_pydantic_dataclass_type,
+    is_pydantic_schema_type,
+)
 from vertebra.utils.text import camelize, kebabize, snake_case
 from vertebra.utils.type_converters import (
     build_decimal_converter,
@@ -57,6 +69,7 @@ from vertebra.utils.type_guards import (
     is_coroutine_callable,
     is_generator_callable,
     is_msgspec_struct_type,
+    is_pydantic_model,
     is_pydantic_model_type,
     is_readable,
     is_schema,
@@ -910,3 +923,381 @@ def test_type_dispatcher_concurrent_lookup_and_registration() -> None:
         assert dispatcher[cls] == f"custom-{cls.__name__}"
     assert dispatcher[_Bulldog] == "dog"
     assert _Unrelated not in dispatcher
+
+
+class _PlainCustomRow:
+    def __init__(self, *, user_id: int, user_name: str) -> None:
+        self.user_id = user_id
+        self.user_name = user_name
+
+
+class _SampleRootModel(pydantic.RootModel[int]):
+    pass
+
+
+@pydantic.dataclasses.dataclass
+class _SamplePydanticDataclass:
+    user_id: int
+    user_name: str
+
+
+class _CustomCoreSchemaValue:
+    def __init__(self, raw: int) -> None:
+        self.raw = raw
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _CustomCoreSchemaValue) and self.raw == other.raw
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls,
+        _source_type: Any,
+        _handler: Any,
+    ) -> core_schema.CoreSchema:
+        return core_schema.no_info_after_validator_function(cls, core_schema.int_schema())
+
+
+@attrs.define
+class _FlatAttrsRow:
+    user_id: int
+    user_name: str
+
+
+@dataclasses.dataclass
+class _ChildDataclass:
+    code: str
+
+
+@attrs.define
+class _ChildAttrs:
+    code: str
+
+
+class _StructWithNestedDataclass(msgspec.Struct):
+    child: _ChildDataclass
+
+
+class _StructWithNestedStruct(msgspec.Struct):
+    child: _SampleStruct
+
+
+class _StructWithNestedPydantic(msgspec.Struct):
+    child: _SamplePydanticModel
+
+
+@dataclasses.dataclass
+class _DataclassWithNestedDataclass:
+    child: _ChildDataclass
+
+
+@dataclasses.dataclass
+class _DataclassWithNestedStruct:
+    child: _SampleStruct
+
+
+@dataclasses.dataclass
+class _DataclassWithNestedPydantic:
+    child: _SamplePydanticModel
+
+
+@dataclasses.dataclass
+class _DataclassWithListChild:
+    children: list[_ChildDataclass]
+
+
+_DataclassWithUnresolvableHint = dataclasses.make_dataclass(
+    "_DataclassWithUnresolvableHint",
+    [("child", "_MissingForwardRef")],
+)
+
+
+@attrs.define
+class _AttrsWithNestedAttrs:
+    child: _ChildAttrs
+
+
+@attrs.define
+class _AttrsWithNestedDataclass:
+    child: _ChildDataclass
+
+
+_AttrsWithUnresolvableHint = attrs.make_class(
+    "_AttrsWithUnresolvableHint",
+    {"child": attrs.field(type=cast("Any", "_MissingForwardRef"))},
+)
+
+
+class _RecursivePydanticNode(pydantic.BaseModel):
+    value: int
+    child: "_RecursivePydanticNode | None" = None
+
+
+type _RecursiveTreeAlias = int | list["_RecursiveTreeAlias"]
+type _PydanticModelAlias = _SamplePydanticModel
+
+
+@pytest.mark.parametrize(
+    ("schema_target", "expected"),
+    [
+        (_SampleStruct, True),
+        (_SampleDataclass, True),
+        (_FlatAttrsRow, True),
+        (_PlainCustomRow, True),
+        (_SamplePydanticModel, False),
+        (_SampleRootModel, False),
+        (_SamplePydanticDataclass, False),
+        (_CustomCoreSchemaValue, False),
+        (_SampleTypedDict, False),
+        (_SampleCamelStruct, False),
+        (_StructWithNestedDataclass, False),
+        (_StructWithNestedStruct, False),
+        (_StructWithNestedPydantic, False),
+        (_DataclassWithNestedDataclass, False),
+        (_DataclassWithNestedStruct, False),
+        (_DataclassWithNestedPydantic, False),
+        (_DataclassWithListChild, False),
+        (_DataclassWithUnresolvableHint, False),
+        (_AttrsWithNestedAttrs, False),
+        (_AttrsWithNestedDataclass, False),
+        (_AttrsWithUnresolvableHint, False),
+        (list[int], False),
+    ],
+    ids=[
+        "flat-msgspec-struct",
+        "flat-dataclass",
+        "flat-attrs",
+        "plain-custom-class",
+        "pydantic-basemodel",
+        "pydantic-rootmodel",
+        "pydantic-dataclass",
+        "pydantic-custom-core-schema",
+        "typed-dict",
+        "renamed-msgspec-struct",
+        "msgspec-nested-dataclass",
+        "msgspec-nested-struct",
+        "msgspec-nested-pydantic",
+        "dataclass-nested-dataclass",
+        "dataclass-nested-struct",
+        "dataclass-nested-pydantic",
+        "dataclass-nested-list-child",
+        "dataclass-unresolvable-hint",
+        "attrs-nested-attrs",
+        "attrs-nested-dataclass",
+        "attrs-unresolvable-hint",
+        "non-type-generic",
+    ],
+)
+def test_can_vectorcall_hydrate_schema_matrix(schema_target: Any, expected: bool) -> None:
+    """Verify can_vectorcall_hydrate_schema rejects Pydantic, TypedDict, non-types, and nested schemas."""
+    assert can_vectorcall_hydrate_schema(schema_target) is expected
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expected"),
+    [
+        (_SamplePydanticModel, True),
+        (_SamplePydanticModel(user_id=1, user_name="Ada"), True),
+        (_SamplePydanticDataclass, True),
+        (_SamplePydanticDataclass(user_id=2, user_name="Grace"), True),
+        (_SampleDataclass, False),
+        (_SampleDataclass(user_id=3, user_name="Linus"), False),
+        (_FlatAttrsRow, False),
+    ],
+    ids=[
+        "basemodel-cls",
+        "basemodel-instance",
+        "pydantic-dataclass-cls",
+        "pydantic-dataclass-instance",
+        "stdlib-dataclass-cls",
+        "stdlib-dataclass-instance",
+        "attrs-cls",
+    ],
+)
+def test_is_pydantic_model_aligns_with_pydantic_dataclasses(candidate: Any, expected: bool) -> None:
+    """Verify is_pydantic_model recognizes Pydantic dataclasses while rejecting stdlib dataclasses."""
+    assert is_pydantic_model(candidate) is expected
+
+
+@pytest.mark.parametrize(
+    ("schema_target", "single_payload", "expected_single", "batch_payload", "expected_batch"),
+    [
+        (
+            _SamplePydanticModel,
+            {"user_id": "10", "user_name": "Ada"},
+            _SamplePydanticModel(user_id=10, user_name="Ada"),
+            [{"user_id": "10", "user_name": "Ada"}, {"user_id": 11, "user_name": "Grace"}],
+            [
+                _SamplePydanticModel(user_id=10, user_name="Ada"),
+                _SamplePydanticModel(user_id=11, user_name="Grace"),
+            ],
+        ),
+        (
+            _SamplePydanticDataclass,
+            {"user_id": "20", "user_name": "Linus"},
+            _SamplePydanticDataclass(user_id=20, user_name="Linus"),
+            ({"user_id": "20", "user_name": "Linus"},),
+            [_SamplePydanticDataclass(user_id=20, user_name="Linus")],
+        ),
+        (
+            _CustomCoreSchemaValue,
+            "42",
+            _CustomCoreSchemaValue(42),
+            ["7", 8],
+            [_CustomCoreSchemaValue(7), _CustomCoreSchemaValue(8)],
+        ),
+        (
+            _DataclassWithNestedDataclass,
+            {"child": {"code": "nested-dc"}},
+            _DataclassWithNestedDataclass(child=_ChildDataclass(code="nested-dc")),
+            [{"child": {"code": "a"}}, {"child": {"code": "b"}}],
+            [
+                _DataclassWithNestedDataclass(child=_ChildDataclass(code="a")),
+                _DataclassWithNestedDataclass(child=_ChildDataclass(code="b")),
+            ],
+        ),
+        (
+            _AttrsWithNestedAttrs,
+            {"child": {"code": "nested-attrs"}},
+            _AttrsWithNestedAttrs(child=_ChildAttrs(code="nested-attrs")),
+            [{"child": {"code": "c"}}],
+            [_AttrsWithNestedAttrs(child=_ChildAttrs(code="c"))],
+        ),
+    ],
+    ids=[
+        "pydantic-basemodel",
+        "pydantic-dataclass",
+        "pydantic-custom-core-schema",
+        "nested-dataclass",
+        "nested-attrs",
+    ],
+)
+def test_to_schema_single_and_batch_hydration_matrix(
+    schema_target: Any,
+    single_payload: Any,
+    expected_single: Any,
+    batch_payload: Any,
+    expected_batch: list[Any],
+) -> None:
+    """Verify to_schema hydrates single, batch, and empty sequences across Pydantic and nested schemas."""
+    assert to_schema(single_payload, schema_type=schema_target) == expected_single
+    assert to_schema(batch_payload, schema_type=schema_target) == expected_batch
+    assert to_schema([], schema_type=schema_target) == []
+    assert to_schema((), schema_type=schema_target) == []
+
+
+def test_to_schema_empty_pydantic_sequence_skips_validate_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify empty sequences short-circuit without invoking TypeAdapter.validate_python."""
+    called = False
+
+    def _fail_if_called(_items: Any) -> list[Any]:
+        nonlocal called
+        called = True
+        raise AssertionError("validate_python must not run for empty sequences")
+
+    class _EmptyProbeModel(pydantic.BaseModel):
+        item_id: int
+
+    monkeypatch.setattr(
+        pydantic_mod,
+        "get_pydantic_list_adapter",
+        lambda _t: SimpleNamespace(validate_python=_fail_if_called),
+    )
+    assert to_schema([], schema_type=_EmptyProbeModel) == []
+    assert to_schema((), schema_type=_EmptyProbeModel) == []
+    assert called is False
+
+
+def test_pydantic_helpers_and_recursive_schema_inspection() -> None:
+    """Verify _pydantic.py metadata, TypeAliasType, recursive types, and TypeAdapter cache sharing."""
+    assert get_pydantic_list_adapter(_SamplePydanticModel) is get_pydantic_type_adapter(list[_SamplePydanticModel])
+    assert get_pydantic_validator(_SamplePydanticModel) is _SamplePydanticModel.__pydantic_validator__
+    assert get_pydantic_validator(_SampleDataclass) is None
+    assert get_pydantic_validator(list[_SamplePydanticModel]) is None
+    assert get_pydantic_serializer(_SamplePydanticModel) is _SamplePydanticModel.__pydantic_serializer__
+    assert get_pydantic_serializer(_SamplePydanticModel(user_id=1, user_name="Ada")) is (
+        _SamplePydanticModel.__pydantic_serializer__
+    )
+    assert has_pydantic_core_schema(_SamplePydanticModel) is True
+    assert has_pydantic_core_schema(_CustomCoreSchemaValue) is True
+    assert has_pydantic_core_schema(_SampleDataclass) is False
+    assert is_pydantic_dataclass_type(_SamplePydanticDataclass) is True
+    assert is_pydantic_dataclass_type(_SampleDataclass) is False
+    assert is_pydantic_schema_type(_SamplePydanticModel) is True
+    assert is_pydantic_schema_type(_SamplePydanticDataclass) is True
+    assert is_pydantic_schema_type(_CustomCoreSchemaValue) is True
+    assert is_pydantic_schema_type(_RecursivePydanticNode) is True
+    assert is_pydantic_schema_type(list[_SamplePydanticModel]) is True
+    assert is_pydantic_schema_type(dict[str, _SamplePydanticModel]) is True
+    assert is_pydantic_schema_type(_SamplePydanticModel | None) is True
+    assert is_pydantic_schema_type(_PydanticModelAlias) is True
+    assert is_pydantic_schema_type(Annotated[_SamplePydanticModel, {"meta": "unhashable"}]) is True
+    assert is_pydantic_schema_type(_RecursiveTreeAlias) is False
+    assert is_pydantic_schema_type(dict[str, int]) is False
+
+    recursive = to_schema({"value": 1, "child": {"value": 2}}, schema_type=_RecursivePydanticNode)
+    assert recursive == _RecursivePydanticNode(value=1, child=_RecursivePydanticNode(value=2))
+    assert to_value_type({"count": "7", "model": {"user_id": "5", "user_name": "Ada"}}, dict[str, Any]) == {
+        "count": "7",
+        "model": {"user_id": "5", "user_name": "Ada"},
+    }
+    assert to_value_type({"m": {"user_id": "5", "user_name": "Ada"}}, dict[str, _SamplePydanticModel]) == {
+        "m": _SamplePydanticModel(user_id=5, user_name="Ada")
+    }
+
+
+def test_pydantic_helpers_missing_dependency_behavior(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _pydantic.py guards when PYDANTIC_INSTALLED is False."""
+    monkeypatch.setattr(pydantic_mod, "PYDANTIC_INSTALLED", False)
+    assert is_pydantic_schema_type(_SamplePydanticModel) is False
+    with pytest.raises(MissingDependencyError, match="pydantic"):
+        get_pydantic_type_adapter(_SamplePydanticModel)
+
+
+def test_schema_hydrator_cache_reuse_and_unhashable_bypass() -> None:
+    """Verify repeated to_schema calls reuse cached hydrators and unhashable Annotated types bypass caches."""
+    first = to_schema({"user_id": 1, "user_name": "Ada"}, schema_type=_SamplePydanticModel)
+    cached_pair = schema_mod._HYDRATOR_CACHE[(_SamplePydanticModel, False)]
+    second = to_schema([{"user_id": 2, "user_name": "Grace"}], schema_type=_SamplePydanticModel)
+    assert first == _SamplePydanticModel(user_id=1, user_name="Ada")
+    assert second == [_SamplePydanticModel(user_id=2, user_name="Grace")]
+    assert schema_mod._HYDRATOR_CACHE[(_SamplePydanticModel, False)] is cached_pair
+
+    unhashable_target = Annotated[_SamplePydanticModel, {"meta": "unhashable"}]
+    hydrator_size_before = len(schema_mod._HYDRATOR_CACHE)
+    adapter_size_before = len(pydantic_mod._TYPE_ADAPTER_CACHE)
+    hydrated_single = to_schema({"user_id": 3, "user_name": "Linus"}, schema_type=unhashable_target)
+    hydrated_batch = to_schema([{"user_id": 4, "user_name": "Ken"}], schema_type=unhashable_target)
+    assert hydrated_single == _SamplePydanticModel(user_id=3, user_name="Linus")
+    assert hydrated_batch == [_SamplePydanticModel(user_id=4, user_name="Ken")]
+    assert len(schema_mod._HYDRATOR_CACHE) == hydrator_size_before
+    assert len(pydantic_mod._TYPE_ADAPTER_CACHE) == adapter_size_before
+
+
+def test_schema_and_pydantic_caches_concurrent_eviction_stay_bounded() -> None:
+    """Verify 8 threads hydrating 1,050 dynamic types cap all schema and TypeAdapter caches at 1,024."""
+    thread_count = 8
+    total_types = 1050
+    dynamic_models = [
+        pydantic.create_model(f"_DynamicCacheModel_{idx}", value=(int, ...)) for idx in range(total_types)
+    ]
+    barrier = threading.Barrier(thread_count)
+
+    def _worker(worker_idx: int) -> None:
+        barrier.wait()
+        for offset in range(total_types):
+            idx = (worker_idx * 131 + offset) % total_types
+            model_cls = dynamic_models[idx]
+            assert can_vectorcall_hydrate_schema(model_cls) is False
+            hydrated: list[Any] = to_schema([{"value": str(idx)}], schema_type=model_cls)
+            assert hydrated[0].value == idx
+            dyn_dc = dataclasses.make_dataclass(f"_DynamicCacheDc_{idx}", [("value", int)])
+            assert can_vectorcall_hydrate_schema(dyn_dc) is True
+
+    with ThreadPoolExecutor(max_workers=thread_count) as pool:
+        futures = [pool.submit(_worker, i) for i in range(thread_count)]
+        for future in futures:
+            future.result()
+
+    assert len(schema_mod._HYDRATOR_CACHE) <= 1024
+    assert len(schema_mod._VECTORCALL_ELIGIBLE_CACHE) <= 1024
+    assert len(pydantic_mod._TYPE_ADAPTER_CACHE) <= 1024

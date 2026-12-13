@@ -1,12 +1,15 @@
 """Project SQLSpec results for drivers without a native wire encoder."""
 
 from abc import abstractmethod
+from collections.abc import Callable
+from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import msgspec
 from msgspec.inspect import is_struct_type
-from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
-from sqlspec.exceptions import MultipleResultsFoundError, NotFoundError
+from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase, parameter_values_need_processing
+from sqlspec.exceptions import ImproperConfigurationError, MultipleResultsFoundError, NotFoundError
+from sqlspec.utils.type_guards import is_statement_filter
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, hydrate_one_vectorcall, hydrate_rows_vectorcall
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
@@ -118,10 +121,90 @@ def hydrate_result[T](result: "SQLResult", schema_type: type[T], *, one: bool, o
     return None if row is None else hydrate_one_vectorcall(schema_type, row, columns)
 
 
+def _non_struct_kwargs(json_decode_mode: JsonMode, kwargs: dict[str, Any]) -> dict[str, Any]:
+    if json_decode_mode != "decode":
+        kwargs["json_decode_mode"] = json_decode_mode
+    return kwargs
+
+
+def _resolve_fast_seq_params(parameters: tuple[Any, ...]) -> tuple[Any, ...] | list[Any] | None:
+    param_len = len(parameters)
+    if param_len == 0:
+        return ()
+    if param_len == 1:
+        first = parameters[0]
+        if isinstance(first, (tuple, list)):
+            return first
+        if isinstance(first, dict) or is_statement_filter(first):
+            return None
+        return parameters
+    for item in parameters:
+        if is_statement_filter(item) or isinstance(item, (tuple, list, dict)):
+            return None
+    return parameters
+
+
+def _driver_has_active_observability(driver: Any) -> bool:
+    runtime = driver._observability
+    if runtime is None:
+        return False
+    if runtime.hook_generation != driver._observability_generation:
+        driver._has_active_observability = not runtime.is_idle
+        driver._observability_generation = runtime.hook_generation
+    return bool(driver._has_active_observability)
+
+
+def _prepare_raw_select_hit(
+    driver: Any,
+    expected_execute: Any,
+    statement: Any,
+    parameters: tuple[Any, ...],
+    statement_config: "StatementConfig | None",
+    kwargs: dict[str, Any],
+) -> tuple[Callable[..., Any], tuple[Any, ...] | list[Any], Any, Any] | None:
+    raw_executor = driver._raw_select_executor
+    raw_state = driver._raw_select_state
+    if raw_executor is None or raw_state is None:
+        return None
+    if (
+        not driver._stmt_cache_enabled
+        or (statement_config is not None and statement_config is not driver.statement_config)
+        or type(statement) is not str
+        or bool(kwargs)
+    ):
+        return None
+    if getattr(type(driver), "execute", None) is not expected_execute:
+        return None
+    seq_params = _resolve_fast_seq_params(parameters)
+    if seq_params is None:
+        return None
+    cached = driver._stmt_cache.get(statement)
+    if (
+        cached is None
+        or not cached.simple_wire_fast_path
+        or not cached.operation_profile.returns_rows
+        or cached.param_count != len(seq_params)
+    ):
+        return None
+    if seq_params:
+        passthrough = driver._cache_holder.passthrough_types
+        if (len(seq_params) != 1 or type(seq_params[0]) not in passthrough) and parameter_values_need_processing(
+            seq_params, driver.statement_config.parameter_config.type_coercion_map, passthrough_types=passthrough
+        ):
+            return None
+    if _driver_has_active_observability(driver):
+        return None
+    if type(driver.connection).__name__ == "_ClosedConnection":
+        msg = "Session connection is closed; open a new session or use a pooling config before executing queries."
+        raise ImproperConfigurationError(msg)
+    return (raw_executor, seq_params, cached, raw_state)
+
+
 class SyncProjection(SyncDriverAdapterBase):
     """Shared SQLSpec projections for native and broker sessions."""
 
     __slots__ = ()
+    _raw_select_state: Any = None
 
     @overload
     def execute(
@@ -187,6 +270,26 @@ class SyncProjection(SyncDriverAdapterBase):
         json_decode_mode: JsonMode,
     ) -> "SQLResult | RawJsonResponse | RawMsgPackResponse": ...
 
+    def _try_raw_select_hit(
+        self,
+        statement: Any,
+        parameters: tuple[Any, ...],
+        statement_config: "StatementConfig | None",
+        kwargs: dict[str, Any],
+    ) -> tuple[list[Any], list[str], Literal["tuple"]] | None:
+        prepared = _prepare_raw_select_hit(
+            self, SyncProjection.execute, statement, parameters, statement_config, kwargs
+        )
+        if prepared is None:
+            return None
+        raw_executor, seq_params, cached, raw_state = prepared
+        if self._auto_begin_on_write:
+            self._ensure_transaction_for_operation(cached.operation_type, cached.operation_profile.modifies_rows)
+        return cast(
+            "tuple[list[Any], list[str], Literal['tuple']] | None",
+            raw_executor(self.connection, statement, seq_params, cached, self.statement_config, raw_state),
+        )
+
     def select_raw_json_value(
         self,
         statement: "Statement | QueryBuilder",
@@ -235,10 +338,12 @@ class SyncProjection(SyncDriverAdapterBase):
     ) -> list[Any]:
         """Select all matching rows."""
         if schema_type is None or not is_struct_type(schema_type):
-            if json_decode_mode != "decode":
-                kwargs["json_decode_mode"] = json_decode_mode
             return super().select(
-                statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+                statement,
+                *parameters,
+                schema_type=schema_type,
+                statement_config=statement_config,
+                **_non_struct_kwargs(json_decode_mode, kwargs),
             )
         return cast(
             "list[Any]",
@@ -288,10 +393,12 @@ class SyncProjection(SyncDriverAdapterBase):
     ) -> Any:
         """Select exactly one row."""
         if schema_type is None or not is_struct_type(schema_type):
-            if json_decode_mode != "decode":
-                kwargs["json_decode_mode"] = json_decode_mode
             return super().select_one(
-                statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+                statement,
+                *parameters,
+                schema_type=schema_type,
+                statement_config=statement_config,
+                **_non_struct_kwargs(json_decode_mode, kwargs),
             )
         return self._select_structs(
             statement, parameters, statement_config, kwargs, schema_type, json_decode_mode, one=True, optional=False
@@ -331,10 +438,12 @@ class SyncProjection(SyncDriverAdapterBase):
     ) -> Any | None:
         """Select at most one row."""
         if schema_type is None or not is_struct_type(schema_type):
-            if json_decode_mode != "decode":
-                kwargs["json_decode_mode"] = json_decode_mode
             return super().select_one_or_none(
-                statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+                statement,
+                *parameters,
+                schema_type=schema_type,
+                statement_config=statement_config,
+                **_non_struct_kwargs(json_decode_mode, kwargs),
             )
         return self._select_structs(
             statement, parameters, statement_config, kwargs, schema_type, json_decode_mode, one=True, optional=True
@@ -359,6 +468,7 @@ class AsyncProjection(AsyncDriverAdapterBase):
     """Shared SQLSpec projections for native and broker sessions."""
 
     __slots__ = ()
+    _raw_select_state: Any = None
 
     @overload
     async def execute(
@@ -424,6 +534,26 @@ class AsyncProjection(AsyncDriverAdapterBase):
         json_decode_mode: JsonMode,
     ) -> "SQLResult | RawJsonResponse | RawMsgPackResponse": ...
 
+    async def _try_raw_select_hit(
+        self,
+        statement: Any,
+        parameters: tuple[Any, ...],
+        statement_config: "StatementConfig | None",
+        kwargs: dict[str, Any],
+    ) -> tuple[list[Any], list[str], Literal["tuple"]] | None:
+        prepared = _prepare_raw_select_hit(
+            self, AsyncProjection.execute, statement, parameters, statement_config, kwargs
+        )
+        if prepared is None:
+            return None
+        raw_executor, seq_params, cached, raw_state = prepared
+        if self._auto_begin_on_write:
+            await self._ensure_transaction_for_operation(cached.operation_type, cached.operation_profile.modifies_rows)
+        outcome = raw_executor(self.connection, statement, seq_params, cached, self.statement_config, raw_state)
+        if isawaitable(outcome):
+            return cast("tuple[list[Any], list[str], Literal['tuple']] | None", await outcome)
+        return cast("tuple[list[Any], list[str], Literal['tuple']] | None", outcome)
+
     async def select_raw_json_value(
         self,
         statement: "Statement | QueryBuilder",
@@ -472,10 +602,12 @@ class AsyncProjection(AsyncDriverAdapterBase):
     ) -> list[Any]:
         """Select all matching rows."""
         if schema_type is None or not is_struct_type(schema_type):
-            if json_decode_mode != "decode":
-                kwargs["json_decode_mode"] = json_decode_mode
             return await super().select(
-                statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+                statement,
+                *parameters,
+                schema_type=schema_type,
+                statement_config=statement_config,
+                **_non_struct_kwargs(json_decode_mode, kwargs),
             )
         return cast(
             "list[Any]",
@@ -525,10 +657,12 @@ class AsyncProjection(AsyncDriverAdapterBase):
     ) -> Any:
         """Select exactly one row."""
         if schema_type is None or not is_struct_type(schema_type):
-            if json_decode_mode != "decode":
-                kwargs["json_decode_mode"] = json_decode_mode
             return await super().select_one(
-                statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+                statement,
+                *parameters,
+                schema_type=schema_type,
+                statement_config=statement_config,
+                **_non_struct_kwargs(json_decode_mode, kwargs),
             )
         return await self._select_structs(
             statement, parameters, statement_config, kwargs, schema_type, json_decode_mode, one=True, optional=False
@@ -568,10 +702,12 @@ class AsyncProjection(AsyncDriverAdapterBase):
     ) -> Any | None:
         """Select at most one row."""
         if schema_type is None or not is_struct_type(schema_type):
-            if json_decode_mode != "decode":
-                kwargs["json_decode_mode"] = json_decode_mode
             return await super().select_one_or_none(
-                statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+                statement,
+                *parameters,
+                schema_type=schema_type,
+                statement_config=statement_config,
+                **_non_struct_kwargs(json_decode_mode, kwargs),
             )
         return await self._select_structs(
             statement, parameters, statement_config, kwargs, schema_type, json_decode_mode, one=True, optional=True

@@ -4,7 +4,10 @@ import asyncio
 import datetime
 import decimal
 import sys
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
@@ -1689,3 +1692,83 @@ async def test_async_duckdb_unawaited_call_does_not_block_later_queries() -> Non
         pending = client.fetch_value("SELECT max(random() * i) FROM range(100000000000) t(i)")
         del pending
         assert await asyncio.wait_for(client.fetch_value("SELECT 1"), 10) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_native_lazy_pool_startup_and_zero_background_threads(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Native client opens only 1 connection at startup without spawning background threads."""
+    baseline_threads = threading.active_count()
+    client = (
+        SyncDuckDBClient(":memory:", max_connections=4, min_connections=2, pool_recycle_seconds=1)
+        if mode == "sync"
+        else AsyncDuckDBClient(":memory:", max_connections=4, min_connections=2, pool_recycle_seconds=1)
+    )
+    try:
+        assert client.open_connections == 1
+        assert client.min_connections == 2
+        assert client.max_connections == 4
+        assert client.pool_recycle_seconds == 1
+        assert threading.active_count() == baseline_threads
+        assert await settle(mode, client.fetch_value("SELECT 1")) == 1
+        assert client.open_connections == 1
+        assert threading.active_count() == baseline_threads
+    finally:
+        await settle(mode, client.close())
+    assert client.open_connections == 0
+    assert threading.active_count() == baseline_threads
+
+
+def test_duckdb_native_lazy_pool_scales_and_recycles_preserving_memory_data() -> None:
+    """Contended reads lazily scale readers, then expired readers shrink back while :memory: state survives."""
+    baseline_threads = threading.active_count()
+    client = SyncDuckDBClient(":memory:", max_connections=4, min_connections=2, pool_recycle_seconds=1)
+    try:
+        assert client.open_connections == 1
+        assert client.execute_dml("CREATE TABLE lazy_items (id INTEGER)") == (0, None)
+        assert client.execute_dml("INSERT INTO lazy_items VALUES (10), (20), (30)") == (3, None)
+
+        barrier = threading.Barrier(4)
+
+        def run_concurrent_read() -> int:
+            barrier.wait(timeout=5)
+            return int(client.fetch_value("SELECT count(*) FROM range(5000000) t(i) WHERE hash(i) > 0"))
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(run_concurrent_read) for _ in range(4)]
+            counts = [fut.result(timeout=10) for fut in futures]
+        assert all(count > 0 for count in counts)
+        assert client.open_connections >= 2
+        assert threading.active_count() == baseline_threads
+
+        time.sleep(1.1)
+        assert client.fetch_value("SELECT sum(id) FROM lazy_items") == 60
+        assert client.open_connections == 1
+        assert threading.active_count() == baseline_threads
+    finally:
+        client.close()
+    assert client.open_connections == 0
+
+
+@pytest.mark.parametrize("client_cls", [SyncDuckDBClient, AsyncDuckDBClient])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_connections": 0},
+        {"max_connections": 4, "min_connections": 0},
+        {"max_connections": 4, "min_connections": 5},
+        {"max_connections": 4, "pool_recycle_seconds": 0},
+        {"max_connections": 4, "pool_recycle_seconds": -1},
+        {"max_connections": 4, "min_connections": True},
+        {"max_connections": 4, "pool_recycle_seconds": True},
+    ],
+)
+def test_duckdb_native_pool_rejects_invalid_options(
+    client_cls: type[SyncDuckDBClient] | type[AsyncDuckDBClient],
+    kwargs: dict[str, Any],
+) -> None:
+    """Invalid min_connections or pool_recycle_seconds values raise InterfaceError."""
+    with pytest.raises(InterfaceError):
+        client_cls(":memory:", **kwargs)

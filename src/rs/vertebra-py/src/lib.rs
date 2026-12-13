@@ -58,7 +58,7 @@ pub use msgspec_bridge::{
     instantiate_struct_vectorcall, orm_to_struct_vectorcall, pack_grpc_lpm_frame,
 };
 pub use queue_ring::SharedQueue;
-pub use request::{Request, RequestBatch, RequestBatchIterator};
+pub use request::{Request, RequestBatch, RequestBatchIterator, parse_multipart_body};
 pub use response::Response;
 pub use router::{PyRouteMatchResult, PyRouter, normalize_request_path_py};
 pub use rsgi::{RsgiHttpProtocol, RsgiScope, RsgiTransport, drive_rsgi_batch};
@@ -110,6 +110,7 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(router::normalize_request_path_py, m)?)?;
 
     m.add_class::<request::Request>()?;
+    m.add_function(wrap_pyfunction!(request::parse_multipart_body, m)?)?;
     m.add_class::<headers::Headers>()?;
     m.add_class::<headers::HeadersIterator>()?;
     m.add_class::<response::Response>()?;

@@ -14,6 +14,7 @@ import msgspec
 from vertebra.typing import LifecycleHook
 
 if TYPE_CHECKING:
+    from vertebra.framework._cache import ResponseCacheConfig
     from vertebra.framework.middleware._config import (
         AllowedHostsConfig,
         CompressionConfig,
@@ -81,6 +82,7 @@ class AppConfig(msgspec.Struct, kw_only=True):
     proxy_headers_config: "ProxyHeadersConfig | None" = None
     allowed_hosts_config: "AllowedHostsConfig | None" = None
     request_logging_config: "RequestLoggingConfig | None" = None
+    response_cache_config: "ResponseCacheConfig | None" = None
     exception_handlers: dict[int | type[Exception], Callable[..., Any]] = msgspec.field(default_factory=dict)
     after_exception: list[Callable[..., Any]] = msgspec.field(default_factory=list)
     before_send: list[Callable[..., Any]] = msgspec.field(default_factory=list)

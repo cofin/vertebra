@@ -58,14 +58,31 @@ def info(env: "VertebraEnv", as_json: bool = False) -> None:
 @app_options
 @click.option("--method", default=None, help="Filter routes by HTTP/WebSocket method (case-insensitive).")
 @click.option("--tag", default=None, help="Filter routes by tag (case-insensitive).")
-@click.option("--json", "as_json", is_flag=True, default=False, help="Emit route entries as JSON.")
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(("table", "tree", "json"), case_sensitive=False),
+    default=None,
+    help="Output format: table, tree, or json (defaults to table).",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Alias for --format json.")
 def routes(
     env: "VertebraEnv",
     method: str | None = None,
     tag: str | None = None,
+    output_format: str | None = None,
     as_json: bool = False,
 ) -> None:
-    """List application routes sorted by path and method."""
+    """List application routes sorted by path, method, and name."""
+    normalized_format = output_format.lower() if output_format is not None else None
+    if as_json and normalized_format is not None and normalized_format != "json":
+        raise CLIError(
+            "Cannot combine --json with --format other than 'json'.",
+            hint="Use --format json or omit --json.",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+    effective_format = "json" if as_json else (normalized_format or "table")
+
     entries = _extract_routes(env.app)
     if method is not None:
         method_target = method.strip().upper()
@@ -74,13 +91,16 @@ def routes(
         tag_target = tag.strip().lower()
         entries = [entry for entry in entries if any(t.lower() == tag_target for t in entry.tags)]
 
-    entries.sort(key=lambda entry: (entry.path, entry.method))
+    entries.sort(key=lambda entry: (entry.path, entry.method, entry.name))
 
-    if as_json:
+    if effective_format == "json":
         click.echo(format_json(entries))
         return
     if not entries:
         click.echo("No routes matched.")
+        return
+    if effective_format == "tree":
+        click.echo(_format_routes_tree(entries))
         return
     click.echo(_format_routes_text(entries))
 
@@ -181,7 +201,16 @@ class _RouteSummary(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     method: str
     path: str
     handler: str
+    name: str = ""
+    route_type: str = msgspec.field(default="http", name="type")
     tags: tuple[str, ...] = ()
+
+
+class _RouteTreeNode(msgspec.Struct):
+    """Internal prefix-tree node grouping routes by URL path segment."""
+
+    routes: list[_RouteSummary] = msgspec.field(default_factory=list)
+    children: dict[str, "_RouteTreeNode"] = msgspec.field(default_factory=dict)
 
 
 def _iter_app_plugins(app: Any) -> list[Any]:
@@ -256,6 +285,29 @@ def _join_paths(prefix: str, path: str) -> str:
     return f"{clean_prefix}{clean_path}"
 
 
+def _route_type_for(method: str, route: Any = None, scope_type: str = "") -> str:
+    """Return the normalized route kind (``http``, ``websocket``, or ``asgi``)."""
+    upper_method = method.upper()
+    if (
+        upper_method in {"WS", "WEBSOCKET"}
+        or "WEBSOCKET" in scope_type.upper()
+        or (route is not None and "websocket" in type(route).__name__.lower())
+    ):
+        return "websocket"
+    if upper_method == "ASGI":
+        return "asgi"
+    return "http"
+
+
+def _extract_route_name(*targets: Any) -> str:
+    """Return the first non-empty string ``name`` attribute across ``targets``."""
+    for target in targets:
+        raw_name = getattr(target, "name", None)
+        if isinstance(raw_name, str) and raw_name:
+            return raw_name
+    return ""
+
+
 def _extract_routes_from_iterable(raw_routes: Iterable[Any], *, prefix: str = "") -> list[_RouteSummary]:
     """Normalize routes from native ``Vertebra`` or host framework route collections."""
     summaries: list[_RouteSummary] = []
@@ -266,6 +318,8 @@ def _extract_routes_from_iterable(raw_routes: Iterable[Any], *, prefix: str = ""
                     method=route.method.upper(),
                     path=_join_paths(prefix, route.path),
                     handler=_format_handler_name(route.handler),
+                    name=route.name or "",
+                    route_type=_route_type_for(route.method, route),
                     tags=tuple(str(tag) for tag in route.tags),
                 )
             )
@@ -283,11 +337,14 @@ def _extract_routes_from_iterable(raw_routes: Iterable[Any], *, prefix: str = ""
                 handler_target = (
                     getattr(route_handler, "fn", None) or getattr(route_handler, "handler_name", None) or route_handler
                 )
+                method_name = str(method_key).upper()
                 summaries.append(
                     _RouteSummary(
-                        method=str(method_key).upper(),
+                        method=method_name,
                         path=full_path,
                         handler=_format_handler_name(handler_target),
+                        name=_extract_route_name(route_handler, route),
+                        route_type=_route_type_for(method_name, route),
                         tags=_normalize_tags(getattr(route_handler, "tags", None)),
                     )
                 )
@@ -307,6 +364,8 @@ def _extract_routes_from_iterable(raw_routes: Iterable[Any], *, prefix: str = ""
                     method=method_name,
                     path=full_path,
                     handler=_format_handler_name(handler_target),
+                    name=_extract_route_name(single_route_handler, route),
+                    route_type=_route_type_for(method_name, route, scope_type),
                     tags=_normalize_tags(getattr(single_route_handler, "tags", None)),
                 )
             )
@@ -320,15 +379,19 @@ def _extract_routes_from_iterable(raw_routes: Iterable[Any], *, prefix: str = ""
         handler_target = (
             getattr(route, "handler", None) or getattr(route, "endpoint", None) or getattr(route, "name", None)
         )
+        route_name = _extract_route_name(route)
         tags = _normalize_tags(getattr(route, "tags", None))
         single_method = getattr(route, "method", None)
         multi_methods = getattr(route, "methods", None)
         if isinstance(single_method, str) and single_method:
+            method_name = single_method.upper()
             summaries.append(
                 _RouteSummary(
-                    method=single_method.upper(),
+                    method=method_name,
                     path=full_path,
                     handler=_format_handler_name(handler_target),
+                    name=route_name,
+                    route_type=_route_type_for(method_name, route),
                     tags=tags,
                 )
             )
@@ -338,6 +401,8 @@ def _extract_routes_from_iterable(raw_routes: Iterable[Any], *, prefix: str = ""
                     method=item,
                     path=full_path,
                     handler=_format_handler_name(handler_target),
+                    name=route_name,
+                    route_type=_route_type_for(item, route),
                     tags=tags,
                 )
                 for item in sorted({str(m).upper() for m in multi_methods})
@@ -349,6 +414,8 @@ def _extract_routes_from_iterable(raw_routes: Iterable[Any], *, prefix: str = ""
                     method=fallback_method,
                     path=full_path,
                     handler=_format_handler_name(handler_target),
+                    name=route_name,
+                    route_type=_route_type_for(fallback_method, route),
                     tags=tags,
                 )
             )
@@ -357,10 +424,20 @@ def _extract_routes_from_iterable(raw_routes: Iterable[Any], *, prefix: str = ""
 
 def _extract_routes(app: Any) -> list[_RouteSummary]:
     """Extract normalized route summaries from a Vertebra or host framework application."""
+    summaries: list[_RouteSummary] = []
     raw_routes = getattr(app, "routes", None)
-    if not isinstance(raw_routes, Iterable) or isinstance(raw_routes, (str, bytes)):
-        return []
-    return _extract_routes_from_iterable(raw_routes)
+    if isinstance(raw_routes, Iterable) and not isinstance(raw_routes, (str, bytes)):
+        summaries.extend(_extract_routes_from_iterable(raw_routes))
+
+    raw_ws_routes = getattr(app, "websocket_routes", None)
+    if isinstance(raw_ws_routes, Iterable) and not isinstance(raw_ws_routes, (str, bytes)):
+        seen = {(entry.method, entry.path, entry.handler) for entry in summaries}
+        for entry in _extract_routes_from_iterable(raw_ws_routes):
+            key = (entry.method, entry.path, entry.handler)
+            if key not in seen:
+                seen.add(key)
+                summaries.append(entry)
+    return summaries
 
 
 def _get_state_value(app: Any, key: str) -> Any:
@@ -430,13 +507,72 @@ def _format_info_text(payload: _AppInfo) -> str:
 
 def _format_routes_text(entries: Sequence[_RouteSummary]) -> str:
     """Format route summaries into an aligned plain-text table."""
-    headers = ("METHOD", "PATH", "HANDLER", "TAGS")
-    table_rows = [(entry.method, entry.path, entry.handler, ", ".join(entry.tags)) for entry in entries]
+    if not entries:
+        return ""
+    headers = ("METHOD", "PATH", "NAME", "TYPE", "HANDLER", "TAGS")
+    table_rows = [
+        (entry.method, entry.path, entry.name or "-", entry.route_type, entry.handler, ", ".join(entry.tags))
+        for entry in entries
+    ]
     widths = [max(len(headers[col]), *(len(row[col]) for row in table_rows)) for col in range(len(headers))]
     header_line = "  ".join(f"{headers[col]:<{widths[col]}}" for col in range(len(headers))).rstrip()
     divider_line = "  ".join("-" * widths[col] for col in range(len(headers))).rstrip()
     body_lines = ["  ".join(f"{row[col]:<{widths[col]}}" for col in range(len(headers))).rstrip() for row in table_rows]
     return "\n".join([header_line, divider_line, *body_lines])
+
+
+def _format_route_leaf(entry: _RouteSummary) -> str:
+    """Format a single route leaf line for ``vtb routes --format tree``."""
+    parts = [f"[{entry.method}]", f"({entry.route_type})"]
+    if entry.handler:
+        parts.append(entry.handler)
+    if entry.name:
+        parts.append(f"name={entry.name}")
+    if entry.tags:
+        parts.append(f"tags={', '.join(entry.tags)}")
+    return " ".join(parts)
+
+
+def _render_route_tree_node(node: _RouteTreeNode, prefix: str, lines: list[str]) -> None:
+    """Recursively render sorted route leaves and child segments with box connectors."""
+    sorted_routes = sorted(node.routes, key=lambda entry: (entry.method, entry.name, entry.handler))
+    sorted_children = sorted(node.children.items(), key=lambda item: item[0])
+    total_items = len(sorted_routes) + len(sorted_children)
+
+    item_index = 0
+    for entry in sorted_routes:
+        is_last = item_index == total_items - 1
+        connector = "└── " if is_last else "├── "
+        lines.append(f"{prefix}{connector}{_format_route_leaf(entry)}")
+        item_index += 1
+
+    for segment, child_node in sorted_children:
+        is_last = item_index == total_items - 1
+        connector = "└── " if is_last else "├── "
+        child_prefix = f"{prefix}{'    ' if is_last else '│   '}"
+        lines.append(f"{prefix}{connector}{segment}")
+        _render_route_tree_node(child_node, child_prefix, lines)
+        item_index += 1
+
+
+def _format_routes_tree(entries: Sequence[_RouteSummary]) -> str:
+    """Format route summaries into a sorted path-segment tree."""
+    if not entries:
+        return ""
+    root = _RouteTreeNode()
+    for entry in entries:
+        node = root
+        for segment in (part for part in entry.path.split("/") if part):
+            child = node.children.get(segment)
+            if child is None:
+                child = _RouteTreeNode()
+                node.children[segment] = child
+            node = child
+        node.routes.append(entry)
+
+    lines = ["/"]
+    _render_route_tree_node(root, "", lines)
+    return "\n".join(lines)
 
 
 def _coerce_schema_dict(raw: Any) -> dict[str, Any]:

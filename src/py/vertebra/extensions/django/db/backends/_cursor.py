@@ -1,7 +1,8 @@
 """Shared DB-API cursor wrappers and named-parameter binding helpers for Django database backends."""
 
+import functools
 from collections.abc import Mapping, Sequence
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 __all__ = (
     "_FormatCursorWrapper",
@@ -17,16 +18,49 @@ def bind_named_args(args: Any, count: int, prefix: str) -> Any:
     if isinstance(args, Mapping) or count == 0:
         return args
     if isinstance(args, Sequence) and not isinstance(args, (str, bytes, bytearray)):
-        return {f"{prefix}{i}": val for i, val in enumerate(args)}
+        keys = _named_param_keys(prefix, len(args))
+        return dict(zip(keys, args, strict=True))
     return args
 
 
 class _FormatCursorWrapper:
     """Base cursor wrapper delegating DBAPI protocol methods to an underlying cursor."""
 
+    __slots__ = ("cursor",)
+
+    cursor: Any
+
     def __init__(self, cursor: Any) -> None:
         """Initialize cursor wrapper with underlying DBAPI cursor."""
         self.cursor = cursor
+
+    def fetchone(self) -> Any:
+        """Fetch the next row of a query result set."""
+        return self.cursor.fetchone()
+
+    def fetchmany(self, size: int | None = None) -> Any:
+        """Fetch the next set of rows of a query result."""
+        return self.cursor.fetchmany() if size is None else self.cursor.fetchmany(size)
+
+    def fetchall(self) -> Any:
+        """Fetch all remaining rows of a query result."""
+        return self.cursor.fetchall()
+
+    def close(self) -> Any:
+        """Close the underlying cursor."""
+        return self.cursor.close()
+
+    def nextset(self) -> Any:
+        """Skip to the next available result set on the underlying cursor."""
+        return self.cursor.nextset()
+
+    def setinputsizes(self, *args: Any, **kwargs: Any) -> Any:
+        """Predefine memory areas for query parameters on the underlying cursor."""
+        return self.cursor.setinputsizes(*args, **kwargs)
+
+    def setoutputsize(self, *args: Any, **kwargs: Any) -> Any:
+        """Set a column buffer size for fetches of large columns on the underlying cursor."""
+        return self.cursor.setoutputsize(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         """Delegate attribute lookup to underlying cursor."""
@@ -48,7 +82,9 @@ class _FormatCursorWrapper:
 class _NamedFormatCursorWrapper(_FormatCursorWrapper):
     """Base cursor wrapper translating ``%s`` placeholders to indexed named parameter bindings."""
 
-    _param_prefix: str
+    __slots__ = ()
+
+    _param_prefix: ClassVar[str]
 
     def execute(self, query: str, args: Any = None) -> Any:
         """Execute query with translated named placeholders."""
@@ -60,8 +96,24 @@ class _NamedFormatCursorWrapper(_FormatCursorWrapper):
     def executemany(self, query: str, args: Any) -> Any:
         """Execute multiple parameter sets with translated named placeholders."""
         translated, count = self._translate_sql(query)
-        bound = [bind_named_args(row, count, self._param_prefix) for row in args] if count > 0 else args
+        if count > 0:
+            keys = _named_param_keys(self._param_prefix, count)
+            bound = [
+                dict(zip(keys, row, strict=True))
+                if type(row) in (tuple, list) and len(row) == count
+                else bind_named_args(row, count, self._param_prefix)
+                for row in args
+            ]
+        else:
+            bound = args
         return self.cursor.executemany(translated, bound)
 
     def _translate_sql(self, query: str) -> tuple[str, int]:
+        """Translate ``%s`` placeholders to backend named parameters and return placeholder count."""
         raise NotImplementedError
+
+
+@functools.lru_cache(maxsize=256)
+def _named_param_keys(prefix: str, length: int) -> tuple[str, ...]:
+    """Return cached ``("<prefix>0", "<prefix>1", ...)`` parameter name tuples."""
+    return tuple(f"{prefix}{i}" for i in range(length))

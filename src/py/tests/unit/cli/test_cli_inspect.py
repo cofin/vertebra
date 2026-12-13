@@ -12,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 import vertebra
-from vertebra import CLIPlugin, InitPlugin, Vertebra, get, post
+from vertebra import CLIPlugin, InitPlugin, Vertebra, WebSocket, get, http_query, post, websocket
 from vertebra.cli import _build_cli, cli
 from vertebra.cli import inspect_cmd as inspect_cmd_module
 from vertebra.cli.errors import EXIT_CONFIG_ERROR
@@ -169,33 +169,250 @@ def test_routes_json_filtering_and_sorting(
 
 
 @pytest.mark.parametrize(
-    ("as_json", "expected_output"),
+    ("extra_args", "expected_output"),
     [
-        (True, "[]"),
-        (False, "No routes matched."),
+        (["--json"], "[]"),
+        (["--format", "json"], "[]"),
+        (["--format", "JSON"], "[]"),
+        ([], "No routes matched."),
+        (["--format", "table"], "No routes matched."),
+        (["--format", "tree"], "No routes matched."),
     ],
-    ids=["empty-json", "empty-text"],
+    ids=["empty-json-flag", "empty-format-json", "empty-format-JSON", "empty-default", "empty-table", "empty-tree"],
 )
 def test_routes_zero_matches(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
-    as_json: bool,
+    extra_args: list[str],
     expected_output: str,
 ) -> None:
-    """Verify ``vtb routes`` emits ``[]`` in JSON mode and ``No routes matched.`` in text mode when empty."""
+    """Verify ``vtb routes`` emits ``[]`` in JSON mode and ``No routes matched.`` in table/tree modes when empty."""
     app = _build_sample_app(with_openapi=False, with_asyncapi=False)
     app_path = _register_module_app(monkeypatch, "test_inspect_routes_empty_mod", app)
-    args = ["--app", app_path, "routes", "--method", "DELETE"]
-    if as_json:
-        args.append("--json")
 
-    result = runner.invoke(cli, args)
+    result = runner.invoke(cli, ["--app", app_path, "routes", "--method", "DELETE", *extra_args])
     assert result.exit_code == 0, result.output
     assert result.output.strip() == expected_output
 
 
+def _build_routes_format_app() -> Vertebra:
+    """Build a native Vertebra app with root, nested, named, query, and websocket routes."""
+
+    @get("/", name="home")
+    def home() -> dict[str, str]:
+        return {"ok": "true"}
+
+    @get("/api/v1/users", name="list_users", tags=("users",))
+    def list_users() -> dict[str, list[str]]:
+        return {"users": []}
+
+    @post("/api/v1/users", tags=("users",))
+    def create_user() -> dict[str, str]:
+        return {"status": "created"}
+
+    @get("/api/v1/users/{id:int}", name="get_user", tags=("users", "detail"))
+    def get_user(id: int) -> dict[str, int]:
+        return {"id": id}
+
+    @http_query("/api/v1/users/search", name="search_users", tags=("users",))
+    def search_users() -> dict[str, list[str]]:
+        return {"matches": []}
+
+    @websocket("/ws/chat", name="chat_ws", tags=("realtime",))
+    async def chat_ws(ws: WebSocket) -> None:
+        await ws.accept()
+        await ws.close()
+
+    return Vertebra(route_handlers=[home, create_user, list_users, get_user, search_users, chat_ws])
+
+
+@pytest.mark.parametrize(
+    "format_args",
+    [
+        [],
+        ["--format", "table"],
+        ["--format", "TABLE"],
+    ],
+    ids=["default", "format-table", "format-TABLE"],
+)
+def test_routes_table_format_and_columns(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    format_args: list[str],
+) -> None:
+    """Verify ``vtb routes`` table output includes METHOD, PATH, NAME, TYPE, HANDLER, and TAGS."""
+    app = _build_routes_format_app()
+    app_path = _register_module_app(monkeypatch, "test_inspect_routes_table_mod", app)
+
+    result = runner.invoke(cli, ["--app", app_path, "routes", *format_args])
+    assert result.exit_code == 0, result.output
+
+    lines = [line for line in result.output.splitlines() if line.strip()]
+    headers = lines[0].split()
+    assert headers == ["METHOD", "PATH", "NAME", "TYPE", "HANDLER", "TAGS"]
+
+    assert "home" in result.output
+    assert "list_users" in result.output
+    assert "chat_ws" in result.output
+    assert "WEBSOCKET" in result.output
+    assert "websocket" in result.output
+    assert "QUERY" in result.output
+    assert "http" in result.output
+
+    post_line = next(line for line in lines[2:] if line.startswith("POST "))
+    assert " - " in post_line
+
+
+@pytest.mark.parametrize(
+    "format_args",
+    [
+        ["--format", "tree"],
+        ["--format", "Tree"],
+    ],
+    ids=["format-tree", "format-Tree"],
+)
+def test_routes_tree_format_hierarchy(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    format_args: list[str],
+) -> None:
+    """Verify ``vtb routes --format tree`` renders a rooted, sorted path-segment hierarchy."""
+    app = _build_routes_format_app()
+    app_path = _register_module_app(monkeypatch, "test_inspect_routes_tree_mod", app)
+
+    result = runner.invoke(cli, ["--app", app_path, "routes", *format_args])
+    assert result.exit_code == 0, result.output
+
+    lines = result.output.splitlines()
+    assert lines[0] == "/"
+    assert any(line.startswith("├── [GET] (http)") and "name=home" in line for line in lines)
+    assert "├── api" in lines
+    assert "│   └── v1" in lines
+    assert "│       └── users" in lines
+    assert any("├── [GET] (http)" in line and "name=list_users" in line and "tags=users" in line for line in lines)
+    assert any("├── [POST] (http)" in line and "name=" not in line and "tags=users" in line for line in lines)
+    assert any("├── search" in line for line in lines)
+    assert any("└── {id:int}" in line for line in lines)
+    assert "└── ws" in lines
+    assert "    └── chat" in lines
+    assert any(
+        "[WEBSOCKET] (websocket)" in line and "name=chat_ws" in line and "tags=realtime" in line for line in lines
+    )
+
+    api_idx = lines.index("├── api")
+    ws_idx = lines.index("└── ws")
+    assert api_idx < ws_idx
+
+
+@pytest.mark.parametrize(
+    "format_args",
+    [
+        ["--json"],
+        ["--format", "json"],
+        ["--format", "JSON"],
+        ["--json", "--format", "json"],
+        ["--json", "--format", "JSON"],
+    ],
+    ids=["json-flag", "format-json", "format-JSON", "json-and-format-json", "json-and-format-JSON"],
+)
+def test_routes_json_formats_and_fields(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    format_args: list[str],
+) -> None:
+    """Verify ``--json`` and ``--format json`` emit identical payloads with ``name`` and ``type`` fields."""
+    app = _build_routes_format_app()
+    app_path = _register_module_app(monkeypatch, "test_inspect_routes_all_json_mod", app)
+
+    result = runner.invoke(cli, ["--app", app_path, "routes", *format_args])
+    assert result.exit_code == 0, result.output
+
+    payload = json.loads(result.output)
+    assert [(entry["method"], entry["path"], entry["name"], entry["type"]) for entry in payload] == [
+        ("GET", "/", "home", "http"),
+        ("GET", "/api/v1/users", "list_users", "http"),
+        ("POST", "/api/v1/users", "", "http"),
+        ("QUERY", "/api/v1/users/search", "search_users", "http"),
+        ("GET", "/api/v1/users/{id:int}", "get_user", "http"),
+        ("WEBSOCKET", "/ws/chat", "chat_ws", "websocket"),
+    ]
+    for entry in payload:
+        assert set(entry.keys()) == {"method", "path", "handler", "name", "type", "tags"}
+    ws_entry = next(entry for entry in payload if entry["method"] == "WEBSOCKET")
+    assert ws_entry["tags"] == ["realtime"]
+
+
+@pytest.mark.parametrize(
+    "conflict_args",
+    [
+        ["--json", "--format", "table"],
+        ["--json", "--format", "tree"],
+        ["--json", "--format", "TABLE"],
+    ],
+    ids=["json-table", "json-tree", "json-TABLE"],
+)
+def test_routes_json_and_non_json_format_conflict(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    conflict_args: list[str],
+) -> None:
+    """Verify combining ``--json`` with ``--format table|tree`` fails with ``EXIT_CONFIG_ERROR``."""
+    app = _build_routes_format_app()
+    app_path = _register_module_app(monkeypatch, "test_inspect_routes_conflict_mod", app)
+
+    result = runner.invoke(cli, ["--app", app_path, "routes", *conflict_args])
+    assert result.exit_code == EXIT_CONFIG_ERROR
+    assert "Cannot combine --json with --format" in result.output
+
+
+@pytest.mark.parametrize(
+    ("filter_args", "expected_method", "expected_path", "expected_type"),
+    [
+        (["--method", "websocket"], "WEBSOCKET", "/ws/chat", "websocket"),
+        (["--method", "query"], "QUERY", "/api/v1/users/search", "http"),
+        (["--tag", "realtime"], "WEBSOCKET", "/ws/chat", "websocket"),
+    ],
+    ids=["method-websocket", "method-query", "tag-realtime"],
+)
+@pytest.mark.parametrize(
+    "format_name",
+    ["table", "tree", "json"],
+    ids=["table", "tree", "json"],
+)
+def test_routes_filtering_across_formats(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    filter_args: list[str],
+    expected_method: str,
+    expected_path: str,
+    expected_type: str,
+    format_name: str,
+) -> None:
+    """Verify ``--method`` and ``--tag`` filters work across ``table``, ``tree``, and ``json``."""
+    app = _build_routes_format_app()
+    app_path = _register_module_app(monkeypatch, "test_inspect_routes_filter_fmt_mod", app)
+
+    result = runner.invoke(cli, ["--app", app_path, "routes", *filter_args, "--format", format_name])
+    assert result.exit_code == 0, result.output
+
+    if format_name == "json":
+        payload = json.loads(result.output)
+        assert len(payload) == 1
+        assert payload[0]["method"] == expected_method
+        assert payload[0]["path"] == expected_path
+        assert payload[0]["type"] == expected_type
+    else:
+        assert expected_method in result.output
+        assert expected_type in result.output
+        if format_name == "table":
+            assert expected_path in result.output
+        else:
+            last_segment = expected_path.strip("/").split("/")[-1]
+            assert last_segment in result.output
+
+
 def test_routes_text_table_and_host_framework_routes(runner: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify ``vtb routes`` renders text tables and extracts routes from host-framework-shaped apps."""
+    """Verify ``vtb routes`` extracts names, types, and deduplicates ``websocket_routes`` on host apps."""
 
     def host_ping() -> str:
         return "pong"
@@ -203,35 +420,62 @@ def test_routes_text_table_and_host_framework_routes(runner: CliRunner, monkeypa
     def host_submit() -> str:
         return "ok"
 
+    def host_ws() -> None:
+        return None
+
+    def host_asgi() -> None:
+        return None
+
     litestar_like_route = SimpleNamespace(
         path="/ping",
         route_handler_map={
-            "GET": (SimpleNamespace(fn=host_ping, tags=("meta",)), None),
+            "GET": (SimpleNamespace(fn=host_ping, name="litestar_ping", tags=("meta",)), None),
         },
+    )
+    litestar_ws_route = SimpleNamespace(
+        path="/ws/live",
+        scope_type="websocket",
+        route_handler=SimpleNamespace(fn=host_ws, name="litestar_ws", tags=("realtime",)),
+    )
+    litestar_asgi_route = SimpleNamespace(
+        path="/raw",
+        scope_type="http",
+        route_handler=SimpleNamespace(fn=host_asgi, name="litestar_asgi", tags=()),
     )
     starlette_like_route = SimpleNamespace(
         path="/submit",
         methods={"POST", "PUT"},
         endpoint=host_submit,
+        name="starlette_submit",
         tags=["forms"],
     )
-    host_app = SimpleNamespace(routes=[starlette_like_route, litestar_like_route], mounts=(), plugins=())
+    host_app = SimpleNamespace(
+        routes=[starlette_like_route, litestar_like_route, litestar_ws_route, litestar_asgi_route],
+        websocket_routes=[litestar_ws_route],
+        mounts=(),
+        plugins=(),
+    )
     app_path = _register_module_app(monkeypatch, "test_inspect_host_routes_mod", host_app)
 
     json_result = runner.invoke(cli, ["--app", app_path, "routes", "--json"])
     assert json_result.exit_code == 0, json_result.output
     rows = json.loads(json_result.output)
-    assert [(row["method"], row["path"]) for row in rows] == [
-        ("GET", "/ping"),
-        ("POST", "/submit"),
-        ("PUT", "/submit"),
+    assert [(row["method"], row["path"], row["name"], row["type"]) for row in rows] == [
+        ("GET", "/ping", "litestar_ping", "http"),
+        ("ASGI", "/raw", "litestar_asgi", "asgi"),
+        ("POST", "/submit", "starlette_submit", "http"),
+        ("PUT", "/submit", "starlette_submit", "http"),
+        ("WS", "/ws/live", "litestar_ws", "websocket"),
     ]
 
     text_result = runner.invoke(cli, ["--app", app_path, "routes"])
     assert text_result.exit_code == 0, text_result.output
     assert "METHOD" in text_result.output
-    assert "/ping" in text_result.output
-    assert "/submit" in text_result.output
+    assert "NAME" in text_result.output
+    assert "TYPE" in text_result.output
+    assert "litestar_ping" in text_result.output
+    assert "websocket" in text_result.output
+    assert "asgi" in text_result.output
 
 
 def test_schema_openapi_to_output_file(

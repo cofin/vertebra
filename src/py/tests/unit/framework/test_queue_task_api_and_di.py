@@ -836,6 +836,22 @@ class _IdentityPydantic(pydantic.BaseModel):
     a_label: str
 
 
+@pydantic.dataclasses.dataclass
+class _IdentityPydanticDataclass:
+    """Pydantic dataclass payload for arguments_identity normalization tests."""
+
+    z_value: float | Decimal
+    a_label: str
+
+
+class _LegacyV1PydanticLike:
+    """Synthetic v1-style object exposing only .dict()."""
+
+    def dict(self) -> dict[str, Any]:
+        """Return v1-style dictionary payload."""
+        return {"a_label": "ok", "z_value": 1.5}
+
+
 def _identity_target(payload: Any) -> None:
     """Signature holder for arguments_identity unit tests."""
 
@@ -874,6 +890,15 @@ def test_arguments_identity_normalizes_nested_dataclasses_and_structured_types()
         arguments_identity("struct.task", _IDENTITY_SIGNATURE, (_IdentityPydantic(z_value=1.5, a_label="ok"),), {})
         == leaf_dict_key
     )
+    assert (
+        arguments_identity(
+            "struct.task",
+            _IDENTITY_SIGNATURE,
+            (_IdentityPydanticDataclass(z_value=1.5, a_label="ok"),),
+            {},
+        )
+        == leaf_dict_key
+    )
 
 
 @pytest.mark.parametrize(
@@ -910,6 +935,10 @@ def test_arguments_identity_normalizes_nested_dataclasses_and_structured_types()
         pytest.param(lambda num: _IdentityStruct(z_value=num, a_label="struct"), id="msgspec-struct"),
         pytest.param(lambda num: _IdentityAttrs(z_value=num, a_label="attrs"), id="attrs"),
         pytest.param(lambda num: _IdentityPydantic(z_value=num, a_label="pydantic"), id="pydantic"),
+        pytest.param(
+            lambda num: _IdentityPydanticDataclass(z_value=num, a_label="pydantic-dc"),
+            id="pydantic-dataclass",
+        ),
     ],
 )
 def test_arguments_identity_rejects_non_finite_values_in_structured_types(
@@ -920,3 +949,16 @@ def test_arguments_identity_rejects_non_finite_values_in_structured_types(
     payload = wrap_payload(bad_number)
     with pytest.raises(TaskIdentityError):
         arguments_identity("dc.bad", _IDENTITY_SIGNATURE, (payload,), {})
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(_LegacyV1PydanticLike(), id="top-level"),
+        pytest.param({"nested": _LegacyV1PydanticLike()}, id="nested-dict"),
+    ],
+)
+def test_arguments_identity_rejects_v1_dict_only_objects(payload: Any) -> None:
+    """Synthetic Pydantic v1-like objects exposing only .dict() raise TaskIdentityError."""
+    with pytest.raises(TaskIdentityError):
+        arguments_identity("v1.bad", _IDENTITY_SIGNATURE, (payload,), {})

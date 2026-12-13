@@ -119,6 +119,7 @@ def test_create_rust_client_passes_all_single_session_fields(
             connect_timeout_ms=4500,
             query_timeout_ms=12000,
             statement_cache_capacity=64,
+            enable_lowercase_column_names=True,
         )
         client: Any = (
             SybaseCore.create_sync_rust_client(cfg) if mode == "sync" else SybaseCore.create_async_rust_client(cfg)
@@ -144,6 +145,7 @@ def test_create_rust_client_passes_all_single_session_fields(
             "connect_timeout_ms": 4500,
             "query_timeout_ms": 12000,
             "statement_cache_capacity": 64,
+            "enable_lowercase_column_names": True,
         }
         assert "pool_size" not in client.kwargs
         assert "max_overflow" not in client.kwargs

@@ -7,6 +7,13 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra._vertebra import Request, Response
+from vertebra.framework._cache import (
+    CacheExpiration,
+    CompiledRouteCache,
+    ResponseCacheConfig,
+    validate_cache_expiration,
+    validate_cache_key_builder,
+)
 from vertebra.framework._exceptions import (
     ExceptionHandler,
     NotFoundException,
@@ -17,9 +24,11 @@ from vertebra.framework._router import (
     Controller,
     DependencyInput,
     ParametersInput,
+    ResponsesInput,
     Route,
     Router,
     TypeEncodersInput,
+    _coerce_responses,
     _compile_path_template,
     _make_handler_id,
     _merge_layer_auth_opt,
@@ -43,6 +52,7 @@ from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security._plugin import _SECURITY_CONTEXT_STATE_KEY
 from vertebra.framework.security._principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization, WebSocketSecurityConfig
+from vertebra.framework.stores import MemoryStore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import encode_grpc_frame_into
@@ -360,6 +370,16 @@ def add_route(app: "Vertebra", route: Route) -> None:
     wrapped.__vertebra_app_di_context__ = app._dependency_context
     wrapped.__vertebra_request_scope_index__ = req_scope_index
     wrapped.__vertebra_handler_scope_index__ = handler_scope_index
+    if not is_websocket and effective_route.cache is not False:
+        cache_config = app._response_cache_config or ResponseCacheConfig()
+        if cache_config.store not in app._stores:
+            app._stores[cache_config.store] = MemoryStore()
+        wrapped.__vertebra_response_cache__ = CompiledRouteCache(
+            config=cache_config,
+            store=app._stores[cache_config.store],
+            expiration=effective_route.cache,
+            key_builder=effective_route.cache_key_builder or cache_config.key_builder,
+        )
     if is_websocket:
         app._websocket_handlers[handler_id] = handler_fn
     else:
@@ -456,11 +476,14 @@ def build_route(
     tags: Sequence[str] = (),
     status_code: int = 200,
     media_type: str | None = None,
+    responses: ResponsesInput = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
     auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register a handler for one or more HTTP methods."""
     methods = (http_method,) if isinstance(http_method, str) else tuple(http_method)
@@ -474,8 +497,11 @@ def build_route(
         if len(methods) > 1:
             msg = f"Route name {name!r} cannot be assigned to multiple HTTP methods {list(methods)!r}"
             raise RouteNameCollisionError(msg)
+    validate_cache_expiration(cache)
+    validate_cache_key_builder(cache_key_builder)
     normalized = _normalize_path(path)
     coerced_params = coerce_layer_parameters(parameters)
+    coerced_responses = _coerce_responses(responses)
     merged_opt = _merge_layer_auth_opt(opt, auth, layer="Vertebra.route")
     resolved_media_type: str | None = getattr(media_type, "value", media_type)
 
@@ -494,12 +520,15 @@ def build_route(
                 tags=tuple(tags),
                 status_code=status_code,
                 media_type=resolved_media_type,
+                responses=dict(coerced_responses),
                 exception_handlers=dict(exception_handlers) if exception_handlers else {},
                 opt=dict(merged_opt),
                 parameters=coerced_params,
                 type_encoders=dict(type_encoders) if type_encoders else {},
                 name=name,
                 include_in_schema=include_in_schema,
+                cache=cache,
+                cache_key_builder=cache_key_builder,
             )
             for method in methods
         ]

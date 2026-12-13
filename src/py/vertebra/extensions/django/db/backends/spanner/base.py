@@ -43,6 +43,8 @@ __all__ = ("DatabaseWrapper", "SpannerCursorWrapper")
 class SpannerCursorWrapper(_NamedFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to Spanner ``@p0`` named binds."""
 
+    __slots__ = ()
+
     _param_prefix = "p"
 
     def _translate_sql(self, query: str) -> tuple[str, int]:

@@ -1,7 +1,10 @@
 """Unit tests for OpenAPIPlugin, AsyncAPIPlugin, and DI-aware OpenAPISpecBuilder.add_route."""
 
-from collections.abc import AsyncIterator
-from typing import Any
+import dataclasses
+import subprocess
+import sys
+from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import Annotated, Any
 
 import msgspec
 import pytest
@@ -15,7 +18,7 @@ from vertebra import (
 from vertebra._vertebra import Response
 from vertebra.framework import openapi as openapi_module
 from vertebra.framework._plugins import FieldDefinition
-from vertebra.framework._router import Controller, Route, Router, get, post, websocket
+from vertebra.framework._router import Controller, Route, Router, get, http_query, post, websocket
 from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.asyncapi import (
@@ -35,9 +38,11 @@ from vertebra.framework.openapi import (
     OpenAPIPlugin,
     OpenAPISpecBuilder,
     RapiDocDocsConfig,
+    ResponseSpec,
     render_elements_html,
     render_rapidoc_html,
 )
+from vertebra.framework.params import BodyKwarg, QueryParameter
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 from vertebra.framework.ssr import SSRFrame
 from vertebra.utils.serializers import schema_components
@@ -903,3 +908,565 @@ def test_openapi_from_app_batches_schema_components_with_custom_plugin_priority(
     assert "_NestedAddress" in from_app_spec["components"]["schemas"]
     assert "_OrderCreate" in from_app_spec["components"]["schemas"]
     assert "_OrderSummary" in from_app_spec["components"]["schemas"]
+
+
+@dataclasses.dataclass
+class _StdlibRecord:
+    """Plain standard-library dataclass that must not be treated as a Pydantic schema type."""
+
+    label: str
+
+
+def test_openapi_pydantic_zero_eager_import_in_fresh_interpreter() -> None:
+    """Importing _openapi_pydantic and inspecting non-Pydantic types does not import pydantic."""
+    probe = "\n".join(
+        [
+            "import dataclasses",
+            "import sys",
+            "import msgspec",
+            "from vertebra.framework._openapi_pydantic import is_pydantic_schema_type",
+            "class S(msgspec.Struct):",
+            "    x: int",
+            "@dataclasses.dataclass",
+            "class D:",
+            "    x: int",
+            "assert not is_pydantic_schema_type(S)",
+            "assert not is_pydantic_schema_type(D)",
+            "assert not is_pydantic_schema_type(int)",
+            "assert not is_pydantic_schema_type(list[str])",
+            "assert 'pydantic' not in sys.modules",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("case_kind", "expected"),
+    [
+        ("base_model", True),
+        ("pydantic_dataclass", True),
+        ("custom_core_schema", True),
+        ("list_model", True),
+        ("dict_model", True),
+        ("tuple_model", True),
+        ("set_model", True),
+        ("sequence_model", True),
+        ("mapping_model", True),
+        ("union_model", True),
+        ("annotated_unhashable", True),
+        ("type_alias_model", True),
+        ("generic_model", True),
+        ("msgspec_struct", False),
+        ("stdlib_dataclass", False),
+        ("builtin_int", False),
+        ("list_str", False),
+        ("dict_str_int", False),
+        ("typing_any", False),
+        ("none_type", False),
+    ],
+)
+def test_openapi_pydantic_is_pydantic_schema_type(case_kind: str, expected: bool) -> None:
+    """Detect BaseModel, pydantic dataclass, custom core schema, wrappers, and reject non-Pydantic types."""
+    pytest.importorskip("pydantic")
+    import pydantic
+
+    from vertebra.framework._openapi_pydantic import is_pydantic_schema_type
+
+    class UserModel(pydantic.BaseModel):
+        name: str
+
+    @pydantic.dataclasses.dataclass
+    class UserDC:
+        name: str
+
+    class CustomCoreType:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+            _ = source
+            return handler(str)
+
+    class GenericBox[T](pydantic.BaseModel):
+        item: T
+
+    type UserAlias = UserModel
+
+    annotations: dict[str, Any] = {
+        "base_model": UserModel,
+        "pydantic_dataclass": UserDC,
+        "custom_core_schema": CustomCoreType,
+        "list_model": list[UserModel],
+        "dict_model": dict[str, UserModel],
+        "tuple_model": tuple[UserModel, ...],
+        "set_model": set[UserModel],
+        "sequence_model": Sequence[UserModel],
+        "mapping_model": Mapping[str, UserModel],
+        "union_model": UserModel | None,
+        "annotated_unhashable": Annotated[UserModel, {"meta": "unhashable"}],
+        "type_alias_model": UserAlias,
+        "generic_model": GenericBox[UserModel],
+        "msgspec_struct": ItemPayload,
+        "stdlib_dataclass": _StdlibRecord,
+        "builtin_int": int,
+        "list_str": list[str],
+        "dict_str_int": dict[str, int],
+        "typing_any": Any,
+        "none_type": type(None),
+    }
+
+    assert is_pydantic_schema_type(annotations[case_kind]) is expected
+
+
+def test_openapi_pydantic_build_json_schemas_identical_and_diverging_modes() -> None:
+    """Emit unsuffixed components for plain models and -Input/-Output splits for diverging modes."""
+    pytest.importorskip("pydantic")
+    import pydantic
+
+    from vertebra.framework._openapi_pydantic import build_pydantic_json_schemas
+
+    assert build_pydantic_json_schemas(()) == ({}, {})
+
+    class PlainUser(pydantic.BaseModel):
+        name: str
+
+    class DivergingUser(pydantic.BaseModel):
+        secret: str = pydantic.Field(exclude=True)
+        name: str
+
+        @pydantic.computed_field
+        def display_name(self) -> str:
+            return self.name.upper()
+
+    keyed, defs = build_pydantic_json_schemas(
+        [
+            ("plain_in", "validation", PlainUser),
+            ("plain_out", "serialization", PlainUser),
+            ("div_in", "validation", DivergingUser),
+            ("div_out", "serialization", DivergingUser),
+        ]
+    )
+
+    assert keyed["plain_in"] == {"$ref": "#/components/schemas/PlainUser"}
+    assert keyed["plain_out"] == {"$ref": "#/components/schemas/PlainUser"}
+    assert "PlainUser" in defs
+    assert "PlainUser-Input" not in defs
+    assert "PlainUser-Output" not in defs
+
+    assert keyed["div_in"] == {"$ref": "#/components/schemas/DivergingUser-Input"}
+    assert keyed["div_out"] == {"$ref": "#/components/schemas/DivergingUser-Output"}
+    assert "DivergingUser-Input" in defs
+    assert "DivergingUser-Output" in defs
+    assert "secret" in defs["DivergingUser-Input"]["properties"]
+    assert "display_name" not in defs["DivergingUser-Input"]["properties"]
+    assert "secret" not in defs["DivergingUser-Output"]["properties"]
+    assert "display_name" in defs["DivergingUser-Output"]["properties"]
+
+
+def test_openapi_pydantic_build_json_schemas_dataclass_and_custom_core_schema() -> None:
+    """Generate component schemas for pydantic dataclasses, compound generics, and custom core-schema types."""
+    pytest.importorskip("pydantic")
+    import pydantic
+
+    from vertebra.framework._openapi_pydantic import build_pydantic_json_schemas
+
+    @pydantic.dataclasses.dataclass
+    class MetricDC:
+        name: str
+        count: int
+
+    class OpaqueToken:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+            _ = source
+            return handler(str)
+
+    keyed, defs = build_pydantic_json_schemas(
+        [
+            ("dc_single", "validation", MetricDC),
+            ("dc_list", "serialization", list[MetricDC]),
+            ("opaque", "validation", OpaqueToken),
+            ("annotated_dc", "validation", Annotated[MetricDC, {"tag": "v1"}]),
+        ]
+    )
+
+    assert keyed["dc_single"] == {"$ref": "#/components/schemas/MetricDC"}
+    assert keyed["dc_list"] == {"type": "array", "items": {"$ref": "#/components/schemas/MetricDC"}}
+    assert keyed["opaque"] == {"type": "string"}
+    assert keyed["annotated_dc"] == {"$ref": "#/components/schemas/MetricDC"}
+    assert "MetricDC" in defs
+    assert set(defs["MetricDC"]["properties"]) == {"name", "count"}
+
+
+def test_openapi_pydantic_rebuild_and_build_forward_references() -> None:
+    """Auto-rebuild incomplete forward-referenced and self-referential models and dataclasses."""
+    pytest.importorskip("pydantic")
+    import pydantic
+
+    from vertebra.framework._openapi_pydantic import build_pydantic_json_schemas, rebuild_pydantic_types
+
+    class DeferredTree(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(defer_build=True)
+        label: str
+        children: list["DeferredTree"] = []
+
+    class ForwardLeaf(pydantic.BaseModel):
+        value: int
+
+    class ForwardHolder(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(defer_build=True)
+        leaf: "ForwardLeaf"
+
+    @pydantic.dataclasses.dataclass(config=pydantic.ConfigDict(defer_build=True))
+    class DeferredDC:
+        title: str
+
+    assert getattr(DeferredTree, "__pydantic_complete__", None) is False
+    assert getattr(ForwardHolder, "__pydantic_complete__", None) is False
+    assert getattr(DeferredDC, "__pydantic_complete__", None) is False
+
+    rebuild_pydantic_types(list[ForwardHolder])
+    assert getattr(ForwardHolder, "__pydantic_complete__", None) is True
+
+    keyed, defs = build_pydantic_json_schemas(
+        [
+            ("tree", "serialization", DeferredTree),
+            ("holder", "validation", ForwardHolder),
+            ("dc", "validation", DeferredDC),
+        ]
+    )
+
+    assert getattr(DeferredTree, "__pydantic_complete__", None) is True
+    assert getattr(DeferredDC, "__pydantic_complete__", None) is True
+    assert keyed["tree"] == {"$ref": "#/components/schemas/DeferredTree"}
+    assert defs["DeferredTree"]["properties"]["children"]["items"] == {"$ref": "#/components/schemas/DeferredTree"}
+    assert keyed["holder"] == {"$ref": "#/components/schemas/ForwardHolder"}
+    assert "ForwardLeaf" in defs
+    assert keyed["dc"] == {"$ref": "#/components/schemas/DeferredDC"}
+
+
+def test_openapi_pydantic_mixed_batch_fallback_and_shared_cache() -> None:
+    """Skip unrepresentable types in a mixed batch while preserving valid schemas and shared TypeAdapter cache."""
+    pytest.importorskip("pydantic")
+    pytest.importorskip("pydantic_core")
+    import pydantic
+    import pydantic_core
+
+    from vertebra.framework._openapi_pydantic import build_pydantic_json_schemas
+    from vertebra.utils.serializers import _pydantic as serializers_pydantic
+
+    class ValidInput(pydantic.BaseModel):
+        secret: str = pydantic.Field(exclude=True)
+        name: str
+
+        @pydantic.computed_field
+        def slug(self) -> str:
+            return self.name.lower()
+
+    class UnbuildableOpaque:
+        pass
+
+    class InvalidJsonSchemaType:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+            _ = (source, handler)
+            return pydantic_core.core_schema.any_schema()
+
+        @classmethod
+        def __get_pydantic_json_schema__(cls, core_schema_obj: Any, handler: Any) -> Any:
+            _ = (core_schema_obj, handler)
+            raise pydantic.PydanticInvalidForJsonSchema("unsupported json schema")
+
+    keyed, defs = build_pydantic_json_schemas(
+        [
+            ("valid_in", "validation", ValidInput),
+            ("valid_out", "serialization", ValidInput),
+            ("opaque", "validation", UnbuildableOpaque),
+            ("bad_json", "validation", InvalidJsonSchemaType),
+        ]
+    )
+
+    assert "opaque" not in keyed
+    assert "bad_json" not in keyed
+    assert keyed["valid_in"] == {"$ref": "#/components/schemas/ValidInput-Input"}
+    assert keyed["valid_out"] == {"$ref": "#/components/schemas/ValidInput-Output"}
+    assert "ValidInput-Input" in defs
+    assert "ValidInput-Output" in defs
+    assert ValidInput in serializers_pydantic._TYPE_ADAPTER_CACHE
+
+
+class ErrorDetail(msgspec.Struct, frozen=True):
+    """Error payload struct used in additional Route.responses."""
+
+    code: str
+    message: str
+
+
+def test_openapi_route_responses_and_response_spec_export() -> None:
+    """ResponseSpec re-export and Route.responses emit OpenAPI responses for codes, ranges, defaults, and overrides."""
+    from vertebra.framework._router import ResponseSpec as RouterResponseSpec
+
+    assert ResponseSpec is RouterResponseSpec
+    assert "ResponseSpec" in openapi_module.__all__
+
+    @post(
+        "/orders",
+        status_code=201,
+        media_type="application/vnd.orders+json",
+        responses={
+            201: ResponseSpec(
+                description="Order created",
+                headers={"Location": {"schema": {"type": "string"}, "description": "Resource URL"}},
+                examples=({"id": 7, "name": "order-7"},),
+            ),
+            "404": ResponseSpec(
+                data_container=ErrorDetail,
+                description="Missing order",
+                media_type="application/problem+json",
+                examples={"not_found": {"value": {"code": "not_found", "message": "Missing"}}},
+                headers={"X-Request-Id": "Correlation identifier"},
+            ),
+            "4XX": ResponseSpec(
+                data_container=ErrorDetail,
+                description="Client error",
+            ),
+            "default": ResponseSpec(
+                description="Unexpected failure",
+            ),
+        },
+    )
+    def create_order(payload: ItemPayload) -> ItemResponse:
+        return ItemResponse(id=1, name=payload.name)
+
+    app = Vertebra(route_handlers=[create_order], openapi_config=OpenAPIConfig(title="Responses API"))
+    for spec in (
+        app.plugins.get(OpenAPIPlugin).builder.build(),
+        OpenAPISpecBuilder.from_app(app).build(),
+    ):
+        responses = spec["paths"]["/orders"]["post"]["responses"]
+        assert set(responses) == {"201", "404", "4XX", "default"}
+        assert responses["201"]["description"] == "Order created"
+        assert responses["201"]["headers"] == {
+            "Location": {"schema": {"type": "string"}, "description": "Resource URL"}
+        }
+        assert responses["201"]["content"]["application/vnd.orders+json"]["schema"] == {
+            "$ref": "#/components/schemas/ItemResponse"
+        }
+        assert responses["201"]["content"]["application/vnd.orders+json"]["example"] == {"id": 7, "name": "order-7"}
+
+        assert responses["404"]["description"] == "Missing order"
+        assert responses["404"]["headers"] == {"X-Request-Id": {"description": "Correlation identifier"}}
+        assert responses["404"]["content"]["application/problem+json"] == {
+            "schema": {"$ref": "#/components/schemas/ErrorDetail"},
+            "examples": {"not_found": {"value": {"code": "not_found", "message": "Missing"}}},
+        }
+        assert responses["4XX"]["content"]["application/vnd.orders+json"]["schema"] == {
+            "$ref": "#/components/schemas/ErrorDetail"
+        }
+        assert responses["default"] == {"description": "Unexpected failure"}
+        assert "ErrorDetail" in spec["components"]["schemas"]
+
+
+def test_openapi_config_servers_root_path_and_docs_prefixing() -> None:
+    """OpenAPIConfig normalizes servers and root_path, emits servers, and prefixes docs schema URLs."""
+    import gc
+
+    cfg_str = OpenAPIConfig(servers=["https://api.example.com"], root_path="/api/v1/")
+    assert gc.is_tracked(cfg_str) is True
+    assert cfg_str.servers == ({"url": "https://api.example.com"},)
+    assert cfg_str.root_path == "/api/v1"
+
+    cfg_root_only = OpenAPIConfig(
+        root_path="/api/v1/",
+        enabled_docs=("scalar", "swagger", "redoc", "elements", "rapidoc", "asyncapi"),
+    )
+    assert OpenAPIConfig(root_path="/").root_path == ""
+
+    doc_root_only = OpenAPISpecBuilder(cfg_root_only).build()
+    assert doc_root_only["servers"] == [{"url": "/api/v1"}]
+
+    cfg_both = OpenAPIConfig(
+        servers=[{"url": "https://prod.example.com", "description": "Prod"}],
+        root_path="/api/v1",
+    )
+    doc_both = OpenAPISpecBuilder(cfg_both).build()
+    assert doc_both["servers"] == [{"url": "https://prod.example.com", "description": "Prod"}]
+
+    docs_routes = cfg_root_only.render_docs_routes()
+    assert "/api/v1/openapi.json" in docs_routes["/docs"]
+    assert "/api/v1/openapi.json" in docs_routes["/swagger"]
+    assert "/api/v1/openapi.json" in docs_routes["/redoc"]
+    assert "/api/v1/openapi.json" in docs_routes["/elements"]
+    assert "/api/v1/openapi.json" in docs_routes["/rapidoc"]
+    assert "/api/v1/asyncapi.json" in docs_routes["/asyncapi"]
+
+    external_cfg = OpenAPIConfig(root_path="/api/v1", schema_path="https://cdn.example.com/openapi.json")
+    assert "https://cdn.example.com/openapi.json" in external_cfg.render_docs_routes()["/docs"]
+
+
+@pytest.mark.parametrize(
+    "bad_servers",
+    [
+        "https://api.example.com",
+        [""],
+        ["   "],
+        [{"description": "Missing url"}],
+        [{"url": ""}],
+        [123],
+    ],
+)
+def test_openapi_config_servers_validation_errors(bad_servers: Any) -> None:
+    """Invalid OpenAPIConfig.servers values raise ValueError."""
+    with pytest.raises(ValueError):
+        OpenAPIConfig(servers=bad_servers)
+
+
+def test_openapi_end_to_end_pydantic_models_dataclasses_forward_refs_and_idempotency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vertebra OpenAPI builds Pydantic -Input/-Output schemas, dataclasses, forward refs, custom types, and allOf."""
+    pytest.importorskip("pydantic")
+    import pydantic
+
+    class AccountModel(pydantic.BaseModel):
+        password: str = pydantic.Field(exclude=True)
+        username: str
+
+        @pydantic.computed_field
+        def handle(self) -> str:
+            return f"@{self.username}"
+
+    @pydantic.dataclasses.dataclass
+    class MetricPayload:
+        label: str
+        value: int
+
+    class TreeNode(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(defer_build=True)
+        name: str
+        children: list["TreeNode"] = []
+
+    class CustomToken:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+            _ = source
+            return handler(str)
+
+    @post("/accounts")
+    def create_account(payload: Annotated[AccountModel, BodyKwarg(title="Account Request")]) -> AccountModel:
+        return payload
+
+    @post("/metrics")
+    def record_metric(payload: MetricPayload) -> MetricPayload:
+        return payload
+
+    @get("/tree")
+    def get_tree() -> TreeNode:
+        return TreeNode(name="root")
+
+    @post("/token")
+    def submit_token(
+        body_tok: CustomToken,
+        query_tok: Annotated[
+            CustomToken,
+            QueryParameter(description="Token filter", default="test-token-placeholder"),
+        ],
+    ) -> str:
+        _ = (body_tok, query_tok)
+        return "ok"
+
+    cfg = OpenAPIConfig(title="Pydantic E2E API")
+    app = Vertebra(
+        route_handlers=[create_account, record_metric, get_tree, submit_token],
+        openapi_config=cfg,
+    )
+
+    from vertebra.framework._openapi_pydantic import build_pydantic_json_schemas as real_build_pydantic
+
+    plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
+    from_app_builder = OpenAPISpecBuilder.from_app(app, config=cfg)
+    call_count = 0
+
+    def spy_build_pydantic(entries: Any, *, ref_template: str = "#/components/schemas/{model}") -> Any:
+        nonlocal call_count
+        call_count += 1
+        return real_build_pydantic(entries, ref_template=ref_template)
+
+    monkeypatch.setattr(openapi_module, "build_pydantic_json_schemas", spy_build_pydantic)
+
+    spec_first = from_app_builder.build()
+    spec_second = from_app_builder.build()
+    assert call_count == 1
+    assert spec_first == spec_second
+    assert plugin_spec == spec_first
+
+    schemas = spec_first["components"]["schemas"]
+    assert "AccountModel-Input" in schemas
+    assert "AccountModel-Output" in schemas
+    assert "password" in schemas["AccountModel-Input"]["properties"]
+    assert "handle" not in schemas["AccountModel-Input"]["properties"]
+    assert "password" not in schemas["AccountModel-Output"]["properties"]
+    assert "handle" in schemas["AccountModel-Output"]["properties"]
+    assert "MetricPayload" in schemas
+    assert "TreeNode" in schemas
+
+    account_op = spec_first["paths"]["/accounts"]["post"]
+    assert account_op["requestBody"]["content"]["application/json"]["schema"] == {
+        "allOf": [{"$ref": "#/components/schemas/AccountModel-Input"}],
+        "title": "Account Request",
+    }
+    assert account_op["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/AccountModel-Output"
+    }
+
+    token_op = spec_first["paths"]["/token"]["post"]
+    assert token_op["requestBody"]["content"]["application/json"]["schema"] == {"type": "string"}
+    assert token_op["parameters"][0]["schema"] == {"type": "string", "default": "test-token-placeholder"}
+
+    def _late_handler() -> AccountModel:
+        return AccountModel(password="test-token-placeholder", username="late")
+
+    from_app_builder.add_route(Route(method="GET", path="/late-pydantic", handler=_late_handler))
+    spec_third = from_app_builder.build()
+    assert call_count == 2
+    assert "/late-pydantic" in spec_third["paths"]
+
+
+@pytest.mark.parametrize(
+    ("openapi_version", "expect_query"),
+    [
+        ("3.1.0", False),
+        ("3.2.0", True),
+    ],
+)
+def test_openapi_query_method_version_gating(openapi_version: str, expect_query: bool) -> None:
+    """HTTP QUERY routes are skipped in OpenAPI 3.1 and emitted under paths[path]['query'] in OpenAPI 3.2."""
+
+    @http_query("/search")
+    def search_items(payload: ItemPayload) -> list[ItemResponse]:
+        return [ItemResponse(id=1, name=payload.name)]
+
+    @get("/health")
+    def health() -> str:
+        return "ok"
+
+    cfg = OpenAPIConfig(title="Query API", openapi_version=openapi_version)
+    app = Vertebra(route_handlers=[search_items, health], openapi_config=cfg)
+
+    for spec in (
+        app.plugins.get(OpenAPIPlugin).builder.build(),
+        OpenAPISpecBuilder.from_app(app, config=cfg).build(),
+    ):
+        assert "/health" in spec["paths"]
+        if expect_query:
+            assert "query" in spec["paths"]["/search"]
+            query_op = spec["paths"]["/search"]["query"]
+            assert query_op["requestBody"]["content"]["application/json"]["schema"] == {
+                "$ref": "#/components/schemas/ItemPayload"
+            }
+        else:
+            assert "/search" not in spec["paths"]

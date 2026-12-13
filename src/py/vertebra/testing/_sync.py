@@ -10,6 +10,7 @@ from vertebra.testing._base import (
     _BaseTestClient,
     _BodyContentInput,
     _CookiesInput,
+    _FilesInput,
     _FormDataInput,
     _HeadersInput,
     _QueryParamsInput,
@@ -153,6 +154,7 @@ class SyncTestClient(_BaseTestClient):
         content: "_BodyContentInput" = None,
         data: "_FormDataInput" = None,
         json: Any = None,
+        files: "_FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Dispatch a single HTTP request synchronously and return a ``TestResponse``."""
@@ -165,6 +167,7 @@ class SyncTestClient(_BaseTestClient):
             content=content,
             data=data,
             json=json,
+            files=files,
             client=client,
         )
         return self._dispatch_sync(
@@ -198,6 +201,7 @@ class SyncTestClient(_BaseTestClient):
         content: "_BodyContentInput" = None,
         data: "_FormDataInput" = None,
         json: Any = None,
+        files: "_FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an HTTP ``POST`` request."""
@@ -210,6 +214,7 @@ class SyncTestClient(_BaseTestClient):
             content=content,
             data=data,
             json=json,
+            files=files,
             client=client,
         )
 
@@ -223,6 +228,7 @@ class SyncTestClient(_BaseTestClient):
         content: "_BodyContentInput" = None,
         data: "_FormDataInput" = None,
         json: Any = None,
+        files: "_FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an HTTP ``PUT`` request."""
@@ -235,6 +241,7 @@ class SyncTestClient(_BaseTestClient):
             content=content,
             data=data,
             json=json,
+            files=files,
             client=client,
         )
 
@@ -248,6 +255,7 @@ class SyncTestClient(_BaseTestClient):
         content: "_BodyContentInput" = None,
         data: "_FormDataInput" = None,
         json: Any = None,
+        files: "_FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an HTTP ``PATCH`` request."""
@@ -260,6 +268,7 @@ class SyncTestClient(_BaseTestClient):
             content=content,
             data=data,
             json=json,
+            files=files,
             client=client,
         )
 
@@ -273,6 +282,7 @@ class SyncTestClient(_BaseTestClient):
         content: "_BodyContentInput" = None,
         data: "_FormDataInput" = None,
         json: Any = None,
+        files: "_FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an HTTP ``DELETE`` request."""
@@ -285,6 +295,7 @@ class SyncTestClient(_BaseTestClient):
             content=content,
             data=data,
             json=json,
+            files=files,
             client=client,
         )
 
@@ -311,6 +322,33 @@ class SyncTestClient(_BaseTestClient):
     ) -> TestResponse:
         """Send an HTTP ``OPTIONS`` request."""
         return self.request("OPTIONS", url, params=params, headers=headers, cookies=cookies, client=client)
+
+    def query(
+        self,
+        url: str,
+        *,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
+        json: Any = None,
+        files: "_FilesInput" = None,
+        client: tuple[str, int] | None = None,
+    ) -> TestResponse:
+        """Send an HTTP ``QUERY`` request."""
+        return self.request(
+            "QUERY",
+            url,
+            params=params,
+            headers=headers,
+            cookies=cookies,
+            content=content,
+            data=data,
+            json=json,
+            files=files,
+            client=client,
+        )
 
     @contextlib.contextmanager
     def websocket_connect(
