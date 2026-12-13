@@ -626,7 +626,14 @@ def _parse_query_dict(raw_query: str | None) -> dict[str, str]:
     qs = raw_query.lstrip("?")
     if not qs:
         return {}
-    return dict(parse_qsl(qs, keep_blank_values=True))
+    if "%" in qs or "+" in qs:
+        return dict(parse_qsl(qs, keep_blank_values=True))
+    result: dict[str, str] = {}
+    for part in qs.split("&"):
+        if part:
+            key, _, value = part.partition("=")
+            result[key] = value
+    return result
 
 
 def _parse_query_multi_dict(raw_query: str | None) -> dict[str, list[str]]:
@@ -637,8 +644,14 @@ def _parse_query_multi_dict(raw_query: str | None) -> dict[str, list[str]]:
     if not qs:
         return {}
     out: dict[str, list[str]] = {}
-    for k, v in parse_qsl(qs, keep_blank_values=True):
-        out.setdefault(k, []).append(v)
+    if "%" in qs or "+" in qs:
+        for key, value in parse_qsl(qs, keep_blank_values=True):
+            out.setdefault(key, []).append(value)
+        return out
+    for part in qs.split("&"):
+        if part:
+            key, _, value = part.partition("=")
+            out.setdefault(key, []).append(value)
     return out
 
 

@@ -1165,3 +1165,17 @@ def test_compiled_request_params_struct_enables_gc() -> None:
     compiled = compile_request_params([decl])
     assert compiled.validation_struct is not None
     assert compiled.validation_struct.__struct_config__.gc is True
+
+
+@pytest.mark.parametrize("qs", ["", "&&", "?a=1&a=&=b&debug&&a=b=c&", "a=+&a=%2b&b=%20&c=%ZZ", "é=東京&b=1"])
+def test_query_parser_matches_url_decoding(qs: str) -> None:
+    from urllib.parse import parse_qsl
+
+    from vertebra.framework.params._request import _parse_query_dict, _parse_query_multi_dict
+
+    pairs = parse_qsl(qs.lstrip("?"), keep_blank_values=True)
+    expected: dict[str, list[str]] = {}
+    for key, value in pairs:
+        expected.setdefault(key, []).append(value)
+    assert _parse_query_dict(qs) == dict(pairs)
+    assert _parse_query_multi_dict(qs) == expected

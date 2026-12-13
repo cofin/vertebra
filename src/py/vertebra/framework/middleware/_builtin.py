@@ -5,7 +5,8 @@ import gzip
 import ipaddress
 import logging
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -24,7 +25,7 @@ from vertebra.server._offload import (
     is_rust_offload_active,
 )
 from vertebra.telemetry.otel import TraceContext
-from vertebra.utils.module_loader import import_optional, import_string
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
@@ -246,6 +247,8 @@ class CompressionMiddleware:
     """Compress eligible HTTP responses in Python fallback mode."""
 
     __slots__ = (
+        "_compress",
+        "_encoding",
         "_config",
         "_exclude_content_types",
         "_exclude_paths",
@@ -253,6 +256,13 @@ class CompressionMiddleware:
 
     def __init__(self, config: CompressionConfig) -> None:
         """Compile path and content-type exclusion rules once."""
+        self._encoding = "br" if config.backend == "brotli" else config.backend
+        level = {
+            "gzip": config.gzip_compression_level,
+            "br": config.brotli_quality,
+            "zstd": config.zstd_compression_level,
+        }
+        self._compress = _resolve_compression_backend(self._encoding, level[self._encoding])
         self._config = config
         self._exclude_paths = _PathMatcher(config.exclude_paths)
         self._exclude_content_types: frozenset[str] = frozenset(
@@ -283,18 +293,12 @@ class CompressionMiddleware:
             return response
 
         accept_encoding = request.headers.get("accept-encoding")
-        compressed = (
-            _compress_body(body, self._config)
-            if accept_encoding and _accepts_backend(accept_encoding, self._config.backend)
-            else None
-        )
-        if compressed is None:
+        if self._compress is None or not accept_encoding or not _accepts_backend(accept_encoding, self._config.backend):
             response.set_header("vary", _vary_value(decoded_headers, ("Accept-Encoding",)))
             return response
         updated_headers = _append_vary_token(decoded_headers, "Accept-Encoding")
-        encoding_name, compressed_bytes = compressed
-        final_headers = _finalize_compressed_headers(updated_headers, encoding_name)
-        return Response(response.status, compressed_bytes, final_headers, response.request_id)
+        final_headers = _finalize_compressed_headers(updated_headers, self._encoding)
+        return Response(response.status, self._compress(body), final_headers, response.request_id)
 
     def _is_compressible(self, content_type: str) -> bool:
         media = content_type.split(";", 1)[0].strip().lower()
@@ -1030,32 +1034,16 @@ def _accepts_backend(accept_encoding: str, backend: str) -> bool:
     return best_q is not None and best_q > 0.0
 
 
-def _load_compressor(module_name: str) -> Any | None:
-    try:
-        return import_string(module_name)
-    except ImportError:
-        return None
-
-
-def _compress_body(body: bytes, config: CompressionConfig) -> tuple[str, bytes] | None:
-    if config.backend == "gzip":
-        return "gzip", gzip.compress(body, compresslevel=config.gzip_compression_level)
-    if config.backend == "brotli":
-        brotli_mod = _load_compressor("brotli") or _load_compressor("brotlicffi")
-        if brotli_mod is not None:
-            compressed: bytes = brotli_mod.compress(body, quality=config.brotli_quality)
-            return "br", compressed
-        return None
-    stdlib_zstd = _load_compressor("compression.zstd")
-    if stdlib_zstd is not None:
-        compressed_stdlib: bytes = stdlib_zstd.compress(body, level=config.zstd_compression_level)
-        return "zstd", compressed_stdlib
-    zstd_mod = import_optional("zstandard")
-    if zstd_mod is not None:
-        compressor = zstd_mod.ZstdCompressor(level=config.zstd_compression_level)
-        compressed_ext: bytes = compressor.compress(body)
-        return "zstd", compressed_ext
-    return None
+@lru_cache(maxsize=64)
+def _resolve_compression_backend(encoding: str, level: int) -> Callable[[bytes], bytes] | None:
+    """Bind the configured codec once. Shared callables must support concurrent requests."""
+    if encoding == "gzip":
+        return partial(gzip.compress, compresslevel=level)
+    if encoding == "br":
+        brotli = import_optional("brotli") or import_optional("brotlicffi")
+        return partial(brotli.compress, quality=level) if brotli else None
+    zstd = import_optional("compression.zstd") or import_optional("zstandard")
+    return partial(zstd.compress, level=level) if zstd else None
 
 
 def _finalize_compressed_headers(headers: list[tuple[str, str]], encoding_name: str) -> list[tuple[str, str]]:
