@@ -879,7 +879,18 @@ mod tests {
                 .unwrap();
             let globals = PyDict::new(py);
             globals.set_item("spawn", spawn).unwrap();
-            let script = CString::new(format!("import asyncio\nasync def main():\n    future, task = spawn(){body}\n    await asyncio.sleep(0)\nasyncio.run(asyncio.wait_for(main(), 5))")).unwrap();
+            let script = CString::new(format!(
+                r#"
+import asyncio
+
+async def main():
+    future, task = spawn(){body}
+    await asyncio.sleep(0)
+
+asyncio.run(asyncio.wait_for(main(), 5))
+"#
+            ))
+            .unwrap();
             py.run(&script, Some(&globals), None).unwrap();
         });
         cleanup.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -891,9 +902,12 @@ mod tests {
         check_blocking_cancel(
             r#"
     assert future.cancel()
-    await asyncio.sleep(0)
-    assert future.cancelled()
-    del task
+    try:
+        await task
+    except asyncio.CancelledError:
+        assert future.cancelled()
+    else:
+        raise AssertionError("expected cancellation")
 "#,
             1,
         );

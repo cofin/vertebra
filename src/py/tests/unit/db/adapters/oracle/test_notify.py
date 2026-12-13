@@ -94,6 +94,20 @@ async def test_oracle_notification_and_listener_exports_validation_and_fail_loud
         await client.close()
 
 
+@pytest.mark.anyio
+async def test_enqueue_propagates_worker_connection_errors() -> None:
+    client = _oracle.AsyncOracleClient(
+        host="127.0.0.1", port=_reserve_closed_local_port(), user="app", password="secret", connect_timeout=0.5
+    )
+    try:
+        with pytest.raises(ConnectionFailure) as exc:
+            await client.enqueue_notification(queue_name="VTB_AQ_ORDERS", payload=b"order")
+        assert exc.value.sqlstate == "08006"
+        assert exc.value.is_transient is True
+    finally:
+        await client.close()
+
+
 @pytest.mark.parametrize(
     ("raw_channel", "expected_queue"),
     [

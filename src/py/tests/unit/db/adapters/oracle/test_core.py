@@ -32,6 +32,23 @@ from vertebra.db.driver import (
 )
 
 
+@pytest.mark.anyio
+async def test_async_pool_releases_and_evicts_unborrowed_client() -> None:
+    pool = _oracle.AsyncOraclePool(host="nonexistent.invalid", min_size=0, max_size=1)
+    client = _oracle.AsyncOracleClient(host="nonexistent.invalid")
+    try:
+        await pool.release(client)
+        assert pool.size == 0
+        assert not client.closed
+        await pool.evict(client)
+        assert client.closed
+    finally:
+        await client.close()
+        await pool.close()
+    assert pool.closed
+    await pool.close()
+
+
 def test_oracle_column_query_result_and_pipeline_outcome_pyclasses() -> None:
     """Verify OracleColumn, OracleQueryResult, and OraclePipelineOutcome PyO3 classes and immutability."""
     col = _oracle.OracleColumn("id", "NUMBER", 2, 22, 10, 0, False)
