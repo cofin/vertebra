@@ -1,7 +1,7 @@
 //! Shared PEP 249 buffered cursor state, generic SQL plan LRU cache, and column-description helpers
 //! for `vertebra-*` SQL PyO3 extensions.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -16,67 +16,113 @@ use crate::py_errors::{cursor_interface_err, cursor_programming_err};
 /// Default per-process capacity for compiled SQL/parameter plan LRU caches.
 pub const DEFAULT_PLAN_CACHE_CAPACITY: usize = 512;
 
-/// Bounded LRU cache keyed by SQL text (`Box<str>`).
+struct LruNode<V> {
+    key: Box<str>,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded SQL plan cache. The head is most recently used. Eviction reuses
+/// the tail slot so node indices remain stable until the cache is cleared.
 pub struct PlanLruCache<V> {
     capacity: usize,
-    entries: HashMap<Box<str>, V>,
-    order: VecDeque<Box<str>>,
+    index: HashMap<Box<str>, usize>,
+    nodes: Vec<LruNode<V>>,
+    head: Option<usize>,
+    tail: Option<usize>,
 }
 
 impl<V: Clone> PlanLruCache<V> {
     /// Construct a bounded LRU cache holding at most `capacity` entries (clamped to `>= 1`).
     pub fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
+        let capacity = capacity.max(1);
         Self {
-            capacity: cap,
-            entries: HashMap::with_capacity(cap),
-            order: VecDeque::with_capacity(cap),
+            capacity,
+            index: HashMap::with_capacity(capacity),
+            nodes: Vec::with_capacity(capacity),
+            head: None,
+            tail: None,
         }
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let LruNode { prev, next, .. } = self.nodes[idx];
+        if let Some(prev) = prev {
+            self.nodes[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(next) = next {
+            self.nodes[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = self.head;
+        if let Some(head) = self.head {
+            self.nodes[head].prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
     }
 
     /// Look up `key`, promoting it to most-recently-used on hit.
     pub fn get(&mut self, key: &str) -> Option<V> {
-        let val = self.entries.get(key).cloned()?;
-        if self.order.back().map(AsRef::as_ref) != Some(key)
-            && let Some(pos) = self.order.iter().rposition(|k| k.as_ref() == key)
-            && let Some(entry_key) = self.order.remove(pos)
-        {
-            self.order.push_back(entry_key);
+        let &idx = self.index.get(key)?;
+        if self.head != Some(idx) {
+            self.detach(idx);
+            self.push_front(idx);
         }
-        Some(val)
+        Some(self.nodes[idx].value.clone())
     }
 
-    /// Insert `(key, value)` if absent, evicting the least-recently-used key when at capacity.
+    /// Return the cached plan on a hit or insert `value`, evicting the oldest plan if full.
     pub fn insert(&mut self, key: Box<str>, value: V) -> V {
-        if let Some(existing) = self.get(key.as_ref()) {
+        if let Some(existing) = self.get(&key) {
             return existing;
         }
-        while self.entries.len() >= self.capacity {
-            if let Some(evicted) = self.order.pop_front() {
-                self.entries.remove(evicted.as_ref());
-            } else {
-                break;
-            }
-        }
-        self.order.push_back(key.clone());
-        self.entries.insert(key, value.clone());
+        let node = LruNode {
+            key: key.clone(),
+            value: value.clone(),
+            prev: None,
+            next: None,
+        };
+        let idx = if self.nodes.len() == self.capacity {
+            let tail = self.tail.expect("a full cache has a tail");
+            self.detach(tail);
+            self.index.remove(&self.nodes[tail].key);
+            self.nodes[tail] = node;
+            tail
+        } else {
+            self.nodes.push(node);
+            self.nodes.len() - 1
+        };
+        self.index.insert(key, idx);
+        self.push_front(idx);
         value
     }
 
     /// Return the current number of cached entries.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.nodes.len()
     }
 
     /// Return `true` when the cache holds no entries.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.nodes.is_empty()
     }
 
     /// Remove all cached entries.
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+        self.index.clear();
+        self.nodes.clear();
+        self.head = None;
+        self.tail = None;
     }
 }
 
@@ -889,15 +935,59 @@ def custom(**kwargs):
 
     #[test]
     fn plan_lru_cache_mru_hit_promotion_and_eviction() {
+        let mut cache = PlanLruCache::new(3);
+        cache.insert("a".into(), 1);
+        cache.insert("b".into(), 2);
+        cache.insert("c".into(), 3);
+        assert_eq!(cache.get("c"), Some(3));
+        assert_eq!(cache.get("a"), Some(1));
+        cache.insert("d".into(), 4);
+        assert_eq!(cache.get("b"), None);
+        assert_eq!(cache.get("a"), Some(1));
+        assert_eq!(cache.get("c"), Some(3));
+        assert_eq!(cache.get("d"), Some(4));
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn plan_lru_cache_insert_returns_existing_value() {
         let mut cache = PlanLruCache::new(2);
-        cache.insert("SELECT 1".into(), 1_u32);
-        cache.insert("SELECT 2".into(), 2_u32);
-        assert_eq!(cache.get("SELECT 2"), Some(2));
-        assert_eq!(cache.get("SELECT 1"), Some(1));
-        cache.insert("SELECT 3".into(), 3_u32);
-        assert_eq!(cache.get("SELECT 2"), None);
-        assert_eq!(cache.get("SELECT 1"), Some(1));
-        assert_eq!(cache.get("SELECT 3"), Some(3));
+        cache.insert("k".into(), 1);
+        cache.insert("j".into(), 3);
+        assert_eq!(cache.insert("k".into(), 2), 1);
+        cache.insert("a".into(), 4);
+        assert_eq!(cache.get("k"), Some(1));
+        assert_eq!(cache.get("j"), None);
+    }
+
+    #[test]
+    fn plan_lru_cache_capacity_zero_and_one() {
+        for capacity in [0, 1] {
+            let mut cache = PlanLruCache::new(capacity);
+            cache.insert("a".into(), 1);
+            assert_eq!(cache.get("a"), Some(1));
+            cache.insert("b".into(), 2);
+            assert_eq!(cache.get("a"), None);
+            assert_eq!(cache.get("b"), Some(2));
+            assert_eq!(cache.len(), 1);
+        }
+    }
+
+    #[test]
+    fn plan_lru_cache_reuses_slots_and_clears() {
+        let mut cache = PlanLruCache::new(4);
+        for i in 0..1000 {
+            cache.insert(i.to_string().into(), i);
+        }
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.nodes.len(), 4);
+        assert_eq!(cache.get("995"), None);
+        assert_eq!(cache.get("996"), Some(996));
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.get("996"), None);
+        cache.insert("a".into(), 1);
+        assert_eq!(cache.get("a"), Some(1));
     }
 
     #[test]

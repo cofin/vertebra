@@ -267,6 +267,8 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         Raises:
             PoolExhaustedError: If no slot frees before the acquire timeout.
         """
+        if self._broker is None:
+            return None
         return await self._acquire_broker_lease_async()
 
     def _attach_checkout_lease(self, client: Any, timeout_ms: int | None = None) -> bool:
@@ -284,6 +286,8 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         Raises:
             PoolExhaustedError: If no slot frees before the acquire timeout.
         """
+        if self._broker is None:
+            return None
         return self._acquire_broker_lease()
 
     def _lease_timeout_ms(self) -> int:
@@ -304,7 +308,11 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         broker = self._broker
         if lease is None or broker is None:
             return
-        with contextlib.suppress(Exception):
+        if self._broker_kind == _BROKER_NATIVE:
+            with contextlib.suppress(RuntimeError, OSError):
+                cast("LeaseBroker", broker).release(lease.slot_index, lease.generation)
+            return
+        with contextlib.suppress(RuntimeError, OSError, InterfaceError):
             _release_lease(broker, lease)
 
     @staticmethod
