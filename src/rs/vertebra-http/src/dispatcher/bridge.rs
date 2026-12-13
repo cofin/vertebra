@@ -1,6 +1,7 @@
-//! Bridge dispatch: submit zero-copy [`InProcessRequest`] batches to [`BatchBridge`]
-//! and track correlation IDs in an 8-shard O(1) [`InFlightRequests`] slab with
-//! direct [`BatchResponseSink`] and [`ResponseSink`] completion outside shard locks.
+//! Submit zero-copy [`InProcessRequest`] batches to [`BatchBridge`] and track
+//! correlation IDs across eight [`InFlightRequests`] shards. The bridge invokes
+//! [`BatchResponseSink`](vertebra_core::bridge::BatchResponseSink) and
+//! [`ResponseSink`](vertebra_core::bridge::ResponseSink) outside the shard locks.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};

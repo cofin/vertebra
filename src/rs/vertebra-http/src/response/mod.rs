@@ -1,0 +1,514 @@
+//! Response construction and the top-level request dispatch function.
+//!
+//! `handle_with_peer_shard` and `handle_tls_with_peer_shard` are the `service_fn` targets for
+//! plain and TLS connections.
+
+mod encode;
+mod intercepts;
+mod ws_upgrade;
+mod zpages;
+
+pub use crate::body::{FrameReceiver, HttpResponse, ResponseBody, full_body, stream_body};
+pub use encode::{build_response, encode_header_map_compact, encode_response_headers};
+pub(crate) use zpages::CorrelationCancelGuard;
+
+use crate::backpressure::BackpressureController;
+use crate::batcher::{PendingRequest, PendingResponse, http_version_tag};
+use crate::config::AllowedHostDecision;
+use crate::discovery::DiscoveryOutcome;
+use crate::hmr;
+use crate::routing::{DISCOVERY_HANDLER_ID, RouteResolution};
+use crate::server::ServerState;
+use crate::tls::ClientIdentity;
+use crate::ws_mount::is_h2_websocket_connect_parts;
+use bytes::Bytes;
+use encode::{
+    build_response_with_offloads, capture_request_log_state, collect_request_body, emit_access_log,
+    has_multipart_content_type, validate_multipart_request, validate_non_multipart_body,
+};
+use http::header::HeaderName;
+use http::uri::PathAndQuery;
+use http::{HeaderValue, Method, Response, StatusCode, header};
+use http_body_util::Either;
+use hyper::Request;
+use hyper::body::{Body, Incoming};
+use hyper::upgrade::OnUpgrade;
+use intercepts::{
+    error_response, handle_not_found_fallback, handle_sse_subscribe, is_grpc_request,
+    is_pprof_request, match_sse_topic, method_not_allowed_response, needs_upgrade_interceptor,
+    rejection_response, try_intercept_cors_preflight, try_intercept_discovery,
+    try_intercept_health, try_intercept_openapi, try_intercept_pprof, try_intercept_static_mounts,
+    try_intercept_upgrade, try_preflight_zpages, validate_grpc_timeout, www_redirect_response,
+};
+use std::convert::Infallible;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use tokio::sync::oneshot;
+use tracing::{debug, warn};
+use vertebra_core::transport::{MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, method_tag_from_str};
+use zpages::handle_zpages_request;
+
+const HDR_MCP_METHOD: HeaderName = HeaderName::from_static("x-mcp-method");
+const HDR_MCP_NAME: HeaderName = HeaderName::from_static("x-mcp-name");
+
+enum RequestBodySource {
+    Incoming(Incoming),
+    Buffered(Bytes),
+}
+
+/// Top-level request handler pinned to a per-connection collector shard.
+pub async fn handle_with_peer_shard(
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    collector_shard: usize,
+    state: Arc<ServerState>,
+) -> Result<HttpResponse, Infallible> {
+    handle_with_peer_inner(req, peer, collector_shard, false, None, state).await
+}
+
+/// Top-level request handler for a TLS connection pinned to a per-connection collector shard.
+///
+/// Requests carry [`vertebra_core::protocol::flags::TLS`], so Python sees `https`/`wss`.
+#[cfg(feature = "tls")]
+pub(crate) async fn handle_tls_with_peer_shard(
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    collector_shard: usize,
+    peer_identity: Option<Arc<ClientIdentity>>,
+    state: Arc<ServerState>,
+) -> Result<HttpResponse, Infallible> {
+    handle_with_peer_inner(req, peer, collector_shard, true, peer_identity, state).await
+}
+
+async fn handle_with_peer_inner(
+    mut req: Request<Incoming>,
+    peer: SocketAddr,
+    collector_shard: usize,
+    secure: bool,
+    peer_identity: Option<Arc<ClientIdentity>>,
+    state: Arc<ServerState>,
+) -> Result<HttpResponse, Infallible> {
+    if state.config.dev_mode && state.hmr.handles_path(req.uri().path()) {
+        let hmr_resp = hmr::handle(req, state).await;
+        let (parts, body) = hmr_resp.into_parts();
+        return Ok(Response::from_parts(parts, Either::Left(body)));
+    }
+    let on_upgrade = (req.headers().contains_key(header::UPGRADE)
+        || is_h2_websocket_connect_parts(
+            req.method(),
+            req.version(),
+            req.headers(),
+            req.extensions(),
+        ))
+    .then(|| hyper::upgrade::on(&mut req));
+    let (parts, body) = req.into_parts();
+    dispatch_request(
+        parts,
+        RequestBodySource::Incoming(body),
+        on_upgrade,
+        peer,
+        Some(collector_shard),
+        secure,
+        peer_identity,
+        state,
+    )
+    .await
+}
+
+/// Shared ingress request handler for protocols supplying pre-buffered request bodies (HTTP/3 QUIC).
+///
+/// HTTP/3 always runs over TLS, so every request carries [`vertebra_core::protocol::flags::TLS`].
+pub async fn handle_buffered(
+    req: Request<Bytes>,
+    state: Arc<ServerState>,
+) -> Result<HttpResponse, Infallible> {
+    let peer = req
+        .extensions()
+        .get::<SocketAddr>()
+        .copied()
+        .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    handle_buffered_with_peer(req, peer, state).await
+}
+
+/// Shared ingress request handler for protocols supplying pre-buffered request bodies with an explicit peer address.
+///
+/// HTTP/3 always runs over TLS, so every request carries [`vertebra_core::protocol::flags::TLS`].
+pub async fn handle_buffered_with_peer(
+    req: Request<Bytes>,
+    peer: SocketAddr,
+    state: Arc<ServerState>,
+) -> Result<HttpResponse, Infallible> {
+    let (parts, body) = req.into_parts();
+    dispatch_request(
+        parts,
+        RequestBodySource::Buffered(body),
+        None,
+        peer,
+        None,
+        true,
+        None,
+        state,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal ingress dispatch forwards per-connection metadata without extra allocation"
+)]
+async fn dispatch_request(
+    mut parts: http::request::Parts,
+    body: RequestBodySource,
+    on_upgrade: Option<OnUpgrade>,
+    mut peer_addr: SocketAddr,
+    collector_shard: Option<usize>,
+    mut secure: bool,
+    peer_identity: Option<Arc<ClientIdentity>>,
+    state: Arc<ServerState>,
+) -> Result<HttpResponse, Infallible> {
+    let raw_tcp_peer = peer_addr;
+    let identity_trusted = state
+        .proxy_headers
+        .as_ref()
+        .map_or(&state.config.trusted_proxies, |ph| &ph.identity_trusted);
+    let proxy_auth = crate::tls::normalize_trusted_proxy_headers(
+        &mut parts.headers,
+        raw_tcp_peer,
+        identity_trusted,
+    );
+    if identity_trusted.is_trusted(raw_tcp_peer) {
+        crate::tls::inject_xfcc_identity_headers(&mut parts.headers, &proxy_auth);
+    }
+
+    if let Some(ref proxy_headers) = state.proxy_headers {
+        let outcome = proxy_headers.apply(&mut parts.headers, peer_addr, secure);
+        peer_addr = outcome.effective_peer;
+        secure = outcome.effective_secure;
+    } else {
+        crate::tls::strip_untrusted_proxy_headers(
+            &mut parts.headers,
+            peer_addr,
+            &state.config.trusted_proxies,
+        );
+    }
+
+    if let Some(identity) = peer_identity.as_deref() {
+        crate::tls::inject_verified_client_identity_headers(&mut parts.headers, identity);
+    }
+
+    let log_capture = state.access_logger.as_ref().and_then(|logger| {
+        if logger.is_path_excluded(parts.uri.path()) {
+            return None;
+        }
+        Some(capture_request_log_state(logger, &parts, peer_addr, secure))
+    });
+
+    let mut resp = dispatch_request_inner(
+        parts,
+        body,
+        on_upgrade,
+        peer_addr,
+        collector_shard,
+        secure,
+        &state,
+    )
+    .await;
+    if let Some(port) = state.http3_port {
+        crate::http3::inject_alt_svc_header(
+            resp.headers_mut(),
+            port,
+            state.config.http3.alt_svc_max_age,
+        );
+    }
+    if let (Some(logger), Some(captured)) = (&state.access_logger, log_capture) {
+        emit_access_log(logger, captured, &resp);
+    }
+    Ok(resp)
+}
+
+struct RoutedMeta {
+    handler_id: u64,
+    path_params: Bytes,
+    is_grpc: bool,
+    is_mcp: bool,
+    peer_addr: SocketAddr,
+    collector_shard: Option<usize>,
+    secure: bool,
+}
+
+#[inline]
+fn resolve_route<'r>(
+    state: &'r ServerState,
+    method: &Method,
+    path: &'r str,
+) -> RouteResolution<'r> {
+    state.router.resolve_method(method, path)
+}
+
+async fn dispatch_routed_request(
+    mut parts: http::request::Parts,
+    body: RequestBodySource,
+    routed: RoutedMeta,
+    bp: Option<&Arc<BackpressureController>>,
+    state: &ServerState,
+) -> HttpResponse {
+    let body_bytes = match body {
+        RequestBodySource::Incoming(inc) if inc.size_hint().exact() == Some(0) => Bytes::new(),
+        other => match collect_request_body(other, &mut parts.headers, state).await {
+            Ok(bytes) => bytes,
+            Err(resp) => return resp,
+        },
+    };
+    if routed.is_mcp {
+        parts.headers.remove(&HDR_MCP_METHOD);
+        parts.headers.remove(&HDR_MCP_NAME);
+    }
+    if !routed.is_grpc && has_multipart_content_type(&parts.headers) {
+        if let Some(resp) = Box::pin(validate_multipart_request(
+            &body_bytes,
+            &parts.headers,
+            state,
+        ))
+        .await
+        {
+            return resp;
+        }
+    } else if let Some(resp) = validate_non_multipart_body(
+        &mut parts,
+        &body_bytes,
+        routed.is_grpc,
+        routed.is_mcp,
+        state,
+    ) {
+        return resp;
+    }
+
+    let cors_origin = state
+        .cors
+        .as_ref()
+        .and_then(|_| parts.headers.get(header::ORIGIN).cloned());
+    let accept_encoding = state
+        .compression
+        .as_ref()
+        .and_then(|_| parts.headers.get(header::ACCEPT_ENCODING).cloned());
+
+    // Synthesize `host` from HTTP/2 or HTTP/3 `:authority` when absent, then encode headers.
+    if !parts.headers.contains_key(header::HOST)
+        && let Some(authority) = parts.uri.authority()
+        && let Ok(host_val) = HeaderValue::from_str(authority.as_str())
+    {
+        parts.headers.insert(header::HOST, host_val);
+    }
+    let is_head = parts.method == Method::HEAD;
+    let req_method_tag = method_tag_from_str(parts.method.as_str());
+    let custom_method = if req_method_tag == METHOD_TAG_CUSTOM {
+        let method_str = parts.method.as_str();
+        if method_str.len() > MAX_CUSTOM_METHOD_LEN {
+            return error_response(StatusCode::NOT_IMPLEMENTED, "unsupported HTTP method");
+        }
+        Bytes::copy_from_slice(method_str.as_bytes())
+    } else {
+        Bytes::new()
+    };
+    let req_version_tag = http_version_tag(parts.version);
+    let headers_mp = encode_header_map_compact(&parts.headers);
+    let (reply_tx, reply_rx) = oneshot::channel::<PendingResponse>();
+    let path_and_query = parts
+        .uri
+        .into_parts()
+        .path_and_query
+        .unwrap_or_else(|| PathAndQuery::from_static("/"));
+    let offload_path = state.compression.as_ref().map(|_| path_and_query.clone());
+
+    let peer_addr = routed.peer_addr;
+    let pending = PendingRequest {
+        handler_id: routed.handler_id,
+        method_tag: req_method_tag,
+        http_version_tag: req_version_tag,
+        flags: if routed.secure {
+            vertebra_core::protocol::flags::TLS
+        } else {
+            vertebra_core::protocol::flags::NONE
+        },
+        path_and_query,
+        headers_mp,
+        body: body_bytes,
+        path_params: routed.path_params,
+        peer_addr: (!peer_addr.ip().is_unspecified() || peer_addr.port() != 0).then_some(peer_addr),
+        custom_method,
+        reply: reply_tx,
+    };
+
+    let collector = routed
+        .collector_shard
+        .map_or_else(|| state.get_collector(), |s| state.collector_for_shard(s));
+    if collector.send(pending).await.is_err() {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down");
+    }
+    let hyper_resp = match reply_rx.await {
+        Ok(resp) => build_response_with_offloads(
+            resp,
+            is_head,
+            state.cors.as_ref(),
+            cors_origin.as_ref(),
+            state.compression.as_ref(),
+            offload_path.as_ref().map(PathAndQuery::path),
+            accept_encoding.as_ref(),
+        ),
+        Err(_) => {
+            warn!(
+                handler_id = routed.handler_id,
+                "worker dropped response channel"
+            );
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "worker error")
+        }
+    };
+    if let Some(controller) = bp {
+        if hyper_resp.status().is_server_error() {
+            controller.record_failure();
+        } else {
+            controller.record_success();
+        }
+    }
+    hyper_resp
+}
+
+async fn dispatch_request_inner(
+    parts: http::request::Parts,
+    body: RequestBodySource,
+    on_upgrade: Option<OnUpgrade>,
+    peer_addr: SocketAddr,
+    collector_shard: Option<usize>,
+    secure: bool,
+    state: &Arc<ServerState>,
+) -> HttpResponse {
+    let req_path = parts.uri.path();
+    if let Some(ref allowed_hosts) = state.allowed_hosts {
+        let raw_host = parts
+            .headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| parts.uri.authority().map(http::uri::Authority::as_str));
+        match allowed_hosts.evaluate(req_path, raw_host) {
+            AllowedHostDecision::Allow => {}
+            AllowedHostDecision::RedirectWww { bare_host, port } => {
+                return www_redirect_response(&parts, bare_host, port, secure);
+            }
+            AllowedHostDecision::Reject => {
+                return error_response(StatusCode::BAD_REQUEST, "Invalid host header");
+            }
+        }
+    }
+    let bp = state.dispatcher.backpressure();
+
+    if let Some(resp) = try_intercept_health(req_path, bp, state) {
+        return resp;
+    }
+    if is_pprof_request(req_path, state)
+        && let Some(resp) = Box::pin(try_intercept_pprof(&parts, req_path, state)).await
+    {
+        return resp;
+    }
+    if let Some(decision) = try_preflight_zpages(&parts, state) {
+        return match decision {
+            Ok(zreq) => Box::pin(handle_zpages_request(zreq, state)).await,
+            Err(resp) => resp,
+        };
+    }
+    match try_intercept_discovery(&parts, state) {
+        DiscoveryOutcome::Served(disc) => {
+            let mut resp = Response::new(full_body(disc.body));
+            *resp.status_mut() = disc.status;
+            *resp.headers_mut() = disc.headers;
+            return resp;
+        }
+        DiscoveryOutcome::FallbackToWorker => {
+            let _permit = if let Some(controller) = bp {
+                match controller.try_acquire_for_path(req_path).await {
+                    Ok(permit) => Some(permit),
+                    Err(reason) => return rejection_response(reason),
+                }
+            } else {
+                None
+            };
+            let routed = RoutedMeta {
+                handler_id: DISCOVERY_HANDLER_ID,
+                path_params: Bytes::new(),
+                is_grpc: false,
+                is_mcp: false,
+                peer_addr,
+                collector_shard,
+                secure,
+            };
+            return dispatch_routed_request(parts, body, routed, bp, state).await;
+        }
+        DiscoveryOutcome::Miss => {}
+    }
+    if let Some(topic) = match_sse_topic(&parts, req_path, state) {
+        return Box::pin(handle_sse_subscribe(&parts, req_path, topic, bp, state)).await;
+    }
+    if needs_upgrade_interceptor(&parts, req_path, state)
+        && let Some(resp) = Box::pin(try_intercept_upgrade(
+            &parts, on_upgrade, peer_addr, secure, bp, state,
+        ))
+        .await
+    {
+        return resp;
+    }
+    if let Some(resp) = try_intercept_cors_preflight(&parts, state) {
+        return resp;
+    }
+    if let Some(resp) = try_intercept_openapi(&parts, req_path, state) {
+        return resp;
+    }
+    let mut cached_route = None;
+    if !state.static_mounts.is_empty()
+        && matches!(parts.method, Method::GET | Method::HEAD)
+        && let Some(resp) =
+            try_intercept_static_mounts(&parts, req_path, state, &mut cached_route).await
+    {
+        return resp;
+    }
+
+    let _permit = if let Some(controller) = bp {
+        match controller.try_acquire_for_path(req_path).await {
+            Ok(permit) => Some(permit),
+            Err(reason) => return rejection_response(reason),
+        }
+    } else {
+        None
+    };
+    let is_grpc = is_grpc_request(&parts);
+    if is_grpc && let Some(resp) = validate_grpc_timeout(&parts) {
+        return resp;
+    }
+
+    let (handler_id, path_params) = match cached_route
+        .unwrap_or_else(|| resolve_route(state, &parts.method, req_path))
+    {
+        RouteResolution::Matched(m) => (m.handler_id, m.encoded_params()),
+        RouteResolution::NotFound => {
+            if state.frontend_dev_proxy.is_some() || state.frontend_assets.is_some() {
+                return Box::pin(handle_not_found_fallback(&parts, req_path, state)).await;
+            }
+            return error_response(StatusCode::NOT_FOUND, "Not Found");
+        }
+        RouteResolution::MethodNotAllowed(allowed) => return method_not_allowed_response(&allowed),
+    };
+    let is_mcp = req_path.starts_with("/mcp");
+    debug!(handler_id, method = %parts.method, path = req_path, "routed request");
+
+    let routed = RoutedMeta {
+        handler_id,
+        path_params,
+        is_grpc,
+        is_mcp,
+        peer_addr,
+        collector_shard,
+        secure,
+    };
+    dispatch_routed_request(parts, body, routed, bp, state).await
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,1080 @@
+use super::*;
+use crate::compression::CompressionBackend;
+
+#[test]
+fn apply_offload_json_parses_litestar_offload_plan_payload() {
+    let payload = r#"{
+        "compression": {
+            "backend": "zstd",
+            "minimum_size": 256,
+            "gzip_compress_level": 6,
+            "brotli_quality": 4,
+            "zstd_level": 3,
+            "exclude_patterns": ["/healthz"],
+            "excluded_paths": ["/raw"]
+        },
+        "cors": {
+            "allow_origins": ["https://app.example.com"],
+            "allow_methods": ["GET", "POST"],
+            "allow_headers": ["Authorization"],
+            "allow_credentials": true,
+            "expose_headers": ["X-Trace-Id"],
+            "max_age": 600,
+            "allow_origin_regex": null
+        },
+        "static_mounts": [
+            {
+                "path_prefix": "/static",
+                "directories": ["/var/www/static"],
+                "html_mode": true,
+                "send_as_attachment": false,
+                "headers": {"cache-control": "public, max-age=3600"}
+            }
+        ],
+        "openapi": {
+            "schema_path": "/schema/openapi.json",
+            "body": "{\"openapi\":\"3.1.0\"}",
+            "etag": "\"abc123\"",
+            "content_type": "application/vnd.oai.openapi+json"
+        }
+    }"#;
+
+    let mut cfg = ServerConfig::default();
+    cfg.apply_offload_json(payload)
+        .expect("valid offload payload");
+
+    let comp = cfg.compression.expect("compression populated");
+    assert_eq!(comp.backend, CompressionBackend::Zstd);
+    assert_eq!(comp.minimum_size, 256);
+    assert_eq!(comp.excluded_paths, vec!["/raw".to_string()]);
+
+    let cors = cfg.cors.expect("cors populated");
+    assert_eq!(
+        cors.allow_origins,
+        vec!["https://app.example.com".to_string()]
+    );
+    assert!(cors.allow_credentials);
+    assert_eq!(cors.max_age, 600);
+
+    assert_eq!(cfg.static_mounts.len(), 1);
+    assert_eq!(cfg.static_mounts[0].path_prefix, "/static");
+    assert!(cfg.static_mounts[0].html_mode);
+    assert!(cfg.static_mounts[0].exclude_prefixes.is_empty());
+    assert!(cfg.static_mounts[0].precompressed);
+    assert_eq!(cfg.static_mounts[0].immutable_max_age_secs, 31_536_000);
+    assert_eq!(cfg.static_mounts[0].default_max_age_secs, 0);
+
+    let openapi = cfg.openapi_cache.expect("openapi cache populated");
+    assert_eq!(openapi.schema_path, "/schema/openapi.json");
+    assert_eq!(openapi.etag, "\"abc123\"");
+}
+
+#[test]
+fn apply_offload_json_parses_static_mount_options_and_defaults() {
+    let payload = r#"{
+        "static_mounts": [
+            {
+                "path_prefix": "/",
+                "directories": ["/var/www/dist"],
+                "html_mode": true,
+                "exclude_prefixes": ["/api", "/index.html"],
+                "precompressed": false,
+                "immutable_max_age_secs": 86400,
+                "default_max_age_secs": 120
+            },
+            {
+                "path_prefix": "/assets",
+                "directories": ["/var/www/assets"]
+            }
+        ]
+    }"#;
+
+    let mut cfg = ServerConfig::default();
+    cfg.apply_offload_json(payload)
+        .expect("valid static mount payload");
+
+    assert_eq!(cfg.static_mounts.len(), 2);
+    let explicit = &cfg.static_mounts[0];
+    assert_eq!(explicit.path_prefix, "/");
+    assert!(explicit.html_mode);
+    assert_eq!(explicit.exclude_prefixes, vec!["/api", "/index.html"]);
+    assert!(!explicit.precompressed);
+    assert_eq!(explicit.immutable_max_age_secs, 86_400);
+    assert_eq!(explicit.default_max_age_secs, 120);
+
+    let defaulted = &cfg.static_mounts[1];
+    assert_eq!(defaulted.path_prefix, "/assets");
+    assert!(!defaulted.html_mode);
+    assert!(defaulted.exclude_prefixes.is_empty());
+    assert!(defaulted.precompressed);
+    assert_eq!(defaulted.immutable_max_age_secs, 31_536_000);
+    assert_eq!(defaulted.default_max_age_secs, 0);
+}
+
+fn realtime_mount_json(prefix: &str) -> String {
+    format!(
+        r#"{{
+            "path_prefix": "{prefix}",
+            "audience": "app",
+            "origins": ["https://app.test"],
+            "protocols": ["app.v2", "vertebra.livestate.v1"],
+            "socket_credentials": true,
+            "cookie_credentials": false,
+            "recheck_ms": 30000,
+            "max_pending": 64,
+            "allow_insecure_loopback": true
+        }}"#
+    )
+}
+
+#[test]
+fn apply_offload_json_parses_realtime_mounts() {
+    let payload = format!(
+        r#"{{"realtime_mounts": [{}]}}"#,
+        realtime_mount_json("/live")
+    );
+    let mut cfg = ServerConfig::default();
+    cfg.apply_offload_json(&payload)
+        .expect("valid realtime mount");
+    assert_eq!(
+        cfg.realtime_mounts,
+        vec![RealtimeMountConfig {
+            path_prefix: "/live".to_owned(),
+            audience: "app".to_owned(),
+            origins: vec!["https://app.test".to_owned()],
+            protocols: vec!["app.v2".to_owned(), "vertebra.livestate.v1".to_owned()],
+            socket_credentials: true,
+            cookie_credentials: false,
+            recheck_ms: 30_000,
+            max_pending: 64,
+            allow_insecure_loopback: true,
+        }]
+    );
+
+    let mut untouched = ServerConfig::default();
+    untouched.apply_offload_json("{}").expect("empty payload");
+    assert!(untouched.realtime_mounts.is_empty());
+}
+
+#[test]
+fn apply_offload_json_rejects_invalid_realtime_mount() {
+    let valid = realtime_mount_json("/live");
+    let cases = [
+        valid.replace(r#"["https://app.test"]"#, "[]"),
+        valid.replace(r#""app.v2""#, r#""vertebra.ticket.abc""#),
+        realtime_mount_json("/live/"),
+        realtime_mount_json("live"),
+        valid.replace(r#""recheck_ms": 30000"#, r#""recheck_ms": 0"#),
+        valid.replace(r#""max_pending": 64"#, r#""max_pending": 0"#),
+        valid.replace(r#""audience": "app""#, r#""audience": """#),
+        format!("{valid}, {valid}"),
+    ];
+    for entries in cases {
+        let payload = format!(r#"{{"realtime_mounts": [{entries}]}}"#);
+        let mut cfg = ServerConfig::default();
+        assert!(
+            cfg.apply_offload_json(&payload).is_err(),
+            "accepted {entries}"
+        );
+        assert!(cfg.realtime_mounts.is_empty());
+    }
+}
+
+#[test]
+fn apply_offload_json_parses_discovery_documents() {
+    let payload = r#"{
+        "discovery": [
+            {
+                "path": "/mcp/server-card",
+                "body": "{\"name\":\"vertebra\"}",
+                "content_type": "application/mcp-server-card+json",
+                "etag": "\"card-1\"",
+                "headers": [["cache-control", "public, max-age=120"], ["vary", "origin"]],
+                "preflight_headers": [["allow", "GET, HEAD, OPTIONS"]]
+            },
+            {"path": "/.well-known/mcp.json", "body": "{}"}
+        ]
+    }"#;
+
+    let mut cfg = ServerConfig::default();
+    cfg.discovery.push(DiscoveryDocumentConfig {
+        path: "/.well-known/agent-card.json".into(),
+        ..DiscoveryDocumentConfig::default()
+    });
+    cfg.apply_offload_json(payload)
+        .expect("valid offload payload");
+
+    let paths: Vec<&str> = cfg.discovery.iter().map(|doc| doc.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/.well-known/agent-card.json",
+            "/mcp/server-card",
+            "/.well-known/mcp.json"
+        ]
+    );
+    let card = &cfg.discovery[1];
+    assert_eq!(card.body, r#"{"name":"vertebra"}"#);
+    assert_eq!(card.content_type, "application/mcp-server-card+json");
+    assert_eq!(card.etag, "\"card-1\"");
+    assert_eq!(
+        card.headers,
+        [
+            (
+                "cache-control".to_string(),
+                "public, max-age=120".to_string()
+            ),
+            ("vary".to_string(), "origin".to_string())
+        ]
+    );
+    assert_eq!(
+        card.preflight_headers,
+        [("allow".to_string(), "GET, HEAD, OPTIONS".to_string())]
+    );
+    let manifest = &cfg.discovery[2];
+    assert!(manifest.content_type.is_empty() && manifest.etag.is_empty());
+    assert!(manifest.headers.is_empty() && manifest.preflight_headers.is_empty());
+}
+
+#[test]
+fn http3_env_parsing_and_validation() {
+    let mut cfg = ServerConfig::default();
+    assert!(!cfg.enable_http3());
+    assert!(cfg.http3.enable_webtransport);
+    assert_eq!(cfg.http3.max_webtransport_sessions, 64);
+    assert!(cfg.validate_http3().is_ok());
+
+    cfg.apply_http3_env(|key| match key {
+        "VERTEBRA_HTTP3" => Some("true".to_string()),
+        "VERTEBRA_HTTP3_ALT_SVC_MAX_AGE" => Some("3600".to_string()),
+        "VERTEBRA_HTTP3_MAX_STREAMS" => Some("512".to_string()),
+        "VERTEBRA_HTTP3_KEEP_ALIVE_MS" => Some("2500".to_string()),
+        "VERTEBRA_WEBTRANSPORT" => Some("false".to_string()),
+        "VERTEBRA_WEBTRANSPORT_MAX_SESSIONS" => Some("128".to_string()),
+        _ => None,
+    });
+    assert!(cfg.enable_http3());
+    assert_eq!(cfg.http3.alt_svc_max_age, 3600);
+    assert_eq!(cfg.http3.max_concurrent_bidi_streams, 512);
+    assert_eq!(cfg.http3.keep_alive_interval_ms, 2500);
+    assert!(!cfg.http3.enable_webtransport);
+    assert_eq!(cfg.http3.max_webtransport_sessions, 128);
+
+    cfg.apply_http3_env(|key| match key {
+        "VERTEBRA_HTTP3" => Some("1".to_string()),
+        "VERTEBRA_HTTP3_ALT_SVC_MAX_AGE" => Some("not-a-number".to_string()),
+        "VERTEBRA_HTTP3_MAX_STREAMS" => Some("0".to_string()),
+        "VERTEBRA_HTTP3_KEEP_ALIVE_MS" => Some("invalid".to_string()),
+        "VERTEBRA_WEBTRANSPORT" => Some("1".to_string()),
+        "VERTEBRA_WEBTRANSPORT_MAX_SESSIONS" => Some("0".to_string()),
+        _ => None,
+    });
+    assert!(cfg.enable_http3());
+    assert_eq!(cfg.http3.alt_svc_max_age, 3600);
+    assert_eq!(cfg.http3.max_concurrent_bidi_streams, 512);
+    assert_eq!(cfg.http3.keep_alive_interval_ms, 2500);
+    assert!(cfg.http3.enable_webtransport);
+    assert_eq!(cfg.http3.max_webtransport_sessions, 128);
+
+    cfg.apply_http3_env(|key| match key {
+        "VERTEBRA_HTTP3" => Some("false".to_string()),
+        _ => None,
+    });
+    assert!(!cfg.enable_http3());
+    assert!(cfg.validate_http3().is_ok());
+
+    cfg.apply_http3_env(|key| match key {
+        "VERTEBRA_HTTP3" => Some("invalid".to_string()),
+        _ => None,
+    });
+    assert!(!cfg.enable_http3());
+
+    cfg.http3.enabled = true;
+    let err = cfg
+        .validate_http3()
+        .expect_err("http3 without tls must fail loud");
+    assert!(err.contains("TLS"));
+
+    cfg.tls = Some(TlsConfig::default());
+    #[cfg(feature = "http3")]
+    assert!(cfg.validate_http3().is_ok());
+    #[cfg(not(feature = "http3"))]
+    assert!(
+        cfg.validate_http3()
+            .expect_err("http3 without feature must fail loud")
+            .contains("http3")
+    );
+}
+
+#[test]
+fn tls_env_defaults_to_the_compatible_profile() {
+    let mut cfg = ServerConfig::default();
+    cfg.apply_tls_env(|_| None).unwrap();
+    assert!(cfg.tls.is_none());
+
+    cfg.apply_tls_env(|key| match key {
+        "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+        "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+        _ => None,
+    })
+    .unwrap();
+    let tls = cfg.tls.as_ref().expect("cert and key enable TLS");
+    assert_eq!(tls.cert_path, std::path::PathBuf::from("/certs/server.pem"));
+    assert_eq!(tls.key_path, std::path::PathBuf::from("/certs/server.key"));
+    assert_eq!(tls.profile, TlsProfile::Compatible);
+
+    let mut blank = ServerConfig::default();
+    blank
+        .apply_tls_env(|key| match key {
+            "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+            "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+            "VERTEBRA_TLS_PROFILE" => Some("  ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(blank.tls.unwrap().profile, TlsProfile::Compatible);
+
+    let mut plaintext = ServerConfig::default();
+    plaintext
+        .apply_tls_env(|key| match key {
+            "VERTEBRA_TLS_PROFILE" => Some("compatible".to_string()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(plaintext.tls.is_none());
+
+    let mut cert_only = ServerConfig::default();
+    cert_only
+        .apply_tls_env(|key| match key {
+            "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(cert_only.tls.is_none());
+}
+
+#[test]
+fn tls_env_selects_the_strict_profile_in_any_case() {
+    for raw in ["strict", "Strict", " STRICT "] {
+        let mut cfg = ServerConfig::default();
+        cfg.apply_tls_env(|key| match key {
+            "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+            "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+            "VERTEBRA_TLS_PROFILE" => Some(raw.to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.tls.unwrap().profile, TlsProfile::Strict, "{raw:?}");
+    }
+}
+
+#[test]
+fn tls_env_rejects_an_unknown_profile() {
+    for with_cert in [false, true] {
+        let mut cfg = ServerConfig::default();
+        let err = cfg
+            .apply_tls_env(|key| match key {
+                "VERTEBRA_TLS_CERT" if with_cert => Some("/certs/server.pem".to_string()),
+                "VERTEBRA_TLS_KEY" if with_cert => Some("/certs/server.key".to_string()),
+                "VERTEBRA_TLS_PROFILE" => Some("modern".to_string()),
+                _ => None,
+            })
+            .expect_err("an unknown profile must not fall back to compatible");
+        assert!(err.contains("VERTEBRA_TLS_PROFILE"), "{err}");
+        assert!(err.contains("\"modern\""), "{err}");
+        assert!(
+            err.contains("`compatible`") && err.contains("`strict`"),
+            "{err}"
+        );
+        assert!(cfg.tls.is_none());
+    }
+}
+
+#[test]
+fn tls_env_rejects_strict_without_certificate_and_key() {
+    for (cert, key) in [(false, false), (true, false), (false, true)] {
+        let mut cfg = ServerConfig::default();
+        let err = cfg
+            .apply_tls_env(|name| match name {
+                "VERTEBRA_TLS_CERT" if cert => Some("/certs/server.pem".to_string()),
+                "VERTEBRA_TLS_KEY" if key => Some("/certs/server.key".to_string()),
+                "VERTEBRA_TLS_PROFILE" => Some("strict".to_string()),
+                _ => None,
+            })
+            .expect_err("strict without a certificate and key must not start plaintext");
+        assert!(err.contains("VERTEBRA_TLS_PROFILE=strict"), "{err}");
+        assert!(err.contains("VERTEBRA_TLS_CERT"), "{err}");
+        assert!(err.contains("VERTEBRA_TLS_KEY"), "{err}");
+        assert!(cfg.tls.is_none());
+    }
+}
+
+#[test]
+fn limits_and_drain_defaults_and_env_parsing() {
+    let mut cfg = ServerConfig::default();
+    assert_eq!(cfg.h2_max_header_list_size, Some(65_536));
+    assert_eq!(cfg.header_read_timeout, Duration::from_secs(10));
+    assert_eq!(cfg.drain_timeout, Duration::from_secs(15));
+    assert_eq!(cfg.stream_queue_depth, 64);
+
+    cfg.apply_limits_env(|key| match key {
+        "VERTEBRA_H2_MAX_HEADER_LIST_SIZE" => Some("131072".to_string()),
+        "VERTEBRA_HEADER_READ_TIMEOUT_MS" => Some("2500".to_string()),
+        "VERTEBRA_DRAIN_TIMEOUT_MS" => Some("4500".to_string()),
+        "VERTEBRA_STREAM_QUEUE_DEPTH" => Some("128".to_string()),
+        _ => None,
+    });
+    assert_eq!(cfg.h2_max_header_list_size, Some(131_072));
+    assert_eq!(cfg.header_read_timeout, Duration::from_millis(2500));
+    assert_eq!(cfg.drain_timeout, Duration::from_millis(4500));
+    assert_eq!(cfg.stream_queue_depth, 128);
+
+    cfg.apply_limits_env(|key| match key {
+        "VERTEBRA_H2_MAX_HEADER_LIST_SIZE" => Some("0".to_string()),
+        "VERTEBRA_HEADER_READ_TIMEOUT_MS" => Some("invalid".to_string()),
+        "VERTEBRA_DRAIN_TIMEOUT_MS" => Some("invalid".to_string()),
+        "VERTEBRA_STREAM_QUEUE_DEPTH" => Some("0".to_string()),
+        _ => None,
+    });
+    assert_eq!(cfg.h2_max_header_list_size, Some(131_072));
+    assert_eq!(cfg.header_read_timeout, Duration::from_millis(2500));
+    assert_eq!(cfg.drain_timeout, Duration::from_millis(4500));
+    assert_eq!(cfg.stream_queue_depth, 128);
+}
+
+#[test]
+fn zpages_defaults_and_env_parsing() {
+    let mut cfg = ServerConfig::default();
+    assert!(!cfg.zpages.enabled);
+    assert_eq!(cfg.zpages.bearer_token, None);
+
+    cfg.apply_zpages_env(|_| None);
+    assert!(!cfg.zpages.enabled);
+    assert_eq!(cfg.zpages.bearer_token, None);
+
+    cfg.apply_zpages_env(|key| match key {
+        "VERTEBRA_ZPAGES_ENABLED" => Some("1".to_string()),
+        "VERTEBRA_ZPAGES_TOKEN" => Some(" my-secret ".to_string()),
+        _ => None,
+    });
+    assert!(cfg.zpages.enabled);
+    assert_eq!(cfg.zpages.bearer_token.as_deref(), Some("my-secret"));
+
+    cfg.apply_zpages_env(|key| match key {
+        "VERTEBRA_ZPAGES_ENABLED" => Some("TRUE".to_string()),
+        "VERTEBRA_ZPAGES_TOKEN" => Some("   ".to_string()),
+        _ => None,
+    });
+    assert!(cfg.zpages.enabled);
+    assert_eq!(cfg.zpages.bearer_token, Some(String::new()));
+
+    cfg.apply_zpages_env(|key| match key {
+        "VERTEBRA_ZPAGES_ENABLED" => Some("0".to_string()),
+        _ => None,
+    });
+    assert!(!cfg.zpages.enabled);
+}
+
+#[test]
+fn trusted_proxies_env_parses_cidrs_and_bare_ips() {
+    let mut cfg = ServerConfig::default();
+    assert!(cfg.trusted_proxies.trusted_cidrs.is_empty());
+    assert!(!cfg.enable_public_realtime);
+
+    cfg.apply_trusted_proxies_env(|key| match key {
+        "VERTEBRA_TRUSTED_PROXIES" => {
+            Some("10.0.0.0/8, 127.0.0.1, ::1/128, invalid/99, ".to_string())
+        }
+        _ => None,
+    });
+    assert_eq!(cfg.trusted_proxies.trusted_cidrs.len(), 3);
+    assert!(
+        cfg.trusted_proxies
+            .is_trusted("10.5.6.7:1234".parse().unwrap())
+    );
+    assert!(
+        cfg.trusted_proxies
+            .is_trusted("[::ffff:10.5.6.7]:1234".parse().unwrap())
+    );
+    assert!(
+        cfg.trusted_proxies
+            .is_trusted("127.0.0.1:8080".parse().unwrap())
+    );
+    assert!(
+        cfg.trusted_proxies
+            .is_trusted("[::1]:8080".parse().unwrap())
+    );
+    assert!(
+        !cfg.trusted_proxies
+            .is_trusted("203.0.113.1:443".parse().unwrap())
+    );
+}
+
+fn resolve_access_log_env(
+    stderr_is_tty: bool,
+    no_color: bool,
+    vars: &[(&str, &str)],
+) -> Option<AccessLogFormat> {
+    let mut cfg = ServerConfig::default();
+    cfg.apply_access_log_env(stderr_is_tty, no_color, |key| {
+        vars.iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| (*value).to_string())
+    });
+    cfg.access_log
+}
+
+#[test]
+fn access_log_env_defaults_follow_stderr_tty() {
+    assert_eq!(ServerConfig::default().access_log, None);
+    assert_eq!(
+        resolve_access_log_env(true, false, &[]),
+        Some(AccessLogFormat::Tty { color: true })
+    );
+    assert_eq!(
+        resolve_access_log_env(true, true, &[]),
+        Some(AccessLogFormat::Tty { color: false })
+    );
+    assert_eq!(resolve_access_log_env(false, false, &[]), None);
+    assert_eq!(
+        resolve_access_log_env(true, false, &[("VERTEBRA_ACCESS_LOG", "  ")]),
+        Some(AccessLogFormat::Tty { color: true })
+    );
+    assert_eq!(
+        resolve_access_log_env(true, false, &[("VERTEBRA_LOG_FORMAT", "json")]),
+        Some(AccessLogFormat::Json)
+    );
+    assert_eq!(
+        resolve_access_log_env(true, false, &[("VERTEBRA_ACCESS_LOG_FORMAT", "common")]),
+        Some(AccessLogFormat::Common)
+    );
+    assert_eq!(
+        resolve_access_log_env(false, false, &[("VERTEBRA_ACCESS_LOG_FORMAT", "json")]),
+        None
+    );
+}
+
+#[test]
+fn access_log_env_opt_out_disables_on_tty() {
+    for value in ["0", "false", "FALSE", "off", "Off", "no", "NO", " 0 "] {
+        assert_eq!(
+            resolve_access_log_env(true, false, &[("VERTEBRA_ACCESS_LOG", value)]),
+            None,
+            "value {value:?}"
+        );
+    }
+    let mut cfg = ServerConfig {
+        access_log: Some(AccessLogFormat::Json),
+        ..ServerConfig::default()
+    };
+    cfg.apply_access_log_env(true, false, |key| match key {
+        "VERTEBRA_ACCESS_LOG" => Some("0".to_string()),
+        _ => None,
+    });
+    assert_eq!(cfg.access_log, None);
+}
+
+#[test]
+fn access_log_env_opt_in_resolves_format() {
+    for value in ["1", "true", "TRUE", "on", "yes"] {
+        assert_eq!(
+            resolve_access_log_env(false, false, &[("VERTEBRA_ACCESS_LOG", value)]),
+            Some(AccessLogFormat::Combined),
+            "value {value:?}"
+        );
+    }
+    assert_eq!(
+        resolve_access_log_env(true, false, &[("VERTEBRA_ACCESS_LOG", "1")]),
+        Some(AccessLogFormat::Tty { color: true })
+    );
+    assert_eq!(
+        resolve_access_log_env(true, true, &[("VERTEBRA_ACCESS_LOG", "1")]),
+        Some(AccessLogFormat::Tty { color: false })
+    );
+    assert_eq!(
+        resolve_access_log_env(
+            false,
+            false,
+            &[
+                ("VERTEBRA_ACCESS_LOG", "1"),
+                ("VERTEBRA_LOG_FORMAT", "json")
+            ]
+        ),
+        Some(AccessLogFormat::Json)
+    );
+    assert_eq!(
+        resolve_access_log_env(
+            false,
+            false,
+            &[
+                ("VERTEBRA_ACCESS_LOG", "1"),
+                ("VERTEBRA_ACCESS_LOG_FORMAT", "auto"),
+                ("VERTEBRA_LOG_FORMAT", "JSON")
+            ]
+        ),
+        Some(AccessLogFormat::Json)
+    );
+    for (format, expected) in [
+        ("json", AccessLogFormat::Json),
+        ("common", AccessLogFormat::Common),
+        ("combined", AccessLogFormat::Combined),
+        ("tty", AccessLogFormat::Tty { color: false }),
+        ("pretty", AccessLogFormat::Tty { color: false }),
+        ("%m %U %s", AccessLogFormat::Custom("%m %U %s".to_string())),
+    ] {
+        assert_eq!(
+            resolve_access_log_env(
+                false,
+                false,
+                &[
+                    ("VERTEBRA_ACCESS_LOG", "1"),
+                    ("VERTEBRA_ACCESS_LOG_FORMAT", format),
+                    ("VERTEBRA_LOG_FORMAT", "json")
+                ]
+            ),
+            Some(expected),
+            "format {format:?}"
+        );
+    }
+    assert_eq!(
+        resolve_access_log_env(
+            true,
+            false,
+            &[
+                ("VERTEBRA_ACCESS_LOG", "1"),
+                ("VERTEBRA_ACCESS_LOG_FORMAT", "tty")
+            ]
+        ),
+        Some(AccessLogFormat::Tty { color: true })
+    );
+    assert_eq!(
+        resolve_access_log_env(
+            true,
+            true,
+            &[
+                ("VERTEBRA_ACCESS_LOG", "1"),
+                ("VERTEBRA_ACCESS_LOG_FORMAT", "tty")
+            ]
+        ),
+        Some(AccessLogFormat::Tty { color: false })
+    );
+}
+
+#[test]
+fn access_log_env_direct_format_values_stay_supported() {
+    for (value, expected) in [
+        ("json", AccessLogFormat::Json),
+        ("JSON", AccessLogFormat::Json),
+        ("common", AccessLogFormat::Common),
+        ("combined", AccessLogFormat::Combined),
+        ("tty", AccessLogFormat::Tty { color: false }),
+        ("%m %U %s", AccessLogFormat::Custom("%m %U %s".to_string())),
+    ] {
+        assert_eq!(
+            resolve_access_log_env(false, false, &[("VERTEBRA_ACCESS_LOG", value)]),
+            Some(expected),
+            "value {value:?}"
+        );
+    }
+    assert_eq!(
+        resolve_access_log_env(true, false, &[("VERTEBRA_ACCESS_LOG", "tty")]),
+        Some(AccessLogFormat::Tty { color: true })
+    );
+}
+
+#[test]
+fn runtime_thread_env_defaults_embedded_gil_and_honors_overrides() {
+    let mut gil_embedded = ServerConfig {
+        topology: Topology::Embedded,
+        ..ServerConfig::default()
+    };
+    gil_embedded.apply_runtime_thread_env(12, false, |_| None);
+    assert_eq!(gil_embedded.worker_threads, 2);
+
+    let mut gil_single_core = ServerConfig {
+        topology: Topology::Embedded,
+        ..ServerConfig::default()
+    };
+    gil_single_core.apply_runtime_thread_env(1, false, |_| None);
+    assert_eq!(gil_single_core.worker_threads, 1);
+
+    let mut gil_with_threads = ServerConfig {
+        topology: Topology::Embedded,
+        ..ServerConfig::default()
+    };
+    gil_with_threads.apply_runtime_thread_env(12, false, |k| match k {
+        "VERTEBRA_THREADS" => Some("8".to_string()),
+        _ => None,
+    });
+    assert_eq!(gil_with_threads.worker_threads, 2);
+    assert_eq!(gil_with_threads.thread_count, 8);
+
+    let mut gil_explicit_tokio = ServerConfig {
+        topology: Topology::Embedded,
+        ..ServerConfig::default()
+    };
+    gil_explicit_tokio.apply_runtime_thread_env(12, false, |k| match k {
+        "VERTEBRA_TOKIO_THREADS" => Some("1".to_string()),
+        _ => None,
+    });
+    assert_eq!(gil_explicit_tokio.worker_threads, 1);
+
+    let mut ft_embedded = ServerConfig {
+        topology: Topology::Embedded,
+        worker_threads: 12,
+        ..ServerConfig::default()
+    };
+    ft_embedded.apply_runtime_thread_env(12, true, |_| None);
+    assert_eq!(ft_embedded.worker_threads, 12);
+
+    let mut shm_4w = ServerConfig {
+        topology: Topology::Shm,
+        ..ServerConfig::default()
+    };
+    shm_4w.workers.count = 4;
+    shm_4w.apply_runtime_thread_env(12, false, |_| None);
+    assert_eq!(shm_4w.worker_threads, 4);
+}
+
+#[test]
+fn compute_batcher_shard_count_aligns_with_active_consumers() {
+    assert_eq!(compute_batcher_shard_count(Topology::Embedded, 1, 1), 1);
+    assert_eq!(compute_batcher_shard_count(Topology::Embedded, 1, 12), 8);
+    assert_eq!(compute_batcher_shard_count(Topology::Embedded, 1, 0), 1);
+    assert_eq!(compute_batcher_shard_count(Topology::Shm, 4, 0), 4);
+    assert_eq!(compute_batcher_shard_count(Topology::Shm, 0, 0), 1);
+    assert_eq!(compute_batcher_shard_count(Topology::Shm, 16, 0), 8);
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let cpus = num_cpus();
+    assert!(cpus >= 1 && cpus <= available);
+}
+
+#[test]
+fn apply_offload_json_parses_proxy_headers_allowed_hosts_and_request_logging() {
+    let payload = r#"{
+        "compression": {
+            "backend": "zstd",
+            "minimum_size": 256,
+            "exclude_content_types": ["application/json", "text/csv"]
+        },
+        "proxy_headers": {
+            "trusted_hosts": ["10.0.0.0/8", "127.0.0.1"],
+            "trusted_proxy_hops": 2,
+            "strip_untrusted": true
+        },
+        "allowed_hosts": {
+            "allowed_hosts": ["example.com", "*.api.example.com", "[::1]"],
+            "exclude_paths": ["/health", "/internal/*"],
+            "www_redirect": true,
+            "redirect_domains": []
+        },
+        "request_logging": {
+            "enabled": true,
+            "request_fields": ["method", "path", "query", "headers", "trace_id", "span_id"],
+            "response_fields": ["status", "duration_ms"],
+            "obfuscate_headers": ["Authorization", "X-Secret"],
+            "redacted_value": "[MASKED]",
+            "exclude_paths": ["/healthz"],
+            "format": "text"
+        }
+    }"#;
+
+    let mut cfg = ServerConfig::default();
+    cfg.apply_offload_json(payload)
+        .expect("valid offload payload");
+
+    let compression = cfg.compression.expect("compression populated");
+    assert_eq!(
+        compression.exclude_content_types,
+        vec!["application/json", "text/csv"]
+    );
+
+    let proxy = cfg.proxy_headers.expect("proxy_headers populated");
+    assert_eq!(proxy.trusted_hosts, vec!["10.0.0.0/8", "127.0.0.1"]);
+    assert_eq!(proxy.trusted_proxy_hops, Some(2));
+    assert!(proxy.strip_untrusted);
+    assert!(
+        !cfg.trusted_proxies
+            .is_trusted("10.1.2.3:8080".parse().unwrap())
+    );
+    let compiled_proxy =
+        crate::tls::CompiledProxyHeaders::from_config(&proxy, &cfg.trusted_proxies);
+    assert!(
+        compiled_proxy
+            .trusted
+            .is_trusted("10.1.2.3:8080".parse().unwrap())
+    );
+    assert!(
+        compiled_proxy
+            .trusted
+            .is_trusted("127.0.0.1:8080".parse().unwrap())
+    );
+    assert!(
+        !compiled_proxy
+            .identity_trusted
+            .is_trusted("10.1.2.3:8080".parse().unwrap())
+    );
+
+    let hosts = cfg.allowed_hosts.expect("allowed_hosts populated");
+    assert_eq!(
+        hosts.allowed_hosts,
+        vec!["example.com", "*.api.example.com", "[::1]"]
+    );
+    assert_eq!(hosts.exclude_paths, vec!["/health", "/internal/*"]);
+    assert!(hosts.www_redirect);
+
+    let logging = cfg.request_logging.expect("request_logging populated");
+    assert!(logging.enabled);
+    assert_eq!(
+        logging.obfuscate_cookies,
+        vec![
+            "session",
+            "__host-session",
+            "csrf_token",
+            "vtb_csrf",
+            "__host-vtb-session-binding",
+            "inertia_flash",
+        ]
+    );
+    assert_eq!(logging.redacted_value, "[MASKED]");
+    assert_eq!(logging.exclude_paths, vec!["/healthz"]);
+    assert_eq!(logging.format.as_deref(), Some("text"));
+}
+
+#[test]
+fn compiled_allowed_hosts_validates_exact_wildcards_ipv6_exclusions_and_www_redirect() {
+    let compiled = CompiledAllowedHosts::compile(&AllowedHostsOffloadConfig {
+        allowed_hosts: vec![
+            "example.com".to_string(),
+            "*.sub.example.com".to_string(),
+            "[::1]".to_string(),
+        ],
+        exclude_paths: vec!["/health".to_string(), "/probes/*".to_string()],
+        www_redirect: true,
+        redirect_domains: Vec::new(),
+    });
+
+    assert_eq!(
+        compiled.evaluate("/api", Some("EXAMPLE.COM:8443")),
+        AllowedHostDecision::Allow
+    );
+    assert_eq!(
+        compiled.evaluate("/api", Some("v1.sub.example.com")),
+        AllowedHostDecision::Allow
+    );
+    assert_eq!(
+        compiled.evaluate("/api", Some("[::1]:8000")),
+        AllowedHostDecision::Allow
+    );
+    assert_eq!(
+        compiled.evaluate("/api", Some("[::1]")),
+        AllowedHostDecision::Allow
+    );
+    assert_eq!(
+        compiled.evaluate("/health", Some("evil.test")),
+        AllowedHostDecision::Allow
+    );
+    assert_eq!(
+        compiled.evaluate("/probes/ready", Some("evil.test")),
+        AllowedHostDecision::Allow
+    );
+    assert_eq!(
+        compiled.evaluate("/api", Some("www.example.com:8443")),
+        AllowedHostDecision::RedirectWww {
+            bare_host: "example.com",
+            port: Some("8443"),
+        }
+    );
+    assert_eq!(
+        compiled.evaluate("/api", Some("sub.example.com")),
+        AllowedHostDecision::Reject
+    );
+    assert_eq!(
+        compiled.evaluate("/api", Some("evil.test")),
+        AllowedHostDecision::Reject
+    );
+    assert_eq!(compiled.evaluate("/api", None), AllowedHostDecision::Reject);
+    assert_eq!(
+        compiled.evaluate("/api", Some("example.com:badport")),
+        AllowedHostDecision::Reject
+    );
+
+    let no_redirect = CompiledAllowedHosts::compile(&AllowedHostsOffloadConfig {
+        allowed_hosts: vec!["example.com".to_string()],
+        exclude_paths: Vec::new(),
+        www_redirect: false,
+        redirect_domains: Vec::new(),
+    });
+    assert_eq!(
+        no_redirect.evaluate("/api", Some("www.example.com")),
+        AllowedHostDecision::Reject
+    );
+}
+
+#[test]
+fn tls_env_parses_mtls_modes_and_rejects_invalid_or_incomplete_settings() {
+    for raw in ["", "   ", "none", "NONE"] {
+        let mut cfg = ServerConfig::default();
+        cfg.apply_tls_env(|key| match key {
+            "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+            "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+            "VERTEBRA_TLS_CLIENT_AUTH" => Some(raw.to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let tls = cfg.tls.expect("tls configured");
+        assert_eq!(tls.mtls.mode, ClientAuthMode::None, "{raw:?}");
+        assert_eq!(tls.mtls.client_ca_path, None);
+    }
+
+    for (raw, expected_mode) in [
+        ("optional", ClientAuthMode::Optional),
+        ("Optional", ClientAuthMode::Optional),
+        ("required", ClientAuthMode::Required),
+        (" REQUIRED ", ClientAuthMode::Required),
+    ] {
+        let mut cfg = ServerConfig::default();
+        cfg.apply_tls_env(|key| match key {
+            "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+            "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+            "VERTEBRA_TLS_CLIENT_AUTH" => Some(raw.to_string()),
+            "VERTEBRA_TLS_CLIENT_CA" => Some("/certs/ca.pem".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let tls = cfg.tls.expect("tls configured");
+        assert_eq!(tls.mtls.mode, expected_mode, "{raw:?}");
+        assert_eq!(
+            tls.mtls.client_ca_path,
+            Some(std::path::PathBuf::from("/certs/ca.pem"))
+        );
+    }
+
+    for mode in ["optional", "required"] {
+        let mut missing_ca = ServerConfig::default();
+        let err = missing_ca
+            .apply_tls_env(|key| match key {
+                "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+                "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+                "VERTEBRA_TLS_CLIENT_AUTH" => Some(mode.to_string()),
+                _ => None,
+            })
+            .expect_err("mTLS mode without CA must fail loud");
+        assert!(err.contains("VERTEBRA_TLS_CLIENT_CA"), "{err}");
+        assert!(missing_ca.tls.is_none());
+
+        let mut missing_cert = ServerConfig::default();
+        let err = missing_cert
+            .apply_tls_env(|key| match key {
+                "VERTEBRA_TLS_CLIENT_AUTH" => Some(mode.to_string()),
+                "VERTEBRA_TLS_CLIENT_CA" => Some("/certs/ca.pem".to_string()),
+                _ => None,
+            })
+            .expect_err("mTLS mode without cert/key must fail loud");
+        assert!(err.contains("VERTEBRA_TLS_CERT"), "{err}");
+        assert!(err.contains("VERTEBRA_TLS_KEY"), "{err}");
+        assert!(missing_cert.tls.is_none());
+    }
+
+    let mut invalid = ServerConfig::default();
+    let err = invalid
+        .apply_tls_env(|key| match key {
+            "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+            "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+            "VERTEBRA_TLS_CLIENT_AUTH" => Some("bogus".to_string()),
+            "VERTEBRA_TLS_CLIENT_CA" => Some("/certs/ca.pem".to_string()),
+            _ => None,
+        })
+        .expect_err("unknown VERTEBRA_TLS_CLIENT_AUTH must fail loud");
+    assert!(err.contains("VERTEBRA_TLS_CLIENT_AUTH"), "{err}");
+    assert!(err.contains("\"bogus\""), "{err}");
+    assert!(invalid.tls.is_none());
+}
+
+#[test]
+fn ws_env_parses_comma_separated_origins_and_subprotocols() {
+    let mut cfg = ServerConfig::default();
+    assert!(cfg.ws_allowed_origins.is_empty());
+    assert!(cfg.ws_supported_subprotocols.is_empty());
+
+    cfg.apply_ws_env(|key| match key {
+        "VERTEBRA_WS_ALLOWED_ORIGINS" => Some("https://a.test, ,  https://b.test  ,".to_string()),
+        "VERTEBRA_WS_SUPPORTED_SUBPROTOCOLS" => Some(" json.v1 , , msgpack.v1 ".to_string()),
+        _ => None,
+    });
+    assert_eq!(
+        cfg.ws_allowed_origins,
+        vec!["https://a.test".to_string(), "https://b.test".to_string()]
+    );
+    assert_eq!(
+        cfg.ws_supported_subprotocols,
+        vec!["json.v1".to_string(), "msgpack.v1".to_string()]
+    );
+}
+
+#[test]
+fn apply_offload_json_parses_ws_mounts_and_mtls_while_accepting_minimal_payloads() {
+    let mut minimal = ServerConfig::default();
+    minimal.apply_offload_json("{}").unwrap();
+    assert!(minimal.ws_mounts.is_empty());
+    assert!(minimal.ws_allowed_origins.is_empty());
+    assert!(minimal.ws_supported_subprotocols.is_empty());
+
+    let mut cfg = ServerConfig {
+        tls: Some(TlsConfig {
+            cert_path: "/certs/server.pem".into(),
+            key_path: "/certs/server.key".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let payload = r#"{
+        "ws_allowed_origins": ["https://a.test"],
+        "ws_supported_subprotocols": ["json.v1"],
+        "ws_mounts": [
+            {
+                "path_prefix": "/ws/chat/",
+                "topic": "chat.room",
+                "ping_interval_secs": 10,
+                "idle_timeout_secs": 40,
+                "fast_connect": true
+            }
+        ],
+        "mtls": {
+            "mode": "required",
+            "client_ca_path": "/certs/client-ca.pem"
+        }
+    }"#;
+    cfg.apply_offload_json(payload).unwrap();
+
+    assert_eq!(cfg.ws_allowed_origins, vec!["https://a.test".to_string()]);
+    assert_eq!(cfg.ws_supported_subprotocols, vec!["json.v1".to_string()]);
+    assert_eq!(cfg.ws_mounts.len(), 1);
+    let mount = cfg.ws_mounts[0].into_ws_mount(
+        &cfg.ws_config,
+        &cfg.ws_allowed_origins,
+        &cfg.ws_supported_subprotocols,
+    );
+    assert_eq!(mount.path_prefix, "/ws/chat");
+    assert_eq!(mount.topic.as_deref(), Some("chat.room"));
+    assert_eq!(mount.allowed_origins, vec!["https://a.test".to_string()]);
+    assert_eq!(mount.supported_subprotocols, vec!["json.v1".to_string()]);
+    assert_eq!(mount.config.ping_interval, Duration::from_secs(10));
+    assert_eq!(mount.config.idle_timeout, Duration::from_secs(40));
+    assert!(mount.config.fast_connect);
+
+    let tls = cfg.tls.expect("tls configured");
+    assert_eq!(tls.mtls.mode, ClientAuthMode::Required);
+    assert_eq!(
+        tls.mtls.client_ca_path,
+        Some(std::path::PathBuf::from("/certs/client-ca.pem"))
+    );
+
+    // When TLS is not configured, mtls in offload JSON is ignored cleanly.
+    let mut plaintext = ServerConfig::default();
+    plaintext.apply_offload_json(payload).unwrap();
+    assert!(plaintext.tls.is_none());
+    assert_eq!(plaintext.ws_mounts.len(), 1);
+}
