@@ -27,6 +27,7 @@ from sqlspec.exceptions import (
 )
 from sqlspec.utils.adapters import resolve_adapter_name
 
+from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.spanner._doubles import (
     ClosableFakeSpannerClient,
     FakeAsyncSpannerClient,
@@ -1608,6 +1609,59 @@ class _CountingSpannerConnection:
         )
         self.cursors.append(sync_cursor)
         return CountingAsyncCursor(sync_cursor) if self._asynchronous else sync_cursor
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("dml_method", ["execute", "execute_dml"])
+async def test_spanner_cached_bound_calls_respect_session(mode: Literal["sync", "async"], dml_method: str) -> None:
+    """Cached reads and writes recheck session tags and read-only protection for each call."""
+    connection = _CountingSpannerConnection(
+        asynchronous=mode == "async",
+        rows=[(1,)],
+        description=(("a", None, None, None, None, None, None),),
+    )
+    calls: list[tuple[str, Any]] = []
+
+    def fetch(sql: str, params: Any) -> tuple[list[tuple[int]], tuple[str]]:
+        calls.append(("fetch", params))
+        return [(2,)], ("a",)
+
+    def dml(sql: str, params: Any) -> int | tuple[int, int]:
+        calls.append(("dml", params))
+        return 3 if dml_method == "execute" else (3, 99)
+
+    async def async_fetch(sql: str, params: Any) -> tuple[list[tuple[int]], tuple[str]]:
+        return fetch(sql, params)
+
+    async def async_dml(sql: str, params: Any) -> int | tuple[int, int]:
+        return dml(sql, params)
+
+    connection.execute_with_description = fetch if mode == "sync" else async_fetch
+    setattr(connection, dml_method, dml if mode == "sync" else async_dml)
+    connection.spanner_dialect = "spangres"
+    driver = SpannerSyncDriver(connection) if mode == "sync" else SpannerAsyncDriver(connection)
+    read = "SELECT a FROM items WHERE id = $1"
+    update = "UPDATE items SET a = 1 WHERE id = $1"
+    await settle(mode, driver.execute(read, (1,)))
+    await settle(mode, driver.execute(update, (1,)))
+    connection.cursor_kwargs.clear()
+    calls.clear()
+    rows = await settle(mode, driver.execute(read, (2,)))
+    assert rows.all() == [{"a": 2}]
+    changed = await settle(mode, driver.execute(update, (3,)))
+    assert changed.rows_affected == 3
+    assert changed.last_inserted_id is None
+    assert calls == [("fetch", (2,)), ("dml", (3,))]
+    assert connection.cursor_kwargs == []
+    driver.driver_features["transaction_tag"] = "tag"
+    await settle(mode, driver.execute(read, (4,)))
+    assert connection.cursor_kwargs == [{"transaction_tag": "tag"}]
+    driver.driver_features.clear()
+    driver._read_only = True
+    with pytest.raises(ImproperConfigurationError, match="read-only"):
+        await settle(mode, driver.execute(update, (5,)))
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

@@ -64,9 +64,12 @@ class _BigQueryDriverMixin:
 
     def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
         """Return the metadata-recording callables the cache-hit executor calls, or `None` to register no executor."""
-        if not callable(getattr(self.native_driver, "cursor", None)):
-            return None
-        return self._cached_fetch_rows, self._cached_run_dml
+        direct = BaseSyncDriver._single_call_pair(self.native_driver, "execute_with_description", "execute_dml")
+        if direct is not None:
+            return direct
+        if callable(getattr(self.native_driver, "cursor", None)):
+            return self._cached_fetch_rows, self._cached_run_dml
+        return None
 
     def _map_exception(self, exc: BaseException) -> Exception | None:
         return map_bigquery_exception(exc)

@@ -49,6 +49,7 @@ from vertebra.extensions.sqlspec._driver import (
     BaseAsyncDriver,
     BaseSyncDriver,
     SyncAdapterConfig,
+    native_statement_config,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQueryAsyncConfig,
@@ -1540,6 +1541,49 @@ class _CountingBigQueryConnection:
 
     def _after_query(self, metadata: dict[str, Any]) -> None:
         self.last_query_metadata = dict(metadata)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_cached_bound_queries_use_native_calls(
+    mode: Literal["sync", "async"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cache hits send one bound request and record fresh job metadata without opening a cursor."""
+    server = MockBigQueryRestServer()
+    config = BigQueryConfig(project_id="test-proj", rest_endpoint=f"http://{server.host_port}")
+    native = CoreSyncBigQueryDriver(config) if mode == "sync" else CoreAsyncBigQueryDriver(config)
+    adapter = BigQuerySyncDriver if mode == "sync" else BigQueryAsyncDriver
+    driver = adapter(native, statement_config=native_statement_config("bigquery", ParameterStyle.QMARK))
+    read = "SELECT id FROM metrics WHERE id >= ?"
+    update = "UPDATE metrics SET score = 2 WHERE id = ?"
+
+    def unexpected_cursor(*args: Any, **kwargs: Any) -> NoReturn:
+        pytest.fail("cached execution opened a cursor")
+
+    try:
+        named = adapter(native)
+        named_read = "SELECT id FROM metrics WHERE id >= @item_id"
+        for value in (1, 2):
+            await settle(mode, named.execute(named_read, item_id=value))
+            assert server.requests[-1]["body"]["queryParameters"][0]["parameterValue"]["value"] == str(value)
+        await settle(mode, driver.execute(read, (1,)))
+        await settle(mode, driver.execute(update, (1,)))
+        server.requests.clear()
+        monkeypatch.setattr(type(native), "cursor", unexpected_cursor)
+        rows = await settle(mode, driver.execute(read, (2,)))
+        assert [row["id"] for row in rows.all()] == [1, 2]
+        assert native.last_query_metadata["total_rows"] == 2
+        result = await settle(mode, driver.execute(update, (3,)))
+        assert result.rows_affected == 1
+        assert result.last_inserted_id is None
+        assert native.last_query_metadata["num_dml_affected_rows"] == 1
+        assert [request["body"]["queryParameters"][0]["parameterValue"]["value"] for request in server.requests] == [
+            "2",
+            "3",
+        ]
+    finally:
+        await settle(mode, native.close())
+        server.close()
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
