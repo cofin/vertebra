@@ -101,6 +101,20 @@ class ReviewSetupValidator:
             )
         return None
 
+    def _check_relative_links(self, md_path: Path, doc: MarkdownDocument) -> list[ReviewIssue]:
+        """Verify every local relative Markdown link resolves inside the repository root."""
+        issues: list[ReviewIssue] = []
+        rel_file = str(md_path.relative_to(self.repo_root))
+        repo_root = self.repo_root.resolve()
+        for target, line_no in doc.links:
+            path = target.partition("#")[0].strip()
+            if not path.endswith(".md") or _URI_SCHEME.match(path) or path.startswith("//"):
+                continue
+            resolved = (md_path.parent / path).resolve()
+            if not resolved.is_relative_to(repo_root) or not resolved.exists():
+                issues.append(ReviewIssue("bundles", rel_file, line_no, f"relative link '{target}' does not resolve"))
+        return issues
+
     def _check_bundles(self) -> list[ReviewIssue]:
         """Validate OKF v0.3 frontmatter, truth budgets, commit SHAs, and absence of completed top-level specs."""
         issues: list[ReviewIssue] = []
@@ -113,20 +127,15 @@ class ReviewSetupValidator:
         reserved_names = set(policy.okf_reserved) if policy.okf_reserved else {"index.md", "log.md"}
 
         index_file = bundles_root / "index.md"
-        if index_file.exists():
-            doc = MarkdownDocument.parse(index_file)
-            if doc.frontmatter.get("okf_version") != "0.3":
-                issues.append(
-                    ReviewIssue(
-                        "bundles",
-                        str(index_file.relative_to(self.repo_root)),
-                        1,
-                        "bundles root index.md missing 'okf_version: \"0.3\"'",
-                    )
-                )
-
         for bundle_md in sorted(bundles_root.rglob("*.md")):
             rel_bundle_md = str(bundle_md.relative_to(self.repo_root))
+            if bundle_md.name == "index.md":
+                doc = MarkdownDocument.parse(bundle_md)
+                issues.extend(self._check_relative_links(bundle_md, doc))
+                if bundle_md == index_file and doc.frontmatter.get("okf_version") != "0.3":
+                    issues.append(
+                        ReviewIssue("bundles", rel_bundle_md, 1, "bundles root index.md missing 'okf_version: \"0.3\"'")
+                    )
             raw_lines = bundle_md.read_text(encoding="utf-8").splitlines()
             has_frontmatter = bool(raw_lines and raw_lines[0].strip() == "---")
             if bundle_md != index_file and bundle_md.name in reserved_names and has_frontmatter:
@@ -287,19 +296,7 @@ class ReviewSetupValidator:
                                     )
                                 )
 
-                for target, line_no in doc.links:
-                    target_clean = target.split("#")[0]
-                    if target_clean and target_clean.endswith(".md"):
-                        resolved = (md_path.parent / target_clean).resolve()
-                        if not resolved.exists():
-                            issues.append(
-                                ReviewIssue(
-                                    "bundles",
-                                    rel_file,
-                                    line_no,
-                                    f"relative link '{target}' does not resolve",
-                                )
-                            )
+                issues.extend(self._check_relative_links(md_path, doc))
 
         return issues
 

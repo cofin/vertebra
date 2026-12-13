@@ -9,7 +9,7 @@ import msgspec
 import pytest
 from tools.scripts.review_setup.cli import main
 from tools.scripts.review_setup.ledger import LedgerValidator
-from tools.scripts.review_setup.manifest import ReviewManifest
+from tools.scripts.review_setup.manifest import ReviewIssue, ReviewManifest
 from tools.scripts.review_setup.markdown import MarkdownDocument
 from tools.scripts.review_setup.router import ReviewRouter
 from tools.scripts.review_setup.validator import ReviewSetupValidator
@@ -388,6 +388,88 @@ def test_files_catches_executable_bit_and_symlink(tmp_path: Path) -> None:
     validator = ReviewSetupValidator(repo)
     issues = validator.validate(frozenset({"files"}))
     assert any("file must not be executable" in i.message for i in issues)
+
+
+def test_bundles_catches_broken_specs_index_link(tmp_path: Path) -> None:
+    """Report a stale specification link at its exact source line."""
+    repo = build_minimal_review_tree(tmp_path)
+    specs = repo / ".agents/bundles/specs"
+    (specs / "active-flow").mkdir(parents=True)
+    (specs / "active-flow/spec.md").write_text("# Active\n", encoding="utf-8")
+    (specs / "index.md").write_text(
+        "# Specs\n"
+        "[Active](active-flow/spec.md)\n"
+        "[Archived](archived-flow/spec.md)\n"
+        "[Knowledge](../knowledge/patterns/rust/sample.md)\n"
+        "[External](https://example.com/external.md)\n",
+        encoding="utf-8",
+    )
+
+    assert ReviewSetupValidator(repo).validate(frozenset({"bundles"})) == [
+        ReviewIssue(
+            "bundles", ".agents/bundles/specs/index.md", 3, "relative link 'archived-flow/spec.md' does not resolve"
+        )
+    ]
+
+
+def test_bundles_catches_broken_chapters_index_and_escaping_link(tmp_path: Path) -> None:
+    """Reject missing chapter links and existing targets that escape the repository."""
+    repo = build_minimal_review_tree(tmp_path)
+    specs = repo / ".agents/bundles/specs"
+    chapters = specs / "active-flow/chapters"
+    chapters.mkdir(parents=True)
+    (tmp_path / "outside.md").write_text("# Outside\n", encoding="utf-8")
+    (specs / "index.md").write_text("[Outside](../../../../outside.md)\n", encoding="utf-8")
+    (chapters / "index.md").write_text("# Chapters\n[Missing](missing.md#title)\n", encoding="utf-8")
+
+    assert set(ReviewSetupValidator(repo).validate(frozenset({"bundles"}))) == {
+        ReviewIssue(
+            "bundles", ".agents/bundles/specs/index.md", 1, "relative link '../../../../outside.md' does not resolve"
+        ),
+        ReviewIssue(
+            "bundles",
+            ".agents/bundles/specs/active-flow/chapters/index.md",
+            2,
+            "relative link 'missing.md#title' does not resolve",
+        ),
+    }
+
+
+def test_bundles_passes_clean_specs_index_links(tmp_path: Path) -> None:
+    """Skip external URLs and fenced examples, and resolve local links without their fragments."""
+    repo = build_minimal_review_tree(tmp_path)
+    specs = repo / ".agents/bundles/specs"
+    (specs / "active-flow").mkdir(parents=True)
+    (specs / "active-flow/spec.md").write_text("# Overview\n", encoding="utf-8")
+    (specs / "index.md").write_text(
+        "[Overview](active-flow/spec.md#overview)\n"
+        "[Knowledge](../knowledge/patterns/rust/sample.md)\n"
+        "[External](//example.com/doc.md) [URI](custom:other.md)\n"
+        "```markdown\n[Example](ignored.md)\n```\n"
+        "~~~markdown\n[Example](ignored.md)\n~~~\n",
+        encoding="utf-8",
+    )
+
+    assert ReviewSetupValidator(repo).validate(frozenset({"bundles"})) == []
+
+
+@pytest.mark.parametrize("path", ["index.md", "knowledge/patterns/index.md", "product/index.md", "research/index.md"])
+def test_bundles_checks_links_in_every_index(tmp_path: Path, path: str) -> None:
+    """Every bundle index reports missing local documents once."""
+    repo = build_minimal_review_tree(tmp_path)
+    index = repo / ".agents/bundles" / path
+    index.parent.mkdir(exist_ok=True, parents=True)
+    with index.open("a", encoding="utf-8") as stream:
+        stream.write("[Missing](missing.md)\n")
+
+    assert ReviewSetupValidator(repo).validate(frozenset({"bundles"})) == [
+        ReviewIssue(
+            "bundles",
+            f".agents/bundles/{path}",
+            9 if path == "index.md" else 1,
+            "relative link 'missing.md' does not resolve",
+        )
+    ]
 
 
 def test_bundles_catches_completed_spec_and_broken_source(tmp_path: Path) -> None:
