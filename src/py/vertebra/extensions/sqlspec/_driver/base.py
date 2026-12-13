@@ -25,6 +25,8 @@ from vertebra._vertebra import (
     PoolExhaustedError,
     ProgrammingError,
     QueryCancelledError,
+    RawJsonResponse,
+    RawMsgPackResponse,
     SerializationFailure,
     SpannerAbortedError,
     SpannerError,
@@ -36,7 +38,7 @@ from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver.capabilities import AsyncPipelineCapable, SyncPipelineCapable
 from vertebra.db.rls import TenantPredicate
-from vertebra.extensions.sqlspec._driver.config import AsyncAdapterConfig, SyncAdapterConfig
+from vertebra.extensions.sqlspec._driver.config import AsyncAdapterConfig, SyncAdapterConfig, native_statement_config
 from vertebra.extensions.sqlspec._driver.contexts import _DriverAsyncCursorContext, _DriverSyncCursorContext
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, ensure_pyarrow, import_optional
@@ -45,8 +47,7 @@ from vertebra.utils.type_guards import is_typed_dict
 
 try:
     from sqlspec import SQLResult, StackResult, StatementStack
-    from sqlspec.core import SQL, ParameterStyle, ParameterStyleConfig, StatementConfig
-    from sqlspec.core.cache import get_cache_config
+    from sqlspec.core import SQL, ParameterStyle, StatementConfig
     from sqlspec.core.result import ArrowResult, DMLResult, create_arrow_result
     from sqlspec.driver import (
         AsyncDriverAdapterBase,
@@ -68,6 +69,7 @@ try:
         ForeignKeyViolationError,
         ImproperConfigurationError,
         IntegrityError,
+        NotFoundError,
         NotNullViolationError,
         OperationalError,
         OperationCancelledError,
@@ -82,11 +84,26 @@ except ImportError as exc:
     raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
 
 if TYPE_CHECKING:
+    from sqlspec.builder._base import QueryBuilder
     from sqlspec.core import StatementFilter
     from sqlspec.core.cache import CachedQuery
+    from sqlspec.core.statement import Statement
     from sqlspec.storage import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
     from sqlspec.storage.pipeline import AsyncStoragePipeline, SyncStoragePipeline
     from sqlspec.typing import StatementParameters
+
+from vertebra.extensions.sqlspec._driver.projection import (
+    AsyncProjection,
+    JsonMode,
+    SyncProjection,
+    WireFormat,
+    hydrate_result,
+    raw_result,
+    response_status,
+    single_row,
+    validate_projection,
+    wire_response,
+)
 
 __all__ = (
     "BaseAsyncDriver",
@@ -97,7 +114,37 @@ __all__ = (
 type ExceptionMapper = Callable[[BaseException], Exception | None]
 
 
-class BaseSyncDriver(SyncDriverAdapterBase):
+def _projection_query(
+    driver: BaseSyncDriver | BaseAsyncDriver,
+    statement: Any,
+    parameters: tuple[Any, ...],
+    config: StatementConfig | None,
+    kwargs: dict[str, Any],
+) -> tuple[SQL, str, Any]:
+    prepared = driver.prepare_statement(
+        statement, parameters, statement_config=config or driver.statement_config, kwargs=kwargs
+    )
+    sql, binds = driver._compiled_sql(prepared, prepared.statement_config)
+    return prepared, sql, binds
+
+
+def _native_projection(driver: BaseSyncDriver | BaseAsyncDriver, name: str) -> Callable[..., Any] | None:
+    method = getattr(driver.native_driver, name, None)
+    if method is None or driver._auto_begin_on_write or not driver.observability.is_idle:
+        return None
+    owner = driver._cache_hit_owner()
+    cls = type(driver)
+    if (
+        driver._cache_hit_executor is None
+        or cls.build_statement_result is not owner.build_statement_result
+        or cls.dispatch_execute is not owner.dispatch_execute
+        or cls.execute is not owner.execute
+    ):
+        return None
+    return cast("Callable[..., Any]", method)
+
+
+class BaseSyncDriver(SyncProjection):
     """Base synchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
 
     __slots__ = ("_driver_closed", "_exception_handler", "_shared_pool", "native_driver")
@@ -189,6 +236,95 @@ class BaseSyncDriver(SyncDriverAdapterBase):
             return None
         sql, params = self._compiled_sql(statement, statement.statement_config)
         return SyncRowStream(_DriverSyncRowSource(self.connection, sql, params or None, chunk_size))
+
+    def _execute_projection(
+        self,
+        statement: Statement | QueryBuilder,
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        return_format: WireFormat | None,
+        json_decode_mode: JsonMode,
+    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
+        if return_format is not None:
+            status = response_status(kwargs)
+            fetch = _native_projection(
+                self, "fetch_json_bytes" if return_format == "json_bytes" else "fetch_msgpack_bytes"
+            )
+            if fetch is None:
+                result = SyncDriverAdapterBase.execute(
+                    self, statement, *parameters, statement_config=statement_config, **kwargs
+                )
+                return wire_response(result.get_data() if result.data else [], return_format, status)
+            _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+            response: RawJsonResponse | RawMsgPackResponse = self._project(fetch, sql, params, status=status)
+            return response
+
+        if _native_projection(self, "fetch_raw_json_value") is None:
+            return raw_result(
+                SyncDriverAdapterBase.execute(self, statement, *parameters, statement_config=statement_config, **kwargs)
+            )
+        prepared, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+        if not prepared.returns_rows():
+            return self.dispatch_statement_execution(prepared, self.connection)
+        rows, names = self._project(self.native_driver.execute_with_description, sql, params, json_decode_mode="raw")
+        return SQLResult(
+            statement=prepared,
+            data=rows,
+            column_names=list(names),
+            rows_affected=len(rows),
+            row_format="tuple",
+            operation_type=prepared.operation_type,
+        )
+
+    def select_raw_json_value(
+        self,
+        statement: Statement | QueryBuilder,
+        /,
+        *parameters: StatementParameters | StatementFilter,
+        statement_config: StatementConfig | None = None,
+        response_status: int = 200,
+        **kwargs: Any,
+    ) -> RawJsonResponse:
+        """Return one JSON document verbatim, distinguishing SQL NULL from no rows."""
+        fetch = _native_projection(self, "fetch_raw_json_value")
+        if fetch is None:
+            return super().select_raw_json_value(
+                statement, *parameters, statement_config=statement_config, response_status=response_status, **kwargs
+            )
+        _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+        response: RawJsonResponse | None = self._project(fetch, sql, params, status=response_status)
+        if response is None:
+            msg = "No rows found"
+            raise NotFoundError(msg)
+        return response
+
+    def _select_structs(
+        self,
+        statement: Statement | QueryBuilder,
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        schema_type: type[Any],
+        mode: JsonMode,
+        *,
+        one: bool,
+        optional: bool,
+    ) -> Any:
+        validate_projection(None, mode)
+        fetch = _native_projection(self, "fetch_structs")
+        if fetch is None:
+            result = self.execute(statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs)
+            return hydrate_result(result, schema_type, one=one, optional=optional)
+        _, sql, params = _projection_query(self, statement, parameters, config, kwargs)
+        rows = self._project(fetch, sql, params, schema_type, json_decode_mode=mode)
+        return single_row(rows, optional=optional) if one else rows
+
+    def _project(self, fetch: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        handler = self.handle_database_exceptions()
+        with handler:
+            return fetch(*args, **kwargs)
+        self._check_pending_exception(handler)
 
     def execute_many(
         self,
@@ -489,56 +625,14 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         enable_caching: bool | None = None,
     ) -> StatementConfig:
         """Construct a default `StatementConfig` configured for the adapter's native bind syntax."""
-        all_styles = tuple(ParameterStyle)
-        if supported_styles is not None:
-            input_styles: Collection[ParameterStyle] = set(supported_styles)
-        elif execution_style == ParameterStyle.NAMED_COLON:
-            input_styles = {ParameterStyle.QMARK, ParameterStyle.NAMED_COLON}
-        elif execution_style is not None:
-            input_styles = {default_style, execution_style}
-        else:
-            input_styles = all_styles
-
-        if supported_execution_styles is not None:
-            exec_styles: Collection[ParameterStyle] = set(supported_execution_styles)
-        elif execution_style is not None:
-            exec_styles = {execution_style}
-        else:
-            exec_styles = all_styles
-
-        caching = get_cache_config().compiled_cache_enabled if enable_caching is None else enable_caching
-        return BaseSyncDriver._cached_statement_config(
+        return native_statement_config(
             dialect,
-            default_style,
-            frozenset(input_styles),
             execution_style,
-            frozenset(exec_styles),
-            preserve_parameter_format,
-            caching,
-        )
-
-    @staticmethod
-    @functools.lru_cache(maxsize=128)
-    def _cached_statement_config(
-        dialect: str,
-        default_style: ParameterStyle,
-        input_styles: frozenset[ParameterStyle],
-        execution_style: ParameterStyle | None,
-        exec_styles: frozenset[ParameterStyle],
-        preserve_parameter_format: bool,
-        caching: bool,
-    ) -> StatementConfig:
-        """Build and cache immutable default ``StatementConfig`` instances by dialect and style."""
-        return StatementConfig(
-            dialect=dialect,
-            enable_caching=caching,
-            parameter_config=ParameterStyleConfig(
-                default_parameter_style=default_style,
-                supported_parameter_styles=set(input_styles),
-                default_execution_parameter_style=execution_style,
-                supported_execution_parameter_styles=set(exec_styles),
-                preserve_parameter_format=preserve_parameter_format,
-            ),
+            default_style=default_style,
+            supported_styles=supported_styles,
+            supported_execution_styles=supported_execution_styles,
+            preserve_parameter_format=preserve_parameter_format,
+            enable_caching=enable_caching,
         )
 
     @staticmethod
@@ -849,12 +943,8 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         factory = self.storage_pipeline_factory
         if factory is not None:
             return cast("SyncStoragePipeline", factory())
-        pipeline_mod = ensure_module("sqlspec.storage.pipeline", package="sqlspec")
-        storage_mod = ensure_module("vertebra.extensions.sqlspec.storage")
-        return cast(
-            "SyncStoragePipeline",
-            pipeline_mod.SyncStoragePipeline(registry=storage_mod.get_object_store_registry()),
-        )
+        storage = ensure_module("vertebra.extensions.sqlspec.storage")
+        return cast("SyncStoragePipeline", storage.get_object_store_registry().sync_pipeline())
 
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:
@@ -879,7 +969,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         return cast("list[Any]", msgspec.convert(rows, type=GenericAlias(list, (schema_type,))))
 
 
-class BaseAsyncDriver(AsyncDriverAdapterBase):
+class BaseAsyncDriver(AsyncProjection):
     """Base asynchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
 
     __slots__ = ("_driver_closed", "_exception_handler", "_shared_pool", "native_driver")
@@ -971,6 +1061,101 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
             return None
         sql, params = self._compiled_sql(statement, statement.statement_config)
         return AsyncRowStream(_DriverAsyncRowSource(self.connection, sql, params or None, chunk_size))
+
+    async def _execute_projection(
+        self,
+        statement: Statement | QueryBuilder,
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        return_format: WireFormat | None,
+        json_decode_mode: JsonMode,
+    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
+        if return_format is not None:
+            status = response_status(kwargs)
+            fetch = _native_projection(
+                self, "fetch_json_bytes" if return_format == "json_bytes" else "fetch_msgpack_bytes"
+            )
+            if fetch is None:
+                result = await AsyncDriverAdapterBase.execute(
+                    self, statement, *parameters, statement_config=statement_config, **kwargs
+                )
+                return wire_response(result.get_data() if result.data else [], return_format, status)
+            _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+            response: RawJsonResponse | RawMsgPackResponse = await self._project(fetch, sql, params, status=status)
+            return response
+
+        if _native_projection(self, "fetch_raw_json_value") is None:
+            return raw_result(
+                await AsyncDriverAdapterBase.execute(
+                    self, statement, *parameters, statement_config=statement_config, **kwargs
+                )
+            )
+        prepared, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+        if not prepared.returns_rows():
+            return await self.dispatch_statement_execution(prepared, self.connection)
+        rows, names = await self._project(
+            self.native_driver.execute_with_description, sql, params, json_decode_mode="raw"
+        )
+        return SQLResult(
+            statement=prepared,
+            data=rows,
+            column_names=list(names),
+            rows_affected=len(rows),
+            row_format="tuple",
+            operation_type=prepared.operation_type,
+        )
+
+    async def select_raw_json_value(
+        self,
+        statement: Statement | QueryBuilder,
+        /,
+        *parameters: StatementParameters | StatementFilter,
+        statement_config: StatementConfig | None = None,
+        response_status: int = 200,
+        **kwargs: Any,
+    ) -> RawJsonResponse:
+        """Return one JSON document verbatim, distinguishing SQL NULL from no rows."""
+        fetch = _native_projection(self, "fetch_raw_json_value")
+        if fetch is None:
+            return await super().select_raw_json_value(
+                statement, *parameters, statement_config=statement_config, response_status=response_status, **kwargs
+            )
+        _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+        response: RawJsonResponse | None = await self._project(fetch, sql, params, status=response_status)
+        if response is None:
+            msg = "No rows found"
+            raise NotFoundError(msg)
+        return response
+
+    async def _select_structs(
+        self,
+        statement: Statement | QueryBuilder,
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        schema_type: type[Any],
+        mode: JsonMode,
+        *,
+        one: bool,
+        optional: bool,
+    ) -> Any:
+        validate_projection(None, mode)
+        fetch = _native_projection(self, "fetch_structs")
+        if fetch is None:
+            result = await self.execute(
+                statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs
+            )
+            return hydrate_result(result, schema_type, one=one, optional=optional)
+        _, sql, params = _projection_query(self, statement, parameters, config, kwargs)
+        rows = await self._project(fetch, sql, params, schema_type, json_decode_mode=mode)
+        return single_row(rows, optional=optional) if one else rows
+
+    async def _project(self, fetch: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        handler = self.handle_database_exceptions()
+        async with handler:
+            return await fetch(*args, **kwargs)
+        self._check_pending_exception(handler)
 
     async def execute_many(
         self,
@@ -1336,12 +1521,8 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
         factory = self.storage_pipeline_factory
         if factory is not None:
             return cast("AsyncStoragePipeline", factory())
-        pipeline_mod = ensure_module("sqlspec.storage.pipeline", package="sqlspec")
-        storage_mod = ensure_module("vertebra.extensions.sqlspec.storage")
-        return cast(
-            "AsyncStoragePipeline",
-            pipeline_mod.AsyncStoragePipeline(registry=storage_mod.get_object_store_registry()),
-        )
+        storage = ensure_module("vertebra.extensions.sqlspec.storage")
+        return cast("AsyncStoragePipeline", storage.get_object_store_registry().async_pipeline())
 
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:

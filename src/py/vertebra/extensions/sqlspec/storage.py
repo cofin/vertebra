@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections.abc import AsyncIterable, AsyncIterator, Buffer, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, overload
@@ -39,6 +40,7 @@ try:
     from sqlspec.exceptions import MissingDependencyError as SQLSpecMissingDependencyError
     from sqlspec.protocols import ObjectStoreProtocol
     from sqlspec.storage.backends.base import ObjectStoreBase
+    from sqlspec.storage.pipeline import AsyncStoragePipeline, SyncStoragePipeline
     from sqlspec.storage.registry import StorageRegistry
 except ImportError as exc:
     raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
@@ -886,15 +888,47 @@ class ObjectStoreBackend(ObjectStoreBase):
         return lowered
 
 
+class _DestinationCache(dict[str, Any]):
+    """Leave destination caching to the registry so alias changes take effect immediately."""
+
+    __slots__ = ()
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        return
+
+
+_REGISTRY_LOCK = threading.Lock()
+
+
 class ObjectStoreRegistry(StorageRegistry):
     """SQLSpec `StorageRegistry` resolving `memory://` and cloud URIs through `ObjectStoreBackend`."""
 
-    __slots__ = ("_fallback_registry",)
+    __slots__ = ("_fallback_registry", "_sync_pipeline", "_async_pipeline")
 
     def __init__(self, *, fallback_registry: StorageRegistry | None = None) -> None:
         super().__init__()
+        self._sync_pipeline: SyncStoragePipeline | None = None
+        self._async_pipeline: AsyncStoragePipeline | None = None
         self._fallback_registry = fallback_registry
         self._register_native_backend(self)
+
+    def async_pipeline(self) -> AsyncStoragePipeline:
+        """Reuse a pipeline for the lifetime of this registry."""
+        with _REGISTRY_LOCK:
+            if self._async_pipeline is None:
+                pipeline = AsyncStoragePipeline(registry=self)
+                pipeline._resolved_backend_cache = _DestinationCache()
+                self._async_pipeline = pipeline
+            return self._async_pipeline
+
+    def sync_pipeline(self) -> SyncStoragePipeline:
+        """Reuse a pipeline for the lifetime of this registry."""
+        with _REGISTRY_LOCK:
+            if self._sync_pipeline is None:
+                pipeline = SyncStoragePipeline(registry=self)
+                pipeline._resolved_backend_cache = _DestinationCache()
+                self._sync_pipeline = pipeline
+            return self._sync_pipeline
 
     def clear(self) -> None:
         """Clear registered aliases, cached instances, and custom backends, keeping `"vertebra"`."""
@@ -962,10 +996,11 @@ def get_object_store_registry() -> ObjectStoreRegistry:
     """Return the shared `ObjectStoreRegistry` delegating global aliases to SQLSpec's `storage_registry`."""
     global _OBJECT_STORE_REGISTRY
     reg_mod = ensure_module("sqlspec.storage.registry", package="sqlspec")
-    ObjectStoreRegistry._register_native_backend(reg_mod.storage_registry)
-    if _OBJECT_STORE_REGISTRY is None:
-        _OBJECT_STORE_REGISTRY = ObjectStoreRegistry(fallback_registry=reg_mod.storage_registry)
-    return _OBJECT_STORE_REGISTRY
+    with _REGISTRY_LOCK:
+        ObjectStoreRegistry._register_native_backend(reg_mod.storage_registry)
+        if _OBJECT_STORE_REGISTRY is None:
+            _OBJECT_STORE_REGISTRY = ObjectStoreRegistry(fallback_registry=reg_mod.storage_registry)
+        return _OBJECT_STORE_REGISTRY
 
 
 def register_storage_alias(
