@@ -19,7 +19,7 @@ use pyo3::exceptions::{PyRuntimeError, PyStopIteration};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyType, PyWeakref, PyWeakrefMethods, PyWeakrefReference};
+use pyo3::types::{PyString, PyType, PyWeakref, PyWeakrefMethods, PyWeakrefReference};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::task::AbortHandle;
 
@@ -243,7 +243,6 @@ pub struct CompletionDrainer {
 #[pymethods]
 impl CompletionDrainer {
     fn __call__(&self, py: Python<'_>) -> PyResult<()> {
-        self.ring.completion.clear_notifier();
         let mut batch = {
             let mut guard = self.batch.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
@@ -257,9 +256,6 @@ impl CompletionDrainer {
                     continue;
                 }
                 let res = catch_unwind(AssertUnwindSafe(|| (item.produce)(py, fut.clone())));
-                if is_future_cancelled(py, fut) {
-                    continue;
-                }
                 match res {
                     Ok(Ok(val)) => {
                         let _ = fut.call_method1(set_result_name, (val,));
@@ -288,7 +284,8 @@ fn ensure_completion_ring(
     loop_obj: &Bound<'_, PyAny>,
     attr_name: &'static str,
 ) -> PyResult<Arc<CompletionRing>> {
-    if let Ok(existing) = loop_obj.getattr(attr_name)
+    let attr = PyString::intern(py, attr_name);
+    if let Ok(existing) = loop_obj.getattr(&attr)
         && let Ok(drainer) = existing.cast::<CompletionDrainer>()
     {
         return Ok(Arc::clone(&drainer.get().ring));
@@ -312,7 +309,7 @@ fn ensure_completion_ring(
             .call_method1("add_reader", (fd, drainer_py.bind(py)))
             .is_ok()
         {
-            if let Err(err) = loop_obj.setattr(attr_name, drainer_py.bind(py)) {
+            if let Err(err) = loop_obj.setattr(&attr, drainer_py.bind(py)) {
                 let _ = loop_obj.call_method1("remove_reader", (fd,));
                 return Err(err);
             }
@@ -335,7 +332,7 @@ fn ensure_completion_ring(
             batch: Mutex::new(Vec::with_capacity(16)),
         },
     )?;
-    loop_obj.setattr(attr_name, drainer_py.bind(py))?;
+    loop_obj.setattr(&attr, drainer_py.bind(py))?;
     Ok(ring)
 }
 
@@ -449,6 +446,133 @@ pub fn ready_err(py: Python<'_>, err: PyErr) -> PyResult<Py<ReadyAwaitable>> {
     )
 }
 
+struct PendingCompletion {
+    ring: Arc<CompletionRing>,
+    future: Py<PyAny>,
+}
+
+impl PendingCompletion {
+    fn new(py: Python<'_>, attr_name: &'static str) -> PyResult<Self> {
+        let loop_obj = get_running_loop(py)?;
+        let future = loop_obj
+            .call_method0(intern!(py, "create_future"))?
+            .unbind();
+        let ring = ensure_completion_ring(py, &loop_obj, attr_name)?;
+        Ok(Self { ring, future })
+    }
+
+    fn spawn_abortable(
+        self,
+        py: Python<'_>,
+        spawn: impl FnOnce(Self) -> tokio::task::JoinHandle<()>,
+    ) -> PyResult<TaskAwaitable> {
+        let py_fut = self.future.bind(py);
+        let canceller = Py::new(
+            py,
+            TaskCanceller {
+                abort: Mutex::new(None),
+                cancelled_early: AtomicBool::new(false),
+            },
+        )?;
+        py_fut.call_method1(intern!(py, "add_done_callback"), (canceller.bind(py),))?;
+        let fut_for_await = self.future.clone_ref(py);
+
+        let worker = spawn(self);
+        let abort = worker.abort_handle();
+        let abort_for_drop = abort.clone();
+        let abort_immediately = {
+            let canceller_ref = canceller.get();
+            let mut guard = canceller_ref
+                .abort
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if canceller_ref.cancelled_early.load(Ordering::Acquire) {
+                true
+            } else {
+                *guard = Some(abort);
+                false
+            }
+        };
+        if abort_immediately {
+            abort_for_drop.abort();
+        }
+
+        Ok(TaskAwaitable {
+            future: fut_for_await,
+            awaited: AtomicBool::new(false),
+            on_unawaited_drop: Arc::new(Mutex::new(Some(Box::new(move || abort_for_drop.abort())))),
+        })
+    }
+
+    fn with_cancel<'py>(
+        &self,
+        py: Python<'py>,
+        on_cancel: impl FnOnce() + Send + 'static,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        let py_fut = self.future.bind(py);
+        let cancel_slot: Arc<Mutex<Option<BoxedCancelCallback>>> = Arc::new(Mutex::new(None));
+        let cancelled_early = Arc::new(AtomicBool::new(false));
+        let canceller = Py::new(
+            py,
+            CustomTaskCanceller {
+                on_cancel: Arc::clone(&cancel_slot),
+                cancelled_early: Arc::clone(&cancelled_early),
+            },
+        )?;
+        py_fut.call_method1(intern!(py, "add_done_callback"), (canceller,))?;
+        let awaitable = Bound::new(
+            py,
+            TaskAwaitable {
+                future: self.future.clone_ref(py),
+                awaited: AtomicBool::new(false),
+                on_unawaited_drop: Arc::clone(&cancel_slot),
+            },
+        )?;
+
+        let immediate_cancel = {
+            let mut guard = cancel_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if cancelled_early.load(Ordering::Acquire) {
+                Some(on_cancel)
+            } else {
+                *guard = Some(Box::new(on_cancel));
+                None
+            }
+        };
+        if let Some(cancel_fn) = immediate_cancel {
+            cancel_fn();
+        }
+
+        Ok(awaitable)
+    }
+
+    fn finish<T, E>(
+        self,
+        outcome: std::thread::Result<Result<T, E>>,
+        map_ok: impl for<'py> FnOnce(Python<'py>, Bound<'py, PyAny>, T) -> PyResult<Py<PyAny>>
+        + Send
+        + 'static,
+        map_err: impl FnOnce(Python<'_>, E) -> PyErr + Send + 'static,
+    ) where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        let produce: OutcomeProducer = match outcome {
+            Ok(Ok(value)) => Box::new(move |py, fut| map_ok(py, fut, value)),
+            Ok(Err(err)) => Box::new(move |py, _| Err(map_err(py, err))),
+            Err(payload) => {
+                let message = panic_message(payload);
+                Box::new(move |py, _| Err(make_task_panic_err(py, message)))
+            }
+        };
+        if self.ring.completion.push(CompletedTask {
+            future: self.future,
+            produce,
+        }) {
+            self.ring.signal_fallback();
+        }
+    }
+}
+
 /// Spawn a background Tokio task and resolve its Python `asyncio.Future` via an `attr_name`-keyed
 /// [`AsyncCompletionQueue`] drainer attached to the running event loop, passing the original Python
 /// `Future` to `map_ok` so mappers can gate side effects on owning-loop cancellation.
@@ -466,60 +590,10 @@ where
     M: for<'py> FnOnce(Python<'py>, Bound<'py, PyAny>, T) -> PyResult<Py<PyAny>> + Send + 'static,
     EMap: FnOnce(Python<'_>, E) -> PyErr + Send + 'static,
 {
-    let loop_obj = get_running_loop(py)?;
-    let py_fut = loop_obj.call_method0(intern!(py, "create_future"))?;
-    let ring = ensure_completion_ring(py, &loop_obj, attr_name)?;
-    let canceller = Py::new(
-        py,
-        TaskCanceller {
-            abort: Mutex::new(None),
-            cancelled_early: AtomicBool::new(false),
-        },
-    )?;
-    py_fut.call_method1(intern!(py, "add_done_callback"), (canceller.bind(py),))?;
-    let fut_for_cb = py_fut.clone().unbind();
-    let fut_for_await = py_fut.unbind();
-
-    let worker = runtime_handle().spawn(async move {
-        let produce: OutcomeProducer = match CatchUnwindFuture(fut).await {
-            Ok(Ok(value)) => Box::new(move |py, fut| map_ok(py, fut, value)),
-            Ok(Err(err)) => Box::new(move |py, _fut| Err(map_err(py, err))),
-            Err(payload) => {
-                let message = panic_message(payload);
-                Box::new(move |py, _fut| Err(make_task_panic_err(py, message)))
-            }
-        };
-        let should_signal = ring.completion.push(CompletedTask {
-            future: fut_for_cb,
-            produce,
-        });
-        if should_signal {
-            ring.signal_fallback();
-        }
-    });
-    let abort = worker.abort_handle();
-    let abort_for_drop = abort.clone();
-    let abort_immediately = {
-        let canceller_ref = canceller.get();
-        let mut guard = canceller_ref
-            .abort
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if canceller_ref.cancelled_early.load(Ordering::Acquire) {
-            true
-        } else {
-            *guard = Some(abort);
-            false
-        }
-    };
-    if abort_immediately {
-        abort_for_drop.abort();
-    }
-
-    Ok(TaskAwaitable {
-        future: fut_for_await,
-        awaited: AtomicBool::new(false),
-        on_unawaited_drop: Arc::new(Mutex::new(Some(Box::new(move || abort_for_drop.abort())))),
+    PendingCompletion::new(py, attr_name)?.spawn_abortable(py, |pending| {
+        runtime_handle().spawn(async move {
+            pending.finish(CatchUnwindFuture(fut).await, map_ok, map_err);
+        })
     })
 }
 
@@ -566,60 +640,72 @@ where
     MapErr: FnOnce(Python<'_>, E) -> PyErr + Send + 'static,
     OnCancel: FnOnce() + Send + 'static,
 {
-    let loop_obj = get_running_loop(py)?;
-    let py_fut = loop_obj.call_method0(intern!(py, "create_future"))?;
-    let ring = ensure_completion_ring(py, &loop_obj, attr_name)?;
-    let cancel_slot: Arc<Mutex<Option<BoxedCancelCallback>>> = Arc::new(Mutex::new(None));
-    let cancelled_early = Arc::new(AtomicBool::new(false));
-    let canceller = Py::new(
-        py,
-        CustomTaskCanceller {
-            on_cancel: Arc::clone(&cancel_slot),
-            cancelled_early: Arc::clone(&cancelled_early),
-        },
-    )?;
-    py_fut.call_method1(intern!(py, "add_done_callback"), (canceller,))?;
-    let fut_for_cb = py_fut.clone().unbind();
-    let awaitable = Bound::new(
-        py,
-        TaskAwaitable {
-            future: py_fut.unbind(),
-            awaited: AtomicBool::new(false),
-            on_unawaited_drop: Arc::clone(&cancel_slot),
-        },
-    )?;
-
-    let immediate_cancel = {
-        let mut guard = cancel_slot.lock().unwrap_or_else(|e| e.into_inner());
-        if cancelled_early.load(Ordering::Acquire) {
-            Some(on_cancel)
-        } else {
-            *guard = Some(Box::new(on_cancel));
-            None
-        }
-    };
-    if let Some(cancel_fn) = immediate_cancel {
-        cancel_fn();
-    }
-
+    let pending = PendingCompletion::new(py, attr_name)?;
+    let awaitable = pending.with_cancel(py, on_cancel)?;
     runtime_handle().spawn(async move {
-        let produce: OutcomeProducer = match CatchUnwindFuture(fut).await {
-            Ok(Ok(value)) => Box::new(move |py, _fut| map_ok(py, value)),
-            Ok(Err(err)) => Box::new(move |py, _fut| Err(map_err(py, err))),
-            Err(payload) => {
-                let message = panic_message(payload);
-                Box::new(move |py, _fut| Err(make_task_panic_err(py, message)))
-            }
-        };
-        let should_signal = ring.completion.push(CompletedTask {
-            future: fut_for_cb,
-            produce,
-        });
-        if should_signal {
-            ring.signal_fallback();
-        }
+        pending.finish(
+            CatchUnwindFuture(fut).await,
+            move |py, _, value| map_ok(py, value),
+            map_err,
+        );
     });
+    Ok(awaitable)
+}
 
+/// Dispatch blocking work directly to Tokio's blocking pool. Cancellation aborts queued work.
+/// Once running, the operation finishes and the drainer skips its cancelled result.
+pub fn spawn_blocking_completion<F, T, E, M, EMap>(
+    py: Python<'_>,
+    work: F,
+    map_ok: M,
+    map_err: EMap,
+    attr_name: &'static str,
+) -> PyResult<TaskAwaitable>
+where
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+    M: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
+    EMap: FnOnce(Python<'_>, E) -> PyErr + Send + 'static,
+{
+    PendingCompletion::new(py, attr_name)?.spawn_abortable(py, |pending| {
+        runtime_handle().spawn_blocking(move || {
+            pending.finish(
+                catch_unwind(AssertUnwindSafe(work)),
+                move |py, _, value| map_ok(py, value),
+                map_err,
+            );
+        })
+    })
+}
+
+/// Dispatch blocking work with a driver interrupt hook shared by cancellation and unawaited drop.
+/// The worker retains its resources until the operation and its cleanup finish.
+pub fn spawn_blocking_completion_with_cancel<'py, F, T, E, MapOk, MapErr, OnCancel>(
+    py: Python<'py>,
+    work: F,
+    map_ok: MapOk,
+    map_err: MapErr,
+    on_cancel: OnCancel,
+    attr_name: &'static str,
+) -> PyResult<Bound<'py, TaskAwaitable>>
+where
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+    MapOk: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
+    MapErr: FnOnce(Python<'_>, E) -> PyErr + Send + 'static,
+    OnCancel: FnOnce() + Send + 'static,
+{
+    let pending = PendingCompletion::new(py, attr_name)?;
+    let awaitable = pending.with_cancel(py, on_cancel)?;
+    runtime_handle().spawn_blocking(move || {
+        pending.finish(
+            catch_unwind(AssertUnwindSafe(work)),
+            move |py, _, value| map_ok(py, value),
+            map_err,
+        );
+    });
     Ok(awaitable)
 }
 
@@ -634,7 +720,8 @@ mod tests {
     use pyo3::types::{PyCFunction, PyDict, PyModule, PyTuple};
 
     use super::{
-        block_on_runtime, ensure_completion_ring, ready_err, ready_ok, spawn_rust_task_with_attr,
+        block_on_runtime, ensure_completion_ring, ready_err, ready_ok, spawn_blocking_completion,
+        spawn_blocking_completion_with_cancel, spawn_rust_task_with_attr,
         spawn_rust_task_with_attr_and_cancel, spawn_rust_task_with_attr_and_future,
     };
 
@@ -652,6 +739,187 @@ mod tests {
         pyo3::exceptions::PyRuntimeError,
         "Test exception matching vertebra._vertebra.TaskPanicError."
     );
+
+    fn run_blocking_case(body: &str) {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            let event_thread = std::thread::current().id();
+            let spawn =
+                PyCFunction::new_closure(py, None, None, move |args: &Bound<'_, PyTuple>, _| {
+                    let value: i64 = args.get_item(0)?.extract()?;
+                    spawn_blocking_completion(
+                        args.py(),
+                        move || {
+                            assert_ne!(event_thread, std::thread::current().id());
+                            match value {
+                                -1 => Err("boom"),
+                                -2 => panic!("worker panic"),
+                                _ => Ok(value),
+                            }
+                        },
+                        move |py, v| {
+                            assert_eq!(event_thread, std::thread::current().id());
+                            Ok(v.into_pyobject(py)?.into_any().unbind())
+                        },
+                        |_, e| pyo3::exceptions::PyValueError::new_err(e),
+                        "_core_test_blocking",
+                    )
+                })
+                .unwrap();
+            let spawn_async =
+                PyCFunction::new_closure(py, None, None, |args: &Bound<'_, PyTuple>, _| {
+                    spawn_rust_task_with_attr(
+                        args.py(),
+                        async { Ok::<i64, String>(1) },
+                        |py, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+                        |_, e| pyo3::exceptions::PyValueError::new_err(e),
+                        "_core_test_blocking",
+                    )
+                })
+                .unwrap();
+            globals.set_item("spawn", spawn).unwrap();
+            globals.set_item("spawn_async", spawn_async).unwrap();
+            let script = CString::new(format!(
+                "import asyncio\nasync def main():{body}\nasyncio.run(asyncio.wait_for(main(), 5))"
+            ))
+            .unwrap();
+            py.run(&script, Some(&globals), None).unwrap();
+        });
+    }
+
+    #[test]
+    fn blocking_completion_resolves_ok_and_err() {
+        run_blocking_case(
+            r#"
+    assert await spawn(41) == 41
+    try:
+        await spawn(-1)
+    except ValueError as exc:
+        assert str(exc) == "boom"
+    else:
+        raise AssertionError("expected ValueError")
+"#,
+        );
+    }
+
+    #[test]
+    fn blocking_completion_panic_maps_to_task_panic_error() {
+        run_blocking_case(
+            r#"
+    try:
+        await spawn(-2)
+    except RuntimeError as exc:
+        assert str(exc) == "Rust task panicked: worker panic"
+    else:
+        raise AssertionError("expected panic error")
+"#,
+        );
+    }
+
+    #[test]
+    fn drainer_delivers_back_to_back_completions() {
+        run_blocking_case(
+            r#"
+    assert await asyncio.gather(*(spawn(i) for i in range(64))) == list(range(64))
+"#,
+        );
+    }
+
+    #[test]
+    fn completion_ring_attr_is_shared_across_helpers() {
+        run_blocking_case(
+            r#"
+    loop = asyncio.get_running_loop()
+    a = spawn_async()
+    drainer = loop._core_test_blocking
+    b = spawn(41)
+    assert loop._core_test_blocking is drainer
+    assert await a + await b == 42
+"#,
+        );
+    }
+
+    fn check_blocking_cancel(body: &str, expected: usize) {
+        use std::sync::mpsc::channel;
+        Python::initialize();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let (finished, cleanup) = channel();
+        Python::attach(|py| {
+            let spawn =
+                PyCFunction::new_closure(py, None, None, move |args: &Bound<'_, PyTuple>, _| {
+                    let py = args.py();
+                    let count = Arc::clone(&count);
+                    let finished = finished.clone();
+                    let (release, worker) = channel();
+                    let (started, ready) = channel();
+                    let task = spawn_blocking_completion_with_cancel(
+                        py,
+                        move || {
+                            started.send(()).unwrap();
+                            if expected > 0 {
+                                worker.recv_timeout(Duration::from_secs(5)).unwrap();
+                            }
+                            finished.send(()).unwrap();
+                            Ok::<i64, String>(42)
+                        },
+                        |py, value| Ok(value.into_pyobject(py)?.into_any().unbind()),
+                        |_, e| pyo3::exceptions::PyValueError::new_err(e),
+                        move || {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            let _ = release.send(());
+                        },
+                        "_core_test_blocking_cancel",
+                    )?;
+                    py.detach(move || ready.recv_timeout(Duration::from_secs(5)))
+                        .unwrap();
+                    Ok::<_, PyErr>((task.get().future_handle(py), task.unbind()))
+                })
+                .unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("spawn", spawn).unwrap();
+            let script = CString::new(format!("import asyncio\nasync def main():\n    future, task = spawn(){body}\n    await asyncio.sleep(0)\nasyncio.run(asyncio.wait_for(main(), 5))")).unwrap();
+            py.run(&script, Some(&globals), None).unwrap();
+        });
+        cleanup.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), expected);
+    }
+
+    #[test]
+    fn blocking_completion_cancel_callback_runs_once_on_future_cancel() {
+        check_blocking_cancel(
+            r#"
+    assert future.cancel()
+    await asyncio.sleep(0)
+    assert future.cancelled()
+    del task
+"#,
+            1,
+        );
+    }
+
+    #[test]
+    fn blocking_completion_cancel_callback_runs_once_on_unawaited_drop() {
+        check_blocking_cancel(
+            r#"
+    del task
+    assert future.cancelled()
+"#,
+            1,
+        );
+    }
+
+    #[test]
+    fn blocking_completion_cancel_callback_skipped_on_normal_completion() {
+        check_blocking_cancel(
+            r#"
+    assert await task == 42
+    del task
+"#,
+            0,
+        );
+    }
 
     #[test]
     fn ok_and_err_resolution_work_across_event_loop() {
