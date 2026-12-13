@@ -44,6 +44,34 @@ fn isolation_state(config: ServerConfig, routes: &[(&str, &str)]) -> Arc<ServerS
 }
 
 #[tokio::test]
+async fn rejected_websocket_upgrades_close_only_http1_connections() {
+    let state = isolation_state(ServerConfig::default(), &[]);
+    let upgrade = Request::get("/ws")
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(Bytes::new())
+        .unwrap();
+    let connect = Request::builder()
+        .uri("/ws")
+        .version(http::Version::HTTP_2)
+        .method(Method::CONNECT)
+        .extension(hyper::ext::Protocol::from_static("websocket"))
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .body(Bytes::new())
+        .unwrap();
+
+    let http1 = handle_buffered(upgrade, Arc::clone(&state)).await.unwrap();
+    assert_eq!(http1.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(http1.headers()[header::CONNECTION], "close");
+
+    let http2 = handle_buffered(connect, state).await.unwrap();
+    assert_eq!(http2.status(), StatusCode::UPGRADE_REQUIRED);
+    assert!(!http2.headers().contains_key(header::CONNECTION));
+}
+
+#[tokio::test]
 async fn discovery_documents_answer_get_head_options_and_conditional_requests() {
     let preflight = vec![
         ("access-control-allow-origin".to_owned(), "*".to_owned()),

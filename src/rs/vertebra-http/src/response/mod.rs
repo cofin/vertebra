@@ -448,11 +448,19 @@ async fn dispatch_request_inner(
         return Box::pin(handle_sse_subscribe(&parts, req_path, topic, bp, state)).await;
     }
     if needs_upgrade_interceptor(&parts, req_path, state)
-        && let Some(resp) = Box::pin(try_intercept_upgrade(
+        && let Some(mut resp) = Box::pin(try_intercept_upgrade(
             &parts, on_upgrade, peer_addr, secure, bp, state,
         ))
         .await
     {
+        // WebSocket clients wait for EOF when the server declines an HTTP/1.1 upgrade.
+        if resp.status() != StatusCode::SWITCHING_PROTOCOLS
+            && parts.version == http::Version::HTTP_11
+            && parts.headers.contains_key(header::UPGRADE)
+        {
+            resp.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
         return resp;
     }
     if let Some(resp) = try_intercept_cors_preflight(&parts, state) {
