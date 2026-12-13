@@ -10,8 +10,8 @@ import pytest
 
 from vertebra import Vertebra
 from vertebra.framework import auth as auth_pkg
-from vertebra.framework._app import _make_handler_id
 from vertebra.framework._router import Route, get
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.auth import (
     APIKeyConfig,
     APIKeyService,

@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.mcp.auth import MCPAuthPolicy
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
 
 __all__ = [
     "CACHEABLE_METHODS",

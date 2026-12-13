@@ -937,7 +937,7 @@ class _ProcGuardPlan(msgspec.Struct, frozen=True):
 @functools.cache
 def _app_seed_types() -> tuple[type[Any], type[Any]]:
     """Return ``(Vertebra, State)`` lazily to avoid a module-load cycle with ``_app``."""
-    app_mod = ensure_module("vertebra.framework._app")
+    app_mod = ensure_module("vertebra.framework.app")
     return app_mod.Vertebra, app_mod.State
 
 

@@ -14,7 +14,7 @@ from tools.benchmarks.apps._data_backend import (
     get_default_backend,
 )
 from vertebra._vertebra import Response
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.params import FromPath, RequestBody
 from vertebra.utils.serializers import encode_json_bytes
 

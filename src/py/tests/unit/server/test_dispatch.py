@@ -14,10 +14,10 @@ import pytest
 from tests.unit.server._server_doubles import _dispatch_collect, _make_request
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response, init_transport
 from vertebra._vertebra import TestResponseSink as NativeSink
-from vertebra.framework._app import Vertebra
 from vertebra.framework._router import Router, get
+from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
-from vertebra.server import _dispatch, _responses
+from vertebra.server import _dispatch, responses
 from vertebra.server import worker as worker_mod
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._dispatch import (
@@ -645,11 +645,11 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
             super().__init__(*args, **kwargs)
 
         def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
-            seen_none_during_shutdown.append(_responses._WORKER_EXECUTOR is None)
+            seen_none_during_shutdown.append(responses.background._WORKER_EXECUTOR is None)
             shutdown_waits.append(wait)
             super().shutdown(wait=wait, cancel_futures=cancel_futures)
 
-    monkeypatch.setattr(_responses, "ThreadPoolExecutor", _TrackedExecutor)
+    monkeypatch.setattr(responses.background, "ThreadPoolExecutor", _TrackedExecutor)
     pool = EventLoopPool(size=1)
     try:
         if workload == "pure_async":
@@ -1374,7 +1374,7 @@ def test_raw_response_dispatch_preserves_wire_bytes() -> None:
 
 @pytest.mark.parametrize("data", [(404, "message"), (400, {}, object()), (700, [], b"invalid"), (True, {}, "flag")])
 def test_data_tuple_does_not_override_route_status(data: tuple[Any, ...]) -> None:
-    assert _responses._direct_submit_status(data, 201) == 201
+    assert responses._direct_submit_status(data, 201) == 201
 
 
 @pytest.mark.anyio
@@ -1385,7 +1385,8 @@ async def test_middleware_awaits_mapping_subclasses_and_skips_plain_containers(m
         def __await__(self) -> Any:
             return asyncio.sleep(0, result=b"awaited").__await__()
 
-    for value in ({}, [], "text", b"bytes", Response(200), None):
+    plain_values: tuple[object, ...] = ({}, [], "text", b"bytes", Response(200), None)
+    for value in plain_values:
         assert not _handler_spec._is_middleware_awaitable(value)
 
     def handler() -> Any:

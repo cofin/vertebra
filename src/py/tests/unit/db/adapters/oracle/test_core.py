@@ -39,7 +39,8 @@ async def test_async_pool_releases_and_evicts_unborrowed_client() -> None:
     try:
         await pool.release(client)
         assert pool.size == 0
-        assert not client.closed
+        released_closed = client.closed
+        assert not released_closed
         await pool.evict(client)
         assert client.closed
     finally:

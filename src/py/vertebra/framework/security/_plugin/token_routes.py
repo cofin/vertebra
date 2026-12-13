@@ -1,18 +1,18 @@
-"""Built-in refresh and logout endpoints and DI providers registered by ``SecurityPlugin(token_pairs=...)``."""
+"""Token pair validation and built-in refresh and logout endpoints."""
 
 import logging
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import msgspec
 
 from vertebra._vertebra import Request, Response
 from vertebra.framework._router import Route
 from vertebra.framework.di import Provider
+from vertebra.framework.security._config import TokenCookieConfig, TokenRouteConfig
 from vertebra.framework.security._policy import InvalidCredentials, public
 from vertebra.framework.security._principal import Principal
 from vertebra.framework.security._surface import _find_cookie
-from vertebra.framework.security.plugin import _TOKEN_LOGOUT_ROUTE_NAME, _TOKEN_REFRESH_ROUTE_NAME
 from vertebra.framework.security.refresh_tokens import (
     RefreshRotationOutcome,
     RefreshRotationResult,
@@ -26,13 +26,25 @@ from vertebra.framework.security.refresh_tokens import (
     _clears_token_cookies,
     _TokenErrorCode,
 )
+from vertebra.framework.security.revocation import AccessTokenRevocationStore
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
-    from vertebra.framework.security._config import TokenRouteConfig
+    from vertebra.framework.security._plugin.core import SecurityPlugin
 
-__all__ = ("register_token_endpoints",)
+__all__ = (
+    "TOKEN_ENDPOINT_ROUTE_NAMES",
+    "register_token_endpoints",
+    "validate_token_pairs",
+    "validate_token_route_cookies",
+)
+
+_logger = logging.getLogger(__name__)
+_TOKEN_REFRESH_ROUTE_NAME: Final[str] = "security.token_refresh"
+_TOKEN_LOGOUT_ROUTE_NAME: Final[str] = "security.token_logout"
+TOKEN_ENDPOINT_ROUTE_NAMES: Final[frozenset[str]] = frozenset({_TOKEN_REFRESH_ROUTE_NAME, _TOKEN_LOGOUT_ROUTE_NAME})
 
 _OUTCOME_RESPONSES: Final[dict[RefreshRotationOutcome, tuple[int, _TokenErrorCode]]] = {
     RefreshRotationOutcome.INVALID: (401, "invalid_grant"),
@@ -43,9 +55,76 @@ _OUTCOME_RESPONSES: Final[dict[RefreshRotationOutcome, tuple[int, _TokenErrorCod
     RefreshRotationOutcome.RATE_LIMITED: (429, "rate_limited"),
     RefreshRotationOutcome.UNAVAILABLE: (503, "temporarily_unavailable"),
 }
+
 _NO_STORE_HEADERS: Final[tuple[tuple[str, str], ...]] = (("cache-control", "no-store"),)
 _JSON_CONTENT_TYPE: Final[tuple[str, str]] = ("content-type", "application/json")
-_logger = logging.getLogger(__name__)
+
+
+def validate_token_pairs(plugin: "SecurityPlugin", service: TokenPairService, routes: TokenRouteConfig | None) -> None:
+    """Reject a ``TokenPairService`` whose cookies or stores differ from what the verifiers read."""
+    config = plugin._config
+    if config.token_cookies != service.cookie_config and (service.cookie_config is not None or routes is not None):
+        msg = "SecurityPlugin token_pairs.cookie_config must equal SecurityConfig.token_cookies"
+        raise ImproperConfigurationError(msg)
+    if routes is not None and config.token_cookies is not None:
+        validate_token_route_cookies(plugin, routes, config.token_cookies)
+
+    service_store = cast("object", service._revocation_store)
+    if service_store is not None:
+        verifier_stores: list[tuple[str, AccessTokenRevocationStore | None]] = []
+        if plugin._jwt_auth is not None:
+            verifier_stores.append(("jwt_auth", plugin._jwt_auth.revocation))
+        if plugin._jwks_verifier is not None:
+            verifier_stores.append(("jwks", plugin._jwks_verifier.revocation))
+        for label, own_store in verifier_stores:
+            consulted = config.revocation_store if config.revocation_store is not None else own_store
+            if consulted is None:
+                msg = (
+                    f"SecurityPlugin {label} ignores logout revocations: token_pairs.revocation_store is set "
+                    "but the verifier consults no revocation store"
+                )
+                raise ImproperConfigurationError(msg)
+            if consulted is not service_store:
+                msg = (
+                    f"SecurityPlugin revocation store mismatch: token_pairs.revocation_store differs from "
+                    f"the store {label} consults"
+                )
+                raise ImproperConfigurationError(msg)
+
+    service_epoch_store = service.refresh_service.epoch_store
+    if service_epoch_store is not None and service_epoch_store is not config.epoch_store:
+        msg = (
+            "SecurityPlugin epoch store mismatch: token_pairs.refresh_service.epoch_store must be "
+            "SecurityConfig.epoch_store because JWT epoch checks read only SecurityConfig.epoch_store"
+        )
+        raise ImproperConfigurationError(msg)
+
+    if routes is not None and plugin._jwt_auth is None and plugin._jwks_verifier is None and not config.mechanisms:
+        msg = "SecurityPlugin token_routes need an access-token verifier (jwt_auth, jwks, or mechanisms)"
+        raise ImproperConfigurationError(msg)
+
+
+def validate_token_route_cookies(
+    plugin: "SecurityPlugin", routes: TokenRouteConfig, cookies: TokenCookieConfig
+) -> None:
+    """Reject cookie settings that keep token cookies away from the built-in endpoints or skip CSRF."""
+    if plugin._config.csrf is None:
+        msg = "SecurityPlugin token_routes with SecurityConfig.token_cookies require SecurityConfig.csrf (CsrfConfig)"
+        raise ImproperConfigurationError(msg)
+    for endpoint_path in plugin._token_endpoint_paths:
+        if not _cookie_path_matches(cookies.effective_refresh_path, endpoint_path):
+            msg = (
+                f"SecurityPlugin refresh cookie path {cookies.effective_refresh_path!r} does not cover "
+                f"token_routes path {endpoint_path!r}"
+            )
+            raise ImproperConfigurationError(msg)
+    logout_path = plugin._token_endpoint_paths[1] if routes.logout_path is not None else None
+    if logout_path is not None and not _cookie_path_matches(cookies.path, logout_path):
+        msg = (
+            f"SecurityPlugin access cookie path {cookies.path!r} does not cover "
+            f"token_routes logout path {logout_path!r}"
+        )
+        raise ImproperConfigurationError(msg)
 
 
 def register_token_endpoints(
@@ -105,6 +184,15 @@ def register_token_endpoints(
                 opt=dict(csrf_opt),
             )
         )
+
+
+def _cookie_path_matches(cookie_path: str, request_path: str) -> bool:
+    """Return True when ``cookie_path`` path-matches ``request_path`` per RFC 6265 section 5.1.4."""
+    if request_path == cookie_path:
+        return True
+    if not request_path.startswith(cookie_path):
+        return False
+    return cookie_path.endswith("/") or request_path[len(cookie_path)] == "/"
 
 
 def _make_refresh_handler(

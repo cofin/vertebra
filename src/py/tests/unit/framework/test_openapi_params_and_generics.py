@@ -15,9 +15,9 @@ from advanced_alchemy.service import CursorPagination, OffsetPagination
 from vertebra import AppConfig, InitPlugin, RawJsonResponse, RawMsgPackResponse, Vertebra
 from vertebra._vertebra import Request, Response
 from vertebra.framework import openapi as openapi_module
-from vertebra.framework._app import _make_handler_id
 from vertebra.framework._plugins import FieldDefinition
 from vertebra.framework._router import Controller, Route, Router, get, post
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import DIRegistry, NamedDependency, Provider, TypeDependency
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
 from vertebra.framework.params import (
@@ -33,6 +33,7 @@ from vertebra.framework.params import (
     PathParameter,
     QueryParameter,
 )
+from vertebra.utils.serializers import schema_components
 
 
 class MyItem(msgspec.Struct, frozen=True, gc=False):
@@ -895,7 +896,6 @@ def test_openapi_from_app_batches_six_routes_in_single_schema_components_call(
     )
     plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
 
-    real_schema_components = openapi_module.schema_components
     recorded_batches: list[tuple[Any, ...]] = []
 
     def spy_schema_components(
@@ -906,7 +906,7 @@ def test_openapi_from_app_batches_six_routes_in_single_schema_components_call(
     ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
         batch = tuple(types)
         recorded_batches.append(batch)
-        return real_schema_components(batch, schema_hook=schema_hook, ref_template=ref_template)
+        return schema_components(batch, schema_hook=schema_hook, ref_template=ref_template)
 
     monkeypatch.setattr(openapi_module, "schema_components", spy_schema_components)
 
@@ -968,7 +968,6 @@ def test_openapi_from_app_partitions_untagged_union_without_penalizing_valid_bat
     )
     plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
 
-    real_schema_components = openapi_module.schema_components
     successful_batches: list[tuple[Any, ...]] = []
     total_calls = 0
 
@@ -981,7 +980,7 @@ def test_openapi_from_app_partitions_untagged_union_without_penalizing_valid_bat
         nonlocal total_calls
         total_calls += 1
         batch = tuple(types)
-        result = real_schema_components(batch, schema_hook=schema_hook, ref_template=ref_template)
+        result = schema_components(batch, schema_hook=schema_hook, ref_template=ref_template)
         successful_batches.append(batch)
         return result
 

@@ -1,7 +1,5 @@
 """Access-token JTI revocation stores and per-subject security epoch stores."""
 
-from __future__ import annotations
-
 import hashlib
 import logging
 import threading
@@ -12,12 +10,12 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 import msgspec
 
 from vertebra.framework._exceptions import ServiceUnavailableException
-from vertebra.framework.stores import KeyValueStoreProtocol
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_string
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.store import SQLSpecStore
+    from vertebra.framework.stores import KeyValueStoreProtocol
 
 __all__ = (
     "AccessTokenRevocationStore",
@@ -166,7 +164,7 @@ class KVAccessTokenRevocationStore:
 
     def __init__(
         self,
-        store: KeyValueStoreProtocol,
+        store: "KeyValueStoreProtocol",
         *,
         key_prefix: str = "vertebra:revoked_jti",
         default_ttl: timedelta | None = timedelta(hours=1),
@@ -195,7 +193,7 @@ class KVAccessTokenRevocationStore:
         self._clock: Callable[[], datetime] = clock or _utc_now
 
     @property
-    def store(self) -> KeyValueStoreProtocol:
+    def store(self) -> "KeyValueStoreProtocol":
         """Underlying key-value store backing revocation lookups."""
         return self._store
 
@@ -246,7 +244,7 @@ class SQLSpecAccessTokenRevocationStore(KVAccessTokenRevocationStore):
     """Fail-closed access-token revocation store backed by a SQLSpec database table."""
 
     __slots__ = ()
-    _store: SQLSpecStore
+    _store: "SQLSpecStore"
 
     def __init__(
         self,

@@ -108,7 +108,7 @@ def test_lazy_vertebra_import_and_native_server_import() -> None:
         "import sys; "
         "import vertebra; "
         "heavy = [m for m in ('pydantic', 'attrs', 'attr', 'numpy', 'orjson', 'rich', "
-        "'vertebra.framework._app', 'vertebra.framework._router') if m in sys.modules]; "
+        "'vertebra.framework.app', 'vertebra.framework._router') if m in sys.modules]; "
         "assert not heavy, f'Unexpected eager imports: {heavy}'; "
         "import vertebra.server._dispatch; "
         "assert vertebra.Vertebra is not None"

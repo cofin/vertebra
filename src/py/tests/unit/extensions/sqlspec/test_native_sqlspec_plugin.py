@@ -33,9 +33,9 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
 from vertebra.extensions.sqlspec.cli import get_sqlspec_plugin, register_sqlspec_cli, sqlspec_group
 from vertebra.extensions.sqlspec.native import SQLSpecPlugin
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, create_sqlspec_plugin
-from vertebra.framework._app import Vertebra
 from vertebra.framework._config import AppConfig
 from vertebra.framework._plugins import CLIPluginProtocol, InitPluginProtocol
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Dependency, DIContext, DIContextClosedError, NamedDependency, Provider, TypeDependency
 from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.storage._streaming import StreamingStorageResponse
@@ -53,16 +53,16 @@ class _DummyNoPoolTarget:
     bind_key = "proxied"
     extension_config: dict[str, Any] = {}
     statement_config: Any = None
-    driver_type: Any = Any
-    connection_type: Any = Any
+    driver_type = object
+    connection_type = object
 
 
 class _NoTransactionSyncConfig(NoPoolSyncConfig[Any, Any]):
     """Minimal non-transactional sync config for testing ``supports_transactions=False`` rules."""
 
     supports_transactions = False
-    connection_type = Any
-    driver_type = Any
+    connection_type = object
+    driver_type = object
 
     def create_connection(self) -> Any:
         return object()
@@ -100,8 +100,8 @@ class _FailingSyncConfig(SyncDatabaseConfig[Any, Any, Any]):
 
     supports_connection_pooling = False
     supports_transactions = True
-    connection_type = Any
-    driver_type = Any
+    connection_type = object
+    driver_type = object
 
     def __init__(self, session: _FailingSyncSession) -> None:
         super().__init__(bind_key="failing_sync")
@@ -165,8 +165,8 @@ class _FailingAsyncConfig(AsyncDatabaseConfig[Any, Any, Any]):
 
     supports_connection_pooling = False
     supports_transactions = True
-    connection_type = Any
-    driver_type = Any
+    connection_type = object
+    driver_type = object
 
     def __init__(self, session: _FailingAsyncSession) -> None:
         super().__init__(bind_key="failing_async")
@@ -256,8 +256,8 @@ class _RecordingConfigMixin:
 
     supports_connection_pooling = False
     supports_transactions = True
-    connection_type = Any
-    driver_type = Any
+    connection_type = object
+    driver_type = object
 
     def __init__(
         self,
@@ -1381,7 +1381,7 @@ async def test_route_commit_and_rollback_by_status(
     cfg = config_cls(**options)
     app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
 
-    def guard(db_session: NamedDependency[Any]) -> bool:
+    def guard(db_session: NamedDependency[_RecordingSession]) -> bool:
         return db_session.name == "primary"
 
     @app.get("/guarded", guards=(guard,))
@@ -1429,6 +1429,7 @@ async def test_multiple_commit_failures_preserve_each_exception() -> None:
     other = _RecordingAsyncConfig(bind_key="analytics", routing_commit_exc=async_error)
     other.events = sync.events
     app = Vertebra(plugins=[SQLSpecPlugin([sync, other])])
+    assert app.dependency_context is not None
     with pytest.raises(ExceptionGroup) as failures:
         async with app.dependency_context.enter_nested(allow_lazy_seeds=True) as scope:
             first = scope.solve_sync("db_routing")
@@ -1497,6 +1498,7 @@ async def test_checkout_losing_scope_close_exits_manager(
 
     monkeypatch.setattr(cfg, "provide_session", close_during_checkout)
     app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+    assert app.dependency_context is not None
     scope = app.dependency_context.enter_nested(allow_lazy_seeds=True)
     with pytest.raises(DIContextClosedError):
         await scope.solve("db_session")
@@ -1722,8 +1724,8 @@ class _LifecycleSyncPoolConfig(SyncDatabaseConfig[Any, Any, Any]):
 
     supports_connection_pooling = True
     supports_transactions = True
-    connection_type = Any
-    driver_type = Any
+    connection_type = object
+    driver_type = object
 
     def __init__(
         self,
@@ -1767,8 +1769,8 @@ class _LifecycleAsyncPoolConfig(AsyncDatabaseConfig[Any, Any, Any]):
 
     supports_connection_pooling = True
     supports_transactions = True
-    connection_type = Any
-    driver_type = Any
+    connection_type = object
+    driver_type = object
 
     def __init__(
         self,

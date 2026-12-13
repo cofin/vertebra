@@ -25,7 +25,7 @@ from vertebra.server._dispatch import (
 )
 from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.server._loops import EventLoopPool
-from vertebra.server._responses import _await_async_item, _submit_coerced
+from vertebra.server.responses import _await_async_item, _submit_coerced
 from vertebra.storage import AsyncObjectStore, MemoryConfig, SyncObjectStore
 from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -347,48 +347,30 @@ def test_stopped_inline_loop_and_suspended_native_async_stream_complete_fully() 
 
 
 @pytest.mark.anyio
-async def test_native_special_returns_support_storage_response_and_body_iterator(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_native_special_returns_support_storage_response_and_body_iterator() -> None:
     """Verify StreamingStorageResponse (sync + async) and .body_iterator stream objects dispatch cleanly."""
     init_transport()
-    monkeypatch.setattr(SyncObjectStore, "_ensure_native_module", classmethod(lambda _cls: object()))
-    monkeypatch.setattr(AsyncObjectStore, "_ensure_native_module", classmethod(lambda _cls: object()))
-
-    class StubSyncNativeStore:
-        def get_buffer(self, _key: str) -> bytes:
-            return b"storage-payload"
-
-        def head(self, _key: str) -> Any:
-            return type("Meta", (), {"size": len(b"storage-payload")})()
-
-    class StubAsyncNativeStore:
-        async def get_buffer(self, _key: str) -> bytes:
-            await asyncio.sleep(0)
-            return b"storage-payload"
-
-        async def head(self, _key: str) -> Any:
-            return type("Meta", (), {"size": len(b"storage-payload")})()
-
-    sync_store = SyncObjectStore(MemoryConfig(), _native_instance=StubSyncNativeStore())
-    async_store = AsyncObjectStore(MemoryConfig(), _native_instance=StubAsyncNativeStore())
+    sync_store = SyncObjectStore(MemoryConfig())
+    async_store = AsyncObjectStore(MemoryConfig())
+    sync_store.put("hello.txt", b"sync-payload")
+    await async_store.put("hello.txt", b"async-payload")
 
     submitted_responses: list[Response] = []
     sync_desc = StreamingStorageResponse(
         store=sync_store,
         key="hello.txt",
-        total_size=len(b"storage-payload"),
+        total_size=len(b"sync-payload"),
         content_type="text/plain",
     )
     _submit_coerced(sync_desc, 995, submitted_responses.append, submit_raw=lambda *_: None)
-    assert len(submitted_responses) == 1
-    assert bytes(submitted_responses[0].body) == b"storage-payload"
+    (sync_response,) = submitted_responses
+    assert (sync_response.request_id, sync_response.status, bytes(sync_response.body)) == (995, 200, b"sync-payload")
 
     submitted_responses.clear()
     async_desc = StreamingStorageResponse(
         store=async_store,
         key="hello.txt",
-        total_size=len(b"storage-payload"),
+        total_size=len(b"async-payload"),
         content_type="text/plain",
     )
 
@@ -402,8 +384,12 @@ async def test_native_special_returns_support_storage_response_and_body_iterator
         submitted_responses.append,
         lambda *_: None,
     )
-    assert len(submitted_responses) == 1
-    assert bytes(submitted_responses[0].body) == b"storage-payload"
+    (async_response,) = submitted_responses
+    assert (async_response.request_id, async_response.status, bytes(async_response.body)) == (
+        996,
+        200,
+        b"async-payload",
+    )
 
     class BodyIteratorResponse:
         status_code = 202

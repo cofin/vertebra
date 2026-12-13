@@ -22,8 +22,8 @@ from tools.benchmarks.provider_stream import benchmark_provider_stream
 from vertebra._vertebra import LeaseBroker, Request, Response, TestResponseSink, init_transport
 from vertebra.cache import SyncCacheStore
 from vertebra.extensions.starlette.fastpath import DirectRouteDispatcher as StarletteDirectRouteDispatcher
-from vertebra.framework._app import Vertebra
 from vertebra.framework._router import get
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Dependency, Provider
 from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.framework.params import HeaderParameter, PathParameter, QueryParameter

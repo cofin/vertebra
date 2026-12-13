@@ -28,6 +28,7 @@ from vertebra._vertebra import (
     OperationalError,
     PoolExhaustedError,
     ProgrammingError,
+    RawJsonResponse,
 )
 from vertebra.db.adapters.postgres.types import PG_UNCHANGED_TOAST
 
@@ -1191,10 +1192,11 @@ async def test_pool_wire_projection_and_validation(mode: Literal["sync", "async"
         for fetch in (pool.fetch_json_bytes, pool.fetch_msgpack_bytes, pool.fetch_raw_json_value):
             with pytest.raises(ValueError, match="status"):
                 fetch(sql, status=600)
+        invalid_mode: Any = "invalid"
         with pytest.raises(ValueError, match="json_decode_mode"):
-            pool.fetch_rows(sql, json_decode_mode="invalid")
+            pool.fetch_rows(sql, json_decode_mode=invalid_mode)
         with pytest.raises(ValueError, match="json_decode_mode"):
-            pool.fetch_structs(sql, None, Record, json_decode_mode="invalid")
+            pool.fetch_structs(sql, None, Record, json_decode_mode=invalid_mode)
         assert srv.accept_count == 0
         response = await settle(mode, pool.fetch_json_bytes(sql, status=201))
         assert response.status == 201
@@ -1203,7 +1205,9 @@ async def test_pool_wire_projection_and_validation(mode: Literal["sync", "async"
         assert msgspec.msgpack.decode(packed) == [{"a": 1, "b": "x"}]
         with pytest.raises(ValueError, match="single JSON column"):
             await settle(mode, pool.fetch_raw_json_value(sql))
-        assert bytes(await settle(mode, pool.fetch_raw_json_value("SELECT 1"))) == b"1"
+        scalar = await settle(mode, pool.fetch_raw_json_value("SELECT 1"))
+        assert isinstance(scalar, RawJsonResponse)
+        assert bytes(scalar) == b"1"
         assert await settle(mode, pool.fetch_structs(sql, None, Record)) == [Record(a=1, b="x")]
         assert await settle(mode, pool.fetch_rows(sql, json_decode_mode="raw")) == ([(1, "x")], ("a", "b"))
     finally:

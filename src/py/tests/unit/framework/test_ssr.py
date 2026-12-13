@@ -12,7 +12,7 @@ import pytest
 from vertebra._vertebra import Request
 from vertebra.framework import Vertebra
 from vertebra.framework import ssr as ssr_module
-from vertebra.framework._app import _make_handler_id
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.ssr import (
     AsyncSSRClient,

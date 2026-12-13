@@ -11,7 +11,6 @@ import pytest
 
 from tests.unit.server._server_doubles import _dispatch_collect, _make_request
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
-from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._router import (
     Controller,
@@ -22,6 +21,7 @@ from vertebra.framework._router import (
     handler_id,
     post,
 )
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import (
     Dependency,
     DependencyKey,
@@ -78,9 +78,9 @@ from vertebra.server._offload import (
     RequestLoggingOffloadSpec,
 )
 from vertebra.server._realtime import RealtimeRequest, _Entry
-from vertebra.server._responses import ResponseContentType, _AsyncErrorStub
 from vertebra.server._routing import ExtractedRoute
 from vertebra.server._websocket_routes import WebSocketRouteMatch
+from vertebra.server.responses import ResponseContentType, _AsyncErrorStub
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
 
 
@@ -1131,7 +1131,9 @@ def test_scoped_route_records_response_status_for_dynamic_session(is_async: bool
     probe = _SessionProbe()
 
     def service(ctx: DIContext) -> str:
-        return ctx.solve_sync("session")
+        session = ctx.solve_sync("session")
+        assert isinstance(session, str)
+        return session
 
     def guard() -> bool:
         return True

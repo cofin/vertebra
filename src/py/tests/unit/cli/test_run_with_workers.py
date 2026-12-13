@@ -221,8 +221,8 @@ def test_worker_starts_and_drains_colocated_worker_runner(
     monkeypatch.setenv("VERTEBRA_WITH_WORKERS", "1")
     monkeypatch.setenv("VERTEBRA_WORKER_QUEUES", "default,embeddings")
     monkeypatch.setenv("VERTEBRA_WORKER_LANE_CONCURRENCY", "default=4,embeddings=1")
-    monkeypatch.setattr("vertebra.server.worker.get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr("vertebra.server.worker.get_batch", lambda _timeout: [object()])
+    monkeypatch.setattr("vertebra.server.worker.runtime.get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr("vertebra.server.worker.runner.get_batch", lambda _timeout: [object()])
     monkeypatch.setattr(Worker, "_process_batch", lambda *args, **kwargs: None)
 
     worker = Worker({}, max_batches=1)
@@ -263,8 +263,8 @@ def test_worker_binds_resolved_queue_service_from_app_state(
     monkeypatch.setenv("VERTEBRA_WITH_WORKERS", "1")
     monkeypatch.setenv("VERTEBRA_WORKER_QUEUES", "io")
     monkeypatch.setenv("VERTEBRA_WORKER_LANE_CONCURRENCY", "io=1")
-    monkeypatch.setattr("vertebra.server.worker.get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr("vertebra.server.worker.get_batch", wait_and_yield_one_batch)
+    monkeypatch.setattr("vertebra.server.worker.runtime.get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr("vertebra.server.worker.runner.get_batch", wait_and_yield_one_batch)
     monkeypatch.setattr(Worker, "_process_batch", lambda *_args, **_kwargs: None)
 
     w = Worker({}, app_obj=app_double, max_batches=1)
@@ -825,8 +825,8 @@ def test_colocated_worker_runner_honors_vertebra_drain_timeout_ms(
         monkeypatch.delenv("VERTEBRA_DRAIN_TIMEOUT_MS", raising=False)
     else:
         monkeypatch.setenv("VERTEBRA_DRAIN_TIMEOUT_MS", env_value)
-    monkeypatch.setattr("vertebra.server.worker.get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr("vertebra.server.worker.get_batch", lambda _timeout: [object()])
+    monkeypatch.setattr("vertebra.server.worker.runtime.get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr("vertebra.server.worker.runner.get_batch", lambda _timeout: [object()])
     monkeypatch.setattr(Worker, "_process_batch", lambda *_args, **_kwargs: None)
 
     Worker({}, max_batches=1).run()
@@ -859,8 +859,8 @@ def test_execute_worker_cli_and_colocated_worker_wire_queue_config_on_drain(
 
     monkeypatch.setenv("VERTEBRA_WITH_WORKERS", "1")
     monkeypatch.setenv("VERTEBRA_WORKER_QUEUES", "io")
-    monkeypatch.setattr("vertebra.server.worker.get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr("vertebra.server.worker.get_batch", lambda _timeout: [object()])
+    monkeypatch.setattr("vertebra.server.worker.runtime.get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr("vertebra.server.worker.runner.get_batch", lambda _timeout: [object()])
     monkeypatch.setattr(Worker, "_process_batch", lambda *_args, **_kwargs: None)
 
     Worker({}, app_obj=app_double, max_batches=1).run()

@@ -9,10 +9,11 @@ from typing import Annotated, Any
 import msgspec
 import pytest
 
-from vertebra.framework._app import _RouteLayers
 from vertebra.framework._plugins import FieldDefinition, MsgspecDIPlugin
 from vertebra.framework._router import Route
-from vertebra.framework.auth.accounts import LocalAccountState, PasswordPolicy, _LocalAccountStateBase
+from vertebra.framework.app.offload import _RouteLayers
+from vertebra.framework.auth.accounts import LocalAccountState, PasswordPolicy
+from vertebra.framework.auth.accounts.models import _LocalAccountStateBase
 from vertebra.framework.auth.api_keys import APIKeyConfig
 from vertebra.framework.auth.local import LocalAuthConfig
 from vertebra.framework.auth.oauth import OAuthCompletion, OAuthProvider

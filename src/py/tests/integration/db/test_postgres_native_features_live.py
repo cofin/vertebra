@@ -267,7 +267,10 @@ async def test_live_postgres_wire_projection(request: pytest.FixtureRequest, mod
         await settle(mode, driver.execute(f"CREATE TEMP TABLE wire_docs ON COMMIT DROP AS {sql}", (key,)))
         query = "SELECT id, doc FROM wire_docs"
         assert await settle(mode, driver.execute_tuples(query)) == [(key, doc)]
-        rows, names = await settle(mode, driver.execute_with_description(query, json_decode_mode="raw"))
+        if isinstance(driver, AsyncPostgreSQLDriver):
+            rows, names = await driver.execute_with_description(query, json_decode_mode="raw")
+        else:
+            rows, names = driver.execute_with_description(query, json_decode_mode="raw")
         assert names == ("id", "doc")
         assert isinstance(rows[0][1], msgspec.Raw)
         assert msgspec.json.decode(rows[0][1]) == doc
@@ -276,7 +279,9 @@ async def test_live_postgres_wire_projection(request: pytest.FixtureRequest, mod
         raw = await settle(mode, driver.fetch_raw_json_value("SELECT doc FROM wire_docs"))
         assert isinstance(raw, RawJsonResponse)
         assert bytes(raw) == bytes(structs[0].doc)
-        assert bytes(await settle(mode, driver.fetch_raw_json_value("SELECT NULL::jsonb"))) == b"null"
+        null = await settle(mode, driver.fetch_raw_json_value("SELECT NULL::jsonb"))
+        assert isinstance(null, RawJsonResponse)
+        assert bytes(null) == b"null"
         assert await settle(mode, driver.fetch_raw_json_value("SELECT doc FROM wire_docs WHERE false")) is None
         assert msgspec.json.decode(await settle(mode, driver.fetch_json_bytes(query))) == expected
         assert msgspec.msgpack.decode(await settle(mode, driver.fetch_msgpack_bytes(query))) == expected

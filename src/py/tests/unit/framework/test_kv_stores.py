@@ -25,7 +25,7 @@ from vertebra.extensions.sqlalchemy.store import SQLAlchemyStore
 from vertebra.extensions.sqlspec import SQLSpecStore as ExtSQLSpecStore
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
 from vertebra.extensions.sqlspec.store import SQLSpecStore
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.stores import (
     BaseKeyValueStore,
     ExpirableStoreProtocol,

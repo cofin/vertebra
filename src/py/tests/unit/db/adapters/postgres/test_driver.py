@@ -12,7 +12,7 @@ import threading
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 from unittest.mock import AsyncMock, Mock
 
 import msgspec
@@ -1423,6 +1423,9 @@ async def test_wire_projections_route_by_transaction(
         key: int
 
     cluster = FakePostgresCluster()
+    pool: FakeSyncPostgresPool | FakeAsyncPostgresPool
+    driver: SyncPostgreSQLDriver | AsyncPostgreSQLDriver
+    client_type: type[FakeSyncPostgresClient | FakeAsyncPostgresClient]
     if mode == "sync":
         pool = FakeSyncPostgresPool(cluster)
         driver = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
@@ -1434,7 +1437,12 @@ async def test_wire_projections_route_by_transaction(
     recorder = Mock if mode == "sync" else AsyncMock
     sql = "SELECT $1 AS key"
     params = (9,)
-    options = {"timeout": 2.0, "parameter_oids": (23,)}
+
+    class Options(TypedDict):
+        timeout: float
+        parameter_oids: tuple[int, ...]
+
+    options: Options = {"timeout": 2.0, "parameter_oids": (23,)}
     try:
         for target in (type(pool), client_type):
             if target is client_type:
@@ -1466,7 +1474,7 @@ async def test_wire_projections_route_by_transaction(
             fetch_rows.assert_called_once_with(sql, params, json_decode_mode="raw", **options)
             assert await settle(mode, driver.execute_tuples(sql, params, json_decode_mode="raw", **options)) == rows
             fetch_rows.assert_called_with(sql, params, json_decode_mode="raw", **options)
-            await settle(mode, driver.execute_tuples(sql, params, **options))
+            assert await settle(mode, driver.execute_tuples(sql, params, **options)) == rows
             fetch_rows.assert_called_with(sql, params, **options)
         await settle(mode, driver.commit())
     finally:

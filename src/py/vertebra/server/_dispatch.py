@@ -19,8 +19,8 @@ from vertebra._vertebra import (
     drive_native_batch,
     submit_batch_raw,
 )
-from vertebra.framework._app import FlattenedMountRoute, MountAncestor, State, Vertebra
 from vertebra.framework._exceptions import NotFoundException
+from vertebra.framework.app import FlattenedMountRoute, MountAncestor, State, Vertebra
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
 from vertebra.server._discovery import DiscoveryDocument, find_document
 from vertebra.server._exception_policy import (
@@ -38,7 +38,7 @@ from vertebra.server._handler_spec import (
     _resolve_bound_route,
     compile_handler_spec,
 )
-from vertebra.server._responses import (
+from vertebra.server.responses import (
     _DEFAULT_CONTENT_TYPE,
     _DEFAULT_EXCEPTION_CONTEXT,
     _RETURN_KIND_BYTES,
@@ -71,7 +71,7 @@ from vertebra.server._responses import (
     submit_response,
     submit_response_raw,
 )
-from vertebra.server._responses import _DIRECT_SUBMIT_TYPES as _DIRECT_SUBMIT_TYPES
+from vertebra.server.responses import _DIRECT_SUBMIT_TYPES as _DIRECT_SUBMIT_TYPES
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import unwrap_type_alias
 

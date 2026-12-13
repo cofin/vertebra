@@ -12,7 +12,7 @@ from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
-    from vertebra.server._responses import _AsyncErrorStub
+    from vertebra.server.responses import _AsyncErrorStub
 
 __all__ = (
     "AfterExceptionHookHandler",

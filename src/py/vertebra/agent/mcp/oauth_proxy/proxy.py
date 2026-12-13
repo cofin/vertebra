@@ -1,0 +1,1131 @@
+"""OAuth authorization proxy and ASGI endpoints."""
+
+import hmac
+import logging
+import math
+import secrets
+import threading
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, cast
+from urllib.parse import urlencode, urlsplit
+
+import msgspec
+
+from vertebra._vertebra import Request
+from vertebra.agent.mcp.auth import MCPAuthError, OAuthServerMetadata
+from vertebra.agent.mcp.models import MCPHttpResponse
+from vertebra.agent.mcp.oauth_proxy.models import (
+    _BEARER_TOKEN_RE,
+    _DCR_AUTH_METHODS,
+    _ERROR_TOKEN_RE,
+    _METADATA_SERVER_PATH,
+    _PKCE_CHALLENGE_RE,
+    _SUPPORTED_GRANT_TYPES,
+    _SUPPORTED_RESPONSE_TYPES,
+    PKCE_METHOD_S256,
+    OAuthProxyConfig,
+    RegisteredOAuthClient,
+    _AccessTokenRecord,
+    _append_query_params,
+    _assert_safe_remote_url,
+    _AuthTransaction,
+    _build_requester,
+    _ClientAuthMethod,
+    _decode_asgi_headers,
+    _DnsResolver,
+    _extract_upstream_subject,
+    _format_basic_auth,
+    _handle_asgi_lifespan,
+    _json_error,
+    _load_pyjwt,
+    _looks_like_cimd_id,
+    _matches_audiences,
+    _method_not_allowed,
+    _normalize_scopes,
+    _parse_basic_auth,
+    _parse_expires_at,
+    _parse_scope_field,
+    _parse_single_value_params,
+    _ProxyAuthCode,
+    _read_asgi_body,
+    _RefreshTokenRecord,
+    _send_asgi_response,
+    _sha256_digest,
+    _validate_endpoint_url,
+    _validate_redirect_uri,
+    derive_pkce_challenge,
+    generate_pkce_verifier,
+    verify_pkce_s256,
+)
+from vertebra.framework._router import Route
+from vertebra.framework.security import AuthenticatedPrincipal
+from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+if TYPE_CHECKING:
+    from vertebra.framework.app import Vertebra
+    from vertebra.utils.http_client import AsyncHttpRequester
+
+__all__ = ("OAuthProxy",)
+
+_logger = logging.getLogger(__name__)
+
+
+class OAuthProxy:
+    """Interactive OAuth 2.1 authorization proxy bridging MCP clients to an upstream IdP.
+
+    Exposes RFC 8414 authorization-server metadata, optional RFC 7591 Dynamic Client
+    Registration (DCR), Client ID Metadata Document (CIMD) validation, PKCE S256-only
+    authorization, upstream code exchange callback, and token issuance/refresh endpoints.
+    All raw tokens, authorization codes, and client secrets are redacted in logs and
+    ``__repr__``, and upstream/CIMD HTTP requests enforce HTTPS and SSRF guards.
+    """
+
+    __slots__ = (
+        "_access_tokens",
+        "_auth_codes",
+        "_base_path",
+        "_cimd_cache",
+        "_client",
+        "_clock",
+        "_config",
+        "_dns_resolver",
+        "_dynamic_clients",
+        "_lock",
+        "_metadata_path",
+        "_preregistered_clients",
+        "_refresh_tokens",
+        "_transactions",
+        "_uses_native_client",
+    )
+
+    def __init__(
+        self,
+        config: OAuthProxyConfig,
+        *,
+        client: "AsyncHttpRequester | None" = None,
+        dns_resolver: _DnsResolver | None = None,
+        clock: Callable[[], float] = time.time,
+        preregistered_clients: Sequence[RegisteredOAuthClient] = (),
+    ) -> None:
+        self._config = config
+        self._client, self._uses_native_client = _build_requester(
+            client,
+            allow_insecure_localhost=config.allow_insecure_localhost,
+        )
+        self._dns_resolver = dns_resolver
+        self._clock = clock
+        self._base_path = urlsplit(config.issuer).path.rstrip("/")
+        self._metadata_path = f"{_METADATA_SERVER_PATH}{self._base_path}" if self._base_path else _METADATA_SERVER_PATH
+        self._lock = threading.Lock()
+        self._preregistered_clients: dict[str, RegisteredOAuthClient] = {}
+        self._dynamic_clients: dict[str, RegisteredOAuthClient] = {}
+        self._cimd_cache: dict[str, tuple[float, RegisteredOAuthClient]] = {}
+        self._transactions: dict[bytes, _AuthTransaction] = {}
+        self._auth_codes: dict[bytes, _ProxyAuthCode] = {}
+        self._access_tokens: dict[bytes, _AccessTokenRecord] = {}
+        self._refresh_tokens: dict[bytes, _RefreshTokenRecord] = {}
+
+        for registered in preregistered_clients:
+            if not registered.client_id.strip():
+                raise MCPAuthError("Preregistered OAuth client requires a non-empty client_id")
+            if not registered.redirect_uris:
+                raise MCPAuthError("Preregistered OAuth client requires at least one redirect_uri")
+            for uri in registered.redirect_uris:
+                _validate_redirect_uri(uri, config.allowed_redirect_uris)
+            self._preregistered_clients[registered.client_id] = registered
+
+    @property
+    def config(self) -> OAuthProxyConfig:
+        """Return the active ``OAuthProxyConfig``."""
+        return self._config
+
+    @property
+    def issuer(self) -> str:
+        """Return the public issuer URL of this proxy."""
+        return self._config.issuer
+
+    @property
+    def authorization_endpoint(self) -> str:
+        """Return the public ``/authorize`` endpoint URL."""
+        return self._config.issuer.rstrip("/") + "/authorize"
+
+    @property
+    def callback_endpoint(self) -> str:
+        """Return the public upstream ``/callback`` endpoint URL."""
+        return self._config.issuer.rstrip("/") + "/callback"
+
+    @property
+    def token_endpoint(self) -> str:
+        """Return the public ``/token`` endpoint URL."""
+        return self._config.issuer.rstrip("/") + "/token"
+
+    @property
+    def registration_endpoint(self) -> str | None:
+        """Return the public RFC 7591 ``/register`` URL when DCR is enabled."""
+        if not self._config.enable_dcr:
+            return None
+        return self._config.issuer.rstrip("/") + "/register"
+
+    @property
+    def metadata_path(self) -> str:
+        """Return the RFC 8414 authorization-server metadata path for this issuer."""
+        return self._metadata_path
+
+    def __repr__(self) -> str:
+        """Render proxy summary with secrets and token stores redacted."""
+        return (
+            f"{type(self).__name__}(issuer={self._config.issuer!r}, "
+            f"upstream_authorization_endpoint={self._config.upstream_authorization_endpoint!r}, "
+            f"upstream_token_endpoint={self._config.upstream_token_endpoint!r})"
+        )
+
+    def metadata_document(self) -> dict[str, Any]:
+        """Produce the RFC 8414 authorization-server metadata document for this proxy."""
+        doc: dict[str, Any] = {
+            "issuer": self.issuer,
+            "authorization_endpoint": self.authorization_endpoint,
+            "token_endpoint": self.token_endpoint,
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+            "code_challenge_methods_supported": [PKCE_METHOD_S256],
+        }
+        if self.registration_endpoint is not None:
+            doc["registration_endpoint"] = self.registration_endpoint
+        if self._config.enable_cimd:
+            doc["client_id_metadata_document_supported"] = True
+        if self._config.default_scopes:
+            doc["scopes_supported"] = list(self._config.default_scopes)
+        return doc
+
+    def server_metadata(self) -> OAuthServerMetadata:
+        """Return an ``OAuthServerMetadata`` struct suitable for ``MCPAuthPolicy``."""
+        return OAuthServerMetadata(
+            issuer=self.issuer,
+            token_endpoint=self.token_endpoint,
+            authorization_endpoint=self.authorization_endpoint,
+            registration_endpoint=self.registration_endpoint,
+            grant_types=("authorization_code", "refresh_token"),
+            auth_methods=("none", "client_secret_post", "client_secret_basic"),
+            code_challenge_methods_supported=(PKCE_METHOD_S256,),
+        )
+
+    def route_paths(self) -> tuple[str, ...]:
+        """Return all HTTP paths served by this OAuth proxy."""
+        paths = [
+            self._metadata_path,
+            f"{self._base_path}/authorize",
+            f"{self._base_path}/callback",
+            f"{self._base_path}/token",
+        ]
+        if self._config.enable_dcr:
+            paths.append(f"{self._base_path}/register")
+        if self._metadata_path != _METADATA_SERVER_PATH:
+            paths.append(_METADATA_SERVER_PATH)
+        return tuple(dict.fromkeys(paths))
+
+    async def resolve_client(self, client_id: str) -> RegisteredOAuthClient:
+        """Resolve a preregistered, dynamically registered, or CIMD OAuth client.
+
+        Raises:
+            MCPAuthError: When the client cannot be resolved or fails metadata validation.
+        """
+        if not client_id.strip():
+            raise MCPAuthError("Invalid OAuth client_id")
+        with self._lock:
+            existing = self._preregistered_clients.get(client_id) or self._dynamic_clients.get(client_id)
+        if existing is not None:
+            return existing
+        if self._config.enable_cimd and _looks_like_cimd_id(
+            client_id,
+            allow_insecure_localhost=self._config.allow_insecure_localhost,
+        ):
+            return await self.fetch_cimd(client_id)
+        raise MCPAuthError("Unknown OAuth client_id")
+
+    async def fetch_cimd(self, client_id: str) -> RegisteredOAuthClient:
+        """Fetch and validate a Client ID Metadata Document with HTTPS and SSRF guards.
+
+        Raises:
+            MCPAuthError: When the CIMD URL or document violates security or schema rules.
+        """
+        if not self._config.enable_cimd:
+            raise MCPAuthError("Client ID Metadata Documents are disabled")
+        await _assert_safe_remote_url(
+            client_id,
+            allow_insecure_localhost=self._config.allow_insecure_localhost,
+            dns_resolver=self._dns_resolver,
+            enforce_os_dns=self._uses_native_client,
+            label="CIMD client_id",
+        )
+        parts = urlsplit(client_id)
+        if parts.path in ("", "/"):
+            raise MCPAuthError("CIMD client_id URL must include a non-root path")
+        host = (parts.hostname or "").lower()
+        if self._config.allowed_cimd_hosts is not None and host not in self._config.allowed_cimd_hosts:
+            raise MCPAuthError("CIMD host is not in allowed_cimd_hosts")
+
+        now = self._clock()
+        if self._config.cimd_cache_ttl_seconds > 0:
+            with self._lock:
+                cached = self._cimd_cache.get(client_id)
+                if cached is not None and cached[0] > now:
+                    return cached[1]
+                self._cimd_cache.pop(client_id, None)
+
+        try:
+            response = await self._client.request("GET", client_id, headers={"Accept": "application/json"})
+        except Exception:
+            _logger.debug("CIMD metadata fetch failed", exc_info=True)
+            raise MCPAuthError("Failed to fetch CIMD metadata document") from None
+        if response.status != 200 or len(response.content) > self._config.max_cimd_bytes:
+            raise MCPAuthError("CIMD metadata endpoint returned an invalid response")
+        try:
+            document = decode_json(response.content)
+        except msgspec.DecodeError:
+            raise MCPAuthError("CIMD metadata document is not valid JSON") from None
+        if not isinstance(document, Mapping):
+            raise MCPAuthError("CIMD metadata document must be a JSON object")
+        if document.get("client_id") != client_id:
+            raise MCPAuthError("CIMD document client_id does not match the requested URL")
+
+        raw_redirects = document.get("redirect_uris")
+        if (
+            not isinstance(raw_redirects, list)
+            or not raw_redirects
+            or any(not isinstance(u, str) for u in raw_redirects)
+        ):
+            raise MCPAuthError("CIMD document must declare a non-empty redirect_uris list")
+        validated_redirects = tuple(
+            _validate_redirect_uri(uri, self._config.allowed_redirect_uris) for uri in raw_redirects
+        )
+        auth_method = document.get("token_endpoint_auth_method", "none")
+        if auth_method != "none":
+            raise MCPAuthError("CIMD clients must not use symmetric client secrets")
+        client_name = document.get("client_name", "")
+        if not isinstance(client_name, str):
+            client_name = ""
+
+        resolved = RegisteredOAuthClient(
+            client_id=client_id,
+            redirect_uris=validated_redirects,
+            token_endpoint_auth_method="none",
+            client_name=client_name,
+            issued_at=now,
+            is_cimd=True,
+        )
+        if self._config.cimd_cache_ttl_seconds > 0:
+            with self._lock:
+                if len(self._cimd_cache) >= self._config.max_registered_clients:
+                    del self._cimd_cache[next(iter(self._cimd_cache))]
+                self._cimd_cache[client_id] = (now + self._config.cimd_cache_ttl_seconds, resolved)
+        return resolved
+
+    def verify_token(self, token: str) -> AuthenticatedPrincipal:
+        """Verify a proxy-issued Bearer access token and return its ``AuthenticatedPrincipal``.
+
+        Supports both opaque tokens stored by SHA-256 digest and signed JWTs when
+        ``OAuthProxyConfig.jwt_signing_key`` is configured (loading PyJWT lazily via
+        the optional ``oauth`` extra).
+
+        Raises:
+            MCPAuthError: When the token is unknown, malformed, expired, or invalid.
+        """
+        if not token or not _BEARER_TOKEN_RE.fullmatch(token):
+            raise MCPAuthError("Invalid OAuth proxy access token")
+        if self._config.jwt_signing_key is not None:
+            return self._verify_jwt_token(token)
+        digest = _sha256_digest(token)
+        now = self._clock()
+        with self._lock:
+            record = self._access_tokens.get(digest)
+            if record is not None and record.expires_at <= now:
+                self._access_tokens.pop(digest, None)
+                record = None
+        if record is None:
+            raise MCPAuthError("Invalid or expired OAuth proxy access token")
+        claims: dict[str, Any] = {
+            "iss": self.issuer,
+            "aud": record.audience,
+            "sub": record.subject,
+            "iat": int(record.issued_at),
+            "exp": int(record.expires_at),
+            "client_id": record.client_id,
+        }
+        if record.scopes:
+            claims["scope"] = " ".join(record.scopes)
+        return AuthenticatedPrincipal(sub=record.subject, scopes=record.scopes, claims=claims)
+
+    async def handle_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query_string: str = "",
+        headers: Mapping[str, str] | None = None,
+        body: bytes = b"",
+    ) -> MCPHttpResponse:
+        """Dispatch an HTTP request targeting any OAuth 2.1 proxy route."""
+        upper_method = method.upper()
+        norm_path = path.rstrip("/") or "/"
+        lower_headers = {k.lower(): v for k, v in (headers or {}).items()}
+        if norm_path in {self._metadata_path, _METADATA_SERVER_PATH}:
+            if upper_method == "GET":
+                return MCPHttpResponse(
+                    status=200,
+                    headers={"Content-Type": "application/json", "Cache-Control": "public, max-age=300"},
+                    body=encode_json_bytes(self.metadata_document()),
+                )
+            if upper_method == "HEAD":
+                return MCPHttpResponse(
+                    status=200,
+                    headers={"Content-Type": "application/json", "Cache-Control": "public, max-age=300"},
+                    body=b"",
+                )
+            return _method_not_allowed("GET, HEAD")
+
+        endpoint = self._match_endpoint(norm_path)
+        if endpoint == "register":
+            if not self._config.enable_dcr:
+                return _json_error(404, "not_found", "Dynamic client registration is disabled")
+            if upper_method != "POST":
+                return _method_not_allowed("POST")
+            return self._handle_register(body)
+        if endpoint == "authorize":
+            if upper_method != "GET":
+                return _method_not_allowed("GET")
+            await self._ensure_upstream_ready()
+            return await self._handle_authorize(query_string)
+        if endpoint == "callback":
+            if upper_method != "GET":
+                return _method_not_allowed("GET")
+            await self._ensure_upstream_ready()
+            return await self._handle_callback(query_string)
+        if endpoint == "token":
+            if upper_method != "POST":
+                return _method_not_allowed("POST")
+            await self._ensure_upstream_ready()
+            return await self._handle_token(lower_headers, body)
+        return _json_error(404, "not_found", "Unknown OAuth proxy endpoint")
+
+    async def __call__(
+        self,
+        scope: Mapping[str, Any],
+        receive: Callable[..., Any],
+        send: Callable[..., Any],
+    ) -> None:
+        """Serve OAuth 2.1 proxy endpoints as a standalone ASGI 3.0 application."""
+        if scope.get("type") == "lifespan":
+            await _handle_asgi_lifespan(receive, send)
+            return
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", "/"))
+        raw_query = scope.get("query_string", b"")
+        query_string = raw_query.decode("latin-1") if isinstance(raw_query, (bytes, bytearray)) else str(raw_query)
+        headers = _decode_asgi_headers(scope.get("headers", ()))
+        body = await _read_asgi_body(receive)
+        response = await self.handle_request(method, path, query_string=query_string, headers=headers, body=body)
+        await _send_asgi_response(send, response)
+
+    def as_asgi(
+        self,
+        *,
+        fallback: Callable[..., Awaitable[None]] | None = None,
+    ) -> Callable[..., Awaitable[None]]:
+        """Return an ASGI 3.0 callable, optionally delegating non-OAuth paths to ``fallback``."""
+        if fallback is None:
+            return self
+        owned = frozenset(self.route_paths())
+        proxy = self
+
+        async def _combined_asgi(
+            scope: Mapping[str, Any],
+            receive: Callable[..., Any],
+            send: Callable[..., Any],
+        ) -> None:
+            if scope.get("type") == "lifespan":
+                await fallback(scope, receive, send)
+                return
+            path = str(scope.get("path", "/")).rstrip("/") or "/"
+            if path in owned or proxy._match_endpoint(path) is not None:
+                await proxy(scope, receive, send)
+                return
+            await fallback(scope, receive, send)
+
+        return _combined_asgi
+
+    def mount(self, app: "Vertebra") -> None:
+        """Mount all OAuth 2.1 proxy routes onto a native ``Vertebra`` application."""
+        proxy = self
+
+        async def _dispatch(request: Request) -> tuple[int, dict[str, str], bytes]:
+            headers = {k.lower(): v for k, v in request.headers_dict().items()}
+            query = request.query or ""
+            resp = await proxy.handle_request(
+                request.method,
+                request.path,
+                query_string=query,
+                headers=headers,
+                body=bytes(request.body or b""),
+            )
+            return resp.status, resp.headers, resp.body
+
+        for path in (
+            self._metadata_path,
+            *(() if self._metadata_path == _METADATA_SERVER_PATH else (_METADATA_SERVER_PATH,)),
+        ):
+            for method in ("GET", "HEAD"):
+                app.add_route(Route(method=method, path=path, handler=_dispatch, preserve_trailing_slash=True))
+        app.add_route(
+            Route(method="GET", path=f"{self._base_path}/authorize", handler=_dispatch, preserve_trailing_slash=True)
+        )
+        app.add_route(
+            Route(method="GET", path=f"{self._base_path}/callback", handler=_dispatch, preserve_trailing_slash=True)
+        )
+        app.add_route(
+            Route(method="POST", path=f"{self._base_path}/token", handler=_dispatch, preserve_trailing_slash=True)
+        )
+        if self._config.enable_dcr:
+            app.add_route(
+                Route(
+                    method="POST",
+                    path=f"{self._base_path}/register",
+                    handler=_dispatch,
+                    preserve_trailing_slash=True,
+                )
+            )
+
+    async def _ensure_upstream_ready(self) -> None:
+        return None
+
+    def _match_endpoint(self, norm_path: str) -> Literal["register", "authorize", "callback", "token"] | None:
+        prefix = self._base_path
+        suffix: str | None = None
+        if prefix and norm_path.startswith(prefix + "/"):
+            suffix = norm_path[len(prefix) :]
+        elif not prefix or norm_path in {"/register", "/authorize", "/callback", "/token"}:
+            suffix = norm_path
+        if suffix == "/register":
+            return "register"
+        if suffix == "/authorize":
+            return "authorize"
+        if suffix == "/callback":
+            return "callback"
+        if suffix == "/token":
+            return "token"
+        return None
+
+    def _handle_register(self, body: bytes) -> MCPHttpResponse:
+        try:
+            payload = decode_json(body)
+        except msgspec.DecodeError:
+            return _json_error(400, "invalid_client_metadata", "Registration body must be valid JSON")
+        if not isinstance(payload, Mapping):
+            return _json_error(400, "invalid_client_metadata", "Registration body must be a JSON object")
+
+        raw_redirects = payload.get("redirect_uris")
+        if (
+            not isinstance(raw_redirects, list)
+            or not raw_redirects
+            or any(not isinstance(u, str) for u in raw_redirects)
+        ):
+            return _json_error(400, "invalid_redirect_uri", "redirect_uris must be a non-empty list of strings")
+        try:
+            validated_redirects = tuple(
+                _validate_redirect_uri(uri, self._config.allowed_redirect_uris) for uri in raw_redirects
+            )
+        except MCPAuthError as exc:
+            return _json_error(400, "invalid_redirect_uri", str(exc))
+
+        auth_method = payload.get("token_endpoint_auth_method", "none")
+        if not isinstance(auth_method, str) or auth_method not in _DCR_AUTH_METHODS:
+            return _json_error(400, "invalid_client_metadata", "Unsupported token_endpoint_auth_method")
+
+        raw_grants = payload.get("grant_types", ["authorization_code", "refresh_token"])
+        if (
+            not isinstance(raw_grants, list)
+            or not raw_grants
+            or any(not isinstance(g, str) or g not in _SUPPORTED_GRANT_TYPES for g in raw_grants)
+        ):
+            return _json_error(400, "invalid_client_metadata", "Unsupported grant_types")
+
+        raw_responses = payload.get("response_types", ["code"])
+        if (
+            not isinstance(raw_responses, list)
+            or not raw_responses
+            or any(not isinstance(r, str) or r not in _SUPPORTED_RESPONSE_TYPES for r in raw_responses)
+        ):
+            return _json_error(400, "invalid_client_metadata", "Unsupported response_types")
+
+        raw_name = payload.get("client_name", "")
+        if not isinstance(raw_name, str):
+            return _json_error(400, "invalid_client_metadata", "client_name must be a string")
+
+        now = self._clock()
+        client_id = f"vtb_cli_{secrets.token_urlsafe(18)}"
+        raw_secret: str | None = None
+        secret_hash: bytes | None = None
+        if auth_method != "none":
+            raw_secret = f"vtb_sec_{secrets.token_urlsafe(32)}"
+            secret_hash = _sha256_digest(raw_secret)
+
+        record = RegisteredOAuthClient(
+            client_id=client_id,
+            redirect_uris=validated_redirects,
+            token_endpoint_auth_method=cast("_ClientAuthMethod", auth_method),
+            grant_types=tuple(dict.fromkeys(raw_grants)),
+            response_types=tuple(dict.fromkeys(raw_responses)),
+            client_name=raw_name,
+            client_secret_hash=secret_hash,
+            issued_at=now,
+            is_dynamic=True,
+        )
+        with self._lock:
+            if len(self._dynamic_clients) >= self._config.max_registered_clients:
+                del self._dynamic_clients[next(iter(self._dynamic_clients))]
+            self._dynamic_clients[client_id] = record
+
+        response_body: dict[str, Any] = {
+            "client_id": record.client_id,
+            "client_id_issued_at": int(record.issued_at),
+            "redirect_uris": list(record.redirect_uris),
+            "grant_types": list(record.grant_types),
+            "response_types": list(record.response_types),
+            "token_endpoint_auth_method": record.token_endpoint_auth_method,
+        }
+        if record.client_name:
+            response_body["client_name"] = record.client_name
+        if raw_secret is not None:
+            response_body["client_secret"] = raw_secret
+            response_body["client_secret_expires_at"] = 0
+        return MCPHttpResponse(
+            status=201,
+            headers={"Content-Type": "application/json", "Cache-Control": "no-store", "Pragma": "no-cache"},
+            body=encode_json_bytes(response_body),
+        )
+
+    async def _handle_authorize(self, query_string: str) -> MCPHttpResponse:
+        try:
+            params = _parse_single_value_params(query_string)
+        except MCPAuthError as exc:
+            return _json_error(400, "invalid_request", str(exc))
+
+        client_id = params.get("client_id", "")
+        try:
+            client = await self.resolve_client(client_id)
+        except MCPAuthError as exc:
+            return _json_error(400, "invalid_client", str(exc))
+
+        redirect_uri = params.get("redirect_uri", "")
+        if not redirect_uri or redirect_uri not in client.redirect_uris:
+            return _json_error(400, "invalid_redirect_uri", "redirect_uri is not registered for this client")
+        try:
+            _validate_redirect_uri(redirect_uri, self._config.allowed_redirect_uris)
+        except MCPAuthError as exc:
+            return _json_error(400, "invalid_redirect_uri", str(exc))
+
+        if params.get("response_type") != "code":
+            return _json_error(400, "unsupported_response_type", "Only response_type=code is supported")
+
+        code_challenge_method = params.get("code_challenge_method", "")
+        code_challenge = params.get("code_challenge", "")
+        if code_challenge_method != PKCE_METHOD_S256:
+            return _json_error(400, "invalid_request", "PKCE code_challenge_method must be S256")
+        if not _PKCE_CHALLENGE_RE.fullmatch(code_challenge):
+            return _json_error(400, "invalid_request", "Invalid or missing PKCE code_challenge")
+
+        raw_scope = params.get("scope", "")
+        try:
+            requested_scopes = _normalize_scopes(tuple(raw_scope.split())) if raw_scope else self._config.default_scopes
+        except MCPAuthError as exc:
+            return _json_error(400, "invalid_scope", str(exc))
+
+        resource = params.get("resource") or self._config.resource
+        if resource is not None:
+            try:
+                _validate_endpoint_url(
+                    resource,
+                    allow_insecure_localhost=self._config.allow_insecure_localhost,
+                    label="resource",
+                )
+            except MCPAuthError:
+                return _json_error(400, "invalid_target", "Invalid OAuth resource indicator")
+            if self._config.resource is not None and resource != self._config.resource:
+                return _json_error(400, "invalid_target", "Requested resource does not match configured MCP resource")
+
+        try:
+            await _assert_safe_remote_url(
+                self._config.upstream_authorization_endpoint,
+                allow_insecure_localhost=self._config.allow_insecure_localhost,
+                dns_resolver=self._dns_resolver,
+                enforce_os_dns=self._uses_native_client,
+                label="upstream_authorization_endpoint",
+            )
+        except MCPAuthError as exc:
+            return _json_error(400, "server_error", str(exc))
+
+        now = self._clock()
+        upstream_state = secrets.token_urlsafe(32)
+        upstream_verifier = generate_pkce_verifier() if self._config.upstream_pkce else None
+        tx = _AuthTransaction(
+            client_id=client.client_id,
+            redirect_uri=redirect_uri,
+            client_state=params.get("state"),
+            code_challenge=code_challenge,
+            scopes=requested_scopes,
+            resource=resource,
+            upstream_code_verifier=upstream_verifier,
+            expires_at=now + self._config.code_ttl_seconds,
+        )
+        with self._lock:
+            self._prune_expired(self._transactions, now)
+            if len(self._transactions) >= self._config.max_pending_transactions:
+                del self._transactions[next(iter(self._transactions))]
+            self._transactions[_sha256_digest(upstream_state)] = tx
+
+        upstream_params: dict[str, str] = {
+            "response_type": "code",
+            "client_id": self._config.upstream_client_id,
+            "redirect_uri": self.callback_endpoint,
+            "state": upstream_state,
+        }
+        effective_upstream_scopes = self._config.upstream_scopes or requested_scopes
+        if effective_upstream_scopes:
+            upstream_params["scope"] = " ".join(effective_upstream_scopes)
+        if upstream_verifier is not None:
+            upstream_params["code_challenge"] = derive_pkce_challenge(upstream_verifier)
+            upstream_params["code_challenge_method"] = PKCE_METHOD_S256
+
+        redirect_url = _append_query_params(self._config.upstream_authorization_endpoint, upstream_params)
+        return MCPHttpResponse(
+            status=302,
+            headers={"Location": redirect_url, "Cache-Control": "no-store", "Pragma": "no-cache"},
+            body=b"",
+        )
+
+    async def _handle_callback(self, query_string: str) -> MCPHttpResponse:
+        try:
+            params = _parse_single_value_params(query_string)
+        except MCPAuthError as exc:
+            return _json_error(400, "invalid_request", str(exc))
+
+        state = params.get("state", "")
+        if not state:
+            return _json_error(400, "invalid_request", "Missing OAuth state parameter")
+        now = self._clock()
+        with self._lock:
+            tx = self._transactions.pop(_sha256_digest(state), None)
+        if tx is None or tx.expires_at <= now:
+            return _json_error(400, "invalid_request", "Invalid or expired OAuth state")
+
+        upstream_error = params.get("error")
+        if upstream_error:
+            safe_error = upstream_error if _ERROR_TOKEN_RE.fullmatch(upstream_error) else "server_error"
+            error_params: dict[str, str] = {"error": safe_error}
+            if tx.client_state is not None:
+                error_params["state"] = tx.client_state
+            return MCPHttpResponse(
+                status=302,
+                headers={
+                    "Location": _append_query_params(tx.redirect_uri, error_params),
+                    "Cache-Control": "no-store",
+                    "Pragma": "no-cache",
+                },
+                body=b"",
+            )
+
+        upstream_code = params.get("code", "")
+        if not upstream_code:
+            return _json_error(400, "invalid_request", "Missing upstream authorization code")
+
+        token_form: dict[str, str] = {
+            "grant_type": "authorization_code",
+            "code": upstream_code,
+            "redirect_uri": self.callback_endpoint,
+        }
+        if tx.upstream_code_verifier is not None:
+            token_form["code_verifier"] = tx.upstream_code_verifier
+
+        try:
+            upstream_doc = await self._post_upstream_token(token_form)
+        except MCPAuthError:
+            return _json_error(502, "server_error", "Upstream OAuth token exchange failed")
+
+        upstream_access = upstream_doc.get("access_token")
+        if not isinstance(upstream_access, str) or not upstream_access:
+            return _json_error(502, "server_error", "Upstream OAuth response omitted access_token")
+        raw_refresh = upstream_doc.get("refresh_token")
+        upstream_refresh = raw_refresh if isinstance(raw_refresh, str) and raw_refresh else None
+        upstream_expires_at = _parse_expires_at(upstream_doc.get("expires_in"), now)
+        granted_scopes = _parse_scope_field(upstream_doc.get("scope")) or tx.scopes
+        subject = _extract_upstream_subject(upstream_doc, tx.client_id)
+
+        proxy_code = secrets.token_urlsafe(32)
+        code_record = _ProxyAuthCode(
+            client_id=tx.client_id,
+            redirect_uri=tx.redirect_uri,
+            code_challenge=tx.code_challenge,
+            scopes=granted_scopes,
+            resource=tx.resource,
+            subject=subject,
+            upstream_access_token=upstream_access,
+            upstream_refresh_token=upstream_refresh,
+            upstream_expires_at=upstream_expires_at,
+            expires_at=now + self._config.code_ttl_seconds,
+        )
+        with self._lock:
+            self._prune_expired(self._auth_codes, now)
+            if len(self._auth_codes) >= self._config.max_pending_transactions:
+                del self._auth_codes[next(iter(self._auth_codes))]
+            self._auth_codes[_sha256_digest(proxy_code)] = code_record
+
+        redirect_params: dict[str, str] = {"code": proxy_code}
+        if tx.client_state is not None:
+            redirect_params["state"] = tx.client_state
+        return MCPHttpResponse(
+            status=302,
+            headers={
+                "Location": _append_query_params(tx.redirect_uri, redirect_params),
+                "Cache-Control": "no-store",
+                "Pragma": "no-cache",
+            },
+            body=b"",
+        )
+
+    async def _handle_token(self, headers: Mapping[str, str], body: bytes) -> MCPHttpResponse:
+        try:
+            form = _parse_single_value_params(body.decode("utf-8"))
+        except (UnicodeDecodeError, MCPAuthError):
+            return _json_error(400, "invalid_request", "Token request body must be valid form-encoded parameters")
+
+        grant_type = form.get("grant_type", "")
+        if grant_type == "authorization_code":
+            return await self._exchange_authorization_code(headers, form)
+        if grant_type == "refresh_token":
+            return await self._exchange_refresh_token(headers, form)
+        return _json_error(400, "unsupported_grant_type", "Unsupported OAuth grant_type")
+
+    async def _exchange_authorization_code(
+        self,
+        headers: Mapping[str, str],
+        form: Mapping[str, str],
+    ) -> MCPHttpResponse:
+        code = form.get("code", "")
+        redirect_uri = form.get("redirect_uri", "")
+        code_verifier = form.get("code_verifier", "")
+        if not code or not redirect_uri or not code_verifier:
+            return _json_error(400, "invalid_request", "Missing required code, redirect_uri, or code_verifier")
+
+        now = self._clock()
+        with self._lock:
+            record = self._auth_codes.pop(_sha256_digest(code), None)
+        if record is None or record.expires_at <= now:
+            return _json_error(400, "invalid_grant", "Invalid or expired authorization code")
+
+        try:
+            client = await self._authenticate_token_client(headers, form, expected_client_id=record.client_id)
+        except MCPAuthError as exc:
+            return _json_error(401, "invalid_client", str(exc))
+
+        if not hmac.compare_digest(redirect_uri, record.redirect_uri):
+            return _json_error(400, "invalid_grant", "redirect_uri does not match authorization request")
+        if not verify_pkce_s256(code_verifier, record.code_challenge):
+            return _json_error(400, "invalid_grant", "PKCE S256 verification failed")
+
+        return self._issue_proxy_tokens(
+            client_id=client.client_id,
+            subject=record.subject,
+            scopes=record.scopes,
+            resource=record.resource,
+            upstream_access_token=record.upstream_access_token,
+            upstream_refresh_token=record.upstream_refresh_token,
+            upstream_expires_at=record.upstream_expires_at,
+            now=now,
+        )
+
+    async def _exchange_refresh_token(
+        self,
+        headers: Mapping[str, str],
+        form: Mapping[str, str],
+    ) -> MCPHttpResponse:
+        raw_refresh = form.get("refresh_token", "")
+        if not raw_refresh:
+            return _json_error(400, "invalid_request", "Missing refresh_token")
+
+        now = self._clock()
+        with self._lock:
+            record = self._refresh_tokens.pop(_sha256_digest(raw_refresh), None)
+        if record is None or record.expires_at <= now:
+            return _json_error(400, "invalid_grant", "Invalid or expired refresh_token")
+
+        try:
+            client = await self._authenticate_token_client(headers, form, expected_client_id=record.client_id)
+        except MCPAuthError as exc:
+            return _json_error(401, "invalid_client", str(exc))
+
+        raw_scope = form.get("scope", "")
+        granted_scopes = record.scopes
+        if raw_scope:
+            try:
+                requested = _normalize_scopes(tuple(raw_scope.split()))
+            except MCPAuthError as exc:
+                return _json_error(400, "invalid_scope", str(exc))
+            if not set(requested).issubset(record.scopes):
+                return _json_error(400, "invalid_scope", "Requested scope exceeds originally granted scopes")
+            granted_scopes = requested
+
+        upstream_access = record.upstream_access_token
+        upstream_refresh = record.upstream_refresh_token
+        upstream_expires_at = record.upstream_expires_at
+        if upstream_refresh is not None and upstream_expires_at is not None and upstream_expires_at <= now:
+            refresh_form: dict[str, str] = {
+                "grant_type": "refresh_token",
+                "refresh_token": upstream_refresh,
+            }
+            try:
+                refreshed_doc = await self._post_upstream_token(refresh_form)
+            except MCPAuthError:
+                return _json_error(400, "invalid_grant", "Upstream refresh token exchange failed")
+            new_upstream_access = refreshed_doc.get("access_token")
+            if not isinstance(new_upstream_access, str) or not new_upstream_access:
+                return _json_error(400, "invalid_grant", "Upstream refresh omitted access_token")
+            upstream_access = new_upstream_access
+            new_upstream_refresh = refreshed_doc.get("refresh_token")
+            if isinstance(new_upstream_refresh, str) and new_upstream_refresh:
+                upstream_refresh = new_upstream_refresh
+            upstream_expires_at = _parse_expires_at(refreshed_doc.get("expires_in"), now)
+
+        return self._issue_proxy_tokens(
+            client_id=client.client_id,
+            subject=record.subject,
+            scopes=granted_scopes,
+            resource=record.resource,
+            upstream_access_token=upstream_access,
+            upstream_refresh_token=upstream_refresh,
+            upstream_expires_at=upstream_expires_at,
+            now=now,
+        )
+
+    async def _authenticate_token_client(
+        self,
+        headers: Mapping[str, str],
+        form: Mapping[str, str],
+        *,
+        expected_client_id: str,
+    ) -> RegisteredOAuthClient:
+        basic_creds = _parse_basic_auth(headers.get("authorization"))
+        form_client_id = form.get("client_id")
+        form_secret = form.get("client_secret")
+        if basic_creds is not None and (form_client_id is not None or form_secret is not None):
+            raise MCPAuthError("Client must not supply multiple authentication mechanisms")
+        client_secret: str | None
+        if basic_creds is not None:
+            client_id, client_secret = basic_creds
+            used_method: _ClientAuthMethod = "client_secret_basic"
+        else:
+            client_id = form_client_id or ""
+            client_secret = form_secret
+            used_method = "client_secret_post" if client_secret is not None else "none"
+        if not client_id or not hmac.compare_digest(client_id, expected_client_id):
+            raise MCPAuthError("OAuth client_id mismatch")
+        client = await self.resolve_client(client_id)
+        if client.token_endpoint_auth_method == "none":
+            if client_secret is not None:
+                raise MCPAuthError("Public OAuth client must not send a client_secret")
+            return client
+        if used_method != client.token_endpoint_auth_method or not client_secret or client.client_secret_hash is None:
+            raise MCPAuthError("Invalid OAuth client credentials")
+        if not hmac.compare_digest(_sha256_digest(client_secret), client.client_secret_hash):
+            raise MCPAuthError("Invalid OAuth client credentials")
+        return client
+
+    def _issue_proxy_tokens(
+        self,
+        *,
+        client_id: str,
+        subject: str,
+        scopes: tuple[str, ...],
+        resource: str | None,
+        upstream_access_token: str,
+        upstream_refresh_token: str | None,
+        upstream_expires_at: float | None,
+        now: float,
+    ) -> MCPHttpResponse:
+        audience = resource or self._config.resource or self.issuer
+        ttl = self._config.access_token_ttl_seconds
+        if upstream_expires_at is not None:
+            remaining = upstream_expires_at - now
+            if remaining > 0:
+                ttl = min(ttl, remaining)
+        expires_at = now + ttl
+        if self._config.jwt_signing_key is not None:
+            access_token = self._sign_jwt_token(
+                client_id=client_id,
+                subject=subject,
+                scopes=scopes,
+                audience=audience,
+                issued_at=now,
+                expires_at=expires_at,
+            )
+        else:
+            access_token = f"vtb_at_{secrets.token_urlsafe(32)}"
+            access_record = _AccessTokenRecord(
+                client_id=client_id,
+                subject=subject,
+                scopes=scopes,
+                audience=audience,
+                issued_at=now,
+                expires_at=expires_at,
+                upstream_access_token=upstream_access_token,
+            )
+            with self._lock:
+                self._prune_expired(self._access_tokens, now)
+                if len(self._access_tokens) >= self._config.max_active_tokens:
+                    del self._access_tokens[next(iter(self._access_tokens))]
+                self._access_tokens[_sha256_digest(access_token)] = access_record
+
+        refresh_token = f"vtb_rt_{secrets.token_urlsafe(32)}"
+        refresh_record = _RefreshTokenRecord(
+            client_id=client_id,
+            subject=subject,
+            scopes=scopes,
+            resource=resource,
+            upstream_access_token=upstream_access_token,
+            upstream_refresh_token=upstream_refresh_token,
+            upstream_expires_at=upstream_expires_at,
+            expires_at=now + self._config.refresh_token_ttl_seconds,
+        )
+        with self._lock:
+            self._prune_expired(self._refresh_tokens, now)
+            if len(self._refresh_tokens) >= self._config.max_active_tokens:
+                del self._refresh_tokens[next(iter(self._refresh_tokens))]
+            self._refresh_tokens[_sha256_digest(refresh_token)] = refresh_record
+
+        payload: dict[str, Any] = {
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": max(1, int(ttl)),
+            "refresh_token": refresh_token,
+        }
+        if scopes:
+            payload["scope"] = " ".join(scopes)
+        return MCPHttpResponse(
+            status=200,
+            headers={"Content-Type": "application/json", "Cache-Control": "no-store", "Pragma": "no-cache"},
+            body=encode_json_bytes(payload),
+        )
+
+    def _sign_jwt_token(
+        self,
+        *,
+        client_id: str,
+        subject: str,
+        scopes: tuple[str, ...],
+        audience: str,
+        issued_at: float,
+        expires_at: float,
+    ) -> str:
+        jwt_mod = _load_pyjwt()
+        claims: dict[str, Any] = {
+            "iss": self.issuer,
+            "sub": subject,
+            "aud": audience,
+            "iat": int(issued_at),
+            "exp": int(expires_at),
+            "jti": secrets.token_urlsafe(16),
+            "client_id": client_id,
+        }
+        if scopes:
+            claims["scope"] = " ".join(scopes)
+        encoded = jwt_mod.encode(claims, self._config.jwt_signing_key, algorithm=self._config.jwt_algorithm)
+        return encoded.decode("ascii") if isinstance(encoded, bytes) else str(encoded)
+
+    def _verify_jwt_token(self, token: str) -> AuthenticatedPrincipal:
+        jwt_mod = _load_pyjwt()
+        verify_key = (
+            self._config.jwt_verification_key
+            if self._config.jwt_verification_key is not None
+            else self._config.jwt_signing_key
+        )
+        try:
+            claims = jwt_mod.decode(
+                token,
+                verify_key,
+                algorithms=[self._config.jwt_algorithm],
+                options={
+                    "verify_signature": True,
+                    "verify_exp": False,
+                    "verify_nbf": False,
+                    "verify_iat": False,
+                    "verify_iss": False,
+                    "verify_aud": False,
+                },
+            )
+        except Exception:
+            _logger.debug("OAuth proxy JWT verification failed", exc_info=True)
+            raise MCPAuthError("Invalid OAuth proxy access token") from None
+        if not isinstance(claims, Mapping):
+            raise MCPAuthError("Invalid OAuth proxy access token")
+        now = self._clock()
+        exp = claims.get("exp")
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp) or exp <= now:
+            raise MCPAuthError("OAuth proxy access token is expired")
+        nbf = claims.get("nbf")
+        if nbf is not None and (
+            isinstance(nbf, bool) or not isinstance(nbf, (int, float)) or not math.isfinite(nbf) or nbf > now
+        ):
+            raise MCPAuthError("OAuth proxy access token is not yet valid")
+        if claims.get("iss") != self.issuer:
+            raise MCPAuthError("OAuth proxy access token issuer mismatch")
+        expected_aud = self._config.resource or self.issuer
+        if not _matches_audiences(claims.get("aud"), (expected_aud,)):
+            raise MCPAuthError("OAuth proxy access token audience mismatch")
+        sub = claims.get("sub")
+        if not isinstance(sub, str) or not sub.strip():
+            raise MCPAuthError("OAuth proxy access token lacks a valid subject")
+        scopes = _parse_scope_field(claims.get("scope"))
+        return AuthenticatedPrincipal(sub=sub, scopes=scopes, claims=dict(claims))
+
+    async def _post_upstream_token(self, data: dict[str, str]) -> Mapping[str, Any]:
+        endpoint = self._config.upstream_token_endpoint
+        await _assert_safe_remote_url(
+            endpoint,
+            allow_insecure_localhost=self._config.allow_insecure_localhost,
+            dns_resolver=self._dns_resolver,
+            enforce_os_dns=self._uses_native_client,
+            label="upstream_token_endpoint",
+        )
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        form = dict(data)
+        if self._config.upstream_token_auth_method == "client_secret_basic":
+            headers["Authorization"] = _format_basic_auth(
+                self._config.upstream_client_id,
+                self._config.upstream_client_secret,
+            )
+        else:
+            form["client_id"] = self._config.upstream_client_id
+            form["client_secret"] = self._config.upstream_client_secret
+        try:
+            response = await self._client.request("POST", endpoint, headers=headers, body=urlencode(form).encode())
+        except Exception:
+            _logger.debug("Upstream OAuth token request failed", exc_info=True)
+            raise MCPAuthError("Upstream OAuth token request failed") from None
+        if response.status != 200:
+            raise MCPAuthError("Upstream OAuth token endpoint rejected request")
+        try:
+            document = decode_json(response.content)
+        except msgspec.DecodeError:
+            raise MCPAuthError("Upstream OAuth token endpoint returned invalid JSON") from None
+        if not isinstance(document, Mapping):
+            raise MCPAuthError("Upstream OAuth token endpoint returned invalid payload")
+        return document
+
+    @staticmethod
+    def _prune_expired(store: dict[bytes, Any], now: float) -> None:
+        expired = [key for key, item in store.items() if item.expires_at <= now]
+        for key in expired:
+            store.pop(key, None)

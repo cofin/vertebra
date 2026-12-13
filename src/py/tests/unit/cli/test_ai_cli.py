@@ -38,7 +38,7 @@ from vertebra.cli.ai.a2a import (
     _http_json_request,
     _redact_url,
 )
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.queues import QueueConfig, QueuePlugin
 from vertebra.utils.http_client import HttpClientError
 from vertebra.utils.serializers import decode_json, encode_json_bytes

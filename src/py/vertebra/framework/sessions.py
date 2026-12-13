@@ -24,8 +24,8 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.app import Vertebra
     from vertebra.framework.security._surface import _NormalizedExcludePatterns
 
 __all__ = (

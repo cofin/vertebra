@@ -33,9 +33,9 @@ if TYPE_CHECKING:
     import click
 
     from vertebra._vertebra import Request
-    from vertebra.framework._app import HandlerInfo, Vertebra
     from vertebra.framework._config import AppConfig
     from vertebra.framework._router import Route
+    from vertebra.framework.app import HandlerInfo, Vertebra
 
 __all__ = (
     "CLIPlugin",

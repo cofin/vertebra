@@ -1,7 +1,5 @@
 """Route-annotation/controller-driven MCP and browser WebMCP integration for Django."""
 
-from __future__ import annotations
-
 import threading
 from collections.abc import Mapping
 from typing import Any, cast
@@ -131,7 +129,7 @@ def attach_mcp_routes(
     mcp_app = WsgiMCPApp(core)
     with _MCP_APP_LOCK:
         cast("Any", mcp_app)._skills_source = skills
-        cast("Any", registry)._mcp_app = mcp_app
+        registry._mcp_app = mcp_app
 
     static_responses: dict[str, Response] = {}
     if resolved.expose_well_known:
@@ -165,17 +163,17 @@ def _get_or_build_mcp_app(
     skills: MCPSkillsConfig | SkillCatalog | None,
 ) -> WsgiMCPApp:
     """Return a cached ``WsgiMCPApp`` for ``registry``, initializing under a lock for thread safety."""
-    cached_app = getattr(registry, "_mcp_app", None)
+    cached_app = registry._mcp_app
     if (
-        isinstance(cached_app, WsgiMCPApp)
+        cached_app is not None
         and cached_app.config == resolved
         and (skills is None or getattr(cached_app, "_skills_source", None) == skills)
     ):
         return cached_app
     with _MCP_APP_LOCK:
-        cached_app = getattr(registry, "_mcp_app", None)
+        cached_app = registry._mcp_app
         if (
-            isinstance(cached_app, WsgiMCPApp)
+            cached_app is not None
             and cached_app.config == resolved
             and (skills is None or getattr(cached_app, "_skills_source", None) == skills)
         ):
@@ -185,5 +183,5 @@ def _get_or_build_mcp_app(
         core.validate()
         built = WsgiMCPApp(core)
         cast("Any", built)._skills_source = skills
-        cast("Any", registry)._mcp_app = built
+        registry._mcp_app = built
         return built

@@ -12,7 +12,6 @@ import pytest
 
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.db.arrow import ArrowCursor
-from vertebra.framework._app import _make_handler_id
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._router import (
     ParamSpec,
@@ -26,6 +25,7 @@ from vertebra.framework._router import (
     post,
     put,
 )
+from vertebra.framework.app import _make_handler_id
 from vertebra.server._fastpath_core import (
     serialize_buffered_response,
     serialize_fastpath_special_result,

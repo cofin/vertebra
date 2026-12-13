@@ -16,7 +16,7 @@ from vertebra._vertebra import Request
 from vertebra.build.codegen._ir import AnnotatedType, PrimitiveType
 from vertebra.build.codegen._json_schema import resolve_parameter_node
 from vertebra.framework import Vertebra
-from vertebra.framework._app import _make_handler_id
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import Dependency, NamedDependency, TypeDependency
 from vertebra.framework.params import (
     Body,

@@ -10,7 +10,7 @@ from vertebra._vertebra import (
     STREAM_FLAG_STREAMING,
     STREAM_FLAG_TRAILERS,
 )
-from vertebra.server._responses import _stream_async_iterable
+from vertebra.server.responses import _stream_async_iterable
 
 type Frame = tuple[int, int, int, list[tuple[bytes, bytes]] | None, bytes]
 

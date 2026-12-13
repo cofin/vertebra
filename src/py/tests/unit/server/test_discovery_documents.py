@@ -17,10 +17,10 @@ import vertebra._vertebra as _native_ext
 from vertebra._vertebra import Request, Response, discovery_publish
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework import Vertebra
-from vertebra.framework import _app as app_module
-from vertebra.framework._app import FlattenedMountRoute, HandlerInfo, MountAncestor
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import FlattenedMountRoute, HandlerInfo, MountAncestor
+from vertebra.framework.app import discovery as app_discovery
 from vertebra.server import worker as worker_module
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._dispatch import _MOUNT_HANDLER_MASK
@@ -200,8 +200,8 @@ def published(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, bytes]]:
         calls.append((path, body))
         return result
 
-    monkeypatch.setattr(app_module, "discovery_publish", record)
-    monkeypatch.setattr(worker_module, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(app_discovery, "discovery_publish", record)
+    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
     return calls
 
 
@@ -240,7 +240,7 @@ def test_activation_skips_documents_over_the_native_path_limit(
     sub.publish_discovery_document(_document(path=long_path))
     sub.publish_discovery_document(_document(path="/.well-known/x"))
 
-    with caplog.at_level(logging.WARNING, logger=app_module.__name__):
+    with caplog.at_level(logging.WARNING, logger=app_discovery.__name__):
         sub._activate_discovery("/sub")
 
     assert [path for path, _body in published] == ["/sub/.well-known/x"]
@@ -316,7 +316,7 @@ def test_worker_does_not_activate_unmounted_apps_globally(
         "mark_mount_target",
         "activate_unbound_discovery",
     ):
-        assert not hasattr(app_module, removed)
+        assert not hasattr(app_discovery, removed)
 
     root = build_root()
     other = Vertebra()
@@ -354,16 +354,16 @@ _PREFLIGHT = (("Access-Control-Allow-Origin", "*"),)
 
 def _enter_topology(monkeypatch: pytest.MonkeyPatch, ingress: str) -> None:
     """Make the native publisher behave as ``ingress``: an embedded ingress that holds or rejects, or shm."""
-    monkeypatch.setattr(worker_module, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
     if ingress == "shm":
         monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
         monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
-        monkeypatch.setattr(worker_module, "init_transport", lambda **_kwargs: None)
+        monkeypatch.setattr(worker_module.runtime, "init_transport", lambda **_kwargs: None)
         return
     monkeypatch.delenv("VERTEBRA_TRANSPORT_MODE", raising=False)
     held = ingress == "holds"
-    monkeypatch.setattr(app_module, "discovery_publish", lambda *_args: held)
-    monkeypatch.setattr(app_module, "discovery_withdraw", lambda *_args: held)
+    monkeypatch.setattr(app_discovery, "discovery_publish", lambda *_args: held)
+    monkeypatch.setattr(app_discovery, "discovery_withdraw", lambda *_args: held)
 
 
 def _serve_single_root_batch(
@@ -390,9 +390,9 @@ def _serve_single_root_batch(
     def fast_wsgi(_app: Any, batch: Any, **_kw: Any) -> None:
         outcomes.extend(("mounted", batch[index].request_id) for index in range(len(batch)))
 
-    monkeypatch.setattr(worker_module, "RequestBatch", _FakeRequestBatch)
-    monkeypatch.setattr(worker_module, "get_batch", next_batch)
-    monkeypatch.setattr(worker_module, "drive_wsgi_batch", fast_wsgi)
+    monkeypatch.setattr(worker_module.runner, "RequestBatch", _FakeRequestBatch)
+    monkeypatch.setattr(worker_module.runner, "get_batch", next_batch)
+    monkeypatch.setattr(worker_module.runner, "drive_wsgi_batch", fast_wsgi)
 
     with NativeSink() as sink:
         Worker(root, max_batches=1, batch_timeout_ms=10).run()
@@ -492,7 +492,7 @@ def test_withdraw_discovery_document_updates_state_and_calls_native_withdraw(
         withdrawals.append((path, etag))
         return ingress_result
 
-    monkeypatch.setattr(app_module, "discovery_withdraw", fake_withdraw)
+    monkeypatch.setattr(app_discovery, "discovery_withdraw", fake_withdraw)
     app = Vertebra()
     app.publish_discovery_document(_document(path="/.well-known/mcp.json"))
     initial_revision = app._discovery_revision
@@ -519,13 +519,13 @@ def test_withdraw_discovery_document_visits_every_mount(monkeypatch: pytest.Monk
     app = Vertebra()
     app._activate_discovery("/one")
     app._activate_discovery("/two")
-    monkeypatch.setattr(app_module, "discovery_withdraw", withdraw)
+    monkeypatch.setattr(app_discovery, "discovery_withdraw", withdraw)
     assert app.withdraw_discovery_document("/.well-known/mcp.json")
     assert withdrawals == ["/one/.well-known/mcp.json", "/two/.well-known/mcp.json"]
 
 
 def test_withdraw_discovery_document_unknown_path_returns_ingress_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app_module, "discovery_withdraw", lambda _path, _etag: False)
+    monkeypatch.setattr(app_discovery, "discovery_withdraw", lambda _path, _etag: False)
     app = Vertebra()
     assert app.withdraw_discovery_document("/.well-known/unknown") is False
 

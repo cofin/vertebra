@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import Any, cast
 
 from vertebra.cli.plugin_registry import enter_app_server_lifespan
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.server.lanes import WorkerRunner
 from vertebra.server.platform import HealthProbeServer, LameDuckController, ZPagesRegistry
 from vertebra.server.worker import Worker
+from vertebra.server.worker.runtime import loop_telemetry_enabled
 from vertebra.telemetry.otel import EventLoopMetricSample, EventLoopRecorder
 from vertebra.utils.module_loader import import_app, import_optional
 
@@ -169,7 +170,7 @@ def _start_worker_loop_telemetry(
     zpages: ZPagesRegistry,
 ) -> tuple[EventLoopRecorder, Callable[[], None]] | None:
     """Start periodic scheduling-lag sampling on loop when VERTEBRA_LOOP_TELEMETRY is enabled."""
-    if not Worker._loop_telemetry_enabled():
+    if not loop_telemetry_enabled():
         return None
     interval = Worker._loop_telemetry_interval()
     recorder = EventLoopRecorder(emit_otel=import_optional("opentelemetry.metrics") is not None)

@@ -1,10 +1,10 @@
 # Application & Routing
 
 The `Vertebra` application class and the `Controller`, `Router`, and `Route`
-routing primitives defined in `vertebra.framework._app` and
+routing primitives defined in `vertebra.framework.app` and
 `vertebra.framework._router`.
 
-::: vertebra.framework._app.Vertebra
+::: vertebra.framework.app.Vertebra
     options:
       heading_level: 3
       separate_signature: false
@@ -32,7 +32,7 @@ routing primitives defined in `vertebra.framework._app` and
         - extend_dependencies
         - publish_discovery_document
 
-::: vertebra.framework._app.HandlerInfo
+::: vertebra.framework.app.HandlerInfo
     options:
       heading_level: 4
       members: false

@@ -26,16 +26,16 @@ from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._fastpath import attach_framework_fastpath
 from vertebra.server._loops import EventLoopPool
 from vertebra.server._protocol import InterfaceMode, detect_interface
-from vertebra.server._responses import submit_response
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server.responses import submit_response
 from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.config_tools import read_pyproject_section
 from vertebra.utils.module_loader import ensure_module, import_app
 from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
 
 __all__ = (
     "MOUNT_ENTRYPOINT_APP_PATH",
@@ -264,7 +264,7 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vert
     Returns:
         Configured ``Vertebra`` app with lazy string mounts attached.
     """
-    vertebra_cls: type[Vertebra] = ensure_module("vertebra.framework._app").Vertebra
+    vertebra_cls: type[Vertebra] = ensure_module("vertebra.framework.app").Vertebra
 
     env = os.environ if environ is None else environ
     raw_mounts = env.get("VERTEBRA_MOUNTS", "").strip()

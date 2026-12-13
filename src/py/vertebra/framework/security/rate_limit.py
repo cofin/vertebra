@@ -1,7 +1,5 @@
 """Native Rust token-bucket rate limit guard, trusted-proxy client keys, and shared async RateLimitStore backends."""
 
-from __future__ import annotations
-
 import hashlib
 import hmac
 import inspect
@@ -18,13 +16,13 @@ import anyio
 from vertebra import _vertebra
 from vertebra.framework.security._surface import _forwarded_hop
 from vertebra.framework.security.operations import RateLimitDecision
-from vertebra.framework.stores import KeyValueStoreProtocol
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request
+    from vertebra.framework.stores import KeyValueStoreProtocol
 
 __all__ = (
     "KVRateLimitStore",
@@ -92,7 +90,7 @@ class RateLimitGuard:
         return float(self._native.reset_after(key, max(1, int(tokens))))
 
 
-def trusted_client_key(request: Request) -> str | None:
+def trusted_client_key(request: "Request") -> str | None:
     """Extract the peer IP address from ``request.client`` without trusting forwarded headers."""
     client = getattr(request, "client", None)
     if client is None:
@@ -108,7 +106,7 @@ def forwarded_client_key(
     trusted_proxies: Sequence[str | IPNetwork] = (),
     trusted_proxy_hops: int | None = None,
     header_name: str = "x-forwarded-for",
-) -> Callable[[Request], str | None]:
+) -> "Callable[[Request], str | None]":
     """Build a rate-limit key extractor honoring ``header_name`` only from trusted proxy peers.
 
     Args:
@@ -150,7 +148,7 @@ def forwarded_client_key(
     normalized_networks = tuple(networks)
     normalized_header = header_name.strip().lower()
 
-    def extract_forwarded(request: Request) -> str | None:
+    def extract_forwarded(request: "Request") -> str | None:
         peer = trusted_client_key(request)
         if normalized_networks:
             peer_ip = _parse_ip(peer)
@@ -178,11 +176,11 @@ def forwarded_client_key(
 def composite_rate_limit_key(
     *,
     pepper: bytes,
-    client_extractor: Callable[[Request], str | None] = trusted_client_key,
-    subject_extractor: Callable[[Request], str | None] | None = None,
+    client_extractor: "Callable[[Request], str | None]" = trusted_client_key,
+    subject_extractor: "Callable[[Request], str | None] | None" = None,
     include_route: bool = True,
     scope: str = "",
-) -> Callable[[Request], str | None]:
+) -> "Callable[[Request], str | None]":
     """Build a composite rate-limit key extractor using HMAC-peppered subject digests with zero raw PII.
 
     Args:
@@ -204,7 +202,7 @@ def composite_rate_limit_key(
         raise ImproperConfigurationError(msg)
     prefix = f"{scope.strip()}:" if scope.strip() else ""
 
-    def extract_composite(request: Request) -> str | None:
+    def extract_composite(request: "Request") -> str | None:
         client = client_extractor(request)
         subject = subject_extractor(request) if subject_extractor is not None else None
         if not client and not subject:
@@ -305,7 +303,7 @@ class KVRateLimitStore:
 
     def __init__(
         self,
-        store: KeyValueStoreProtocol,
+        store: "KeyValueStoreProtocol",
         *,
         key_prefix: str = "vertebra:rate_limit",
         clock: Callable[[], float] | None = None,
@@ -320,7 +318,7 @@ class KVRateLimitStore:
         self._lock = anyio.Lock()
 
     @property
-    def store(self) -> KeyValueStoreProtocol:
+    def store(self) -> "KeyValueStoreProtocol":
         """Underlying key-value store backing fixed-window counters."""
         return self._store
 

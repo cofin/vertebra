@@ -12,7 +12,8 @@ from collections.abc import AsyncGenerator, AsyncIterator, Coroutine, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypedDict, cast
+from urllib.parse import ParseResult, urlparse
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -45,7 +46,7 @@ from vertebra.extensions.starlette.fastpath import CompiledRoute as StarletteCom
 from vertebra.extensions.starlette.fastpath import dispatch_handler_direct as dispatch_starlette_direct
 from vertebra.server._fastpath import ARROW_STREAM_MEDIA_TYPE, serialize_fastpath_special_result
 from vertebra.server._fastpath_core import CompiledHandlerPlan
-from vertebra.server._responses import _coerce_response
+from vertebra.server.responses import _coerce_response
 from vertebra.storage import (
     AsyncGcpTokenCache,
     AsyncObjectStore,
@@ -283,6 +284,11 @@ async def test_sqlspec_arrow_cursor_accepts_raw_ipc_buffers(
     assert actual.equals(table)
 
 
+class _ParquetOptions(TypedDict, total=False):
+    compression: str
+    row_group_size: int | None
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("compression", [None, "gzip"])
@@ -290,15 +296,17 @@ async def test_sqlspec_arrow_parquet_preserves_codec_defaults(asynchronous: bool
     """Unspecified compression retains PyArrow defaults while explicit writer options survive."""
     backend = SQLSpecObjectStoreBackend(MemoryConfig(namespace="sqlspec-arrow-compression"))
     table = pa.table({"id": range(250)})
-    options = {"compression": compression} if compression is not None else {}
+    options: _ParquetOptions = {"row_group_size": 100}
+    if compression is not None:
+        options["compression"] = compression
     if asynchronous:
-        await backend.write_arrow_async("data.parquet", table, row_group_size=100, **options)
+        await backend.write_arrow_async("data.parquet", table, **options)
         raw = await backend.read_bytes_async("data.parquet")
     else:
-        backend.write_arrow_sync("data.parquet", table, row_group_size=100, **options)
+        backend.write_arrow_sync("data.parquet", table, **options)
         raw = backend.read_bytes_sync("data.parquet")
     expected_sink = pa.BufferOutputStream()
-    pq.write_table(table, expected_sink, row_group_size=100, **options)
+    pq.write_table(table, expected_sink, **options)
     expected = pq.ParquetFile(expected_sink.getvalue()).metadata
     actual = pq.ParquetFile(BytesIO(raw)).metadata
     assert [actual.row_group(i).num_rows for i in range(actual.num_row_groups)] == [100, 100, 50]
@@ -312,7 +320,7 @@ async def test_sqlspec_arrow_parquet_preserves_codec_defaults(asynchronous: bool
     "options", [{}, {"row_group_size": None}, {"row_group_size": -1}], ids=["omitted", "none", "minus-one"]
 )
 async def test_sqlspec_parquet_default_row_groups(
-    asynchronous: bool, cursor_input: bool, options: dict[str, int | None]
+    asynchronous: bool, cursor_input: bool, options: _ParquetOptions
 ) -> None:
     """Default row-group sentinels match the installed PyArrow writer's output."""
     backend = SQLSpecObjectStoreBackend(MemoryConfig(namespace="sqlspec-rowgroup-default"))
@@ -748,21 +756,21 @@ def test_sqlspec_object_store_backend_protocol_arrow_and_sync_pipeline(tmp_path:
         {"id": 2, "metric": "qps", "value": 185000.0},
     ]
     row_telemetry = pipeline.write_rows(rows, "alias://lake/exports/metrics.jsonl")
-    assert row_telemetry["rows_processed"] == 2
-    assert row_telemetry["backend"] == alias_backend.backend_type
+    assert row_telemetry.get("rows_processed") == 2
+    assert row_telemetry.get("backend") == alias_backend.backend_type
     raw_jsonl = b"".join(pipeline.stream_read("alias://lake/exports/metrics.jsonl", chunk_size=16))
     decoded_rows = [decode_json(line) for line in raw_jsonl.splitlines() if line]
     assert decoded_rows == rows
 
     table = pa.Table.from_pylist(rows)
     arrow_telemetry = pipeline.write_arrow(table, "alias://lake/exports/pipeline_metrics.parquet")
-    assert arrow_telemetry["rows_processed"] == 2
-    assert arrow_telemetry["backend"] == alias_backend.backend_type
+    assert arrow_telemetry.get("rows_processed") == 2
+    assert arrow_telemetry.get("backend") == alias_backend.backend_type
     pipeline_table, read_telemetry = pipeline.read_arrow(
         "alias://lake/exports/pipeline_metrics.parquet",
         file_format="parquet",
     )
-    assert read_telemetry["rows_processed"] == 2
+    assert read_telemetry.get("rows_processed") == 2
     assert pipeline_table.to_pylist() == rows
 
     backend.write_bytes_sync("exports/raw.bin", b"v1")
@@ -861,7 +869,7 @@ async def test_sqlspec_object_store_backend_async_pipeline_and_arrow_streaming(t
         "alias://async_lake/tables/events.parquet",
         file_format="parquet",
     )
-    assert telemetry["backend"] == alias_backend.backend_type
+    assert telemetry.get("backend") == alias_backend.backend_type
     assert read_back.to_pylist() == table.to_pylist()
 
     await backend.write_arrow_async("tables/native.parquet", table)
@@ -1940,11 +1948,10 @@ async def test_fastpath_zero_copy_arrow_cursor_and_streaming_storage() -> None:
 def test_store_qualification_reuses_parsed_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     local = SQLSpecObjectStoreBackend(store=SyncObjectStore.from_local(tmp_path))
     cloud = SQLSpecObjectStoreBackend("gs://bucket/prefix", store=SyncObjectStore.from_local(tmp_path))
-    parse = sqlspec_storage_mod.urlparse
 
-    def track(url: str) -> Any:
+    def track(url: str) -> ParseResult:
         assert url not in (local.store_uri, cloud.store_uri)
-        return parse(url)
+        return urlparse(url)
 
     monkeypatch.setattr(sqlspec_storage_mod, "urlparse", track)
     assert local.resolve_uri("object.bin") == str(tmp_path / "object.bin")

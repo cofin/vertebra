@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import gc
-import importlib
+import importlib.util
 import mmap
 import os
 import struct
@@ -642,7 +642,7 @@ def test_arrow_wire_formats_across_batches() -> None:
     assert json.status == 201 and pack.status == 200
     assert isinstance(json, native_vertebra.RawJsonResponse)
     assert isinstance(pack, native_vertebra.RawMsgPackResponse)
-    expected = [
+    expected: list[dict[str, object]] = [
         {
             "number": 1,
             "ok": True,

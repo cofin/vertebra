@@ -24,10 +24,10 @@ from vertebra.build.codegen.openapi import OpenAPIGenerator
 from vertebra.build.codegen.protobuf import ProtobufGenerator, ProtobufParser
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
-from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import RouteNameCollisionError
 from vertebra.framework._router import Route
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.procedures import ProcedureRouter
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
@@ -202,7 +202,7 @@ def test_websocket_route_extraction_and_ws_url_codegen(tmp_path: Path, monkeypat
         textwrap.dedent(
             """
             import msgspec
-            from vertebra.framework._app import Vertebra
+            from vertebra.framework.app import Vertebra
             from vertebra.framework._router import Route
 
             class User(msgspec.Struct):
@@ -612,7 +612,7 @@ def test_explicit_route_name_collision_raises_before_codegen(tmp_path: Path, mon
     app_module.write_text(
         textwrap.dedent(
             """
-            from vertebra.framework._app import Vertebra
+            from vertebra.framework.app import Vertebra
 
             app = Vertebra()
 

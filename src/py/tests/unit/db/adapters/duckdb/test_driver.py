@@ -1658,7 +1658,10 @@ async def test_duckdb_arrow_load_invalidates_cached_statements(mode: Literal["sy
     """The next query sees a table created by the Arrow loader."""
     driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
     try:
-        await settle(mode, driver.connect())
+        if isinstance(driver, AsyncDuckDBDriver):
+            assert await driver.connect() is driver
+        else:
+            assert driver.connect() is driver
         table = pa.table({"id": [1, 2]})
         assert await settle(mode, driver.load_from_arrow("cache_items", table, create_if_missing=True)) == 2
         assert await settle(mode, driver.select("SELECT * FROM cache_items ORDER BY id")) == table.to_pylist()

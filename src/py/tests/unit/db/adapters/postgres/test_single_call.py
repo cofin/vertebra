@@ -529,7 +529,7 @@ async def test_wire_responses_and_struct_projection(mode: Literal["sync", "async
     document = '{"n" : 2}'
     select = "SELECT 1 AS id, doc FROM records"
     scalar = "SELECT doc FROM records"
-    cases = {
+    cases: dict[str, tuple[Sequence[tuple[str, int]], Sequence[Sequence[str | None]]]] = {
         select: ((("id", 23), ("doc", 114)), [("1", document)]),
         scalar: ((("doc", 114),), [(document,)]),
         "SELECT NULL": ((("doc", 114),), [(None,)]),

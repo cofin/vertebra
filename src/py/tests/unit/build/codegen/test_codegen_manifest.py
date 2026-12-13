@@ -2,7 +2,7 @@
 
 from vertebra.build.codegen._manifest import ManifestGenerator
 from vertebra.build.codegen._metadata import RouteCollector
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.utils.serializers import decode_json
 
 

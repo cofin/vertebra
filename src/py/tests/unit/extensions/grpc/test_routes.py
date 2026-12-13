@@ -36,7 +36,7 @@ from vertebra.extensions.grpc import (
 )
 from vertebra.extensions.grpc.routes import grpc_unary_route
 from vertebra.framework import Vertebra
-from vertebra.framework._app import _make_handler_id
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.server._handler_spec import compile_handler_spec

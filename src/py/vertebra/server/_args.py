@@ -10,9 +10,9 @@ from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework._app import State, Vertebra
 from vertebra.framework._router import WEBSOCKET_METHOD, Route
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import State, Vertebra
 from vertebra.framework.di import (
     DependencyKey,
     DIContext,

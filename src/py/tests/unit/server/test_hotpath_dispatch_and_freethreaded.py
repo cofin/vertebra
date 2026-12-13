@@ -42,9 +42,9 @@ from vertebra.server._gil_audit import GilAuditReport
 from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
 from vertebra.server._loops import EventLoopPool
 from vertebra.server._mounts import _AsgiMountRunner, _instantiate_mount_runners
-from vertebra.server._responses import _is_background_response
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server.platform import SHMAllocationPolicy
+from vertebra.server.responses import _is_background_response
 from vertebra.server.worker import Worker
 from vertebra.storage import AsyncObjectStore
 from vertebra.utils.module_loader import import_optional
@@ -454,12 +454,12 @@ def test_worker_native_only_mixed_sync_async_bypasses_partition_batch(monkeypatc
         Request.from_parts("GET", "/async", b"", request_id=102, handler_id=2),
         Request.from_parts("GET", "/missing", b"", request_id=103, handler_id=99),
     ]
-    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(worker_mod, "resolve_loop_shards", lambda **_kwargs: 1)
-    monkeypatch.setattr(worker_mod, "get_batch", lambda _timeout: batch)
-    monkeypatch.setattr(worker_mod, "partition_batch", fail_partition)
-    monkeypatch.setattr(worker_mod, "submit_batch_raw", fake_submit_batch_raw)
-    monkeypatch.setattr(worker_mod, "drive_native_batch", fake_drive_native_batch)
+    monkeypatch.setattr(worker_mod.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_mod.runtime, "resolve_loop_shards", lambda **_kwargs: 1)
+    monkeypatch.setattr(worker_mod.runner, "get_batch", lambda _timeout: batch)
+    monkeypatch.setattr(worker_mod.runner, "partition_batch", fail_partition)
+    monkeypatch.setattr(worker_mod.runner, "submit_batch_raw", fake_submit_batch_raw)
+    monkeypatch.setattr(worker_mod.runner, "drive_native_batch", fake_drive_native_batch)
 
     worker = Worker({1: sync_ok, 2: async_ok}, max_batches=1, batch_timeout_ms=10)
     worker.run()
@@ -510,13 +510,13 @@ def test_inline_event_loop_splits_notify_clear_and_grace_yield(monkeypatch: pyte
         return True
 
     r_fd, w_fd = os.pipe()
-    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: r_fd)
-    monkeypatch.setattr(worker_mod, "resolve_loop_shards", lambda **_kwargs: 1)
-    monkeypatch.setattr(worker_mod, "try_get_batch", fake_try_get_batch)
-    monkeypatch.setattr(worker_mod, "clear_request_notification", fake_clear)
-    monkeypatch.setattr(worker_mod, "cancel_request_sleep", fake_cancel)
-    monkeypatch.setattr(worker_mod, "prepare_request_sleep", fake_prepare)
-    monkeypatch.setattr(worker_mod, "submit_batch_raw", lambda items: processed_batches.append(len(items)))
+    monkeypatch.setattr(worker_mod.runtime, "get_request_notify_fd", lambda: r_fd)
+    monkeypatch.setattr(worker_mod.runtime, "resolve_loop_shards", lambda **_kwargs: 1)
+    monkeypatch.setattr(worker_mod.runner, "try_get_batch", fake_try_get_batch)
+    monkeypatch.setattr(worker_mod.runner, "clear_request_notification", fake_clear)
+    monkeypatch.setattr(worker_mod.runner, "cancel_request_sleep", fake_cancel)
+    monkeypatch.setattr(worker_mod.runner, "prepare_request_sleep", fake_prepare)
+    monkeypatch.setattr(worker_mod.runner, "submit_batch_raw", lambda items: processed_batches.append(len(items)))
 
     worker = Worker({1: lambda: b"ok", 2: async_dummy}, max_batches=10, stop_event=stop_event, batch_timeout_ms=50)
     try:
@@ -564,10 +564,10 @@ def test_worker_native_only_async_error_passes_request_to_custom_error_handler(
         stop_event.wait(timeout=2.0)
         return []
 
-    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(worker_mod, "resolve_loop_shards", lambda **_kwargs: 1)
-    monkeypatch.setattr(worker_mod, "get_batch", fake_get_batch)
-    monkeypatch.setattr(worker_mod, "submit_response", fake_submit_response)
+    monkeypatch.setattr(worker_mod.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_mod.runtime, "resolve_loop_shards", lambda **_kwargs: 1)
+    monkeypatch.setattr(worker_mod.runner, "get_batch", fake_get_batch)
+    monkeypatch.setattr(worker_mod.runner, "submit_response", fake_submit_response)
 
     worker = Worker({1: boom}, error_handler=custom_error_handler, stop_event=stop_event, batch_timeout_ms=10)
     worker.run()
@@ -608,13 +608,13 @@ def test_inline_event_loop_on_notify_readable_clears_eventfd_once(monkeypatch: p
             os.write(w_fd, b"x")
         return True
 
-    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: r_fd)
-    monkeypatch.setattr(worker_mod, "resolve_loop_shards", lambda **_kwargs: 1)
-    monkeypatch.setattr(worker_mod, "try_get_batch", fake_try_get_batch)
-    monkeypatch.setattr(worker_mod, "clear_request_notification", fake_clear)
-    monkeypatch.setattr(worker_mod, "cancel_request_sleep", lambda: None)
-    monkeypatch.setattr(worker_mod, "prepare_request_sleep", fake_prepare)
-    monkeypatch.setattr(worker_mod, "submit_batch_raw", lambda items: processed_batches.append(len(items)))
+    monkeypatch.setattr(worker_mod.runtime, "get_request_notify_fd", lambda: r_fd)
+    monkeypatch.setattr(worker_mod.runtime, "resolve_loop_shards", lambda **_kwargs: 1)
+    monkeypatch.setattr(worker_mod.runner, "try_get_batch", fake_try_get_batch)
+    monkeypatch.setattr(worker_mod.runner, "clear_request_notification", fake_clear)
+    monkeypatch.setattr(worker_mod.runner, "cancel_request_sleep", lambda: None)
+    monkeypatch.setattr(worker_mod.runner, "prepare_request_sleep", fake_prepare)
+    monkeypatch.setattr(worker_mod.runner, "submit_batch_raw", lambda items: processed_batches.append(len(items)))
 
     worker = Worker({1: lambda: b"ok", 2: async_dummy}, max_batches=1, batch_timeout_ms=50)
     try:
@@ -1102,7 +1102,7 @@ async def test_asgi_runner_uses_dispatch_async_and_starlette_state_and_shared_li
     from starlette.datastructures import State
 
     from vertebra.server._asgi._runner import AsgiRunner
-    from vertebra.server.worker import _enter_shared_lifespan
+    from vertebra.server.worker.lifespan import _enter_shared_lifespan
 
     finalized: list[Any] = []
 
@@ -1207,11 +1207,11 @@ def test_worker_multi_loop_pool_spawns_async_coros_without_drive_native_batch(
         submitted.wait(timeout=2.0)
         return []
 
-    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(worker_mod, "resolve_loop_shards", lambda **_kwargs: 2)
-    monkeypatch.setattr(worker_mod, "get_batch", fake_get_batch)
-    monkeypatch.setattr(worker_mod, "drive_native_batch", fail_drive_native)
-    monkeypatch.setattr(worker_mod, "submit_response_raw", capture_raw)
+    monkeypatch.setattr(worker_mod.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_mod.runtime, "resolve_loop_shards", lambda **_kwargs: 2)
+    monkeypatch.setattr(worker_mod.runner, "get_batch", fake_get_batch)
+    monkeypatch.setattr(worker_mod.runner, "drive_native_batch", fail_drive_native)
+    monkeypatch.setattr(worker_mod.runner, "submit_response_raw", capture_raw)
 
     worker = Worker({1: async_ok}, stop_event=stop_event, batch_timeout_ms=10)
     worker.run()
@@ -1265,7 +1265,7 @@ def test_per_loop_stream_task_tracking_across_sharded_pool_and_external_loop() -
     from collections.abc import AsyncIterator
 
     from vertebra.server._loops import get_loop_task_set
-    from vertebra.server._responses import _submit_coerced
+    from vertebra.server.responses import _submit_coerced
 
     assert not hasattr(_dispatch, "_BACKGROUND_STREAM_TASKS")
     assert not hasattr(_dispatch, "_CONTEXT_CACHE")
@@ -1355,8 +1355,8 @@ def test_per_loop_stream_task_tracking_across_sharded_pool_and_external_loop() -
 def test_premerged_route_exception_context_skips_per_request_merge(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Worker.run pre-merges route exception contexts once with zero per-request merges."""
     import vertebra.server.worker as worker_mod
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._router import get
+    from vertebra.framework.app import Vertebra
     from vertebra.server._exception_policy import ExceptionDispatchContext
 
     class _CustomBoom(Exception):
@@ -1405,10 +1405,10 @@ def test_premerged_route_exception_context_skips_per_request_merge(monkeypatch: 
 
     submitted: list[Response] = []
     monkeypatch.setattr(ExceptionDispatchContext, "merge_route", guarded_merge_route)
-    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(worker_mod, "resolve_loop_shards", lambda **_kwargs: 2)
-    monkeypatch.setattr(worker_mod, "get_batch", fake_get_batch)
-    monkeypatch.setattr(worker_mod, "submit_response", submitted.append)
+    monkeypatch.setattr(worker_mod.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_mod.runtime, "resolve_loop_shards", lambda **_kwargs: 2)
+    monkeypatch.setattr(worker_mod.runner, "get_batch", fake_get_batch)
+    monkeypatch.setattr(worker_mod.runner, "submit_response", submitted.append)
 
     worker = Worker(app, error_handler=base_error_handler, max_batches=1, batch_timeout_ms=10)
     worker.run()
@@ -1424,8 +1424,8 @@ def test_specialized_scoped_invokers_enforce_guards_and_close_scopes() -> None:
     from collections.abc import AsyncIterator, Iterator
     from typing import Annotated
 
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._router import get
+    from vertebra.framework.app import Vertebra
     from vertebra.framework.di import Dependency, Provider
     from vertebra.framework.security import PermissionDeniedError
 

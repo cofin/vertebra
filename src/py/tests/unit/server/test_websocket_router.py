@@ -8,10 +8,10 @@ from typing import Any
 import pytest
 
 from vertebra._vertebra import Request
-from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import PermissionDeniedException
 from vertebra.framework._router import Route, handler_id
 from vertebra.framework._websocket import WEBSOCKET_STATE_KEY, WebSocket
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
 from vertebra.framework.security import SecurityContext

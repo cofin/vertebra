@@ -31,7 +31,7 @@ _A2A_GRPC_APP_MODULE = textwrap.dedent(
     from vertebra.agent.core.context import CallerIdentity
     from vertebra.agent.core.identity import CallableIdentitySource, IdentityRequest
     from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
 
 
     class _CrossThreadGate:
@@ -370,7 +370,7 @@ _GRPC_ROUTES_APP_MODULE = textwrap.dedent(
 
     from vertebra.extensions.grpc import GrpcError, GrpcStatus
     from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
 
     _ACTIVE_LOCK = threading.Lock()
     _ACTIVE = [0]

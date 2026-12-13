@@ -26,7 +26,7 @@ from tools.benchmarks.runner import EphemeralTlsCertHook
 from tools.benchmarks.scenarios import SCENARIOS
 from tools.benchmarks.targets import ALL_TARGETS, VERTEBRA_TARGETS, _ft_run
 
-from vertebra._vertebra import submit_batch_raw
+from vertebra._vertebra import drive_native_batch, submit_batch_raw
 from vertebra.extensions.starlette.fastpath import DirectRouteDispatcher as StarletteDirectRouteDispatcher
 from vertebra.server import _dispatch
 
@@ -226,11 +226,10 @@ def test_dispatch_compiled_batch_uses_native_batch_submit(monkeypatch: pytest.Mo
 def test_dispatch_compiled_async_batch_uses_native_driver(monkeypatch: pytest.MonkeyPatch) -> None:
     """Guarded handlers follow the native async batch path."""
     batches: list[list[int]] = []
-    drive = _dispatch.drive_native_batch
 
     def record(items: list[Any], **kwargs: Any) -> Any:
         batches.append([item[0] for item in items])
-        return drive(items, **kwargs)
+        return drive_native_batch(items, **kwargs)
 
     monkeypatch.setattr(_dispatch, "drive_native_batch", record)
     sample = benchmark_dispatch_compiled_async_batch(iterations=2)

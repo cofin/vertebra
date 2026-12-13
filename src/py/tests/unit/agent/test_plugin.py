@@ -64,8 +64,8 @@ from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mc
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
 from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
 from vertebra.framework import Vertebra, get
-from vertebra.framework._app import _make_handler_id
 from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import DIContext, Provider, TypeDependency
 from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.testing import AsyncTestClient

@@ -16,7 +16,6 @@ from vertebra._vertebra import (
     drive_asgi_batch,
     init_transport,
 )
-from vertebra.server import _responses as responses_module
 from vertebra.server._asgi import _runner as runner_module
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._asgi._wire import (
@@ -25,7 +24,8 @@ from vertebra.server._asgi._wire import (
     WebSocketHttpResponse,
     ZeroCopySendResponse,
 )
-from vertebra.server._responses import submit_response, submit_response_raw
+from vertebra.server.responses import coercion as responses_module
+from vertebra.server.responses import submit_response, submit_response_raw
 
 
 def test_asgi_scope_fixed_slots_and_extras() -> None:

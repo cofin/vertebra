@@ -676,9 +676,10 @@ def _render_inspection_payload(payload: Mapping[str, Any]) -> None:
 
 def _default_host_config_path(host: _InstallHost) -> Path:
     if host == "claude":
-        if sys.platform == "darwin":
+        platform = sys.platform
+        if platform == "darwin":
             return Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
-        if sys.platform == "win32":
+        if platform == "win32":
             appdata = os.environ.get("APPDATA") or str(Path.home())
             return Path(appdata) / "Claude" / "claude_desktop_config.json"
         return Path.home() / ".config" / "Claude" / "claude_desktop_config.json"

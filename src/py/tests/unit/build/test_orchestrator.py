@@ -163,7 +163,7 @@ def test_codegen_only_writes_generated_files(tmp_path: Path, monkeypatch: pytest
         textwrap.dedent(
             """
             import msgspec
-            from vertebra.framework._app import Vertebra
+            from vertebra.framework.app import Vertebra
 
             class User(msgspec.Struct):
                 id: int
@@ -201,7 +201,7 @@ def test_codegen_only_uses_runtime_app_override(tmp_path: Path, monkeypatch: pyt
         textwrap.dedent(
             """
             import msgspec
-            from vertebra.framework._app import Vertebra
+            from vertebra.framework.app import Vertebra
 
             class Health(msgspec.Struct):
                 status: str
@@ -242,7 +242,7 @@ def test_codegen_only_respects_configured_targets_and_override(
         textwrap.dedent(
             """
             import msgspec
-            from vertebra.framework._app import Vertebra
+            from vertebra.framework.app import Vertebra
 
             class Item(msgspec.Struct):
                 id: int

@@ -1,7 +1,5 @@
 """Route-annotation/controller-driven MCP and browser WebMCP integration for Flask."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra.agent.mcp.controllers import (
@@ -49,7 +47,7 @@ __all__ = (
 
 
 def attach_mcp_routes(
-    app: Flask | Any,
+    app: "Flask | Any",
     config: MCPConfig | None = None,
     *,
     skills: MCPSkillsConfig | SkillCatalog | None = None,
@@ -67,7 +65,7 @@ def attach_mcp_routes(
     core = MCPCore(config=resolved, registry=registry, skill_catalog=resolved_skills)
     core.validate()
     mcp_app = WsgiMCPApp(core)
-    cast("Any", registry)._mcp_app = mcp_app
+    registry._mcp_app = mcp_app
     extensions = getattr(app, "extensions", None)
     if isinstance(extensions, dict):
         extensions["vertebra_mcp_app"] = mcp_app

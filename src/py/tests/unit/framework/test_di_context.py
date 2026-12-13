@@ -7,9 +7,9 @@ import contextvars
 import inspect
 import threading
 import time
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Generator, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import msgspec
 import pytest
@@ -1661,6 +1661,11 @@ def test_concurrent_close_vs_solve_sync_generator_never_leaks(scope_kind: str) -
     assert total_entered == total_exited
 
 
+def _assert_scope_cleared(scope: DIContext, key: object) -> None:
+    assert scope.response_status is None
+    assert scope.get_attachment(key) is None
+
+
 def test_attachments_lazy_and_isolated() -> None:
     """Only writes allocate storage, and every scope owns its values."""
     key = object()
@@ -1669,7 +1674,8 @@ def test_attachments_lazy_and_isolated() -> None:
         with app.enter_nested() as request:
             assert request.get_attachment(key, "absent") == "absent"
             assert request.pop_attachment(key) is None
-            assert request._attachments is request._teardown_callbacks is None
+            assert request._attachments is None
+            assert request._teardown_callbacks is None
             request.set_attachment(key, "private")
             assert request.get_attachment(key) == "private"
             assert request.pop_attachment(key) == "private"
@@ -1677,8 +1683,7 @@ def test_attachments_lazy_and_isolated() -> None:
             request.set_attachment(key, "discard")
             request.response_status = 204
             assert request._lock is None
-        assert request.get_attachment(key) is None
-        assert request.response_status is None
+        _assert_scope_cleared(request, key)
         assert app.get_attachment(key) == "shared"
     assert app.get_attachment(key) is None
 
@@ -1736,8 +1741,7 @@ async def test_child_scope_teardown_callbacks_lifo(mode: str) -> None:
         else:
             await request.aclose()
         request.close()
-        assert request.response_status is None
-        assert request.get_attachment("name") is None
+        _assert_scope_cleared(request, "name")
         assert events == ["last", "first", "provider cleanup"]
         with pytest.raises(DIContextClosedError):
             request.add_teardown(record)
@@ -1775,8 +1779,7 @@ async def test_teardown_callback_receives_body_exception_and_runs_remaining(use_
             with ctx:
                 raise error
     assert seen == [error, error, error]
-    assert ctx.response_status is None
-    assert ctx.get_attachment("key") is None
+    _assert_scope_cleared(ctx, "key")
     ctx.reopen()
     ctx.close()
     assert len(seen) == 3
@@ -1843,7 +1846,7 @@ def test_compiled_scope_owns_request_seeds_and_isolates_lazy_seeding() -> None:
         assert first.seeds[SamplePrincipal] is principal
         assert first.seeds is first.seeds
         with pytest.raises(TypeError):
-            first.seeds[SamplePrincipal] = None
+            cast("MutableMapping[DependencyKey, Any]", first.seeds)[SamplePrincipal] = None
         second.seed(seeds)
         assert second.seeds[SamplePrincipal] is principal
         assert SamplePrincipal not in third.seeds

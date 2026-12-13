@@ -47,7 +47,7 @@ from vertebra.framework._exceptions import (
     log_traceback_opt_in,
 )
 from vertebra.framework.security import PermissionDeniedError, SecurityContext
-from vertebra.server._responses import _AsyncErrorStub
+from vertebra.server.responses import _AsyncErrorStub
 from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.serializers import decode_json, encode_json_bytes_with_encoders
 

@@ -46,7 +46,7 @@ from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.mcp.transforms import ComponentTransform, NamespaceTransform
 from vertebra.agent.services import AgentServices
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.utils.module_loader import ensure_module, import_string
 
 if TYPE_CHECKING:

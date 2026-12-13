@@ -34,7 +34,7 @@ from vertebra.framework.middleware import (
     build_builtin_middlewares,
 )
 from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
-from vertebra.server import _responses
+from vertebra.server import responses
 from vertebra.server._dispatch import (
     _compile_worker_middleware_pipeline,
     dispatch_batch,
@@ -1044,7 +1044,7 @@ def test_worker_builtin_middleware_keeps_streamed_route_streaming(
         if flags & STREAM_FLAG_FINAL:
             finished.set()
 
-    monkeypatch.setattr(_responses, "submit_stream_frame", _capture_frame)
+    monkeypatch.setattr(responses.streaming, "submit_stream_frame", _capture_frame)
 
     @get("/stream")
     async def stream() -> tuple[int, list[tuple[str, str]], AsyncIterator[bytes]]:

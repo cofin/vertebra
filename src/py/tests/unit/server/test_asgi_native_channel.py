@@ -26,7 +26,7 @@ async def test_hysteresis_and_cancelled_writer() -> None:
     channel = AsgiStreamChannel(3, high_watermark=2, low_watermark=1)
     for index in range(3):
         await channel.send({"index": index})
-    assert channel.is_send_paused
+    assert (channel.outbound_size, channel.is_send_paused) == (3, True)
     resumed = asyncio.ensure_future(channel.wait_until_send_resumed())
     cancelled = asyncio.ensure_future(channel.send({"index": -1}))
     writer = asyncio.ensure_future(channel.send({"index": 3}))

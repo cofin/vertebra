@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader, AutowirePlugin
 from vertebra.framework.di import Provider
 

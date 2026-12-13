@@ -15,7 +15,6 @@ from msgspec.inspect import is_struct_type, type_info
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.build._assets import escape_html_json
-from vertebra.framework._app import State, Vertebra, _make_handler_id
 from vertebra.framework._plugins import (
     DIPlugin,
     FieldDefinition,
@@ -25,6 +24,7 @@ from vertebra.framework._plugins import (
     ReceiveRoutePlugin,
 )
 from vertebra.framework._router import WEBSOCKET_METHOD, Controller, ParamSpec, Route, Router, normalize_path
+from vertebra.framework.app import State, Vertebra, _make_handler_id
 from vertebra.framework.di import (
     DEFAULT_SCOPES,
     DependencyKey,

@@ -54,8 +54,8 @@ from vertebra.framework.ssr import (
 from vertebra.utils.serializers import encode_json
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.app import Vertebra
 
 __all__ = (
     "MAX_SESSION_FLASH_MESSAGES",

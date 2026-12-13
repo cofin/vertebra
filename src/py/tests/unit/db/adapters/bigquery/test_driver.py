@@ -315,30 +315,17 @@ async def test_bigquery_staging_rejects_missing_or_ephemeral_memory_store(
 
 def test_bigquery_select_one_forwards_maximum_bytes_billed() -> None:
     """Verify select_one and select_one_or_none forward kwargs and preserve explicit zero billing cap."""
-    captured_caps: list[int | None] = []
-
-    class Client(BigQueryToolClient):
-        def query(
-            self,
-            sql: str,
-            params_json: str | None,
-            session_id: str | None,
-            create_session: bool,
-            destination_table: str | None,
-            write_disposition: str | None,
-            maximum_bytes_billed: int | None,
-            *args: Any,
-        ) -> dict[str, Any]:
-            captured_caps.append(maximum_bytes_billed)
-            return {"columns": ["id"], "rows": [[1]]}
-
+    client = BigQueryToolClient()
     cfg = BigQueryConfig(project_id="test-proj", maximum_bytes_billed=10_000)
-    driver = SyncBigQueryDriver(cfg, client=Client())
-    row = driver.select_one("SELECT 1 AS id", maximum_bytes_billed=0)
-    assert row == {"id": 1}
-    row_opt = driver.select_one_or_none("SELECT 1 AS id", maximum_bytes_billed=250)
-    assert row_opt == {"id": 1}
-    assert captured_caps == [0, 250]
+    driver = SyncBigQueryDriver(cfg, client=client)
+    try:
+        sql = "SELECT 1 AS val"
+        assert driver.select_one(sql, maximum_bytes_billed=0) == {"val": 1}
+        assert driver.select_one_or_none(sql, maximum_bytes_billed=250) == {"val": 1}
+        assert driver.select_one(sql) == {"val": 1}
+        assert client.billing_caps == [0, 250, 10_000]
+    finally:
+        driver.close()
     assert bq_pkg.ObjectRef is bq_object_tables_mod.ObjectRef
 
 

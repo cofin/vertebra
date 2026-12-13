@@ -83,8 +83,10 @@ def _direct_request(operation: str, params: dict[str, Any], *, normalized: bool 
             return request.tenant, request.task_id, request.id
         case wire.ListPushConfigsParams():
             return request.tenant, request.task_id, request.page_size, request.page_token
-        case _:
+        case wire.ExtendedCardParams():
             return (request.tenant,)
+        case _:
+            raise AssertionError(f"Missing comparison for {type(request).__name__}")
 
 
 def _protobuf_request(operation: str, params: dict[str, Any]) -> tuple[tuple[Any, ...], dict[str, Any]]:

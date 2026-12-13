@@ -1,0 +1,344 @@
+"""Schedule deferred work and complete responses on the worker event loop."""
+
+import asyncio
+import functools
+import inspect
+import logging
+import sys
+import threading
+from collections.abc import Callable, Coroutine, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any, TypeGuard
+
+import msgspec
+
+from vertebra._vertebra import (
+    Request,
+    Response,
+)
+from vertebra.server._exception_policy import ExceptionDispatchContext
+from vertebra.server._loops import spawn_loop_task
+from vertebra.server.responses.media import _to_str_header_pairs
+from vertebra.typing import UnsupportedBackendError
+
+if TYPE_CHECKING:
+    from vertebra.framework.queues.background import QueuedBackgroundTask
+    from vertebra.server._loops import EventLoopPool
+
+__all__ = (
+    "_AsyncErrorStub",
+    "_apply_background_overrides",
+    "_await_stream_then_background",
+    "_await_with_completion",
+    "_invoke_on_complete",
+    "_is_queued_background_task",
+    "_notify_direct_submit",
+    "_notify_direct_submit_async",
+    "_run_after_special_dispatch",
+    "_run_background_tasks_async",
+    "_run_background_tasks_sync",
+    "_run_or_schedule_coro",
+    "_schedule_coros",
+    "get_worker_executor",
+    "shutdown_worker_executor",
+)
+log = logging.getLogger(__name__)
+_EXECUTOR_LOCK = threading.Lock()
+
+_WORKER_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def get_worker_executor(min_workers: int = 32) -> ThreadPoolExecutor:
+    """Return the lazily initialized worker-scoped ThreadPoolExecutor."""
+    global _WORKER_EXECUTOR
+    with _EXECUTOR_LOCK:
+        if _WORKER_EXECUTOR is None:
+            _WORKER_EXECUTOR = ThreadPoolExecutor(
+                max_workers=max(1, min_workers),
+                thread_name_prefix="vertebra-worker",
+            )
+        return _WORKER_EXECUTOR
+
+
+def shutdown_worker_executor(wait: bool = True) -> None:
+    """Atomically clear and shut down the cached worker-scoped ThreadPoolExecutor."""
+    global _WORKER_EXECUTOR
+    with _EXECUTOR_LOCK:
+        pool = _WORKER_EXECUTOR
+        _WORKER_EXECUTOR = None
+    if pool is not None:
+        pool.shutdown(wait=wait)
+
+
+class _AsyncErrorStub(msgspec.Struct, frozen=True, gc=False):
+    """Lightweight request metadata carrier avoiding BatchSnapshot retention across await."""
+
+    request_id: int
+    method: str = "-"
+    path: str = "-"
+
+
+def _schedule_coros(scheduler: "EventLoopPool", coros: list[Coroutine[Any, Any, Any]]) -> None:
+    """Schedule coroutines onto an EventLoopPool with a single cross-thread wake."""
+    if not coros:
+        return
+    scheduler.spawn_batch(coros)
+
+
+def _is_queued_background_task(task: Any) -> TypeGuard["QueuedBackgroundTask"]:
+    """Return True when ``task`` is a ``QueuedBackgroundTask`` without eagerly importing queues."""
+    bg_mod = sys.modules.get("vertebra.framework.queues.background")
+    if bg_mod is None:
+        return False
+    task_cls = getattr(bg_mod, "QueuedBackgroundTask", None)
+    return isinstance(task_cls, type) and isinstance(task, task_cls)
+
+
+def _apply_background_overrides(
+    response: Response,
+    *,
+    status_code: int | None,
+    headers: Mapping[str, str] | None,
+    request_id: int,
+) -> Response:
+    """Apply optional ``BackgroundResponse`` status code and header overrides onto a materialized ``Response``."""
+    if response.request_id == 0 and request_id:
+        response.request_id = request_id
+    if status_code is None and not headers:
+        return response
+    effective_status = status_code if status_code is not None else response.status
+    existing = _to_str_header_pairs(response.headers)
+    if headers:
+        override_keys = {k.lower() for k in headers}
+        merged = [(k, v) for k, v in existing if k.lower() not in override_keys]
+        merged.extend((str(k), str(v)) for k, v in headers.items())
+    else:
+        if effective_status == response.status:
+            return response
+        merged = existing
+    return Response(
+        status=effective_status,
+        body=response.body,
+        headers=merged or None,
+        request_id=response.request_id or request_id,
+    )
+
+
+def _run_or_schedule_coro(coro: Coroutine[Any, Any, Any]) -> None:
+    """Run ``coro`` inline via ``asyncio.run`` or schedule it onto the active running event loop."""
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(coro)
+        return
+    spawn_loop_task(running_loop, coro)
+
+
+async def _await_coro_discard(awaitable: Any) -> None:
+    """Await a generic awaitable and discard its return value."""
+    await awaitable
+
+
+async def _run_background_tasks_async(tasks: Sequence[Any]) -> None:
+    """Execute deferred background callables sequentially after response submission, logging failures."""
+    for task in tasks:
+        try:
+            result = task()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            log.exception("Background task %r failed after response submission", task)
+
+
+async def _run_background_tail_async(
+    first_awaitable: Any,
+    first_task: Any,
+    remaining_tasks: Sequence[Any],
+) -> None:
+    """Await an in-flight async background task and continue executing remaining deferred tasks sequentially."""
+    try:
+        await first_awaitable
+    except Exception:
+        log.exception("Background task %r failed after response submission", first_task)
+    if remaining_tasks:
+        await _run_background_tasks_async(remaining_tasks)
+
+
+def _run_background_tasks_sync(
+    tasks: Sequence[Any],
+    *,
+    scheduler: "EventLoopPool | None" = None,
+    coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
+) -> None:
+    """Execute deferred background callables after response submission in synchronous dispatch."""
+    for idx, task in enumerate(tasks):
+        try:
+            if _is_queued_background_task(task):
+                try:
+                    task.run_sync()
+                except UnsupportedBackendError:
+                    result: Any = task()
+                else:
+                    continue
+            else:
+                result = task()
+            if inspect.isawaitable(result):
+                coro = _run_background_tail_async(result, task, tasks[idx + 1 :])
+                if coro_runner is not None:
+                    coro_runner(coro)
+                elif scheduler is not None:
+                    _schedule_coros(scheduler, [coro])
+                else:
+                    _run_or_schedule_coro(coro)
+                return
+        except Exception:
+            log.exception("Background task %r failed after response submission", task)
+
+
+async def _notify_direct_submit_tail_async(
+    first_awaitable: Any,
+    first_hook: Any,
+    remaining_hooks: Sequence[Any],
+    request: Request | _AsyncErrorStub,
+    status_code: int,
+) -> None:
+    """Await an in-flight async ``on_direct_submit`` hook and continue notifying remaining hooks."""
+    try:
+        await first_awaitable
+    except Exception:
+        log.exception("on_direct_submit hook %r failed for request %s", first_hook, request.request_id)
+    for hook in remaining_hooks:
+        on_direct = getattr(hook, "on_direct_submit", None)
+        if on_direct is None:
+            continue
+        try:
+            result = on_direct(request, status_code)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
+
+
+async def _notify_direct_submit_async(
+    ctx: ExceptionDispatchContext,
+    request: Request | _AsyncErrorStub,
+    status_code: int,
+) -> None:
+    """Notify ``before_send`` hooks on direct-submit completion, awaiting async hooks cleanly."""
+    for hook in ctx.before_send:
+        on_direct = getattr(hook, "on_direct_submit", None)
+        if on_direct is None:
+            continue
+        try:
+            result = on_direct(request, status_code)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
+
+
+def _notify_direct_submit(
+    ctx: ExceptionDispatchContext,
+    request: Request | _AsyncErrorStub,
+    status_code: int,
+    *,
+    scheduler: "EventLoopPool | None" = None,
+    coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
+) -> None:
+    """Notify ``before_send`` hooks that opt into direct-submit completion cleanup."""
+    for idx, hook in enumerate(ctx.before_send):
+        on_direct = getattr(hook, "on_direct_submit", None)
+        if on_direct is None:
+            continue
+        try:
+            result = on_direct(request, status_code)
+            if inspect.isawaitable(result):
+                coro = _notify_direct_submit_tail_async(
+                    result,
+                    hook,
+                    ctx.before_send[idx + 1 :],
+                    request,
+                    status_code,
+                )
+                if coro_runner is not None:
+                    coro_runner(coro)
+                elif scheduler is not None:
+                    _schedule_coros(scheduler, [coro])
+                else:
+                    _run_or_schedule_coro(coro)
+                return
+        except Exception:
+            log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
+
+
+def _invoke_on_complete(
+    on_complete: Callable[[], Any] | None,
+    *,
+    scheduler: "EventLoopPool | None" = None,
+) -> None:
+    """Invoke an optional completion callback, forwarding ``scheduler`` to ``_notify_direct_submit`` partials."""
+    if on_complete is None:
+        return
+    if (
+        scheduler is not None
+        and isinstance(on_complete, functools.partial)
+        and on_complete.func is _notify_direct_submit
+        and "scheduler" not in on_complete.keywords
+    ):
+        on_complete(scheduler=scheduler)
+        return
+    res = on_complete()
+    if inspect.isawaitable(res):
+        coro = _await_coro_discard(res)
+        if scheduler is not None:
+            _schedule_coros(scheduler, [coro])
+        else:
+            _run_or_schedule_coro(coro)
+
+
+async def _invoke_on_complete_async(on_complete: Callable[[], Any]) -> None:
+    """Invoke a completion callback asynchronously, awaiting ``_notify_direct_submit`` partials directly."""
+    if isinstance(on_complete, functools.partial) and on_complete.func is _notify_direct_submit:
+        args = on_complete.args
+        kwargs = on_complete.keywords
+        ctx: ExceptionDispatchContext = args[0] if len(args) > 0 else kwargs["ctx"]
+        req: Request | _AsyncErrorStub = args[1] if len(args) > 1 else kwargs["request"]
+        st: int = args[2] if len(args) > 2 else kwargs["status_code"]
+        await _notify_direct_submit_async(ctx, req, st)
+        return
+    res = on_complete()
+    if inspect.isawaitable(res):
+        await res
+
+
+async def _await_with_completion(coro: Coroutine[Any, Any, Any], on_complete: Callable[[], Any]) -> None:
+    """Await a streaming response coroutine and invoke ``on_complete`` when it finishes."""
+    try:
+        await coro
+    finally:
+        await _invoke_on_complete_async(on_complete)
+
+
+async def _await_stream_then_background(
+    coro: Coroutine[Any, Any, Any],
+    on_complete: Callable[[], Any] | None,
+    background_tasks: tuple[Any, ...],
+) -> None:
+    """Await a streaming inner response, invoke completion hooks, then execute deferred background tasks."""
+    try:
+        await coro
+    finally:
+        if on_complete is not None:
+            await _invoke_on_complete_async(on_complete)
+        if background_tasks:
+            await _run_background_tasks_async(background_tasks)
+
+
+async def _run_after_special_dispatch(
+    coro: Coroutine[Any, Any, None],
+    bg_tasks: Sequence[Any],
+) -> None:
+    """Await a special response coroutine and execute trailing background tasks."""
+    await coro
+    if bg_tasks:
+        await _run_background_tasks_async(bg_tasks)

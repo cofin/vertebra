@@ -37,7 +37,7 @@ from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.cli import cli
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.security.websocket import (
     MemoryWebSocketConnectTokenStore,
     WebSocketConnectTokenService,

@@ -21,7 +21,7 @@ from jwt.algorithms import RSAAlgorithm
 
 from vertebra._vertebra import HttpResponse, Request
 from vertebra.framework import Vertebra
-from vertebra.framework._app import _make_handler_id
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.auth import OAuthPlugin, oauth
 from vertebra.framework.auth.oauth import (
     MemoryOAuthTransactionStore,

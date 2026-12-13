@@ -8,8 +8,8 @@ import re
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
-from vertebra.framework._app import State
 from vertebra.framework._exceptions import ValidationException
+from vertebra.framework.app import State
 from vertebra.framework.di import DependencyKey, NamedDependency, Provider, Scope
 from vertebra.framework.params import QueryParameter, SkipValidation
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError

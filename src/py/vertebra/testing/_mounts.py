@@ -11,18 +11,20 @@ import msgspec
 
 from vertebra import _vertebra
 from vertebra._vertebra import Request, Response
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.server._asgi._queues import AsgiReceive, AsgiSend
 from vertebra.server._asgi._runner import AsgiLifespan
 from vertebra.server._dispatch import split_mount_prefix_as_sent
 from vertebra.server._mounts import resolve_mount_target
 from vertebra.server._protocol import detect_interface
-from vertebra.server._responses import _to_str_header_pairs
 from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server.responses import _to_str_header_pairs
 
 __all__ = (
     "CompiledTestMount",
     "MountLifespanManager",
+    "_normalize_request_path",
+    "_split_matched_prefix",
     "compile_test_mounts",
     "dispatch_http_mount",
     "parse_server_tuple",

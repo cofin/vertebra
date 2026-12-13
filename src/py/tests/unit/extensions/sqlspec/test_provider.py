@@ -1167,8 +1167,14 @@ async def test_provider_keeps_large_rows_inline_without_arrow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Unavailable Arrow support must not produce an invalid IPC document."""
-    cfg = make_sync_items_config() if mode == "sync" else await make_async_items_config()
-    provider = (SQLSpecSyncProvider if mode == "sync" else SQLSpecAsyncProvider)(cfg, arrow_threshold_rows=1)
+    cfg: SQLiteSyncConfig | SQLiteAsyncConfig
+    provider: SQLSpecSyncProvider | SQLSpecAsyncProvider
+    if mode == "sync":
+        cfg = make_sync_items_config()
+        provider = SQLSpecSyncProvider(cfg, arrow_threshold_rows=1)
+    else:
+        cfg = await make_async_items_config()
+        provider = SQLSpecAsyncProvider(cfg, arrow_threshold_rows=1)
     monkeypatch.setattr(f"vertebra.extensions.sqlspec.provider._{mode}.import_optional", lambda _: None)
     try:
         response = await settle(mode, provider.handle_request(BrokerRPCRequest(op="select", sql="SELECT 42 AS id")))

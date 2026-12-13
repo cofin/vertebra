@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import partial
 from threading import Barrier
 from typing import Any, Literal, cast
@@ -117,29 +118,30 @@ def test_cached_profile_construction_across_threads() -> None:
 
 def test_statement_config_customizations_do_not_pollute_defaults() -> None:
     """Custom codecs, transformations, and unhashable callables apply only to their own query."""
-    calls: list[DriverParameterProfile] = []
 
+    @dataclass(slots=True)
     class Factory:
-        __hash__ = None
+        calls: list[DriverParameterProfile]
 
         def __call__(self) -> DriverParameterProfile:
             profile = mysql_profile()
-            calls.append(profile)
+            self.calls.append(profile)
             return profile
 
+    @dataclass(slots=True)
     class Coercion:
-        __hash__ = None
-
         def __call__(self, value: Any) -> str:
             return str(value)
 
     def transform(sql: str, params: Any) -> tuple[str, Any]:
         return sql.upper(), params
 
-    factory = Factory()
+    factory = Factory([])
+    with pytest.raises(TypeError):
+        hash(factory)
     for _ in range(2):
         assert build_cached_statement_config("mysql", factory).dialect == "mysql"
-    assert len(calls) == 2
+    assert len(factory.calls) == 2
     custom = build_cached_statement_config(
         "duckdb",
         duckdb_profile,
@@ -160,6 +162,8 @@ def test_statement_config_customizations_do_not_pollute_defaults() -> None:
     assert default.parameter_config.json_serializer is encode_json
     assert bytes not in default.parameter_config.type_coercion_map
     coercion = Coercion()
+    with pytest.raises(TypeError):
+        hash(coercion)
     for handler in (coercion, str, repr):
         native = native_statement_config("sqlite", ParameterStyle.QMARK, type_coercion_map={bytes: handler})
         assert native.parameter_config.type_coercion_map[bytes] is handler

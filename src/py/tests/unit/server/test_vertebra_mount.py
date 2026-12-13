@@ -9,7 +9,7 @@ from vertebra import FromQuery, NotAuthorizedException, Route, Vertebra, get, po
 from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework.middleware import NextHandler
-from vertebra.server import _responses
+from vertebra.server import responses
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, dispatch_batch, partition_batch
@@ -633,7 +633,7 @@ async def test_run_streams_mounted_handler_frames(monkeypatch: pytest.MonkeyPatc
     """A streamed mounted response reaches the stream sink in order and ends with the final flag."""
     frames: list[tuple[int, int, int, bytes]] = []
     monkeypatch.setattr(
-        _responses,
+        responses.streaming,
         "submit_stream_frame",
         lambda req_id, status, flags, _headers, chunk: frames.append((req_id, status, flags, bytes(chunk))),
     )

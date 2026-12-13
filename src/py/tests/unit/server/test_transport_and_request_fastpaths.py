@@ -1,3 +1,5 @@
+from collections.abc import Buffer
+
 import pytest
 
 from vertebra import _vertebra as native
@@ -8,7 +10,13 @@ def test_response_ownership(size: int) -> None:
     body = b"x" * size
     mutable = bytearray(body)
     with native.TestResponseSink() as sink:
-        bodies = (body, mutable, memoryview(mutable), memoryview(mutable).toreadonly(), memoryview(b"!" + body)[1:])
+        bodies: tuple[Buffer, ...] = (
+            body,
+            mutable,
+            memoryview(mutable),
+            memoryview(mutable).toreadonly(),
+            memoryview(b"!" + body)[1:],
+        )
         native.submit_batch_raw([(index, 200, value) for index, value in enumerate(bodies)])
         mutable[:] = b"z" * size
     assert sink.raw_responses == [(i, 200, [], body) for i in range(len(bodies))]

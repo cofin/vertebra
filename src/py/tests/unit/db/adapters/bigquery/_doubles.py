@@ -229,6 +229,7 @@ class BigQueryToolClient:
 
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, int]] = []
+        self.billing_caps: list[int | None] = []
 
     def dry_run(self, sql: str, params_json: str | None = None) -> dict[str, Any]:
         """Return wire-format cost statistics without executing a job."""
@@ -262,11 +263,11 @@ class BigQueryToolClient:
             create_session,
             destination_table,
             write_disposition,
-            maximum_bytes_billed,
             job_timeout_ms,
             priority,
             labels,
         )
+        self.billing_caps.append(maximum_bytes_billed)
         self.requests.append(("query", sql, threading.get_ident()))
         if "FAIL_QUERY" in sql:
             raise RuntimeError("BigQuery query failed")

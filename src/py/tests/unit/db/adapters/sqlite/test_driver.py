@@ -102,8 +102,9 @@ async def test_sqlite_raw_json_scalar_and_validation(mode: Literal["sync", "asyn
         for fetch in (client.fetch_json_bytes, client.fetch_msgpack_bytes, client.fetch_raw_json_value):
             with pytest.raises(ValueError, match="status"):
                 await settle(mode, fetch(insert, status=600))
+        invalid_mode: Any = "bad"
         with pytest.raises(ValueError, match="json_decode_mode"):
-            await settle(mode, client.fetch_rows(insert, json_decode_mode="bad"))
+            await settle(mode, client.fetch_rows(insert, json_decode_mode=invalid_mode))
         assert await settle(mode, client.fetch_value("SELECT count(*) FROM docs")) == 0
         await settle(mode, client.execute(insert))
         with pytest.raises(ValueError, match="JSON"):

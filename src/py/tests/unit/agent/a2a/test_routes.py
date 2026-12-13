@@ -11,6 +11,7 @@ from google.protobuf.json_format import ParseDict
 from tests.unit.agent._sse import generator_stream
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService, AgentCard
 from vertebra.agent.a2a.models import Message, Task, TaskStatus, TaskStatusUpdateEvent, TextPart
+from vertebra.agent.a2a.service import streaming, v03
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework import Vertebra
@@ -462,9 +463,9 @@ class _EndpointCapture:
 
         self.table = RouterTable()
 
-    def _route(self, method: str, path: str) -> Any:
+    def route(self, path: str, *, http_method: str) -> Any:
         def register(handler: Any) -> Any:
-            self.table.add_route(method, path, handler)
+            self.table.add_route(http_method, path, handler)
             return handler
 
         return register
@@ -684,10 +685,12 @@ async def test_v03_resubscribe_does_not_mutate_decoded_params(monkeypatch: pytes
         handler = A2AHttpHandler(service)
         task_id = "task-resubscribe"
         service.task_store.save(Task(task_id=task_id, status=TaskStatus(state="working")), "default:anonymous")
-        first = service._publish_event(
-            task_id, TaskStatusUpdateEvent(task_id=task_id, status=TaskStatus(state="working"))
+        first = streaming.publish_event(
+            service, task_id, TaskStatusUpdateEvent(task_id=task_id, status=TaskStatus(state="working"))
         )
-        service._publish_event(task_id, TaskStatusUpdateEvent(task_id=task_id, status=TaskStatus(state="working")))
+        streaming.publish_event(
+            service, task_id, TaskStatusUpdateEvent(task_id=task_id, status=TaskStatus(state="working"))
+        )
         shared: dict[str, Any] = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -709,7 +712,6 @@ async def test_v03_resubscribe_does_not_mutate_decoded_params(monkeypatch: pytes
 async def test_v03_body_is_decoded_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Decode a non-stream 0.3 request body once across the route and the service."""
     from vertebra.agent.a2a import routes as routes_module
-    from vertebra.agent.a2a import service as service_module
 
     service = A2AService()
     try:
@@ -726,7 +728,7 @@ async def test_v03_body_is_decoded_once(monkeypatch: pytest.MonkeyPatch) -> None
             return original(value, **kwargs)
 
         monkeypatch.setattr(routes_module, "decode_json", counting)
-        monkeypatch.setattr(service_module, "decode_json", counting)
+        monkeypatch.setattr(v03, "decode_json", counting)
         body = encode_json_bytes(
             {"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"taskId": sent["taskId"]}}
         )
@@ -1273,12 +1275,11 @@ async def test_v1_streams_attach_to_the_hub_with_snapshot_prelude_and_rpc_envelo
 ) -> None:
     """On a native mount with the hub ready, v1.0 streams return a marker and each event is one hub publish."""
     from vertebra._vertebra import TopicSubscription, _sse_capture, _sse_captured, init_transport
-    from vertebra.agent.a2a import service as service_module
     from vertebra.agent.a2a.models import Artifact
 
     init_transport()
     _sse_capture()
-    monkeypatch.setattr(service_module, "hub_transport_ready", lambda: True)
+    monkeypatch.setattr(streaming, "hub_transport_ready", lambda: True)
     gate = asyncio.Event()
 
     async def execute(
@@ -1328,11 +1329,10 @@ async def test_v1_streams_attach_to_the_hub_with_snapshot_prelude_and_rpc_envelo
 async def test_v1_hub_streams_never_leak_topics_on_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     """A subscribe to a finished task opens no hub stream, and a failure after opening one closes it."""
     from vertebra._vertebra import _sse_capture, _sse_captured, init_transport
-    from vertebra.agent.a2a import service as service_module
 
     init_transport()
     _sse_capture()
-    monkeypatch.setattr(service_module, "hub_transport_ready", lambda: True)
+    monkeypatch.setattr(streaming, "hub_transport_ready", lambda: True)
     service = A2AService(A2AConfig(path="/rpc"))
     try:
         handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
@@ -1353,8 +1353,8 @@ async def test_v1_hub_streams_never_leak_topics_on_errors(monkeypatch: pytest.Mo
             raise RuntimeError("attach failed")
 
         monkeypatch.setattr(service, "attach_wire_stream", broken_attach)
-        streaming = {**message, "message": {**message["message"], "messageId": "m-leak"}}
-        await handler.handle_request("POST", "/rpc", headers, rpc("SendStreamingMessage", streaming), alice)
+        streaming_message = {**message, "message": {**message["message"], "messageId": "m-leak"}}
+        await handler.handle_request("POST", "/rpc", headers, rpc("SendStreamingMessage", streaming_message), alice)
         assert service._wire_streams == {}
         ops = [frame["op"] for frame in _sse_captured()]
         assert ops.count("configure") == ops.count("close") == 1

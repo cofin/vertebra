@@ -1,7 +1,6 @@
 """Unit tests for the framework-neutral sync/async JSON/JSONL/YAML fixture loader."""
 
-from __future__ import annotations
-
+from collections.abc import Buffer
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +17,7 @@ from vertebra.testing import (
     open_fixture_sync,
 )
 from vertebra.testing.fixtures import FixtureFormat
+from vertebra.utils.serializers import decode_json_lines
 
 
 class UserFixture(msgspec.Struct, frozen=True, gc=False):
@@ -250,13 +250,12 @@ def test_jsonl_single_pass_decode_lines(
 ) -> None:
     """Parse valid JSONL fixtures in a single C-level decode_json_lines call."""
     (tmp_path / "stream.jsonl").write_text(raw_jsonl, encoding="utf-8")
-    real_decode_lines = fixtures_mod.decode_json_lines
     call_count = 0
 
-    def _counting_decode_lines(data: Any, *, type: Any = Any) -> list[Any]:
+    def _counting_decode_lines(data: Buffer | str, *, type: Any = Any) -> list[Any]:
         nonlocal call_count
         call_count += 1
-        return real_decode_lines(data, type=type)
+        return decode_json_lines(data, type=type)
 
     monkeypatch.setattr(fixtures_mod, "decode_json_lines", _counting_decode_lines)
     assert open_fixture_sync(tmp_path, "stream") == expected

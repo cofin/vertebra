@@ -15,9 +15,9 @@ from vertebra._vertebra import (
     init_transport,
     submit_stream_frame,
 )
-from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import WebSocketDisconnect as RouteWebSocketDisconnect
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import Vertebra
 from vertebra.server._asgi._websocket import (
     WebSocketDisconnect,
     WebSocketHandshakeResult,

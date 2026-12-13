@@ -13,8 +13,8 @@ from vertebra.framework.security import JWKSConfig, JWKSVerifier
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.app import Vertebra
 
 __all__ = ("GrpcPlugin",)
 

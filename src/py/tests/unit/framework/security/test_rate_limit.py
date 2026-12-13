@@ -10,7 +10,7 @@ import pytest
 from tests.unit.framework.security._security_doubles import _status_route
 from vertebra._vertebra import Request
 from vertebra.framework import TooManyRequestsException
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.security import RateLimitConfig, RateLimitGuard, SecurityConfig, SecurityPlugin
 
 

@@ -11,9 +11,9 @@ import pytest
 
 from vertebra._vertebra import Request
 from vertebra._vertebra import TestResponseSink as NativeSink
-from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotAuthorizedException
 from vertebra.framework._router import Route, Router, get, post
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Dependency, DIContext, DIRegistrationError, NamedDependency, Provider, TypeDependency
 from vertebra.framework.openapi import OpenAPISpecBuilder
 from vertebra.framework.params import FromHeader, JSONBody

@@ -185,12 +185,14 @@ async def test_mysql_dml_returns_statement_local_insert_id(
         assert await settle(mode, driver.execute_dml(create)) == (0, None)
         insert = "INSERT INTO dml_items (id, label) VALUES (:id, :label)"
         assert await settle(mode, driver.execute_dml(insert, {"label": "first", "id": 42})) == (1, 42)
-        assert driver.lastrowid == 42
+        first_insert_id = driver.lastrowid
+        assert first_insert_id == 42
         for label, expected_id in (("b", 43), ("c", 44)):
             assert await settle(mode, driver.execute_dml("INSERT INTO dml_items (label) VALUES (?)", (label,))) == (
                 1,
                 expected_id,
             )
+            assert driver.lastrowid == expected_id
         assert await settle(mode, driver.execute_dml("UPDATE dml_items SET label = ?", ("done",))) == (3, None)
         assert driver.lastrowid is None
     finally:

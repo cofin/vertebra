@@ -1,11 +1,10 @@
 """Unit tests for SecurityPlugin composition, JWT/JWKS/IAP authentication, and guard wiring."""
 
-from __future__ import annotations
-
 import json
 import os
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -14,7 +13,7 @@ from typing import Any
 
 import jwt as pyjwt
 import pytest
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec
 from jwt.algorithms import ECAlgorithm
 
 import vertebra.framework.security._config as security_config_mod
@@ -26,13 +25,14 @@ from tests.unit.framework.security._security_doubles import (
     _JWT_ISSUER,
     _JWT_SECRET,
     _hs256_token,
+    _rsa_pair,
     _status_route,
 )
 from vertebra._vertebra import HttpResponse, Request
 from vertebra.agent.core.context import CallerIdentity, LoweredHeaders
 from vertebra.agent.core.identity import IAP_ISSUER, IdentityRequest
 from vertebra.framework import NotAuthorizedException, TooManyRequestsException, get, post
-from vertebra.framework._app import Vertebra, _make_handler_id
+from vertebra.framework.app import Vertebra, _make_handler_id
 from vertebra.framework.auth.local import LocalAccessTokenIssuer
 from vertebra.framework.di import DIContext, Provider, TypeDependency
 from vertebra.framework.procedures import query
@@ -64,6 +64,7 @@ from vertebra.framework.security import (
     required,
     requires_role,
 )
+from vertebra.framework.security._plugin import mechanisms
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.testing import AsyncTestClient, SyncTestClient
@@ -293,11 +294,7 @@ def test_security_plugin_jwt_auth_maps_claims_and_downgrades_on_excluded_path(
 @pytest.mark.anyio
 async def test_security_plugin_jwks_and_non_shadowing_user_principal_provider() -> None:
     """SecurityPlugin verifies async JWKS tokens and composes a user-registered Principal provider."""
-    rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    jwk_doc = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(rsa_priv.public_key()))
-    jwk_doc["kid"] = "sec-rsa-1"
-    jwk_doc["alg"] = "RS256"
-    jwk_doc["use"] = "sig"
+    rsa_priv, jwk_doc = _rsa_pair("sec-rsa-1")
 
     requester = StubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [jwk_doc]})))
     verifier = JWKSVerifier(
@@ -340,8 +337,10 @@ async def test_security_plugin_jwks_and_non_shadowing_user_principal_provider() 
 
     @composed_app.get("/admin-only", guards=[requires_role("admin")])
     def admin_only(sec_ctx: TypeDependency[SecurityContext]) -> dict[str, str]:
-        assert sec_ctx.principal is custom_principal
-        return {"subject": sec_ctx.principal.subject}
+        principal = sec_ctx.principal
+        assert principal is not None
+        assert principal is custom_principal
+        return {"subject": principal.subject}
 
     admin_spec = compile_handler_spec(composed_app._handlers[_make_handler_id("GET", "/admin-only")])
     assert admin_spec.invoker(Request.from_parts("GET", "/admin-only", b"")) == {"subject": "custom-admin"}
@@ -415,7 +414,7 @@ def _es256_jwks_verifier(
 ) -> tuple[JWKSVerifier, ec.EllipticCurvePrivateKey]:
     """Return a JWKSVerifier answering from an in-process key set, with the matching ES256 private key."""
     private_key = ec.generate_private_key(ec.SECP256R1())
-    jwk_doc = json.loads(pyjwt.algorithms.ECAlgorithm.to_jwk(private_key.public_key()))
+    jwk_doc = json.loads(ECAlgorithm.to_jwk(private_key.public_key()))
     jwk_doc.update(kid=_JWKS_KEY_ID, alg="ES256", use="sig")
     requester = StubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [jwk_doc]})))
     config = JWKSConfig(
@@ -801,7 +800,8 @@ async def test_multi_iap_and_no_credentials_fallthrough() -> None:
         algorithm="HS256",
     )
 
-    principal_from_b = await plugin._resolve_principal_async(
+    principal_from_b = await mechanisms.resolve_principal_async(
+        plugin,
         {"x-proxy-a-jwt": empty_sub_token_a, "x-proxy-b-jwt": valid_token_b},
         excluded=False,
         raw_path="/mcp?x=1",
@@ -809,7 +809,8 @@ async def test_multi_iap_and_no_credentials_fallthrough() -> None:
     assert principal_from_b is not None
     assert principal_from_b.subject == "user-from-b"
 
-    principal_from_bearer = await plugin._resolve_principal_async(
+    principal_from_bearer = await mechanisms.resolve_principal_async(
+        plugin,
         {"x-proxy-a-jwt": empty_sub_token_a, "authorization": f"Bearer {bearer_tok}"},
         excluded=False,
         raw_path="/mcp",
@@ -818,7 +819,8 @@ async def test_multi_iap_and_no_credentials_fallthrough() -> None:
     assert principal_from_bearer.subject == "bearer-user"
 
     with pytest.raises(NotAuthorizedException):
-        await plugin._resolve_principal_async(
+        await mechanisms.resolve_principal_async(
+            plugin,
             {"x-proxy-b-jwt": "not-a-valid-jwt", "authorization": f"Bearer {bearer_tok}"},
             excluded=False,
             raw_path="/mcp",
@@ -831,7 +833,8 @@ async def test_multi_iap_and_no_credentials_fallthrough() -> None:
             raise NoCredentials
 
     custom_plugin = SecurityPlugin(iap_source=_FallthroughSource(), jwt_auth=JWTAuthGuard(hmac_secret, audience="svc"))
-    resolved = custom_plugin._resolve_principal_sync(
+    resolved = mechanisms.resolve_principal_sync(
+        custom_plugin,
         {"x-custom-jwt": "empty", "authorization": f"Bearer {bearer_tok}"},
         excluded=False,
     )
@@ -857,7 +860,7 @@ def test_lowered_headers_duplicate_iap_rejected_by_plugin() -> None:
         lowered=True,
     )
     with pytest.raises(NotAuthorizedException):
-        plugin._resolve_principal_sync(headers, excluded=False)
+        mechanisms.resolve_principal_sync(plugin, headers, excluded=False)
 
 
 def test_security_plugin_precomputes_exclude_patterns_once() -> None:
@@ -984,23 +987,29 @@ async def test_security_plugin_token_cookies_properties_di_and_lazy_config_impor
         [
             sys.executable,
             "-c",
-            (
-                "import sys, vertebra.framework.security._config; "
-                "forbidden = ("
-                "'vertebra.framework.security.refresh_tokens', "
-                "'vertebra.framework.security._refresh_stores', "
-                "'vertebra.framework.stores'"
-                "); "
-                "loaded = [m for m in forbidden if m in sys.modules]; "
-                "assert not loaded, loaded; "
-                "import vertebra.framework.security.plugin; "
-                "forbidden = ("
-                "'vertebra.framework.security.refresh_tokens', "
-                "'vertebra.framework.security._refresh_stores', "
-                "'vertebra.framework.security._token_endpoints'"
-                "); "
-                "loaded = [m for m in forbidden if m in sys.modules]; "
-                "assert not loaded, loaded"
+            textwrap.dedent(
+                """
+                import sys
+
+                import vertebra.framework.security._config
+
+                forbidden = {
+                    "vertebra.framework.security._plugin.token_routes",
+                    "vertebra.framework.security.refresh_tokens",
+                    "vertebra.framework.security._refresh_stores",
+                    "vertebra.framework.stores",
+                }
+                assert not (loaded := forbidden.intersection(sys.modules)), loaded
+
+                from vertebra.framework.security._plugin import SecurityPlugin
+                from vertebra.framework.security.operations import FixedWindowOperationRateLimiter
+
+                SecurityPlugin()
+                assert not (loaded := forbidden.intersection(sys.modules)), loaded
+
+                FixedWindowOperationRateLimiter()
+                assert "vertebra.framework.stores" in sys.modules
+                """
             ),
         ],
         check=False,

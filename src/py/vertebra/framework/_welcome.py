@@ -26,7 +26,7 @@ from vertebra.utils.config_tools import get_env, is_env_set
 from vertebra.utils.humanize import pluralize
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
 
 __all__ = (
     "WelcomePageRenderer",

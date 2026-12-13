@@ -14,7 +14,7 @@ from vertebra import wasm as wasm_mod
 from vertebra._vertebra import Request
 from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.serializers import encode_msgpack_bytes
+from vertebra.utils.serializers import TypeCodecRegistry, encode_msgpack_bytes
 from vertebra.wasm import (
     WASM_MAGIC_HEADER,
     WASMExecutionError,
@@ -944,7 +944,7 @@ def test_wasm_arena_detaches_aliased_memoryview_for_any_return_type(
         WASMModuleConfig(name="alias_guest", wasm_source=WASM_MAGIC_HEADER),
         exports={"echo": _echo},
     )
-    monkeypatch.setattr(wasm_mod.TypeCodecRegistry, "compile", classmethod(lambda _cls, _t: _PassthroughPlan()))
+    monkeypatch.setattr(TypeCodecRegistry, "compile", classmethod(lambda _cls, _t: _PassthroughPlan()))
 
     caller = getattr(host, call_path)
     first = caller("alias_guest", "echo", MyStruct(id=10, data="alpha"), return_type=Any)

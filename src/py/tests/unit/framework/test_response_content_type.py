@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 import litestar
@@ -14,13 +15,13 @@ import vertebra
 from vertebra._vertebra import Request, Response, init_transport
 from vertebra.framework._exceptions import _UnrenderableMediaTypeError, create_exception_response
 from vertebra.framework.openapi import OpenAPISpecBuilder
-from vertebra.server import _dispatch, _handler_spec, _responses
+from vertebra.server import _dispatch, _handler_spec, responses
 from vertebra.server import worker as worker_mod
 from vertebra.server._dispatch import dispatch_batch, partition_batch
 from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_sync
 from vertebra.server._handler_spec import compile_handler_table
 from vertebra.server._loops import EventLoopPool
-from vertebra.server._responses import (
+from vertebra.server.responses import (
     ResponseContentType,
     _await_async_item,
     _encode_content_type_header,
@@ -235,7 +236,7 @@ def test_worker_sync_dispatch_sends_route_content_type(
     """The worker's batched raw submit path carries the route ``content-type`` header."""
     submitted: list[tuple[Any, ...]] = []
     monkeypatch.setattr(_dispatch, "submit_batch_raw", submitted.extend)
-    monkeypatch.setattr(worker_mod, "submit_batch_raw", submitted.extend)
+    monkeypatch.setattr(worker_mod.runner, "submit_batch_raw", submitted.extend)
 
     def handler() -> Any:
         return value
@@ -291,7 +292,7 @@ def test_worker_async_dispatch_returns_route_content_type(
         return len(items)
 
     monkeypatch.setattr(_dispatch, "drive_native_batch", drive)
-    monkeypatch.setattr(worker_mod, "drive_native_batch", drive)
+    monkeypatch.setattr(worker_mod.runner, "drive_native_batch", drive)
 
     async def handler() -> Any:
         return value
@@ -347,7 +348,7 @@ def test_worker_sync_dispatch_answers_500_for_unsupported_media_type(
     """A result the route media type cannot encode becomes a 500 on the batched raw submit path."""
     raw_items: list[tuple[Any, ...]] = []
     responses: list[Any] = []
-    for module in (_dispatch, worker_mod):
+    for module in (_dispatch, worker_mod.runner):
         monkeypatch.setattr(module, "submit_batch_raw", raw_items.extend)
         monkeypatch.setattr(module, "submit_response", responses.append)
 
@@ -394,10 +395,9 @@ class _UnmatchedValue:
     """Custom non-native type without a registered encoder."""
 
 
+@dataclass
 class _UnhashableEncoder:
     """Callable encoder with ``__hash__ = None`` to exercise one-shot encoder fallback."""
-
-    __hash__ = None
 
     def __call__(self, value: _CustomId) -> str:
         return f"unhashable:{value.value}"
@@ -703,7 +703,7 @@ def test_worker_async_unrenderable_500_via_real_drive_native_batch(
             captured.append(resp)
         return resp
 
-    monkeypatch.setattr(_responses, "handle_exception_sync", spy_handle_exception_sync)
+    monkeypatch.setattr(responses.coercion, "handle_exception_sync", spy_handle_exception_sync)
 
     async def handler() -> Any:
         return {"a": 1}
@@ -744,7 +744,7 @@ def test_worker_async_msgpack_with_type_encoders_via_await_async_item(
         msg = "type_encoders routes must not use drive_native_batch"
         raise AssertionError(msg)
 
-    for module in (_dispatch, worker_mod):
+    for module in (_dispatch, worker_mod.runner):
         monkeypatch.setattr(module, "drive_native_batch", forbid_drive)
         monkeypatch.setattr(module, "submit_response", submitted.append)
 

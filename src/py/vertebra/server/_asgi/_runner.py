@@ -38,7 +38,7 @@ from vertebra.server._asgi._queues import (
 from vertebra.server._fastpath import PayloadTooLargeError, attach_framework_fastpath
 from vertebra.server._fastpath_core import get_attached_fastpath
 from vertebra.server._loops import EventLoopPool
-from vertebra.server._responses import submit_response as _native_submit_response
+from vertebra.server.responses import submit_response as _native_submit_response
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (

@@ -223,7 +223,7 @@ fn build_route_table_from_app(py: Python<'_>, app: &Bound<'_, PyAny>) -> PyResul
 
     let app_obj = if app.getattr("handler_index").is_err() && app.is_callable() {
         info!("wrapping raw callable app in ASGI adapter");
-        let app_mod = py.import("vertebra.framework._app")?;
+        let app_mod = py.import("vertebra.framework.app")?;
         let wrapped = app_mod.getattr("Vertebra")?.call0()?;
         wrapped.getattr("mount")?.call1(("/", app))?;
         wrapped
@@ -496,7 +496,7 @@ fn spawn_python_workers(
         let app = preloaded_app.into_bound(py);
 
         let app_obj = if app.getattr("handler_index").is_err() && app.is_callable() {
-            let app_mod = py.import("vertebra.framework._app")?;
+            let app_mod = py.import("vertebra.framework.app")?;
             let wrapped = app_mod.getattr("Vertebra")?.call0()?;
             wrapped.getattr("mount")?.call1(("/", &app))?;
             wrapped

@@ -60,8 +60,8 @@ from vertebra.extensions.alchemy import (
     normalize_alchemy_url,
 )
 from vertebra.extensions.alchemy.cli import db_group
-from vertebra.framework._app import Vertebra
 from vertebra.framework._plugins import CLIPluginProtocol, InitPluginProtocol, OpenAPISchemaPlugin
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Dependency, DIContext, NamedDependency, TypeDependency
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.problem_details import PROBLEM_DETAILS_MEDIA_TYPE

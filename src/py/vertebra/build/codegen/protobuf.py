@@ -25,7 +25,7 @@ from vertebra.build.codegen._ir import (
 )
 from vertebra.build.codegen._json_schema import resolve_parameter_node
 from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.procedures import ProcedureRouter
 from vertebra.utils.text import pascalize, snake_case
 

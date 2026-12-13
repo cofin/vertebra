@@ -33,7 +33,7 @@ from vertebra.server._dispatch import (
 from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
 from vertebra.server._loops import EventLoopPool
-from vertebra.server._responses import (
+from vertebra.server.responses import (
     _DIRECT_SUBMIT_TYPES,
     _await_async_item,
     _dispatch_special_return,
@@ -270,7 +270,7 @@ async def test_background_response_multiple_tasks_and_exception_isolation(caplog
         tag="from-async",
     )
 
-    with caplog.at_level(logging.ERROR, logger="vertebra.server._responses"):
+    with caplog.at_level(logging.ERROR, logger="vertebra.server.responses"):
         async with AsyncTestClient(app) as client:
             res_async = await client.post("/multi")
             assert res_async.status_code == 202
@@ -293,7 +293,7 @@ def test_background_response_multiple_tasks_and_exception_isolation_sync(caplog:
         tag="from-sync",
     )
 
-    with caplog.at_level(logging.ERROR, logger="vertebra.server._responses"), SyncTestClient(app) as sync_client:
+    with caplog.at_level(logging.ERROR, logger="vertebra.server.responses"), SyncTestClient(app) as sync_client:
         res_sync = sync_client.post("/multi")
         assert res_sync.status_code == 202
         assert res_sync.headers.get("x-multi") == "from-sync"
@@ -308,7 +308,7 @@ def test_background_response_multiple_tasks_and_exception_isolation_sync(caplog:
 
 @pytest.mark.anyio
 async def test_live_responses_submits_before_executing_background_tasks() -> None:
-    """Verify _responses.py submits the HTTP response strictly before running BackgroundResponse tasks."""
+    """Verify the server submits the HTTP response strictly before running BackgroundResponse tasks."""
     async_order: list[str] = []
     submitted_async: list[Response] = []
 
@@ -409,7 +409,7 @@ async def test_live_responses_submits_before_executing_background_tasks() -> Non
 
 @pytest.mark.anyio
 async def test_async_on_direct_submit_hook_awaited_without_runtime_warnings() -> None:
-    """Verify _responses.py awaits async on_direct_submit hooks cleanly with zero RuntimeWarnings."""
+    """Verify the server awaits async on_direct_submit hooks cleanly with zero RuntimeWarnings."""
     events: list[tuple[str, int, int]] = []
     hook = _AsyncDirectSubmitHook(events)
     ctx = ExceptionDispatchContext(before_send=(hook,))
@@ -724,7 +724,7 @@ async def test_background_response_worker_app_and_route_middleware_runs_after_su
         events.append("submit")
         submitted.append(response)
 
-    with caplog.at_level(logging.ERROR, logger="vertebra.server._responses"):
+    with caplog.at_level(logging.ERROR, logger="vertebra.server.responses"):
         req = Request.from_parts("POST", "/stacked", request_id=501, handler_id=hid, app=app)
         await _run_worker_middleware_request(pipeline, req, worker._exception_context, record_submit)
 

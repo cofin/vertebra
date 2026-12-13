@@ -16,10 +16,10 @@ from vertebra import (
 )
 from vertebra._vertebra import Response
 from vertebra.framework import openapi as openapi_module
-from vertebra.framework._app import _make_handler_id
 from vertebra.framework._plugins import FieldDefinition
 from vertebra.framework._router import Controller, Route, Router, get, post, websocket
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import _make_handler_id
 from vertebra.framework.asyncapi import (
     AsyncAPIConfig,
     AsyncAPIPlugin,
@@ -42,6 +42,7 @@ from vertebra.framework.openapi import (
 )
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 from vertebra.framework.ssr import SSRFrame
+from vertebra.utils.serializers import schema_components
 
 
 class RequestContext(msgspec.Struct):
@@ -869,7 +870,6 @@ def test_openapi_from_app_batches_schema_components_with_custom_plugin_priority(
         openapi_config=cfg,
     )
 
-    real_schema_components = openapi_module.schema_components
     recorded_batches: list[tuple[Any, ...]] = []
 
     def spy_schema_components(
@@ -880,7 +880,7 @@ def test_openapi_from_app_batches_schema_components_with_custom_plugin_priority(
     ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
         batch = tuple(types)
         recorded_batches.append(batch)
-        return real_schema_components(batch, schema_hook=schema_hook, ref_template=ref_template)
+        return schema_components(batch, schema_hook=schema_hook, ref_template=ref_template)
 
     monkeypatch.setattr(openapi_module, "schema_components", spy_schema_components)
 

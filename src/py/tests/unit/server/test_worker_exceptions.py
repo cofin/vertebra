@@ -8,18 +8,18 @@ from typing import Any
 import msgspec
 import pytest
 
-import vertebra.server._responses as responses_mod
 import vertebra.server.worker as worker_mod
 from vertebra._vertebra import Request, Response, init_transport
-from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import HTTPException, NotFoundException
 from vertebra.framework._router import get
+from vertebra.framework.app import Vertebra
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsException, ProblemDetailsPlugin
 from vertebra.server._exception_policy import handle_exception_sync
 from vertebra.server._handler_spec import HandlerSpec, compile_handler_table
 from vertebra.server._loops import EventLoopPool
-from vertebra.server._responses import _format_default_native_error
+from vertebra.server.responses import _format_default_native_error
+from vertebra.server.responses import coercion as responses_mod
 from vertebra.server.worker import Worker
 from vertebra.utils.serializers import decode_json
 
@@ -132,10 +132,10 @@ def _process(
                 harness.raw.append((req_id, status, result))
         return len(items)
 
-    monkeypatch.setattr(worker_mod, "submit_response", harness.responses.append)
-    monkeypatch.setattr(worker_mod, "submit_response_raw", fake_submit_response_raw)
-    monkeypatch.setattr(worker_mod, "submit_batch_raw", fake_submit_batch_raw)
-    monkeypatch.setattr(worker_mod, "drive_native_batch", fake_drive_native_batch)
+    monkeypatch.setattr(worker_mod.runner, "submit_response", harness.responses.append)
+    monkeypatch.setattr(worker_mod.runner, "submit_response_raw", fake_submit_response_raw)
+    monkeypatch.setattr(worker_mod.runner, "submit_batch_raw", fake_submit_batch_raw)
+    monkeypatch.setattr(worker_mod.runner, "drive_native_batch", fake_drive_native_batch)
 
     try:
         worker._process_batch(

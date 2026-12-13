@@ -35,9 +35,9 @@ from vertebra._vertebra import HttpResponse, Request, Response
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.framework import MsgspecDIPlugin, NoRouteMatchFoundException, RouteNameCollisionError
-from vertebra.framework._app import HandlerInfo, State, _make_handler_id
 from vertebra.framework._router import Controller, Route, Router, get, handler_id, post, route, websocket
 from vertebra.framework._websocket import WebSocket
+from vertebra.framework.app import HandlerInfo, State, _make_handler_id
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader
 from vertebra.framework.di import (
     NamedDependency,

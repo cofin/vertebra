@@ -1,7 +1,5 @@
 """Unit tests for Vertebra OpenTelemetry trace context, span ring, pool, and event-loop recorders."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import importlib
@@ -34,7 +32,7 @@ from vertebra.telemetry import (
 )
 from vertebra.telemetry.otel import DbPoolMetricSample, DbPoolRecorder
 from vertebra.telemetry.plugin import TelemetryConfig
-from vertebra.testing._client import _CapturedDirectResult
+from vertebra.testing._capture import _CapturedDirectResult
 from vertebra.utils.module_loader import reset_dependency_cache
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 

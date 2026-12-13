@@ -11,7 +11,6 @@ import pytest
 from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
 from tests.unit.agent.a2a._doubles import _sample_card, caller, message
 from vertebra.agent.a2a import A2AHttpHandler
-from vertebra.agent.a2a import service as service_module
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import (
     A2ASendOptions,
@@ -30,6 +29,7 @@ from vertebra.agent.a2a.service import (
     UNSUPPORTED_OPERATION,
     A2AService,
     A2ATaskStore,
+    streaming,
 )
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
@@ -634,8 +634,8 @@ async def test_stream_event_is_encoded_once_per_publish(monkeypatch: pytest.Monk
             decoded.append(value)
         return decode(value, **kwargs)
 
-    monkeypatch.setattr(service_module, "encode_json_bytes", counting_encode)
-    monkeypatch.setattr(service_module, "decode_json", counting_decode)
+    monkeypatch.setattr(streaming, "encode_json_bytes", counting_encode)
+    monkeypatch.setattr(streaming, "decode_json", counting_decode)
     artifacts = tuple(Artifact(artifact_id=str(index), parts=(TextPart(text="x"),)) for index in range(3))
 
     async def execute(
@@ -712,7 +712,7 @@ async def test_list_tasks_total_counts_filtered_tasks(context_id: str | None, ex
 
 @pytest.fixture
 def a2a_hub(monkeypatch: pytest.MonkeyPatch) -> Any:
-    with HubCapture(monkeypatch, service_module) as capture:
+    with HubCapture(monkeypatch, streaming) as capture:
         yield capture
 
 
@@ -793,7 +793,9 @@ async def test_wire_stream_pause_publish_and_eviction_close_its_topic(a2a_hub: A
     service.task_store.save(Task(task_id="t1", status=TaskStatus(state="working"), owner_id=owner), owner)
     stream_id = service.open_wire_stream("t1", owner, "0.3")
     a2a_hub.frames()
-    service._publish_event("t1", TaskStatusUpdateEvent(task_id="t1", status=TaskStatus(state="input-required")))
+    streaming.publish_event(
+        service, "t1", TaskStatusUpdateEvent(task_id="t1", status=TaskStatus(state="input-required"))
+    )
     (published,) = [frame for frame in a2a_hub.frames() if frame["op"] == "event"]
     assert published["topic"] == f"a2a:{stream_id}"
     assert published["pause"] is True
@@ -806,7 +808,7 @@ async def test_publish_event_without_wire_streams_sends_nothing_to_the_hub(a2a_h
     """A task with no hub stream attached publishes no hub frame."""
     service = A2AService()
     service.mark_native_mount()
-    service._publish_event("t2", TaskStatusUpdateEvent(task_id="t2", status=TaskStatus(state="working")))
+    streaming.publish_event(service, "t2", TaskStatusUpdateEvent(task_id="t2", status=TaskStatus(state="working")))
     assert a2a_hub.frames() == []
 
 
@@ -1080,11 +1082,13 @@ async def test_a2a_stream_cleanup_releases_broker_subscriptions_on_abort(
             owner_id="tenant-a:alice",
         )
         service.task_store.save(working_task, "tenant-a:alice")
-        first_published = service._publish_event(
+        first_published = streaming.publish_event(
+            service,
             task_id,
             TaskStatusUpdateEvent(task_id=task_id, status=working_task.status, final=False),
         )
-        service._publish_event(
+        streaming.publish_event(
+            service,
             task_id,
             TaskStatusUpdateEvent(task_id=task_id, status=working_task.status, final=False),
         )

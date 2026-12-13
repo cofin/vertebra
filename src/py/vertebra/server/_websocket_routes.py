@@ -8,7 +8,6 @@ from urllib.parse import urlsplit
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import HTTPException, WebSocketException
 from vertebra.framework._router import (
     WEBSOCKET_METHOD,
@@ -26,9 +25,10 @@ from vertebra.framework._websocket import (
     WebSocket,
     _truncate_close_reason,
 )
+from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware._builtin import _split_host_and_port
+from vertebra.framework.security._plugin import _SECURITY_CONTEXT_STATE_KEY, SecurityPlugin
 from vertebra.framework.security._policy import SecurityRuntimePlan
-from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY, SecurityPlugin
 from vertebra.framework.security.websocket import (
     extract_websocket_handshake,
     security_context_from_connect_authorization,

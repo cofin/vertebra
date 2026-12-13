@@ -11,7 +11,6 @@ from typing import Annotated, Any, AnyStr, Literal, Union, cast, get_args, get_o
 import msgspec
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework._app import State
 from vertebra.framework._exceptions import HTTPException
 from vertebra.framework._router import (
     WEBSOCKET_METHOD,
@@ -19,6 +18,7 @@ from vertebra.framework._router import (
     Route,
     _compile_path_extractor,
 )
+from vertebra.framework.app import State
 from vertebra.framework.di import (
     DependencyKey,
     DIContext,
@@ -57,7 +57,7 @@ from vertebra.server._guards import (
     _compile_guard_plans,
     _GuardPlan,
 )
-from vertebra.server._responses import (
+from vertebra.server.responses import (
     _DEFAULT_CONTENT_TYPE,
     _DEFAULT_EXCEPTION_CONTEXT,
     _JSON_MEDIA_TYPE,

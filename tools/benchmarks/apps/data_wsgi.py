@@ -17,7 +17,7 @@ from tools.benchmarks.apps._data_backend import (
     clamp_query_count,
     get_default_backend,
 )
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = (

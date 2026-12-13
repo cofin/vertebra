@@ -8,7 +8,7 @@ import json
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -881,7 +881,9 @@ class _RecordingSpannerAsyncNative:
         )
 
     @asynccontextmanager
-    async def snapshot(self, staleness: StalenessBound | None = None, *, multi_use: bool = True) -> Any:
+    async def snapshot(
+        self, staleness: StalenessBound | None = None, *, multi_use: bool = True
+    ) -> AsyncIterator[_RecordingAsyncSnapshot]:
         snap = _RecordingAsyncSnapshot(self, staleness)
         self.calls.append(("snapshot", (staleness, multi_use), {}))
         try:
@@ -1141,7 +1143,7 @@ def test_spanner_async_provide_session_and_driver() -> None:
             assert rw.in_transaction is True
             assert await rw.execute_partitioned_dml("DELETE FROM users WHERE TRUE") == 4
             job = await rw.load_from_arrow("users", pa.table({"id": [10, 20]}), overwrite=True)
-            assert job.telemetry["rows_processed"] == 2
+            assert job.telemetry.get("rows_processed") == 2
             load_call = [c for c in async_native.calls if c[0] == "load_from_arrow"][-1]
             assert load_call[2]["upsert"] is False
             with pytest.raises(NotSupportedError, match="savepoints"):
@@ -1201,7 +1203,7 @@ def test_spanner_statement_stack_batch_dml_and_arrow_bridge() -> None:
     tbl = pa.table({"id": [1, 2, 3]})
     job = drv.load_from_arrow("events", tbl, overwrite=False)
     assert job.status == "completed"
-    assert job.telemetry["rows_processed"] == 3
+    assert job.telemetry.get("rows_processed") == 3
     load_call = [c for c in native.calls if c[0] == "load_from_arrow"][-1]
     assert load_call[2]["upsert"] is True
 
@@ -1240,8 +1242,8 @@ def test_spanner_data_dictionary_capabilities() -> None:
 
     google_cols = sync_dd.get_columns(google_sync_drv, table="users")
     spangres_cols = spangres_dd.get_columns(spangres_sync_drv, table="users")
-    assert len(google_cols) == 1 and google_cols[0]["column_name"] == "id"
-    assert len(spangres_cols) == 1 and spangres_cols[0]["column_name"] == "id"
+    assert len(google_cols) == 1 and google_cols[0].get("column_name") == "id"
+    assert len(spangres_cols) == 1 and spangres_cols[0].get("column_name") == "id"
     assert any("INFORMATION_SCHEMA.COLUMNS" in c[1][0].upper() for c in google_native.calls)
     assert any("INFORMATION_SCHEMA.COLUMNS" in c[1][0].upper() for c in spangres_native.calls)
 
@@ -1553,7 +1555,7 @@ def test_spanner_select_to_storage_streaming(tmp_path: Path) -> None:
         sync_job = sync_drv.select_to_storage("SELECT id, name FROM users", sync_out, format_hint="parquet")
     assert sync_job.status == "completed"
     assert sync_out.exists()
-    assert sync_job.telemetry["rows_processed"] == 2
+    assert sync_job.telemetry.get("rows_processed") == 2
 
     async_native = _RecordingSpannerAsyncNative()
     async_native.description_cols = ["id", "name"]
@@ -1573,11 +1575,16 @@ def test_spanner_select_to_storage_streaming(tmp_path: Path) -> None:
     async_job = asyncio.run(_run_async())
     assert async_job.status == "completed"
     assert async_out.exists()
-    assert async_job.telemetry["rows_processed"] == 1
+    assert async_job.telemetry.get("rows_processed") == 1
+
+
+type _SpannerProjection = tuple[list[tuple[int]], tuple[str]]
 
 
 class _CountingSpannerConnection:
     """Minimal Spanner connection double issuing counting sync or async cursors."""
+
+    execute_with_description: Callable[[str, tuple[int]], _SpannerProjection | Awaitable[_SpannerProjection]]
 
     def __init__(
         self,
@@ -1623,7 +1630,7 @@ async def test_spanner_cached_bound_calls_respect_session(mode: Literal["sync", 
     )
     calls: list[tuple[str, Any]] = []
 
-    def fetch(sql: str, params: Any) -> tuple[list[tuple[int]], tuple[str]]:
+    def fetch(sql: str, params: tuple[int]) -> _SpannerProjection:
         calls.append(("fetch", params))
         return [(2,)], ("a",)
 
@@ -1631,7 +1638,7 @@ async def test_spanner_cached_bound_calls_respect_session(mode: Literal["sync", 
         calls.append(("dml", params))
         return 3 if dml_method == "execute" else (3, 99)
 
-    async def async_fetch(sql: str, params: Any) -> tuple[list[tuple[int]], tuple[str]]:
+    async def async_fetch(sql: str, params: tuple[int]) -> _SpannerProjection:
         return fetch(sql, params)
 
     async def async_dml(sql: str, params: Any) -> int | tuple[int, int]:

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from vertebra.framework import live as live_mod
-from vertebra.framework._app import State
+from vertebra.framework.app import State
 from vertebra.framework.live import (
     HybridLogicalClock,
     LiveState,

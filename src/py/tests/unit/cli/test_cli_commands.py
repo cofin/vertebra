@@ -39,9 +39,9 @@ from vertebra.cli.plugin_registry import (
 )
 from vertebra.cli.theme import Console
 from vertebra.extensions.litestar.plugin import VertebraPlugin
-from vertebra.framework._app import _make_handler_id
 from vertebra.framework._plugins import CLIPlugin as FrameworkCLIPlugin
 from vertebra.framework._plugins import CLIPluginProtocol as FrameworkCLIPluginProtocol
+from vertebra.framework.app import _make_handler_id
 from vertebra.server._handler_spec import compile_handler_table
 from vertebra.server._mounts import resolve_mount_target
 from vertebra.server.worker import Worker, WorkerStartupError
@@ -714,8 +714,8 @@ def test_supervisor_worker_startup_error_chains_cause_without_pre_raise_logging(
 ) -> None:
     """Verify Worker.run chains the root cause on WorkerStartupError and emits zero error records itself."""
     monkeypatch.setenv("VERTEBRA_LIFESPAN_TIMEOUT", "0.05")
-    monkeypatch.setattr("vertebra.server.worker.get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr("vertebra.server.worker.get_batch", lambda _timeout: [])
+    monkeypatch.setattr("vertebra.server.worker.runtime.get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr("vertebra.server.worker.runner.get_batch", lambda _timeout: [])
 
     worker = Worker({}, mounts=[mount], max_batches=1)
     with caplog.at_level(logging.DEBUG, logger="vertebra.server.worker"), pytest.raises(WorkerStartupError) as exc_info:

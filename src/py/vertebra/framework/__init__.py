@@ -33,7 +33,6 @@ if TYPE_CHECKING:
         stores,
         vite,
     )
-    from vertebra.framework._app import State, Vertebra
     from vertebra.framework._config import AppConfig, CrossOriginIsolationPolicy
     from vertebra.framework._exceptions import (
         BadGatewayException,
@@ -102,6 +101,7 @@ if TYPE_CHECKING:
         WelcomeRouteItem,
         WelcomeSnapshot,
     )
+    from vertebra.framework.app import State, Vertebra
     from vertebra.framework.di import (
         Dependency,
         DIContext,
@@ -314,7 +314,7 @@ __all__ = (
 )
 
 __lazy_modules__ = [
-    "vertebra.framework._app",
+    "vertebra.framework.app",
     "vertebra.framework._config",
     "vertebra.framework._exceptions",
     "vertebra.framework._plugins",
@@ -429,7 +429,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "Session": ("vertebra.framework.sessions", "Session"),
     "SessionPlugin": ("vertebra.framework.sessions", "SessionPlugin"),
     "SkipValidation": ("vertebra.framework.params", "SkipValidation"),
-    "State": ("vertebra.framework._app", "State"),
+    "State": ("vertebra.framework.app", "State"),
     "StaticFilesConfig": ("vertebra.framework.static", "StaticFilesConfig"),
     "StaticFilesPlugin": ("vertebra.framework.static", "StaticFilesPlugin"),
     "TooManyRequestsException": ("vertebra.framework._exceptions", "TooManyRequestsException"),
@@ -437,7 +437,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "UnprocessableEntityException": ("vertebra.framework._exceptions", "UnprocessableEntityException"),
     "UnsupportedMediaTypeException": ("vertebra.framework._exceptions", "UnsupportedMediaTypeException"),
     "ValidationException": ("vertebra.framework._exceptions", "ValidationException"),
-    "Vertebra": ("vertebra.framework._app", "Vertebra"),
+    "Vertebra": ("vertebra.framework.app", "Vertebra"),
     "WebSocket": ("vertebra.framework._websocket", "WebSocket"),
     "WebSocketDisconnect": ("vertebra.framework._exceptions", "WebSocketDisconnect"),
     "WebSocketException": ("vertebra.framework._exceptions", "WebSocketException"),

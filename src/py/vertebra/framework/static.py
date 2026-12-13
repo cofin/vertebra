@@ -24,8 +24,8 @@ from vertebra.framework._router import Route
 from vertebra.server._offload import StaticMountOffloadSpec
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.app import Vertebra
     from vertebra.framework.middleware._types import NextHandler
 
 __all__ = (

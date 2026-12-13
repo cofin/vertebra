@@ -18,7 +18,7 @@ from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
 from vertebra.extensions.sqlspec.store import SQLSpecStore
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.storage import MemoryConfig, StoragePlugin
 from vertebra.framework.stores import (
     AtomicKeyValueStoreProtocol,
@@ -327,8 +327,8 @@ def test_vertebra_mount_and_build_offload_plan_with_deferred_server_modules() ->
     bare_app = Vertebra()
     assert bare_app.build_offload_plan() is None
 
-    bare_app.mount("/sub", "vertebra.framework._app:Vertebra", lazy=True)
-    assert bare_app.mounts == (("/sub", "vertebra.framework._app:Vertebra", "auto"),)
+    bare_app.mount("/sub", "vertebra.framework.app:Vertebra", lazy=True)
+    assert bare_app.mounts == (("/sub", "vertebra.framework.app:Vertebra", "auto"),)
 
     with pytest.raises(ValueError, match="module:attr"):
         bare_app.mount("/bad", "invalid-target-without-colon", lazy=True)

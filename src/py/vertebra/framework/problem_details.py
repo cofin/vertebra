@@ -19,7 +19,7 @@ from vertebra.utils.serializers import encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
-    from vertebra.server._responses import _AsyncErrorStub
+    from vertebra.server.responses import _AsyncErrorStub
 
 __all__ = (
     "PROBLEM_DETAILS_MEDIA_TYPE",

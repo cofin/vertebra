@@ -41,7 +41,7 @@ from vertebra.server._exception_policy import (
     handle_exception_sync,
     log_exception_event,
 )
-from vertebra.server._responses import _AsyncErrorStub, _format_default_native_error
+from vertebra.server.responses import _AsyncErrorStub, _format_default_native_error
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import decode_json
 

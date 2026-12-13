@@ -1,33 +1,44 @@
-"""Model Context Protocol clients, multi-transport facade, typed results, and routing header helpers."""
-
-from __future__ import annotations
+"""Streamable HTTP transport for MCP requests, notifications, and subscriptions."""
 
 import asyncio
-import codecs
 import contextlib
 import logging
 import secrets
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
-from typing import Any, Final, Literal, NotRequired, Protocol, Self, TypedDict, cast, runtime_checkable
-from urllib.parse import urlsplit
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from typing import Any, Self, cast
 
 import anyio
 import msgspec
 
 from vertebra import __version__
-from vertebra.agent.core._async import aclose_quietly, maybe_await
-from vertebra.agent.core._validation import (
-    is_disallowed_ip,
-    match_allowed_host,
-    parse_literal_ip,
-    require_non_negative_int,
-    require_positive_finite,
-    require_positive_int,
-    validate_allowed_host_patterns,
+from vertebra.agent.core._async import maybe_await
+from vertebra.agent.core._validation import require_non_negative_int, require_positive_finite
+from vertebra.agent.mcp.client.models import (
+    _INPUT_METHODS,
+    _MAX_PAGINATION_PAGES,
+    _SKILLS,
+    _STATELESS_ERRORS,
+    _TASKS,
+    MCPClientError,
+    MCPInputPending,
+    MCPMode,
+    MCPTask,
+    RootsSpec,
+    _build_handlers_and_capabilities,
+    _build_listen_notifications,
+    _dispatch_client_notification,
+    _events,
+    _header,
+    _InputHandler,
+    _invoke_server_request_handler,
+    _Observer,
+    _read_all_bytes,
+    _response_envelope,
+    _result,
+    _transport_accepts_http_method,
+    mcp_request_headers,
+    validate_mcp_server_url,
 )
-from vertebra.agent.core.context import current_agent_context
-from vertebra.agent.core.jsonrpc import callable_shape
-from vertebra.agent.mcp._sse_text import sse_events
 from vertebra.agent.mcp.models import (
     MCP_LOG_LEVELS,
     MCP_PROTOCOL_VERSION,
@@ -36,338 +47,18 @@ from vertebra.agent.mcp.models import (
 )
 from vertebra.agent.mcp.mrtr import MCPInputRequest, check_request, check_response
 from vertebra.agent.mcp.protocol import (
-    MCP_HTTP_ACCEPT,
-    SESSION_NAME_FIELDS,
     MCPParameterHeaders,
     compile_mcp_parameter_headers,
-    decode_mcp_header_value,
-    encode_mcp_header_value,
     mcp_parameter_headers,
     stateless_request_meta,
 )
-from vertebra.agent.mcp.protocol import (
-    MCP_NAME_FIELDS as CORE_NAME_FIELDS,
-)
-from vertebra.telemetry.genai import inject_w3c_trace_context
 from vertebra.utils.http_client import AsyncHttpClient, HttpResponseStream
-from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
-from vertebra.utils.validation import contains_control_or_whitespace
 
-__all__ = [
-    "CallToolResult",
-    "MCPClient",
-    "MCPClientError",
-    "MCPInputPending",
-    "MCPStreamableHttpClient",
-    "MCPTask",
-    "MCPTransport",
-    "decode_mcp_header_value",
-    "encode_mcp_header_value",
-    "mcp_request_headers",
-    "validate_mcp_server_url",
-]
+__all__ = ("MCPStreamableHttpClient",)
+
 
 logger = logging.getLogger(__name__)
-
-_TASK_METHODS = {f"tasks/{operation}": "taskId" for operation in ("get", "update", "cancel")}
-MCP_NAME_FIELDS = {**CORE_NAME_FIELDS, **_TASK_METHODS}
-
-_INPUT_METHODS: Final[frozenset[str]] = frozenset({"tools/call", "prompts/get", "resources/read"})
-_INPUT_CAPABILITIES: Final[dict[str, str]] = {
-    "roots/list": "roots",
-    "sampling/createMessage": "sampling",
-    "elicitation/create": "elicitation",
-}
-_STATELESS_ERRORS: Final[frozenset[int]] = frozenset({-32020, -32021, -32022})
-_TASKS: Final = "io.modelcontextprotocol/tasks"
-_SKILLS: Final = "io.modelcontextprotocol/skills"
-_MAX_PAGINATION_PAGES: Final = 1000
-_LOCAL_HOSTNAMES: Final[frozenset[str]] = frozenset({"localhost", "localhost.localdomain"})
-
-type MCPMode = Literal["stateless", "session", "auto"]
-type _InputHandler = Callable[[dict[str, Any]], Mapping[str, Any] | Awaitable[Mapping[str, Any]]]
-type _Observer = Callable[[dict[str, Any]], Any]
-type _RootEntry = str | Mapping[str, Any]
-type RootsSpec = (
-    Sequence[_RootEntry]
-    | Callable[..., Sequence[_RootEntry] | Mapping[str, Any] | Awaitable[Sequence[_RootEntry] | Mapping[str, Any]]]
-)
-
-
-class MCPTask(TypedDict):
-    """Validated wire snapshot returned by an MCP task poll."""
-
-    taskId: str
-    """Opaque identifier for the task."""
-    status: Literal["working", "input_required", "completed", "failed", "cancelled"]
-    """Current task lifecycle state."""
-    pollIntervalMs: NotRequired[int]
-    """Minimum time between poll requests in milliseconds."""
-    inputRequests: NotRequired[dict[str, Any]]
-    """Outstanding input requests keyed by server-assigned IDs."""
-    result: NotRequired[dict[str, Any]]
-    """Terminal operation result, when the task completes successfully."""
-
-
-class MCPClientError(RuntimeError):
-    """A transport, protocol, or JSON-RPC error received by the MCP client."""
-
-    def __init__(self, message: str, *, code: int | None = None, status: int | None = None, data: Any = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.status = status
-        self.data = data
-
-
-class MCPInputPending(MCPClientError):
-    """A remote operation needs input the client has not been configured to supply."""
-
-    def __init__(self, result: dict[str, Any]) -> None:
-        super().__init__("MCP operation requires client input")
-        self.result = result
-
-
-class CallToolResult(msgspec.Struct, frozen=True, kw_only=True):
-    """Typed result returned by ``MCPClient.call_tool``."""
-
-    content: tuple[dict[str, Any], ...] = ()
-    """Ordered MCP content blocks returned by the tool."""
-    structured_content: Any = None
-    """Optional structured payload returned in ``structuredContent``."""
-    is_error: bool = False
-    """True when the tool reported an application-level execution error."""
-    meta: dict[str, Any] | None = None
-    """Optional ``_meta`` metadata mapping returned with the tool output."""
-
-    @property
-    def text(self) -> str:
-        """Return all text content blocks joined cleanly by newlines."""
-        parts = [
-            block["text"]
-            for block in self.content
-            if block.get("type") == "text" and isinstance(block.get("text"), str)
-        ]
-        return "\n".join(parts)
-
-    @classmethod
-    def from_raw(cls, payload: Mapping[str, Any]) -> CallToolResult:
-        """Build a typed ``CallToolResult`` from a raw MCP ``tools/call`` dictionary."""
-        raw_content = payload.get("content")
-        content = (
-            tuple(dict(item) for item in raw_content if isinstance(item, Mapping))
-            if isinstance(raw_content, (list, tuple))
-            else ()
-        )
-        structured = (
-            payload.get("structuredContent") if "structuredContent" in payload else payload.get("structured_content")
-        )
-        is_error = bool(payload.get("isError", payload.get("is_error", False)))
-        raw_meta = payload.get("_meta")
-        meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else None
-        return cls(
-            content=content,
-            structured_content=structured,
-            is_error=is_error,
-            meta=meta,
-        )
-
-    def decode[T](self, target_type: type[T]) -> T:
-        """Decode ``structured_content`` or JSON text content into ``target_type``.
-
-        Prefers ``structured_content`` via ``msgspec.convert`` when present, and falls back
-        to decoding ``.text`` via ``vertebra.utils.serializers.decode_json``.
-        """
-        if self.structured_content is not None:
-            return msgspec.convert(self.structured_content, type=target_type)
-        text = self.text
-        if target_type is str:
-            return cast("T", text)
-        if not text.strip():
-            msg = "CallToolResult contains neither structured_content nor text content to decode"
-            raise ValueError(msg)
-        return decode_json(text, type=target_type)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize this result back into a standard MCP ``tools/call`` wire dictionary."""
-        payload: dict[str, Any] = {
-            "content": [dict(block) for block in self.content],
-            "isError": self.is_error,
-        }
-        if self.structured_content is not None:
-            payload["structuredContent"] = self.structured_content
-        if self.meta is not None:
-            payload["_meta"] = dict(self.meta)
-        return payload
-
-
-@runtime_checkable
-class MCPTransport(Protocol):
-    """Structural protocol implemented by every outbound MCP client transport."""
-
-    async def __aenter__(self) -> Self:
-        """Enter the transport lifecycle asynchronously."""
-        ...
-
-    async def __aexit__(self, *exc_info: object) -> None:
-        """Exit the transport lifecycle and release resources."""
-        ...
-
-    async def initialize(self) -> dict[str, Any]:
-        """Initialize or discover the remote MCP endpoint."""
-        ...
-
-    async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
-        """List available tools."""
-        ...
-
-    async def call_tool(
-        self,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-        _meta: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Invoke a named tool and return the raw MCP result mapping."""
-        ...
-
-    async def list_resources(self, cursor: str | None = None) -> dict[str, Any]:
-        """List available static resources."""
-        ...
-
-    async def read_resource(self, uri: str) -> dict[str, Any]:
-        """Read resource contents for ``uri``."""
-        ...
-
-    async def list_resource_templates(self, cursor: str | None = None) -> dict[str, Any]:
-        """List available resource URI templates."""
-        ...
-
-    async def subscribe_resource(self, uri: str) -> dict[str, Any]:
-        """Subscribe to updates for ``uri``."""
-        ...
-
-    async def unsubscribe_resource(self, uri: str) -> dict[str, Any]:
-        """Unsubscribe from updates for ``uri``."""
-        ...
-
-    async def list_prompts(self, cursor: str | None = None) -> dict[str, Any]:
-        """List available prompt templates."""
-        ...
-
-    async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Render a named prompt template."""
-        ...
-
-    async def complete(self, ref: Mapping[str, Any], argument: Mapping[str, Any]) -> dict[str, Any]:
-        """Request argument completion suggestions."""
-        ...
-
-    async def ping(self) -> dict[str, Any]:
-        """Probe liveness of the connected MCP server."""
-        ...
-
-    def subscriptions_listen(
-        self,
-        notifications: Mapping[str, Any] | None = None,
-        *,
-        resource_subscriptions: Sequence[str] | None = None,
-        tools_list_changed: bool | None = None,
-        resources_list_changed: bool | None = None,
-        prompts_list_changed: bool | None = None,
-        task_ids: Sequence[str] | None = None,
-    ) -> AsyncIterator[dict[str, Any]]:
-        """Stream server notifications matching the requested subscription filter."""
-        ...
-
-    async def aclose(self) -> None:
-        """Close the transport and release all underlying resources."""
-        ...
-
-
-def validate_mcp_server_url(
-    url: str,
-    *,
-    allowed_hosts: Sequence[str] | None = None,
-    allow_private_addresses: bool = False,
-) -> str:
-    """Validate an outbound MCP HTTP(S) server URL against scheme, host, and private-address policies.
-
-    Raises:
-        ValueError: When the URL uses an unsupported scheme, contains whitespace/control
-            characters or embedded credentials, fails ``allowed_hosts``, or targets a local or
-            non-global IP address while ``allow_private_addresses`` is False.
-    """
-    if not url or contains_control_or_whitespace(url):
-        msg = f"Invalid MCP server URL: {url!r}"
-        raise ValueError(msg)
-    if allowed_hosts is not None and len(allowed_hosts) > 0:
-        validate_allowed_host_patterns(allowed_hosts, "allowed_hosts")
-    parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        msg = f"MCP server URL must use http or https with a valid hostname: {url!r}"
-        raise ValueError(msg)
-    if parsed.username is not None or parsed.password is not None:
-        msg = f"MCP server URL must not contain embedded credentials: {url!r}"
-        raise ValueError(msg)
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        msg = f"Invalid MCP server URL port: {url!r}"
-        raise ValueError(msg) from exc
-
-    host = parsed.hostname.lower()
-    if allowed_hosts and not match_allowed_host(parsed.netloc, allowed_hosts):
-        msg = f"MCP server host {parsed.netloc!r} is not in allowed_hosts"
-        raise ValueError(msg)
-    if not allow_private_addresses:
-        if host in _LOCAL_HOSTNAMES or host.endswith((".localhost", ".local")):
-            msg = f"MCP server host {host!r} is blocked by private-address policy"
-            raise ValueError(msg)
-        literal_addr = parse_literal_ip(host)
-        if literal_addr is not None and is_disallowed_ip(literal_addr):
-            msg = f"MCP server IP {host!r} is blocked by private-address policy"
-            raise ValueError(msg)
-    return url
-
-
-def mcp_request_headers(
-    payload: bytes | Mapping[str, Any],
-    *,
-    protocol_version: str | None = MCP_PROTOCOL_VERSION,
-    session_id: str | None = None,
-    bearer_token: str | None = None,
-    trace_context: Any | None = None,
-) -> dict[str, str]:
-    """Derive Streamable HTTP headers from the request and selected protocol era."""
-    headers = {"Content-Type": "application/json", "Accept": MCP_HTTP_ACCEPT}
-    if protocol_version is not None:
-        headers["MCP-Protocol-Version"] = protocol_version
-    if session_id and protocol_version in SESSION_PROTOCOL_VERSIONS:
-        headers["Mcp-Session-Id"] = session_id
-    if bearer_token:
-        headers["Authorization"] = f"Bearer {bearer_token}"
-
-    data: Any = payload
-    if isinstance(payload, bytes):
-        try:
-            data = decode_json(payload)
-        except ValueError:
-            data = None
-    if isinstance(data, Mapping) and isinstance(method := data.get("method"), str) and method:
-        headers["Mcp-Method"] = method
-        fields = SESSION_NAME_FIELDS if protocol_version in SESSION_PROTOCOL_VERSIONS else MCP_NAME_FIELDS
-        if (field := fields.get(method)) and isinstance(params := data.get("params"), Mapping):
-            value = params.get(field, params.get("task_id") if field == "taskId" else None)
-            if isinstance(value, str) and value:
-                headers["Mcp-Name"] = encode_mcp_header_value(value)
-
-    trace = trace_context
-    if trace is None and (current := current_agent_context()) is not None:
-        trace = current.trace_context
-    if trace is not None and hasattr(trace, "format"):
-        inject_w3c_trace_context(trace, headers=headers)
-    return headers
 
 
 class MCPStreamableHttpClient:
@@ -377,6 +68,41 @@ class MCPStreamableHttpClient:
     every event loop. Call ``aclose`` or use the instance as an asynchronous context manager to
     release it.
     """
+
+    __slots__ = (
+        "_allow_private_addresses",
+        "_allowed_hosts",
+        "_capabilities",
+        "_client",
+        "_client_info",
+        "_connected",
+        "_enable_get_sse",
+        "_get_sse_ready",
+        "_get_sse_task",
+        "_handlers",
+        "_headers",
+        "_initial_result",
+        "_invalid_tools",
+        "_last_event_id",
+        "_log_handler",
+        "_max_input_rounds",
+        "_mode",
+        "_on_notification",
+        "_owned_client",
+        "_progress_handler",
+        "_server_capabilities",
+        "_session_mode",
+        "_start_lock",
+        "_token_provider",
+        "_tool_headers",
+        "_transport_accepts_method",
+        "base_url",
+        "bearer_token",
+        "protocol_version",
+        "session_id",
+        "timeout_s",
+        "transport",
+    )
 
     def __init__(
         self,
@@ -1193,572 +919,3 @@ class MCPStreamableHttpClient:
         ):
             raise MCPClientError("Invalid MCP task result")
         return cast("MCPTask", task)
-
-
-class MCPClient:
-    """Unified multi-transport Model Context Protocol client facade.
-
-    Automatically resolves the appropriate ``MCPTransport`` from ``target``:
-
-    - ``MCPServer``, ``MCPCore``, or ``MCPHttpHandler`` -> ``InMemoryMCPTransport``
-    - ``StdioServerConfig`` or explicit command sequence -> ``StdioMCPTransport``
-    - ``http://`` or ``https://`` URL string -> ``MCPStreamableHttpClient``
-    - ``{"mcpServers": {...}}`` config mapping -> ``MultiServerMCPTransport``
-    - Any explicit ``MCPTransport`` instance directly
-    """
-
-    def __init__(
-        self,
-        target: Any,
-        *,
-        sampling_handler: _InputHandler | None = None,
-        elicitation_handler: _InputHandler | None = None,
-        roots: RootsSpec | None = None,
-        log_handler: _Observer | None = None,
-        progress_handler: _Observer | None = None,
-        headers: Mapping[str, str] | None = None,
-        token_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
-        allowed_hosts: Sequence[str] | None = None,
-        allow_private_addresses: bool = False,
-        max_message_bytes: int = 4_194_304,
-        timeout_s: float = 30.0,
-        allow_stdio: bool = False,
-        mode: MCPMode | None = None,
-        http_client: AsyncHttpClient | None = None,
-        http_transport: Callable[..., Any] | Mapping[str, Callable[..., Any]] | None = None,
-        on_notification: _Observer | None = None,
-    ) -> None:
-        validated_timeout = require_positive_finite(timeout_s, "timeout_s")
-        validated_max_bytes = require_positive_int(max_message_bytes, "max_message_bytes")
-        self._transport: MCPTransport = self._resolve_transport(
-            target,
-            sampling_handler=sampling_handler,
-            elicitation_handler=elicitation_handler,
-            roots=roots,
-            log_handler=log_handler,
-            progress_handler=progress_handler,
-            headers=headers,
-            token_provider=token_provider,
-            allowed_hosts=allowed_hosts,
-            allow_private_addresses=allow_private_addresses,
-            max_message_bytes=validated_max_bytes,
-            timeout_s=validated_timeout,
-            allow_stdio=allow_stdio,
-            mode=mode,
-            http_client=http_client,
-            http_transport=http_transport,
-            on_notification=on_notification,
-        )
-
-    @property
-    def transport(self) -> MCPTransport:
-        """Return the underlying resolved ``MCPTransport`` instance."""
-        return self._transport
-
-    async def __aenter__(self) -> Self:
-        await self._transport.__aenter__()
-        return self
-
-    async def __aexit__(self, *exc_info: object) -> None:
-        await self._transport.__aexit__(*exc_info)
-
-    async def initialize(self) -> dict[str, Any]:
-        """Initialize or discover the connected MCP server."""
-        return await self._transport.initialize()
-
-    async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
-        """List available tools from the connected MCP server."""
-        return await self._transport.list_tools(cursor=cursor)
-
-    async def call_tool(
-        self,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-        _meta: dict[str, Any] | None = None,
-    ) -> CallToolResult:
-        """Invoke a named tool and return a typed ``CallToolResult``."""
-        raw = await self._transport.call_tool(name, arguments, _meta)
-        if isinstance(raw, CallToolResult):
-            return raw
-        return CallToolResult.from_raw(raw)
-
-    async def list_resources(self, cursor: str | None = None) -> dict[str, Any]:
-        """List available static resources."""
-        return await self._transport.list_resources(cursor=cursor)
-
-    async def read_resource(self, uri: str) -> dict[str, Any]:
-        """Read a resource by URI."""
-        return await self._transport.read_resource(uri)
-
-    async def list_resource_templates(self, cursor: str | None = None) -> dict[str, Any]:
-        """List available resource URI templates."""
-        return await self._transport.list_resource_templates(cursor=cursor)
-
-    async def subscribe_resource(self, uri: str) -> dict[str, Any]:
-        """Subscribe to updates for ``uri``."""
-        return await self._transport.subscribe_resource(uri)
-
-    async def unsubscribe_resource(self, uri: str) -> dict[str, Any]:
-        """Unsubscribe from updates for ``uri``."""
-        return await self._transport.unsubscribe_resource(uri)
-
-    async def list_prompts(self, cursor: str | None = None) -> dict[str, Any]:
-        """List available prompt templates."""
-        return await self._transport.list_prompts(cursor=cursor)
-
-    async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Retrieve and render a named prompt template."""
-        return await self._transport.get_prompt(name, arguments)
-
-    async def complete(self, ref: Mapping[str, Any], argument: Mapping[str, Any]) -> dict[str, Any]:
-        """Request argument completion suggestions."""
-        return await self._transport.complete(ref, argument)
-
-    async def ping(self) -> dict[str, Any]:
-        """Probe liveness of the connected MCP server."""
-        return await self._transport.ping()
-
-    async def set_logging_level(self, level: str) -> dict[str, Any]:
-        """Set the minimum MCP log severity emitted by the connected server."""
-        setter: Callable[[str], Awaitable[dict[str, Any]]] | None = getattr(self._transport, "set_logging_level", None)
-        if not callable(setter):
-            msg = f"Transport {type(self._transport).__name__} does not support set_logging_level"
-            raise MCPClientError(msg)
-        return await setter(level)
-
-    async def subscriptions_listen(
-        self,
-        notifications: Mapping[str, Any] | None = None,
-        *,
-        resource_subscriptions: Sequence[str] | None = None,
-        tools_list_changed: bool | None = None,
-        resources_list_changed: bool | None = None,
-        prompts_list_changed: bool | None = None,
-        task_ids: Sequence[str] | None = None,
-    ) -> AsyncIterator[dict[str, Any]]:
-        """Stream server notifications matching the requested subscription filter."""
-        async for frame in self._transport.subscriptions_listen(
-            notifications,
-            resource_subscriptions=resource_subscriptions,
-            tools_list_changed=tools_list_changed,
-            resources_list_changed=resources_list_changed,
-            prompts_list_changed=prompts_list_changed,
-            task_ids=task_ids,
-        ):
-            yield frame
-
-    async def aclose(self) -> None:
-        """Close the underlying transport and release all resources."""
-        await self._transport.aclose()
-
-    @staticmethod
-    def _resolve_transport(
-        target: Any,
-        *,
-        sampling_handler: _InputHandler | None,
-        elicitation_handler: _InputHandler | None,
-        roots: RootsSpec | None,
-        log_handler: _Observer | None,
-        progress_handler: _Observer | None,
-        headers: Mapping[str, str] | None,
-        token_provider: Callable[[], str | None | Awaitable[str | None]] | None,
-        allowed_hosts: Sequence[str] | None,
-        allow_private_addresses: bool,
-        max_message_bytes: int,
-        timeout_s: float,
-        allow_stdio: bool,
-        mode: MCPMode | None,
-        http_client: AsyncHttpClient | None,
-        http_transport: Callable[..., Any] | Mapping[str, Callable[..., Any]] | None,
-        on_notification: _Observer | None,
-    ) -> MCPTransport:
-        if isinstance(target, MCPTransport):
-            return target
-        if isinstance(target, str):
-            validate_mcp_server_url(
-                target,
-                allowed_hosts=allowed_hosts,
-                allow_private_addresses=allow_private_addresses,
-            )
-            single_http_transport = http_transport if callable(http_transport) else None
-            if http_transport is not None and single_http_transport is None:
-                msg = "http_transport must be callable when connecting to a single HTTP URL"
-                raise TypeError(msg)
-            return MCPStreamableHttpClient(
-                target,
-                mode=mode or "auto",
-                timeout_s=timeout_s,
-                transport=single_http_transport,
-                client=http_client,
-                headers=headers,
-                token_provider=token_provider,
-                sampling_handler=sampling_handler,
-                elicitation_handler=elicitation_handler,
-                roots=roots,
-                log_handler=log_handler,
-                progress_handler=progress_handler,
-                on_notification=on_notification,
-                allowed_hosts=allowed_hosts,
-                allow_private_addresses=allow_private_addresses,
-            )
-        if isinstance(target, Mapping):
-            if "mcpServers" not in target:
-                msg = "MCPClient mapping target must contain an 'mcpServers' configuration mapping"
-                raise ValueError(msg)
-            multi_mod = import_module("vertebra.agent.mcp.transports.multi")
-            return cast(
-                "MCPTransport",
-                multi_mod.MultiServerMCPTransport(
-                    target,
-                    allow_stdio=allow_stdio,
-                    sampling_handler=sampling_handler,
-                    elicitation_handler=elicitation_handler,
-                    roots=roots,
-                    log_handler=log_handler,
-                    progress_handler=progress_handler,
-                    on_notification=on_notification,
-                    headers=headers,
-                    token_provider=token_provider,
-                    allowed_hosts=allowed_hosts,
-                    allow_private_addresses=allow_private_addresses,
-                    max_message_bytes=max_message_bytes,
-                    timeout_s=timeout_s,
-                    http_client=http_client,
-                    http_transport=http_transport,
-                ),
-            )
-        stdio_mod = import_module("vertebra.agent.mcp.transports.stdio")
-        if isinstance(target, (stdio_mod.StdioServerConfig, list, tuple)):
-            return cast(
-                "MCPTransport",
-                stdio_mod.StdioMCPTransport(
-                    target,
-                    timeout_s=timeout_s,
-                    max_message_bytes=max_message_bytes,
-                    sampling_handler=sampling_handler,
-                    elicitation_handler=elicitation_handler,
-                    roots=roots,
-                    log_handler=log_handler,
-                    progress_handler=progress_handler,
-                    on_notification=on_notification,
-                ),
-            )
-        memory_mod = import_module("vertebra.agent.mcp.transports.memory")
-        if memory_mod.is_in_memory_target(target):
-            return cast(
-                "MCPTransport",
-                memory_mod.InMemoryMCPTransport(
-                    target,
-                    sampling_handler=sampling_handler,
-                    elicitation_handler=elicitation_handler,
-                    roots=roots,
-                    log_handler=log_handler,
-                    progress_handler=progress_handler,
-                    on_notification=on_notification,
-                    timeout_s=timeout_s,
-                ),
-            )
-        msg = f"Unsupported MCPClient target type: {type(target).__name__}"
-        raise TypeError(msg)
-
-
-def _transport_accepts_http_method(transport: Callable[..., Any] | None) -> bool:
-    if transport is None:
-        return False
-    shape = callable_shape(transport)
-    return len(shape.positional) >= 4
-
-
-def _normalize_roots_entries(entries: Iterable[_RootEntry]) -> list[dict[str, Any]]:
-    normalized: list[dict[str, Any]] = []
-    for item in entries:
-        if isinstance(item, str):
-            normalized.append({"uri": item})
-        else:
-            normalized.append(dict(item))
-    return normalized
-
-
-def _make_roots_handler(roots: RootsSpec) -> _InputHandler:
-    if callable(roots):
-        shape = callable_shape(roots)
-        takes_params = shape.has_varargs or len(shape.positional) >= 1
-
-        async def _dynamic_roots(params: dict[str, Any]) -> dict[str, Any]:
-            raw = await maybe_await(roots(params) if takes_params else roots())
-            if isinstance(raw, Mapping):
-                raw_list = raw.get("roots")
-                if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
-                    return {**raw, "roots": _normalize_roots_entries(raw_list)}
-                return dict(raw)
-            return {"roots": _normalize_roots_entries(raw)}
-
-        return _dynamic_roots
-
-    if isinstance(roots, (str, bytes)):
-        msg = "roots must be a sequence of root URIs/mappings or a callable, not a bare string"
-        raise TypeError(msg)
-    static_roots = _normalize_roots_entries(roots)
-
-    def _static_roots(_params: dict[str, Any]) -> dict[str, Any]:
-        return {"roots": [dict(entry) for entry in static_roots]}
-
-    return _static_roots
-
-
-def _build_handlers_and_capabilities(
-    *,
-    client_capabilities: Mapping[str, Any] | None = None,
-    input_handlers: Mapping[str, _InputHandler] | None = None,
-    sampling_handler: _InputHandler | None = None,
-    elicitation_handler: _InputHandler | None = None,
-    roots: RootsSpec | None = None,
-) -> tuple[dict[str, _InputHandler], dict[str, Any]]:
-    capabilities = dict(client_capabilities or {})
-    handlers = dict(input_handlers or {})
-    if sampling_handler is not None:
-        handlers["sampling/createMessage"] = sampling_handler
-        capabilities.setdefault("sampling", {"tools": {}})
-    if elicitation_handler is not None:
-        handlers["elicitation/create"] = elicitation_handler
-        capabilities.setdefault("elicitation", {"form": {}, "url": {}})
-    if roots is not None:
-        handlers["roots/list"] = _make_roots_handler(roots)
-        capabilities.setdefault("roots", {})
-    for method, capability in _INPUT_CAPABILITIES.items():
-        if method in handlers:
-            capabilities.setdefault(capability, {"form": {}} if capability == "elicitation" else {})
-    return handlers, capabilities
-
-
-async def _invoke_server_request_handler(
-    frame: Mapping[str, Any],
-    handlers: Mapping[str, _InputHandler],
-    capabilities: Mapping[str, Any],
-) -> dict[str, Any]:
-    req_id = frame.get("id")
-    method = frame.get("method")
-    raw_params = frame.get("params")
-    params: dict[str, Any] = dict(raw_params) if isinstance(raw_params, Mapping) else {}
-    if not isinstance(method, str) or method not in handlers:
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32601, "message": f"Client handler not configured for {method!r}"},
-        }
-    try:
-        if method in _INPUT_CAPABILITIES:
-            request = MCPInputRequest(method=cast("Any", method), params=params or None)
-            check_request(request, capabilities)
-            reply = await maybe_await(handlers[method](params))
-            validated = check_response(request, dict(reply))
-            return {"jsonrpc": "2.0", "id": req_id, "result": validated}
-        reply = await maybe_await(handlers[method](params))
-        return {"jsonrpc": "2.0", "id": req_id, "result": dict(reply)}
-    except Exception as exc:
-        logger.debug("MCP client server-request handler failed for %s", method, exc_info=True)
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32603, "message": str(exc) or f"Client handler failed for {method}"},
-        }
-
-
-async def _dispatch_client_notification(
-    frame: Mapping[str, Any],
-    *,
-    log_handler: _Observer | None,
-    progress_handler: _Observer | None,
-    on_notification: _Observer | None,
-) -> None:
-    method = frame.get("method")
-    raw_params = frame.get("params")
-    params: dict[str, Any] = dict(raw_params) if isinstance(raw_params, Mapping) else {}
-    if method == "notifications/message" and log_handler is not None:
-        await maybe_await(log_handler(params))
-    elif method == "notifications/progress" and progress_handler is not None:
-        await maybe_await(progress_handler(params))
-    if on_notification is not None:
-        await maybe_await(on_notification(dict(frame)))
-
-
-def _build_listen_notifications(
-    notifications: Mapping[str, Any] | None = None,
-    *,
-    resource_subscriptions: Sequence[str] | None = None,
-    tools_list_changed: bool | None = None,
-    resources_list_changed: bool | None = None,
-    prompts_list_changed: bool | None = None,
-    task_ids: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    payload: dict[str, Any] = dict(notifications) if notifications is not None else {}
-    if resource_subscriptions is not None:
-        payload["resourceSubscriptions"] = list(resource_subscriptions)
-    if tools_list_changed is not None:
-        payload["toolsListChanged"] = bool(tools_list_changed)
-    if resources_list_changed is not None:
-        payload["resourcesListChanged"] = bool(resources_list_changed)
-    if prompts_list_changed is not None:
-        payload["promptsListChanged"] = bool(prompts_list_changed)
-    if task_ids is not None:
-        payload["taskIds"] = list(task_ids)
-    return payload
-
-
-def _header(headers: Mapping[str, str], name: str) -> str | None:
-    return next((value for key, value in headers.items() if key.lower() == name), None)
-
-
-async def _read_all_bytes(response: bytes | HttpResponseStream | AsyncIterable[bytes]) -> bytes:
-    if isinstance(response, bytes):
-        return response
-    if isinstance(response, AsyncIterable):
-        try:
-            chunks = [chunk async for chunk in response]
-        finally:
-            await aclose_quietly(response)
-        return b"".join(chunks)
-    return await response.read()
-
-
-async def _iter_sse_chunks(stream: AsyncIterable[bytes]) -> AsyncIterator[tuple[str | None, str]]:
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    buf = ""
-    first_chunk = True
-    event_name: str | None = None
-    data_lines: list[str] = []
-    try:
-        async for chunk in stream:
-            text = decoder.decode(chunk, final=False)
-            if first_chunk:
-                text = text.removeprefix("\ufeff")
-                first_chunk = False
-            if not text:
-                continue
-            buf += text
-            while True:
-                idx_lf = buf.find("\n")
-                idx_cr = buf.find("\r")
-                if idx_lf == -1 and idx_cr == -1:
-                    break
-                if idx_cr != -1 and (idx_lf == -1 or idx_cr < idx_lf):
-                    if idx_cr == len(buf) - 1:
-                        break
-                    line = buf[:idx_cr]
-                    buf = buf[idx_cr + 2 :] if buf[idx_cr + 1] == "\n" else buf[idx_cr + 1 :]
-                else:
-                    line = buf[:idx_lf]
-                    buf = buf[idx_lf + 1 :]
-                if not line:
-                    if data_lines:
-                        yield event_name, "\n".join(data_lines)
-                    event_name = None
-                    data_lines = []
-                    continue
-                if line.startswith(":"):
-                    continue
-                field, _, value = line.partition(":")
-                value = value.removeprefix(" ")
-                if field == "event":
-                    event_name = value
-                elif field == "data":
-                    data_lines.append(value)
-        tail = buf + decoder.decode(b"", final=True)
-        if tail:
-            for line in tail.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-                if not line:
-                    if data_lines:
-                        yield event_name, "\n".join(data_lines)
-                    event_name = None
-                    data_lines = []
-                    continue
-                if line.startswith(":"):
-                    continue
-                field, _, value = line.partition(":")
-                value = value.removeprefix(" ")
-                if field == "event":
-                    event_name = value
-                elif field == "data":
-                    data_lines.append(value)
-        if data_lines:
-            yield event_name, "\n".join(data_lines)
-    finally:
-        await aclose_quietly(stream)
-
-
-async def _events(response: bytes | HttpResponseStream | AsyncIterable[bytes]) -> AsyncIterator[tuple[str | None, str]]:
-    if isinstance(response, bytes):
-        for item in sse_events(response):
-            yield item
-        return
-    if isinstance(response, AsyncIterable):
-        async for item in _iter_sse_chunks(response):
-            yield item
-        return
-    while (batch := await response.next_events()) is not None:
-        for item in batch:
-            yield item
-
-
-async def _result(
-    response: bytes | HttpResponseStream | AsyncIterable[bytes],
-    *,
-    status: int,
-    headers: Mapping[str, str],
-    req_id: str | int | None,
-    observer: _Observer | None,
-    allow_requests: bool = False,
-    on_server_request: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
-) -> dict[str, Any]:
-    if req_id is None and 200 <= status < 300:
-        return {}
-    if "text/event-stream" in (_header(headers, "content-type") or "").lower():
-        async for _, event in _events(response):
-            if not event.strip():
-                continue
-            frame = decode_json(event)
-            if isinstance(frame, dict) and "method" in frame:
-                if (
-                    frame.get("jsonrpc") != "2.0"
-                    or not isinstance(frame["method"], str)
-                    or ("id" in frame and not allow_requests)
-                ):
-                    raise MCPClientError("Unexpected MCP server request", status=status)
-                if "id" in frame and on_server_request is not None:
-                    await on_server_request(frame)
-                if observer is not None:
-                    await maybe_await(observer(frame))
-                continue
-            return _response_envelope(frame, status, req_id)
-        raise MCPClientError("MCP event stream ended without a response", status=status)
-    body = await _read_all_bytes(response)
-    try:
-        envelope = decode_json(body)
-    except ValueError:
-        raise MCPClientError("Invalid MCP response body", status=status) from None
-    return _response_envelope(envelope, status, req_id)
-
-
-def _response_envelope(frame: Any, status: int, req_id: str | int | None) -> dict[str, Any]:
-    if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
-        raise MCPClientError("Invalid MCP JSON-RPC envelope", status=status)
-    if "error" in frame:
-        error = frame["error"]
-        if (
-            not isinstance(error, dict)
-            or type(error.get("code")) is not int
-            or not isinstance(error.get("message"), str)
-            or frame.get("id") not in (None, req_id)
-            or "result" in frame
-        ):
-            raise MCPClientError("Invalid MCP JSON-RPC error", status=status)
-        raise MCPClientError(error["message"], code=error["code"], status=status, data=error.get("data"))
-    if not 200 <= status < 300:
-        raise MCPClientError(f"MCP HTTP error {status}", status=status)
-    if (
-        type(frame.get("id")) is not type(req_id)
-        or frame.get("id") != req_id
-        or not isinstance(result := frame.get("result"), dict)
-    ):
-        raise MCPClientError("Invalid MCP JSON-RPC response", status=status)
-    return result

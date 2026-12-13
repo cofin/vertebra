@@ -1,6 +1,4 @@
-"""SecurityPlugin wiring authentication, policies, guards, CSRF, rate limiting, headers, CLI, and DI."""
-
-from __future__ import annotations
+"""Security policy compilation, request guards, and dependency providers."""
 
 import hashlib
 import inspect
@@ -10,15 +8,10 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework._exceptions import (
-    NotAuthorizedException,
-    ServiceUnavailableException,
-    TooManyRequestsException,
-)
+from vertebra.framework._exceptions import NotAuthorizedException, ServiceUnavailableException, TooManyRequestsException
 from vertebra.framework._plugins import CLIPlugin, InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.di import Dependency, Provider, TypeDependency
 from vertebra.framework.security._config import (
@@ -29,6 +22,26 @@ from vertebra.framework.security._config import (
     TokenCookieConfig,
     TokenRouteConfig,
 )
+from vertebra.framework.security._plugin.cli import register_security_plugin_cli
+from vertebra.framework.security._plugin.mechanisms import (
+    _PRESENTED_MECHANISMS_STATE_KEY,
+    _is_async_callable,
+    _provider_takes_request,
+    _resolver_takes_request,
+    apply_authorization_resolver_async,
+    apply_authorization_resolver_sync,
+    apply_identity_resolver_async,
+    apply_identity_resolver_sync,
+    authenticate_bearer_async,
+    authenticate_cookie_jwt_async,
+    challenge_headers,
+    evaluate_mechanisms_async,
+    evaluate_mechanisms_sync,
+    read_request_context,
+    resolve_principal_async,
+    resolve_principal_sync,
+    synthetic_evidence,
+)
 from vertebra.framework.security._policy import (
     AUTH_OPT_KEY,
     RUNTIME_PLAN_OPT_KEY,
@@ -36,30 +49,24 @@ from vertebra.framework.security._policy import (
     AuthenticationMechanism,
     AuthenticationPolicy,
     ExcludePolicy,
-    InvalidCredentials,
     MechanismPolicy,
     MechanismRequirement,
     OptionalPolicy,
     PublicPolicy,
     SecurityRuntimePlan,
-    VerificationUnavailable,
     exclude,
     optional,
     public,
     required,
 )
 from vertebra.framework.security._principal import (
-    AuthenticationEvidence,
     AuthorizationSnapshot,
-    CredentialRestrictions,
-    JWKSUnavailableError,
     NoCredentials,
     PermissionDeniedError,
     Principal,
     SecurityContext,
 )
 from vertebra.framework.security._surface import (
-    _decode_request_raw_path,
     _find_cookie,
     _forwarded_hop,
     _matches_excluded_path,
@@ -81,22 +88,21 @@ from vertebra.server._routing import make_handler_id as _make_handler_id
 from vertebra.server._routing import normalize_path
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
     import click
 
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
     from vertebra.framework._router import Route
-    from vertebra.framework.di import DependencyKey
+    from vertebra.framework.app import Vertebra
     from vertebra.framework.security._surface import _NormalizedExcludePatterns
     from vertebra.framework.security.refresh_tokens import TokenPairService
 
-__all__ = (
-    "SecurityPlugin",
-    "collect_guard_security_keys",
-)
+__all__ = ("SecurityPlugin",)
+
+_SECURITY_CONTEXT_STATE_KEY: Final[str] = "_vertebra_security_context"
+_SAFE_CSRF_COOKIE_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
+_logger = logging.getLogger(__name__)
 
 
 class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
@@ -157,7 +163,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         iap_source: Any | None = None,
         security_context_provider: Callable[..., Any] | None = None,
         state_key: str = "security_config",
-        token_pairs: TokenPairService | None = None,
+        token_pairs: "TokenPairService | None" = None,
         token_routes: TokenRouteConfig | None = None,
     ) -> None:
         """Initialize the security plugin with configuration, guards, and optional authentication sources.
@@ -362,7 +368,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         )
 
         if token_pairs is not None:
-            self._validate_token_pairs(token_pairs, token_routes)
+            ensure_module("vertebra.framework.security._plugin.token_routes").validate_token_pairs(
+                self, token_pairs, token_routes
+            )
 
     @property
     def config(self) -> SecurityConfig:
@@ -414,7 +422,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         """Registered and built-in ``AuthenticationMechanism`` entries in evaluation order."""
         return self._mechanisms
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register security configuration, authentication providers, guards, CSRF, rate limiting, and headers."""
         if self._config.csrf_exempt_header_credentials and self._csrf_middleware is None:
             msg = "SecurityConfig.csrf_exempt_header_credentials=True requires CsrfConfig"
@@ -598,7 +606,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 app_config.before_send.append(self._before_send_hook)
 
         if self._token_pairs is not None:
-            ensure_module("vertebra.framework.security._token_endpoints").register_token_endpoints(
+            ensure_module("vertebra.framework.security._plugin.token_routes").register_token_endpoints(
                 app_config,
                 service=self._token_pairs,
                 routes=self._token_routes,
@@ -609,47 +617,14 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
         return app_config
 
-    async def _resolve_connect_token_context(self, context: SecurityContext, request: Request) -> SecurityContext:
-        """Re-resolve a connect-token ``SecurityContext`` through this plugin's identity hooks.
-
-        With a ``security_context_provider``, the provider runs on the handshake request
-        and its context replaces the token context; it must authenticate the token's
-        subject. Otherwise ``identity_resolver`` and ``authorization_resolver`` run on the
-        token principal, as they do for HTTP requests.
-
-        Args:
-            context: Context derived from the consumed connect token.
-            request: Handshake request.
-
-        Returns:
-            The resolved context.
-
-        Raises:
-            NotAuthorizedException: The hooks reject the principal or resolve a different
-                subject.
-        """
-        token_principal = context.principal
-        subject = token_principal.subject if token_principal is not None else None
-        if self._security_context_provider is not None:
-            provided = await self._invoke_custom_context_provider_async(request)
-            if not provided.is_authenticated or provided.principal is None or provided.principal.subject != subject:
-                msg = "WebSocket connect token identity was not confirmed"
-                raise NotAuthorizedException(msg)
-            return msgspec.structs.replace(provided, restrictions=(*provided.restrictions, *context.restrictions))
-        principal = await self._apply_identity_resolver_async(token_principal, request)
-        if principal is None or not principal.is_authenticated:
-            msg = "WebSocket connect token identity was not confirmed"
-            raise NotAuthorizedException(msg)
-        authorization = await self._apply_authorization_resolver_async(principal, request)
-        return msgspec.structs.replace(context, principal=principal, authorization=authorization)
-
-    def receive_route(self, route: Route) -> None:
+    def receive_route(self, route: "Route") -> None:
         """Compile and validate the route-level ``SecurityRuntimePlan`` stored under ``RUNTIME_PLAN_OPT_KEY``."""
         if (
             self._token_endpoint_paths
-            and route.name not in _TOKEN_ENDPOINT_ROUTE_NAMES
             and route.method.upper() in {"POST", "ANY"}
             and normalize_path(route.path) in self._token_endpoint_paths
+            and route.name
+            not in ensure_module("vertebra.framework.security._plugin.token_routes").TOKEN_ENDPOINT_ROUTE_NAMES
         ):
             msg = (
                 f"Route {route.method} {route.path} collides with a SecurityPlugin token_routes endpoint; "
@@ -743,93 +718,61 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         )
         route.opt[RUNTIME_PLAN_OPT_KEY] = plan
 
-    def on_cli_init(self, cli: click.Group) -> None:
+    def on_cli_init(self, cli: "click.Group") -> None:
         """Register the ``vtb security`` command group on the root Click CLI."""
-        security_cli = ensure_module("vertebra.cli.security")
-        security_cli.register_security_cli(cli)
+        register_security_plugin_cli(cli)
 
-    def _validate_token_pairs(self, service: TokenPairService, routes: TokenRouteConfig | None) -> None:
-        """Reject a ``TokenPairService`` whose cookies or stores differ from what the verifiers read."""
-        config = self._config
-        if config.token_cookies != service.cookie_config and (service.cookie_config is not None or routes is not None):
-            msg = "SecurityPlugin token_pairs.cookie_config must equal SecurityConfig.token_cookies"
-            raise ImproperConfigurationError(msg)
-        if routes is not None and config.token_cookies is not None:
-            self._validate_token_route_cookies(routes, config.token_cookies)
+    async def _resolve_connect_token_context(self, context: SecurityContext, request: Request) -> SecurityContext:
+        """Re-resolve a connect-token ``SecurityContext`` through this plugin's identity hooks.
 
-        service_store = cast("object", service._revocation_store)
-        if service_store is not None:
-            verifier_stores: list[tuple[str, AccessTokenRevocationStore | None]] = []
-            if self._jwt_auth is not None:
-                verifier_stores.append(("jwt_auth", self._jwt_auth.revocation))
-            if self._jwks_verifier is not None:
-                verifier_stores.append(("jwks", self._jwks_verifier.revocation))
-            for label, own_store in verifier_stores:
-                consulted = config.revocation_store if config.revocation_store is not None else own_store
-                if consulted is None:
-                    msg = (
-                        f"SecurityPlugin {label} ignores logout revocations: token_pairs.revocation_store is set "
-                        "but the verifier consults no revocation store"
-                    )
-                    raise ImproperConfigurationError(msg)
-                if consulted is not service_store:
-                    msg = (
-                        f"SecurityPlugin revocation store mismatch: token_pairs.revocation_store differs from "
-                        f"the store {label} consults"
-                    )
-                    raise ImproperConfigurationError(msg)
+        With a ``security_context_provider``, the provider runs on the handshake request
+        and its context replaces the token context; it must authenticate the token's
+        subject. Otherwise ``identity_resolver`` and ``authorization_resolver`` run on the
+        token principal, as they do for HTTP requests.
 
-        service_epoch_store = service.refresh_service.epoch_store
-        if service_epoch_store is not None and service_epoch_store is not config.epoch_store:
-            msg = (
-                "SecurityPlugin epoch store mismatch: token_pairs.refresh_service.epoch_store must be "
-                "SecurityConfig.epoch_store because JWT epoch checks read only SecurityConfig.epoch_store"
-            )
-            raise ImproperConfigurationError(msg)
+        Args:
+            context: Context derived from the consumed connect token.
+            request: Handshake request.
 
-        if routes is not None and self._jwt_auth is None and self._jwks_verifier is None and not config.mechanisms:
-            msg = "SecurityPlugin token_routes need an access-token verifier (jwt_auth, jwks, or mechanisms)"
-            raise ImproperConfigurationError(msg)
+        Returns:
+            The resolved context.
 
-    def _validate_token_route_cookies(self, routes: TokenRouteConfig, cookies: TokenCookieConfig) -> None:
-        """Reject cookie settings that keep token cookies away from the built-in endpoints or skip CSRF."""
-        if self._config.csrf is None:
-            msg = (
-                "SecurityPlugin token_routes with SecurityConfig.token_cookies require SecurityConfig.csrf (CsrfConfig)"
-            )
-            raise ImproperConfigurationError(msg)
-        for endpoint_path in self._token_endpoint_paths:
-            if not _cookie_path_matches(cookies.effective_refresh_path, endpoint_path):
-                msg = (
-                    f"SecurityPlugin refresh cookie path {cookies.effective_refresh_path!r} does not cover "
-                    f"token_routes path {endpoint_path!r}"
-                )
-                raise ImproperConfigurationError(msg)
-        logout_path = self._token_endpoint_paths[1] if routes.logout_path is not None else None
-        if logout_path is not None and not _cookie_path_matches(cookies.path, logout_path):
-            msg = (
-                f"SecurityPlugin access cookie path {cookies.path!r} does not cover "
-                f"token_routes logout path {logout_path!r}"
-            )
-            raise ImproperConfigurationError(msg)
+        Raises:
+            NotAuthorizedException: The hooks reject the principal or resolve a different
+                subject.
+        """
+        token_principal = context.principal
+        subject = token_principal.subject if token_principal is not None else None
+        if self._security_context_provider is not None:
+            provided = await self._invoke_custom_context_provider_async(request)
+            if not provided.is_authenticated or provided.principal is None or provided.principal.subject != subject:
+                msg = "WebSocket connect token identity was not confirmed"
+                raise NotAuthorizedException(msg)
+            return msgspec.structs.replace(provided, restrictions=(*provided.restrictions, *context.restrictions))
+        principal = await apply_identity_resolver_async(self, token_principal, request)
+        if principal is None or not principal.is_authenticated:
+            msg = "WebSocket connect token identity was not confirmed"
+            raise NotAuthorizedException(msg)
+        authorization = await apply_authorization_resolver_async(self, principal, request)
+        return msgspec.structs.replace(context, principal=principal, authorization=authorization)
 
     def _client_key_for(self, request: Request) -> str:
         """Return the trusted client IP used as the refresh rate-limit key."""
-        _headers, client_ip, _excluded, _raw_path = self._read_request_context(request)
+        _headers, client_ip, _excluded, _raw_path = read_request_context(self, request)
         return client_ip
 
     async def _verify_access_principal(self, request: Request) -> Principal[Any] | None:
         """Return the principal of a valid Bearer or access-cookie token, or ``None`` when none verifies."""
-        headers, _client_ip, _excluded, _raw_path = self._read_request_context(request)
-        bearer = await self._authenticate_bearer_async(headers, excluded=True)
+        headers, _client_ip, _excluded, _raw_path = read_request_context(self, request)
+        bearer = await authenticate_bearer_async(self, headers, excluded=True)
         if isinstance(bearer, Authenticated):
             return bearer.principal
-        cookie = await self._authenticate_cookie_jwt_async(request, excluded=True)
+        cookie = await authenticate_cookie_jwt_async(self, request, excluded=True)
         if isinstance(cookie, Authenticated):
             return cookie.principal
         return None
 
-    def _resolve_session_cookie_on_ready(self, app: Vertebra) -> None:
+    def _resolve_session_cookie_on_ready(self, app: "Vertebra") -> None:
         """Index app routes for multi-app isolation and resolve the active session cookie name."""
         self._routes_by_app[id(app)] = {
             _make_handler_id(route.method, route.path): route for route in (*app.routes, *app.websocket_routes)
@@ -857,7 +800,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
     def _plan_for_request(self, request: Request) -> SecurityRuntimePlan | None:
         return self._runtime_plan(getattr(request, "app", None), request.handler_id)
 
-    def _runtime_plan(self, app: Vertebra | None, route_handler_id: int) -> SecurityRuntimePlan | None:
+    def _runtime_plan(self, app: "Vertebra | None", route_handler_id: int) -> SecurityRuntimePlan | None:
         """Return the security plan this plugin compiled for a route.
 
         Args:
@@ -871,17 +814,17 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         raw_plan = route.opt.get(RUNTIME_PLAN_OPT_KEY) if route is not None else None
         return raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None
 
-    def _route_for_request(self, request: Request) -> Route | None:
+    def _route_for_request(self, request: Request) -> "Route | None":
         return self._route_for(getattr(request, "app", None), request.handler_id)
 
-    def _route_for(self, app: Vertebra | None, route_handler_id: int) -> Route | None:
+    def _route_for(self, app: "Vertebra | None", route_handler_id: int) -> "Route | None":
         app_routes = self._routes_by_app.get(id(app)) if app is not None else None
         route = app_routes.get(route_handler_id) if app_routes is not None else None
         return route if route is not None else self._routes_by_handler_id.get(route_handler_id)
 
     def _compile_alternatives(
         self,
-        route: Route,
+        route: "Route",
         policy: AuthenticationPolicy,
     ) -> tuple[tuple[MechanismRequirement, ...], ...]:
         inner: MechanismPolicy | None
@@ -908,7 +851,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
     def _derive_csrf_plan(
         self,
-        route: Route,
+        route: "Route",
         policy: AuthenticationPolicy,
         alternatives: tuple[tuple[MechanismRequirement, ...], ...],
         *,
@@ -987,7 +930,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         self,
         limiter: RateLimitGuard,
         config: RateLimitConfig,
-        exclude_patterns: _NormalizedExcludePatterns,
+        exclude_patterns: "_NormalizedExcludePatterns",
     ) -> Callable[..., bool]:
         """Build a compiled synchronous request guard enforcing token-bucket rate limits."""
         key_extractor = config.key_extractor
@@ -1024,7 +967,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         self,
         store: RateLimitStore,
         config: RateLimitConfig,
-        exclude_patterns: _NormalizedExcludePatterns,
+        exclude_patterns: "_NormalizedExcludePatterns",
     ) -> Callable[..., Any]:
         """Build an async request guard enforcing shared ``RateLimitStore`` budgets with fail-closed semantics."""
         key_extractor = config.key_extractor
@@ -1106,7 +1049,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 else:
                     ctx = await self._resolve_context_async(request)
                 if plan is not None and not plan.is_optional and not ctx.is_authenticated:
-                    raise NotAuthorizedException("Authentication required", headers=self._challenge_headers())
+                    raise NotAuthorizedException("Authentication required", headers=challenge_headers(self))
                 return True
 
             cast("Any", enforce_auth_async).__vertebra_internal_security_guard__ = True
@@ -1123,7 +1066,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             else:
                 ctx = self._resolve_context_sync(request)
             if plan is not None and not plan.is_optional and not ctx.is_authenticated:
-                raise NotAuthorizedException("Authentication required", headers=self._challenge_headers())
+                raise NotAuthorizedException("Authentication required", headers=challenge_headers(self))
             return True
 
         cast("Any", enforce_auth_sync).__vertebra_internal_security_guard__ = True
@@ -1132,7 +1075,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
     def _make_csrf_guard(
         self,
         middleware: CsrfMiddleware,
-        exclude_patterns: _NormalizedExcludePatterns,
+        exclude_patterns: "_NormalizedExcludePatterns",
     ) -> Callable[..., bool]:
         """Build a compiled request guard enforcing policy-driven signed double-submit CSRF tokens."""
         config = middleware.config
@@ -1332,7 +1275,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
         if isinstance(cached, SecurityContext):
             return cached
-        headers, client_ip, excluded, raw_path = self._read_request_context(request)
+        headers, client_ip, excluded, raw_path = read_request_context(self, request)
         plan = self._plan_for_request(request)
         if plan is not None and (plan.is_excluded or plan.is_public):
             ctx = SecurityContext(principal=None, client_ip=client_ip, headers=headers)
@@ -1343,7 +1286,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             or self._config.token_cookies is not None
             or (plan is not None and plan.alternatives)
         ):
-            principal, evidence, restrictions = self._evaluate_mechanisms_sync(
+            principal, evidence, restrictions = evaluate_mechanisms_sync(
+                self,
                 request,
                 headers=headers,
                 excluded=excluded,
@@ -1351,11 +1295,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 plan=plan,
             )
         else:
-            principal = self._resolve_principal_sync(headers, excluded, raw_path)
-            evidence = self._synthetic_evidence(principal, headers)
+            principal = resolve_principal_sync(self, headers, excluded, raw_path)
+            evidence = synthetic_evidence(self, principal, headers)
             restrictions = ()
-        principal = self._apply_identity_resolver_sync(principal, request)
-        authorization = self._apply_authorization_resolver_sync(principal, request)
+        principal = apply_identity_resolver_sync(self, principal, request)
+        authorization = apply_authorization_resolver_sync(self, principal, request)
         ctx = SecurityContext(
             principal=principal,
             client_ip=client_ip,
@@ -1371,7 +1315,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
         if isinstance(cached, SecurityContext):
             return cached
-        headers, client_ip, excluded, raw_path = self._read_request_context(request)
+        headers, client_ip, excluded, raw_path = read_request_context(self, request)
         plan = self._plan_for_request(request)
         if plan is not None and (plan.is_excluded or plan.is_public):
             ctx = SecurityContext(principal=None, client_ip=client_ip, headers=headers)
@@ -1382,7 +1326,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             or self._config.token_cookies is not None
             or (plan is not None and plan.alternatives)
         ):
-            principal, evidence, restrictions = await self._evaluate_mechanisms_async(
+            principal, evidence, restrictions = await evaluate_mechanisms_async(
+                self,
                 request,
                 headers=headers,
                 excluded=excluded,
@@ -1390,11 +1335,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 plan=plan,
             )
         else:
-            principal = await self._resolve_principal_async(headers, excluded, raw_path)
-            evidence = self._synthetic_evidence(principal, headers)
+            principal = await resolve_principal_async(self, headers, excluded, raw_path)
+            evidence = synthetic_evidence(self, principal, headers)
             restrictions = ()
-        principal = await self._apply_identity_resolver_async(principal, request)
-        authorization = await self._apply_authorization_resolver_async(principal, request)
+        principal = await apply_identity_resolver_async(self, principal, request)
+        authorization = await apply_authorization_resolver_async(self, principal, request)
         ctx = SecurityContext(
             principal=principal,
             client_ip=client_ip,
@@ -1405,697 +1350,6 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         )
         request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
         return ctx
-
-    def _evaluate_mechanisms_sync(
-        self,
-        request: Request,
-        *,
-        headers: dict[str, str],
-        excluded: bool,
-        raw_path: str | None,
-        plan: SecurityRuntimePlan | None,
-    ) -> tuple[Principal[Any] | None, tuple[AuthenticationEvidence, ...], tuple[CredentialRestrictions, ...]]:
-        alternatives = (
-            plan.alternatives
-            if plan is not None and plan.alternatives
-            else tuple((MechanismRequirement(name=m.name),) for m in self._mechanisms if m.participates_by_default)
-        )
-        participant_names = _ordered_participant_names(alternatives, self._mechanisms)
-        outcomes: dict[str, Authenticated[Any] | InvalidCredentials | NoCredentials] = {}
-        presented: set[str] = set()
-        any_invalid = False
-
-        for name in participant_names:
-            mech = self._mechanisms_by_name.get(name)
-            if mech is None:
-                continue
-            outcome = self._run_mechanism_sync(mech, request, headers=headers, excluded=excluded, raw_path=raw_path)
-            if isinstance(outcome, VerificationUnavailable):
-                hdrs = {"Retry-After": str(outcome.retry_after)} if outcome.retry_after is not None else None
-                raise ServiceUnavailableException(
-                    outcome.detail or "Authentication verification unavailable", headers=hdrs
-                )
-            if isinstance(outcome, Authenticated):
-                presented.add(name)
-                outcomes[name] = outcome
-            elif isinstance(outcome, InvalidCredentials):
-                presented.add(name)
-                any_invalid = True
-                outcomes[name] = outcome
-            else:
-                outcomes[name] = NoCredentials()
-
-        request.state[_PRESENTED_MECHANISMS_STATE_KEY] = frozenset(presented)
-        return self._select_alternative(alternatives, outcomes, any_invalid=any_invalid, excluded=excluded, plan=plan)
-
-    async def _evaluate_mechanisms_async(
-        self,
-        request: Request,
-        *,
-        headers: dict[str, str],
-        excluded: bool,
-        raw_path: str | None,
-        plan: SecurityRuntimePlan | None,
-    ) -> tuple[Principal[Any] | None, tuple[AuthenticationEvidence, ...], tuple[CredentialRestrictions, ...]]:
-        alternatives = (
-            plan.alternatives
-            if plan is not None and plan.alternatives
-            else tuple((MechanismRequirement(name=m.name),) for m in self._mechanisms if m.participates_by_default)
-        )
-        participant_names = _ordered_participant_names(alternatives, self._mechanisms)
-        outcomes: dict[str, Authenticated[Any] | InvalidCredentials | NoCredentials] = {}
-        presented: set[str] = set()
-        any_invalid = False
-
-        for name in participant_names:
-            mech = self._mechanisms_by_name.get(name)
-            if mech is None:
-                continue
-            outcome = await self._run_mechanism_async(
-                mech,
-                request,
-                headers=headers,
-                excluded=excluded,
-                raw_path=raw_path,
-            )
-            if isinstance(outcome, VerificationUnavailable):
-                hdrs = {"Retry-After": str(outcome.retry_after)} if outcome.retry_after is not None else None
-                raise ServiceUnavailableException(
-                    outcome.detail or "Authentication verification unavailable", headers=hdrs
-                )
-            if isinstance(outcome, Authenticated):
-                presented.add(name)
-                outcomes[name] = outcome
-            elif isinstance(outcome, InvalidCredentials):
-                presented.add(name)
-                any_invalid = True
-                outcomes[name] = outcome
-            else:
-                outcomes[name] = NoCredentials()
-
-        request.state[_PRESENTED_MECHANISMS_STATE_KEY] = frozenset(presented)
-        return self._select_alternative(alternatives, outcomes, any_invalid=any_invalid, excluded=excluded, plan=plan)
-
-    def _run_mechanism_sync(
-        self,
-        mech: AuthenticationMechanism,
-        request: Request,
-        *,
-        headers: dict[str, str],
-        excluded: bool,
-        raw_path: str | None,
-    ) -> Authenticated[Any] | InvalidCredentials | NoCredentials | VerificationUnavailable:
-        if mech.authenticate is self._builtin_bearer_placeholder:
-            return self._authenticate_bearer_sync(headers, excluded)
-        if mech.authenticate is self._builtin_cookie_jwt_placeholder:
-            return self._authenticate_cookie_jwt_sync(request, excluded)
-        if mech.authenticate is self._builtin_iap_placeholder:
-            return self._authenticate_iap_by_name(mech.name, headers, excluded, raw_path)
-        try:
-            raw = mech.authenticate(request)
-        except NoCredentials:
-            return NoCredentials()
-        except NotAuthorizedException as exc:
-            return InvalidCredentials(detail=str(exc))
-        except ServiceUnavailableException:
-            raise
-        return _normalize_mechanism_result(raw, mech.name)
-
-    async def _run_mechanism_async(
-        self,
-        mech: AuthenticationMechanism,
-        request: Request,
-        *,
-        headers: dict[str, str],
-        excluded: bool,
-        raw_path: str | None,
-    ) -> Authenticated[Any] | InvalidCredentials | NoCredentials | VerificationUnavailable:
-        if mech.authenticate is self._builtin_bearer_placeholder:
-            return await self._authenticate_bearer_async(headers, excluded)
-        if mech.authenticate is self._builtin_cookie_jwt_placeholder:
-            return await self._authenticate_cookie_jwt_async(request, excluded)
-        if mech.authenticate is self._builtin_iap_placeholder:
-            iap_entry = next((entry for entry in self._iap_sources if entry[0] == mech.name), None)
-            if iap_entry is None or iap_entry[1] not in headers:
-                return NoCredentials()
-            return await anyio.to_thread.run_sync(
-                self._authenticate_iap_by_name, mech.name, headers, excluded, raw_path
-            )
-        try:
-            raw = mech.authenticate(request)
-            if inspect.isawaitable(raw):
-                raw = await raw
-        except NoCredentials:
-            return NoCredentials()
-        except NotAuthorizedException as exc:
-            return InvalidCredentials(detail=str(exc))
-        except ServiceUnavailableException:
-            raise
-        return _normalize_mechanism_result(raw, mech.name)
-
-    def _authenticate_bearer_sync(
-        self,
-        headers: dict[str, str],
-        excluded: bool,
-    ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
-        if self._config.epoch_store is not None:
-            msg = "SecurityPlugin with epoch_store configured requires async authentication"
-            raise ImproperConfigurationError(msg)
-        auth_header = headers.get("authorization")
-        if not auth_header:
-            return NoCredentials()
-        guard = self._jwt_auth
-        if guard is None:
-            return NoCredentials()
-        try:
-            authenticated = guard.verify_header(auth_header, issuer=self._hmac_issuer, audience=self._hmac_audience)
-        except (ValueError, NotAuthorizedException):
-            return NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
-        if authenticated is None:
-            return NoCredentials()
-        principal = Principal.from_jwt(authenticated)
-        return Authenticated(
-            principal=principal,
-            evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer"),
-        )
-
-    async def _authenticate_bearer_async(
-        self,
-        headers: dict[str, str],
-        excluded: bool,
-    ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
-        auth_header = headers.get("authorization")
-        if not auth_header:
-            return NoCredentials()
-        jwks_rejection: Exception | None = None
-        if self._jwks_verifier is not None:
-            try:
-                authenticated = await self._jwks_verifier.verify_header(
-                    auth_header,
-                    issuer=self._jwks_issuer,
-                    audience=self._jwks_audience,
-                    revocation=self._config.revocation_store,
-                )
-                if authenticated is not None:
-                    principal = Principal.from_jwt(authenticated)
-                    if not await self._verify_security_epoch_async(principal):
-                        return (
-                            NoCredentials()
-                            if excluded
-                            else InvalidCredentials(detail="Invalid authentication credentials")
-                        )
-                    return Authenticated(
-                        principal=principal,
-                        evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer"),
-                    )
-            except (JWKSUnavailableError, ServiceUnavailableException):
-                raise
-            except NotAuthorizedException as exc:
-                if self._jwt_auth is None:
-                    return NoCredentials() if excluded else InvalidCredentials(detail=str(exc))
-                jwks_rejection = exc
-            except ValueError as exc:
-                jwks_rejection = exc
-
-        if self._jwt_auth is not None:
-            try:
-                if self._jwt_auth.revocation is not None or self._config.revocation_store is not None:
-                    authenticated = await self._jwt_auth.verify_header_async(
-                        auth_header,
-                        issuer=self._hmac_issuer,
-                        audience=self._hmac_audience,
-                        revocation=self._config.revocation_store,
-                    )
-                else:
-                    authenticated = self._jwt_auth.verify_header(
-                        auth_header,
-                        issuer=self._hmac_issuer,
-                        audience=self._hmac_audience,
-                    )
-                if authenticated is not None:
-                    principal = Principal.from_jwt(authenticated)
-                    if not await self._verify_security_epoch_async(principal):
-                        return (
-                            NoCredentials()
-                            if excluded
-                            else InvalidCredentials(detail="Invalid authentication credentials")
-                        )
-                    return Authenticated(
-                        principal=principal,
-                        evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer"),
-                    )
-            except ServiceUnavailableException:
-                raise
-            except (ValueError, NotAuthorizedException):
-                return NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
-
-        if jwks_rejection is not None and not excluded:
-            return InvalidCredentials(detail="Invalid authentication credentials")
-        return NoCredentials()
-
-    def _authenticate_cookie_jwt_sync(
-        self,
-        request: Request,
-        excluded: bool,
-    ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
-        if self._config.epoch_store is not None:
-            msg = "SecurityPlugin with epoch_store configured requires async authentication"
-            raise ImproperConfigurationError(msg)
-        token_cookies = self._config.token_cookies
-        if token_cookies is None:
-            return NoCredentials()
-        raw_token = _find_cookie(request.headers.get_all("cookie"), token_cookies.access_cookie_name)
-        if not raw_token:
-            return NoCredentials()
-        guard = self._jwt_auth
-        if guard is None:
-            return NoCredentials()
-        try:
-            authenticated = guard.verify_token(raw_token, issuer=self._hmac_issuer, audience=self._hmac_audience)
-        except (ValueError, NotAuthorizedException):
-            return NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
-        principal = Principal.from_jwt(authenticated)
-        return Authenticated(
-            principal=principal,
-            evidence=AuthenticationEvidence(mechanism="jwt_cookie", slot="cookie"),
-        )
-
-    async def _authenticate_cookie_jwt_async(
-        self,
-        request: Request,
-        excluded: bool,
-    ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
-        token_cookies = self._config.token_cookies
-        if token_cookies is None:
-            return NoCredentials()
-        raw_token = _find_cookie(request.headers.get_all("cookie"), token_cookies.access_cookie_name)
-        if not raw_token:
-            return NoCredentials()
-        jwks_rejection: Exception | None = None
-        if self._jwks_verifier is not None:
-            try:
-                authenticated = await self._jwks_verifier.verify_token(
-                    raw_token,
-                    issuer=self._jwks_issuer,
-                    audience=self._jwks_audience,
-                    revocation=self._config.revocation_store,
-                )
-                principal = Principal.from_jwt(authenticated)
-                if not await self._verify_security_epoch_async(principal):
-                    return (
-                        NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
-                    )
-                return Authenticated(
-                    principal=principal,
-                    evidence=AuthenticationEvidence(mechanism="jwt_cookie", slot="cookie"),
-                )
-            except (JWKSUnavailableError, ServiceUnavailableException):
-                raise
-            except NotAuthorizedException as exc:
-                if self._jwt_auth is None:
-                    return (
-                        NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
-                    )
-                jwks_rejection = exc
-            except ValueError as exc:
-                jwks_rejection = exc
-
-        if self._jwt_auth is not None:
-            try:
-                if self._jwt_auth.revocation is not None or self._config.revocation_store is not None:
-                    authenticated = await self._jwt_auth.verify_token_async(
-                        raw_token,
-                        issuer=self._hmac_issuer,
-                        audience=self._hmac_audience,
-                        revocation=self._config.revocation_store,
-                    )
-                else:
-                    authenticated = self._jwt_auth.verify_token(
-                        raw_token,
-                        issuer=self._hmac_issuer,
-                        audience=self._hmac_audience,
-                    )
-                principal = Principal.from_jwt(authenticated)
-                if not await self._verify_security_epoch_async(principal):
-                    return (
-                        NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
-                    )
-                return Authenticated(
-                    principal=principal,
-                    evidence=AuthenticationEvidence(mechanism="jwt_cookie", slot="cookie"),
-                )
-            except ServiceUnavailableException:
-                raise
-            except (ValueError, NotAuthorizedException):
-                return NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
-
-        if jwks_rejection is not None and not excluded:
-            return InvalidCredentials(detail="Invalid authentication credentials")
-        return NoCredentials()
-
-    async def _verify_security_epoch_async(self, principal: Principal[Any]) -> bool:
-        """Validate ``principal`` against ``SecurityConfig.epoch_store``, failing closed on errors."""
-        epoch_store = self._config.epoch_store
-        if epoch_store is None:
-            return True
-        subject = principal.subject.strip()
-        if not subject:
-            return False
-        raw_token_epoch = principal.claims.get("se")
-        if type(raw_token_epoch) is not int or raw_token_epoch < 0:
-            return False
-        try:
-            authoritative_epoch = await epoch_store.current_epoch(subject)
-        except ServiceUnavailableException:
-            raise
-        except Exception as exc:
-            _logger.exception("Security epoch lookup failed for subject %r", subject)
-            msg = "Security epoch store is unavailable"
-            raise ServiceUnavailableException(msg) from exc
-        if type(authoritative_epoch) is not int or authoritative_epoch < 0:
-            msg = "Security epoch store returned an invalid epoch value"
-            raise ServiceUnavailableException(msg)
-        return raw_token_epoch >= authoritative_epoch
-
-    async def _enforce_security_epoch_async(
-        self,
-        principal: Principal[Any],
-        *,
-        excluded: bool,
-    ) -> Principal[Any] | None:
-        """Return ``principal`` when its epoch is valid, ``None`` when excluded, else raise HTTP 401."""
-        if await self._verify_security_epoch_async(principal):
-            return principal
-        if excluded:
-            return None
-        raise NotAuthorizedException(
-            "Invalid authentication credentials",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    def _authenticate_iap_by_name(
-        self,
-        mech_name: str,
-        headers: dict[str, str],
-        excluded: bool,
-        raw_path: str | None,
-    ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
-        entry = next((item for item in self._iap_sources if item[0] == mech_name), None)
-        if entry is None:
-            return NoCredentials()
-        _name, header_name, source = entry
-        if header_name not in headers:
-            return NoCredentials()
-        identity_req = self._identity_request_type(headers=headers, raw_path=raw_path)
-        try:
-            identity = source.resolve(identity_req)
-        except NoCredentials:
-            return NoCredentials()
-        if identity is None:
-            return NoCredentials() if excluded else InvalidCredentials(detail="Invalid IAP assertion")
-        if not identity.is_authenticated:
-            return NoCredentials()
-        principal = _principal_from_iap_identity(identity)
-        return Authenticated(
-            principal=principal,
-            evidence=AuthenticationEvidence(mechanism=mech_name, slot=header_name),
-        )
-
-    def _select_alternative(
-        self,
-        alternatives: tuple[tuple[MechanismRequirement, ...], ...],
-        outcomes: Mapping[str, Authenticated[Any] | InvalidCredentials | NoCredentials],
-        *,
-        any_invalid: bool,
-        excluded: bool,
-        plan: SecurityRuntimePlan | None,
-    ) -> tuple[Principal[Any] | None, tuple[AuthenticationEvidence, ...], tuple[CredentialRestrictions, ...]]:
-        for alt in alternatives:
-            if not alt:
-                continue
-            matched_results: list[Authenticated[Any]] = []
-            satisfied = True
-            expected_subject: str | None = None
-            for req in alt:
-                outcome = outcomes.get(req.name)
-                if not isinstance(outcome, Authenticated):
-                    satisfied = False
-                    break
-                principal = outcome.principal
-                if not isinstance(principal, Principal) or not principal.is_authenticated:
-                    satisfied = False
-                    break
-                if req.scopes and not frozenset(req.scopes).issubset(principal.scopes):
-                    satisfied = False
-                    break
-                if expected_subject is None:
-                    expected_subject = principal.subject
-                elif principal.subject != expected_subject:
-                    satisfied = False
-                    break
-                matched_results.append(outcome)
-            if satisfied and matched_results:
-                primary = matched_results[0].principal
-                evidences: list[AuthenticationEvidence] = []
-                restrictions: list[CredentialRestrictions] = []
-                for res in matched_results:
-                    if res.evidence is not None:
-                        evidences.append(res.evidence)
-                    restrictions.extend(res.restrictions)
-                return primary, tuple(evidences), tuple(restrictions)
-
-        if any_invalid and not excluded:
-            raise NotAuthorizedException("Invalid authentication credentials", headers=self._challenge_headers())
-        if plan is not None and not plan.is_optional and not excluded:
-            raise NotAuthorizedException("Authentication required", headers=self._challenge_headers())
-        return None, (), ()
-
-    def _challenge_headers(self) -> dict[str, str] | None:
-        if self._jwt_auth is not None or self._jwks_verifier is not None or "bearer" in self._mechanisms_by_name:
-            return {"WWW-Authenticate": "Bearer"}
-        return None
-
-    def _synthetic_evidence(
-        self,
-        principal: Principal[Any] | None,
-        headers: Mapping[str, str],
-    ) -> tuple[AuthenticationEvidence, ...]:
-        if principal is None or not principal.is_authenticated:
-            return ()
-        for iap_name, header_name, _src in self._iap_sources:
-            if header_name in headers:
-                return (AuthenticationEvidence(mechanism=iap_name, slot=header_name),)
-        if "authorization" in headers:
-            return (AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer"),)
-        return ()
-
-    def _apply_identity_resolver_sync(
-        self,
-        principal: Principal[Any] | None,
-        request: Request,
-    ) -> Principal[Any] | None:
-        resolver = self._config.identity_resolver
-        if resolver is None or principal is None or not principal.is_authenticated:
-            return principal
-        resolved = resolver(principal, request) if self._identity_resolver_takes_request else resolver(principal)
-        return _coerce_resolved_identity(principal, resolved)
-
-    async def _apply_identity_resolver_async(
-        self,
-        principal: Principal[Any] | None,
-        request: Request,
-    ) -> Principal[Any] | None:
-        resolver = self._config.identity_resolver
-        if resolver is None or principal is None or not principal.is_authenticated:
-            return principal
-        resolved = resolver(principal, request) if self._identity_resolver_takes_request else resolver(principal)
-        if inspect.isawaitable(resolved):
-            resolved = await resolved
-        return _coerce_resolved_identity(principal, resolved)
-
-    def _apply_authorization_resolver_sync(
-        self,
-        principal: Principal[Any] | None,
-        request: Request,
-    ) -> AuthorizationSnapshot | None:
-        resolver = self._config.authorization_resolver
-        if resolver is None or principal is None or not principal.is_authenticated:
-            return None
-        resolved = resolver(principal, request) if self._authorization_resolver_takes_request else resolver(principal)
-        return _coerce_authorization_snapshot(resolved)
-
-    async def _apply_authorization_resolver_async(
-        self,
-        principal: Principal[Any] | None,
-        request: Request,
-    ) -> AuthorizationSnapshot | None:
-        resolver = self._config.authorization_resolver
-        if resolver is None or principal is None or not principal.is_authenticated:
-            return None
-        resolved = resolver(principal, request) if self._authorization_resolver_takes_request else resolver(principal)
-        if inspect.isawaitable(resolved):
-            resolved = await resolved
-        return _coerce_authorization_snapshot(resolved)
-
-    def _read_request_context(self, request: Request) -> tuple[dict[str, str], str, bool, str | None]:
-        """Extract lowercased request headers, trusted client IP, exclusion status, and ASCII raw path."""
-        if self._lowered_headers_type is not None:
-            headers: dict[str, str] = self._lowered_headers_type.from_pairs(request.headers.items(), lowered=True)
-        else:
-            headers = request.headers_dict()
-        peer = getattr(request, "client", None)
-        peer_ip = peer[0] if isinstance(peer, tuple) and peer and isinstance(peer[0], str) and peer[0] else "127.0.0.1"
-        if "x-forwarded-for" in headers:
-            hop = _forwarded_hop(request.headers.get_all("x-forwarded-for"), self._client_hops)
-            client_ip = hop or peer_ip
-        else:
-            client_ip = peer_ip
-        excluded = _matches_excluded_path(request.path, self._exclude_patterns)
-        raw_path = _decode_request_raw_path(request)
-        return headers, client_ip, excluded, raw_path
-
-    def _resolve_principal_sync(
-        self,
-        headers: dict[str, str],
-        excluded: bool,
-        raw_path: str | None = None,
-    ) -> Principal | None:
-        """Verify inbound IAP or HMAC JWT headers synchronously and return a Principal."""
-        if self._iap_sources:
-            iap_principal = self._resolve_iap_principal(headers, excluded, raw_path)
-            if iap_principal is not None:
-                return iap_principal
-        return self._resolve_hmac_principal(headers.get("authorization"), excluded)
-
-    async def _resolve_principal_async(
-        self,
-        headers: dict[str, str],
-        excluded: bool,
-        raw_path: str | None = None,
-    ) -> Principal | None:
-        """Verify inbound IAP, JWKS, or HMAC JWT headers asynchronously and return a Principal.
-
-        IAP verification can fetch signing keys over blocking I/O, so it runs on a worker thread.
-        A mechanism signalling ``NoCredentials`` (or returning an identity with no authenticated
-        subject) falls through to the next configured mechanism or Bearer verification.
-        """
-        if self._iap_sources and any(header_name in headers for _name, header_name, _src in self._iap_sources):
-            iap_principal = await anyio.to_thread.run_sync(self._resolve_iap_principal, headers, excluded, raw_path)
-            if iap_principal is not None:
-                return iap_principal
-
-        auth_header = headers.get("authorization")
-        verifier = self._jwks_verifier
-        jwks_rejection: Exception | None = None
-        if verifier is not None and auth_header:
-            jwks_principal: Principal[Any] | None = None
-            try:
-                authenticated = await verifier.verify_header(
-                    auth_header,
-                    issuer=self._jwks_issuer,
-                    audience=self._jwks_audience,
-                    revocation=self._config.revocation_store,
-                )
-                if authenticated is not None:
-                    jwks_principal = Principal.from_jwt(authenticated)
-            except (JWKSUnavailableError, ServiceUnavailableException):
-                raise
-            except NotAuthorizedException as exc:
-                if self._jwt_auth is None:
-                    if excluded:
-                        return None
-                    raise
-                jwks_rejection = exc
-            except ValueError as exc:
-                jwks_rejection = exc
-            if jwks_principal is not None:
-                return await self._enforce_security_epoch_async(jwks_principal, excluded=excluded)
-
-        principal: Principal[Any] | None = None
-        if self._jwt_auth is not None and (
-            self._jwt_auth.revocation is not None or self._config.revocation_store is not None
-        ):
-            try:
-                authenticated = await self._jwt_auth.verify_header_async(
-                    auth_header,
-                    issuer=self._hmac_issuer,
-                    audience=self._hmac_audience,
-                    revocation=self._config.revocation_store,
-                )
-                if authenticated is not None:
-                    principal = Principal.from_jwt(authenticated)
-            except ServiceUnavailableException:
-                raise
-            except NotAuthorizedException:
-                if excluded:
-                    return None
-                raise
-            except ValueError as exc:
-                if excluded:
-                    return None
-                raise NotAuthorizedException(
-                    "Invalid authentication credentials",
-                    headers={"WWW-Authenticate": "Bearer"},
-                ) from exc
-            if principal is not None:
-                return await self._enforce_security_epoch_async(principal, excluded=excluded)
-        else:
-            principal = self._resolve_hmac_principal(auth_header, excluded)
-            if principal is not None:
-                return await self._enforce_security_epoch_async(principal, excluded=excluded)
-
-        if jwks_rejection is not None and not excluded:
-            if isinstance(jwks_rejection, NotAuthorizedException):
-                raise jwks_rejection
-            raise NotAuthorizedException(
-                "Invalid authentication credentials",
-                headers={"WWW-Authenticate": "Bearer"},
-            ) from jwks_rejection
-        return None
-
-    def _resolve_iap_principal(
-        self,
-        headers: dict[str, str],
-        excluded: bool,
-        raw_path: str | None = None,
-    ) -> Principal | None:
-        """Verify presented IAP assertion headers in order, falling through on ``NoCredentials``."""
-        if not self._iap_sources:
-            return None
-        identity_req = self._identity_request_type(headers=headers, raw_path=raw_path)
-        for _name, header_name, source in self._iap_sources:
-            if header_name not in headers:
-                continue
-            try:
-                identity = source.resolve(identity_req)
-            except NoCredentials:
-                continue
-            if identity is None:
-                if excluded:
-                    return None
-                raise NotAuthorizedException("Invalid IAP assertion")
-            if not identity.is_authenticated:
-                continue
-            return _principal_from_iap_identity(identity)
-        return None
-
-    def _resolve_hmac_principal(self, auth_header: str | None, excluded: bool) -> Principal | None:
-        """Verify a bearer token with the HMAC guard, applying SecurityConfig issuer and audience it lacks."""
-        guard = self._jwt_auth
-        if guard is None:
-            return None
-        try:
-            authenticated = guard.verify_header(auth_header, issuer=self._hmac_issuer, audience=self._hmac_audience)
-        except (ValueError, NotAuthorizedException) as exc:
-            if excluded:
-                return None
-            if isinstance(exc, NotAuthorizedException):
-                raise
-            raise NotAuthorizedException(
-                "Invalid authentication credentials",
-                headers={"WWW-Authenticate": "Bearer"},
-            ) from exc
-        return Principal.from_jwt(authenticated) if authenticated is not None else None
 
     @staticmethod
     def _builtin_bearer_placeholder(_request: Any) -> NoCredentials:
@@ -2148,139 +1402,6 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             if cached is not None and cached.is_authenticated:
                 return cached
         return SecurityContext(principal=typed_principal if typed_principal is not None else named_principal)
-
-
-def collect_guard_security_keys(providers: Mapping[DependencyKey, Provider]) -> list[DependencyKey]:
-    """Return the first non-seed security provider key consulted when evaluating security guards."""
-    candidates: tuple[DependencyKey, ...] = (SecurityContext, "security_context", Principal, "principal")
-    for key in candidates:
-        provider = providers.get(key)
-        if provider is not None and not provider.is_seed:
-            return [key]
-    return []
-
-
-_SECURITY_CONTEXT_STATE_KEY: Final[str] = "_vertebra_security_context"
-_PRESENTED_MECHANISMS_STATE_KEY: Final[str] = "_vertebra_presented_mechanisms"
-_SAFE_CSRF_COOKIE_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
-_TOKEN_REFRESH_ROUTE_NAME: Final[str] = "security.token_refresh"
-_TOKEN_LOGOUT_ROUTE_NAME: Final[str] = "security.token_logout"
-_TOKEN_ENDPOINT_ROUTE_NAMES: Final[frozenset[str]] = frozenset({_TOKEN_REFRESH_ROUTE_NAME, _TOKEN_LOGOUT_ROUTE_NAME})
-_logger = logging.getLogger(__name__)
-
-
-def _is_async_callable(obj: Any) -> bool:
-    return obj is not None and is_coroutine_callable(obj)
-
-
-def _principal_from_iap_identity(identity: Any) -> Principal[Any]:
-    claims: dict[str, Any] = {}
-    extra_claims = getattr(identity, "additional_claims", None)
-    if isinstance(extra_claims, Mapping) and extra_claims:
-        claims.update(extra_claims)
-    for claim_field in ("identity_source", "workforce_identity", "iam_principal", "hd", "azp"):
-        claim_val = getattr(identity, claim_field, None)
-        if claim_val is not None:
-            claims[claim_field] = claim_val
-    subject = identity.user_id or getattr(identity, "iam_principal", None) or identity.email or ""
-    return Principal(
-        subject=subject,
-        email=identity.email,
-        tenant_id=identity.tenant_id,
-        roles=frozenset(identity.roles),
-        scopes=frozenset(identity.scopes),
-        claims=claims,
-    )
-
-
-def _ordered_participant_names(
-    alternatives: tuple[tuple[MechanismRequirement, ...], ...],
-    mechanisms: tuple[AuthenticationMechanism, ...],
-) -> tuple[str, ...]:
-    needed = {req.name for alt in alternatives for req in alt}
-    ordered = [mech.name for mech in mechanisms if mech.name in needed]
-    for name in needed:
-        if name not in ordered:
-            ordered.append(name)
-    return tuple(ordered)
-
-
-def _normalize_mechanism_result(
-    raw: Any,
-    mech_name: str,
-) -> Authenticated[Any] | InvalidCredentials | NoCredentials | VerificationUnavailable:
-    if raw is None or isinstance(raw, NoCredentials):
-        return NoCredentials()
-    if isinstance(raw, (InvalidCredentials, VerificationUnavailable)):
-        return raw
-    if isinstance(raw, Authenticated):
-        evidence = raw.evidence if raw.evidence is not None else AuthenticationEvidence(mechanism=mech_name)
-        return Authenticated(
-            principal=raw.principal,
-            evidence=evidence,
-            restrictions=raw.restrictions,
-        )
-    if isinstance(raw, Principal):
-        return Authenticated(
-            principal=raw,
-            evidence=AuthenticationEvidence(mechanism=mech_name),
-        )
-    return InvalidCredentials(detail=f"Mechanism {mech_name!r} returned an unexpected result")
-
-
-def _resolver_takes_request(resolver: Callable[..., Any] | None) -> bool:
-    if resolver is None:
-        return False
-    try:
-        params = list(inspect.signature(resolver).parameters.values())
-    except (TypeError, ValueError):
-        return True
-    positional = [
-        p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    has_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
-    return has_varargs or len(positional) >= 2
-
-
-def _provider_takes_request(provider: Callable[..., Any] | None) -> bool:
-    if provider is None:
-        return False
-    try:
-        params = list(inspect.signature(provider).parameters.values())
-    except (TypeError, ValueError):
-        return False
-    positional = [
-        p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    has_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
-    return has_varargs or len(positional) >= 1
-
-
-def _coerce_resolved_identity(principal: Principal[Any], resolved: Any) -> Principal[Any]:
-    if resolved is None:
-        msg = "Authentication identity could not be resolved"
-        raise NotAuthorizedException(msg)
-    if isinstance(resolved, Principal):
-        return resolved
-    return msgspec.structs.replace(principal, user=resolved)
-
-
-def _coerce_authorization_snapshot(resolved: Any) -> AuthorizationSnapshot | None:
-    if resolved is None:
-        return None
-    if isinstance(resolved, AuthorizationSnapshot):
-        return resolved
-    msg = f"authorization_resolver must return AuthorizationSnapshot or None, got {type(resolved).__name__}"
-    raise TypeError(msg)
-
-
-def _cookie_path_matches(cookie_path: str, request_path: str) -> bool:
-    """Return True when ``cookie_path`` path-matches ``request_path`` per RFC 6265 section 5.1.4."""
-    if request_path == cookie_path:
-        return True
-    if not request_path.startswith(cookie_path):
-        return False
-    return cookie_path.endswith("/") or request_path[len(cookie_path)] == "/"
 
 
 def _parse_cookie_names(cookie_lines: Sequence[str]) -> frozenset[str]:

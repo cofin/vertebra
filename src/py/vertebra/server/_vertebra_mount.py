@@ -26,10 +26,10 @@ from vertebra.server._exception_policy import (
     handle_exception_async,
 )
 from vertebra.server._handler_spec import _coerce_middleware_response, compile_handler_table
-from vertebra.server._responses import get_worker_executor
+from vertebra.server.responses import get_worker_executor
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
+    from vertebra.framework.app import Vertebra
     from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
     from vertebra.server._asgi._queues import AsgiResponse
     from vertebra.server._discovery import DiscoveryDocument

@@ -35,8 +35,8 @@ if TYPE_CHECKING:
 
     import click
 
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.app import Vertebra
 
 __all__ = ("SQLSpecPlugin",)
 

@@ -48,9 +48,9 @@ except ImportError as exc:
 if TYPE_CHECKING:
     import click
 
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
-    from vertebra.server._responses import _AsyncErrorStub
+    from vertebra.framework.app import Vertebra
+    from vertebra.server.responses import _AsyncErrorStub
 
 __all__ = ("AlchemyPlugin",)
 

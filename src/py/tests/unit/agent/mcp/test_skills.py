@@ -74,7 +74,7 @@ from vertebra.extensions.fastapi.mcp import mount_mcp_routes as mount_fastapi_mc
 from vertebra.extensions.flask.cache import FlaskCachingBackend
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
 from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.queues.base import QueueBackendSettings
 from vertebra.framework.queues.service import QueueService
 from vertebra.typing import ImproperConfigurationError

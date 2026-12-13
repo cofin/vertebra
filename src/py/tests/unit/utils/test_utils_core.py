@@ -82,7 +82,10 @@ if TYPE_CHECKING:
 type _Alias = int
 type _NestedAlias = _Alias
 type _UnresolvedAlias = StreamBody
-type _RecursiveAlias = _RecursiveAlias
+if TYPE_CHECKING:
+    _RecursiveAlias: object
+else:
+    type _RecursiveAlias = _RecursiveAlias
 
 
 @pytest.mark.parametrize(

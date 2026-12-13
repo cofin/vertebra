@@ -29,7 +29,7 @@ from vertebra.framework.problem_details import (
     create_problem_details_response,
 )
 from vertebra.framework.security import PermissionDeniedError
-from vertebra.server._responses import _AsyncErrorStub
+from vertebra.server.responses import _AsyncErrorStub
 from vertebra.utils.serializers import decode_json
 
 

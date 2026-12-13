@@ -12,9 +12,9 @@ import pytest
 
 from vertebra._vertebra import Request, Response, init_transport
 from vertebra._vertebra import TestResponseSink as NativeSink
-from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import HTTPException, NotFoundException
 from vertebra.framework._router import Route, get, post
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import CaptiveDependencyError, Dependency, DependencyKey, DIContext, DIScopeError, Provider
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, inertia
@@ -27,7 +27,7 @@ from vertebra.framework.params import (
 )
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
-from vertebra.server import _dispatch, _guards, _handler_spec, _responses
+from vertebra.server import _dispatch, _guards, _handler_spec, responses
 from vertebra.server._dispatch import BatchDispatchPlan, dispatch_batch
 from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_sync
 from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
@@ -309,7 +309,7 @@ def test_native_batch_keeps_flat_invoker_and_maps_bare_async_http_exception(
             captured.append(resp)
         return resp
 
-    monkeypatch.setattr(_responses, "handle_exception_sync", spy_handle_exception_sync)
+    monkeypatch.setattr(responses.coercion, "handle_exception_sync", spy_handle_exception_sync)
     real_plan = BatchDispatchPlan(async_native=[(0, _req(request_id=41, path="/missing"), spec)])
     with caplog.at_level(logging.DEBUG):
         dispatch_batch(real_plan, [], None)

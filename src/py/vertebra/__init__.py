@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
     from vertebra.embeddings import Embedder, VectorBatchView, VectorView
-    from vertebra.framework._app import HandlerInfo, State, Vertebra, _make_handler_id
     from vertebra.framework._config import AppConfig, CrossOriginIsolationPolicy
     from vertebra.framework._exceptions import (
         BadGatewayException,
@@ -76,6 +75,7 @@ if TYPE_CHECKING:
         websocket,
     )
     from vertebra.framework._websocket import WebSocket
+    from vertebra.framework.app import HandlerInfo, State, Vertebra, _make_handler_id
     from vertebra.framework.di import (
         Dependency,
         DIContext,
@@ -411,9 +411,9 @@ def __getattr__(name: str) -> Any:
         globals()[name] = value
         return value
     if name in _APP_EXPORTS:
-        from vertebra.framework import _app
+        from vertebra.framework import app
 
-        value = getattr(_app, name)
+        value = getattr(app, name)
         globals()[name] = value
         return value
     if name in _CONFIG_EXPORTS:

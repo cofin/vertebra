@@ -26,7 +26,7 @@ _CLIENT_SRC: Final = (Path(__file__).resolve().parents[3] / "ts" / "vertebra-cli
 class ASGIApp(Protocol):
     """Protocol for an ASGI 3.0 callable."""
 
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None: ...
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any, /) -> None: ...
 
 
 def _should_inject_html(method: str, status: int, headers: Sequence[tuple[bytes, bytes]]) -> bool:

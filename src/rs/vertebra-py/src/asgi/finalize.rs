@@ -260,7 +260,7 @@ fn try_submit_native_special_checked<'py>(
         let responses_mod = RESPONSES_MODULE
             .get_or_try_init(py, || -> PyResult<Py<PyModule>> {
                 Ok(py
-                    .import(pyo3::intern!(py, "vertebra.server._responses"))?
+                    .import(pyo3::intern!(py, "vertebra.server.responses"))?
                     .unbind())
             })
             .map_err(SpecialSubmitError::BeforeSubmit)?
@@ -494,7 +494,7 @@ pub(super) fn prepare_native_error_response_logged(
             let helper_fn =
                 FORMAT_DEFAULT_NATIVE_ERROR_FN.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
                     let mod_responses =
-                        py.import(pyo3::intern!(py, "vertebra.server._responses"))?;
+                        py.import(pyo3::intern!(py, "vertebra.server.responses"))?;
                     Ok(mod_responses
                         .getattr(pyo3::intern!(py, "_format_default_native_error"))?
                         .unbind())
@@ -1006,7 +1006,7 @@ def raise_base():
                     r#"
 import msgspec
 import vertebra.server._dispatch as _dispatch
-import vertebra.server._responses as _responses
+import vertebra.server.responses.streaming as _responses
 from vertebra.framework.queues.background import BackgroundResponse
 
 class FailingFastpathStruct(msgspec.Struct, frozen=True, gc=False):

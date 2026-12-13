@@ -27,7 +27,7 @@ from vertebra.db.adapters.spanner.change_stream import AsyncSpannerChangeStreamS
 from vertebra.db.driver.capabilities import (
     NotificationEvent,
 )
-from vertebra.framework._app import Vertebra
+from vertebra.framework.app import Vertebra
 from vertebra.framework.channels import ChannelBus, ChannelsBackend, ChannelsPlugin
 from vertebra.framework.di import Provider
 from vertebra.server._channels import ChannelBus as ServerChannelBus

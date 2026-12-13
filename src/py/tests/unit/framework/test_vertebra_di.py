@@ -11,9 +11,9 @@ import pytest
 
 import vertebra
 from vertebra._vertebra import Request
-from vertebra.framework._app import Vertebra
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework._router import Controller, Router, get
+from vertebra.framework.app import Vertebra
 from vertebra.framework.di import (
     DIContext,
     DIRegistrationError,

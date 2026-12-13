@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_origin
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework._app import State, Vertebra
 from vertebra.framework._exceptions import NotAuthorizedException
 from vertebra.framework._router import Route
+from vertebra.framework.app import State, Vertebra
 from vertebra.framework.di import (
     DependencyKey,
     DIContext,
@@ -49,7 +49,7 @@ from vertebra.server._args import (
     _PreGuardReader,
     _unwrap_optional_type,
 )
-from vertebra.server._responses import _direct_submit_status
+from vertebra.server.responses import _direct_submit_status
 
 if TYPE_CHECKING:
     from vertebra.server._handler_spec import _CompiledHandlerPlan
