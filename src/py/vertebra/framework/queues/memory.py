@@ -536,10 +536,6 @@ class MemoryQueueBackend:
                 removed = True
         return removed
 
-    async def release_identity(self, key: str, *, owner_id: str | None = None) -> bool:
-        """Alias for ``reset_identity`` compatible with SHM identity naming."""
-        return await self.reset_identity(key, expected_task_id=owner_id)
-
     async def acquire_lease(
         self,
         lease_key: str,

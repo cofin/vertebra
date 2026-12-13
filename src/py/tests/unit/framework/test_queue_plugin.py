@@ -10,7 +10,7 @@ import pytest
 from vertebra import Vertebra
 from vertebra.framework.channels import ChannelBus
 from vertebra.framework.di import DIContext, Provider, TypeDependency
-from vertebra.framework.email import EmailConfig, EmailMessage, EmailPlugin, EmailService
+from vertebra.framework.email import EmailConfig, EmailMessage, EmailPlugin, EmailReceipt, EmailService
 from vertebra.framework.procedures import ProcedureRouter, mutation, query
 from vertebra.framework.queues import (
     CronSchedule,
@@ -386,7 +386,8 @@ async def test_queues_channels_stores_email_and_procedures() -> None:
     receipt = await esvc.send(
         EmailMessage(subject="Welcome", to=("user@example.com",), from_email="noreply@example.com", text_body="Hello")
     )
-    assert receipt == "msg-1"
+    assert isinstance(receipt, EmailReceipt)
+    assert receipt.message_id == "msg-1"
     assert len(esvc.outbox) == 1
 
     router = ProcedureRouter()
@@ -454,7 +455,8 @@ async def test_queue_and_email_backend_validation_and_policies(monkeypatch: pyte
     receipt = await mem_svc.send(
         EmailMessage(subject="Test", to=("user@example.com",), from_email="bot@example.com", text_body="Hello")
     )
-    assert receipt == "msg-1"
+    assert isinstance(receipt, EmailReceipt)
+    assert receipt.message_id == "msg-1"
     assert len(mem_svc.outbox) == 1
 
     sent_messages: list[Any] = []
@@ -495,6 +497,7 @@ async def test_queue_and_email_backend_validation_and_policies(monkeypatch: pyte
             html_body="<p>Invoice</p>",
         )
     )
-    assert smtp_receipt.startswith("<") and smtp_receipt.endswith(">")
+    assert isinstance(smtp_receipt, EmailReceipt)
+    assert smtp_receipt.message_id.startswith("<") and smtp_receipt.message_id.endswith(">")
     assert len(sent_messages) == 1
     assert sent_messages[0]["Subject"] == "Invoice"

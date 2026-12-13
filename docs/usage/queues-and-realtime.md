@@ -652,15 +652,9 @@ its participants.
 
 ## Key-Value Stores & Email
 
-Register `StoresPlugin` and `EmailPlugin` on `Vertebra(plugins=[...])` to wire
-key-value caches (`MemoryStore`, `KeyValueStore`, `RedisStore`, `ValkeyStore`,
-`SQLSpecStore`, `SQLAlchemyStore` — all implementing `KeyValueStoreProtocol`)
-into `app.stores`, DI, and shutdown cleanup, and to send transactional email
-through `EmailService` over memory, SMTP, Resend, SendGrid, Mailgun, or SES
-transports. When `QueuePlugin` is also registered, `EmailPlugin` attaches
-`QueueService` automatically for background delivery.
+Register `StoresPlugin` to expose named stores through `app.stores` and dependency injection. It closes the stores at shutdown. Redis and Valkey stores listen for invalidation events by default. Set `max_l1_entries=0` to read directly from the remote store. Each store limits `delete_all()` to its own key prefix.
 
-`ValkeyStore` and `RedisStore` enable client-side L1 cache invalidation by default and prefix keys with `key_prefix` (default `"vertebra"`). Calling `delete_all()` scans and unlinks only keys under that prefix. Expiries use millisecond precision, and `expires_in()` returns `None` for keys without an expiry.
+`EmailPlugin` registers an `EmailService`. Its `send()` method returns an `EmailReceipt`. Use `receipt.message_id` for the transport identifier. Register `QueuePlugin` to enable background delivery.
 
 ```python
 from vertebra import TypeDependency, Vertebra, post
@@ -681,16 +675,16 @@ from vertebra.framework.stores import (
 async def send_welcome(
     store: TypeDependency[BaseKeyValueStore],
     email: TypeDependency[EmailService],
-) -> dict[str, bool]:
-    await store.set("welcome:sent", b"1", expires_in=300)
-    await email.send(
+) -> dict[str, str]:
+    receipt = await email.send(
         EmailMessage(
             to=("user@example.com",),
             subject="Welcome",
             text_body="Hello from Vertebra",
         )
     )
-    return {"sent": True}
+    await store.set("welcome:sent", receipt.message_id, expires_in=300)
+    return {"message_id": receipt.message_id}
 
 
 app = Vertebra(

@@ -188,7 +188,7 @@ async def test_purpose_token_codec_and_notification_email_bridge() -> None:
 
     email_msg = delivery.notification.to_email_message()
     email_service = EmailService(EmailConfig(backend="memory", default_from="auth@example.com"))
-    receipt = await email_service.send_with_receipt(email_msg)
+    receipt = await email_service.send(email_msg)
     assert receipt.provider == "memory"
     assert len(email_service.outbox) == 1
     sent = email_service.outbox[0]

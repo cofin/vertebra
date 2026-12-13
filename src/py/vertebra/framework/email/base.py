@@ -186,13 +186,8 @@ class EmailService:
         if callable(clear_fn):
             clear_fn()
 
-    async def send(self, message: EmailMessage) -> str:
-        """Send message directly and return receipt message_id for backward compatibility."""
-        receipt = await self.send_with_receipt(message)
-        return receipt.message_id
-
-    async def send_with_receipt(self, message: EmailMessage) -> EmailReceipt:
-        """Send message directly and return full EmailReceipt."""
+    async def send(self, message: EmailMessage) -> EmailReceipt:
+        """Send a normalized message and return the transport receipt."""
         normalized = self._normalize_message(message)
         return await self._transport.send(normalized)
 
@@ -251,7 +246,7 @@ class EmailService:
 
         async def _deliver_email_task(message: Any) -> EmailReceipt:
             msg_obj = message if isinstance(message, EmailMessage) else msgspec.convert(message, type=EmailMessage)
-            return await self.send_with_receipt(msg_obj)
+            return await self.send(msg_obj)
 
         task_def = TaskDef(
             name="vertebra.email.send",

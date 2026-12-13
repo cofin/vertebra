@@ -62,5 +62,4 @@ routing primitives defined in `vertebra.framework._app` and
       summary: false
       members:
         - reverse
-        - with_prefix
         - with_context

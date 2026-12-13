@@ -203,10 +203,6 @@ class Route(msgspec.Struct, frozen=True):
         elif not raw_middleware and not isinstance(raw_middleware, tuple):
             msgspec.structs.force_setattr(self, "middleware", ())
 
-    def with_prefix(self, prefix: str) -> "Route":
-        """Return a copy of this Route with a prepended URL prefix."""
-        return self.with_context(prefix=prefix)
-
     def with_context(
         self,
         *,

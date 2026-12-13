@@ -23,6 +23,7 @@ from vertebra.framework.email import (
     EmailDeliveryError,
     EmailMessage,
     EmailPlugin,
+    EmailReceipt,
     EmailService,
     HttpResponseData,
     MailgunEmailTransport,
@@ -745,15 +746,15 @@ async def test_email_plugin_standalone_registration_send_and_shutdown(
     assert app.dependency_context.solve_sync(dependency_key) is service
     assert app.plugins.get(EmailPlugin) is plugin
 
-    message_id = await service.send(
+    receipt = await service.send(
         EmailMessage(
             subject="Direct Standalone Email",
             to=("user@vertebra.test",),
             text_body="Hello standalone",
         )
     )
-    assert isinstance(message_id, str)
-    assert message_id
+    assert isinstance(receipt, EmailReceipt)
+    assert receipt.message_id
     assert len(service.outbox) == 1
     assert service.outbox[0].from_email == "noreply@vertebra.test"
 
