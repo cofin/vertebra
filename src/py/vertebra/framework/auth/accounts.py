@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import hashlib
 import hmac
 import inspect
@@ -13,7 +11,7 @@ import threading
 import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Generic, Protocol, cast, runtime_checkable
 from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -21,6 +19,15 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 import anyio
 import msgspec
 
+from vertebra.framework.auth._common import (
+    MAX_SECURITY_EPOCH,
+    aware_utc,
+    decode_b64url,
+    encode_b64url,
+    is_strict_text,
+    utc_now,
+    valid_security_epoch,
+)
 from vertebra.framework.email.base import EmailMessage
 from vertebra.framework.security._policy import InvalidCredentials, VerificationUnavailable
 from vertebra.framework.security.events import (
@@ -347,9 +354,9 @@ class _LocalAccountStateBase(msgspec.Struct, frozen=True, kw_only=True):
     def __post_init__(self) -> None:
         """Validate account identifiers, boolean flags, and non-negative security epoch."""
         if (
-            not _is_strict_text(self.account_id)
-            or not _is_strict_text(self.normalized_identifier)
-            or not _valid_security_epoch(self.security_epoch)
+            not is_strict_text(self.account_id)
+            or not is_strict_text(self.normalized_identifier)
+            or not valid_security_epoch(self.security_epoch)
         ):
             msg = "LocalAccountState requires valid identifiers and security epoch"
             raise ValueError(msg)
@@ -389,10 +396,10 @@ class LoginMethod(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate identifiers and normalize ``created_at`` to UTC."""
-        if not _is_strict_text(self.method_id) or not _is_strict_text(self.kind):
+        if not is_strict_text(self.method_id) or not is_strict_text(self.kind):
             msg = "LoginMethod requires non-empty method_id and kind"
             raise ValueError(msg)
-        utc_created = _aware_utc(self.created_at)
+        utc_created = aware_utc(self.created_at)
         if utc_created is not self.created_at:
             msgspec.structs.force_setattr(self, "created_at", utc_created)
 
@@ -407,7 +414,7 @@ class PasswordCredentialState(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
 
     def __post_init__(self) -> None:
         """Validate hash text, security epoch, and boolean flags."""
-        if not _is_strict_text(self.password_hash) or not _valid_security_epoch(self.security_epoch):
+        if not is_strict_text(self.password_hash) or not valid_security_epoch(self.security_epoch):
             msg = "PasswordCredentialState requires a hash and valid security epoch"
             raise ValueError(msg)
 
@@ -429,11 +436,11 @@ class PasswordReauthenticationProof(msgspec.Struct, frozen=True, gc=False, kw_on
 
     def __post_init__(self) -> None:
         """Validate identity, epoch, and bounded forward lifetime."""
-        auth_utc = _aware_utc(self.authenticated_at)
-        exp_utc = _aware_utc(self.expires_at)
+        auth_utc = aware_utc(self.authenticated_at)
+        exp_utc = aware_utc(self.expires_at)
         if (
-            not _is_strict_text(self.account_id)
-            or not _valid_security_epoch(self.security_epoch)
+            not is_strict_text(self.account_id)
+            or not valid_security_epoch(self.security_epoch)
             or exp_utc <= auth_utc
             or exp_utc - auth_utc > DEFAULT_REAUTHENTICATION_TTL
         ):
@@ -472,7 +479,7 @@ class VerificationOutcome(msgspec.Struct, frozen=True, gc=False):
         if consumed != has_both or (not consumed and (self.account_id is not None or self.security_epoch is not None)):
             msg = "Consumed verification outcomes require exactly one account_id and security_epoch"
             raise ValueError(msg)
-        if consumed and (not _is_strict_text(self.account_id) or not _valid_security_epoch(self.security_epoch)):
+        if consumed and (not is_strict_text(self.account_id) or not valid_security_epoch(self.security_epoch)):
             msg = "Consumed verification outcome carries invalid account_id or security_epoch"
             raise ValueError(msg)
 
@@ -491,7 +498,7 @@ class PasswordResetOutcome(msgspec.Struct, frozen=True, gc=False):
         if reset != has_both or (not reset and (self.account_id is not None or self.security_epoch is not None)):
             msg = "Reset password outcomes require exactly one account_id and security_epoch"
             raise ValueError(msg)
-        if reset and (not _is_strict_text(self.account_id) or not _valid_security_epoch(self.security_epoch)):
+        if reset and (not is_strict_text(self.account_id) or not valid_security_epoch(self.security_epoch)):
             msg = "Reset password outcome carries invalid account_id or security_epoch"
             raise ValueError(msg)
 
@@ -505,7 +512,7 @@ class PasswordChangeOutcome(msgspec.Struct, frozen=True, gc=False):
     def __post_init__(self) -> None:
         """Require a valid security epoch if and only if status is CHANGED."""
         changed = self.status is PasswordChangeStatus.CHANGED
-        if changed != (self.security_epoch is not None) or (changed and not _valid_security_epoch(self.security_epoch)):
+        if changed != (self.security_epoch is not None) or (changed and not valid_security_epoch(self.security_epoch)):
             msg = "Changed password outcomes require exactly one valid security_epoch"
             raise ValueError(msg)
 
@@ -528,7 +535,7 @@ class PendingTokenIssue(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     def __post_init__(self) -> None:
         """Validate digest width, purpose prefix, attempt limit, and UTC expiry."""
         _validate_token_issue_fields(self)
-        utc_expiry = _aware_utc(self.expires_at)
+        utc_expiry = aware_utc(self.expires_at)
         if utc_expiry is not self.expires_at:
             msgspec.structs.force_setattr(self, "expires_at", utc_expiry)
 
@@ -566,14 +573,14 @@ class TokenIssue(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     def __post_init__(self) -> None:
         """Validate token material, account binding, and recovery-epoch constraint."""
         _validate_token_issue_fields(self)
-        utc_expiry = _aware_utc(self.expires_at)
+        utc_expiry = aware_utc(self.expires_at)
         if utc_expiry is not self.expires_at:
             msgspec.structs.force_setattr(self, "expires_at", utc_expiry)
-        recovery_epoch_ok = self.purpose is not TokenPurpose.RECOVERY or _valid_security_epoch(
+        recovery_epoch_ok = self.purpose is not TokenPurpose.RECOVERY or valid_security_epoch(
             self.issued_security_epoch
         )
         non_recovery_ok = self.purpose is TokenPurpose.RECOVERY or self.issued_security_epoch is None
-        if not _is_strict_text(self.account_id) or not recovery_epoch_ok or not non_recovery_ok:
+        if not is_strict_text(self.account_id) or not recovery_epoch_ok or not non_recovery_ok:
             msg = "TokenIssue account_id or issued_security_epoch is invalid for its purpose"
             raise ValueError(msg)
 
@@ -619,13 +626,13 @@ class NotificationCommand(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate template, destination, token, UTC expiry, and optional HTTP(S) callback URL."""
-        if not _is_strict_text(self.template) or not _is_strict_text(self.token):
+        if not is_strict_text(self.template) or not is_strict_text(self.token):
             msg = "NotificationCommand template and token must be non-empty"
             raise ValueError(msg)
         if not _is_strict_context_text(self.destination):
             msg = "NotificationCommand destination must be bounded control-free text"
             raise ValueError(msg)
-        utc_expiry = _aware_utc(self.expires_at)
+        utc_expiry = aware_utc(self.expires_at)
         if utc_expiry is not self.expires_at:
             msgspec.structs.force_setattr(self, "expires_at", utc_expiry)
         if self.return_url is not None and not _approved_return_url(self.return_url):
@@ -756,7 +763,7 @@ class PurposeTokenCodec:
         if type(purpose) is not TokenPurpose:
             msg = "Purpose token namespace must be a TokenPurpose"
             raise ValueError(msg)
-        issued_at = _aware_utc(now)
+        issued_at = aware_utc(now)
         if type(lifetime) is not timedelta or lifetime <= timedelta(0):
             msg = "Purpose token lifetime must be a positive timedelta"
             raise ValueError(msg)
@@ -765,8 +772,8 @@ class PurposeTokenCodec:
             raise ValueError(msg)
         lookup = self._read_entropy(_LOOKUP_BYTES)
         secret = self._read_entropy(_SECRET_BYTES)
-        lookup_segment = _encode_b64url(lookup)
-        secret_segment = _encode_b64url(secret)
+        lookup_segment = encode_b64url(lookup)
+        secret_segment = encode_b64url(secret)
         token_id = f"{purpose.value}_{lookup_segment}"
         raw_token = f"{token_id}.{secret_segment}"
         expires_at = issued_at + lifetime
@@ -803,8 +810,8 @@ class PurposeTokenCodec:
             expected_prefix = f"{expected_purpose.value}_"
             left, dot, secret_segment = token.partition(".")
             purpose_prefix, sep, lookup_segment = left.partition("_")
-            decoded_lookup = _decode_b64url(lookup_segment, expected_bytes=_LOOKUP_BYTES)
-            decoded_secret = _decode_b64url(secret_segment, expected_bytes=_SECRET_BYTES)
+            decoded_lookup = decode_b64url(lookup_segment, expected_bytes=_LOOKUP_BYTES)
+            decoded_secret = decode_b64url(secret_segment, expected_bytes=_SECRET_BYTES)
             try:
                 prefix_matches = hmac.compare_digest(
                     purpose_prefix.encode("utf-8"),
@@ -1053,7 +1060,7 @@ class MemoryPurposeTokenStore:
 
     def verify_invitation_sync(self, proof: PurposeTokenProof, *, now: datetime) -> bool:
         """Synchronously check whether an invitation proof is valid without consuming it."""
-        current = _aware_utc(now)
+        current = aware_utc(now)
         with self._lock:
             record = self._tokens.get(proof.token_id)
             if record is None or record.purpose is not TokenPurpose.INVITATION:
@@ -1067,7 +1074,7 @@ class MemoryPurposeTokenStore:
 
     def consume_invitation_sync(self, proof: PurposeTokenProof, *, now: datetime) -> bool:
         """Synchronously verify and consume an invitation token inside an atomic lock."""
-        current = _aware_utc(now)
+        current = aware_utc(now)
         with self._lock:
             record = self._tokens.get(proof.token_id)
             if record is None or record.purpose is not TokenPurpose.INVITATION:
@@ -1089,7 +1096,7 @@ class MemoryPurposeTokenStore:
         now: datetime,
     ) -> None:
         """Persist a digest-only verification token and append its notification to ``outbox``."""
-        _ = _aware_utc(now)
+        _ = aware_utc(now)
         if issue.purpose is not TokenPurpose.VERIFICATION:
             msg = "issue_verification_token requires a TokenPurpose.VERIFICATION issue"
             raise ValueError(msg)
@@ -1114,7 +1121,7 @@ class MemoryPurposeTokenStore:
         event: SecurityEvent,
     ) -> VerificationOutcome:
         """Atomically verify and consume one verification token."""
-        current = _aware_utc(now)
+        current = aware_utc(now)
         with self._lock:
             record = self._tokens.get(proof.token_id)
             if record is None or record.purpose is not TokenPurpose.VERIFICATION or record.account_id is None:
@@ -1152,7 +1159,7 @@ class MemoryPurposeTokenStore:
         now: datetime,
     ) -> None:
         """Persist a digest-only recovery token bound to its account's security epoch."""
-        _ = _aware_utc(now)
+        _ = aware_utc(now)
         if issue.purpose is not TokenPurpose.RECOVERY:
             msg = "issue_recovery_token requires a TokenPurpose.RECOVERY issue"
             raise ValueError(msg)
@@ -1178,7 +1185,7 @@ class MemoryPurposeTokenStore:
         event: SecurityEvent,
     ) -> PasswordResetOutcome:
         """Atomically validate a recovery token and reset the linked account's password and epoch."""
-        current = _aware_utc(now)
+        current = aware_utc(now)
         with self._lock:
             record = self._tokens.get(proof.token_id)
             if record is None or record.purpose is not TokenPurpose.RECOVERY or record.account_id is None:
@@ -1301,7 +1308,7 @@ class MemoryAccountStore:
             security_epoch=security_epoch,
             user=user,
         )
-        now = _aware_utc(created_at) if created_at is not None else _utc_now()
+        now = aware_utc(created_at) if created_at is not None else utc_now()
         with self._lock:
             if normalized in self._id_by_identifier or resolved_id in self._accounts_by_id:
                 msg = f"Account already exists for {normalized!r}"
@@ -1349,7 +1356,7 @@ class MemoryAccountStore:
                 return PasswordChangeOutcome(PasswordChangeStatus.NOT_FOUND)
             if current.security_epoch != expected_epoch:
                 return PasswordChangeOutcome(PasswordChangeStatus.CONFLICT)
-            if current.security_epoch >= _MAX_SECURITY_EPOCH:
+            if current.security_epoch >= MAX_SECURITY_EPOCH:
                 return PasswordChangeOutcome(PasswordChangeStatus.EPOCH_EXHAUSTED)
             next_epoch = current.security_epoch + 1
             updated = msgspec.structs.replace(current, security_epoch=next_epoch)
@@ -1384,7 +1391,7 @@ class MemoryAccountStore:
             if account is None:
                 msg = f"Unknown account {subject!r}"
                 raise ValueError(msg)
-            if account.security_epoch >= _MAX_SECURITY_EPOCH:
+            if account.security_epoch >= MAX_SECURITY_EPOCH:
                 msg = f"Security epoch exhausted for {subject!r}"
                 raise ValueError(msg)
             next_epoch = account.security_epoch + 1
@@ -1404,7 +1411,7 @@ class MemoryAccountStore:
         event: SecurityEvent,
     ) -> RegistrationOutcome:
         """Atomically consume any invitation, create the account, and store any verification token."""
-        occurred_at = _aware_utc(now)
+        occurred_at = aware_utc(now)
         with self._lock:
             if invitation_proof is not None and not self._tokens.verify_invitation_sync(
                 invitation_proof, now=occurred_at
@@ -1648,7 +1655,7 @@ class RegistrationService:
         self._events: SecurityEventSink = events if events is not None else NoOpSecurityEventSink()
         self._rate_limits = rate_limits
         self._on_notification = on_notification
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._normalizer = normalizer
         self._event_ids: Callable[[], str] = event_ids or _new_event_id
 
@@ -1676,7 +1683,7 @@ class RegistrationService:
     ):
         """Register an account with constant-shape enumeration-resistant outcomes."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
         except (AttributeError, TypeError, ValueError):
             return LifecycleRejected()
         if self._mode is RegistrationMode.CLOSED:
@@ -1694,7 +1701,7 @@ class RegistrationService:
             normalized = self._normalizer(identifier)
         except (TypeError, UnicodeError, ValueError):
             return LifecycleRejected()
-        if not _is_strict_text(normalized):
+        if not is_strict_text(normalized):
             return LifecycleRejected()
         limited = await _check_rate_limit(self._rate_limits, REGISTRATION, client_key=client_key, identifier=normalized)
         if limited is not None:
@@ -1831,7 +1838,7 @@ class VerificationTokenService:
         self._events: SecurityEventSink = events if events is not None else NoOpSecurityEventSink()
         self._rate_limits = rate_limits
         self._on_notification = on_notification
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._normalizer = normalizer
         self._event_ids: Callable[[], str] = event_ids or _new_event_id
 
@@ -1844,11 +1851,11 @@ class VerificationTokenService:
     ) -> LifecycleAccepted | RateLimited | VerificationUnavailable:
         """Re-issue a verification token for eligible accounts while returning an identical response to all callers."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
             normalized = self._normalizer(identifier)
         except (TypeError, UnicodeError, ValueError):
             return LifecycleAccepted()
-        if not _is_strict_text(normalized):
+        if not is_strict_text(normalized):
             return LifecycleAccepted()
         limited = await _check_rate_limit(
             self._rate_limits, VERIFICATION_RESEND, client_key=client_key, identifier=normalized
@@ -1899,7 +1906,7 @@ class VerificationTokenService:
     ) -> VerificationOutcome | RateLimited | VerificationUnavailable:
         """Consume a verification token and mark its bound account verified."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
         except (AttributeError, TypeError, ValueError):
             return VerificationOutcome(VerificationStatus.INVALID)
         limited = await _check_rate_limit(
@@ -1995,7 +2002,7 @@ class RecoveryTokenService:
         self._rate_limits = rate_limits
         self._on_notification = on_notification
         self._on_sessions_revoked = on_sessions_revoked
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._normalizer = normalizer
         self._event_ids: Callable[[], str] = event_ids or _new_event_id
 
@@ -2008,11 +2015,11 @@ class RecoveryTokenService:
     ) -> LifecycleAccepted | RateLimited | VerificationUnavailable:
         """Initiate password recovery with enumeration-resistant constant-shape responses."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
             normalized = self._normalizer(identifier)
         except (TypeError, UnicodeError, ValueError):
             return LifecycleAccepted()
-        if not _is_strict_text(normalized):
+        if not is_strict_text(normalized):
             return LifecycleAccepted()
         limited = await _check_rate_limit(self._rate_limits, RECOVERY, client_key=client_key, identifier=normalized)
         if limited is not None:
@@ -2063,7 +2070,7 @@ class RecoveryTokenService:
     ) -> PasswordResetOutcome | PasswordPolicyDecision | RateLimited | VerificationUnavailable:
         """Consume a recovery token, replace the password hash, bump security epoch, and revoke sessions."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
         except (AttributeError, TypeError, ValueError):
             return PasswordResetOutcome(PasswordResetStatus.INVALID)
         limited = await _check_rate_limit(
@@ -2156,7 +2163,7 @@ class PasswordChangeService:
         self._evidence_ttl = evidence_ttl
         self._events: SecurityEventSink = events if events is not None else NoOpSecurityEventSink()
         self._on_sessions_revoked = on_sessions_revoked
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._event_ids: Callable[[], str] = event_ids or _new_event_id
 
     async def change(
@@ -2176,7 +2183,7 @@ class PasswordChangeService:
     ):
         """Change a password after recent reauthentication proof and bump the account's security epoch."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
         except (AttributeError, TypeError, ValueError):
             return LifecycleRejected()
         if not self._proof_is_fresh(account_id, proof, occurred_at):
@@ -2201,7 +2208,7 @@ class PasswordChangeService:
     ) -> PasswordChangeOutcome | PasswordPolicyDecision | LifecycleRejected | VerificationUnavailable:
         """Perform an application-authorized password replacement and bump the account's security epoch."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
         except (AttributeError, TypeError, ValueError):
             return LifecycleRejected()
         return await self._replace_password(
@@ -2239,9 +2246,9 @@ class PasswordChangeService:
         occurred_at: datetime,
         operation: str,
     ) -> PasswordChangeOutcome | PasswordPolicyDecision | LifecycleRejected | VerificationUnavailable:
-        if not _is_strict_text(account_id) or not _valid_security_epoch(expected_epoch):
+        if not is_strict_text(account_id) or not valid_security_epoch(expected_epoch):
             return LifecycleRejected()
-        if expected_epoch >= _MAX_SECURITY_EPOCH:
+        if expected_epoch >= MAX_SECURITY_EPOCH:
             return PasswordChangeOutcome(PasswordChangeStatus.EPOCH_EXHAUSTED)
         try:
             policy_decision = self._password_policy.check(new_password, normalized_identifier=normalized_identifier)
@@ -2289,8 +2296,6 @@ class PasswordChangeService:
         return outcome
 
 
-_ASCII_CONTROL_LIMIT = 32
-_ASCII_DELETE = 127
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 _DIGEST_BYTES = 32
 _LOOKUP_BYTES = 12
@@ -2299,11 +2304,9 @@ _MINIMUM_PEPPER_BYTES = 32
 _MAXIMUM_TOKEN_ATTEMPTS = 100
 _MAXIMUM_PASSWORD_BYTES = 1024
 _MAXIMUM_CONTEXT_TEXT = 512
-_MAX_SECURITY_EPOCH = 9_223_372_036_854_775_807
 _PURPOSE_TOKEN_DOMAIN = b"vertebra:purpose-token:v1\x00"
 _DUMMY_LOOKUP = b"\x00" * _LOOKUP_BYTES
 _DUMMY_SECRET = b"\x00" * _SECRET_BYTES
-_BASE64URL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 _DEFAULT_NOTIFICATION_SUBJECTS: dict[str, str] = {
     "local.verify": "Verify your account",
     "local.recovery": "Reset your password",
@@ -2349,53 +2352,12 @@ class _StoredPurposeToken:
         self.consumed = False
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 def _new_event_id() -> str:
     return uuid.uuid4().hex
 
 
-def _aware_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        msg = "Timestamp must be timezone-aware"
-        raise ValueError(msg)
-    return value.astimezone(UTC)
-
-
-def _is_strict_text(value: object) -> bool:
-    return (
-        type(value) is str
-        and bool(value)
-        and value == value.strip()
-        and all(ord(ch) >= _ASCII_CONTROL_LIMIT and ord(ch) != _ASCII_DELETE for ch in value)
-    )
-
-
 def _is_strict_context_text(value: object) -> bool:
-    return _is_strict_text(value) and len(cast("str", value)) <= _MAXIMUM_CONTEXT_TEXT
-
-
-def _valid_security_epoch(value: object) -> bool:
-    return type(value) is int and 0 <= value <= _MAX_SECURITY_EPOCH
-
-
-def _encode_b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def _decode_b64url(value: str, *, expected_bytes: int) -> bytes | None:
-    if not value or any(ch not in _BASE64URL_CHARS for ch in value):
-        return None
-    try:
-        raw = value.encode("ascii")
-        decoded = base64.urlsafe_b64decode(raw + b"=" * (-len(raw) % 4))
-    except (binascii.Error, UnicodeError, ValueError):
-        return None
-    if len(decoded) != expected_bytes or _encode_b64url(decoded) != value:
-        return None
-    return decoded
+    return is_strict_text(value) and len(value) <= _MAXIMUM_CONTEXT_TEXT
 
 
 def _valid_token_id(token_id: object, *, purpose: TokenPurpose) -> bool:
@@ -2405,7 +2367,7 @@ def _valid_token_id(token_id: object, *, purpose: TokenPurpose) -> bool:
     if not token_id.startswith(prefix):
         return False
     segment = token_id[len(prefix) :]
-    return _decode_b64url(segment, expected_bytes=_LOOKUP_BYTES) is not None
+    return decode_b64url(segment, expected_bytes=_LOOKUP_BYTES) is not None
 
 
 def _validate_token_issue_fields(issue: PendingTokenIssue | TokenIssue) -> None:
@@ -2422,9 +2384,9 @@ def _validate_token_issue_fields(issue: PendingTokenIssue | TokenIssue) -> None:
 
 
 def _approved_return_url(value: object) -> bool:
-    if not _is_strict_text(value):
+    if not is_strict_text(value):
         return False
-    text = cast("str", value)
+    text = value
     if "\\" in text or any(ch.isspace() for ch in text):
         return False
     try:

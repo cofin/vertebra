@@ -15,6 +15,12 @@ import anyio
 import msgspec
 
 from vertebra._vertebra import HttpClientError
+from vertebra.framework.auth._common import (
+    aware_utc,
+    is_strict_text,
+    utc_now,
+    valid_security_epoch,
+)
 from vertebra.framework.auth.oauth import (
     InvalidProviderGrantError,
     OAuthError,
@@ -111,17 +117,17 @@ class LinkedProviderAccount(msgspec.Struct, frozen=True, kw_only=True):
             ("issuer", self.issuer),
             ("subject", self.subject),
         ):
-            if not _is_strict_text(value):
+            if not is_strict_text(value):
                 msg = f"LinkedProviderAccount.{label} must be non-empty strict text"
                 raise ValueError(msg)
-        if any(not _is_strict_text(scope) for scope in self.scopes):
+        if any(not is_strict_text(scope) for scope in self.scopes):
             msg = "LinkedProviderAccount.scopes entries must be non-empty strict text"
             raise ValueError(msg)
-        linked_utc = _aware_utc(self.linked_at)
+        linked_utc = aware_utc(self.linked_at)
         if linked_utc is not self.linked_at:
             msgspec.structs.force_setattr(self, "linked_at", linked_utc)
         if self.updated_at is not None:
-            updated_utc = _aware_utc(self.updated_at)
+            updated_utc = aware_utc(self.updated_at)
             if updated_utc is not self.updated_at:
                 msgspec.structs.force_setattr(self, "updated_at", updated_utc)
 
@@ -168,21 +174,21 @@ class ProviderTokenReference(msgspec.Struct, frozen=True, kw_only=True):
             ("provider", self.provider),
             ("provider_subject", self.provider_subject),
         ):
-            if not _is_strict_text(value):
+            if not is_strict_text(value):
                 msg = f"ProviderTokenReference.{label} must be non-empty strict text"
                 raise ValueError(msg)
         if isinstance(self.version, bool) or self.version < 1:
             msg = "ProviderTokenReference.version must be a positive integer"
             raise ValueError(msg)
-        if any(not _is_strict_text(scope) for scope in self.scopes):
+        if any(not is_strict_text(scope) for scope in self.scopes):
             msg = "ProviderTokenReference.scopes entries must be non-empty strict text"
             raise ValueError(msg)
         if self.expires_at is not None:
-            expires_utc = _aware_utc(self.expires_at)
+            expires_utc = aware_utc(self.expires_at)
             if expires_utc is not self.expires_at:
                 msgspec.structs.force_setattr(self, "expires_at", expires_utc)
         if self.updated_at is not None:
-            updated_utc = _aware_utc(self.updated_at)
+            updated_utc = aware_utc(self.updated_at)
             if updated_utc is not self.updated_at:
                 msgspec.structs.force_setattr(self, "updated_at", updated_utc)
 
@@ -219,7 +225,7 @@ class OAuthRevocationFailure(msgspec.Struct, frozen=True, kw_only=True):
             ("provider", self.provider),
             ("provider_subject", self.provider_subject),
         ):
-            if not _is_strict_text(value):
+            if not is_strict_text(value):
                 msg = f"OAuthRevocationFailure.{label} must be non-empty strict text"
                 raise ValueError(msg)
         if not self.failed_token_types or not self.failed_token_types.issubset(_REVOCABLE_TOKEN_TYPES):
@@ -228,7 +234,7 @@ class OAuthRevocationFailure(msgspec.Struct, frozen=True, kw_only=True):
         if isinstance(self.attempts, bool) or self.attempts < 1:
             msg = "OAuthRevocationFailure.attempts must be a positive integer"
             raise ValueError(msg)
-        occurred_utc = _aware_utc(self.occurred_at)
+        occurred_utc = aware_utc(self.occurred_at)
         if occurred_utc is not self.occurred_at:
             msgspec.structs.force_setattr(self, "occurred_at", occurred_utc)
 
@@ -256,27 +262,27 @@ class OAuthLinkProof(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate account binding, allowed link purpose, non-negative epoch, and UTC timestamps."""
-        if not _is_strict_text(self.account_id):
+        if not is_strict_text(self.account_id):
             msg = "OAuthLinkProof.account_id must be non-empty strict text"
             raise ValueError(msg)
         if not _is_valid_link_purpose(self.purpose):
             msg = f"OAuthLinkProof.purpose must be one of {sorted(LINK_PURPOSES)}"
             raise ValueError(msg)
-        if not _valid_security_epoch(self.security_epoch):
+        if not valid_security_epoch(self.security_epoch):
             msg = "OAuthLinkProof.security_epoch must be a non-negative 64-bit integer"
             raise ValueError(msg)
-        if self.transaction_account_id is not None and not _is_strict_text(self.transaction_account_id):
+        if self.transaction_account_id is not None and not is_strict_text(self.transaction_account_id):
             msg = "OAuthLinkProof.transaction_account_id must be non-empty strict text when provided"
             raise ValueError(msg)
-        if self.transaction_security_epoch is not None and not _valid_security_epoch(self.transaction_security_epoch):
+        if self.transaction_security_epoch is not None and not valid_security_epoch(self.transaction_security_epoch):
             msg = "OAuthLinkProof.transaction_security_epoch must be a non-negative 64-bit integer"
             raise ValueError(msg)
         if self.issued_at is not None:
-            issued_utc = _aware_utc(self.issued_at)
+            issued_utc = aware_utc(self.issued_at)
             if issued_utc is not self.issued_at:
                 msgspec.structs.force_setattr(self, "issued_at", issued_utc)
         if self.expires_at is not None:
-            expires_utc = _aware_utc(self.expires_at)
+            expires_utc = aware_utc(self.expires_at)
             if expires_utc is not self.expires_at:
                 msgspec.structs.force_setattr(self, "expires_at", expires_utc)
 
@@ -299,7 +305,7 @@ class OAuthLinkProof(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             return False
         if expected_epoch is not None and self.security_epoch != expected_epoch:
             return False
-        return not (self.expires_at is not None and now is not None and _aware_utc(now) >= self.expires_at)
+        return not (self.expires_at is not None and now is not None and aware_utc(now) >= self.expires_at)
 
 
 def encode_provider_tokens(
@@ -576,7 +582,7 @@ class MemoryOAuthAccountStore:
         counts: dict[str, int] = {}
         if login_method_counts is not None:
             for account_id, count in login_method_counts.items():
-                if not _is_strict_text(account_id) or isinstance(count, bool) or count < 0:
+                if not is_strict_text(account_id) or isinstance(count, bool) or count < 0:
                     msg = "MemoryOAuthAccountStore.login_method_counts must map strict account IDs to non-negative ints"
                     raise ImproperConfigurationError(msg)
                 counts[account_id] = count
@@ -601,9 +607,9 @@ class MemoryOAuthAccountStore:
         now: datetime,
     ) -> OAuthLoginOutcome:
         """Atomically resolve an existing link or provision a new local account."""
-        if not _is_strict_text(provider):
+        if not is_strict_text(provider):
             raise OAuthAccountError("oauth_invalid_provider", "Provider name must be non-empty strict text")
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         key = (provider, identity.issuer, identity.subject)
         with self._lock:
             existing_id = self._identity_index.get(key)
@@ -685,9 +691,9 @@ class MemoryOAuthAccountStore:
         now: datetime,
     ) -> LinkedProviderAccount:
         """Atomically link an external provider identity to ``account_id``."""
-        if not _is_strict_text(account_id) or not _is_strict_text(provider):
+        if not is_strict_text(account_id) or not is_strict_text(provider):
             raise OAuthAccountError("oauth_invalid_link", "Account ID and provider must be non-empty strict text")
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         key = (provider, identity.issuer, identity.subject)
         with self._lock:
             existing_id = self._identity_index.get(key)
@@ -743,9 +749,9 @@ class MemoryOAuthAccountStore:
         now: datetime,
     ) -> LinkedProviderAccount:
         """Atomically update granted scopes and encrypted tokens for an existing account link."""
-        if not _is_strict_text(account_id) or not _is_strict_text(provider):
+        if not is_strict_text(account_id) or not is_strict_text(provider):
             raise OAuthAccountError("oauth_invalid_upgrade", "Account ID and provider must be non-empty strict text")
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         key = (provider, identity.issuer, identity.subject)
         with self._lock:
             existing_id = self._identity_index.get(key)
@@ -783,9 +789,9 @@ class MemoryOAuthAccountStore:
         now: datetime,
     ) -> UnlinkOutcome:
         """Atomically remove one owned link and discard its vault tokens if a login method remains."""
-        if not _is_strict_text(account_id) or not _is_strict_text(provider) or not _is_strict_text(provider_subject):
+        if not is_strict_text(account_id) or not is_strict_text(provider) or not is_strict_text(provider_subject):
             raise OAuthAccountError("oauth_invalid_unlink", "Account ID, provider, and subject must be non-empty text")
-        _aware_utc(now)
+        aware_utc(now)
         with self._lock:
             linked = self._find_link_locked(account_id, provider, provider_subject)
             if linked is None:
@@ -830,7 +836,7 @@ class MemoryOAuthAccountStore:
         """Compare-and-swap stored encrypted tokens only when ``current.reference.version == expected_version``."""
         if isinstance(expected_version, bool) or expected_version < 1:
             raise OAuthAccountError("oauth_invalid_version", "Expected token version must be a positive integer")
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         with self._lock:
             linked = self._find_link_locked(account_id, provider, provider_subject)
             if linked is None:
@@ -920,7 +926,7 @@ class MemoryOAuthAccountStore:
         provider_subject: str | None = None,
     ) -> LinkedProviderAccount | None:
         """Resolve one account-owned provider link by provider and optional subject."""
-        if not _is_strict_text(account_id) or not _is_strict_text(provider):
+        if not is_strict_text(account_id) or not is_strict_text(provider):
             raise OAuthAccountError("oauth_invalid_lookup", "Account ID and provider must be non-empty strict text")
         with self._lock:
             if provider_subject is not None:
@@ -938,7 +944,7 @@ class MemoryOAuthAccountStore:
 
     async def list_for_account(self, account_id: str) -> tuple[LinkedProviderAccount, ...]:
         """Return all linked provider accounts owned by ``account_id``."""
-        if not _is_strict_text(account_id):
+        if not is_strict_text(account_id):
             raise OAuthAccountError("oauth_invalid_lookup", "Account ID must be non-empty strict text")
         with self._lock:
             return tuple(linked for linked in self._links.values() if linked.account_id == account_id)
@@ -1023,7 +1029,7 @@ class OAuthAccountService:
         self._epoch_store = epoch_store
         self._event_sink = event_sink
         self._provision_unknown = provision_unknown
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._refresh_locks: dict[tuple[str, str, str], _RefreshLockEntry] = {}
         self._refresh_locks_guard = threading.Lock()
 
@@ -1045,7 +1051,7 @@ class OAuthAccountService:
         tokens: ProviderTokenSet | None = None,
     ) -> OAuthLoginOutcome:
         """Resolve or provision an account for ``identity``, optionally storing encrypted tokens."""
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         encrypt_cb: Callable[[str], ProtectedSecret] | None = None
         scopes: frozenset[str] = frozenset()
         expires_at: datetime | None = None
@@ -1105,7 +1111,7 @@ class OAuthAccountService:
         expected_epoch: int | None = None,
     ) -> LinkedProviderAccount:
         """Verify an ``oauth-link`` step-up proof and link ``identity`` to ``account_id``."""
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         await self._verify_proof(
             proof,
             purpose="oauth-link",
@@ -1170,7 +1176,7 @@ class OAuthAccountService:
         expected_epoch: int | None = None,
     ) -> LinkedProviderAccount:
         """Verify an ``oauth-scope-upgrade`` proof and update granted scopes and encrypted tokens."""
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         await self._verify_proof(
             proof,
             purpose="oauth-scope-upgrade",
@@ -1219,7 +1225,7 @@ class OAuthAccountService:
         expected_epoch: int | None = None,
     ) -> UnlinkOutcome:
         """Verify an ``oauth-unlink`` proof, guard final login method, discard tokens, and revoke upstream."""
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         await self._verify_proof(
             proof,
             purpose="oauth-unlink",
@@ -1305,7 +1311,7 @@ class OAuthAccountService:
         """Perform single-flight upstream token refresh with optimistic CAS, invalid-grant discard, and key rotation."""
         if self._oauth_client is None:
             raise OAuthAccountError("oauth_client_unavailable", "OAuth token client is not configured")
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         observed = await self._store.get_tokens(account_id, provider, provider_subject)
         if observed is None:
             raise OAuthAccountError("oauth_reauthorization_required", "No stored OAuth tokens available to refresh")
@@ -1421,7 +1427,7 @@ class OAuthAccountService:
         """Revoke stored tokens upstream, staging an encrypted retry record on transient failure."""
         if self._oauth_client is None:
             raise OAuthAccountError("oauth_client_unavailable", "OAuth token client is not configured")
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         stored = await self._store.get_tokens(account_id, provider, provider_subject)
         if stored is None:
             await self._emit(
@@ -1501,7 +1507,7 @@ class OAuthAccountService:
             provider=provider,
         )
         if _needs_rotation(self._protector, stored.protected):
-            await self._reencrypt_stored(stored, tokens, now=_aware_utc(self._clock()))
+            await self._reencrypt_stored(stored, tokens, now=aware_utc(self._clock()))
         return tokens
 
     async def resolve_provider_account(
@@ -1650,9 +1656,6 @@ class OAuthAccountService:
                 del self._refresh_locks[key]
 
 
-_ASCII_CONTROL_LIMIT: Final[int] = 32
-_ASCII_DELETE: Final[int] = 127
-_MAX_EPOCH: Final[int] = (1 << 63) - 1
 _REVOCABLE_TOKEN_TYPES: Final[frozenset[str]] = frozenset({"access_token", "refresh_token"})
 _logger = logging.getLogger(__name__)
 
@@ -1665,33 +1668,12 @@ class _RefreshLockEntry:
         self.references = 0
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
-def _aware_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        msg = "Timestamp must be a timezone-aware datetime"
-        raise ValueError(msg)
-    return value.astimezone(UTC)
-
-
-def _is_strict_text(value: str) -> bool:
-    if not value or value != value.strip():
-        return False
-    return all(ord(ch) >= _ASCII_CONTROL_LIMIT and ord(ch) != _ASCII_DELETE for ch in value)
-
-
 def _is_valid_link_purpose(value: str) -> bool:
     return value in LINK_PURPOSES
 
 
-def _valid_security_epoch(value: int) -> bool:
-    return not isinstance(value, bool) and 0 <= value <= _MAX_EPOCH
-
-
 def _token_vault_aad(account_id: str, provider: str) -> bytes:
-    if not _is_strict_text(account_id) or not _is_strict_text(provider):
+    if not is_strict_text(account_id) or not is_strict_text(provider):
         msg = "account_id and provider must be non-empty strict text"
         raise ValueError(msg)
     return f"vertebra:oauth-token-vault:v1\x00{account_id}\x00{provider}".encode()
