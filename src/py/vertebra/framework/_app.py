@@ -4,8 +4,6 @@ Provides routing, Controller and ProcedureRouter registration, hierarchical DI,
 sub-application mounting, handler ID indexing, and startup/shutdown lifecycle hooks.
 """
 
-from __future__ import annotations
-
 import contextlib
 import functools
 import inspect
@@ -123,7 +121,7 @@ class HandlerInfo(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
 class MountAncestor(msgspec.Struct, frozen=True):
     """Mounted ``Vertebra`` ancestor along a flattened route's mount chain."""
 
-    app: Vertebra
+    app: "Vertebra"
     relative_prefix: str
 
 
@@ -272,12 +270,12 @@ class Vertebra:
         di_check_graph_divergence: Literal["warn", "raise", False] = "warn",
         di_check_graph_divergence_ignore: Collection[DependencyKey] = (),
         guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: MiddlewareInput = None,
-        cors_config: CORSConfig | None = None,
-        compression_config: CompressionConfig | None = None,
-        proxy_headers_config: ProxyHeadersConfig | None = None,
-        allowed_hosts_config: AllowedHostsConfig | None = None,
-        request_logging_config: RequestLoggingConfig | None = None,
+        middleware: "MiddlewareInput" = None,
+        cors_config: "CORSConfig | None" = None,
+        compression_config: "CompressionConfig | None" = None,
+        proxy_headers_config: "ProxyHeadersConfig | None" = None,
+        allowed_hosts_config: "AllowedHostsConfig | None" = None,
+        request_logging_config: "RequestLoggingConfig | None" = None,
         exception_handlers: Mapping[int | type[Exception], Callable[..., Any]] | None = None,
         after_exception: Sequence[Callable[..., Any]] = (),
         before_send: Sequence[Callable[..., Any]] = (),
@@ -289,13 +287,13 @@ class Vertebra:
         openapi_config: Any = None,
         type_encoders: TypeEncodersInput = None,
         opt: Mapping[str, Any] | None = None,
-        auth: AuthenticationPolicy | None = None,
+        auth: "AuthenticationPolicy | None" = None,
         parameters: ParametersInput = None,
         tags: Sequence[str] = (),
         on_app_init: Sequence[Callable[[AppConfig], AppConfig]] = (),
         discovery_documents: Sequence[Any] = (),
         on_app_ready: Sequence[Callable[[Any], None]] = (),
-        static_mounts: Sequence[StaticMountOffloadSpec] = (),
+        static_mounts: "Sequence[StaticMountOffloadSpec]" = (),
         debug: bool = False,
         cross_origin_isolation: CrossOriginIsolationMode | CrossOriginIsolationPolicy = "off",
     ) -> None:
@@ -538,32 +536,32 @@ class Vertebra:
         return self._guards
 
     @property
-    def middleware(self) -> tuple[MiddlewareCallable, ...]:
+    def middleware(self) -> "tuple[MiddlewareCallable, ...]":
         """Application-level middleware callables in outer-to-inner execution order."""
         return self._middleware
 
     @property
-    def cors_config(self) -> CORSConfig | None:
+    def cors_config(self) -> "CORSConfig | None":
         """Configured native CORS policy, or None when disabled."""
         return self._cors_config
 
     @property
-    def compression_config(self) -> CompressionConfig | None:
+    def compression_config(self) -> "CompressionConfig | None":
         """Configured native response compression policy, or None when disabled."""
         return self._compression_config
 
     @property
-    def proxy_headers_config(self) -> ProxyHeadersConfig | None:
+    def proxy_headers_config(self) -> "ProxyHeadersConfig | None":
         """Configured reverse-proxy header forwarding policy, or None when disabled."""
         return self._proxy_headers_config
 
     @property
-    def allowed_hosts_config(self) -> AllowedHostsConfig | None:
+    def allowed_hosts_config(self) -> "AllowedHostsConfig | None":
         """Configured allowed Host header validation policy, or None when disabled."""
         return self._allowed_hosts_config
 
     @property
-    def request_logging_config(self) -> RequestLoggingConfig | None:
+    def request_logging_config(self) -> "RequestLoggingConfig | None":
         """Configured structured HTTP request/response logging policy, or None when disabled."""
         return self._request_logging_config
 
@@ -617,11 +615,10 @@ class Vertebra:
     ) -> tuple[list[tuple[str, str, int]], list[tuple[str, int]], dict[int, FlattenedMountRoute]]:
         """Build flattened ingress routes, fallback mounts, and flattened route metadata.
 
-        Eagerly mounted ``Vertebra`` sub-applications (including nested hierarchies) are flattened
-        into ``routes`` with sequential handler IDs strictly below the reserved handler ID range.
-        Fallback mount entries are retained whenever a mounted app or any descendant requires
-        unmatched-path dispatch (custom 404 handlers, static mounts, discovery documents,
-        WebSocket routes, or non-``Vertebra`` / lazy nested mounts).
+        Only isolated mounts contribute native routes. If a parent HTTP or WebSocket route
+        reaches a mount prefix, or a sibling mount overlaps it, the dispatcher handles that
+        mount so parent routes keep their precedence. An isolated mount can still need a
+        fallback for discovery, static files, WebSockets, custom 404s, or nested mounts.
 
         Returns:
             Tuple of ``(routes, mounts, flattened)`` where ``routes`` holds
@@ -633,6 +630,7 @@ class Vertebra:
             ValueError: If a cyclic ``Vertebra`` mount graph is detected or the flattened handler
                 ID space is exhausted.
         """
+        self._check_mount_cycles(frozenset())
         routes: list[tuple[str, str, int]] = [
             (info.method, info.path, handler_id) for handler_id, info in self._handler_index.items()
         ]
@@ -654,17 +652,10 @@ class Vertebra:
             return flat_id
 
         def _flatten_vertebra(
-            child_app: Vertebra,
+            child_app: "Vertebra",
             joined_prefix: str,
             ancestors: tuple[MountAncestor, ...],
-            seen_app_ids: set[int],
         ) -> bool:
-            child_id = id(child_app)
-            if child_id in seen_app_ids:
-                msg = "cyclic Vertebra mount detected"
-                raise ValueError(msg)
-            next_seen = seen_app_ids | {child_id}
-
             needs_fallback = (
                 404 in child_app._exception_handlers
                 or NotFoundException in child_app._exception_handlers
@@ -687,37 +678,33 @@ class Vertebra:
                     child_callable=child_app._handlers[child_hid],
                 )
 
-            for nested_prefix, nested_target, _nested_protocol in child_app._mounts:
-                if isinstance(nested_target, Vertebra):
-                    norm_nested = _normalize_mount_prefix(nested_prefix)
-                    nested_joined = _join_mount_prefix(joined_prefix, norm_nested)
-                    nested_ancestors = (*ancestors, MountAncestor(app=nested_target, relative_prefix=norm_nested))
-                    if _flatten_vertebra(nested_target, nested_joined, nested_ancestors, next_seen):
-                        needs_fallback = True
-                else:
+            for index, (prefix, target, _) in enumerate(child_app._mounts):
+                if not isinstance(target, Vertebra) or not Vertebra._mount_is_isolated(child_app, index, prefix):
+                    needs_fallback = True
+                    continue
+                nested_prefix = _join_mount_prefix(joined_prefix, prefix)
+                nested_ancestors = (*ancestors, MountAncestor(app=target, relative_prefix=prefix))
+                if _flatten_vertebra(target, nested_prefix, nested_ancestors):
                     needs_fallback = True
 
             return needs_fallback
 
-        root_seen = {id(self)}
-        for mount_idx, (prefix, target, _protocol) in enumerate(self._mounts):
-            if isinstance(target, Vertebra):
-                norm_prefix = _normalize_mount_prefix(prefix)
-                ancestors = (MountAncestor(app=target, relative_prefix=norm_prefix),)
-                if _flatten_vertebra(target, norm_prefix, ancestors, root_seen):
-                    mounts.append((prefix, mount_idx))
-            else:
-                mounts.append((prefix, mount_idx))
+        for index, (prefix, target, _) in enumerate(self._mounts):
+            if isinstance(target, Vertebra) and Vertebra._mount_is_isolated(self, index, prefix):
+                ancestors = (MountAncestor(app=target, relative_prefix=prefix),)
+                if not _flatten_vertebra(target, prefix, ancestors):
+                    continue
+            mounts.append((prefix, index))
 
         return routes, mounts, flattened
 
     @property
-    def static_mounts(self) -> tuple[StaticMountOffloadSpec, ...]:
+    def static_mounts(self) -> "tuple[StaticMountOffloadSpec, ...]":
         """All configured static file mounts emitted to Rust offload."""
         return self._static_mounts
 
     @property
-    def discovery_documents(self) -> tuple[DiscoveryDocument, ...]:
+    def discovery_documents(self) -> "tuple[DiscoveryDocument, ...]":
         """Published discovery documents in first-publication order, one per path."""
         return tuple(self._discovery_documents.values())
 
@@ -742,7 +729,7 @@ class Vertebra:
         plan = self.build_offload_plan()
         return plan.to_server_config_json() if plan is not None else None
 
-    def build_offload_plan(self) -> OffloadPlan | None:
+    def build_offload_plan(self) -> "OffloadPlan | None":
         """Build a framework-neutral Rust ``OffloadPlan`` from configured native offload policies."""
         cors_spec = self._cors_config.to_offload_spec() if self._cors_config is not None else None
         compression_spec = self._compression_config.to_offload_spec() if self._compression_config is not None else None
@@ -776,7 +763,7 @@ class Vertebra:
             ),
         )
 
-    def publish_discovery_document(self, document: DiscoveryDocument) -> bool:
+    def publish_discovery_document(self, document: "DiscoveryDocument") -> bool:
         """Store a discovery document and hand it to the ingress under every path the app is served at.
 
         A later document at the same normalized path replaces the earlier one. Until the worker
@@ -1102,7 +1089,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: MiddlewareInput = None,
+        middleware: "MiddlewareInput" = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
@@ -1110,7 +1097,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
-        auth: AuthenticationPolicy | None = None,
+        auth: "AuthenticationPolicy | None" = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a handler for one or more HTTP methods."""
         methods = (http_method,) if isinstance(http_method, str) else tuple(http_method)
@@ -1169,7 +1156,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: MiddlewareInput = None,
+        middleware: "MiddlewareInput" = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
@@ -1177,7 +1164,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
-        auth: AuthenticationPolicy | None = None,
+        auth: "AuthenticationPolicy | None" = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a GET handler."""
         return self._route(
@@ -1208,7 +1195,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: MiddlewareInput = None,
+        middleware: "MiddlewareInput" = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
@@ -1216,7 +1203,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
-        auth: AuthenticationPolicy | None = None,
+        auth: "AuthenticationPolicy | None" = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a POST handler."""
         return self._route(
@@ -1247,7 +1234,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: MiddlewareInput = None,
+        middleware: "MiddlewareInput" = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
@@ -1255,7 +1242,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
-        auth: AuthenticationPolicy | None = None,
+        auth: "AuthenticationPolicy | None" = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a PUT handler."""
         return self._route(
@@ -1286,7 +1273,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: MiddlewareInput = None,
+        middleware: "MiddlewareInput" = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
@@ -1294,7 +1281,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
-        auth: AuthenticationPolicy | None = None,
+        auth: "AuthenticationPolicy | None" = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a DELETE handler."""
         return self._route(
@@ -1325,7 +1312,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: MiddlewareInput = None,
+        middleware: "MiddlewareInput" = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
@@ -1333,7 +1320,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
-        auth: AuthenticationPolicy | None = None,
+        auth: "AuthenticationPolicy | None" = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a PATCH handler."""
         return self._route(
@@ -1364,7 +1351,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: MiddlewareInput = None,
+        middleware: "MiddlewareInput" = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
@@ -1372,7 +1359,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
-        auth: AuthenticationPolicy | None = None,
+        auth: "AuthenticationPolicy | None" = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a HEAD handler."""
         return self._route(
@@ -1403,7 +1390,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: MiddlewareInput = None,
+        middleware: "MiddlewareInput" = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
@@ -1411,7 +1398,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
-        auth: AuthenticationPolicy | None = None,
+        auth: "AuthenticationPolicy | None" = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register an OPTIONS handler."""
         return self._route(
@@ -1445,7 +1432,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
-        auth: AuthenticationPolicy | None = None,
+        auth: "AuthenticationPolicy | None" = None,
         subprotocols: Sequence[str] = (),
         allowed_origins: Sequence[str] | None = None,
         ws_security: WebSocketSecurityConfig | None = None,
@@ -1674,6 +1661,56 @@ class Vertebra:
             if self._dependency_context is not None:
                 await self._dependency_context.aclose()
 
+    @staticmethod
+    def _path_segments(path: str) -> tuple[str, ...]:
+        return tuple(filter(None, path.split("/")))
+
+    @staticmethod
+    def _route_reaches_mount(route_path: str, mount_prefix: str) -> bool:
+        """Keep overlapping routes and shared parameter nodes out of the same native tree."""
+        route = Vertebra._path_segments(route_path)
+        prefix = Vertebra._path_segments(mount_prefix)
+        shared_parameter = False
+        for segment, mounted in zip(route, prefix, strict=False):
+            if segment.startswith("{"):
+                if segment[1:-1].partition(":")[2].strip() == "path":
+                    return True
+                if mounted.startswith("{"):
+                    shared_parameter = True
+            elif segment != mounted and not mounted.startswith("{"):
+                return False
+        return len(route) >= len(prefix) or shared_parameter
+
+    @staticmethod
+    def _mount_prefixes_overlap(first: str, second: str) -> bool:
+        """Two prefixes overlap unless their common length contains incompatible literals."""
+        return all(
+            left == right or left.startswith("{") or right.startswith("{")
+            for left, right in zip(Vertebra._path_segments(first), Vertebra._path_segments(second), strict=False)
+        )
+
+    @staticmethod
+    def _mount_is_isolated(owner: "Vertebra", mount_index: int, prefix: str) -> bool:
+        """Check the mount against its immediate parent's routes and other mounts."""
+        if any(Vertebra._route_reaches_mount(info.path, prefix) for info in owner._handler_index.values()):
+            return False
+        if any(Vertebra._route_reaches_mount(route.path, prefix) for route in owner._websocket_routes):
+            return False
+        return not any(
+            index != mount_index and Vertebra._mount_prefixes_overlap(prefix, other)
+            for index, (other, _, _) in enumerate(owner._mounts)
+        )
+
+    def _check_mount_cycles(self, seen: frozenset[int]) -> None:
+        """Validate every branch, including mounts that never contribute native routes."""
+        ancestors = seen | {id(self)}
+        for _, target, _ in self._mounts:
+            if isinstance(target, Vertebra):
+                if id(target) in ancestors:
+                    msg = "cyclic Vertebra mount detected"
+                    raise ValueError(msg)
+                target._check_mount_cycles(ancestors)
+
     def _check_route_collisions(self, routes: Sequence[Route]) -> None:
         """Reject routes that repeat a registered or sibling route name, HTTP method and path, or WebSocket path.
 
@@ -1847,7 +1884,7 @@ class Vertebra:
             callback(self)
 
     def _activate_discovery(
-        self, mount_path: str, *, ancestors: tuple[Vertebra, ...] = (), preloaded: bool = False
+        self, mount_path: str, *, ancestors: "tuple[Vertebra, ...]" = (), preloaded: bool = False
     ) -> None:
         """Serve this app's discovery documents under ``mount_path`` and send the stored ones there.
 
@@ -1873,7 +1910,7 @@ class Vertebra:
                 logger.warning("Skipped discovery document %s%s of %r: %s", mount_path, doc_path, self, exc)
 
     @staticmethod
-    def _send_discovery_document(document: DiscoveryDocument, mount_path: str) -> bool:
+    def _send_discovery_document(document: "DiscoveryDocument", mount_path: str) -> bool:
         """Hand ``document`` to the ingress at ``mount_path`` joined with its normalized path."""
         doc_path = normalize_request_path(document.path)
         return discovery_publish(
@@ -1886,7 +1923,7 @@ class Vertebra:
         )
 
     @staticmethod
-    def _is_shadowed(full_path: str, ancestors: tuple[Vertebra, ...]) -> bool:
+    def _is_shadowed(full_path: str, ancestors: "tuple[Vertebra, ...]") -> bool:
         """Return whether an enclosing app holds a document served at ``full_path``."""
         for ancestor in ancestors:
             with ancestor._discovery_lock:
@@ -1987,7 +2024,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: MiddlewareInput = None,
+        middleware: "MiddlewareInput" = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
@@ -1995,7 +2032,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
-        auth: AuthenticationPolicy | None = None,
+        auth: "AuthenticationPolicy | None" = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Create and register a Route on this Vertebra instance."""
         return self.route(

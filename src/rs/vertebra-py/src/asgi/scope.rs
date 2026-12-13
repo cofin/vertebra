@@ -380,8 +380,7 @@ impl AsgiScope {
             }
             5 => {
                 let full_path = self.batch.path(self.index);
-                let normalized = vertebra_core::router::normalize_request_path(full_path);
-                let stripped = strip_root_path(normalized.as_ref(), self.root_path.as_ref());
+                let stripped = strip_root_path(full_path, self.root_path.as_ref());
                 let decoded = percent_decode_utf8(stripped);
                 PyString::new(py, decoded.as_ref()).into_any().unbind()
             }
@@ -899,13 +898,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn asgi_scope_normalizes_path_before_strip_and_keeps_raw_path() {
+    fn asgi_scope_path_is_decoded_path_as_sent() {
         let cases: &[(&str, &str, &str, &[u8])] = &[
-            ("//api//items/", "/api", "/items", b"//api//items/"),
-            ("//api//a%2Fb/", "/api", "/a/b", b"//api//a%2Fb/"),
-            ("/a//b/", "", "/a/b", b"/a//b/"),
+            ("//api//items/", "/api", "//items/", b"//items/"),
+            ("//api//a%2Fb/", "/api", "//a/b/", b"//a%2Fb/"),
+            ("/users//42/", "", "/users//42/", b"/users//42/"),
+            ("/tenants//42/", "/tenants/42", "/", b"/"),
+            ("/tenants/42/items/", "/tenants/42", "/items/", b"/items/"),
             ("/api/items", "/api", "/items", b"/items"),
-            ("/", "", "/", b"/"),
+            ("/a//bc", "/a/b", "/a//bc", b"/a//bc"),
+            ("///", "", "///", b"///"),
         ];
 
         Python::attach(|py| {

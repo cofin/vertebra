@@ -1,7 +1,5 @@
 """Unit tests for the standalone Django Vertebra plugin, fastpath, MCP, mail, channels, and middleware."""
 
-from __future__ import annotations
-
 import asyncio
 import io
 import subprocess
@@ -143,7 +141,7 @@ class _MockURLPattern:
     def __init__(
         self,
         route: str,
-        callback: Callable[..., Any],
+        callback: "Callable[..., Any]",
         *,
         name: str | None = None,
         regex: str | None = None,
@@ -290,7 +288,7 @@ def test_django_route_compiler_fastpath_openapi_and_mcp(tmp_path: Any) -> None:
         assert cbv_resp.status == 200
         assert decode_json(bytes(cbv_resp.body)) == {"id": 99, "sku": "CBV-SKU", "qty": 5}
 
-        def _fallback_wsgi(environ: Any, start_response: Callable[..., Any]) -> list[bytes]:
+        def _fallback_wsgi(environ: Any, start_response: "Callable[..., Any]") -> list[bytes]:
             start_response("404 Not Found", [("content-type", "text/plain")])
             return [b"not-found"]
 
@@ -914,6 +912,7 @@ async def test_django_fastpath_dispatch_async_preserves_headers_query_and_scheme
         captured["query"] = request.query
         captured["item_id"] = item_id
         captured["path"] = request.path
+        captured["raw_path"] = request.raw_path
         return {"ok": True}
 
     fp = DirectRouteDispatcher.from_app(
@@ -933,7 +932,8 @@ async def test_django_fastpath_dispatch_async_preserves_headers_query_and_scheme
     status, _headers, _body = outcome
     assert status == 200
     assert captured["item_id"] == 42
-    assert captured["path"] == "/items/42/"
+    assert captured["path"] == "/items/42"
+    assert captured["raw_path"] == b"/items/42/"
     assert captured["query"] == "page=2&sort=asc"
     assert captured["headers"]["x-trace-id"] == "abc-123"
 
@@ -942,7 +942,7 @@ def test_msgspec_view_instantiates_per_request_by_default() -> None:
     """StructuredView creates a fresh instance per request unless stateless=True is set."""
 
     class StatefulView(StructuredView):
-        instances: ClassVar[list[StatefulView]] = []
+        instances: ClassVar[list["StatefulView"]] = []
 
         def get(self, request: Request) -> dict[str, int]:
             _ = request
@@ -1061,7 +1061,7 @@ def test_django_route_compiler_typed_and_inline_patterns(
 
 
 def test_django_offload_middlewares_safety_cors_static_and_compression(
-    tmp_path: Path,
+    tmp_path: "Path",
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """offload_middlewares supports tuple STATICFILES_DIRS, CDN URLs, full CORS, WhiteNoise, and gated stripping."""
@@ -1402,7 +1402,7 @@ def test_direct_schema_editor_class_concurrent_identity_and_cap() -> None:
     """Verify _direct_schema_editor_class returns identical class identity across 8 concurrent threads and caps size."""
 
     class _BaseSchemaEditor:
-        def __enter__(self) -> _BaseSchemaEditor:
+        def __enter__(self) -> "_BaseSchemaEditor":
             return self
 
         def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:

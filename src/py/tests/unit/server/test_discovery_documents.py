@@ -588,12 +588,135 @@ def test_ingress_route_table_allocates_low_ids_even_with_high_hash_root_ids() ->
     assert flattened_paths == {"/child/a", "/child/b"}
 
 
-@pytest.mark.parametrize("self_cycle", [False, True], ids=["mutual-cycle", "self-cycle"])
-def test_ingress_route_table_rejects_cyclic_mounts(self_cycle: bool) -> None:
+@pytest.mark.parametrize(
+    ("route_path", "prefix", "websocket"),
+    [
+        pytest.param("/admin", "/admin", False, id="parent-exact"),
+        pytest.param("/{slug}", "/admin", False, id="parent-param"),
+        pytest.param("/{rest:path}", "/api", False, id="parent-catch-all"),
+        pytest.param("/admin/{item_id}/edit", "/admin", False, id="parent-deeper"),
+        pytest.param("/health", "/", False, id="root-mount"),
+        pytest.param("/{slug}", "/{tenant}/api", False, id="shared-param-position"),
+        pytest.param("/admin/ws", "/admin", True, id="parent-websocket"),
+    ],
+)
+def test_ingress_route_table_keeps_reachable_mounts_on_fallback(route_path: str, prefix: str, websocket: bool) -> None:
+    root, child = Vertebra(), Vertebra()
+
+    if websocket:
+
+        @root.websocket(route_path)
+        async def parent_ws(socket: WebSocket) -> None:
+            await socket.close()
+    else:
+
+        @root.get(route_path)
+        def parent() -> str:
+            return "parent"
+
+    @child.get("/")
+    def index() -> str:
+        return "child"
+
+    parent_routes = root.ingress_route_table()[0]
+    root.mount(prefix, child)
+    routes, mounts, flattened = root.ingress_route_table()
+    assert routes == parent_routes
+    assert mounts == [(prefix.rstrip("/"), 0)]
+    assert flattened == {}
+
+
+@pytest.mark.parametrize(
+    ("route_path", "prefix", "full_path"),
+    [
+        pytest.param("/admin", "/admin/api", "/admin/api/ping", id="shorter-literal-parent"),
+        pytest.param("/{slug}", "/admin/api", "/admin/api/ping", id="shorter-param-parent"),
+        pytest.param(None, "/", "/ping", id="root-mount-without-parent-routes"),
+        pytest.param("/admin/{rest:path}", "/public/api", "/public/api/ping", id="unrelated-catch-all"),
+    ],
+)
+def test_ingress_route_table_flattens_isolated_mounts(route_path: str | None, prefix: str, full_path: str) -> None:
+    root, child = Vertebra(), Vertebra()
+
+    if route_path is not None:
+
+        @root.get(route_path)
+        def parent() -> str:
+            return "parent"
+
+    @child.get("/ping")
+    def ping() -> str:
+        return "pong"
+
+    root.mount(prefix, child)
+    routes, mounts, flattened = root.ingress_route_table()
+    assert mounts == []
+    (entry,) = flattened.values()
+    assert entry.full_path == full_path
+    assert ("GET", full_path, entry.handler_id) in routes
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param("/admin", "/", id="root"),
+        pytest.param("/tenants/{tenant:int}", "/tenants/42/settings", id="parameterized"),
+    ],
+)
+def test_ingress_route_table_keeps_overlapping_sibling_mounts_on_fallback(first: str, second: str) -> None:
+    root, child = Vertebra(), Vertebra()
+
+    @child.get("/ping")
+    def ping() -> str:
+        return "pong"
+
+    root.mount(first, child)
+    root.mount(second, child)
+    routes, mounts, flattened = root.ingress_route_table()
+    assert routes == []
+    assert mounts == [(first, 0), (second.rstrip("/"), 1)]
+    assert flattened == {}
+
+
+def test_ingress_route_table_keeps_reachable_nested_mount_on_fallback() -> None:
+    root, child, nested = Vertebra(), Vertebra(), Vertebra()
+
+    @child.get("/{x}")
+    def parent(x: str) -> str:
+        return x
+
+    @nested.get("/ping")
+    def ping() -> str:
+        return "pong"
+
+    child.mount("/v2", nested)
+    root.mount("/api", child)
+    routes, mounts, flattened = root.ingress_route_table()
+    assert mounts == [("/api", 0)]
+    (entry,) = flattened.values()
+    assert entry.full_path == "/api/{x}"
+    assert routes == [("GET", entry.full_path, entry.handler_id)]
+
+
+@pytest.mark.parametrize(
+    "cycle",
+    [
+        pytest.param("mutual", id="mutual-cycle"),
+        pytest.param("self", id="self-cycle"),
+        pytest.param("reachable", id="cycle-behind-reachable-mount"),
+    ],
+)
+def test_ingress_route_table_rejects_cyclic_mounts(cycle: str) -> None:
     app_a = Vertebra()
-    if self_cycle:
+    if cycle == "self":
         app_a.mount("/self", app_a)
     else:
+        if cycle == "reachable":
+
+            @app_a.get("/b")
+            def parent() -> str:
+                return "parent"
+
         app_b = Vertebra()
         app_a.mount("/b", app_b)
         app_b.mount("/a", app_a)

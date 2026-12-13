@@ -3093,7 +3093,9 @@ def _make_asgi_param_echo_app() -> Callable[[dict[str, Any], Any, Any], Any]:
     [
         pytest.param("/tenants/42/orders", 200, "/tenants/42", "/orders", {"tenant_id": "42"}, id="param-subpath"),
         pytest.param("/tenants/42", 200, "/tenants/42", "/", {"tenant_id": "42"}, id="param-mount-root"),
-        pytest.param("/tenants//42/orders/", 200, "/tenants/42", "/orders", {"tenant_id": "42"}, id="param-normalized"),
+        pytest.param(
+            "/tenants//42/orders/", 200, "/tenants/42", "/orders/", {"tenant_id": "42"}, id="param-normalized"
+        ),
         pytest.param("/tenants/abc/orders", 404, None, None, None, id="non-int-mismatch"),
     ],
 )
@@ -3121,6 +3123,7 @@ def test_parameterized_asgi_mount_populates_root_path_and_path_params(
             payload = res.json()
             assert payload["root_path"] == expected_root
             assert payload["path"] == expected_path
+            assert payload["raw_path"] == expected_path
             assert payload["path_params"] == expected_params
 
 

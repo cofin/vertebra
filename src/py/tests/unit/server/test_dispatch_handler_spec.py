@@ -74,13 +74,6 @@ from vertebra.server._offload import (
 )
 from vertebra.server._realtime import RealtimeRequest, _Entry
 from vertebra.server._responses import ResponseContentType, _AsyncErrorStub
-from vertebra.server._route_matcher import (
-    DiscoveryMatch,
-    MethodNotAllowedMatch,
-    NotFoundMatch,
-    _CatchAllEdge,
-    _RouteEntry,
-)
 from vertebra.server._routing import ExtractedRoute
 from vertebra.server._websocket_routes import WebSocketRouteMatch
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
@@ -977,8 +970,6 @@ class _PlainStruct(msgspec.Struct, frozen=True):
         pytest.param(RealtimeRequest, True, id="realtime_request"),
         pytest.param(_Entry, True, id="realtime_entry"),
         pytest.param(ResponseContentType, True, id="response_content_type"),
-        pytest.param(_RouteEntry, True, id="route_entry"),
-        pytest.param(_CatchAllEdge, True, id="catch_all_edge"),
         pytest.param(ExtractedRoute, True, id="extracted_route"),
         pytest.param(WebSocketRouteMatch, True, id="websocket_route_match"),
         pytest.param(CompressionOffloadSpec, False, id="compression_offload_spec_acyclic"),
@@ -988,9 +979,6 @@ class _PlainStruct(msgspec.Struct, frozen=True):
         pytest.param(AllowedHostsOffloadSpec, False, id="allowed_hosts_offload_spec_acyclic"),
         pytest.param(RequestLoggingOffloadSpec, False, id="request_logging_offload_spec_acyclic"),
         pytest.param(_AsyncErrorStub, False, id="async_error_stub_acyclic"),
-        pytest.param(DiscoveryMatch, False, id="discovery_match_acyclic"),
-        pytest.param(MethodNotAllowedMatch, False, id="method_not_allowed_match_acyclic"),
-        pytest.param(NotFoundMatch, False, id="not_found_match_acyclic"),
     ],
 )
 def test_server_struct_gc_configuration(struct_cls: type[msgspec.Struct], expected_gc: bool) -> None:

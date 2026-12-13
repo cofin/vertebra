@@ -348,7 +348,7 @@ async def test_native_plugin_defaults_to_official_jsonrpc_with_explicit_v03_sele
             )
             assert response_status == 200 and isinstance(payload, bytes)
             assert "result" in decode_json(payload)
-        assert guard_paths == (["/a2a"] if v03_only else ["/a2a", "/a2a/"])
+        assert guard_paths == (["/a2a"] if v03_only else ["/a2a", "/a2a"])
     finally:
         await service.aclose()
 

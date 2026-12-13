@@ -439,23 +439,21 @@ def test_asgi_scope_materialization_clones_and_caches_lifespan_state(materialize
 
 
 @pytest.mark.parametrize(
-    ("wire_path", "expected_path", "expected_raw_path"),
+    ("wire_path", "native_path", "scope_path"),
     [
-        pytest.param("/users//42/", "/users/42", b"/users//42/", id="collapse-and-trailing"),
-        pytest.param("/users/42", "/users/42", b"/users/42", id="already-normalized"),
-        pytest.param("///", "/", b"///", id="root-slashes"),
+        pytest.param("/users//42/", "/users/42", "/users//42/", id="collapse-and-trailing"),
+        pytest.param("/users/42", "/users/42", "/users/42", id="already-normalized"),
+        pytest.param("///", "/", "///", id="root-slashes"),
+        pytest.param("/a%2Fb/", "/a%2Fb", "/a/b/", id="encoded-slash"),
     ],
 )
-def test_asgi_scope_normalizes_path_and_preserves_raw_path(
-    wire_path: str,
-    expected_path: str,
-    expected_raw_path: bytes,
-) -> None:
-    """Verify AsgiScope normalizes path while keeping raw_path unmodified."""
+def test_asgi_scope_path_is_the_decoded_path_as_sent(wire_path: str, native_path: str, scope_path: str) -> None:
+    """ASGI preserves slash boundaries while native dispatch normalizes the path."""
     req = Request.from_parts("GET", wire_path, b"", request_id=710)
     scope = req.asgi_scope()
-    assert scope["path"] == expected_path
-    assert scope["raw_path"] == expected_raw_path
+    assert req.path == native_path
+    assert scope["path"] == scope_path
+    assert scope["raw_path"] == wire_path.encode()
 
 
 @pytest.mark.anyio
@@ -469,6 +467,14 @@ def test_asgi_scope_normalizes_path_and_preserves_raw_path(
             "/tenants/42",
             "/items",
             id="typed-param-nested",
+        ),
+        pytest.param(
+            "/tenants/{tenant_id:int}",
+            "/tenants/42/items/",
+            {"tenant_id": "42"},
+            "/tenants/42",
+            "/items/",
+            id="trailing-slash-kept",
         ),
         pytest.param(
             "/tenants/{tenant_id:int}",

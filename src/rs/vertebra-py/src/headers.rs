@@ -147,25 +147,23 @@ pub(crate) fn compact_pairs_dict<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<B
     Ok(dict)
 }
 
-/// Strip a mount prefix from `path` only on a path segment boundary.
-///
-/// Matches when `path == normalized_root` (returning `"/"`) or when `path` begins with
-/// `normalized_root` followed immediately by `'/'`.
+/// Match the normalized mount segments, preserving every byte after the last one.
 #[inline]
 pub(crate) fn strip_root_path<'a>(path: &'a str, root_path: &str) -> &'a str {
-    let normalized = root_path.trim_end_matches('/');
-    if normalized.is_empty() {
+    if root_path.is_empty() || root_path == "/" {
         return path;
     }
-    if let Some(rem) = path.strip_prefix(normalized) {
-        if rem.is_empty() {
-            return "/";
+    let mut rest = path;
+    for segment in root_path.split('/').filter(|s| !s.is_empty()) {
+        let Some(tail) = rest.trim_start_matches('/').strip_prefix(segment) else {
+            return path;
+        };
+        if !tail.is_empty() && !tail.starts_with('/') {
+            return path;
         }
-        if rem.starts_with('/') {
-            return rem;
-        }
+        rest = tail;
     }
-    path
+    if rest.is_empty() { "/" } else { rest }
 }
 
 #[inline]
