@@ -14,6 +14,9 @@ generated:
   at: "2026-12-12T01:56:52Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-12-13T17:03:29Z"
+    commit: e74575a5
+  - by: agent:flow-executor
     at: "2026-12-13T16:48:28Z"
     commit: d64def3b
   - by: agent:flow-executor
@@ -47,6 +50,9 @@ verified:
     at: "2026-11-14T22:49:00Z"
     commit: ff9f78cb
 sources:
+  - id: storage-burst
+    resource: repo:src/py/tests/unit/storage/test_gcs_token_refresh.py::test_high_concurrency_async_storage_and_token_refresh_no_gil_blocking
+    title: Concurrent storage and bounded signing requests
   - id: postgres-env
     resource: repo:Makefile::rust_test_env
     title: Embedded Python environment for native tests
@@ -336,6 +342,8 @@ Unit tests under `src/py/tests/unit/` follow a mirrored `tests/unit/<pkg>/test_<
 
 ## 5. Suite Inventory, Shared-Memory Hygiene & Boundary Evidence
 
+The storage concurrency test runs 200 token and object-store workers. Limit only the calls into the local IAM double, which creates a thread per connection. A burst can exceed the host listen backlog even when `request_queue_size` is higher. Wait for the task group and verify every expected signature before checking loop lag [^storage-burst].
+
 The docs example harness imports native `App` entry points or runs workflow `main()` entry points and checks their output. It parses named snippets and checks workflow launch guards. Native dispatch coverage includes guarded inventory, independent SSE subscriptions, and WebAssembly MIME and magic bytes. [^src-docs-example-tests]
 
 - **Python**: `src/py/tests/unit/` mirrors `src/py/vertebra/` 1:1 with `__init__.py`.
@@ -438,3 +446,4 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-realtime-admission-vectors]: `src/rs/vertebra-http/tests/fixtures/realtime_admission.json` — Shared admission vectors for the Python port and `realtime::tests::admission_vectors` in `src/rs/vertebra-http/src/realtime.rs`.
 [^src-docs-example-tests]: `src/py/tests/unit/docs/test_examples.py` exercises documentation examples.
 [^postgres-env]: `Makefile::rust_test_env` — Embedded Python environment for native tests.
+[^storage-burst]: `src/py/tests/unit/storage/test_gcs_token_refresh.py::test_high_concurrency_async_storage_and_token_refresh_no_gil_blocking` — Concurrent storage and bounded signing requests.

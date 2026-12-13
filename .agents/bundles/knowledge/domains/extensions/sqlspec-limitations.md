@@ -17,6 +17,9 @@ generated:
 x-last_reviewed_commit: 8be11953
 verified:
   - by: agent:flow-executor
+    at: "2026-12-13T17:03:29Z"
+    commit: e74575a5
+  - by: agent:flow-executor
     at: "2026-12-13T16:48:28Z"
     commit: d64def3b
   - by: agent:flow-executor
@@ -41,6 +44,9 @@ verified:
     at: "2026-11-18T14:25:00Z"
     commit: 7ae5ae50
 sources:
+  - id: sqlspec-fix
+    resource: https://github.com/litestar-org/sqlspec/commit/68d1c92d0ff8253de9540ca4f9d0428614ba4799
+    title: Runtime aliases and compiled wheel probes
   - id: async-throw
     resource: https://github.com/litestar-org/sqlspec/issues/1021
     title: Compiled async exception propagation
@@ -155,6 +161,8 @@ sources:
 
 ### Checking SQLSpec upgrades
 
+SQLSpec `68d1c92d` fixes the runtime aliases and compiled async exception propagation [^sqlspec-fix]. Verify the installed wheel with its `statement_parameters_typing` and `aiosqlite_strict_deprecation_error` smoke checks. The latter starts Python with `-I`, which ignores `PYTHONPATH`. Use an isolated interpreter with the candidate wheel installed and confirm `sqlspec.driver._async.__file__` points to the compiled extension. A source import in the parent process can otherwise test a different revision from the child.
+
 Compare the installed wheel with the same revision from source. SQLSpec 0.76.0 and the 0.76.1 source at `774d279` expose `StatementParameters` as a string. Quote the entire union in annotations, such as `"StatementParameters | StatementFilter"`. This avoids an import-time `TypeError`. Runtime consumers using `get_type_hints()` still need a resolvable alias [^alias-runtime].
 
 On the compiled async path, mypyc’s `CPy_YieldFromErrorHandle` calls the deprecated three-argument form of `throw()`. Promoting deprecations to errors can mask the original `OperationalError`. Recheck the compiled wheel under strict warnings when upgrading and compare the exception with the pure Python path [^async-throw].
@@ -230,3 +238,4 @@ SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `se
 [^sql-storage]: `src/py/vertebra/extensions/sqlspec/storage.py::_qualify` — Storage key normalization.
 [^alias-runtime]: [Upstream issue](https://github.com/litestar-org/sqlspec/issues/1020) — SQLSpec runtime parameter unions.
 [^async-throw]: [Upstream issue](https://github.com/litestar-org/sqlspec/issues/1021) — Compiled async exception propagation.
+[^sqlspec-fix]: [Upstream fix](https://github.com/litestar-org/sqlspec/commit/68d1c92d0ff8253de9540ca4f9d0428614ba4799) — Runtime aliases and compiled wheel probes.
