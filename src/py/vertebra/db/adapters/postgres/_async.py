@@ -15,11 +15,11 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from anyio import CancelScope
 
-from vertebra._vertebra import InterfaceError
+from vertebra._vertebra import InterfaceError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.postgres._base import _maybe_await, _PostgresDriverBase
 from vertebra.db.adapters.postgres.arrow import load_arrow_async
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
@@ -334,11 +334,14 @@ class AsyncPostgreSQLDriver(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Asynchronously execute a query returning projected tuple rows and ordered column names."""
+        options = {"json_decode_mode": json_decode_mode} if json_decode_mode != "decode" else None
         result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = await self._single_call(
-            _FETCH_ROWS, sql, parameters, kwargs
+            _FETCH_ROWS, sql, parameters, kwargs, options
         )
         return result
 
@@ -346,12 +349,72 @@ class AsyncPostgreSQLDriver(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         **kwargs: Any,
     ) -> list[tuple[Any, ...]]:
         """Asynchronously execute a query and return unboxed tuple rows."""
+        options = {"json_decode_mode": json_decode_mode} if json_decode_mode != "decode" else None
         rows: list[tuple[Any, ...]]
-        rows, _ = await self._single_call(_FETCH_ROWS, sql, parameters, kwargs)
+        rows, _ = await self._single_call(_FETCH_ROWS, sql, parameters, kwargs, options)
         return rows
+
+    async def fetch_json_bytes(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        **kwargs: Any,
+    ) -> RawJsonResponse:
+        """Return a JSON array of row objects encoded by PostgreSQL's native driver."""
+        result: RawJsonResponse = await self._single_call(
+            _FETCH_JSON_BYTES, sql, parameters, kwargs, {"status": status}
+        )
+        return result
+
+    async def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        **kwargs: Any,
+    ) -> RawMsgPackResponse:
+        """Return a MessagePack array of row maps encoded by the native driver."""
+        result: RawMsgPackResponse = await self._single_call(
+            _FETCH_MSGPACK_BYTES, sql, parameters, kwargs, {"status": status}
+        )
+        return result
+
+    async def fetch_raw_json_value(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        **kwargs: Any,
+    ) -> RawJsonResponse | None:
+        """Return the sole JSON value, or None for an empty result. SQL NULL yields JSON null."""
+        result: RawJsonResponse | None = await self._single_call(
+            _FETCH_RAW_JSON_VALUE, sql, parameters, kwargs, {"status": status}
+        )
+        return result
+
+    async def fetch_structs[T](
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        **kwargs: Any,
+    ) -> list[T]:
+        """Hydrate msgspec structs directly from the projected PostgreSQL rows."""
+        result: list[T] = await self._single_call(
+            _FETCH_STRUCTS, sql, parameters, kwargs, {"schema_type": schema_type, "json_decode_mode": json_decode_mode}
+        )
+        return result
 
     async def select(
         self,
@@ -789,6 +852,7 @@ class AsyncPostgreSQLDriver(
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None,
         kwargs: dict[str, Any],
+        options: dict[str, Any] | None = None,
     ) -> Awaitable[Any]:
         """Return the awaitable of one native single-call method for one statement."""
         timeout = kwargs.pop("timeout", None)
@@ -796,17 +860,22 @@ class AsyncPostgreSQLDriver(
         annotated_sql = self._annotate_sql(sql, **kwargs)
         params: Sequence[Any] | Mapping[str, Any] = parameters or ()
         target = self._tx_conn or self._tenant_conn or self._fast_pool
-        if target is not None:
+        if target is not None and options is None:
             return pick(target)(annotated_sql, params, parameter_oids=parameter_oids, timeout=timeout)
-        return self._single_call_checked(pick, annotated_sql, params, parameter_oids, timeout)
+        if options is None:
+            options = {}
+        options["parameter_oids"] = parameter_oids
+        options["timeout"] = timeout
+        if target is not None:
+            return pick(target)(annotated_sql, params, **options)
+        return self._single_call_checked(pick, annotated_sql, params, options)
 
     async def _single_call_checked(
         self,
         pick: Callable[[Any], Callable[..., Awaitable[Any]]],
         sql: str,
         params: Sequence[Any] | Mapping[str, Any],
-        parameter_oids: Any,
-        timeout: Any,
+        options: dict[str, Any],
     ) -> Any:
         """Run one statement on a custom client, or on the pool with optional broker lease and IAM token refresh."""
         self._ensure_open()
@@ -819,7 +888,7 @@ class AsyncPostgreSQLDriver(
                 prev_active = self._active_client
                 self._active_client = client
                 try:
-                    return await pick(client)(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+                    return await pick(client)(sql, params, **options)
                 finally:
                     self._active_client = prev_active
             except BaseException:
@@ -841,7 +910,7 @@ class AsyncPostgreSQLDriver(
                 else await self._ensure_pool_async()
             )
             try:
-                return await pick(pool)(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+                return await pick(pool)(sql, params, **options)
             except Exception as exc:
                 if self.config.token_provider is None or not is_postgres_auth_rejection(exc):
                     raise
@@ -853,7 +922,7 @@ class AsyncPostgreSQLDriver(
                 else:
                     await self.config.resolve_iam_password_async(force_refresh=True)
                     pool = await self._ensure_pool_async()
-                return await pick(pool)(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+                return await pick(pool)(sql, params, **options)
         finally:
             if lease is not None:
                 self._release_pid_lease(lease)
@@ -863,6 +932,10 @@ class AsyncPostgreSQLDriver(
         await self.execute("SELECT pg_notify($1, $2)", (channel, payload))
 
 
+_FETCH_JSON_BYTES = attrgetter("fetch_json_bytes")
+_FETCH_MSGPACK_BYTES = attrgetter("fetch_msgpack_bytes")
+_FETCH_RAW_JSON_VALUE = attrgetter("fetch_raw_json_value")
+_FETCH_STRUCTS = attrgetter("fetch_structs")
 _FETCH_ROWS = attrgetter("fetch_rows")
 _FETCH_DICTS = attrgetter("fetch_dicts")
 _FETCH_VALUE = attrgetter("fetch_value")

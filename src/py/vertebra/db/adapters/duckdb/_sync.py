@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import functools
 import inspect
 import logging
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
-from vertebra._vertebra import NotFoundError
+from vertebra._vertebra import NotFoundError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.duckdb._base import (
     _TX_SAVEPOINT_COUNTER,
-    _bind_optional_client_method,
     _DuckDBDriverBase,
     _raise_closed,
 )
@@ -42,7 +40,11 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         "_dynamic_secrets",
         "_executed_bootstrap_statements",
         "_fetch_dicts",
+        "_fetch_json_bytes",
+        "_fetch_msgpack_bytes",
+        "_fetch_raw_json_value",
         "_fetch_rows",
+        "_fetch_structs",
         "_fetch_value",
         "_load_from_arrow",
         "_open_cursor",
@@ -55,15 +57,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
     )
 
     _client: SyncDuckDBClient | None
-    _fetch_dicts: Callable[..., Any]
-    _fetch_rows: Callable[..., Any]
-    _fetch_value: Callable[..., Any]
-    _load_from_arrow: Callable[..., Any]
     _open_cursor: Callable[..., SyncDuckDBCursor]
-    _run_dml: Callable[..., Any]
-    _run_many: Callable[..., Any]
-    _select_to_arrow: Callable[..., Any]
-    _stream_arrow_batches: Callable[..., Any]
 
     def __init__(
         self,
@@ -219,21 +213,76 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute SQL and return `(tuple_rows, column_names)` preserving column names on empty result sets."""
-        result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._fetch_rows(sql, parameters)
+        if json_decode_mode == "decode":
+            result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._fetch_rows(sql, parameters)
+        else:
+            result = self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode)
         return result
 
     def execute_tuples(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         **kwargs: Any,
     ) -> list[tuple[Any, ...]]:
         """Execute a query and return unboxed tuple rows."""
-        rows: list[tuple[Any, ...]] = self._fetch_rows(sql, parameters)[0]
+        if json_decode_mode == "decode":
+            rows: list[tuple[Any, ...]] = self._fetch_rows(sql, parameters)[0]
+        else:
+            rows = self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode)[0]
         return rows
+
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse:
+        """Encode the result as a JSON array of records."""
+        result: RawJsonResponse = self._fetch_json_bytes(sql, parameters, status=status)
+        return result
+
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawMsgPackResponse:
+        """Encode the result as a MessagePack array of records."""
+        result: RawMsgPackResponse = self._fetch_msgpack_bytes(sql, parameters, status=status)
+        return result
+
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse | None:
+        """Return a single JSON value, or `None` when the query returns no row."""
+        result: RawJsonResponse | None = self._fetch_raw_json_value(sql, parameters, status=status)
+        return result
+
+    def fetch_structs[T](
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+    ) -> list[T]:
+        """Construct schema instances directly from DuckDB rows."""
+        result: list[T] = self._fetch_structs(sql, parameters, schema_type, json_decode_mode=json_decode_mode)
+        return result
 
     def select(
         self,
@@ -411,35 +460,13 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
 
     def _bind_client(self, client: SyncDuckDBClient | None) -> None:
         """Set the client and bind call slots directly or through secret-aware wrappers."""
-        self._client = client
+        self._bind_calls(client, self._wrap_secret_call)
         if client is None:
-            self._fetch_dicts = self._fetch_rows = self._fetch_value = self._run_dml = _raise_closed
-            self._run_many = self._select_to_arrow = self._stream_arrow_batches = _raise_closed
-            self._load_from_arrow = self._open_cursor = _raise_closed
+            self._open_cursor = _raise_closed
             return
-        run_many = functools.partial(self._execute_many, client)
-        select_to_arrow = _bind_optional_client_method(client, "select_to_arrow")
-        stream_arrow_batches = _bind_optional_client_method(client, "stream_arrow_batches")
-        load_from_arrow = _bind_optional_client_method(client, "load_from_arrow")
         if not self._dynamic_secrets:
-            self._fetch_dicts = client.fetch_dicts
-            self._fetch_rows = client.fetch_rows
-            self._fetch_value = client.fetch_value
-            self._run_dml = client.execute_dml
-            self._run_many = run_many
-            self._select_to_arrow = select_to_arrow
-            self._stream_arrow_batches = stream_arrow_batches
-            self._load_from_arrow = load_from_arrow
             self._open_cursor = client.cursor
             return
-        self._fetch_dicts = self._wrap_secret_call(client.fetch_dicts)
-        self._fetch_rows = self._wrap_secret_call(client.fetch_rows)
-        self._fetch_value = self._wrap_secret_call(client.fetch_value)
-        self._run_dml = self._wrap_secret_call(client.execute_dml)
-        self._run_many = self._wrap_secret_call(run_many)
-        self._select_to_arrow = self._wrap_secret_call(select_to_arrow)
-        self._stream_arrow_batches = self._wrap_secret_call(stream_arrow_batches)
-        self._load_from_arrow = self._wrap_secret_call(load_from_arrow)
 
         def _open_cursor_with_secrets(*, lazy_begin: bool = False) -> SyncDuckDBCursor:
             self._refresh_dynamic_secrets(force=False)
@@ -507,14 +534,3 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
                     raise
             else:
                 self._record_secret_refresh(secret, provider, now_monotonic)
-
-    @staticmethod
-    def _execute_many(
-        client: SyncDuckDBClient,
-        sql: str,
-        parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]],
-    ) -> int:
-        """Execute a batch statement on a cursor of `client` and return affected rows."""
-        cur = client.cursor()
-        cur.executemany(sql, parameter_sets)
-        return int(cur.rowcount)

@@ -17,7 +17,7 @@ use crate::inner::{
     ArrowResultPayload, BoundParams, BulkLoadSource, QueryResultSet, ShmArrowPayload,
     TxBulkLoadSource,
 };
-use crate::sql::{is_read_only_sql, normalize_named_sql, validate_sql_identifier};
+use crate::sql::{normalize_named_sql, validate_sql_identifier};
 
 fn resolve_ordered_params<'a>(
     stmt: &duckdb::Statement<'_>,
@@ -129,30 +129,42 @@ pub(crate) fn query_rows_on_conn(
         .prepare(effective_sql)
         .map_err(DuckDBClientError::from_duckdb)?;
     let ordered = resolve_ordered_params(&stmt, params)?;
-    let mut rows = stmt
-        .query(params_from_iter(ordered))
+    stmt.execute(params_from_iter(ordered))
         .map_err(DuckDBClientError::from_duckdb)?;
 
+    // The executed schema is available even when no rows match.
+    let schema = stmt.schema();
+    let col_count = schema.fields().len();
+    let mut columns = Vec::with_capacity(col_count);
+    let mut null_columns = Vec::with_capacity(col_count);
+    let mut json_col_flags = Vec::new();
+    for (idx, field) in schema.fields().iter().enumerate() {
+        columns.push(field.name().clone());
+        null_columns.push(matches!(field.data_type(), DataType::Null));
+        if matches!(
+            field.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) && stmt
+            .column_logical_type(idx)
+            .get_alias()
+            .is_some_and(|alias| alias.eq_ignore_ascii_case("JSON"))
+        {
+            json_col_flags.resize(col_count, false);
+            json_col_flags[idx] = true;
+        }
+    }
+
+    let mut rows = stmt.raw_query();
     let mut out_rows = Vec::new();
-    let mut null_columns: Option<Vec<bool>> = None;
     while let Some(row) = rows.next().map_err(DuckDBClientError::from_duckdb)? {
         if cancel_flag.load(Ordering::Acquire) {
             return Err(DuckDBClientError::QueryTimeout(
                 "DuckDB query interrupted while fetching rows".to_string(),
             ));
         }
-        let is_null_col = null_columns.get_or_insert_with(|| {
-            row.as_ref()
-                .schema()
-                .fields()
-                .iter()
-                .map(|field| matches!(field.data_type(), DataType::Null))
-                .collect()
-        });
-        let row_col_count = row.as_ref().column_count();
-        let mut row_vals = Vec::with_capacity(row_col_count);
-        for idx in 0..row_col_count {
-            let val: DuckValue = if is_null_col.get(idx).copied().unwrap_or(false) {
+        let mut row_vals = Vec::with_capacity(col_count);
+        for (idx, &is_null) in null_columns.iter().enumerate() {
+            let val: DuckValue = if is_null {
                 DuckValue::Null
             } else {
                 row.get(idx).map_err(DuckDBClientError::from_duckdb)?
@@ -162,31 +174,9 @@ pub(crate) fn query_rows_on_conn(
         out_rows.push(row_vals);
     }
 
-    let col_count = rows.as_ref().map_or(0, duckdb::Statement::column_count);
-    let mut columns = Vec::with_capacity(col_count);
-    if let Some(stmt_ref) = rows.as_ref() {
-        for idx in 0..col_count {
-            let col_name = stmt_ref
-                .column_name(idx)
-                .map_or_else(|_| format!("col_{idx}"), ToString::to_string);
-            columns.push(col_name);
-        }
-    }
-    drop(rows);
-
-    if columns.is_empty()
-        && is_read_only_sql(sql)
-        && let Ok(ordered_arrow) = resolve_ordered_params(&stmt, params)
-        && let Ok(arrow_iter) = stmt.query_arrow(params_from_iter(ordered_arrow))
-    {
-        let schema = arrow_iter.get_schema();
-        for field in schema.fields() {
-            columns.push(field.name().clone());
-        }
-    }
-
     Ok(QueryResultSet {
         columns,
+        json_col_flags,
         rows: out_rows,
     })
 }

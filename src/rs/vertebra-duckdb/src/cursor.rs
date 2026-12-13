@@ -12,12 +12,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use duckdb::types::Value as DuckValue;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_ok, spawn_rust_db_task_with_attr,
 };
-use vertebra_db::py_cursor::lock_state;
+use vertebra_db::py_cursor::{lock_state, rows_to_structs};
+use vertebra_db::wire_encode::validate_json;
 
 use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::errors::DuckDBClientError;
@@ -160,15 +163,83 @@ pub(crate) fn names_to_py_tuple<'py>(
     PyTuple::new(py, names)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum JsonDecodeMode {
+    Decode,
+    Raw,
+}
+
+impl JsonDecodeMode {
+    pub(crate) fn parse(mode: &str) -> PyResult<Self> {
+        match mode {
+            "decode" => Ok(Self::Decode),
+            "raw" => Ok(Self::Raw),
+            _ => Err(PyValueError::new_err(
+                "json_decode_mode must be 'decode' or 'raw'",
+            )),
+        }
+    }
+
+    fn cell(
+        self,
+        py: Python<'_>,
+        flags: &[bool],
+        idx: usize,
+        value: &DuckValue,
+    ) -> PyResult<Py<PyAny>> {
+        static RAW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        static DECODE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        if let DuckValue::Text(text) = value
+            && flags.get(idx) == Some(&true)
+        {
+            let convert = match self {
+                Self::Decode => DECODE.import(py, "vertebra.utils.serializers", "decode_json")?,
+                Self::Raw => {
+                    validate_json(text.as_bytes()).map_err(PyValueError::new_err)?;
+                    RAW.import(py, "msgspec", "Raw")?
+                }
+            };
+            return Ok(convert.call1((text.as_bytes(),))?.unbind());
+        }
+        duck_value_to_py(py, value)
+    }
+}
+
+pub(crate) fn outcome_to_structs<'py>(
+    py: Python<'py>,
+    outcome: StatementOutcome,
+    schema_type: &Bound<'py, PyAny>,
+    mode: JsonDecodeMode,
+) -> PyResult<Bound<'py, PyList>> {
+    rows_to_structs(
+        py,
+        outcome.columns.as_deref().unwrap_or_default(),
+        &outcome.rows,
+        schema_type,
+        |py, idx, value| mode.cell(py, &outcome.json_col_flags, idx, value),
+    )
+}
+
 pub(crate) fn outcome_to_rows<'py>(
     py: Python<'py>,
     outcome: StatementOutcome,
+    mode: JsonDecodeMode,
 ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyTuple>)> {
     let Some(columns) = outcome.columns else {
         return Ok((PyList::empty(py), PyTuple::empty(py)));
     };
-    let rows = rows_to_py_list(py, outcome.rows)?;
     let names = names_to_py_tuple(py, &columns)?;
+    if outcome.json_col_flags.is_empty() {
+        return Ok((rows_to_py_list(py, outcome.rows)?, names));
+    }
+    let rows = PyList::empty(py);
+    let mut cells = Vec::with_capacity(columns.len());
+    for row in outcome.rows {
+        for (idx, value) in row.iter().enumerate() {
+            cells.push(mode.cell(py, &outcome.json_col_flags, idx, value)?);
+        }
+        rows.append(PyTuple::new(py, cells.drain(..))?)?;
+    }
     Ok((rows, names))
 }
 
@@ -412,6 +483,7 @@ impl SyncDuckDBCursor {
             if param_sets.is_empty() {
                 return Ok(StatementOutcome {
                     columns: None,
+                    json_col_flags: Vec::new(),
                     rows: Vec::new(),
                     rowcount: 0,
                 });
@@ -670,6 +742,7 @@ impl AsyncDuckDBCursor {
             if param_sets.is_empty() {
                 return Ok(StatementOutcome {
                     columns: None,
+                    json_col_flags: Vec::new(),
                     rows: Vec::new(),
                     rowcount: 0,
                 });

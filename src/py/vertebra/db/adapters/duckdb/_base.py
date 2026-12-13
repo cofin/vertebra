@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Callable, Sequence
-from typing import Any, ClassVar, NoReturn
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
 from vertebra._vertebra import InterfaceError
 from vertebra.db.adapters.duckdb.config import DuckDBConfig, DuckDBSecretConfig
@@ -17,10 +17,12 @@ from vertebra.db.arrow import (
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.utils.text import validate_identifier
 
+if TYPE_CHECKING:
+    from vertebra._duckdb import AsyncDuckDBClient, SyncDuckDBClient
+
 __all__ = (
     "_TX_SAVEPOINT_COUNTER",
     "_DuckDBDriverBase",
-    "_bind_optional_client_method",
     "_raise_closed",
 )
 
@@ -40,6 +42,46 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
     _executed_bootstrap_statements: tuple[str, ...]
     _secret_generations: dict[str, int]
     _secret_refresh_times: dict[str, float]
+
+    _fetch_dicts: Callable[..., Any]
+    _fetch_json_bytes: Callable[..., Any]
+    _fetch_msgpack_bytes: Callable[..., Any]
+    _fetch_raw_json_value: Callable[..., Any]
+    _fetch_rows: Callable[..., Any]
+    _fetch_structs: Callable[..., Any]
+    _fetch_value: Callable[..., Any]
+    _load_from_arrow: Callable[..., Any]
+    _run_dml: Callable[..., Any]
+    _run_many: Callable[..., Any]
+    _select_to_arrow: Callable[..., Any]
+    _stream_arrow_batches: Callable[..., Any]
+
+    def _bind_calls(
+        self,
+        client: SyncDuckDBClient | AsyncDuckDBClient | None,
+        wrap: Callable[[Callable[..., Any]], Callable[..., Any]],
+    ) -> None:
+        """Bind direct calls at connection time and wrap them only for dynamic secrets."""
+        self._client = client
+        if client is None:
+            self._fetch_dicts = self._fetch_rows = self._fetch_value = self._fetch_structs = _raise_closed
+            self._fetch_json_bytes = self._fetch_msgpack_bytes = self._fetch_raw_json_value = _raise_closed
+            self._run_dml = self._run_many = _raise_closed
+            self._select_to_arrow = self._stream_arrow_batches = self._load_from_arrow = _raise_closed
+            return
+        bind = wrap if self._dynamic_secrets else _direct_call
+        self._fetch_dicts = bind(client.fetch_dicts)
+        self._fetch_rows = bind(client.fetch_rows)
+        self._fetch_value = bind(client.fetch_value)
+        self._fetch_structs = bind(client.fetch_structs)
+        self._fetch_json_bytes = bind(client.fetch_json_bytes)
+        self._fetch_msgpack_bytes = bind(client.fetch_msgpack_bytes)
+        self._fetch_raw_json_value = bind(client.fetch_raw_json_value)
+        self._run_dml = bind(client.execute_dml)
+        self._run_many = bind(client.execute_many)
+        self._select_to_arrow = bind(client.select_to_arrow)
+        self._stream_arrow_batches = bind(client.stream_arrow_batches)
+        self._load_from_arrow = bind(client.load_from_arrow)
 
     @property
     def executed_bootstrap_statements(self) -> tuple[str, ...]:
@@ -170,17 +212,8 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
                 release_fn()
 
 
-def _bind_optional_client_method(client: Any, name: str) -> Callable[..., Any]:
-    """Return a bound client method when present, or a deferred `AttributeError` raiser for partial test doubles."""
-    method: Callable[..., Any] | None = getattr(client, name, None)
-    if method is not None:
-        return method
-
-    def _missing(*args: Any, **kwargs: Any) -> NoReturn:
-        msg = f"{type(client).__name__!r} object has no attribute {name!r}"
-        raise AttributeError(msg)
-
-    return _missing
+def _direct_call(method: Callable[..., Any]) -> Callable[..., Any]:
+    return method
 
 
 def _raise_closed(*args: Any, **kwargs: Any) -> NoReturn:

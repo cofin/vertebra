@@ -8,11 +8,12 @@ import socket
 import struct
 import threading
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
+import msgspec
 import pytest
 
-from tests.unit.db._doubles import CountingAwaitable
+from tests.unit.db._doubles import CountingAwaitable, settle
 from tests.unit.db.adapters.postgres._doubles.data_peers import (
     _bind_frame_stmt_params_and_formats,
     _parse_frame_stmt_and_sql,
@@ -1171,4 +1172,40 @@ def test_async_pool_single_call_closed_raises_interface_error(method_name: str) 
 
         asyncio.run(_run())
     finally:
+        srv.stop()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_pool_wire_projection_and_validation(mode: Literal["sync", "async"]) -> None:
+    """Return a single checkout after every projection, including a failed scalar fetch."""
+
+    class Record(msgspec.Struct, kw_only=True):
+        b: str
+        a: int
+
+    srv = _ScriptedSingleCallPoolServer()
+    pool = (_make_sync_pool if mode == "sync" else _make_async_pool)(srv.port, max_size=1)
+    try:
+        sql = "SELECT 1 AS a, 'x' AS b"
+        for fetch in (pool.fetch_json_bytes, pool.fetch_msgpack_bytes, pool.fetch_raw_json_value):
+            with pytest.raises(ValueError, match="status"):
+                fetch(sql, status=600)
+        with pytest.raises(ValueError, match="json_decode_mode"):
+            pool.fetch_rows(sql, json_decode_mode="invalid")
+        with pytest.raises(ValueError, match="json_decode_mode"):
+            pool.fetch_structs(sql, None, Record, json_decode_mode="invalid")
+        assert srv.accept_count == 0
+        response = await settle(mode, pool.fetch_json_bytes(sql, status=201))
+        assert response.status == 201
+        assert msgspec.json.decode(response) == [{"a": 1, "b": "x"}]
+        packed = await settle(mode, pool.fetch_msgpack_bytes(sql))
+        assert msgspec.msgpack.decode(packed) == [{"a": 1, "b": "x"}]
+        with pytest.raises(ValueError, match="single JSON column"):
+            await settle(mode, pool.fetch_raw_json_value(sql))
+        assert bytes(await settle(mode, pool.fetch_raw_json_value("SELECT 1"))) == b"1"
+        assert await settle(mode, pool.fetch_structs(sql, None, Record)) == [Record(a=1, b="x")]
+        assert await settle(mode, pool.fetch_rows(sql, json_decode_mode="raw")) == ([(1, "x")], ("a", "b"))
+    finally:
+        await settle(mode, pool.close())
         srv.stop()

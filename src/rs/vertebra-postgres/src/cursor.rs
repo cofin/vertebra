@@ -18,11 +18,12 @@ use vertebra_db::CancelHandle;
 #[cfg(unix)]
 use vertebra_db::py_async::db_runtime_handle;
 use vertebra_db::py_async::{
-    ReadyAwaitable, TaskAwaitable, block_on_db, ready_err, ready_ok,
-    spawn_rust_db_task_with_attr_and_cancel,
+    ReadyAwaitable, TaskAwaitable, block_on_db, raw_status, ready_err, ready_ok,
+    spawn_rust_db_task_with_attr_and_cancel, vec_to_raw_response,
 };
 use vertebra_db::py_cursor::{BufferedCursorState, build_description_7tuple};
 pub(crate) use vertebra_db::py_errors::cursor_interface_err;
+use vertebra_db::wire_encode::WireOutputFormat;
 
 use crate::Parameter;
 use crate::async_client::POSTGRES_COMPLETION_DRAINER_ATTR;
@@ -31,7 +32,10 @@ use crate::errors::{PostgresError, instantiate_exc, postgres_error_to_py, resolv
 use crate::pool::PostgresPool;
 #[cfg(unix)]
 use crate::pool::{LoopReaderSlot, PooledConnection, is_clean_oneshot_query};
-use crate::python_values::{extract_parameters, pg_value_to_python};
+use crate::python_values::{
+    CachedPythonTypes, JsonDecodeMode, extract_parameters, pg_value_to_python,
+    pg_value_to_python_with_types_and_mode, resolve_python_types,
+};
 use crate::result::{Column, PgValue, QueryResult, TransactionStatus};
 use crate::session::cancel::OperationGeneration;
 use crate::session::{CommandBudget, SessionHandle};
@@ -40,6 +44,7 @@ use crate::session::{
     ExchangeState, LoopCachedExchange, LoopPrepareOutcome, LoopReadStep, LoopWriteOutcome,
 };
 use crate::sync_client::extract_strict_opt_f64;
+use crate::wire_encode::{encode_pg_result, extract_raw_json_value};
 
 /// Backing execution source for PostgreSQL cursors (session-pinned or pool one-shot).
 #[derive(Clone)]
@@ -100,28 +105,91 @@ pub(crate) fn row_to_tuple(py: Python<'_>, row: &[PgValue]) -> PyResult<Py<PyTup
     Ok(PyTuple::new(py, cells)?.unbind())
 }
 
-/// Build `(list_of_tuples, tuple_of_names)` for a [`QueryResult`], or `([], ())` when it has no columns.
-pub(crate) fn rows_and_names(py: Python<'_>, result: &QueryResult) -> PyResult<Py<PyAny>> {
-    if result.columns.is_empty() {
-        let empty_rows = PyList::empty(py).into_any();
-        let empty_names = PyTuple::empty(py).into_any();
-        return Ok(PyTuple::new(py, [empty_rows, empty_names])?
+fn project_cell(
+    py: Python<'_>,
+    cell: &PgValue,
+    types: &CachedPythonTypes,
+    mode: JsonDecodeMode,
+) -> PyResult<Py<PyAny>> {
+    if let PgValue::Json(raw) = cell
+        && mode == JsonDecodeMode::Decode
+        && is_rfc8259_json_null(raw)
+    {
+        return Ok(py.None());
+    }
+    pg_value_to_python_with_types_and_mode(py, cell, types, mode)
+}
+
+pub(crate) fn rows_to_python_tuples_with_mode<'py>(
+    py: Python<'py>,
+    result: &QueryResult,
+    mode: JsonDecodeMode,
+) -> PyResult<Bound<'py, PyList>> {
+    let types = resolve_python_types(py).map_err(|e| postgres_error_to_py(py, e))?;
+    let rows = vertebra_db::py_cursor::rows_to_tuples(py, &result.rows, |py, cell| {
+        project_cell(py, cell, types, mode)
+    })?;
+    PyList::new(py, rows)
+}
+
+pub(crate) fn rows_to_python_structs<'py>(
+    py: Python<'py>,
+    result: &QueryResult,
+    schema_type: &Bound<'py, PyAny>,
+    mode: JsonDecodeMode,
+) -> PyResult<Bound<'py, PyList>> {
+    let types = resolve_python_types(py).map_err(|e| postgres_error_to_py(py, e))?;
+    let columns = result
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect::<Vec<_>>();
+    vertebra_db::py_cursor::rows_to_structs(
+        py,
+        &columns,
+        &result.rows,
+        schema_type,
+        |py, _, cell| project_cell(py, cell, types, mode),
+    )
+}
+
+type RowBuilder = fn(Python<'_>, &QueryResult) -> PyResult<Py<PyAny>>;
+
+pub(crate) fn rows_builder(mode: Option<&str>) -> PyResult<RowBuilder> {
+    Ok(match JsonDecodeMode::parse(mode)? {
+        JsonDecodeMode::Decode => rows_and_names,
+        JsonDecodeMode::Raw => {
+            |py, result| rows_and_names_with_mode(py, result, JsonDecodeMode::Raw)
+        }
+    })
+}
+
+pub(crate) fn struct_builder(
+    schema: &Bound<'_, PyAny>,
+    mode: Option<&str>,
+) -> PyResult<impl FnOnce(Python<'_>, &QueryResult) -> PyResult<Py<PyAny>> + Send + 'static + use<>>
+{
+    let mode = JsonDecodeMode::parse(mode)?;
+    let schema = schema.clone().unbind();
+    Ok(move |py: Python<'_>, result: &QueryResult| {
+        Ok(rows_to_python_structs(py, result, schema.bind(py), mode)?
             .into_any()
-            .unbind());
-    }
-    let mut rows = Vec::with_capacity(result.rows.len());
-    for row in &result.rows {
-        rows.push(row_to_tuple(py, row)?);
-    }
-    let rows_list = PyList::new(py, rows)?.into_any();
-    let mut names = Vec::with_capacity(result.columns.len());
-    for col in &result.columns {
-        names.push(PyString::new(py, &col.name));
-    }
-    let names_tuple = PyTuple::new(py, names)?.into_any();
-    Ok(PyTuple::new(py, [rows_list, names_tuple])?
-        .into_any()
-        .unbind())
+            .unbind())
+    })
+}
+
+pub(crate) fn rows_and_names(py: Python<'_>, result: &QueryResult) -> PyResult<Py<PyAny>> {
+    rows_and_names_with_mode(py, result, JsonDecodeMode::Decode)
+}
+
+fn rows_and_names_with_mode(
+    py: Python<'_>,
+    result: &QueryResult,
+    mode: JsonDecodeMode,
+) -> PyResult<Py<PyAny>> {
+    let rows = rows_to_python_tuples_with_mode(py, result, mode)?;
+    let names = PyTuple::new(py, result.columns.iter().map(|col| col.name.as_str()))?;
+    Ok((rows, names).into_pyobject(py)?.into_any().unbind())
 }
 
 /// Build a Python list of row dictionaries for a [`QueryResult`], reusing column name strings across rows.
@@ -364,8 +432,67 @@ pub(crate) async fn run_statement(
     }
 }
 
+/// Split CPU work on the database thread from Python object construction on completion.
+pub(crate) trait Projection: Send + 'static {
+    type Output: Send + 'static;
+    fn prepare(self, result: QueryResult) -> Self::Output;
+    fn finish(py: Python<'_>, output: Self::Output) -> PyResult<Py<PyAny>>;
+}
+
+impl<F> Projection for F
+where
+    F: FnOnce(Python<'_>, &QueryResult) -> PyResult<Py<PyAny>> + Send + 'static,
+{
+    type Output = (Self, QueryResult);
+
+    fn prepare(self, result: QueryResult) -> Self::Output {
+        (self, result)
+    }
+
+    fn finish(py: Python<'_>, (build, result): Self::Output) -> PyResult<Py<PyAny>> {
+        build(py, &result)
+    }
+}
+
+pub(crate) enum WireFetch {
+    Json,
+    MsgPack,
+    RawJson,
+}
+
+pub(crate) struct WireProjection(WireFetch, u16);
+
+impl WireFetch {
+    pub(crate) fn with_status(self, status: i64) -> PyResult<WireProjection> {
+        Ok(WireProjection(self, raw_status(status)?))
+    }
+}
+
+impl Projection for WireProjection {
+    type Output = (WireOutputFormat, u16, Result<Option<Vec<u8>>, String>);
+
+    fn prepare(self, result: QueryResult) -> Self::Output {
+        let format = match self.0 {
+            WireFetch::Json | WireFetch::RawJson => WireOutputFormat::JsonBytes,
+            WireFetch::MsgPack => WireOutputFormat::MsgPackBytes,
+        };
+        let bytes = match self.0 {
+            WireFetch::RawJson => extract_raw_json_value(result),
+            _ => encode_pg_result(&result, format).map(Some),
+        };
+        (format, self.1, bytes)
+    }
+
+    fn finish(py: Python<'_>, (format, status, bytes): Self::Output) -> PyResult<Py<PyAny>> {
+        match bytes.map_err(PyValueError::new_err)? {
+            Some(data) => Ok(vec_to_raw_response(py, data, format, status)?.unbind()),
+            None => Ok(py.None()),
+        }
+    }
+}
+
 /// Prepare, run, and materialize one synchronous single-call statement without creating cursor state.
-pub(crate) fn run_single_call(
+pub(crate) fn run_single_call<P: Projection>(
     py: Python<'_>,
     source: CursorSource,
     closed_pool_message: &str,
@@ -373,14 +500,16 @@ pub(crate) fn run_single_call(
     params: Option<&Bound<'_, PyAny>>,
     parameter_oids: Option<&Bound<'_, PyAny>>,
     timeout: Option<&Bound<'_, PyAny>>,
-    build: fn(Python<'_>, &QueryResult) -> PyResult<Py<PyAny>>,
+    build: P,
 ) -> PyResult<Py<PyAny>> {
     let call = prepare_statement_call(py, sql, params, parameter_oids, timeout)?;
     ensure_source_ready(py, &source, closed_pool_message)?;
     let result = py
-        .detach(move || block_on_db(run_statement(source, call, false)))
+        .detach(move || {
+            block_on_db(run_statement(source, call, false)).map(|result| build.prepare(result))
+        })
         .map_err(|err| postgres_error_to_py(py, err))?;
-    build(py, &result)
+    P::finish(py, result)
 }
 
 struct BuiltCursorResult {
@@ -883,7 +1012,7 @@ pub(crate) async fn run_statement_cancellable(
 }
 
 /// Prepare and spawn one asynchronous single-call statement that materializes its result on completion.
-pub(crate) fn spawn_single_call<'py>(
+pub(crate) fn spawn_single_call<'py, P: Projection>(
     py: Python<'py>,
     source: CursorSource,
     closed_pool_message: &str,
@@ -891,18 +1020,18 @@ pub(crate) fn spawn_single_call<'py>(
     params: Option<&Bound<'py, PyAny>>,
     parameter_oids: Option<&Bound<'py, PyAny>>,
     timeout: Option<&Bound<'py, PyAny>>,
-    build: fn(Python<'_>, &QueryResult) -> PyResult<Py<PyAny>>,
+    build: P,
 ) -> PyResult<Bound<'py, TaskAwaitable>> {
     let call = prepare_statement_call(py, sql, params, parameter_oids, timeout)?;
     ensure_source_ready(py, &source, closed_pool_message)?;
     spawn_single_call_prepared(py, source, call, build)
 }
 
-fn spawn_single_call_prepared<'py>(
+fn spawn_single_call_prepared<'py, P: Projection>(
     py: Python<'py>,
     source: CursorSource,
     call: StatementCall,
-    build: fn(Python<'_>, &QueryResult) -> PyResult<Py<PyAny>>,
+    build: P,
 ) -> PyResult<Bound<'py, TaskAwaitable>> {
     let budget = CommandBudget::start_from_duration(call.timeout)
         .map_err(|e| postgres_error_to_py(py, e))?;
@@ -914,9 +1043,12 @@ fn spawn_single_call_prepared<'py>(
     let control_cancel = Arc::clone(&control);
     spawn_rust_db_task_with_attr_and_cancel(
         py,
-        run_statement_cancellable(source, call, budget, false, control),
-        move |py, maybe_result| match maybe_result {
-            Some(result) => build(py, &result),
+        async move {
+            let result = run_statement_cancellable(source, call, budget, false, control).await?;
+            Ok(result.map(|result| build.prepare(result)))
+        },
+        |py, maybe_result| match maybe_result {
+            Some(result) => P::finish(py, result),
             None => Ok(py.None()),
         },
         postgres_error_to_py,
@@ -1086,7 +1218,7 @@ struct InFlightLoopOneshot {
     loop_obj: Py<PyAny>,
     future: Py<PyAny>,
     exchange: Box<LoopCachedExchange>,
-    build: fn(Python<'_>, &QueryResult) -> PyResult<Py<PyAny>>,
+    build: RowBuilder,
 }
 
 #[cfg(unix)]
@@ -1266,7 +1398,7 @@ pub(crate) fn spawn_pool_single_call<'py>(
     params: Option<&Bound<'py, PyAny>>,
     parameter_oids: Option<&Bound<'py, PyAny>>,
     timeout: Option<&Bound<'py, PyAny>>,
-    build: fn(Python<'_>, &QueryResult) -> PyResult<Py<PyAny>>,
+    build: RowBuilder,
 ) -> PyResult<Py<PyAny>> {
     let call = prepare_statement_call(py, sql, params, parameter_oids, timeout)?;
     let source = CursorSource::Pool(Arc::clone(&pool));

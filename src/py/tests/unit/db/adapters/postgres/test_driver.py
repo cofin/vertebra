@@ -12,13 +12,18 @@ import threading
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from unittest.mock import AsyncMock, Mock
 
+import msgspec
 import pytest
 
+from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.postgres._doubles.ports import (
+    FakeAsyncPostgresClient,
     FakeAsyncPostgresPool,
     FakePostgresCluster,
+    FakeSyncPostgresClient,
     FakeSyncPostgresPool,
 )
 from tests.unit.db.adapters.postgres._doubles.wire import (
@@ -42,6 +47,8 @@ from vertebra._vertebra import (
     GoogleCloudAuthError,
     InterfaceError,
     LeaseBroker,
+    RawJsonResponse,
+    RawMsgPackResponse,
 )
 from vertebra.db import (
     ArrowCursor,
@@ -1403,3 +1410,64 @@ async def test_async_postgres_pool_without_execution_surface_raises() -> None:
     driver = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=object())
     with pytest.raises(ImproperConfigurationError, match="pool must provide"):
         await driver.execute_with_description("SELECT 1")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_wire_projections_route_by_transaction(
+    mode: Literal["sync", "async"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forward wire options separately from SQL annotations on pooled and pinned reads."""
+
+    class Record(msgspec.Struct):
+        key: int
+
+    cluster = FakePostgresCluster()
+    if mode == "sync":
+        pool = FakeSyncPostgresPool(cluster)
+        driver = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
+        client_type = FakeSyncPostgresClient
+    else:
+        pool = FakeAsyncPostgresPool(cluster)
+        driver = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
+        client_type = FakeAsyncPostgresClient
+    recorder = Mock if mode == "sync" else AsyncMock
+    sql = "SELECT $1 AS key"
+    params = (9,)
+    options = {"timeout": 2.0, "parameter_oids": (23,)}
+    try:
+        for target in (type(pool), client_type):
+            if target is client_type:
+                await settle(mode, driver.begin())
+            for method, response in (
+                ("fetch_json_bytes", RawJsonResponse(b'[{"key":9}]', status=201)),
+                ("fetch_msgpack_bytes", RawMsgPackResponse(msgspec.msgpack.encode([{"key": 9}]), status=201)),
+                ("fetch_raw_json_value", RawJsonResponse(b"9", status=201)),
+            ):
+                fetch = recorder(return_value=response)
+                monkeypatch.setattr(target, method, fetch, raising=False)
+                actual = await settle(mode, getattr(driver, method)(sql, params, status=201, **options))
+                assert actual is response
+                fetch.assert_called_once_with(sql, params, status=201, **options)
+
+            structs = recorder(return_value=[Record(9)])
+            monkeypatch.setattr(target, "fetch_structs", structs, raising=False)
+            assert await settle(mode, driver.fetch_structs(sql, params, Record, json_decode_mode="raw", **options)) == [
+                Record(9)
+            ]
+            structs.assert_called_once_with(sql, params, schema_type=Record, json_decode_mode="raw", **options)
+
+            rows = [(msgspec.Raw(b"9"),)]
+            fetch_rows = recorder(return_value=(rows, ("key",)))
+            monkeypatch.setattr(target, "fetch_rows", fetch_rows)
+            assert await settle(
+                mode, driver.execute_with_description(sql, params, json_decode_mode="raw", **options)
+            ) == (rows, ("key",))
+            fetch_rows.assert_called_once_with(sql, params, json_decode_mode="raw", **options)
+            assert await settle(mode, driver.execute_tuples(sql, params, json_decode_mode="raw", **options)) == rows
+            fetch_rows.assert_called_with(sql, params, json_decode_mode="raw", **options)
+            await settle(mode, driver.execute_tuples(sql, params, **options))
+            fetch_rows.assert_called_with(sql, params, **options)
+        await settle(mode, driver.commit())
+    finally:
+        await settle(mode, driver.close())

@@ -2,20 +2,18 @@
 
 from __future__ import annotations
 
-import functools
 import inspect
 import logging
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 from anyio import CancelScope
 
-from vertebra._vertebra import NotFoundError
+from vertebra._vertebra import NotFoundError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.duckdb._base import (
     _TX_SAVEPOINT_COUNTER,
-    _bind_optional_client_method,
     _DuckDBDriverBase,
     _raise_closed,
 )
@@ -44,7 +42,11 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         "_dynamic_secrets",
         "_executed_bootstrap_statements",
         "_fetch_dicts",
+        "_fetch_json_bytes",
+        "_fetch_msgpack_bytes",
+        "_fetch_raw_json_value",
         "_fetch_rows",
+        "_fetch_structs",
         "_fetch_value",
         "_initial_secrets_applied",
         "_load_from_arrow",
@@ -57,14 +59,6 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
     )
 
     _client: AsyncDuckDBClient | None
-    _fetch_dicts: Callable[..., Any]
-    _fetch_rows: Callable[..., Any]
-    _fetch_value: Callable[..., Any]
-    _load_from_arrow: Callable[..., Any]
-    _run_dml: Callable[..., Any]
-    _run_many: Callable[..., Any]
-    _select_to_arrow: Callable[..., Any]
-    _stream_arrow_batches: Callable[..., Any]
 
     def __init__(
         self,
@@ -220,21 +214,76 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute SQL and return `(rows, column_names)` asynchronously preserving column names on empty result sets."""
-        result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = await self._fetch_rows(sql, parameters)
+        if json_decode_mode == "decode":
+            result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = await self._fetch_rows(sql, parameters)
+        else:
+            result = await self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode)
         return result
 
     async def execute_tuples(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
         **kwargs: Any,
     ) -> list[tuple[Any, ...]]:
         """Execute a query asynchronously and return unboxed tuple rows."""
-        rows: list[tuple[Any, ...]] = (await self._fetch_rows(sql, parameters))[0]
+        if json_decode_mode == "decode":
+            rows: list[tuple[Any, ...]] = (await self._fetch_rows(sql, parameters))[0]
+        else:
+            rows = (await self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode))[0]
         return rows
+
+    async def fetch_json_bytes(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse:
+        """Encode the result as a JSON array of records."""
+        result: RawJsonResponse = await self._fetch_json_bytes(sql, parameters, status=status)
+        return result
+
+    async def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawMsgPackResponse:
+        """Encode the result as a MessagePack array of records."""
+        result: RawMsgPackResponse = await self._fetch_msgpack_bytes(sql, parameters, status=status)
+        return result
+
+    async def fetch_raw_json_value(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse | None:
+        """Return a single JSON value, or `None` when the query returns no row."""
+        result: RawJsonResponse | None = await self._fetch_raw_json_value(sql, parameters, status=status)
+        return result
+
+    async def fetch_structs[T](
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+    ) -> list[T]:
+        """Construct schema instances directly from DuckDB rows."""
+        result: list[T] = await self._fetch_structs(sql, parameters, schema_type, json_decode_mode=json_decode_mode)
+        return result
 
     async def select(
         self,
@@ -413,33 +462,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
 
     def _bind_client(self, client: AsyncDuckDBClient | None) -> None:
         """Set the client and bind call slots directly or through secret-aware wrappers."""
-        self._client = client
-        if client is None:
-            self._fetch_dicts = self._fetch_rows = self._fetch_value = self._run_dml = _raise_closed
-            self._run_many = self._select_to_arrow = self._stream_arrow_batches = self._load_from_arrow = _raise_closed
-            return
-        run_many = functools.partial(self._execute_many, client)
-        select_to_arrow = _bind_optional_client_method(client, "select_to_arrow")
-        stream_arrow_batches = _bind_optional_client_method(client, "stream_arrow_batches")
-        load_from_arrow = _bind_optional_client_method(client, "load_from_arrow")
-        if not self._dynamic_secrets:
-            self._fetch_dicts = client.fetch_dicts
-            self._fetch_rows = client.fetch_rows
-            self._fetch_value = client.fetch_value
-            self._run_dml = client.execute_dml
-            self._run_many = run_many
-            self._select_to_arrow = select_to_arrow
-            self._stream_arrow_batches = stream_arrow_batches
-            self._load_from_arrow = load_from_arrow
-            return
-        self._fetch_dicts = self._wrap_secret_call(client.fetch_dicts)
-        self._fetch_rows = self._wrap_secret_call(client.fetch_rows)
-        self._fetch_value = self._wrap_secret_call(client.fetch_value)
-        self._run_dml = self._wrap_secret_call(client.execute_dml)
-        self._run_many = self._wrap_secret_call(run_many)
-        self._select_to_arrow = self._wrap_secret_call(select_to_arrow)
-        self._stream_arrow_batches = self._wrap_secret_call(stream_arrow_batches)
-        self._load_from_arrow = self._wrap_secret_call(load_from_arrow)
+        self._bind_calls(client, self._wrap_secret_call)
 
     def _wrap_secret_call(self, fn: Callable[..., Any]) -> Callable[..., Any]:
         """Wrap an asynchronous native client call with dynamic-secret refresh and rejection invalidation."""
@@ -504,14 +527,3 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
                 await self._cleanup_failed_startup_client()
             raise
         self._initial_secrets_applied = True
-
-    @staticmethod
-    async def _execute_many(
-        client: AsyncDuckDBClient,
-        sql: str,
-        parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]],
-    ) -> int:
-        """Execute a batch statement asynchronously on a cursor of `client` and return affected rows."""
-        cur = client.cursor()
-        await cur.executemany(sql, parameter_sets)
-        return int(cur.rowcount)

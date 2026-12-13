@@ -51,6 +51,8 @@ impl BoundParams {
 pub struct QueryResultSet {
     /// Ordered column names.
     pub columns: Vec<String>,
+    /// Logical JSON columns. Empty for results without JSON.
+    pub json_col_flags: Vec<bool>,
     /// Row values aligned with `columns`.
     pub rows: Vec<Vec<DuckValue>>,
 }
@@ -91,6 +93,8 @@ impl StatementFacts {
 pub struct StatementOutcome {
     /// Ordered column names, or `None` when the statement produces no result set.
     pub columns: Option<Vec<String>>,
+    /// Logical JSON columns. Empty for results without JSON.
+    pub json_col_flags: Vec<bool>,
     /// Row values aligned with `columns`.
     pub rows: Vec<Vec<DuckValue>>,
     /// Changed-row count, or `-1` for a non-mutating result set.
@@ -614,6 +618,7 @@ impl DuckDBInner {
             let changed = self.execute_sql(sql, params, cancel_flag)?;
             return Ok(StatementOutcome {
                 columns: None,
+                json_col_flags: Vec::new(),
                 rows: Vec::new(),
                 rowcount: changed,
             });
@@ -626,6 +631,7 @@ impl DuckDBInner {
         };
         Ok(StatementOutcome {
             columns: Some(result.columns),
+            json_col_flags: result.json_col_flags,
             rows: result.rows,
             rowcount,
         })
@@ -641,6 +647,7 @@ impl DuckDBInner {
         let total = self.execute_many_sql(sql, param_sets, cancel_flag)?;
         Ok(StatementOutcome {
             columns: None,
+            json_col_flags: Vec::new(),
             rows: Vec::new(),
             rowcount: total,
         })
@@ -1183,16 +1190,8 @@ fn apply_session_bootstrap(
     init_statements: Option<&[String]>,
 ) -> Result<(), DuckDBClientError> {
     for stmt in bootstrap_stmts {
-        let lower = stmt.trim().to_ascii_lowercase();
-        if lower.contains("memory_limit")
-            || lower.contains("threads")
-            || lower.contains("temp_directory")
-        {
-            conn.execute_batch(stmt)
-                .map_err(DuckDBClientError::from_duckdb)?;
-        } else {
-            let _ = conn.execute_batch(stmt);
-        }
+        conn.execute_batch(stmt)
+            .map_err(DuckDBClientError::from_duckdb)?;
     }
     if let Some(exts) = extensions {
         for ext in exts {
@@ -1271,9 +1270,9 @@ mod tests {
             Some(256 * 1024 * 1024),
             Some(2),
             None,
-            true,
-            true,
-            true,
+            false,
+            false,
+            false,
             None,
             None,
             None,
@@ -1667,7 +1666,7 @@ mod tests {
         let path_str = path.to_str().expect("tempdir path should be UTF-8");
         let open = |read_only: bool| {
             DuckDBInner::open(
-                path_str, read_only, 1, None, None, None, true, true, true, None, None, None,
+                path_str, read_only, 1, None, None, None, false, false, false, None, None, None,
             )
             .expect("file-backed pool should open")
         };
@@ -1735,7 +1734,7 @@ mod tests {
         let path = dir.path().join("ro_secret.duckdb");
         let path_str = path.to_str().expect("tempdir path should be UTF-8");
         let writer = DuckDBInner::open(
-            path_str, false, 1, None, None, None, true, true, true, None, None, None,
+            path_str, false, 1, None, None, None, false, false, false, None, None, None,
         )
         .expect("writer pool should open");
         run(
@@ -1747,7 +1746,7 @@ mod tests {
         drop(writer);
 
         let reader = DuckDBInner::open(
-            path_str, true, 1, None, None, None, true, true, true, None, None, None,
+            path_str, true, 1, None, None, None, false, false, false, None, None, None,
         )
         .expect("read-only pool should open");
         let flag = reader.register_cancel_flag();

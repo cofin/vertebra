@@ -143,43 +143,43 @@ struct JsonRowSink<'a>(&'a mut RowBuffer);
 
 impl WireCellSink for JsonRowSink<'_> {
     fn write_cell(&mut self, col_idx: usize, cell: WireCell<'_>) -> Result<(), String> {
-        let out = self.0.start_cell(col_idx)?;
-        match cell {
-            WireCell::Null => out.extend_from_slice(b"null"),
-            WireCell::Bool(value) => out.extend_from_slice(if value { b"true" } else { b"false" }),
-            WireCell::I64(value) => {
-                serde_json::to_writer(out, &value).map_err(|e| e.to_string())?
-            }
-            WireCell::U64(value) => {
-                serde_json::to_writer(out, &value).map_err(|e| e.to_string())?
-            }
-            WireCell::F64(value) => {
-                if !value.is_finite() {
-                    return Err("Non-finite float cannot be encoded as JSON".into());
-                }
-                serde_json::to_writer(out, &value).map_err(|e| e.to_string())?;
-            }
-            WireCell::Str(text) | WireCell::DateIso(text) | WireCell::DecimalStr(text) => {
-                serde_json::to_writer(out, text).map_err(|e| e.to_string())?;
-            }
-            WireCell::Bytes(data) => {
-                write!(out, "\"{}\"", Base64Display::new(data, &STANDARD))
-                    .map_err(|e| e.to_string())?;
-            }
-            WireCell::Uuid(bytes) => {
-                let uuid = Uuid::from_bytes(bytes).hyphenated();
-                out.push(b'"');
-                out.extend_from_slice(uuid.encode_lower(&mut [0; 36]).as_bytes());
-                out.push(b'"');
-            }
-            WireCell::RawJson(raw) => {
-                let raw = raw.trim_ascii();
-                out.extend_from_slice(if raw.is_empty() { b"null" } else { raw });
-            }
-            WireCell::JsonText(raw) => out.extend_from_slice(validate_json(raw)?),
-        }
-        Ok(())
+        write_json_cell(self.0.start_cell(col_idx)?, cell)
     }
+}
+
+/// Append one JSON value to an existing scalar or nested document.
+pub fn write_json_cell(out: &mut Vec<u8>, cell: WireCell<'_>) -> Result<(), String> {
+    match cell {
+        WireCell::Null => out.extend_from_slice(b"null"),
+        WireCell::Bool(value) => out.extend_from_slice(if value { b"true" } else { b"false" }),
+        WireCell::I64(value) => serde_json::to_writer(out, &value).map_err(|e| e.to_string())?,
+        WireCell::U64(value) => serde_json::to_writer(out, &value).map_err(|e| e.to_string())?,
+        WireCell::F64(value) => {
+            if !value.is_finite() {
+                return Err("Non-finite float cannot be encoded as JSON".into());
+            }
+            serde_json::to_writer(out, &value).map_err(|e| e.to_string())?;
+        }
+        WireCell::Str(text) | WireCell::DateIso(text) | WireCell::DecimalStr(text) => {
+            serde_json::to_writer(out, text).map_err(|e| e.to_string())?;
+        }
+        WireCell::Bytes(data) => {
+            write!(out, "\"{}\"", Base64Display::new(data, &STANDARD))
+                .map_err(|e| e.to_string())?;
+        }
+        WireCell::Uuid(bytes) => {
+            let uuid = Uuid::from_bytes(bytes).hyphenated();
+            out.push(b'"');
+            out.extend_from_slice(uuid.encode_lower(&mut [0; 36]).as_bytes());
+            out.push(b'"');
+        }
+        WireCell::RawJson(raw) => {
+            let raw = raw.trim_ascii();
+            out.extend_from_slice(if raw.is_empty() { b"null" } else { raw });
+        }
+        WireCell::JsonText(raw) => out.extend_from_slice(validate_json(raw)?),
+    }
+    Ok(())
 }
 
 /// Encode records as a MessagePack array, including nested JSON values as structured data.
@@ -382,6 +382,17 @@ fn write_mp_container(buf: &mut Vec<u8>, len: usize, fix: u8, tag16: u8, tag32: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_cell_appends_one_scalar_and_validates_text() {
+        let mut out = b"[".to_vec();
+        write_json_cell(&mut out, WireCell::Bytes(b"a")).unwrap();
+        out.push(b',');
+        write_json_cell(&mut out, WireCell::JsonText(br#" {"x" : 42} "#)).unwrap();
+        out.push(b']');
+        assert_eq!(out, br#"["YQ==",{"x" : 42}]"#);
+        assert!(write_json_cell(&mut out, WireCell::JsonText(b"true, false")).is_err());
+    }
 
     struct Rows<'a> {
         columns: Vec<String>,

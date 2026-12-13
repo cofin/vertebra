@@ -2,14 +2,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
-use vertebra_db::py_async::{TaskAwaitable, spawn_rust_db_task_with_attr};
+use vertebra_db::py_async::{
+    TaskAwaitable, raw_status, spawn_rust_db_task_with_attr, vec_to_raw_response,
+};
+use vertebra_db::wire_encode::WireOutputFormat;
 
 use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::cursor::{
-    AsyncDuckDBCursor, SyncDuckDBCursor, outcome_to_dicts, outcome_to_dml, outcome_to_rows,
-    outcome_to_value,
+    AsyncDuckDBCursor, JsonDecodeMode, SyncDuckDBCursor, outcome_to_dicts, outcome_to_dml,
+    outcome_to_rows, outcome_to_structs, outcome_to_value,
 };
 use crate::errors::DuckDBClientError;
 use crate::inner::{CancelOnDropGuard, DuckDBInner, StatementOutcome};
@@ -17,12 +21,47 @@ use crate::values::{
     arrow_result_payload_to_py_cursor, extract_bound_params, extract_bulk_load_source,
     extract_parameter_sets, shm_payloads_to_py_list,
 };
+use crate::wire_encode::{encode_duck_rows, extract_raw_json_value};
+
+#[derive(Clone, Copy)]
+enum WireQuery {
+    Rows(WireOutputFormat),
+    JsonValue,
+}
+
+impl WireQuery {
+    fn encode(self, outcome: StatementOutcome) -> Result<Option<Vec<u8>>, String> {
+        let columns = outcome.columns.as_deref().unwrap_or_default();
+        match self {
+            Self::Rows(format) => {
+                encode_duck_rows(columns, &outcome.rows, outcome.json_col_flags, format).map(Some)
+            }
+            Self::JsonValue => extract_raw_json_value(outcome.rows, columns.len()),
+        }
+    }
+
+    fn response(
+        self,
+        py: Python<'_>,
+        encoded: Result<Option<Vec<u8>>, String>,
+        status: u16,
+    ) -> PyResult<Py<PyAny>> {
+        let Some(bytes) = encoded.map_err(PyValueError::new_err)? else {
+            return Ok(py.None());
+        };
+        let format = match self {
+            Self::Rows(format) => format,
+            Self::JsonValue => WireOutputFormat::JsonBytes,
+        };
+        Ok(vec_to_raw_response(py, bytes, format, status)?.unbind())
+    }
+}
 
 macro_rules! impl_duckdb_client_pymethods {
     (
         $client:ident,
-        $name:literal,
         $cursor:ident,
+        $result:ty,
         { $($extra:tt)* }
     ) => {
         #[pymethods]
@@ -36,9 +75,9 @@ macro_rules! impl_duckdb_client_pymethods {
                 max_memory_bytes = None,
                 threads = None,
                 temp_directory = None,
-                parquet_metadata_cache = true,
-                httpfs_connection_caching = true,
-                enable_http_metadata_cache = true,
+                parquet_metadata_cache = false,
+                httpfs_connection_caching = false,
+                enable_http_metadata_cache = false,
                 config = None,
                 extensions = None,
                 init_statements = None,
@@ -131,13 +170,46 @@ macro_rules! impl_duckdb_client_pymethods {
             pub fn __repr__(&self) -> String {
                 format!(
                     "{}(database={:?}, read_only={}, max_connections={}, in_transaction={}, closed={})",
-                    $name,
+                    stringify!($client),
                     self.inner.database,
                     self.inner.read_only,
                     self.inner.max_connections,
                     self.in_transaction(),
                     self.closed()
                 )
+            }
+
+            #[pyo3(signature = (sql, params=None, *, status=200))]
+            pub fn fetch_json_bytes(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                status: i64,
+            ) -> PyResult<$result> {
+                self.fetch_wire(py, sql, params, WireQuery::Rows(WireOutputFormat::JsonBytes), raw_status(status)?)
+            }
+
+            #[pyo3(signature = (sql, params=None, *, status=200))]
+            pub fn fetch_msgpack_bytes(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                status: i64,
+            ) -> PyResult<$result> {
+                self.fetch_wire(py, sql, params, WireQuery::Rows(WireOutputFormat::MsgPackBytes), raw_status(status)?)
+            }
+
+            #[pyo3(signature = (sql, params=None, *, status=200))]
+            pub fn fetch_raw_json_value(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                status: i64,
+            ) -> PyResult<$result> {
+                self.fetch_wire(py, sql, params, WireQuery::JsonValue, raw_status(status)?)
             }
 
             $($extra)*
@@ -152,6 +224,26 @@ pub struct SyncDuckDBClient {
 }
 
 impl SyncDuckDBClient {
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        query: WireQuery,
+        status: u16,
+    ) -> PyResult<Py<PyAny>> {
+        let bound = extract_bound_params(params).map_err(|e| e.into_py_err(py))?;
+        let cancel_flag = self.inner.register_cancel_flag();
+        let encoded = py
+            .detach(move || {
+                self.inner
+                    .run_statement(sql.to_owned(), bound, &cancel_flag)
+                    .map(|outcome| query.encode(outcome))
+            })
+            .map_err(|e| e.into_py_err(py))?;
+        query.response(py, encoded, status)
+    }
+
     fn run_once(
         &self,
         py: Python<'_>,
@@ -167,7 +259,7 @@ impl SyncDuckDBClient {
     }
 }
 
-impl_duckdb_client_pymethods!(SyncDuckDBClient, "SyncDuckDBClient", SyncDuckDBCursor, {
+impl_duckdb_client_pymethods!(SyncDuckDBClient, SyncDuckDBCursor, Py<PyAny>, {
     #[pyo3(signature = (sql, parameters=None))]
     pub fn execute(
         &self,
@@ -324,15 +416,31 @@ impl_duckdb_client_pymethods!(SyncDuckDBClient, "SyncDuckDBClient", SyncDuckDBCu
         }
     }
 
-    #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
+    #[pyo3(signature = (sql, params=None, *, json_decode_mode="decode"))]
     pub fn fetch_rows<'py>(
         &self,
         py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'py, PyAny>>,
+        json_decode_mode: &str,
     ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyTuple>)> {
+        let mode = JsonDecodeMode::parse(json_decode_mode)?;
         let outcome = self.run_once(py, sql, params)?;
-        outcome_to_rows(py, outcome)
+        outcome_to_rows(py, outcome, mode)
+    }
+
+    #[pyo3(signature = (sql, params, schema_type, *, json_decode_mode="decode"))]
+    pub fn fetch_structs<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'py, PyAny>>,
+        schema_type: &Bound<'py, PyAny>,
+        json_decode_mode: &str,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let mode = JsonDecodeMode::parse(json_decode_mode)?;
+        let outcome = self.run_once(py, sql, params)?;
+        outcome_to_structs(py, outcome, schema_type, mode)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
@@ -391,6 +499,27 @@ pub struct AsyncDuckDBClient {
 }
 
 impl AsyncDuckDBClient {
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        query: WireQuery,
+        status: u16,
+    ) -> PyResult<TaskAwaitable> {
+        let bound = extract_bound_params(params).map_err(|e| e.into_py_err(py))?;
+        let sql = sql.to_owned();
+        self.spawn_cancellable(
+            py,
+            move |inner, cancel_flag| {
+                inner
+                    .run_statement(sql, bound, &cancel_flag)
+                    .map(|outcome| query.encode(outcome))
+            },
+            move |py, encoded| query.response(py, encoded, status),
+        )
+    }
+
     fn spawn_cancellable<T, W, M>(
         &self,
         py: Python<'_>,
@@ -467,7 +596,7 @@ impl AsyncDuckDBClient {
     }
 }
 
-impl_duckdb_client_pymethods!(AsyncDuckDBClient, "AsyncDuckDBClient", AsyncDuckDBCursor, {
+impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, TaskAwaitable, {
     #[pyo3(signature = (sql, parameters=None))]
     pub fn execute(
         &self,
@@ -642,16 +771,35 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, "AsyncDuckDBClient", AsyncDuckD
         }
     }
 
-    #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
+    #[pyo3(signature = (sql, params=None, *, json_decode_mode="decode"))]
     pub fn fetch_rows(
         &self,
         py: Python<'_>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
+        json_decode_mode: &str,
     ) -> PyResult<TaskAwaitable> {
-        self.spawn_single_call(py, sql, params, |py, outcome| {
-            let (rows, names) = outcome_to_rows(py, outcome)?;
+        let mode = JsonDecodeMode::parse(json_decode_mode)?;
+        self.spawn_single_call(py, sql, params, move |py, outcome| {
+            let (rows, names) = outcome_to_rows(py, outcome, mode)?;
             Ok((rows, names).into_pyobject(py)?.into_any().unbind())
+        })
+    }
+
+    #[pyo3(signature = (sql, params, schema_type, *, json_decode_mode="decode"))]
+    pub fn fetch_structs(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        schema_type: Py<PyAny>,
+        json_decode_mode: &str,
+    ) -> PyResult<TaskAwaitable> {
+        let mode = JsonDecodeMode::parse(json_decode_mode)?;
+        self.spawn_single_call(py, sql, params, move |py, outcome| {
+            Ok(outcome_to_structs(py, outcome, schema_type.bind(py), mode)?
+                .into_any()
+                .unbind())
         })
     }
 
