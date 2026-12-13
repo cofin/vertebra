@@ -6,7 +6,7 @@ import functools
 import inspect
 import types
 from collections.abc import Callable, Mapping, Sequence
-from typing import Annotated, Any, AnyStr, Literal, TypeAliasType, Union, cast, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, AnyStr, Literal, Union, cast, get_args, get_origin, get_type_hints
 
 import msgspec
 
@@ -79,6 +79,7 @@ from vertebra.server._responses import (
 )
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
+from vertebra.utils.type_guards import unwrap_type_alias
 
 __all__ = (
     "HandlerSpec",
@@ -1036,8 +1037,7 @@ def _may_return_type(handler: Callable[..., Any], target_cls: type) -> bool:
 
 def _annotation_admits_type(annotation: Any, target_cls: type) -> bool:
     """Return True when a resolved annotation, union member, or ``Annotated`` base can hold ``target_cls``."""
-    while isinstance(annotation, TypeAliasType):
-        annotation = annotation.__value__
+    annotation = unwrap_type_alias(annotation)
     if annotation is Any:
         return True
     origin = get_origin(annotation)
@@ -1072,8 +1072,7 @@ def _attach_route_content_type(spec: HandlerSpec, route: Route) -> HandlerSpec:
             annotation: Any = get_type_hints(route.handler, include_extras=True).get("return", inspect.Signature.empty)
         except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
             return spec
-        while isinstance(annotation, TypeAliasType):
-            annotation = annotation.__value__
+        annotation = unwrap_type_alias(annotation)
         if annotation is inspect.Signature.empty or _annotation_is_subclass(annotation, Response):
             return spec
         if annotation is AnyStr or _annotation_is_subclass(annotation, (str, bytes)):
@@ -1085,8 +1084,7 @@ def _attach_route_content_type(spec: HandlerSpec, route: Route) -> HandlerSpec:
 
 def _annotation_is_subclass(annotation: Any, target: type | tuple[type, ...]) -> bool:
     """Return True when an annotation, its ``Annotated`` base, alias target, literal values, or union members match ``target``."""
-    while isinstance(annotation, TypeAliasType):
-        annotation = annotation.__value__
+    annotation = unwrap_type_alias(annotation)
     origin = get_origin(annotation)
     if origin is Annotated:
         return _annotation_is_subclass(get_args(annotation)[0], target)

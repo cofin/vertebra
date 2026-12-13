@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import litestar
 import msgspec
@@ -28,6 +28,9 @@ from vertebra.server._responses import (
 from vertebra.server.worker import Worker
 from vertebra.testing import SyncTestClient
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_msgpack_bytes_with_encoders
+
+if TYPE_CHECKING:
+    from vertebra.agent.core.sse_hub import StreamBody
 
 _CSV = "text/csv; charset=utf-8"
 
@@ -611,6 +614,7 @@ async def test_await_async_item_without_content_type_uses_ctx_type_encoders(use_
         assert decode_json(submitted[0].body) == {"id": "cid:12"}
 
 
+type _UnresolvedAlias = tuple[int, StreamBody]
 type _TextAlias = str
 type _BytesAlias = bytes
 type _LiteralStrAlias = Literal["ok", "ready"]
@@ -632,6 +636,7 @@ def test_with_route_content_type_removed() -> None:
         pytest.param(b"a", Literal[b"a", b"b"], "text/plain; charset=utf-8", b"a", id="literal-bytes"),
         pytest.param("a", Literal["a", 1], "application/json", b"a", id="literal-mixed"),
         pytest.param(1, Literal[1, 2], "application/json", b"1", id="literal-int"),
+        pytest.param({"a": 1}, _UnresolvedAlias, "application/json", b'{"a":1}', id="type-only-alias"),
         pytest.param("hi", _TextAlias, "text/plain; charset=utf-8", b"hi", id="type-alias-str"),
         pytest.param(b"hi", _BytesAlias, "text/plain; charset=utf-8", b"hi", id="type-alias-bytes"),
         pytest.param("ok", _LiteralStrAlias, "text/plain; charset=utf-8", b"ok", id="type-alias-literal"),

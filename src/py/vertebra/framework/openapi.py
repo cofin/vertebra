@@ -1,7 +1,5 @@
 """OpenAPI 3.1/3.2 specification generator and configurable multi-backend documentation portal."""
 
-from __future__ import annotations
-
 import dataclasses
 import enum
 import html
@@ -9,7 +7,7 @@ import inspect
 import types
 import typing
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAliasType
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 from uuid import UUID
 
 import msgspec
@@ -53,6 +51,7 @@ from vertebra.framework.security._policy import (
 )
 from vertebra.typing import Empty
 from vertebra.utils.serializers import encode_json, format_json, schema_components
+from vertebra.utils.type_guards import unwrap_type_alias
 
 if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
@@ -497,7 +496,7 @@ class OpenAPISpecBuilder:
         return self._config
 
     @classmethod
-    def from_app(cls, app: Vertebra, config: OpenAPIConfig | None = None) -> OpenAPISpecBuilder:
+    def from_app(cls, app: Vertebra, config: OpenAPIConfig | None = None) -> "OpenAPISpecBuilder":
         """Build an OpenAPISpecBuilder by inspecting routes on a Vertebra instance."""
         cfg = config or OpenAPIConfig()
         builder = cls(config=cfg)
@@ -807,7 +806,7 @@ class OpenAPISpecBuilder:
         field_def: FieldDefinition,
     ) -> tuple[Any, Any] | None:
         """Return ``(target, unwrapped)`` for msgspec schema resolution, or ``None`` if unrepresentable."""
-        unwrapped = self._unwrap_type_alias(field_def.annotation)
+        unwrapped = unwrap_type_alias(field_def.annotation)
         if self._is_unrepresentable_schema_type(unwrapped):
             return None
         has_msgspec_meta = any(isinstance(meta, msgspec.Meta) for meta in field_def.metadata)
@@ -1119,7 +1118,7 @@ class OpenAPISpecBuilder:
     @staticmethod
     def _declaration_from_doc_only_layer_param(
         layer_kw: ParameterKwarg,
-        layer_key: ParamKey,
+        layer_key: "ParamKey",
     ) -> ParamDeclaration:
         """Build a synthetic ``ParamDeclaration`` for a ``documentation_only=True`` layer parameter."""
         doc_annotation = layer_kw.annotation
@@ -1186,19 +1185,6 @@ class OpenAPISpecBuilder:
             return _build_seed_di_registry(route.dependencies, di_plugins=di_plugins)
         except DIGraphError:
             return None
-
-    @staticmethod
-    def _unwrap_type_alias(annotation: Any) -> Any:
-        """Unwrap non-generic PEP 695 ``TypeAliasType`` wrappers to inspect their underlying target."""
-        cursor = annotation
-        seen: set[int] = set()
-        while isinstance(cursor, TypeAliasType):
-            obj_id = id(cursor)
-            if obj_id in seen:
-                break
-            seen.add(obj_id)
-            cursor = cursor.__value__
-        return cursor
 
     @staticmethod
     def _is_unrepresentable_schema_type(annotation: Any) -> bool:
@@ -1307,7 +1293,7 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         self._sync_pending_security()
         return self._builder
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Attach OpenAPI config/state, retain DI and schema plugins, and mount schema and portal routes."""
         app_config.openapi_config = self._config
         app_config.state["openapi_plugin"] = self

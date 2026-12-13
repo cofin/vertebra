@@ -1,13 +1,11 @@
 """Type guard functions and structural protocols for runtime type checking in Vertebra."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Mapping, Sequence
 from dataclasses import Field
 from dataclasses import fields as dataclasses_fields
 from dataclasses import is_dataclass as dataclasses_is_dataclass
-from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast, is_typeddict, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeAliasType, TypeGuard, cast, is_typeddict, runtime_checkable
 
 import msgspec
 from msgspec.inspect import is_struct, is_struct_type
@@ -22,8 +20,6 @@ from vertebra.typing import (
 )
 
 if TYPE_CHECKING:
-    from msgspec import Struct
-
     from vertebra.typing import BaseModel
 
 __all__ = (
@@ -53,6 +49,7 @@ __all__ = (
     "is_schema_or_dict_sequence",
     "is_typed_dict",
     "supports_close",
+    "unwrap_type_alias",
 )
 
 
@@ -80,6 +77,23 @@ class SupportsClose(Protocol):
         """Close the underlying resource."""
 
 
+def unwrap_type_alias(annotation: Any) -> Any:
+    """Resolve PEP 695 aliases until a cycle or a name unavailable at runtime."""
+    if not isinstance(annotation, TypeAliasType):
+        return annotation
+    seen: set[int] = set()
+    while isinstance(annotation, TypeAliasType):
+        identity = id(annotation)
+        if identity in seen:
+            break
+        seen.add(identity)
+        try:
+            annotation = annotation.__value__
+        except NameError:
+            break
+    return annotation
+
+
 def is_dataclass_instance(obj: Any) -> TypeGuard[DataclassProtocol]:
     """Check if an object is a dataclass instance (not a dataclass type)."""
     if isinstance(obj, type):
@@ -92,7 +106,7 @@ def is_dataclass(obj: Any) -> TypeGuard[type[DataclassProtocol]]:
     return dataclasses_is_dataclass(obj)
 
 
-def is_pydantic_model(obj: Any) -> TypeGuard[BaseModel]:
+def is_pydantic_model(obj: Any) -> TypeGuard["BaseModel"]:
     """Check if a value is a Pydantic BaseModel class or instance."""
     if not PYDANTIC_INSTALLED:
         return False
@@ -105,7 +119,7 @@ def is_pydantic_model(obj: Any) -> TypeGuard[BaseModel]:
     return isinstance(obj, base_model)
 
 
-def is_pydantic_model_type(obj: Any) -> TypeGuard[type[BaseModel]]:
+def is_pydantic_model_type(obj: Any) -> TypeGuard[type["BaseModel"]]:
     """Check if ``obj`` is a Pydantic BaseModel subclass rather than an instance."""
     if not isinstance(obj, type):
         return False
@@ -119,12 +133,12 @@ def is_pydantic_model_type(obj: Any) -> TypeGuard[type[BaseModel]]:
         return False
 
 
-def is_msgspec_struct(obj: Any) -> TypeGuard[Struct]:
+def is_msgspec_struct(obj: Any) -> TypeGuard[msgspec.Struct]:
     """Check if a value is a ``msgspec.Struct`` class or instance."""
     return is_struct(obj) or is_struct_type(obj)
 
 
-def is_msgspec_struct_type(obj: Any) -> TypeGuard[type[Struct]]:
+def is_msgspec_struct_type(obj: Any) -> TypeGuard[type[msgspec.Struct]]:
     """Check if ``obj`` is a ``msgspec.Struct`` subclass rather than an instance."""
     return is_struct_type(obj)
 

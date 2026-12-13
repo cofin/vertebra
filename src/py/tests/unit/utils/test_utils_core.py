@@ -1,7 +1,5 @@
 """Unit tests for vertebra.utils.uuids, config_tools, and module_loader."""
 
-from __future__ import annotations
-
 import dataclasses
 import datetime
 import decimal
@@ -12,7 +10,7 @@ import tomllib
 import types
 import uuid
 from pathlib import Path
-from typing import Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import msgspec
 import pytest
@@ -64,6 +62,7 @@ from vertebra.utils.type_guards import (
     get_msgspec_rename_config,
     is_msgspec_struct,
     is_msgspec_struct_type,
+    unwrap_type_alias,
 )
 from vertebra.utils.uuids import (
     nanoid,
@@ -76,6 +75,29 @@ from vertebra.utils.uuids import (
     uuid_from_int,
     uuid_from_string,
 )
+
+if TYPE_CHECKING:
+    from vertebra.agent.core.sse_hub import StreamBody
+
+type _Alias = int
+type _NestedAlias = _Alias
+type _UnresolvedAlias = StreamBody
+type _RecursiveAlias = _RecursiveAlias
+
+
+@pytest.mark.parametrize(
+    ("annotation", "expected"),
+    [
+        pytest.param(int, int, id="plain-type"),
+        pytest.param(_Alias, int, id="single-alias"),
+        pytest.param(_NestedAlias, int, id="nested-alias"),
+        pytest.param(_UnresolvedAlias, _UnresolvedAlias, id="unresolved-name"),
+        pytest.param(_RecursiveAlias, _RecursiveAlias, id="direct-self-reference"),
+    ],
+)
+def test_unwrap_type_alias(annotation: Any, expected: Any) -> None:
+    """Alias chains stop at a concrete type or the first opaque alias."""
+    assert unwrap_type_alias(annotation) is expected
 
 
 class _SampleSingleton(metaclass=SingletonMeta):
