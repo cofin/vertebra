@@ -1158,3 +1158,24 @@ def test_spill_estimate_stops_at_threshold_without_encoding(monkeypatch: pytest.
     cycle: list[Any] = []
     cycle.append(cycle)
     assert not provider._should_spill_select([[cycle]])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_provider_keeps_large_rows_inline_without_arrow(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unavailable Arrow support must not produce an invalid IPC document."""
+    cfg = make_sync_items_config() if mode == "sync" else await make_async_items_config()
+    provider = (SQLSpecSyncProvider if mode == "sync" else SQLSpecAsyncProvider)(cfg, arrow_threshold_rows=1)
+    monkeypatch.setattr(f"vertebra.extensions.sqlspec.provider._{mode}.import_optional", lambda _: None)
+    try:
+        response = await settle(mode, provider.handle_request(BrokerRPCRequest(op="select", sql="SELECT 42 AS id")))
+        assert response.ok
+        assert not response.is_arrow_shm
+        assert response.columns == ["id"]
+        assert response.rows == [[42]]
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())

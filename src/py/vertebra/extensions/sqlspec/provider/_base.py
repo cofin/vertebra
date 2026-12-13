@@ -315,6 +315,7 @@ class _BaseSQLSpecProvider[UpstreamT]:
         row_count: int,
         cursor: ArrowCursor,
         key: tuple[int, int] | None = None,
+        json_positions: list[int] | None = None,
     ) -> BrokerRPCResponse:
         """Record an active VTBARROW SHM cursor and return its Arrow SHM BrokerRPCResponse."""
         shm_name, byte_len, tracked_cols, _ = self._track_arrow_cursor(cursor, key=key)
@@ -327,6 +328,7 @@ class _BaseSQLSpecProvider[UpstreamT]:
             is_arrow_shm=True,
             arrow_shm_name=shm_name,
             arrow_byte_len=byte_len,
+            json_positions=json_positions,
         )
 
     def _allocate_stream_id(self) -> str:
@@ -510,7 +512,18 @@ class _BaseSQLSpecProvider[UpstreamT]:
         return (sql, params)
 
     @staticmethod
-    def _extract_sql_result(result: SQLResult) -> tuple[list[list[Any] | dict[str, Any]], list[str], int]:
+    def _encode_json_cells(rows: list[list[Any]]) -> list[int]:
+        """Keep raw JSON as UTF-8 text in both MessagePack and Arrow IPC."""
+        positions: list[int] = []
+        for index, row in enumerate(rows):
+            for column, value in enumerate(row):
+                if isinstance(value, msgspec.Raw):
+                    positions.append(index * len(row) + column)
+                    row[column] = bytes(value).decode("utf-8")
+        return positions
+
+    @staticmethod
+    def _extract_sql_result(result: SQLResult) -> tuple[list[list[Any]], list[str], int]:
         """Extract normalized (rows, columns, rowcount) from a SQLSpec SQLResult."""
         if not result.data:
             return [], result.column_names, max(0, result.rows_affected)

@@ -24,6 +24,13 @@ type WireFormat = Literal["json_bytes", "msgpack_bytes"]
 type JsonMode = Literal["decode", "raw"]
 
 
+def projection_config(config: StatementConfig, *, raw: bool) -> StatementConfig:
+    """Preserve the requested JSON representation through SQLSpec's observed dispatch."""
+    options = dict(config.execution_args or {})
+    options["vertebra_json"] = "raw" if raw else "decode"
+    return config.replace(execution_args=options)
+
+
 def validate_projection(return_format: WireFormat | None, json_decode_mode: JsonMode) -> None:
     """Reject invalid options before a statement can change data."""
     if return_format not in (None, "json_bytes", "msgpack_bytes"):

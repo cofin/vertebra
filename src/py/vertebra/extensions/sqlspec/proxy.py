@@ -48,8 +48,23 @@ from sqlspec.exceptions import (
 from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
 
 from vertebra._vertebra import ArrowCursor as NativeArrowCursor
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, hydrate_one_vectorcall, hydrate_rows_vectorcall
 from vertebra.db.arrow import ArrowCursor
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
+from vertebra.extensions.sqlspec._driver.base import BaseAsyncDriver, BaseSyncDriver
+from vertebra.extensions.sqlspec._driver.projection import (
+    AsyncProjection,
+    JsonMode,
+    SyncProjection,
+    WireFormat,
+    hydrate_result,
+    projection_config,
+    raw_result,
+    response_status,
+    single_row,
+    validate_projection,
+    wire_response,
+)
 from vertebra.extensions.sqlspec._leases import (
     acquire_lease,
     acquire_lease_async,
@@ -67,9 +82,11 @@ from vertebra.extensions.sqlspec.provider import (
     _coerce_pyarrow_table,
     _unlink_arrow_shm,
 )
+from vertebra.extensions.sqlspec.provider.arrow import _is_arrow_segment_name
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import (
+    decode_json,
     decode_msgpack,
     encode_msgpack_bytes,
 )
@@ -89,6 +106,94 @@ __all__ = (
     "ProxySyncDriver",
     "ProxySyncSessionContext",
 )
+
+
+class _Projection(msgspec.Struct, frozen=True, kw_only=True):
+    """Materialize one RPC response while its lease still owns the Arrow segment."""
+
+    schema_type: type[Any] | None = None
+    one: bool = False
+    optional: bool = False
+    format: WireFormat | None = None
+    status: int = 200
+    raw: bool = False
+
+    def inline(self, resp: BrokerRPCResponse) -> Any:
+        """Use positional rows directly, including when column names repeat."""
+        columns = resp.columns
+        rows: list[Any] = resp.rows
+        if rows and isinstance(rows[0], Mapping):
+            columns = columns or list(rows[0])
+            mappings = cast("list[dict[str, Any]]", rows)
+            rows = [[row.get(c) for c in columns] for row in mappings]
+        elif rows and not columns:
+            columns = [f"c{index}" for index in range(len(rows[0]))]
+        if self.schema_type is None:
+            return self._materialize(rows, columns, resp.json_positions)
+        if self.one:
+            row = single_row(rows, optional=self.optional)
+            return None if row is None else hydrate_one_vectorcall(self.schema_type, row, columns)
+        return hydrate_rows_vectorcall(self.schema_type, rows, columns)
+
+    def _materialize(self, rows: list[Any], columns: list[str], positions: list[int] | None) -> Any:
+        """Restore typed cells without reinterpreting ordinary SQL text."""
+        if positions:
+            width = len(columns)
+            rows = list(rows)
+            last = -1
+            for position in positions:
+                if position <= last or position >= len(rows) * width:
+                    msg = "Malformed broker JSON cell position"
+                    raise DataError(msg)
+                index, column = divmod(position, width)
+                if index != last // width:
+                    rows[index] = list(rows[index])
+                value = rows[index][column]
+                if not isinstance(value, str):
+                    msg = "Expected JSON text at broker cell position"
+                    raise DataError(msg)
+                rows[index][column] = (
+                    decode_json(value, type=msgspec.Raw)
+                    if self.raw or self.format == "json_bytes"
+                    else decode_json(value)
+                )
+                last = position
+        if self.format is not None:
+            return wire_response(ProxySyncDriver._rows_to_dicts(rows, columns), self.format, self.status)
+        tuples = [tuple(row) for row in rows]
+        if self.raw and positions is None and tuples:
+            result = SQLResult(data=tuples, column_names=columns, row_format="tuple")
+            return raw_result(result).raw_data
+        return tuples, columns
+
+    def arrow(self, resp: BrokerRPCResponse) -> Any:
+        """Read an Arrow result on the worker before releasing the provider's reference."""
+        with ProxySyncDriver._read_arrow_shm_cursor(
+            resp.arrow_shm_name, resp.arrow_byte_len, resp.rowcount, resp.columns
+        ) as cursor:
+            if self.format == "json_bytes" and not resp.json_positions:
+                return cursor.to_json_buffer(status=self.status)
+            if self.format == "msgpack_bytes" and not resp.json_positions:
+                return cursor.to_msgpack_buffer(status=self.status)
+            if self.schema_type is None:
+                table = ArrowCursor._columnar_source(cursor)
+                if table is not None:
+                    columns = (column.to_pylist() for column in table.columns)
+                    rows = list(zip(*columns, strict=True))
+                    if not resp.json_positions and not self.raw:
+                        return rows, table.column_names
+                    return self._materialize(rows, table.column_names, resp.json_positions)
+                rows, names = ArrowCursor._table_to_rows_and_cols(cursor, resp.columns or None)
+                return self._materialize(rows, list(names), resp.json_positions)
+            if self.one and cursor.row_count > 1:
+                msg = f"Expected at most one row, got {cursor.row_count}"
+                raise MultipleResultsFoundError(msg)
+            structs = cursor.to_structs(self.schema_type)
+            return single_row(structs, optional=self.optional) if self.one else structs
+
+
+_TUPLE_ROWS = _Projection()
+_RAW_ROWS = _Projection(raw=True)
 
 
 class _BaseProxyDriverMixin:
@@ -133,13 +238,32 @@ class _BaseProxyDriverMixin:
         )
 
     @staticmethod
+    def _map_proxy_exception(exc: BaseException) -> SQLSpecError | None:
+        return exc if isinstance(exc, SQLSpecError) else None
+
+    def _can_project(self) -> bool:
+        """Use the normal SQLSpec pipeline for observers, automatic transactions and custom drivers."""
+        driver = cast("Any", self)
+        return (
+            type(self) in (ProxySyncDriver, ProxyAsyncDriver)
+            and driver._cache_hit_executor is not None
+            and not driver._auto_begin_on_write
+            and driver.observability.is_idle
+        )
+
+    @staticmethod
     def _raise_for_error(response: BrokerRPCResponse) -> None:
         """Raise typed exception when response.ok is False."""
         _raise_for_error(response)
 
 
-class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
-    """Synchronous SQLSpec proxy driver executing queries through SQLSpecSyncProvider and SHM leases."""
+class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
+    """Synchronous SQLSpec proxy driver executing queries through SQLSpecSyncProvider and SHM leases.
+
+    Struct projections trust the database column types. They call the struct constructor
+    directly, so field annotations perform no validation or coercion. Use ``__post_init__``
+    for application invariants.
+    """
 
     __slots__ = (
         "_broker_lease",
@@ -216,6 +340,16 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         self._in_tx: bool = False
         self._transaction_depth: int = 0
         self._request_seq: int = 0
+        cls = type(self)
+        if (
+            cls.build_statement_result is ProxySyncDriver.build_statement_result
+            and cls.dispatch_execute is ProxySyncDriver.dispatch_execute
+        ):
+            self.set_cached_statement_executor(
+                BaseSyncDriver._run_cached_statement,
+                state=(self._rpc_cached_fetch_rows, self._rpc_cached_run_dml, self._map_proxy_exception),
+                owner=ProxySyncDriver,
+            )
 
     def acquire_lease(self) -> tuple[int, int]:
         """Acquire a connection lease and pin an upstream session in SQLSpecSyncProvider."""
@@ -318,14 +452,19 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         with self._operation_lease():
             compiled_sql, compiled_params, prepared = self._compile_statement(statement)
             if prepared.returns_rows():
-                resp = self._send_rpc(self._build_rpc_request("select", sql=compiled_sql, params=compiled_params))
+                options = statement.statement_config.execution_args
+                mode = options.get("vertebra_json") if options else None
+                resp = self._send_rpc(
+                    self._build_rpc_request("select", sql=compiled_sql, params=compiled_params, json_projection=mode)
+                )
                 self._raise_for_error(resp)
-                dict_rows, columns = self._unpack_select_rows(resp)
+                rows, columns = self._read_projection(resp, _RAW_ROWS if mode == "raw" else _TUPLE_ROWS)
                 return self.create_execution_result(
                     cursor,
-                    selected_data=dict_rows,
+                    selected_data=rows,
+                    row_format="tuple",
                     column_names=columns,
-                    data_row_count=len(dict_rows),
+                    data_row_count=len(rows),
                     is_select_result=True,
                 )
             resp = self._send_rpc(self._build_rpc_request("execute", sql=compiled_sql, params=compiled_params))
@@ -665,27 +804,87 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         tuple_rows = [tuple(row.get(c) for c in cols) for row in dict_rows]
         return ArrowCursor(b"", rows=tuple_rows, columns=cols)
 
-    def _unpack_select_rows(self, resp: BrokerRPCResponse) -> tuple[list[dict[str, Any]], list[str]]:
-        if resp.is_arrow_shm:
-            try:
-                cursor = self._read_arrow_shm_cursor(
-                    resp.arrow_shm_name,
-                    resp.arrow_byte_len,
-                    resp.rowcount,
-                    resp.columns,
-                )
-                dict_rows: list[dict[str, Any]] = cursor.to_pylist()
-                columns = list(resp.columns) if resp.columns else list(cursor._columns)
-                if not columns:
-                    table = cursor.to_arrow_table()
-                    if hasattr(table, "column_names"):
-                        columns = list(table.column_names)
-                return dict_rows, columns
-            finally:
-                self._release_arrow_shm(resp.arrow_shm_name)
-        dict_rows = self._rows_to_dicts(resp.rows, resp.columns)
-        columns = list(resp.columns) if resp.columns else (list(dict_rows[0].keys()) if dict_rows else [])
-        return dict_rows, columns
+    def _read_projection(self, resp: BrokerRPCResponse, projection: _Projection) -> Any:
+        if not resp.is_arrow_shm:
+            return projection.inline(resp)
+        try:
+            return projection.arrow(resp)
+        finally:
+            self._release_arrow_shm(resp.arrow_shm_name)
+
+    def _rpc_cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        with self._operation_lease():
+            binds = ProxySyncDriver._coerce_rpc_params(_unwrap_typed_value(params))
+            resp = self._send_rpc(self._build_rpc_request("execute", sql=sql, params=binds))
+            self._raise_for_error(resp)
+            rows, columns = self._read_projection(resp, _TUPLE_ROWS)
+            return rows, tuple(columns)
+
+    def _rpc_cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, None]:
+        with self._operation_lease():
+            binds = ProxySyncDriver._coerce_rpc_params(_unwrap_typed_value(params))
+            resp = self._send_rpc(self._build_rpc_request("execute", sql=sql, params=binds))
+            self._raise_for_error(resp)
+            return resp.rowcount, None
+
+    def _execute_projection(
+        self,
+        statement: Statement | QueryBuilder,
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        return_format: WireFormat | None,
+        json_decode_mode: JsonMode,
+    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
+        status = response_status(kwargs) if return_format is not None else 200
+        if return_format is None or not self._can_project():
+            config = projection_config(statement_config or self.statement_config, raw=return_format is None)
+            result = SyncDriverAdapterBase.execute(self, statement, *parameters, statement_config=config, **kwargs)
+            if return_format is None:
+                return result
+            return wire_response(result.get_data() if result.data else [], return_format, status)
+        response: RawJsonResponse | RawMsgPackResponse = self._project_statement(
+            statement, parameters, statement_config, kwargs, _Projection(format=return_format, status=status)
+        )
+        return response
+
+    def _select_structs(
+        self,
+        statement: Statement | QueryBuilder,
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        schema_type: type[Any],
+        mode: JsonMode,
+        *,
+        one: bool,
+        optional: bool,
+    ) -> Any:
+        validate_projection(None, mode)
+        if mode != "decode" or not self._can_project():
+            result = self.execute(statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs)
+            return hydrate_result(result, schema_type, one=one, optional=optional)
+        return self._project_statement(
+            statement, parameters, config, kwargs, _Projection(schema_type=schema_type, one=one, optional=optional)
+        )
+
+    def _project_statement(
+        self,
+        statement: Statement | QueryBuilder,
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        projection: _Projection,
+    ) -> Any:
+        with self._operation_lease():
+            sql, params, prepared = self._compile_statement(
+                statement, parameters, statement_config=config, kwargs=kwargs
+            )
+            op = "select" if prepared.returns_rows() else "execute"
+            mode = "decode" if projection.format is not None else None
+            resp = self._send_rpc(self._build_rpc_request(op, sql=sql, params=params, json_projection=mode))
+            self._raise_for_error(resp)
+            return self._read_projection(resp, projection)
 
     def _execute_stack_operation_sync(self, operation: Any) -> SQLResult | ArrowResult:
         kwargs = dict(operation.keyword_arguments) if operation.keyword_arguments else {}
@@ -701,11 +900,12 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
             )
             self._raise_for_error(resp)
             if is_query:
-                dict_rows, columns = self._unpack_select_rows(resp)
+                rows, columns = self._read_projection(resp, _TUPLE_ROWS)
                 return SQLResult(
                     statement=prepared,
-                    data=dict_rows,
-                    rows_affected=len(dict_rows),
+                    data=rows,
+                    row_format="tuple",
+                    rows_affected=len(rows),
                     column_names=columns,
                     operation_type=prepared.operation_type,
                 )
@@ -794,6 +994,8 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         else:
             msg = f"Unexpected RPC transport response type: {type(res).__name__}"
             raise TypeError(msg)
+        if self.provider is None:
+            _validate_rpc_response(resp)
         if record_last:
             self.last_response = resp
         return resp
@@ -854,8 +1056,13 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         return [dict(r) if isinstance(r, dict) else dict(zip(col_names, r, strict=False)) for r in rows]
 
 
-class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
-    """Asynchronous SQLSpec proxy driver executing queries through SQLSpecAsyncProvider and SHM leases."""
+class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
+    """Asynchronous SQLSpec proxy driver executing queries through SQLSpecAsyncProvider and SHM leases.
+
+    Struct projections trust the database column types. They call the struct constructor
+    directly, so field annotations perform no validation or coercion. Use ``__post_init__``
+    for application invariants.
+    """
 
     __slots__ = (
         "_broker_lease",
@@ -934,6 +1141,16 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         self._in_tx: bool = False
         self._transaction_depth: int = 0
         self._request_seq: int = 0
+        cls = type(self)
+        if (
+            cls.build_statement_result is ProxyAsyncDriver.build_statement_result
+            and cls.dispatch_execute is ProxyAsyncDriver.dispatch_execute
+        ):
+            self.set_cached_statement_executor(
+                BaseAsyncDriver._run_cached_statement,
+                state=(self._rpc_cached_fetch_rows, self._rpc_cached_run_dml, self._map_proxy_exception),
+                owner=ProxyAsyncDriver,
+            )
 
     async def acquire_lease(self) -> tuple[int, int]:
         """Acquire a connection lease asynchronously and pin an upstream session."""
@@ -1046,14 +1263,19 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         async with self._operation_lease():
             compiled_sql, compiled_params, prepared = self._compile_statement(statement)
             if prepared.returns_rows():
-                resp = await self._send_rpc(self._build_rpc_request("select", sql=compiled_sql, params=compiled_params))
+                options = statement.statement_config.execution_args
+                mode = options.get("vertebra_json") if options else None
+                resp = await self._send_rpc(
+                    self._build_rpc_request("select", sql=compiled_sql, params=compiled_params, json_projection=mode)
+                )
                 self._raise_for_error(resp)
-                dict_rows, columns = await self._unpack_select_rows(resp)
+                rows, columns = await self._read_projection(resp, _RAW_ROWS if mode == "raw" else _TUPLE_ROWS)
                 return self.create_execution_result(
                     cursor,
-                    selected_data=dict_rows,
+                    selected_data=rows,
+                    row_format="tuple",
                     column_names=columns,
-                    data_row_count=len(dict_rows),
+                    data_row_count=len(rows),
                     is_select_result=True,
                 )
             resp = await self._send_rpc(self._build_rpc_request("execute", sql=compiled_sql, params=compiled_params))
@@ -1315,37 +1537,91 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             kwargs=kwargs,
         )
 
-    @staticmethod
-    def _read_and_unpack_arrow_dicts(
-        shm_name: str,
-        byte_len: int,
-        rpc_columns: Sequence[str],
-        row_count: int = 0,
-    ) -> tuple[list[dict[str, Any]], list[str]]:
-        cursor = ProxySyncDriver._read_arrow_shm_cursor(shm_name, byte_len, row_count, rpc_columns)
-        dict_rows: list[dict[str, Any]] = cursor.to_pylist()
-        columns = list(rpc_columns) if rpc_columns else list(cursor._columns)
-        if not columns:
-            table = cursor.to_arrow_table()
-            if hasattr(table, "column_names"):
-                columns = list(table.column_names)
-        return dict_rows, columns
+    async def _read_projection(self, resp: BrokerRPCResponse, projection: _Projection) -> Any:
+        if not resp.is_arrow_shm:
+            return projection.inline(resp)
+        try:
+            return await SyncPool.default().submit_async(projection.arrow, resp)
+        finally:
+            await self._release_arrow_shm(resp.arrow_shm_name)
 
-    async def _unpack_select_rows(self, resp: BrokerRPCResponse) -> tuple[list[dict[str, Any]], list[str]]:
-        if resp.is_arrow_shm:
-            try:
-                return await SyncPool.default().submit_async(
-                    self._read_and_unpack_arrow_dicts,
-                    resp.arrow_shm_name,
-                    resp.arrow_byte_len,
-                    resp.columns,
-                    resp.rowcount,
-                )
-            finally:
-                await self._release_arrow_shm(resp.arrow_shm_name)
-        dict_rows = ProxySyncDriver._rows_to_dicts(resp.rows, resp.columns)
-        columns = list(resp.columns) if resp.columns else (list(dict_rows[0].keys()) if dict_rows else [])
-        return dict_rows, columns
+    async def _rpc_cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        async with self._operation_lease():
+            binds = ProxySyncDriver._coerce_rpc_params(_unwrap_typed_value(params))
+            resp = await self._send_rpc(self._build_rpc_request("execute", sql=sql, params=binds))
+            self._raise_for_error(resp)
+            rows, columns = await self._read_projection(resp, _TUPLE_ROWS)
+            return rows, tuple(columns)
+
+    async def _rpc_cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, None]:
+        async with self._operation_lease():
+            binds = ProxySyncDriver._coerce_rpc_params(_unwrap_typed_value(params))
+            resp = await self._send_rpc(self._build_rpc_request("execute", sql=sql, params=binds))
+            self._raise_for_error(resp)
+            return resp.rowcount, None
+
+    async def _execute_projection(
+        self,
+        statement: Statement | QueryBuilder,
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        return_format: WireFormat | None,
+        json_decode_mode: JsonMode,
+    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
+        status = response_status(kwargs) if return_format is not None else 200
+        if return_format is None or not self._can_project():
+            config = projection_config(statement_config or self.statement_config, raw=return_format is None)
+            result = await AsyncDriverAdapterBase.execute(
+                self, statement, *parameters, statement_config=config, **kwargs
+            )
+            if return_format is None:
+                return result
+            return wire_response(result.get_data() if result.data else [], return_format, status)
+        response: RawJsonResponse | RawMsgPackResponse = await self._project_statement(
+            statement, parameters, statement_config, kwargs, _Projection(format=return_format, status=status)
+        )
+        return response
+
+    async def _select_structs(
+        self,
+        statement: Statement | QueryBuilder,
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        schema_type: type[Any],
+        mode: JsonMode,
+        *,
+        one: bool,
+        optional: bool,
+    ) -> Any:
+        validate_projection(None, mode)
+        if mode != "decode" or not self._can_project():
+            result = await self.execute(
+                statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs
+            )
+            return hydrate_result(result, schema_type, one=one, optional=optional)
+        return await self._project_statement(
+            statement, parameters, config, kwargs, _Projection(schema_type=schema_type, one=one, optional=optional)
+        )
+
+    async def _project_statement(
+        self,
+        statement: Statement | QueryBuilder,
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        projection: _Projection,
+    ) -> Any:
+        async with self._operation_lease():
+            sql, params, prepared = self._compile_statement(
+                statement, parameters, statement_config=config, kwargs=kwargs
+            )
+            op = "select" if prepared.returns_rows() else "execute"
+            mode = "decode" if projection.format is not None else None
+            resp = await self._send_rpc(self._build_rpc_request(op, sql=sql, params=params, json_projection=mode))
+            self._raise_for_error(resp)
+            return await self._read_projection(resp, projection)
 
     async def _execute_stack_operation_async(self, operation: Any) -> SQLResult | ArrowResult:
         kwargs = dict(operation.keyword_arguments) if operation.keyword_arguments else {}
@@ -1361,11 +1637,12 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             )
             self._raise_for_error(resp)
             if is_query:
-                dict_rows, columns = await self._unpack_select_rows(resp)
+                rows, columns = await self._read_projection(resp, _TUPLE_ROWS)
                 return SQLResult(
                     statement=prepared,
-                    data=dict_rows,
-                    rows_affected=len(dict_rows),
+                    data=rows,
+                    row_format="tuple",
+                    rows_affected=len(rows),
                     column_names=columns,
                     operation_type=prepared.operation_type,
                 )
@@ -1421,6 +1698,8 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         else:
             msg = f"Unexpected RPC transport response type: {type(res).__name__}"
             raise TypeError(msg)
+        if self.provider is None:
+            _validate_rpc_response(resp)
         if record_last:
             self.last_response = resp
         return resp
@@ -1571,6 +1850,20 @@ _SQLSPEC_ERROR_MAP: dict[str, type[SQLSpecError]] = {
     "TransactionError": TransactionError,
     "UniqueViolationError": UniqueViolationError,
 }
+
+
+def _validate_rpc_response(response: BrokerRPCResponse) -> None:
+    """Check metadata supplied by external transports before attaching a segment or projecting rows."""
+    if response.is_arrow_shm:
+        if not _is_arrow_segment_name(response.arrow_shm_name) or response.arrow_byte_len < 0 or response.rowcount < 0:
+            msg = "Malformed broker Arrow segment metadata"
+            raise DataError(msg)
+    elif response.rows:
+        mappings = isinstance(response.rows[0], Mapping)
+        width = len(response.columns) or len(response.rows[0])
+        if any(isinstance(row, Mapping) != mappings or (not mappings and len(row) != width) for row in response.rows):
+            msg = "Malformed broker result row shape"
+            raise DataError(msg)
 
 
 def _raise_for_error(response: BrokerRPCResponse) -> None:

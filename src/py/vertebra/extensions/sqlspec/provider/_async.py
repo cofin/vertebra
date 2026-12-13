@@ -1,7 +1,5 @@
 """Asynchronous host provider executing SQLSpec driver operations over pinned broker leases and Arrow SHM."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 from collections.abc import Awaitable, Callable, Mapping
@@ -10,6 +8,7 @@ from typing import Any, ClassVar
 from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig
 from sqlspec.driver import AsyncDriverAdapterBase
 
+from vertebra.extensions.sqlspec._driver.projection import AsyncProjection
 from vertebra.extensions.sqlspec._leases import (
     acquire_lease_async,
     extract_lease_coords,
@@ -24,6 +23,7 @@ from vertebra.extensions.sqlspec.provider.arrow import (
 )
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import VertebraError
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.sync_tools import SyncPool
 
 __all__ = ("SQLSpecAsyncProvider",)
@@ -44,7 +44,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
             lease tracking.
         pool_name: Default pool name registered for a single upstream.
         arrow_threshold_rows: Minimum row count that triggers VTBARROW SHM spill.
-        arrow_threshold_bytes: Minimum MessagePack payload size in bytes that
+        arrow_threshold_bytes: Estimated payload size in bytes that
             triggers VTBARROW SHM spill.
     """
 
@@ -57,7 +57,9 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
     )
     _UPSTREAM_TYPE_LABEL: ClassVar[str] = "AsyncDatabaseConfig, NoPoolAsyncConfig, or AsyncDriverAdapterBase"
     _op_handlers: ClassVar[
-        Mapping[str, Callable[[SQLSpecAsyncProvider, BrokerRPCRequest, tuple[int, int]], Awaitable[BrokerRPCResponse]]]
+        Mapping[
+            str, Callable[["SQLSpecAsyncProvider", BrokerRPCRequest, tuple[int, int]], Awaitable[BrokerRPCResponse]]
+        ]
     ]
 
     def __init__(
@@ -208,6 +210,8 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         session = await self._ensure_session(key, request.pool_name)
         raw_res = await session.execute(*self._prepare_sql_args(request.sql, request.params))
         rows, columns, rowcount = self._extract_sql_result(raw_res)
+        if rows:
+            return await self._build_select_response(request, key, rows, columns)
         return self._ok_response(
             request,
             in_tx=self._tx_state_for(key, request.in_tx),
@@ -227,8 +231,18 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
     async def _op_select(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute a select query asynchronously, offloading Arrow SHM spills when thresholds are met."""
         session = await self._ensure_session(key, request.pool_name)
-        raw_res = await session.execute(*self._prepare_sql_args(request.sql, request.params))
-        rows, columns, _ = self._extract_sql_result(raw_res)
+        args = self._prepare_sql_args(request.sql, request.params)
+        if (
+            request.json_projection is not None
+            and isinstance(session, AsyncProjection)
+            and callable(getattr(session.connection, "fetch_raw_json_value", None))
+        ):
+            result = await session.execute(*args, json_decode_mode="raw")
+            rows, columns, _ = self._extract_sql_result(result)
+            positions = self._encode_json_cells(rows)
+            return await self._build_select_response(request, key, rows, columns, json_positions=positions)
+        result = await session.execute(*args)
+        rows, columns, _ = self._extract_sql_result(result)
         return await self._build_select_response(request, key, rows, columns)
 
     async def _op_select_one(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
@@ -320,11 +334,13 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         self._record_leased_session(key, session, ctx_mgr)
         return session
 
-    async def _release_arrow_buffer(self, shm_name: str, key: tuple[int, int] | None = None) -> None:
+    async def _release_arrow_buffer(self, shm_name: str, key: tuple[int, int]) -> None:
         """Release and unlink an active VTBARROW SHM cursor asynchronously."""
         if not shm_name:
             return
         cursor = self._detach_arrow_buffer(shm_name, key=key)
+        if cursor is None:
+            return
         await SyncPool.default().submit_async(_unlink_arrow_shm, shm_name, cursor)
 
     async def _release_lease_arrow_buffers(self, key: tuple[int, int]) -> None:
@@ -381,16 +397,22 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         self,
         request: BrokerRPCRequest,
         key: tuple[int, int],
-        rows: list[dict[str, Any] | list[Any]],
+        rows: list[list[Any]],
         columns: list[str],
+        *,
+        json_positions: list[int] | None = None,
     ) -> BrokerRPCResponse:
         """Construct a select BrokerRPCResponse inline when small, offloading only VTBARROW Arrow spills."""
         in_tx = self._tx_state_for(key, request.in_tx)
         row_count = len(rows)
-        if rows and self._should_spill_select(rows):
+        if self._should_spill_select(rows) and import_optional("pyarrow") is not None:
             cursor = await SyncPool.default().submit_async(_write_vtbarrow_cursor, rows, columns=columns)
-            return self._build_spilled_select_response(request, in_tx, columns, row_count, cursor, key=key)
-        return self._ok_response(request, in_tx=in_tx, rows=rows, columns=columns, rowcount=row_count)
+            return self._build_spilled_select_response(
+                request, in_tx, columns, row_count, cursor, key=key, json_positions=json_positions
+            )
+        return self._ok_response(
+            request, in_tx=in_tx, rows=rows, columns=columns, rowcount=row_count, json_positions=json_positions
+        )
 
     @staticmethod
     async def _close_stream_handle(stream: _ProviderStream) -> None:
@@ -409,7 +431,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         self,
         stream: _ProviderStream,
         batch_size: int,
-    ) -> tuple[list[dict[str, Any] | list[Any]], list[str], bool]:
+    ) -> tuple[list[list[Any] | dict[str, Any]], list[str], bool]:
         """Read the next batch_size chunk from an open asynchronous stream."""
         raw_rows: list[Any] = []
         exhausted = False
@@ -425,7 +447,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         self,
         stream: _ProviderStream,
         chunk_rows: int,
-    ) -> tuple[str, list[dict[str, Any] | list[Any]], list[str], bool]:
+    ) -> tuple[str, list[list[Any] | dict[str, Any]], list[str], bool]:
         """Read the initial chunk from a newly opened asynchronous stream and register or close it."""
         try:
             rows, columns, has_more = await self._read_stream_chunk(stream, chunk_rows)
@@ -445,7 +467,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         sql: str,
         params: Any,
         chunk_rows: int,
-    ) -> tuple[str, list[dict[str, Any] | list[Any]], list[str], bool]:
+    ) -> tuple[str, list[list[Any] | dict[str, Any]], list[str], bool]:
         """Open a paged asynchronous SQLSpec row stream and return the first chunk."""
         stream_id = self._allocate_stream_id()
         stream_obj = session.select_stream(*self._prepare_sql_args(sql, params), chunk_size=chunk_rows)

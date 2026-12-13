@@ -26,6 +26,7 @@ from sqlspec.driver import AsyncDriverAdapterBase, AsyncRowStream, SyncDriverAda
 from sqlspec.exceptions import (
     DataError,
     IntegrityError,
+    MultipleResultsFoundError,
     NotFoundError,
     OperationalError,
     ReplicaUnavailableError,
@@ -45,7 +46,7 @@ from tests.unit.extensions.sqlspec._doubles import (
     make_sync_items_config,
 )
 from tests.unit.shm_test_support import read_shm_bytes, shm_exists, unique_shm_name
-from vertebra._vertebra import LeaseBroker
+from vertebra._vertebra import LeaseBroker, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.alchemy import (
@@ -95,6 +96,10 @@ class StrictPositiveRow(msgspec.Struct, frozen=True, gc=False):
 
     id: int
     name: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, int):
+            raise msgspec.ValidationError("expected integer name")
 
 
 @pytest.mark.anyio
@@ -226,7 +231,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
             assert not shm_exists(arrow_shm_name)
             assert len(provider.active_arrow_buffers) == 0
 
-            with pytest.raises(msgspec.ValidationError):
+            with pytest.raises(msgspec.ValidationError, match="expected integer name"):
                 sync_driver.select(
                     "SELECT id, name FROM items ORDER BY id",
                     schema_type=StrictPositiveRow,
@@ -248,6 +253,10 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
         )
         assert direct_resp.is_arrow_shm is True
         assert shm_exists(direct_resp.arrow_shm_name)
+        provider.handle_request(
+            BrokerRPCRequest(op="arrow_release", slot_idx=5, generation=6, arrow_shm_name=direct_resp.arrow_shm_name)
+        )
+        assert direct_resp.arrow_shm_name in provider.active_arrow_buffers
         assert read_shm_bytes(direct_resp.arrow_shm_name)[:8] == b"VTBARROW"
         provider.handle_request(
             BrokerRPCRequest(
@@ -275,7 +284,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
             assert not shm_exists(async_driver.last_response.arrow_shm_name)
             assert len(async_provider.active_arrow_buffers) == 0
 
-            with pytest.raises(msgspec.ValidationError):
+            with pytest.raises(msgspec.ValidationError, match="expected integer name"):
                 await async_driver.select(
                     "SELECT id, name FROM items ORDER BY id",
                     schema_type=StrictPositiveRow,
@@ -1512,3 +1521,191 @@ async def test_proxy_config_replica_properties_and_routing_local_vs_wrapped(
     finally:
         await settle(mode, primary_inner.close_pool())
         await settle(mode, replica_inner.close_pool())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("spill", [False, True])
+async def test_proxy_projections_and_cached_statements(mode: Literal["sync", "async"], spill: bool) -> None:
+    """Exercise typed and encoded reads through a leased SQLite provider."""
+
+    class Record(msgspec.Struct, kw_only=True):
+        name: str
+        id: int
+
+    seed = [(1, "alpha"), (2, "beta")]
+    cfg = make_sync_items_config(seed_rows=seed) if mode == "sync" else await make_async_items_config(seed_rows=seed)
+    provider = (SQLSpecSyncProvider if mode == "sync" else SQLSpecAsyncProvider)(
+        cfg, arrow_threshold_rows=1 if spill else 10
+    )
+    operations: list[str] = []
+
+    def transport(request: BrokerRPCRequest) -> Any:
+        if request.op != "arrow_release":
+            operations.append(request.op)
+        return provider.handle_request(request)
+
+    proxy = (ProxySyncDriver if mode == "sync" else ProxyAsyncDriver)(
+        transport, statement_config=cfg.statement_config, driver_features=cfg.driver_features
+    )
+    sql = "SELECT id, name FROM items WHERE id >= ? ORDER BY id"
+    try:
+        async with enter_context(mode, proxy) as driver:
+            first = await settle(mode, driver.execute(sql, 1))
+            assert first.raw_data == (seed, ["id", "name"])
+            operations.clear()
+            second = await settle(mode, driver.execute(sql, 2))
+            assert second.raw_data == ([(2, "beta")], ["id", "name"])
+            assert operations == ["execute"]
+            assert driver.last_response.is_arrow_shm is spill
+            if not spill:
+                assert driver.last_response.rows == [[2, "beta"]]
+            assert await settle(mode, driver.select(sql, 1, schema_type=Record)) == [
+                Record(id=1, name="alpha"),
+                Record(id=2, name="beta"),
+            ]
+            assert await settle(mode, driver.select_one(sql, 2, schema_type=Record)) == Record(id=2, name="beta")
+            assert await settle(mode, driver.select_one_or_none(sql, 3, schema_type=Record)) is None
+            with pytest.raises(NotFoundError):
+                await settle(mode, driver.select_one(sql, 3, schema_type=Record))
+            for select in (driver.select_one, driver.select_one_or_none):
+                with pytest.raises(MultipleResultsFoundError):
+                    await settle(mode, select(sql, 1, schema_type=Record))
+            duplicate = await settle(mode, driver.execute("SELECT 1 AS value, 2 AS value"))
+            assert duplicate.raw_data == ([(1, 2)], ["value", "value"])
+            for fmt, cls, decode in (
+                ("json_bytes", RawJsonResponse, msgspec.json.decode),
+                ("msgpack_bytes", RawMsgPackResponse, msgspec.msgpack.decode),
+            ):
+                wire = await settle(
+                    mode, driver.execute("SELECT :status AS code", status=42, return_format=fmt, response_status=201)
+                )
+                assert isinstance(wire, cls)
+                assert wire.status == 201
+                assert driver.last_response.is_arrow_shm is spill
+                assert decode(wire) == [{"code": 42}]
+                assert not provider.active_arrow_buffers
+            assert await settle(mode, driver.select("SELECT :status AS code", status=42)) == [{"code": 42}]
+            scalar = await settle(mode, driver.select_raw_json_value("""SELECT '{"x": 42}'""", response_status=202))
+            assert scalar.status == 202
+            assert bytes(scalar) == b'{"x": 42}'
+            with pytest.raises(NotFoundError):
+                await settle(mode, driver.select_raw_json_value("SELECT id FROM items WHERE false"))
+            assert bytes(await settle(mode, driver.select_raw_json_value("SELECT NULL"))) == b"null"
+            raw = await settle(mode, driver.execute("""SELECT json('{"x": 42}') AS json_doc""", json_decode_mode="raw"))
+            assert isinstance(raw.get_data()[0]["json_doc"], msgspec.Raw)
+            assert not provider.active_arrow_buffers
+            update = "UPDATE items SET name = ? WHERE id = ?"
+            await settle(mode, driver.begin())
+            for name in ("one", "two"):
+                operations.clear()
+                changed = await settle(mode, driver.execute(update, name, 2))
+                assert changed.rows_affected == 1
+                assert operations == ["execute"]
+            assert await settle(mode, driver.select_one(sql, 2, schema_type=Record)) == Record(id=2, name="two")
+            await settle(mode, driver.rollback())
+            assert await settle(mode, driver.select_one(sql, 2, schema_type=Record)) == Record(id=2, name="beta")
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
+
+
+def test_proxy_mapping_frames_and_malformed_metadata() -> None:
+    """Support external mapping rows and reject malformed frames before interpreting their metadata."""
+    reply = BrokerRPCResponse(columns=["name", "id"], rows=[{"id": 7, "name": "seven"}], rowcount=1)
+
+    def transport(request: BrokerRPCRequest) -> BrokerRPCResponse:
+        if request.op in ("select", "execute"):
+            return reply
+        return BrokerRPCResponse(slot_idx=1, generation=1)
+
+    with ProxySyncDriver(transport) as proxy:
+        assert proxy.select_one("SELECT id, name FROM items", schema_type=ItemRow) == ItemRow(7, "seven")
+        reply = BrokerRPCResponse(columns=["id", "name"], rows=[[7]])
+        with pytest.raises(DataError, match="row shape"):
+            proxy.select("SELECT id, name FROM items")
+        reply = BrokerRPCResponse(is_arrow_shm=True, arrow_shm_name="/invalid/segment")
+        with pytest.raises(DataError, match="segment metadata"):
+            proxy.execute("SELECT id FROM items", return_format="json_bytes")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_proxy_cached_reads_keep_custom_result_hooks(mode: Literal["sync", "async"]) -> None:
+    """Repeated projections must use result data supplied by a driver subclass."""
+
+    class CustomSync(ProxySyncDriver):
+        def build_statement_result(self, statement: SQL, execution_result: Any) -> SQLResult:
+            return SQLResult(data=[{"id": 7, "name": "custom"}])
+
+    class CustomAsync(ProxyAsyncDriver):
+        def build_statement_result(self, statement: SQL, execution_result: Any) -> SQLResult:
+            return SQLResult(data=[{"id": 7, "name": "custom"}])
+
+    cfg = make_sync_items_config() if mode == "sync" else await make_async_items_config()
+    provider = (SQLSpecSyncProvider if mode == "sync" else SQLSpecAsyncProvider)(cfg)
+    proxy = (CustomSync if mode == "sync" else CustomAsync)(provider)
+    try:
+        async with enter_context(mode, proxy) as driver:
+            sql = "SELECT id, name FROM items WHERE id = ?"
+            for key in (1, 2):
+                wire = await settle(mode, driver.execute(sql, key, return_format="json_bytes"))
+                assert msgspec.json.decode(wire) == [{"id": 7, "name": "custom"}]
+                assert await settle(mode, driver.select_one(sql, key, schema_type=ItemRow)) == ItemRow(7, "custom")
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("spill", [False, True])
+async def test_proxy_json_positions_across_messagepack_frames(mode: Literal["sync", "async"], spill: bool) -> None:
+    """Declared JSON and JSON-looking TEXT keep distinct types through inline and Arrow responses."""
+    cfg = make_sync_items_config() if mode == "sync" else await make_async_items_config()
+    provider = (SQLSpecSyncProvider if mode == "sync" else SQLSpecAsyncProvider)(
+        cfg, arrow_threshold_rows=1 if spill else 10
+    )
+    proxy = (ProxySyncDriver if mode == "sync" else ProxyAsyncDriver)(
+        provider.handle_raw_frame, statement_config=cfg.statement_config, driver_features=cfg.driver_features
+    )
+    sql = "SELECT payload, json_name FROM docs ORDER BY id"
+    try:
+        async with enter_context(mode, proxy) as driver:
+            await settle(mode, driver.execute("CREATE TABLE docs (id INTEGER, payload JSON, json_name TEXT)"))
+            await settle(mode, driver.execute("INSERT INTO docs VALUES (1, NULL, '[2]'), (2, '[1]', '[2]')"))
+            raw = await settle(mode, driver.execute(sql, json_decode_mode="raw"))
+            assert driver.last_response.is_arrow_shm is spill
+            assert raw.raw_data == ([(None, "[2]"), (msgspec.Raw(b"[1]"), "[2]")], ["payload", "json_name"])
+            assert driver.last_response.json_positions == [2]
+            assert not provider.active_arrow_buffers
+            plain = await settle(mode, driver.execute("SELECT json_name FROM docs LIMIT 1", json_decode_mode="raw"))
+            assert plain.raw_data == ([("[2]",)], ["json_name"])
+            assert driver.last_response.json_positions == []
+            empty = await settle(mode, driver.execute("SELECT payload FROM docs WHERE 0", json_decode_mode="raw"))
+            assert empty.raw_data == ([], ["payload"])
+            for fmt, decode in (("json_bytes", msgspec.json.decode), ("msgpack_bytes", msgspec.msgpack.decode)):
+                wire = await settle(mode, driver.execute(sql, return_format=fmt))
+                assert driver.last_response.is_arrow_shm is spill
+                assert decode(wire) == [{"payload": None, "json_name": "[2]"}, {"payload": [1], "json_name": "[2]"}]
+                assert not provider.active_arrow_buffers
+                assert (
+                    decode(await settle(mode, driver.execute("SELECT payload FROM docs WHERE 0", return_format=fmt)))
+                    == []
+                )
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
+
+
+def test_proxy_struct_construction_trusts_driver_values() -> None:
+    """The vectorcall path binds fields without coercing or validating SQL column types."""
+    cfg = make_sync_items_config()
+    provider = SQLSpecSyncProvider(cfg)
+    try:
+        with ProxySyncDriver(provider) as proxy:
+            record = proxy.select_one("SELECT '7' AS id, 'seven' AS name", schema_type=ItemRow)
+            assert record.id == "7"
+    finally:
+        provider.close()
+        cfg.close_pool()

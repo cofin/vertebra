@@ -98,6 +98,7 @@ from vertebra.extensions.sqlspec._driver.projection import (
     SyncProjection,
     WireFormat,
     hydrate_result,
+    projection_config,
     raw_result,
     response_status,
     single_row,
@@ -120,10 +121,7 @@ def _json_column_config(
     """Request typed JSON cells while preserving SQLSpec observers and transaction hooks."""
     if not callable(getattr(driver.connection, "fetch_raw_json_value", None)):
         return None
-    current = config or driver.statement_config
-    options = dict(current.execution_args or {})
-    options["vertebra_json"] = "raw" if raw else "decode"
-    return current.replace(execution_args=options)
+    return projection_config(config or driver.statement_config, raw=raw)
 
 
 def _project_json_rows(
