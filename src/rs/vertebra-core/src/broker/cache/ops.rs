@@ -266,15 +266,11 @@ impl SharedCache {
                 let slot = self.slot(idx);
                 match self.read_slot_snapshot(slot) {
                     CacheSlotSnapshot::Empty => {
-                        if first_reusable.is_none() {
-                            first_reusable = Some((idx, 0));
-                        }
+                        first_reusable.get_or_insert((idx, 0));
                         break;
                     }
                     CacheSlotSnapshot::Tombstone { seq } => {
-                        if first_reusable.is_none() {
-                            first_reusable = Some((idx, seq));
-                        }
+                        first_reusable.get_or_insert((idx, seq));
                     }
                     CacheSlotSnapshot::Busy => {
                         saw_busy = true;
@@ -314,25 +310,24 @@ impl SharedCache {
                 busy_retries = 0;
             }
 
-            let (target_idx, expected_seq, is_eviction) = if let Some((idx, seq)) = existing_match {
-                (idx, seq, false)
-            } else if let Some((idx, seq)) = first_reusable {
-                (idx, seq, false)
-            } else {
-                let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
-                    if saw_busy && busy_retries >= SHM_CACHE_MAX_BUSY_RETRIES {
-                        return false;
+            let (target_idx, expected_seq, is_eviction) =
+                if let Some((idx, seq)) = existing_match.or(first_reusable) {
+                    (idx, seq, false)
+                } else {
+                    let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
+                        if saw_busy && busy_retries >= SHM_CACHE_MAX_BUSY_RETRIES {
+                            return false;
+                        }
+                        std::hint::spin_loop();
+                        continue;
+                    };
+                    let seq = self.slot(chosen).seq.load(Ordering::Acquire);
+                    if (seq & 1) != 0 {
+                        std::hint::spin_loop();
+                        continue;
                     }
-                    std::hint::spin_loop();
-                    continue;
+                    (chosen, seq, true)
                 };
-                let seq = self.slot(chosen).seq.load(Ordering::Acquire);
-                if (seq & 1) != 0 {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                (chosen, seq, true)
-            };
 
             let slot = self.slot(target_idx);
             let odd_seq = expected_seq.wrapping_add(1);
@@ -460,15 +455,11 @@ impl SharedCache {
                 let slot = self.slot(idx);
                 match self.read_slot_snapshot(slot) {
                     CacheSlotSnapshot::Empty => {
-                        if first_reusable.is_none() {
-                            first_reusable = Some((idx, 0));
-                        }
+                        first_reusable.get_or_insert((idx, 0));
                         break;
                     }
                     CacheSlotSnapshot::Tombstone { seq } => {
-                        if first_reusable.is_none() {
-                            first_reusable = Some((idx, seq));
-                        }
+                        first_reusable.get_or_insert((idx, seq));
                     }
                     CacheSlotSnapshot::Busy => {
                         saw_busy = true;
@@ -508,25 +499,23 @@ impl SharedCache {
             }
             busy_retries = 0;
 
-            let (target_idx, expected_seq, is_eviction) = if let Some((idx, seq)) = existing_expired
-            {
-                (idx, seq, false)
-            } else if let Some((idx, seq)) = first_reusable {
-                (idx, seq, false)
-            } else if !evict {
-                return false;
-            } else {
-                let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
-                    std::hint::spin_loop();
-                    continue;
+            let (target_idx, expected_seq, is_eviction) =
+                if let Some((idx, seq)) = existing_expired.or(first_reusable) {
+                    (idx, seq, false)
+                } else if !evict {
+                    return false;
+                } else {
+                    let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
+                        std::hint::spin_loop();
+                        continue;
+                    };
+                    let seq = self.slot(chosen).seq.load(Ordering::Acquire);
+                    if (seq & 1) != 0 {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    (chosen, seq, true)
                 };
-                let seq = self.slot(chosen).seq.load(Ordering::Acquire);
-                if (seq & 1) != 0 {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                (chosen, seq, true)
-            };
 
             if use_arena
                 && prepared.is_none_or(|entry| !self.is_arena_entry_live(entry.ticket, value.len()))
@@ -712,15 +701,11 @@ impl SharedCache {
                 let slot = self.slot(idx);
                 match self.read_slot_snapshot(slot) {
                     CacheSlotSnapshot::Empty => {
-                        if first_reusable.is_none() {
-                            first_reusable = Some((idx, 0));
-                        }
+                        first_reusable.get_or_insert((idx, 0));
                         break;
                     }
                     CacheSlotSnapshot::Tombstone { seq } => {
-                        if first_reusable.is_none() {
-                            first_reusable = Some((idx, seq));
-                        }
+                        first_reusable.get_or_insert((idx, seq));
                     }
                     CacheSlotSnapshot::Busy => {
                         saw_busy = true;
