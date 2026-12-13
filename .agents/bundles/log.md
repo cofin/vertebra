@@ -1,5 +1,9 @@
 # Bundle Activity Log
 
+## 2026-12-13
+
+- 2026-12-13 `plan`: Planned and approved `external-benchmarks-suite` at revision 3 (4 chapters, 13 tasks, public `docs/` omitted); stamped `status: stable` and `plan_commit: 78303f46` across root spec, chapters, and task worksheets. Implementation deferred.
+
 ## 2026-12-12
 
 - 2026-12-12 `setup`: Aligned the bundle. `workflow.md` comments now sit above their commands and the Fast Chapter Gate no longer names release-gate targets; `mounted-vertebra-apps.md` is indexed; ch02 planner notes carry the required sections; four knowledge chapters now cite the native PyO3 `Router` in place of the deleted `_route_matcher.py`.
