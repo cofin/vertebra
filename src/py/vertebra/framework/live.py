@@ -11,7 +11,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import msgspec
 
@@ -796,6 +796,8 @@ class LiveStateRoom:
         """Process an incoming client delta or action frame and return outbound response frames.
 
         Projector errors for other viewer groups are logged and never raised here.
+        Client MessagePack can use noncanonical encodings. Encode each accepted
+        delta once for history, publication and the caller.
 
         Raises:
             ValueError: When the frame is malformed.
@@ -847,7 +849,13 @@ _MUTATED_FRAME_LOG = (
 )
 
 
+_IMMUTABLE_DELTA_TYPES: Final = (type(None), bool, int, float, str, bytes)
+
+
 def _encoding_changed(frame: StateDeltaFrame, canonical: bytes) -> bool:
+    """Check mutable values for edits made by a projector returning the original frame."""
+    if isinstance(frame.value, _IMMUTABLE_DELTA_TYPES):
+        return False
     try:
         return frame.encode() != canonical
     except Exception:

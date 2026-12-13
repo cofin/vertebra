@@ -15,7 +15,7 @@ from vertebra.db.driver import (
     SerializationFailure,
 )
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
-from vertebra.utils.serializers import encode_json, encode_json_bytes
+from vertebra.utils.serializers import encode_json
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
@@ -1102,14 +1102,12 @@ class AsyncPostgresChangeStreamSource(AsyncChangeSource):
     @staticmethod
     def _record_to_payload(record: PostgresReplicationRecord) -> dict[str, Any]:
         """Convert a native logical replication record to a serializable ChangeFeed payload."""
-        payload: dict[str, Any] = {
+        return {
             "kind": record.kind,
             "commit_end_lsn": record.commit_end_lsn,
             "generation": record.generation,
             **record.payload,
         }
-        encode_json_bytes(payload)
-        return payload
 
 
 class _AsyncSqlCheckpointDriver(Protocol):
